@@ -115,6 +115,7 @@ impl SubscriptionManager {
             refused: false,
         };
         let delivery = refresh(
+            id,
             &mut self.renderer,
             &mut entry,
             evaluator,
@@ -172,7 +173,7 @@ impl SubscriptionManager {
             evaluator.query_bindings = query_bindings;
             evaluator.audit = audit;
             evaluator.policies = policies.or(Some(&world.policies));
-            let delivery = refresh(&mut renderer, &mut entry, &evaluator, &mut frame)?;
+            let delivery = refresh(id, &mut renderer, &mut entry, &evaluator, &mut frame)?;
             pending.insert(id, (entry, delivery));
         }
         self.renderer = renderer;
@@ -260,13 +261,13 @@ impl BrowserMounts {
         if let Some(scene) = scene {
             entry.mounted = self
                 .renderer
-                .render(entry.mounted.as_deref(), scene, &mut batch)?
+                .render(id, entry.mounted.as_deref(), scene, &mut batch)?
                 .map(Rc::new);
             entry.refused = false;
         } else {
             entry.remove(&mut batch.changes);
             if !entry.refused {
-                batch.changes.push(Change::Refused { event: None });
+                batch.changes.push(Change::ViewRefused { subscription: id });
             }
             entry.refused = true;
         }
@@ -637,6 +638,7 @@ impl<'a> Frame<'a> {
 }
 
 fn refresh(
+    id: u32,
     renderer: &mut Renderer,
     entry: &mut Entry,
     evaluator: &Evaluator<'_>,
@@ -647,7 +649,7 @@ fn refresh(
     match evaluate(evaluator, request, frame, entry.mounted.as_ref()) {
         Ok((rows, scene)) => {
             delivery.deltas = diff_rows(&entry.rows, &rows)?;
-            renderer.diff(&mut entry.mounted, scene, &mut delivery.render)?;
+            renderer.diff(id, &mut entry.mounted, scene, &mut delivery.render)?;
             entry.rows = rows;
             entry.refused = false;
         }
@@ -663,7 +665,7 @@ fn refresh(
                 delivery
                     .render
                     .changes
-                    .push(Change::Refused { event: None });
+                    .push(Change::ViewRefused { subscription: id });
             }
             entry.refused = true;
         }

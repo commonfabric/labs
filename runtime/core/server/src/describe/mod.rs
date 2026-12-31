@@ -502,7 +502,7 @@ pub(crate) fn describe_plan(
         if handler.exported_verb != Some(id) {
             continue;
         }
-        let required = verb_role(plan, v.handler);
+        let required = verb_role(plan, v.handler).unwrap_or(Role::Reader);
         let mut requirements = vec![required.name().into()];
         if let Some(policy) = v.caller_requirements {
             requirements.push(format!("policy({})", policy.0));
@@ -514,7 +514,6 @@ pub(crate) fn describe_plan(
                 }
             }
         }
-        // SHARE-14 defaults every verb without an explicit role to writer.
         let callable = if access < required {
             Callable::DoesNotMeet
         } else if requirements.len() > 1 {
@@ -668,16 +667,7 @@ pub(crate) fn describe_plan(
     })
 }
 
-/// The checked interface declares the minimum role for each handler.
-pub(crate) fn verb_role(plan: &ExecutablePlan, handler: HandlerId) -> Role {
-    if plan.interface.owner_handlers.contains(&handler) {
-        Role::Owner
-    } else if plan.interface.sender_handlers.contains(&handler) {
-        Role::Sender
-    } else {
-        Role::Writer
-    }
-}
+pub(crate) use commonfabric_core_exec::space_instance::declared_role as verb_role;
 
 /// CALL-8. Returns the arguments of an event for the verb `id` of `previous`
 /// under the numbers of `current`, if `current` takes them.

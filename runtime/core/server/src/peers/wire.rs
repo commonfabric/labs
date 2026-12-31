@@ -6,24 +6,15 @@
 use std::{
     io::{Read, Write},
     net::TcpStream,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest, Sha256};
 
-use super::{PeerError, PeerResult, disconnected, invalid};
-use commonfabric_core_exec::remote::{Failure::Refusal, Key, Missing, Outcome};
+use super::{Failure, Failure::Refusal, Key, Missing, Outcome, disconnected, invalid};
 use commonfabric_core_identity::{
     MlDsa65Did, PUBLIC_KEY_LEN, PublicKey, SIGNATURE_LEN, SigningKey, verify_signature,
-};
-use commonfabric_core_ir::plan::{LineageId, RelationId};
-use commonfabric_core_store::{
-    events::PrincipalId,
-    fence::{FenceConfirmation, FenceDependency, SpendReceipt, SpendRequest},
-    labels::ConsumedClaim,
-    members::Role,
-    schema::RelationKey,
 };
 
 pub const MAX: usize = 2 * commonfabric_core_abi::MAX_FRAME_BYTES;
@@ -37,61 +28,18 @@ const HEADER: usize = 15;
 #[repr(u8)]
 pub enum Kind {
     Hello = 1,
-    Proof,
-    Stage,
-    Subscribe,
-    Push,
-    Repair,
-    Heartbeat,
-    Release,
-    Revoke,
-    Role,
-    Home,
-    Fence,
-    Spend,
-    Record,
-    Releases,
-    Material,
-    PathUpdate,
-    PathRelease,
-    TopologyUpdate,
-    RuleWatch,
-    RuleWake,
-    RoleCheck,
-    RuleEndAck,
+    Proof = 2,
+    Releases = 15,
+    Material = 16,
 }
 
 impl Kind {
     fn parse(tag: u8) -> Outcome<Self> {
         use Kind::*;
-        [
-            Hello,
-            Proof,
-            Stage,
-            Subscribe,
-            Push,
-            Repair,
-            Heartbeat,
-            Release,
-            Revoke,
-            Role,
-            Home,
-            Fence,
-            Spend,
-            Record,
-            Releases,
-            Material,
-            PathUpdate,
-            PathRelease,
-            TopologyUpdate,
-            RuleWatch,
-            RuleWake,
-            RoleCheck,
-            RuleEndAck,
-        ]
-        .into_iter()
-        .find(|k| *k as u8 == tag)
-        .ok_or(Refusal)
+        [Hello, Proof, Releases, Material]
+            .into_iter()
+            .find(|k| *k as u8 == tag)
+            .ok_or(Refusal)
     }
 }
 
@@ -187,17 +135,6 @@ impl Traffic {
         }
     }
 
-    // Reject the entire batch before consuming its first sequence number.
-    pub fn check_batch(&self, bodies: &[Vec<u8>]) -> Outcome<()> {
-        self.sequence
-            .checked_add(bodies.len() as u64)
-            .ok_or(Refusal)?;
-        if bodies.iter().any(|b| b.len() > MAX - HEADER - TAG) {
-            return Err(Refusal);
-        }
-        Ok(())
-    }
-
     pub fn next(&self) -> Outcome<u64> {
         self.sequence.checked_add(1).ok_or(Refusal)
     }
@@ -226,16 +163,7 @@ impl Traffic {
     }
 
     pub fn receive(&mut self, stream: &mut TcpStream, timeout: Duration) -> Outcome<Frame> {
-        // A quiet session can stay open indefinitely. A partial frame has
-        // the same read timeout as the handshake.
-        let mut prefix = [0; 4];
-        stream.read_exact(&mut prefix[..1]).map_err(disconnected)?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(disconnected)?;
-        stream.read_exact(&mut prefix[1..]).map_err(disconnected)?;
-        let data = read(stream, prefix, TAG, MAX)?;
-        stream.set_read_timeout(None).map_err(disconnected)?;
+        let data = read(stream, TAG, MAX, timeout)?;
         self.verify(data)
     }
 
@@ -256,14 +184,34 @@ impl Traffic {
     }
 }
 
-fn read(stream: &mut TcpStream, prefix: [u8; 4], proof: usize, limit: usize) -> Outcome<Vec<u8>> {
+/// The prefix and body share one deadline. A partial read must not extend
+/// the time a peer can hold a worker.
+fn read(stream: &mut TcpStream, proof: usize, limit: usize, timeout: Duration) -> Outcome<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut fill = |mut bytes: &mut [u8]| -> Outcome<()> {
+        while !bytes.is_empty() {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| disconnected(()))?;
+            stream.set_read_timeout(Some(left)).map_err(disconnected)?;
+            match stream.read(bytes) {
+                Ok(0) => return Err(disconnected(())),
+                Ok(count) => bytes = &mut bytes[count..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(disconnected(e)),
+            }
+        }
+        Ok(())
+    };
+    let mut prefix = [0; 4];
+    fill(&mut prefix)?;
     let n = u32::from_le_bytes(prefix) as usize;
     if !(HEADER + proof..=limit).contains(&n) {
         return Err(Refusal);
     }
     let mut data = vec![0; n + 4];
     data[..4].copy_from_slice(&prefix);
-    stream.read_exact(&mut data[4..]).map_err(disconnected)?;
+    fill(&mut data[4..])?;
     Ok(data)
 }
 
@@ -303,7 +251,6 @@ fn statement(session: &Key, bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Both ends prove possession over the same transcript in canonical DID order.
-/// Returns the peer's public key beside the traffic keys.
 ///
 /// A signature follows each frame, alone. The hello frame carries the
 /// sender's public key after its signature, and the proof frame's signature
@@ -313,7 +260,8 @@ pub fn authenticate(
     key: &SigningKey,
     peer: &MlDsa65Did,
     shared_secret: &Key,
-) -> Outcome<(Traffic, Traffic, PublicKey)> {
+    timeout: Duration,
+) -> Outcome<(Traffic, Traffic)> {
     let local = key.did().digest();
     let remote = peer.digest();
     if local == remote {
@@ -338,9 +286,7 @@ pub fn authenticate(
             bytes.extend(key.public_key());
         }
         stream.write_all(&bytes).map_err(disconnected)?;
-        let mut prefix = [0; 4];
-        stream.read_exact(&mut prefix).map_err(disconnected)?;
-        let data = read(stream, prefix, trailing, 8192)?;
+        let data = read(stream, trailing, 8192, timeout)?;
         let (bytes, tail) = data.split_at(data.len() - trailing);
         let (signature, presented) = tail.split_at(SIGNATURE_LEN);
         let remote_key: PublicKey = match held {
@@ -383,195 +329,47 @@ pub fn authenticate(
     Ok((
         Traffic::new(&secret, &local),
         Traffic::new(&secret, &remote),
-        held.ok_or(Refusal)?,
     ))
 }
 
-pub fn response(result: PeerResult<Vec<u8>>) -> Outcome<Vec<u8>> {
-    use Missing::*;
-    let code = match result {
-        Ok(bytes) => return pack(&[&[0], &bytes]),
-        Err(PeerError::Refusal) => 1,
-        Err(PeerError::TopologyError) => 3,
-        Err(PeerError::Unavailable(reason)) => match reason {
-            Binding => 2,
-            Lease => 4,
-            Unreachable => 5,
-            Generation => 6,
-            Gap => 7,
-            Obsolete => 8,
-        },
-    };
-    pack(&[&[code], &[]])
+pub fn response(result: Outcome<Vec<u8>>) -> Outcome<Vec<u8>> {
+    match result {
+        Ok(bytes) => pack(&[&[0], &bytes]),
+        Err(Refusal) => pack(&[&[1], &[]]),
+        Err(Failure::Unavailable(Missing::Unreachable)) => pack(&[&[5], &[]]),
+    }
 }
 
-pub fn unpack_response(body: &[u8]) -> PeerResult<Vec<u8>> {
-    use Missing::*;
-    let [status, data] = fields(body)?;
-    if status == [0] {
-        return Ok(data.to_vec());
+pub fn unpack_response(body: &[u8]) -> Outcome<Vec<u8>> {
+    match fields(body)? {
+        [[0], data] => Ok(data.to_vec()),
+        [[5], []] => Err(Failure::Unavailable(Missing::Unreachable)),
+        _ => Err(Refusal),
     }
-    if !data.is_empty() {
-        return Err(PeerError::Refusal);
-    }
-    Err(PeerError::Unavailable(match status {
-        [3] => return Err(PeerError::TopologyError),
-        [2] => Binding,
-        [4] => Lease,
-        [5] => Unreachable,
-        [6] => Generation,
-        [7] => Gap,
-        [8] => Obsolete,
-        _ => return Err(PeerError::Refusal),
-    }))
-}
-
-pub fn dependency(d: &FenceDependency) -> Outcome<Vec<u8>> {
-    let grants = d.required_grants.concat();
-    let mut members = vec![];
-    for (id, role) in &d.required_members {
-        members.extend(id.0);
-        members.push(*role as u8);
-    }
-    let mut rows = vec![];
-    for (key, id, version) in &d.relied_rows {
-        rows.extend(key.lineage.0);
-        rows.extend(key.relation.0.to_le_bytes());
-        rows.extend(id);
-        rows.extend(version.to_le_bytes());
-    }
-    pack(&[
-        &d.space_id,
-        &d.expected_generation.to_le_bytes(),
-        &d.relied_position.to_le_bytes(),
-        &grants,
-        &members,
-        &rows,
-    ])
-}
-
-pub fn parse_dependency(data: &[u8]) -> Outcome<FenceDependency> {
-    let [space, generation, position, grants, members, rows] = fields(data)?;
-    fn records(bytes: &[u8], width: usize) -> Outcome<std::slice::ChunksExact<'_, u8>> {
-        let chunks = bytes.chunks_exact(width);
-        if !chunks.remainder().is_empty() || chunks.len() > 65536 {
-            return Err(Refusal);
-        }
-        Ok(chunks)
-    }
-    Ok(FenceDependency {
-        space_id: fixed(space)?,
-        expected_generation: number(generation)?,
-        relied_position: number(position)?,
-        required_grants: records(grants, 32)?.map(fixed).collect::<Outcome<_>>()?,
-        required_members: records(members, 33)?
-            .map(|m| {
-                Ok((
-                    PrincipalId(fixed(&m[..32])?),
-                    match m[32] {
-                        0 => Role::Sender,
-                        1 => Role::Reader,
-                        2 => Role::Writer,
-                        3 => Role::Owner,
-                        _ => return Err(Refusal),
-                    },
-                ))
-            })
-            .collect::<Outcome<_>>()?,
-        relied_rows: records(rows, 76)?
-            .map(|r| {
-                Ok((
-                    RelationKey {
-                        lineage: LineageId(fixed(&r[..32])?),
-                        relation: RelationId(u32::from_le_bytes(fixed(&r[32..36])?)),
-                    },
-                    fixed(&r[36..68])?,
-                    number(&r[68..])?,
-                ))
-            })
-            .collect::<Outcome<_>>()?,
-    })
-}
-
-pub fn confirmation(c: &FenceConfirmation) -> Outcome<Vec<u8>> {
-    pack(&[
-        &c.space_id,
-        &c.generation.to_le_bytes(),
-        &c.confirmed_position.to_le_bytes(),
-        &c.space_position.to_le_bytes(),
-        &c.request_digest,
-        &c.valid_until_ms.to_le_bytes(),
-        &c.signature,
-        &c.key,
-    ])
-}
-pub fn parse_confirmation(data: &[u8]) -> Outcome<FenceConfirmation> {
-    let [space, generation, pos, head, digest, until, signature, key] = fields(data)?;
-    Ok(FenceConfirmation {
-        space_id: fixed(space)?,
-        generation: number(generation)?,
-        confirmed_position: number(pos)?,
-        space_position: number(head)?,
-        request_digest: fixed(digest)?,
-        valid_until_ms: number(until)?,
-        key: key.into(),
-        signature: signature.into(),
-    })
-}
-
-pub fn spend(s: &SpendRequest) -> Outcome<Vec<u8>> {
-    pack(&[
-        &s.space_id,
-        &s.generation.to_le_bytes(),
-        &s.claim.class.to_le_bytes(),
-        &s.claim.id,
-        &s.request_id,
-    ])
-}
-pub fn parse_spend(data: &[u8]) -> Outcome<SpendRequest> {
-    let [space, generation, class, id, request] = fields(data)?;
-    Ok(SpendRequest {
-        space_id: fixed(space)?,
-        generation: number(generation)?,
-        claim: ConsumedClaim {
-            class: u32::from_le_bytes(fixed(class)?),
-            id: fixed(id)?,
-        },
-        request_id: fixed(request)?,
-    })
-}
-pub fn receipt(s: &SpendReceipt) -> Outcome<Vec<u8>> {
-    let req = SpendRequest {
-        space_id: s.space_id,
-        generation: s.generation,
-        claim: s.claim,
-        request_id: s.request_id,
-    };
-    pack(&[
-        &spend(&req)?,
-        &s.position.to_le_bytes(),
-        &s.signature,
-        &s.key,
-    ])
-}
-pub fn parse_receipt(data: &[u8]) -> Outcome<SpendReceipt> {
-    let [request, pos, sig, key] = fields(data)?;
-    let s = parse_spend(request)?;
-    Ok(SpendReceipt {
-        space_id: s.space_id,
-        generation: s.generation,
-        position: number(pos)?,
-        claim: s.claim,
-        request_id: s.request_id,
-        key: key.into(),
-        signature: sig.into(),
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn different_pair_secrets_fail_the_handshake() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let a = SigningKey::from_seed(&[1; 32]);
+        let b = SigningKey::from_seed(&[2; 32]);
+        let remote = b.did().clone();
+        let local = a.did().clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(
+                authenticate(&mut stream, &a, &remote, &[3; 32], Duration::from_secs(5)).is_err()
+            );
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        assert!(authenticate(&mut stream, &b, &local, &[4; 32], Duration::from_secs(5)).is_err());
+        server.join().unwrap();
+    }
     #[test]
     fn hmac_matches_rfc_4231_case_one() {
         let mut key = [0; 32];
@@ -586,10 +384,10 @@ mod tests {
     // the same traffic key, nonce, header and body.
     #[test]
     fn a_sealed_frame_is_standard_chacha20_poly1305_over_its_header() {
-        let sealed = "3a000000435250570503012a000000000000000262fa6cb9f83bea7e3ef9e9af\
-                      4a69e00d35ed67fcf921bd67bd3ec3b56a12572eb6590cb8d5433ba78817";
+        let sealed = "3a00000043525057050f012a000000000000000262fa6cb9f83bea7e3ef9e9af\
+                      4a69e00d35ed67fcf921bd67bd3e9ab46b63836236398f4bee3e960324f7";
         let frame = Frame {
-            kind: Kind::Stage,
+            kind: Kind::Releases,
             reply: true,
             id: 42,
             body: b"private replication payload".to_vec(),
@@ -610,7 +408,7 @@ mod tests {
         let traffic = || Traffic::new(&[1; 32], &[2; 32]);
         let mut tx = traffic();
         let reply = Frame {
-            kind: Kind::Stage,
+            kind: Kind::Releases,
             reply: true,
             id: 42,
             body: b"private replication payload".to_vec(),
@@ -645,10 +443,11 @@ mod tests {
         assert_eq!(rx.verify(second).unwrap().body, reply.body);
         assert!(rx.verify(first).is_err());
         let oversized = vec![0; MAX - HEADER - TAG + 1];
-        assert!(tx.check_batch(&[oversized]).is_err());
-        tx.sequence = u64::MAX - 1;
-        assert!(tx.check_batch(&[vec![], vec![]]).is_err());
-        assert!(tx.check_batch(&[vec![]]).is_ok());
+        let large = Frame {
+            body: oversized,
+            ..reply
+        };
+        assert!(tx.seal(&large, &mut vec![]).is_err());
         tx.sequence = u64::MAX;
         assert!(tx.seal(&reply, &mut vec![]).is_err());
     }

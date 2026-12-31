@@ -46,20 +46,8 @@ type Properties<All extends boolean> = {
   /** Link preview destination. */
   readonly url: Property<string, All>;
 
-  /** Text claim on an authorship component. */
-  readonly requiredTextIntegrity: Property<{
-    kind: "authored-by";
-    subject: string | Principal;
-  }, All>;
-
   /** Confidentiality ceiling of a render boundary. */
   readonly maxConfidentiality: Property<readonly unknown[], All>;
-
-  /** Verdict for the projected text and its labels. */
-  readonly authorshipState: Property<
-    "verified" | "unverified" | "unknown",
-    All
-  >;
 } & {
   /** Other attributes carry scalar values. */
   readonly [attribute: string]: Property<string | number | boolean, All>;
@@ -171,8 +159,16 @@ interface Actor extends Principal {
   /** Sets a visible field's value. */
   fills(target: Selector, value: AtStep<string | number | boolean>): Step;
 
-  /** Activates a visible control through its binding. */
-  presses(target: Selector): Step;
+  /**
+   * Activates a visible control through its binding. With `at`, a pointer
+   * presses at that place in the control, from 0 to 1 across and down. The
+   * control is then a native element, as a component sends no place. Without
+   * `at`, the press has no place, as one with the keyboard.
+   */
+  presses(
+    target: Selector,
+    options?: { at: readonly [x: number, y: number] },
+  ): Step;
 
   /**
    * Requires the control to be absent for this principal. It fails if a pattern

@@ -68,7 +68,7 @@ fn hash(plan: &ExecutablePlan) -> PlanHash {
 fn references(store: &Store) -> BTreeMap<[u8; 32], u64> {
     store
         .db()
-        .query("SELECT hash, refs FROM blobs", [], |row| {
+        .query("SELECT hash, refs % (1 << 60) FROM blobs", [], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .unwrap()
@@ -108,6 +108,9 @@ fn saved_locks_follow_same_plan_saves_and_external_blob_changes() {
     let mut source = files();
     for lock in [b"first".as_slice(), b"second"] {
         source.lock = lock.to_vec();
+        source
+            .modules
+            .insert(source.entry.clone(), [b"// ".as_slice(), lock].concat());
         store
             .install_plans_with_source(
                 &[root(&original)],
@@ -132,6 +135,11 @@ fn saved_locks_follow_same_plan_saves_and_external_blob_changes() {
             Some(lock)
         );
         assert_eq!(store.take_work().rows_read, 1);
+        assert_eq!(
+            store.source_entry(hash).unwrap().as_ref(),
+            Some(&source.modules[&source.entry])
+        );
+        assert_eq!(store.take_work().rows_read, 1);
     }
     let other = Connection::open(&path).unwrap();
     // A durable virtual table must not supply a fixed data version.
@@ -151,12 +159,48 @@ fn saved_locks_follow_same_plan_saves_and_external_blob_changes() {
             1
         );
     };
+    assert!(store.source_entry(hash).unwrap().is_some());
     corrupt(&source.modules["child.ts"]);
+    assert!(store.source_entry(hash).is_err());
     assert_ne!(store.plan_cache_position().unwrap(), before);
     assert_eq!(store.source_lock(hash).unwrap(), Some(source.lock.clone()));
     assert!(store.retained_source_lock(hash).is_err());
     corrupt(&source.lock);
     assert!(store.source_lock(hash).is_err());
+}
+
+#[test]
+fn a_large_entry_reads_only_its_blob_after_full_verification() {
+    let mut store = Store::open_in_memory().unwrap();
+    let original = plan();
+    let hash = hash(&original);
+    let mut source = files();
+    source
+        .modules
+        .insert(source.entry.clone(), vec![b' '; 64 * 1024]);
+    store
+        .install_plans_with_source(
+            &[root(&original)],
+            &source.record("compiler").unwrap(),
+            Some(&source),
+        )
+        .unwrap();
+    store.take_work();
+    assert_eq!(
+        store.source_entry(hash).unwrap().as_ref(),
+        Some(&source.modules[&source.entry])
+    );
+    assert!(store.take_work().rows_read > 2);
+    assert_eq!(
+        store.retained_source_lock(hash).unwrap(),
+        Some(source.lock.clone())
+    );
+    assert_eq!(store.take_work().rows_read, 1);
+    assert_eq!(
+        store.source_entry(hash).unwrap().as_ref(),
+        Some(&source.modules[&source.entry])
+    );
+    assert_eq!(store.take_work().rows_read, 2);
 }
 
 #[test]

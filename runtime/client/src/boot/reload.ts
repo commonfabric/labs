@@ -166,6 +166,23 @@ export async function reloadForUpdate(
       ? message.reason !== "features"
       : message.reason !== "update-required"
   ) return false;
+  await storeThenReload(store, reload, unconfirmed);
+  return true;
+}
+
+/**
+ * Stores the unconfirmed actions, then calls `reload`. If they cannot be
+ * stored, `unconfirmed` gets them, and `reload` runs once the person proceeds.
+ */
+export async function storeThenReload(
+  store: PendingEventsStore,
+  reload: () => void,
+  unconfirmed: (
+    actions: readonly UnconfirmedAction[],
+    proceed: () => void,
+    error: unknown,
+  ) => void,
+) {
   const result = await store.persist();
   if (result.saved) reload();
   else {
@@ -176,5 +193,4 @@ export async function reloadForUpdate(
       reload();
     }, result.error);
   }
-  return true;
 }

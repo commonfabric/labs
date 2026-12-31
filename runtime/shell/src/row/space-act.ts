@@ -43,7 +43,13 @@ import {
   resumeRun,
   stepId,
 } from "./leave.ts";
-import { committed, reviewMembership, reviewRows } from "./members.ts";
+import {
+  committed,
+  creationError,
+  installed as checkInstallation,
+  reviewMembership,
+  reviewRows,
+} from "./members.ts";
 import {
   type Connect,
   directoryFor,
@@ -617,9 +623,7 @@ async function install(
       condition: { kind: "first" },
       clientEventId: id("save"),
     });
-    if (result.kind !== "accepted" || result.outcome.kind !== "committed") {
-      throw new Error("Room installation refused");
-    }
+    checkInstallation(result);
   }
   const address = rootAddress(did);
   const current = await driver.resolve(address);
@@ -670,7 +674,8 @@ async function members(connection: DeviceConnection) {
     if (subject?.kind !== "bytes" || role?.kind !== "enum") {
       throw new Error("Invalid membership");
     }
-    result.set(membershipSubject(subject.value), roles[role.value]);
+    const name = membershipSubject(subject.value);
+    if (name !== undefined) result.set(name, roles[role.value]);
   }
   return result;
 }
@@ -734,10 +739,15 @@ async function driveRoom(
           requestId: connection.nextRequest(),
           genesis: room.genesis,
         });
-        if (
-          response.kind !== "created" || response.result.kind !== "created" ||
-          response.result.space !== room.genesis.space
-        ) throw new Error("Creation refused");
+        if (response.kind !== "created") {
+          throw new Error("Unexpected creation reply");
+        }
+        if (response.result.kind !== "created") {
+          throw creationError(response.result.kind);
+        }
+        if (response.result.space !== room.genesis.space) {
+          throw new Error("Unexpected space");
+        }
       },
       install: (id) => install(connect, room, did, id),
       async remaining() {
@@ -1018,6 +1028,8 @@ async function askSpace(
   if (space.kind !== "found" && space.kind !== "notFound") {
     throw new Error("Space unavailable");
   }
+  // A former member can no longer resolve ~space. As in membershipTarget.me,
+  // notFound ends the listing, while an unavailable deployment leaves it alone.
   const instance = space.kind === "found" ? space.entity : "";
   const target = membershipTarget(
     driver,
@@ -1027,6 +1039,29 @@ async function askSpace(
     instance,
   );
   return { instance, target, entry: instance ? await target.me() : undefined };
+}
+
+/**
+ * A pattern can commit a leave without a shell proposal. Confirm that the
+ * listed membership ended before removing it from Home. A view can also
+ * close for reasons that have nothing to do with membership.
+ */
+export async function reconcileMembership(
+  connect: Connect,
+  home: PersonalDirectory,
+  did: string,
+) {
+  if (did === home.principal) return false;
+  const saved = (await home.spaces()).find((s) => s.did === did);
+  if (!saved) return false;
+  const { instance, entry } = await askSpace(connect, home, did);
+  if (entry?.membershipId === saved.membershipId) return false;
+  await endLeave(
+    home,
+    { did, instance, membershipId: saved.membershipId },
+    entry,
+  );
+  return true;
 }
 
 /** Returns every interrupted action that gives up this same membership. */

@@ -559,7 +559,7 @@ impl Evaluator<'_> {
             {
                 return Ok(None);
             }
-            (index, Some((snapshot, target)))
+            (index, Some((snapshot, target, field)))
         } else if let Some(index) = direct {
             (index, None)
         } else {
@@ -596,10 +596,27 @@ impl Evaluator<'_> {
         );
         read.now = self.session.event_time();
         #[cfg(not(target_arch = "wasm32"))]
-        let (rows, counts) = if let Some((snapshot, target)) = aggregate {
+        let (rows, counts) = if let Some((snapshot, target, field)) = aggregate {
             let groups = super::derived::representatives(
                 snapshot, key, target, read.index, &nonempty, read.count,
             )?;
+            // A representative with evidence cannot speak for the other
+            // equal keys. Let the evaluator intersect their evidence.
+            for row in &groups.rows {
+                let class = row
+                    .field_labels
+                    .get(&field.0)
+                    .unwrap_or(&row.labels.derived);
+                let key = access.classes.get(class).ok_or(Refusal::Refused)?;
+                if !labels
+                    .resolve(key)
+                    .map_err(|_| Refusal::Refused)?
+                    .integrity()
+                    .is_empty()
+                {
+                    return Ok(None);
+                }
+            }
             (groups.rows, Some(groups.counts))
         } else {
             (read.read(access.source, &nonempty)?, None)
@@ -634,7 +651,7 @@ impl Evaluator<'_> {
                 ..*self
             },
             (id, &[], None),
-            labels.public(),
+            labels.observed_public(),
             labels,
             budget,
             counters,
@@ -892,6 +909,15 @@ pub fn sorted_window_for(
         return None;
     }
     let read = commonfabric_core_verify::row_lookup(plan, id)?;
+    // Without a rank the result is the common key. Selecting one winner
+    // would omit the evidence of other occurrences (LABEL-116).
+    if query
+        .nodes
+        .iter()
+        .any(|node| matches!(node.operator, Operator::FirstRows { compare: None, .. }))
+    {
+        return None;
+    }
     #[cfg(target_arch = "wasm32")]
     if read.grouped.is_some() {
         return None;

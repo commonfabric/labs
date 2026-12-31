@@ -577,3 +577,196 @@ fn a_paint_that_cannot_be_published_keeps_the_page() {
     let card = Id::from_bytes([2; 32]);
     assert_eq!(submission.event.unwrap().owning_row, Some(*card.as_bytes()));
 }
+
+/// Copies the pressed card once per pass of the same creation statement.
+fn copy_cards(count: i64) -> ExecutablePlan {
+    let mut plan = cards(true);
+    let TemplateNode::Element { events, .. } =
+        &mut plan.templates.get_mut(&TemplateId(1)).unwrap().root
+    else {
+        unreachable!()
+    };
+    events.get_mut(&"click".into()).unwrap().prediction = Prediction::Predict {
+        holes: Default::default(),
+    };
+
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    plan.constants
+        .extend([0, 1, count].map(|value| Constant::Value {
+            ty: INT,
+            value: Literal::Int { value },
+        }));
+    let mut outer = PureBody::new(vec![ROW]);
+    let start = outer.constant(INT, ConstantId(1));
+    let mut body = PureBody::new(vec![ROW, INT]);
+    body.add(
+        REF,
+        Operation::RowCreate {
+            relation: REL,
+            site: SiteId([3; 32]),
+            record: ValueId(0),
+        },
+    );
+    let one = body.constant(INT, ConstantId(2));
+    let end = body.constant(INT, ConstantId(3));
+    let next = body.add(
+        INT,
+        Operation::IntArithmetic {
+            op: Arithmetic::Add,
+            left: ValueId(1),
+            right: one,
+        },
+    );
+    let condition = body.add(
+        boolean,
+        Operation::IntCompare {
+            op: Comparison::Less,
+            left: next,
+            right: end,
+        },
+    );
+    outer.instructions.push(instruction(
+        None,
+        Operation::Loop {
+            initial: vec![ValueId(0), start],
+            body: Box::new(Block {
+                parameters: body.parameters,
+                instructions: body.instructions,
+                result: None,
+                exit: Exit::BranchIf {
+                    condition,
+                    yes: Branch {
+                        depth: 0,
+                        kind: BranchKind::Continue,
+                        arguments: vec![ValueId(0), next],
+                    },
+                    no: Branch {
+                        depth: 0,
+                        kind: BranchKind::Leave,
+                        arguments: vec![],
+                    },
+                },
+            }),
+        },
+    ));
+    plan.functions[1].body.instructions = outer.instructions;
+    verify_plan(&plan).unwrap();
+    plan
+}
+
+#[test]
+fn only_matching_creations_keep_their_elements() {
+    // The page copies B. The server can also have A ahead of B at that site.
+    for (count, outcome, copies, keep) in [
+        (1, Outcome::Committed, vec![(8, 7)], true),
+        (1, Outcome::Committed, vec![(8, 6)], false),
+        (1, Outcome::Committed, vec![(8, 6), (9, 7)], false),
+        (2, Outcome::Committed, vec![(8, 7), (9, 7)], false),
+        (1, refusal_outcome(), vec![], false),
+    ] {
+        let plan = copy_cards(count);
+        let (mut core, button) = page(&plan, &[(1, 7)]);
+        let submission = press(&mut core, button, 0);
+        let key = submission
+            .render
+            .changes
+            .iter()
+            .find_map(|change| match change {
+                Change::ListInsert { key, .. } => Some(*key),
+                _ => None,
+            })
+            .expect("copy before the answer");
+        // A second press copied the provisional card. Its own answer
+        // is still outstanding when the server adds A ahead of B.
+        let dependent = if count == 1 && copies.len() == 2 {
+            let item = submission
+                .render
+                .changes
+                .iter()
+                .find_map(|change| match change {
+                    Change::ListInsert { item, .. } => Some(*item),
+                    _ => None,
+                })
+                .unwrap();
+            let again = press(&mut core, item, 0);
+            assert!(
+                again
+                    .render
+                    .changes
+                    .iter()
+                    .any(|c| matches!(c, Change::ListInsert { .. }))
+            );
+            Some(again.event.unwrap().id)
+        } else {
+            None
+        };
+        let allocations = copies
+            .iter()
+            .enumerate()
+            .map(|(n, &(id, _))| Allocation {
+                site: SiteId([3; 32]),
+                ordinal: n as u64,
+                confirmed: [id; 32],
+            })
+            .collect();
+        let rows = view(&plan, 2, &copies).rows;
+        let mut answer = delta(
+            2,
+            rows.into_iter()
+                .map(|row| RowEdit::Put(Box::new(row)))
+                .collect(),
+        );
+        answer.settlements.push(Settlement {
+            id: submission.event.unwrap().id,
+            outcome,
+            allocations,
+        });
+        core.frame(answer).unwrap();
+        let paint = core.tick(1.).unwrap();
+        assert_eq!(
+            paint
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::Rekey { from, .. } if *from == key)),
+            keep
+        );
+        assert_eq!(
+            paint
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::ListRemove { key: old, .. } if *old == key)),
+            !keep
+        );
+        assert_eq!(
+            paint
+                .changes
+                .iter()
+                .filter(|c| matches!(c, Change::ListInsert { .. }))
+                .count(),
+            if keep { 0 } else { copies.len() }
+        );
+        if let Some(id) = dependent {
+            assert!(
+                !paint
+                    .changes
+                    .iter()
+                    .any(|c| matches!(c, Change::Refused { .. }))
+            );
+            assert_eq!(
+                paint
+                    .changes
+                    .iter()
+                    .filter(|c| matches!(c, Change::ListRemove { .. }))
+                    .count(),
+                2
+            );
+            core.frame(settled(3, id.clone(), refusal_outcome()))
+                .unwrap();
+            assert!(
+                core.tick(2.).unwrap().changes.iter().any(
+                    |c| matches!(c, Change::Refused { event: Some(event), .. } if *event == id)
+                )
+            );
+        }
+    }
+}

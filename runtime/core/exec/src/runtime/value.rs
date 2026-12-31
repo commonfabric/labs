@@ -1,7 +1,7 @@
 //! Values and references crossing the verified execution boundary.
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     fmt,
     rc::{Rc, Weak},
 };
@@ -74,6 +74,9 @@ pub(super) struct LocalCollection {
     pub datum: Datum,
     pub index: Option<Box<CollectionIndex>>,
     pub capacity: usize,
+    /// One deepest element explains the array's cached height, even after a pop.
+    pub deepest: Option<Datum>,
+    pub depth: OnceCell<Rc<Value>>,
     // A large relation stays as ordered keys with per-occurrence labels.
     // Only indexed access or a bounded slice produces a value.
     pub rows: Option<ScanRows>,
@@ -87,17 +90,32 @@ impl LocalCollection {
             Value::Reason(_) => 0,
             _ => unreachable!(),
         };
+        let deepest = match &*datum.value {
+            Value::Array(items) => items.iter().max_by_key(|item| item.height).cloned(),
+            _ => None,
+        };
         Self {
             datum,
+            deepest,
+            depth: OnceCell::new(),
             index: None,
             rows: None,
             capacity,
         }
     }
+
+    pub fn append_child(&mut self, child: &Datum) {
+        if child.height >= self.datum.height {
+            self.deepest = Some(child.clone());
+            self.depth.take();
+            self.datum.height = child.height + 1;
+        }
+        self.datum.nested_aliases |= child.has_aliases();
+    }
 }
 
 /// The height histogram lets a replacement lower the collection's depth.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct CollectionIndex {
     pub positions: PlanTable<ScalarKey, usize>,
     pub scanned: usize,
@@ -190,6 +208,8 @@ pub struct Datum {
     // Put the discriminant niche first on Wasm so Option and Result
     // can copy the remaining fields together.
     nested_aliases: bool,
+    /// Not meaningful in a part of a container that has an `alias`: the
+    /// collection behind the alias has the data (`held`).
     pub value: Rc<Value>,
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
@@ -321,9 +341,13 @@ impl Datum {
         (self.height, self.nested_aliases) = self.value.shape();
     }
 
-    pub(super) fn append_child(&mut self, child: &Datum) {
-        self.height = self.height.max(child.height + 1);
-        self.nested_aliases |= child.has_aliases();
+    /// Compares what equality leaves out, except for the collections that the
+    /// two values are aliases of.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn same_shape(&self, other: &Self) -> bool {
+        self.height == other.height
+            && self.nested_aliases == other.nested_aliases
+            && self.query_cursor == other.query_cursor
     }
 
     pub(super) fn has_aliases(&self) -> bool {

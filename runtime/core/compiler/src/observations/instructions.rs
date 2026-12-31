@@ -210,13 +210,21 @@ impl Recorder<'_> {
                 ref arguments,
                 owner,
             } => {
-                self.values(Slot, arguments)?;
+                let aspect = if plan.embedding_sink(rule).is_some() {
+                    Payload
+                } else {
+                    Slot
+                };
+                self.values(aspect, arguments)?;
                 if let Some(owner) = owner {
                     self.observe(Slot, Value(owner))?;
                 }
                 self.observe(Payload, Source::Query(plan.rules[&rule].query))?;
                 self.aspects(
-                    Source::Field(RelationId(rule.0), ExecutablePlan::REPLY),
+                    Source::Field(
+                        RelationId(rule.0),
+                        plan.response_field(rule).expect("request rule"),
+                    ),
                     &[Slot, Payload, Absence],
                 )
             }
@@ -259,6 +267,7 @@ impl Recorder<'_> {
                 self.observe(Slot, Value(row))?;
                 self.observe(Payload, Value(value))
             }
+            Space { subject, .. } => self.values(Slot, subject.as_slice()),
             RowRemove { row } => self.observe(Slot, Value(row)),
             RowMoveAfter { row, previous } => {
                 self.observe(Slot, Value(row))?;

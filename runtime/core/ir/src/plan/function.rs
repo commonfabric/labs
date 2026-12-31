@@ -297,6 +297,7 @@ impl Operation {
                     visit(owner);
                 }
             }
+            Space { subject, .. } => subject.iter_mut().for_each(visit),
             MyRole { viewer, reference } => {
                 visit(viewer);
                 if let Some(reference) = reference {
@@ -785,6 +786,15 @@ impl ExecutablePlan {
     /// Reports whether a type holds an instance reference at any depth, of
     /// one contract or of any.
     pub fn holds_instance(&self, ty: TypeId, interface: Option<InterfaceId>) -> bool {
+        self.holds_reference(ty, |kind| matches!(kind, RefKind::Instance { interface: id } if interface.is_none_or(|i| i == *id)))
+    }
+
+    /// Whether a value of this type can refer to a stored row at any depth.
+    pub fn holds_row_reference(&self, ty: TypeId) -> bool {
+        self.holds_reference(ty, |kind| matches!(kind, RefKind::RowRef { .. }))
+    }
+
+    fn holds_reference(&self, ty: TypeId, accepts: impl Fn(&RefKind) -> bool) -> bool {
         let mut seen = super::map::Visited::new();
         let mut pending = vec![ty];
         while let Some(ty) = pending.pop() {
@@ -792,9 +802,7 @@ impl ExecutablePlan {
                 continue;
             }
             match self.types.get(ty.0 as usize) {
-                Some(TypeDef::Reference {
-                    kind: RefKind::Instance { interface: id },
-                }) if interface.is_none_or(|i| i == *id) => return true,
+                Some(TypeDef::Reference { kind }) if accepts(kind) => return true,
                 Some(TypeDef::Row { fields }) => pending.extend(fields.values().map(|f| f.ty)),
                 Some(TypeDef::Record { fields }) => pending.extend(fields.values().map(|f| f.ty)),
                 Some(TypeDef::Array { element } | TypeDef::Set { element }) => {
@@ -1157,6 +1165,7 @@ tagged! {
         109 => Issue { [rule: RuleId, event: ValueId, key: ValueId] owner: Option<ValueId> },
         // The stored response to the request a demand rule's query computes for these rows.
         110 => Request { [rule: RuleId] arguments: Vec<ValueId>, owner: Option<ValueId> },
+        111 => Space { action: SpaceAction, subject: Option<ValueId> },
     } operands([0u32; 4])
 }
 
@@ -1271,11 +1280,24 @@ record! {
 }
 
 tagged! {
+    #[derive(Copy, Ord, PartialOrd)]
+    SpaceAction {
+        0 => GiveReader,
+        1 => GiveWriter,
+        2 => GiveOwner,
+        3 => Take,
+        4 => Leave,
+        5 => Delete,
+    }
+}
+
+tagged! {
     #[derive(Ord, PartialOrd)]
     EventTarget {
         0 => Handler { handler: HandlerId },
         1 => Member { interface: InterfaceId, verb: VerbId },
         2 => VerbParameter { parameter: ParameterId },
+        3 => Space { action: SpaceAction },
     }
 }
 

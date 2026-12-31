@@ -78,7 +78,7 @@ pub(super) fn same_places(
 
 /// Compares two values without their labels. A new connection can number the
 /// same labels in another way.
-fn same(ours: &Datum, theirs: &Datum) -> bool {
+pub(super) fn same(ours: &Datum, theirs: &Datum) -> bool {
     let shape = match (&*ours.value, &*theirs.value) {
         (
             Value::Reference(Reference::Pattern {
