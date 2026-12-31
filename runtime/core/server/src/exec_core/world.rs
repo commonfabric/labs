@@ -449,6 +449,9 @@ pub(super) struct Projection {
     /// Whether a decoded row refers to another one.
     refers: bool,
     class_uses: ClassUses,
+    /// The same for the states of calls. The checks of a session take their
+    /// classes apart from those of the other rows.
+    state_uses: ClassUses,
     dirty: BTreeSet<StoredKey>,
     expiry: Option<i64>,
     pub expired: BTreeSet<RelationId>,
@@ -1418,7 +1421,8 @@ impl Worlds {
             + projection.classes.len() * 128
             + projection.states.len() * size_of::<(RowKey, calls::Classes)>()
             + projection.others.len() * 16
-            + projection.class_uses.bytes();
+            + projection.class_uses.bytes()
+            + projection.state_uses.bytes();
         projection.retained_bytes = projection.world.projection_bytes() + beside;
         let fits =
             |bytes| rows <= MAX_CACHED_PROJECTION_ROWS && bytes <= MAX_CACHED_PROJECTION_BYTES;
@@ -1680,9 +1684,11 @@ impl Worlds {
     pub(super) fn copies(&self) -> Vec<Vec<String>> {
         let rows = |entry: &Projection| {
             let classes: BTreeSet<_> = entry.classes.keys().filter(|&&id| id != 0).collect();
+            let mut checked = entry.row_classes();
+            checked.retain(|&id| id != 0);
             let mut rows = vec![format!(
-                "{:?} {:?} {classes:?}",
-                entry.references, entry.expired
+                "{:?} {:?} {classes:?} {checked:?} {:?}",
+                entry.references, entry.expired, entry.states
             )];
             for relation in &entry.activated {
                 let stored = entry
@@ -1824,7 +1830,13 @@ impl Worlds {
                 id: Id::from_bytes(id),
             };
             let was_visible = entry.references.remove(&id).is_some();
-            unused.extend(entry.class_uses.release(&id));
+            let state = calls::caller(plan, k.relation).is_some();
+            let uses = match state {
+                true => &mut entry.state_uses,
+                false => &mut entry.class_uses,
+            };
+            let released = uses.release(&id);
+            unused.extend(released.into_iter().map(|class| (state, class)));
             let prior = entry.world.rows.remove(&row_key);
             entry.world.partitions.remove(&row_key);
             let current = if self.touched.contains(&(k, id)) {
@@ -1928,13 +1940,14 @@ impl Worlds {
             // Both steps can replace the label of a field, so only their result
             // tells whether a class has lost its last use.
             for row in &changed {
+                let state = calls::caller(plan, row.relation).is_some();
                 for class in row_classes(&row.row) {
-                    unused.remove(&class);
+                    unused.remove(&(state, class));
                 }
             }
             rebuild = unused
                 .iter()
-                .any(|class| !policy.bindings.values().any(|bound| bound == class));
+                .any(|(_, class)| !policy.bindings.values().any(|bound| bound == class));
         }
         if rebuild {
             // The new copy has only the shared relations that the caller needs.
@@ -2256,7 +2269,12 @@ impl Projection {
         for row in &changed {
             self.existence.insert(row.row.labels.existence);
             if incremental {
-                self.class_uses.record(&row.row);
+                let state = calls::caller(plan, row.relation).is_some();
+                let uses = match state {
+                    true => &mut self.state_uses,
+                    false => &mut self.class_uses,
+                };
+                uses.record(&row.row);
             }
             if let Some(t) = row.row.expiry {
                 if t >= policy.time as i64 {
@@ -3235,6 +3253,134 @@ export const Links = pattern((s: PatternState<State>) => ({
                 );
                 policy.position.grants += 1;
             }
+        }
+        Ok(())
+    }
+
+    /// A call's state and another row can have the same class. The class leaves
+    /// the checks of the other rows together with the last of these.
+    #[test]
+    fn the_class_of_a_call_does_not_stay_with_the_other_rows() -> HostResult<()> {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {rooms:Default<{name:string}[],[]>; marks:Default<number,0>}
+const mark=handler<{by:number},State>(({by},s)=>{s.marks+=by;});
+export const Page=pattern((s:PatternState<State>)=>{
+ const marking=mark(s);
+ return {marking,rooms:s.rooms,pending:once(marking,{by:1}).pending};
+});"#;
+        let compiled = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), code.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(bundle),
+            ..
+        } = compiled
+        else {
+            panic!("{compiled:?}")
+        };
+        let source = commonfabric_core_ir::plan::decode_executable(&bundle.plan_bytes).unwrap();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let relation = |state: bool| {
+            let mut relations = source.relations.iter().filter(|(id, relation)| {
+                calls::caller(&source, **id).is_some() == state
+                    && relation
+                        .fields
+                        .values()
+                        .all(|field| field.default.is_none())
+            });
+            *relations.next().unwrap().0
+        };
+        let (calls, rooms) = (relation(true), relation(false));
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let by = |name: &str| client::supplied_label(name.into());
+        let interned = labels.intern_labels(&mut store, &[by("ana"), by("bo")])?;
+        let [ana, bo] = interned[..] else {
+            panic!("Missing class")
+        };
+        let instance = [7; 32];
+        let policy = BrowserPolicy {
+            instance,
+            position: labels.position(),
+            ..Default::default()
+        };
+        let row = |id: u8, relation: RelationId, version, class| {
+            let mut row = image::Row {
+                id: [id; 32],
+                owner: instance,
+                version,
+                ..Default::default()
+            };
+            row.labels.existence = class;
+            for (field, def) in &source.relations[&relation].fields {
+                let value = match &source.types[def.ty.ty.0 as usize] {
+                    _ if def.ty.optional => continue,
+                    TypeDef::Bytes => Stored::Bytes(instance.to_vec()),
+                    TypeDef::String => Stored::Text("hall".into()),
+                    _ => Stored::Int(1),
+                };
+                row.fields.insert(field.0, value);
+            }
+            row
+        };
+        let mut worlds = Worlds::default();
+        // The classes of the room and of the call, those that a session checks
+        // for the rooms, and how often the page loads its rows.
+        for (batch, (room, call, checked, loads)) in (1..).zip([
+            (ana, ana, vec![ana], 1),
+            (bo, ana, vec![bo], 1),
+            (bo, bo, vec![bo], 1),
+            (bo, bo, vec![bo], 0),
+        ]) {
+            let head = image::Positions {
+                batch,
+                ..Default::default()
+            };
+            let mut image = MemoryImage::new(head.clone());
+            for &id in source.relations.keys() {
+                let rows = match id {
+                    id if id == rooms => vec![row(1, rooms, batch as i64, room)],
+                    id if id == calls => vec![row(2, calls, batch as i64, call)],
+                    _ => vec![],
+                };
+                let columns = client::storage_columns(&source, id).unwrap();
+                let data = (image.accounting()).build_relation(key(&source, id), &columns, rows)?;
+                image.install_relation(data, &head, &[])?;
+            }
+            let read = |worlds: &mut Worlds| -> HostResult<_> {
+                LOADS.set(0);
+                let mut viewer = columns::Viewer::from(PrincipalId([9; 32]));
+                viewer.reader.instance = Some(instance);
+                let root = image.sequenced();
+                let guard = worlds.project(&plan, viewer, &policy, &labels, root, None)?;
+                let mut classes = guard.row_classes();
+                classes.retain(|&class| class != 0);
+                assert_eq!(guard.states.len(), 1);
+                drop(guard);
+                Ok((classes, worlds.copies(), LOADS.get()))
+            };
+            let (classes, kept, loaded) = read(&mut worlds)?;
+            let (_, fresh, _) = read(&mut Worlds::default())?;
+            assert_eq!(classes, checked, "{batch}");
+            assert_eq!(kept, fresh, "{batch}");
+            assert_eq!(loaded, loads, "{batch}");
+            let edited = [
+                (key(&source, rooms), [1; 32]),
+                (key(&source, calls), [2; 32]),
+            ];
+            worlds.mark_changed(edited.into_iter());
+            worlds.settle();
+            worlds.advance(0, batch + 1);
         }
         Ok(())
     }

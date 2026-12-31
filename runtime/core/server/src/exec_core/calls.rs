@@ -53,7 +53,7 @@ pub(super) fn any(plan: &ExecutablePlan) -> bool {
 }
 
 /// The label classes of a state that a reader of the call needs.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Classes {
     pub existence: u32,
     pub output: u32,
