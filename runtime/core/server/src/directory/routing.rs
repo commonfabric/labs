@@ -13109,6 +13109,8 @@ export default pattern((s: PatternState<State>)=>({save:save(s), [UI]: <main>{s.
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
+        // Reading a card's export keeps the subscription in the directory.
+        // A save closes the queue's connections instead (CLIENT-25).
         let source = |title: &str| {
             r#"
 import {pattern, handler, UI, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
@@ -13116,7 +13118,7 @@ type State = {title: Default<string, "Room">; cards: Default<{card: InstanceRef<
 const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
 export default pattern((s: PatternState<State>)=>({
     save:save(s),
-    [UI]: <main>TITLE {s.title}{s.cards.map(row=><p>{row.card}</p>)}</main>,
+    [UI]: <main>TITLE {s.title}{s.cards.map(row=><p>{row.card.title}{row.card}</p>)}</main>,
 }));
 "#
             .replace("TITLE", title)
