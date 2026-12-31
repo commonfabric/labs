@@ -1,7 +1,7 @@
 //! A part of a page that looks up the viewer's name or profile by itself.
 
 use super::{
-    instance_bindings::{address, instance, open_view, pattern},
+    instance_bindings::{address, instance, open_view, pattern, root_instance},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -1015,4 +1015,35 @@ async fn a_part_keeps_a_field_beside_the_instances_that_the_page_shows() {
     call(&mut owner, board, "add", 90, note).await;
     let (_, first) = Tab::open(&server, "with a note", board, &lock).await;
     assert_eq!(shown(&first), ["Ada", "Kept"]);
+}
+
+/// A browser that draws a part needs the columns of its session fields. The
+/// engine serves these pages, or the directory. The directory serves another
+/// instance that has a place for instances, and each page that shows the answer
+/// of a model.
+#[tokio::test]
+async fn a_tab_draws_a_part_with_a_session_field_on_each_page() {
+    const NOTES: &str = "{s.notes.map(({note})=><section>{note}</section>)}";
+    const ANSWER: &str = r#"<b>{generateText({prompt:""}).result ?? "no answer"}</b>"#;
+    for beside in [NOTES, "", ANSWER] {
+        let source = BOARD.replace(NOTES, beside);
+        let source = source.replace("{pattern,", "{pattern,generateText,");
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let modules = [("main.tsx", source.as_str())];
+        let (mut owner, lock, space) = save_first(&server, 1, 1, "main.tsx", &modules, true).await;
+        let root = root_instance(&mut owner, space, &lock, 2).await;
+        let other = instance(&mut owner, space, &lock, 3, &[]).await;
+        for (page, app) in [("the root", root), ("another instance", other)] {
+            let features = ["base", "presence", "parts"];
+            let (_, first) = Tab::open_as(&server, &features, page, app, &lock).await;
+            let missing = times(&first, "This page does not exist");
+            assert_eq!(
+                (shown(&first), missing),
+                (vec!["Kept"], 0),
+                "{page}: {source}"
+            );
+        }
+        server.stop().await;
+    }
 }
