@@ -308,6 +308,9 @@ impl Machine<'_, '_, '_> {
         {
             return Ok(Searched::Runs);
         }
+        // The first search of a list also pays for reading it.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.varies();
         self.operand(&array.label)?;
         let list = known
             .lists

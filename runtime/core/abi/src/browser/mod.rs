@@ -827,8 +827,10 @@ fn guest_write(bytes: &[u8]) -> Result<Writer> {
 
     fn label(read: &mut Reader) -> Result<Label> {
         let label: Label = decode_binary(read)?;
+        commonfabric_core_kernel::validate_clauses(&label.confidentiality)
+            .map_err(|_| Error::Encoding)?;
         for clause in &label.confidentiality {
-            if !matches!(clause.as_slice(), [Atom::Expires(_)])
+            if !matches!(clause.as_slice(), [Atom::Expires(_) | Atom::Caveat { .. }])
                 && (clause.is_empty()
                     || !clause
                         .iter()
@@ -848,6 +850,33 @@ fn guest_write(bytes: &[u8]) -> Result<Writer> {
     let mut out = Writer::success();
     out.byte(Guest::can_write(&observed, &destination, requires_integrity).into())?;
     Ok(out)
+}
+
+#[test]
+fn a_guest_write_checks_caveat_encoding_on_both_sides() {
+    use commonfabric_core_kernel::{Atom, Label, PROMPT_RISK};
+    let request = |source: &str, target: &str| {
+        let mut bytes = Writer::payload();
+        bytes.bytes(wire::HEADER).unwrap();
+        for kind in [source, target] {
+            let label = Label {
+                confidentiality: vec![vec![Atom::Caveat {
+                    kind: kind.into(),
+                    source: [42; 32],
+                }]],
+                ..Default::default()
+            };
+            evidence::encode(&mut bytes, &label).unwrap();
+        }
+        bytes.byte(0).unwrap();
+        guest_write(&bytes.finish())
+    };
+    assert!(request(PROMPT_RISK, PROMPT_RISK).is_ok());
+    assert!(matches!(request("", PROMPT_RISK), Err(Error::Encoding)));
+    assert!(matches!(
+        request(PROMPT_RISK, "short"),
+        Err(Error::Encoding)
+    ));
 }
 
 fn labels(bytes: &[u8]) -> Result<Vec<(u32, commonfabric_core_kernel::Label)>> {

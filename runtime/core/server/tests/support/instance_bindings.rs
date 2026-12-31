@@ -1973,6 +1973,147 @@ const copy = handler<void, State>((_, s) => { s.copies.push({text: s.title}); })
 export const Page = pattern((s: PatternState<State>) => ({copy: copy(s), [UI]: <p>{s.title}</p>}));
 "#;
 
+/// The reader distinguishes the person's own words from a delegate's.
+const BYLINE: &str = r#"
+import {pattern, principalOf, type PatternState, type Text} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{title:Text}>, {viewer}) => ({
+    credit: principalOf(s.title, "authored-by") === viewer ? "mine"
+        : principalOf(s.title, "authored-for") === viewer ? "delegate" : "other"
+}));
+"#;
+
+#[tokio::test]
+async fn a_bound_title_keeps_the_author_of_the_field_when_a_person_or_agent_links_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ada, target) = setup(&server).await;
+    commit(
+        &mut ada,
+        target,
+        20,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type AuthoredByCurrentUser} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:AuthoredByCurrentUser<string>}[], []>};
+const write = handler<{title:string}, State>(({title},s)=>{ s.items.push({title}); });
+const edit = handler<void, State>((_,s)=>{ for (const item of s.items) item.title = "new"; });
+export const Page = pattern((s:PatternState<State>)=>({items:s.items, write:write(s), edit:edit(s)}));
+"#;
+    let list = pattern(&mut ada, target, source, 1).await;
+    let app = instance(&mut ada, target, &list, 2, &[]).await;
+    send_text(&mut ada, app, "write", "first", 3).await;
+    let relation = list.relations.active["entry#Page.items"];
+    let view = (app, list.views.active["entry#Page.items"]);
+    let row = only_row(&server, &mut ada, target, view).await;
+    let field = || FieldSource {
+        instance: app.1,
+        relation,
+        row,
+        field: list.fields[&relation].active["title"],
+    };
+    let reader = pattern(&mut ada, target, BYLINE, 4).await;
+    let credit = reader.views.active["entry#Page.credit"];
+    let mut ben = server.connect(2).await;
+    let start = now() - 1000;
+    let grant = Delegation::issue(
+        &key(2),
+        key(4).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let (mut agent, _) = server.open(4, vec![grant.encode().unwrap()]).await;
+    for who in [&mut ben, &mut agent] {
+        assert_eq!(only_row(&server, who, target, view).await, row);
+    }
+    let linked = [
+        created(&link(&mut ben, target, &reader, field(), 5).await),
+        created(&link(&mut agent, target, &reader, field(), 6).await),
+    ];
+    for (n, who) in [(1, "mine"), (2, "other")] {
+        let mut tab = server.connect(n).await;
+        for id in linked {
+            assert_value(
+                &rows(&mut tab, (target.0, id), credit, None).await,
+                text(who),
+            );
+        }
+    }
+    invoke_unit(&mut ben, app, "edit", 7).await;
+    for id in linked {
+        assert_value(
+            &rows(&mut ben, (target.0, id), credit, None).await,
+            text("mine"),
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_literal_input_names_its_sender_even_when_its_class_names_someone_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ada, target) = setup(&server).await;
+    commit(
+        &mut ada,
+        target,
+        20,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    let source = BYLINE.replace("title:Text", "title:string");
+    let reader = pattern(&mut ada, target, &source, 1).await;
+    let credit = reader.views.active["entry#Page.credit"];
+    let input = reader.exports.active["input:entry#Page.title"];
+    server.stop().await;
+    let claimed = commonfabric_core_exec::client::supplied_label(did(&id(1)));
+    let class = intern(dir.path(), target.0, claimed);
+    let forged = || Value::Record([(1, text("words")), (2, Value::Int(class.into()))].into());
+    let server = Server::start(dir.path(), 99).await;
+    let mut ada = server.connect(1).await;
+    let mut ben = server.connect(2).await;
+    let app = instance(&mut ben, target, &reader, 2, &[("title", forged())]).await;
+    assert_value(&rows(&mut ada, app, credit, None).await, text("other"));
+    assert_value(&rows(&mut ben, app, credit, None).await, text("mine"));
+    bind_input(&mut ben, target, app.1, input, 3, forged()).await;
+    assert_value(&rows(&mut ben, app, credit, None).await, text("mine"));
+    let start = now() - 1000;
+    let scope = Scope {
+        reads: Some(vec![key(2).did().clone()]),
+        ..Scope::ALL
+    };
+    let grant = Delegation::issue(
+        &key(2),
+        key(4).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let (mut agent, _) = server
+        .scoped(
+            4,
+            vec![grant.encode().unwrap()],
+            Some(scope.encode().unwrap()),
+        )
+        .await;
+    let private = instance(&mut agent, target, &reader, 4, &[("title", forged())]).await;
+    assert_value(
+        &rows(&mut ben, private, credit, None).await,
+        text("delegate"),
+    );
+    let answer = open_view(&mut ada, subscription(private.0, private.1, credit)).await;
+    assert!(!gives(&answer, "other"));
+    server.stop().await;
+}
+
 /// A page of somebody else whose title is linked to a field of the first person's
 /// list. The second person is its guest.
 struct LinkedPage {
@@ -2698,10 +2839,9 @@ export const Page = pattern((s:PatternState<State>)=>{
     server.stop().await;
 }
 
-/// A handler can create a pattern in several places, but one event creates one
-/// instance.
+/// One event can create several instances of a pattern, also in a loop.
 #[tokio::test]
-async fn an_event_that_creates_two_instances_stores_nothing() {
+async fn an_event_creates_several_instances() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
@@ -2720,6 +2860,10 @@ const two = handler<void,State>((_,s)=>{
     s.shops.push({shop});
     const other:InstanceRef<Shown> = Shop({name:"third"});
     s.shops.push({shop:other});
+    for (const name of ["fourth","fifth"]) {
+        const next:InstanceRef<Shown> = Shop({name});
+        s.shops.push({shop:next});
+    }
 });
 export const Page = pattern((s:PatternState<State>)=>({
     one:one(s), two:two(s), names:s.shops.map(row=>({name:row.shop.name}))
@@ -2731,14 +2875,12 @@ export const Page = pattern((s:PatternState<State>)=>({
     let names = page.views.active["entry#Page.names"];
     let before = rows(&mut owner, app, names, None).await;
     assert_value(&before, text("first"));
-    let call = unit_event(&mut owner, app, "two", 4).await;
-    let reply = invoke(&mut owner, call).await;
-    let Outcome::Refused { reason } = &reply.outcomes[0].kind else {
-        panic!("{reply:?}")
-    };
-    let unsupported = ReasonClass::Unsupported(Unsupported::Instance);
-    assert_eq!(reason.class(), unsupported);
-    assert_eq!(ids(&rows(&mut owner, app, names, None).await), ids(&before));
+    invoke_unit(&mut owner, app, "two", 4).await;
+    let after = rows(&mut owner, app, names, None).await;
+    for name in ["first", "second", "third", "fourth", "fifth"] {
+        assert_value(&after, text(name));
+    }
+    assert_eq!(ids(&after).len(), 5);
     server.stop().await;
     let data = sharded_path(&dir.path().join("directory/data"), space.0);
     let database = rusqlite::Connection::open(data.join("space.sqlite")).unwrap();
@@ -2747,7 +2889,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         .query_row(query, [app.1.as_slice()], |row| row.get(0))
         .unwrap();
     // The instance of the page is not counted.
-    assert_eq!(made, 1);
+    assert_eq!(made, 5);
 }
 
 /// A main page with a text for everybody and two that only the first person may read, as

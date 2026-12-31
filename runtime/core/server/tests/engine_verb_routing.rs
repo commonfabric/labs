@@ -130,6 +130,10 @@ async fn expect_frame(
     let ServerMessage::Frame(frame) = message else {
         panic!("{message:?}")
     };
+    check_frame(frame, subscriptions, author)
+}
+
+fn check_frame(frame: FrameMessage, subscriptions: &[u32], author: Option<u8>) -> FrameMessage {
     assert_eq!(
         frame.outcomes.len(),
         usize::from(author.is_some()),
@@ -665,8 +669,24 @@ async fn an_optional_wish_distinguishes_a_missing_home_from_one_outside_the_sess
                 "{denied:?}"
             );
         } else {
-            send(&mut tab, &action).await;
-            expect_update(&mut tab, Some(id), "No topic").await;
+            // The first turn can still hold the Home. Send the same press
+            // again when the server says the Home can answer.
+            let start = std::time::Instant::now();
+            let frame = loop {
+                send(&mut tab, &action).await;
+                let ServerMessage::Frame(frame) = socket::receive(&mut tab).await else {
+                    panic!("Expected the outcome of the press")
+                };
+                let Outcome::Busy { retry_after_ms } = frame.outcomes[0].kind else {
+                    break check_frame(frame, &[1], Some(id));
+                };
+                assert_eq!(frame.outcomes.len(), 1);
+                assert_eq!(frame.outcomes[0].client_event_id, action.id);
+                assert!(frame.deltas.is_empty());
+                assert!(start.elapsed().as_secs() < 90, "Home stayed busy");
+                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+            };
+            assert!(contains(&frame.deltas[0].delta, "No topic"), "{frame:?}");
         }
     }
     stop.send(()).unwrap();
@@ -2402,14 +2422,14 @@ export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
 
 #[tokio::test]
 async fn a_refused_creation_leaves_no_rows_behind() {
-    // An event creates at most one instance, so the second creation refuses
-    // the first one with its rows.
+    // The handler fails after it has created two instances with rows.
     let source = notes_with_lines(
         r#"  s.marks.push({ mark: "early" });
   for (const text of ["one", "two"]) {
     const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text }] });
     s.topics.push({ name: "New", piece });
   }
+  throw new Error("No more notes.");
 "#,
     );
     let (dir, hash, lock) = seed_pattern(&source);

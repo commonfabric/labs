@@ -86,26 +86,25 @@ impl ExecSpaceCore {
 
     /// Installs missing sites before admitting a directory write. A new
     /// site over populated storage is published only after its final batch.
+    /// `writers` has a plan of each lineage that the event writes. The first
+    /// one of a lineage states its indexes.
     pub(crate) fn directory_text(
         store: &mut Store,
-        plan: Option<&ExecutablePlan>,
-        hash: PlanHash,
+        writers: &[(&ExecutablePlan, PlanHash)],
         checked: &mut Checked,
         overlay: &EventOverlay,
     ) -> binding::Result<DirectoryText> {
-        if overlay.upserts.is_empty() && overlay.deletes.is_empty() {
-            return Ok(DirectoryText::default());
-        }
-        let plan = plan.ok_or(Error::Format("Missing application plan"))?;
-        let lineage = plan.header.lineage;
-        if overlay.upserts.iter().any(|(k, _)| k.lineage != lineage)
-            || overlay.deletes.iter().any(|(k, _)| k.lineage != lineage)
-        {
-            return Err(Error::Format(
+        let written = overlay.upserts.iter().map(|(key, _)| key.lineage);
+        let written = written.chain(overlay.deletes.iter().map(|(key, _)| key.lineage));
+        let mut text = DirectoryText::default();
+        for lineage in written.collect::<BTreeSet<_>>() {
+            let writer = writers.iter().find(|(p, _)| p.header.lineage == lineage);
+            let &(plan, hash) = writer.ok_or(Error::Format(
                 "Application write outside the installed lineage",
-            ));
+            ))?;
+            text.extend(Self::ensure_directory_text(store, plan, hash, checked)?);
         }
-        Self::ensure_directory_text(store, plan, hash, checked)
+        Ok(text)
     }
 
     /// A pattern upgrade can add an index to a populated relation without
@@ -184,6 +183,12 @@ pub(crate) struct DirectoryText {
 }
 
 impl DirectoryText {
+    fn extend(&mut self, other: Self) {
+        self.sites.extend(other.sites);
+        self.roots.extend(other.roots);
+        self.retire.extend(other.retire);
+    }
+
     /// A refused second invocation can leave the setter as the only edit.
     pub(crate) fn include_setter(
         &mut self,
@@ -194,9 +199,10 @@ impl DirectoryText {
         edit: &EventOverlay,
     ) -> binding::Result<()> {
         if !plan.is_some_and(|p| self.sites.contains_key(&p.header.lineage)) {
-            let setter = ExecSpaceCore::directory_text(store, plan, hash, checked, edit)?;
-            self.sites.extend(setter.sites);
-            self.roots.extend(setter.roots);
+            let writer: Vec<_> = plan.map(|plan| (plan, hash)).into_iter().collect();
+            self.extend(ExecSpaceCore::directory_text(
+                store, &writer, checked, edit,
+            )?);
         }
         Ok(())
     }
@@ -1079,8 +1085,7 @@ pub(crate) mod tests {
         let mut store = Store::open(dir.path().join("db")).unwrap();
         let batch = ExecSpaceCore::directory_text(
             &mut store,
-            Some(&plan),
-            PlanHash([7; 32]),
+            &[(&plan, PlanHash([7; 32]))],
             &mut Checked::default(),
             &overlay,
         )
@@ -1183,8 +1188,7 @@ pub(crate) mod tests {
             Some(
                 ExecSpaceCore::directory_text(
                     &mut store,
-                    Some(&plan),
-                    successor,
+                    &[(&plan, successor)],
                     &mut Checked::default(),
                     &overlay,
                 )
@@ -1368,8 +1372,7 @@ pub(crate) mod tests {
         overlay.upserts.push((relation, row(5)));
         let batch = ExecSpaceCore::directory_text(
             &mut store,
-            Some(&plan),
-            hash,
+            &[(&plan, hash)],
             &mut Checked::default(),
             &overlay,
         )

@@ -178,7 +178,10 @@ pub(super) async fn receive(socket: &mut Socket) -> ServerMessage {
     let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
         panic!("Expected binary reply")
     };
-    ServerMessage::decode(&bytes).unwrap()
+    ServerMessage::decode(&bytes).unwrap_or_else(|error| {
+        let control = commonfabric_core_protocol::session::Control::decode(&bytes);
+        panic!("{error:?}: {control:?}")
+    })
 }
 
 #[allow(dead_code)]

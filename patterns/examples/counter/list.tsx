@@ -69,7 +69,8 @@ export default pattern((s: PatternState<State>) => {
                   entry.starred ? "Unstar" : "Star"
                 } ${entry.label}`}
                 aria-pressed={entry.starred}
-                data-pending-group={`row ${s.entries.indexOf(entry)}`}
+                data-pending-scope="item"
+                data-pending-group="star"
                 data-pending-pressed={entry.starred ? "false" : "true"}
                 data-pending-text={entry.starred ? "☆" : "★"}
                 onClick={() => toggle({ entry })}
@@ -78,7 +79,8 @@ export default pattern((s: PatternState<State>) => {
               </button>
               <span
                 aria-hidden="true"
-                data-pending-output={`row ${s.entries.indexOf(entry)}`}
+                data-pending-scope="item"
+                data-pending-output="star"
               >
                 {entry.starred ? "★" : "☆"}
               </span>
@@ -89,10 +91,20 @@ export default pattern((s: PatternState<State>) => {
                 ? <span>{entry.label}: not available</span>
                 : (
                   <>
-                    <span>{entry.label}: {entry.counter.value}</span>
+                    <span
+                      data-pending-scope="item"
+                      data-pending-output="value"
+                    >
+                      {`${entry.label}: ${entry.counter.value}`}
+                    </span>
                     <button
                       type="button"
                       aria-label={`Decrement ${entry.label}`}
+                      data-pending-scope="item"
+                      data-pending-group="value"
+                      data-pending-text={`${entry.label}: ${
+                        entry.counter.value - 1
+                      }`}
                       onClick={() => entry.counter.decrement({})}
                     >
                       −
@@ -100,6 +112,11 @@ export default pattern((s: PatternState<State>) => {
                     <button
                       type="button"
                       aria-label={`Increment ${entry.label}`}
+                      data-pending-scope="item"
+                      data-pending-group="value"
+                      data-pending-text={`${entry.label}: ${
+                        entry.counter.value + 1
+                      }`}
                       onClick={() => entry.counter.increment({})}
                     >
                       +

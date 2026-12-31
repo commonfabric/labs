@@ -182,6 +182,8 @@ struct Spaces {
     board_lock: PlanLock,
     view_lock: PlanLock,
     nonce: u8,
+    /// What a server that starts again has on record.
+    revoked: Vec<commonfabric_core_identity::Target>,
 }
 
 impl Spaces {
@@ -227,6 +229,7 @@ impl Spaces {
             board_lock,
             view_lock,
             nonce: 20,
+            revoked: vec![],
         };
         let receiver = spaces.receiver();
         let connected = spaces.verb("connect", [receiver]).await;
@@ -441,7 +444,8 @@ impl Spaces {
     async fn restart(&mut self, change: impl FnOnce(&Self)) {
         self.stop().await;
         change(self);
-        let server = Server::start(self.dir.path(), 99).await;
+        let (dir, revoked) = (self.dir.path(), self.revoked.clone());
+        let server = Server::revoked(dir, 99, Default::default(), revoked).await;
         self.owner = server.connect(1).await;
         self.tab = server.connect(2).await;
         self.server = Some(server);
@@ -2621,28 +2625,52 @@ export const View = pattern((s:PatternState<State>)=>({
     spaces.stop().await;
 }
 
-/// The grant ends with the session, and the server does not store it.
+/// The session of the agent ends with the server. Its limits hold for the call,
+/// and nothing else that the person may do.
 #[tokio::test]
-async fn a_waiting_call_by_an_agent_is_refused_after_a_restart() {
-    let mut spaces = Spaces::new(VIEW).await;
-    let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
-    spaces.restart(broken).await;
-    let everything = || scope(&[10, 11], Covered::All, Ceiling::Writer);
-    spaces.tab = agent(&spaces, everything()).await;
-    let event = spaces.exported("addOne", []);
-    send(&mut spaces, &event).await;
-    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
-    let repaired = |s: &Spaces| repair(&s.database(s.board));
-    spaces.restart(repaired).await;
-    let mut agent = agent(&spaces, everything()).await;
-    let called = reply(&mut agent, event).await;
-    assert_eq!(
-        refused(&called),
-        Some(ReasonClass::Unavailable),
-        "{called:?}"
-    );
-    spaces.count(0.0).await;
-    spaces.stop().await;
+async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
+    let both = || scope(&[10, 11], Covered::All, Ceiling::Writer);
+    let view = scope(&[11], Covered::All, Ceiling::Writer);
+    for (scope, revoked, refusal) in [
+        (both(), false, None),
+        (view, false, Some(ReasonClass::NotFound)),
+        (both(), true, Some(ReasonClass::ENDED)),
+    ] {
+        let mut spaces = Spaces::new(VIEW).await;
+        // Create the queue, then hold the agent's call behind its first entry.
+        assert_eq!(refused(&spaces.verb("addOne", []).await), None);
+        spaces.restart(|s| stuck(s, 2, s.board.0, 1)).await;
+        spaces.tab = agent(&spaces, scope.clone()).await;
+        let event = spaces.exported("addOne", []);
+        send(&mut spaces, &event).await;
+        assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+        if revoked {
+            let agent = key(4).did().clone();
+            spaces.revoked = vec![commonfabric_core_identity::Target::Delegate(agent)];
+        }
+        spaces
+            .restart(|s| {
+                let remove = "DELETE FROM outgoing_calls WHERE record=x''";
+                assert_eq!(s.database(s.view).execute(remove, []).unwrap(), 1);
+            })
+            .await;
+        // The person's own session asks where the agent has none any more.
+        if !revoked {
+            spaces.tab = agent(&spaces, scope.clone()).await;
+        }
+        let called = reply(&mut spaces.tab, event).await;
+        let mut class = refused(&called);
+        // A reply from the log states `policy` for this class, see
+        // `ReasonClass::recorded`.
+        if revoked && class == Some(ReasonClass::Policy) {
+            class = Some(ReasonClass::ENDED);
+        }
+        assert_eq!(class, refusal, "{scope:?} {called:?}");
+        spaces
+            .count(if refusal.is_none() { 2.0 } else { 1.0 })
+            .await;
+        spaces.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -2727,8 +2755,15 @@ async fn settled(spaces: &mut Spaces, event: &EventMessage) -> SettledState {
         client_event_id: event.client_event_id.as_slice().try_into().unwrap(),
     };
     let query = query.encode().unwrap();
-    Settled::decode(&exchange(&mut spaces.tab, query).await)
-        .unwrap()
+    let response = exchange(&mut spaces.tab, query).await;
+    Settled::decode(&response)
+        .unwrap_or_else(|| {
+            panic!(
+                "event {} returned {:?}",
+                event.client_event_id[0],
+                ServerMessage::decode(&response)
+            )
+        })
         .state
 }
 

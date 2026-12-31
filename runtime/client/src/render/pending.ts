@@ -24,6 +24,7 @@ interface Preview extends Capture {
 
 // An output cannot inherit a component's clearance or control behavior.
 const containers = new Set([
+  "cf-screen",
   "main",
   "div",
   "section",
@@ -206,11 +207,12 @@ export class PendingDisplays {
     while (node && node !== this.#root) {
       if (node.nodeType !== 1) return false;
       const parent = node as DomElement;
+      const role = parent.getAttribute("role");
       if (
         !containers.has(parent.localName) ||
         parent.getAttribute("data-ui-pattern") !== null ||
         parent.getAttribute("data-ui-event-integrity") !== null ||
-        parent.getAttribute("role") !== null
+        (role !== null && role !== "group")
       ) return false;
       node = node.parentNode;
     }
