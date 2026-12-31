@@ -1182,10 +1182,10 @@ revoke it at the profile's home on every server that has one. Release
 statements that the delegate signed before the revocation stay valid.
 
 The command signs no link if the home space does not exist. If the home
-space refuses to record the link, the command removes the file. The server
-does not say why it refuses for policy. For a link that expires, the message
-then states the link's lifetime and the server setting that limits it, as one
-possible reason. If the command ends without an answer, for example because
+space refuses to record the link, the command removes the file. If the link
+would last too long, the server returns `budget` and the maximum lifetime for
+that kind of delegation in milliseconds. Set `--expires` to an earlier time.
+If the command ends without an answer, for example because
 the connection closed, the file stays. It can still authorize a session, so
 treat it as an active delegation.
 

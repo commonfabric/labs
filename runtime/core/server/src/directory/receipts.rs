@@ -912,10 +912,22 @@ impl Live {
                     if link.issuer.digest() != actor.0 || link.verify(time as u64).is_err() {
                         return Err(invalid.into());
                     }
-                    // The lifetime has no reason of its own yet (change 1.1b in
-                    // docs/plans/runtime-layers/01-reasons.md).
-                    if !peer.verified.accepts(&link) {
-                        return Err(ReasonClass::Policy.into());
+                    if let Some(value) = peer.verified.delegation_limit(&link)? {
+                        // The log keeps the class. A rollback reader may not
+                        // know the name of this bound, so only the reply names it.
+                        let mut receipt = self.core.refuse(
+                            actor,
+                            SpaceVerbId::RecordDelegation,
+                            ReasonClass::Budget,
+                            time,
+                        )?;
+                        if let call::Disposition::Refused { reason } = &mut receipt.disposition {
+                            *reason = call::Reason::detailed(call::Detail::Limit {
+                                limit: call::Limit::DelegationLifetimeMs,
+                                value,
+                            });
+                        }
+                        return Ok(receipt);
                     }
                     if self.core.store().delegation_recorded(actor, link.id)? {
                         return Err(ReasonClass::Guard.into());
