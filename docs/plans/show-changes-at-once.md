@@ -174,12 +174,13 @@ server has to do these things:
 The server keeps its projection for checking the next change. It considers
 holds for views that a predicted handler changes, including counts and lists
 outside the control's template. Unrelated lists keep their windows and
-delta resume. A view with a checked address, a reviewed control, an embedded
-pattern or an editor of shared text stays with the server for now. A tab keeps
-sending its selections for a collection even when its complete rows replace a
-window. Where the browser cannot identify all the controls needed for a later
-change of hold, the views that read these controls keep their finished windows.
-If no view reads them, every view does.
+delta resume. A view with a checked address, a reviewed control or an editor of
+shared text stays with the server for now. So does a view with an embedded
+pattern, unless the page gives this pattern handlers that the browser can
+predict, and nothing else. A tab keeps sending its selections for a collection
+even when its complete rows replace a window. Where the browser cannot identify
+all the controls needed for a later change of hold, the views that read these
+controls keep their finished windows. If no view reads them, every view does.
 
 A reconnect tells the server the position of the page. That position
 cannot tell it whether an earlier frame replaced rows with a window.
