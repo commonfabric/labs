@@ -1356,7 +1356,7 @@ impl Live {
                     ..Answer::unchanged(Disposition::Undisclosed)
                 }));
             }
-            let session = maker.as_deref().filter(|_| delivery.call.limited);
+            let session = delivery.session(maker.as_ref());
             return self
                 .answer((delivery.principal(), session), &target, outcome)
                 .map(Some);
