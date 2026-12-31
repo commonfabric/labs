@@ -1549,9 +1549,10 @@ send `null` yet.
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
 An action of another pattern in the same space runs in the tab that calls it. If
-a button calls `s.board.finish()` and `finish` writes a `PerSession` field of
-the board, the board shows the new value in that tab, and every other tab keeps
-its own. A call into another space, or without a tab, such as one from a rule or
+a button calls `s.board.finish()` and `finish` changes a `PerSession` field or
+list of the board, the board has the new value in that tab, and every other tab
+keeps its own. This also holds for several calls in one handler and for a call
+that `finish` makes itself. A call into another space, or without a tab, such as one from a rule or
 from `cf call`, reads the default and leaves no value.
 
 `PerUser` and `PerSession` do not make a value private. A value keeps the

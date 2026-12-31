@@ -1174,7 +1174,7 @@ mod visibility_tests {
     fn a_returned_session_value_names_its_rows_and_hides_no_other_row() {
         let (chosen, stored) = ([5; 32], [6; 32]);
         // The result of a called instance names it before the plan.
-        for (tag, names) in [(4, &[[3; 32]][..]), (5, &[[2; 32], [3; 32]])] {
+        for (tag, names) in [(4, &[[3; 32]][..]), (6, &[[2; 32], [3; 32]])] {
             // One value without a label or a reference table, for one event.
             let mut result = 1u32.to_le_bytes().to_vec();
             result.push(8);

@@ -1940,6 +1940,8 @@ impl BrowserBindings {
         let refusal = match staged {
             Ok(Ok(all)) => {
                 left = all;
+                // The results begin with the one of the event's own instance.
+                left.sort_by_key(|left| left.instance != policy.instance);
                 None
             }
             Ok(Err(refusal)) => Some(refusal),

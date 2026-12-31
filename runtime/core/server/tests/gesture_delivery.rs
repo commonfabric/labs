@@ -17,6 +17,8 @@ mod socket;
 mod asking;
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "gesture_delivery/called_lists.rs"]
+mod called_lists;
 #[path = "support/collection_reads.rs"]
 mod collection_reads;
 #[path = "support/gesture.rs"]

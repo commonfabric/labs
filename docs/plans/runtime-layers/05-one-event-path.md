@@ -11,9 +11,6 @@ statements 3, 8 and 12 and check 3 of the guide.
 
 - Writing one's own `PerUser` value needs only the role `reader`. If it needs
   `writer`, one line of `needed_role` changes.
-- A pattern that is called, and that the tab does not show, starts with the
-  defaults of its `PerSession` values. If the call should fail instead, change
-  4b refuses it.
 - A person who can only read does not start a run or a request that costs the
   creator money, until plan 6 has a limit for each person. If they may, the
   sentence about requests in change 1 goes.
@@ -47,7 +44,7 @@ rules and the commit.
 | Evidence, effects, new instances | no | yes | yes |
 | Paired edits, branches, a system verb | no | yes | no |
 | Calls to instances of the space, also with writes and from a called handler | yes | yes, not on a branch, from a response or to an instance that the event creates | "unsupported" |
-| A called handler that uses a `PerSession` value | "Unbound provider session" | `unsupported` | "unsupported" |
+| A called handler that uses a `PerSession` value | yes | yes | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
 | A row made by an unsettled event (`dependencies`) | yes | a press on a page outside a branch, excluding control refreshes | not needed |
@@ -109,10 +106,10 @@ enum RowOwner { Instance, Author }
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
 present choice until 7, so each change leaves `main` working. 1, 4c, 4e and 6 need
-nothing, 4d needs a ruling in `commonfabric/specs`, 4b needs 2, 7 needs 2, 4b and
-6, 11 comes directly after 7 if its trial succeeds, 8 and 9 follow in order, and
-10 comes at the end, because no person notices it. Open pull requests that come
-first: labs#10959 before 2, labs#11056 before 8.
+nothing, 4d needs a ruling in `commonfabric/specs`, 7 needs 2 and 6, 11 comes
+directly after 7 if its trial succeeds, 8 and 9 follow in order, and 10 comes at
+the end, because no person notices it. Open pull requests that come first:
+labs#10959 before 2, labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
@@ -182,21 +179,6 @@ Remove `AdmitsSender` from the handlers of `m1-tracker`, and from `hide` and
 **2. Compare the implementations.** (+500) A test-only setting forces the
 directory. `event_paths.rs` sends one case for each row of the first table
 through both, and compares rows, receipt and frames. 4 repairs what fails.
-
-**4b. Calls and values of the tab.** (+150/-50) A verb that a handler calls in
-the same space reads and writes the `PerSession` values of the calling tab, and
-`SessionResult` names the instance of each value. A caller without a tab gets the
-defaults, and the changed values end with the event. The server refuses a call as
-unavailable if the tab holds a value that the verb reads and that did not arrive.
-Three parts are left. `SessionResult` gets the rows of `PerSession` lists, which
-it lacks today. The values reach every receiver of an event with several calls,
-which 4a allows. The rule in `exec/src/across/page.rs` that lets a handler clear a
-draft together with its call changes with 4a too: it depends on the refusal of a
-call that a called verb makes. *A person notices, and a test shows:* a button on a
-page empties the unsent list of an instance that the page embeds, in this tab and
-in no other. The branch `claude/child-session-state-66b773` keeps the `PerSession`
-state of a sub-pattern, and sends the values of the page along when a button of
-the sub-pattern calls a handler of the page around it, in one instance.
 
 **4c. Calls on a branch.** (+250/-100) A merge sends the events of the branch
 again. `merge_branch_event` lends only the store to each of them, and a call needs
@@ -294,9 +276,6 @@ another instance.
 - Only 10 changes stored data: one record for each front page, which includes
   every home. An older server cannot open the space afterwards. Rehearse on a
   copy of a home (`docs/development/space-clone-rehearsal.md`).
-- 4b changes `SessionResult`. The named feature `called-values` keeps the new
-  form from a tab that was open before. Such a tab works on, and needs a reload
-  to see tab values that a called pattern changed.
 
 ## Cost
 

@@ -1,0 +1,158 @@
+//! What the verbs of other instances read and leave in the tab of the person who
+//! pressed a button (CLIENT-53, CLIENT-54).
+
+use super::*;
+
+/// The note and the poll each have lines in the tab. `TAKE` is the body of a verb
+/// that both offer, and `SEND` the one of the page's handler, which gets the
+/// `item` beside the button.
+const PAGE: &str = r#"
+import { type Default, handler, type InstanceRef, type Members, pattern, type PatternState, type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
+interface Line { text: string }
+interface Pin {
+  sent: Default<number, 0>;
+  mark: PerSession<Default<string, "none">>;
+  lines: PerSession<Default<Line[], []>>;
+}
+interface Card { title: string; take: Verb<void> }
+const write = handler<void, Pin>((_, s) => { s.lines.push({ text: "draft" }); });
+const take = handler<void, Pin>((_, s) => { TAKE });
+export const Note = pattern((s: PatternState<Pin>) => ({
+  title: "Note", take: take(s),
+  [UI]: <div><b>{s.sent}</b><i>{s.lines.length}</i><code>{s.mark}</code><button onClick={write(s)}>Write</button></div>,
+}));
+export const Poll = pattern((s: PatternState<Pin>) => ({
+  title: "Poll", take: take(s),
+  [UI]: <div><b>{s.sent}</b><i>{s.lines.length}</i><code>{s.mark}</code><button onClick={write(s)}>Write</button></div>,
+}));
+const Adapter = pattern((s: PatternState<{ item: InstanceRef<Card> }>) => ({ [UI]: <div>{s.item}</div> }));
+export const Gallery = pattern((_: PatternState<{}>) => {
+  const note = Note({});
+  const poll = Poll({});
+  return { [UI]: <div><Adapter item={note} /><Adapter item={poll} /></div> };
+});
+interface Reader {
+  items: Members<Card>;
+  cards: Default<{ name: string }[], []>;
+  mine: PerSession<Default<Line[], []>>;
+}
+const send = handler<{ item: InstanceRef<Card> }, Reader>(({ item }, s) => { SEND });
+export default pattern((s: PatternState<Reader>) => {
+  const sent = send(s);
+  return { [UI]: <main>
+    {s.items.map((item) => <div>{item}<button onClick={() => sent({ item })}>{item.title}</button></div>)}
+    <em>{s.mine.length}</em>
+  </main> };
+});"#;
+
+/// Counts the lines and removes them.
+const EMPTY: &str =
+    "s.sent = s.sent + s.lines.length; for (const line of s.lines) s.lines.remove(line);";
+
+/// Two tabs of a person and one of another. The first engine serves the page.
+/// `instance_bindings` has the same for the directory.
+async fn page(take: &str, send: &str) -> Harness {
+    let page = PAGE.replace("TAKE", take).replace("SEND", send);
+    Harness::members(compile(&page), &[1, 2, 1], None).await
+}
+
+#[track_caller]
+fn committed(answer: &Delivery) {
+    let outcome = &answer.outcome;
+    assert!(
+        matches!(outcome, Some(Outcome::Committed { .. })),
+        "{outcome:?}"
+    );
+}
+
+/// What a tab shows of the note and the poll: what they stored, how many lines
+/// they have in the tab, and their mark.
+fn shown(app: &Harness, tab: usize) -> [[String; 3]; 2] {
+    let [sent, lines, marks] = ["b", "i", "code"].map(|tag| texts(app.view(tab), tag));
+    [0, 1].map(|n| [&sent, &lines, &marks].map(|all| all[n].clone()))
+}
+
+/// Adds a line to the note or the poll.
+async fn write(app: &mut Harness, tab: usize, member: usize) {
+    app.fire(tab, click("Write").nth(member)).await;
+}
+
+/// The page's button empties the unsent list of an instance that the page
+/// embeds, in this tab and in no other.
+#[tokio::test]
+async fn a_button_of_the_page_empties_a_list_of_the_member() {
+    let mut app = page(EMPTY, "item.take();").await;
+    for (tab, member) in [(0, 0), (0, 0), (0, 1), (2, 0)] {
+        write(&mut app, tab, member).await;
+    }
+    committed(&app.fire(0, click("Note")).await);
+    assert_eq!(shown(&app, 0), [["2", "0", "none"], ["0", "1", "none"]]);
+    assert_eq!(shown(&app, 2), [["2", "1", "none"], ["0", "0", "none"]]);
+    assert_eq!(shown(&app, 1), [["2", "0", "none"], ["0", "0", "none"]]);
+
+    // The server keeps no line that the tab no longer has.
+    committed(&app.fire(0, click("Note")).await);
+    assert_eq!(shown(&app, 0)[0], ["2", "0", "none"]);
+    committed(&app.fire(2, click("Note")).await);
+    assert_eq!(shown(&app, 2)[0], ["3", "0", "none"]);
+    app.shutdown().await;
+}
+
+/// A later call of an event reads what an earlier one left, and the tab gets the
+/// rows that the calls added.
+#[tokio::test]
+async fn each_call_of_an_event_reads_what_the_last_one_left() {
+    let take = "s.sent = s.sent * 10 + s.lines.length; \
+                for (const line of s.lines) s.lines.remove(line); \
+                s.lines.push({ text: \"again\" }); s.mark = s.mark + \"+\";";
+    let send = "item.take(); s.mine.push({ text: \"sent\" }); item.take();";
+    let mut app = page(take, send).await;
+    for member in [0, 0, 0, 1] {
+        write(&mut app, 0, member).await;
+    }
+    committed(&app.fire(0, click("Note")).await);
+    assert_eq!(shown(&app, 0), [["31", "1", "none++"], ["0", "1", "none"]]);
+    assert_eq!(app.view(0).one("em").text, "1");
+    assert_eq!(shown(&app, 2), [["31", "0", "none"], ["0", "0", "none"]]);
+    assert_eq!(app.view(2).one("em").text, "0");
+
+    // The next event carries the rows that the calls added.
+    write(&mut app, 0, 0).await;
+    committed(&app.fire(0, click("Note")).await);
+    assert_eq!(shown(&app, 0)[0], ["3121", "1", "none++++"]);
+    app.shutdown().await;
+}
+
+/// The page continues on another session with the lines that the calls left.
+#[tokio::test]
+async fn a_called_list_survives_a_new_connection() {
+    let take = "s.sent = s.sent * 10 + s.lines.length; s.lines.push({ text: \"again\" });";
+    let mut app = page(take, "item.take();").await;
+    write(&mut app, 0, 0).await;
+    committed(&app.fire(0, click("Note")).await);
+    assert_eq!(shown(&app, 0)[0], ["1", "2", "none"]);
+    app.reconnect(0).await;
+    committed(&app.fire(0, click("Note")).await);
+    assert_eq!(shown(&app, 0)[0], ["12", "3", "none"]);
+    app.shutdown().await;
+}
+
+/// An earlier browser states no list of a called instance. A verb that reads one
+/// is refused, and does not take the list for empty.
+#[tokio::test]
+async fn an_earlier_browser_cannot_lose_a_list_of_the_member() {
+    let mut app = page(EMPTY, "item.take();").await;
+    app.reconnect_earlier(0).await;
+    write(&mut app, 0, 0).await;
+    let refused = app.fire(0, click("Note")).await.outcome;
+    assert!(
+        matches!(&refused, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
+            if reason.class() == ReasonClass::Unavailable),
+        "{refused:?}"
+    );
+    assert_eq!(shown(&app, 0)[0], ["0", "1", "none"]);
+    app.reconnect(0).await;
+    committed(&app.fire(0, click("Note")).await);
+    assert_eq!(shown(&app, 0)[0], ["1", "0", "none"]);
+    app.shutdown().await;
+}

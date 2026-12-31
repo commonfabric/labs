@@ -190,9 +190,13 @@ canonical envelopes.
   whose value the browser holds and may not send (CLIENT-53). If the event
   carries lists of the tab, a list of them follows: each is a u32 relation and a
   list of its rows in order, which can be empty, and each row is its 32-byte
-  identifier and a list of u32 field numbers and values. An expected refusal
-  succeeds with a Refused, a Threw, or an Outdated command and no outbound
-  event.
+  identifier and a list of u32 field numbers and values. If the event names
+  lists of called instances, a list with one item for each of these instances
+  follows, and the list before it can then be empty. An item has the 32-byte
+  identity of the instance and a list of its lists: the u32 relation, a byte
+  that is 1 if the rows follow, and the rows. The byte is 0 if the browser may
+  not send the rows or they do not fit. An expected refusal succeeds with a
+  Refused, a Threw, or an Outdated command and no outbound event.
 - `submit` with a u64 of `0xfffffffffffffffd` in place of the time, followed by
   a list of instance references, asks where the painted templates belong. The
   reply is a list with one optional entry for each: the u32 subscription, the
@@ -402,20 +406,20 @@ transport carries unchanged.
   byte that is 1 if a list of lists follows and 0 otherwise. The lists have
   ascending relations. Each is a u32 relation, a label blob that says who may
   know its rows, a byte that is 1 if the tab may not learn the changes and 0
-  otherwise, and its steps in order. A list with flag 1 has zero steps. A step is
-  a byte and the 32-byte identifier of a row. After 0, which removes the row,
+  otherwise, and its steps in order. A list with flag 1 has zero steps. A step
+  is a byte and the 32-byte identifier of a row. After 0, which removes the row,
   nothing follows. After 1 the row stays in its place. After 2 it is new and the
-  last one, and the 32-byte site and the u64 number of its creation follow, as in
-  a receipt. After 3 it goes behind the row whose identifier follows. Then 1, 2
-  and 3 have a strictly ascending list of u32 field numbers. Each number is
+  last one, and the 32-byte site and the u64 number of its creation follow, as
+  in a receipt. After 3 it goes behind the row whose identifier follows. Then 1,
+  2 and 3 have a strictly ascending list of u32 field numbers. Each number is
   followed by a byte that is 0 if the tab may not learn the value, or 1 followed
   by the field state and value, label blobs and row references of tag 4. The
   relation and field numbers do not repeat here. In both tags the references
-  ascend strictly by row identifier. After the optional lists comes a list of the
-  fields whose values the tab keeps, each a u32 relation and a u32 field. Both
-  this list and the fields of tag 4 ascend strictly by relation and field. The
-  server sends tag 5 only to a session that names `tab-list-changes`. A tag 5
-  blob always begins with the event identifier and plan hash.
+  ascend strictly by row identifier. After the optional lists comes a list of
+  the fields whose values the tab keeps, each a u32 relation and a u32 field.
+  Both this list and the fields of tag 4 ascend strictly by relation and field.
+  The server sends tag 5 only to a session that names `tab-list-changes`. A tag
+  5 blob always begins with the event identifier and plan hash.
 - Tag 6 carries what the event left for an instance whose verb a handler of the
   event called (CLIENT-54): a blob with the 32-byte identity of the instance, a
   byte 4 or 5, and the blob that this tag has. The server sends tag 6 only to a

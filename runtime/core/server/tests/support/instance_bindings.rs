@@ -10053,6 +10053,118 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     server.stop().await;
 }
 
+/// CLIENT-53 and CLIENT-54: one press calls the note and the poll, and the note
+/// calls the poll again. Each call reads what the earlier ones left in the tab,
+/// and only this tab gets what they wrote.
+#[tokio::test]
+async fn the_calls_of_a_press_share_the_values_of_the_tab() {
+    // The first engine serves one page. The directory serves the other, because
+    // it asks a model.
+    let model = r#"<h1>{generateText({prompt:""}).result??"idle"}</h1>"#;
+    tokio::join!(calls_of_a_press(""), calls_of_a_press(model));
+}
+
+async fn calls_of_a_press(model: &str) {
+    use super::gesture::{Harness, click};
+    let poll = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type State={sent:Default<number,0>;mark:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
+const write=handler<void,State>((_,s)=>{s.lines.push({text:"draft"});});
+const take=handler<void,State>((_,s)=>{s.sent=s.sent*10+s.lines.length;for(const line of s.lines)s.lines.remove(line);s.lines.push({text:"again"});});
+const count=handler<void,State>((_,s)=>{s.sent=s.lines.length;});
+const flag=handler<void,State>((_,s)=>{s.mark=s.mark+" flagged";});
+const empty=handler<void,State>((_,s)=>{s.sent=0;for(const line of s.lines)s.lines.remove(line);});
+export const Page=pattern((s:PatternState<State>)=>({
+    take:take(s), empty:empty(s), count:count(s), flag:flag(s),
+    [UI]:<p><b>{s.sent}</b><i>{s.mark}</i><button onClick={write(s)}>Poll line</button></p>
+}));
+"#;
+    let note = r#"
+import {handler,type InstanceRef,pattern,type Default,type PatternState,type PerSession,UI,type Verb} from "@commonfabric/pattern-language";
+type State={poll:InstanceRef<{take:Verb<void>}>;sent:Default<number,0>;mark:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
+const write=handler<void,State>((_,s)=>{s.lines.push({text:"draft"});});
+const pass=handler<void,State>((_,s)=>{s.sent=s.lines.length;for(const line of s.lines)s.lines.remove(line);s.mark="passed";s.poll.take();});
+export const Page=pattern((s:PatternState<State>)=>({
+    pass:pass(s),
+    [UI]:<p><strong>{s.sent}</strong><code>{s.mark}</code><button onClick={write(s)}>Note line</button></p>
+}));
+"#;
+    let page = r#"
+import {type Default,generateText,handler,type InstanceRef,pattern,type PatternState,type PerSession,UI,type Verb} from "@commonfabric/pattern-language";
+type State={note:InstanceRef<{pass:Verb<void>}>;poll:InstanceRef<{take:Verb<void>;empty:Verb<void>;count:Verb<void>;flag:Verb<void>}>;mine:PerSession<Default<{text:string}[],[]>>};
+const send=handler<void,State>((_,s)=>{s.poll.take();s.note.pass();s.mine.push({text:"sent"});});
+export const Page=pattern((s:PatternState<State>)=>({
+    send:send(s),
+    [UI]:<main>{s.note}{s.poll}<h3>{s.mine.length}</h3><button onClick={send(s)}>Send</button>
+    <button onClick={()=>s.poll.empty()}>Empty</button>
+    <button onClick={()=>s.poll.count()}>Count</button><button onClick={()=>s.poll.flag()}>Flag</button>MODEL</main>
+}));
+"#;
+    let page = &page.replace("MODEL", model);
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, poll, 1).await;
+    let poll = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, note, 3).await;
+    let named = [("poll", Value::Ref(poll.1))];
+    let note = instance(&mut owner, space, &lock, 4, &named).await;
+    let lock = pattern(&mut owner, space, page, 5).await;
+    let named = [("note", Value::Ref(note.1)), ("poll", Value::Ref(poll.1))];
+    let page = instance(&mut owner, space, &lock, 6, &named).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut app = Harness::visit(server.addr, &[(page, view, 1), (page, view, 1)]).await;
+    let show = |app: &Harness, tab: usize| {
+        let view = app.view(tab);
+        ["strong", "code", "b", "h3"].map(|tag| view.one(tag).text.clone())
+    };
+    async fn press(app: &mut Harness, tab: usize, name: &str) {
+        let pressed = app.fire(tab, click(name)).await.outcome;
+        let committed = matches!(pressed, Some(Outcome::Committed { .. }));
+        assert!(committed, "{name}: {pressed:?}");
+    }
+    app.fire(0, click("Note line")).await;
+    for tab in [0, 0, 0, 1] {
+        app.fire(tab, click("Poll line")).await;
+    }
+    press(&mut app, 0, "Send").await;
+    assert_eq!(show(&app, 0), ["1", "passed", "31", "1"]);
+    app.wait(1, |view| view.one("b").text == "31").await;
+    assert_eq!(show(&app, 1), ["1", "none", "31", "0"]);
+
+    // The rows that a called verb added come with the next press, and on a new
+    // session of the tab as well.
+    app.reconnect_at(0, page, view).await;
+    app.fire(0, click("Poll line")).await;
+    press(&mut app, 0, "Send").await;
+    assert_eq!(show(&app, 0), ["0", "passed", "3121", "2"]);
+
+    // The button empties the list of the poll in this tab and in no other.
+    press(&mut app, 0, "Empty").await;
+    for (tab, lines) in [(0, "0"), (1, "1")] {
+        press(&mut app, tab, "Count").await;
+        assert_eq!(app.view(tab).one("b").text, lines);
+    }
+
+    // Nothing that a space stores changes here.
+    for marks in ["none flagged", "none flagged flagged"] {
+        press(&mut app, 0, "Flag").await;
+        assert_eq!(app.view(0).one("i").text, marks);
+    }
+    press(&mut app, 1, "Count").await;
+    assert_eq!(app.view(1).one("i").text, "none");
+
+    // A program has no tab. Its calls start with empty lists and share them, and
+    // no tab gets what they leave.
+    invoke_unit(&mut owner, page, "send", 7).await;
+    for tab in 0..2 {
+        app.wait(tab, |view| view.one("b").text == "101").await;
+    }
+    for (tab, lines) in [(0, "0"), (1, "1")] {
+        press(&mut app, tab, "Count").await;
+        assert_eq!(app.view(tab).one("b").text, lines);
+    }
+    server.stop().await;
+}
+
 // Handlers create notes from the page's own bundle. The page imports their plan
 // as a library, and each note also runs it as an instance.
 const NOTES: &str = r#"

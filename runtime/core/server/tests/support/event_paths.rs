@@ -6,7 +6,7 @@ use commonfabric_core_abi::collaborative::{
     self, Action, Delivery, Editor, Request, Submission, Update,
 };
 use commonfabric_core_ir::collaborative::Change;
-use commonfabric_core_server::{directory::CreationPolicy, protocol::Unsupported};
+use commonfabric_core_server::directory::CreationPolicy;
 use commonfabric_core_store::{binding::Row, schema::RelationKey};
 use futures_util::StreamExt;
 use std::{
@@ -670,7 +670,7 @@ async fn a_button_calls_an_instance_and_writes_a_row() {
 }
 
 #[tokio::test]
-async fn a_called_member_needs_a_value_of_its_tab() {
+async fn a_called_member_uses_a_value_of_its_tab() {
     let source = CARDS
         .replace(
             "interface Pin {",
@@ -678,7 +678,39 @@ async fn a_called_member_needs_a_value_of_its_tab() {
         )
         .replace("!s.pinned", "s.on");
     let [queue, directory] = compare(&source, 1, Press::Member, true).await;
-    queue.refuses(ReasonClass::Policy);
-    directory.refuses(ReasonClass::Unsupported(Unsupported::TabValue));
-    assert_eq!(queue.rows, directory.rows);
+    queue.commits();
+    assert_eq!(queue, directory);
+}
+
+/// The browser gets the same rows and fields from both, for each instance that
+/// the handler called and for its own.
+#[tokio::test]
+async fn called_members_leave_rows_and_fields_in_the_tab() {
+    let source = CARDS
+        .replace(
+            "interface Pin {",
+            "interface Pin { mark: PerSession<Default<string, \"none\">>; lines: PerSession<Default<{text: string}[], []>>;",
+        )
+        .replace(
+            "s.pinned = !s.pinned;",
+            r#"s.pinned = !s.pinned; s.mark = s.mark + "+";
+  for (const line of s.lines) s.lines.remove(line);
+  s.lines.push({text: "called"});"#,
+        )
+        .replace(
+            "const send = handler<{item: InstanceRef<Card>}, {}>(({item}) => { item.toggle(); });",
+            r#"const send = handler<{item: InstanceRef<Card>}, Pick<Reader, "mine">>(({item}, s) => {
+  item.toggle(); s.mine.push({text: "sent"}); item.toggle();
+});"#,
+        )
+        .replace(
+            "interface Reader {",
+            "interface Reader { mine: PerSession<Default<{text: string}[], []>>;",
+        );
+    let [queue, directory] = compare(&source, 1, Press::Member, true).await;
+    queue.commits();
+    for text in ["none++", "called", "sent"] {
+        assert!(contains(&queue.frames[0].deltas[0].delta, text), "{text}");
+    }
+    assert_eq!(queue, directory);
 }
