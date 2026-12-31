@@ -96,7 +96,10 @@ it.
 **1. The server vouches for functions that it compiled.** If the source record
 of a plan names the version of a compiler (PLAN-96), the plan is known to come
 from its source. The server then passes the `transformation_binding` of each
-approved function to `endorse_operations`. For a followed release this is the
+approved function to `endorse_operations`, except for the function of a handler.
+Its evidence would also cover what caused the handler to run, which CFC §5.3.5
+excludes: `use_label` records every read of the run, and `commit` adds the
+evidence after the labels of the whole event. For a followed release this is the
 case once the server has compiled its bundle with the same result (LIFE-97). A
 plan without a version, with the version `0.0.0`, or from another server gets
 nothing: it could name a module that its code does not come from.
@@ -206,9 +209,20 @@ nobody has read call the function. +450 −20. Depends on 2 and on
   a bound on how many totals are released.
 - **Fewer functions.** A deployment or a person decides whose functions count,
   as for trusted controls.
-- **A handler that stores the total.** `commit` in `machine/state.rs` compares
-  each write with the label of the whole event, without the evidence. Until then
-  a page computes the total when somebody opens it.
+- **A kept total,** such as `const total: Kept<Total> = tally(s.votes)`. The
+  engine computes it once for everybody and again when the votes change, and the
+  press of a voter reads no votes, so its outcome says nothing about them.
+  LANG-51 asks for this form: what follows from stored data is derived, and no
+  handler writes it. Until then a page computes the total when somebody opens
+  it. `Kept` is specified for lists only, and only for operations that can be
+  updated step by step (LANG-83), and the compiler does not produce it yet. It
+  would have to accept a single value and a function that is computed again as a
+  whole. A failure of the function must not refuse the press that changed the
+  votes.
+- **A handler as an approved function,** to store a total as it was at a moment,
+  for example when a poll closes. The evidence must then cover only what the
+  handler itself read, and CFC has to say what the person learns if the handler
+  fails.
 - **A text that is released if a check passes,** without a person who decides,
   for example to share a pattern in which a model found no personal data. The
   answer of a model says which service gave it. It does not say what the model

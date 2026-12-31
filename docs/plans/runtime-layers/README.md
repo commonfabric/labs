@@ -222,7 +222,8 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | Plan 13: an atom for a role in an instance | A new baker has to read old reviews |
 | Plan 14: the map background as a service | A pattern in use shows a map that not everyone may read |
 | Plan 17: noise in a released total | A total must not show a single vote to somebody who watches it |
-| Plan 17: a handler that stores a released total | A page takes too long to compute it |
+| Plan 17: a kept total | A page takes too long to compute it |
+| Plan 17: a handler as an approved function | A total has to be stored as it was at a moment |
 | Plan 17: a text that is released if a check passes | Something has to be shared without a person who decides |
 
 If there is too little time, 4.4, 4.5, 8.8 and 15.6 can wait longest. No
