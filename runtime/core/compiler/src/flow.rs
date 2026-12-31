@@ -127,6 +127,7 @@ pub(crate) struct Assignment {
 #[derive(Clone)]
 pub(crate) struct Sink {
     pub write: bool,
+    pub membership: bool,
     /// The write depends on the label of the value that it replaces.
     pub observes_replaced: bool,
     /// Only a direct assignment to the current handler's state.
@@ -661,8 +662,29 @@ fn verdict(
                 ));
             }
         }
-        at.message =
-            format!("{message}. Write to a destination with the same readers as the source.");
+        let target = labels[src.len()..]
+            .iter()
+            .flatten()
+            .fold(kernel::Label::default(), |a, b| kernel::join_labels(&a, b));
+        let mut source = None;
+        for (trace, conditional) in [(&sink.value, false), (&sink.branch, true)] {
+            if let Some(i) = trace.iter().find(|i| {
+                i.policy
+                    .and_then(|id| {
+                        lower_bound(
+                            &definitions[&PolicyId(id)],
+                            guest && target.confidentiality.is_empty(),
+                        )
+                    })
+                    .is_some_and(|label| !kernel::can_write(&label, &target))
+            }) {
+                source = Some((i.read.as_str(), conditional));
+                break;
+            }
+        }
+        let place = sink.name.strip_prefix("write to ").unwrap_or(&sink.name);
+        let fix = crate::advice::write(place, source, sink.membership);
+        at.message = format!("{message}. {fix}");
         at.severity = Severity::Error;
         return Err(at);
     }

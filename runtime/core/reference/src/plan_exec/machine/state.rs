@@ -781,6 +781,18 @@ impl Machine<'_, '_, '_> {
         for entry in &mut changes {
             entry.label = self.joined(admission.as_ref(), &entry.label)?;
             self.charge(1)?;
+            if let Change::Remove(key) = &entry.change {
+                let relation = self
+                    .plan
+                    .relations
+                    .get(&key.relation)
+                    .ok_or(RunFault::InvalidPlan)?;
+                for &field in relation.fields.keys() {
+                    if !self.writer_allowed(&Destination::Field(key.relation, field))? {
+                        return Err(RunFault::WriteRefused(entry.site.clone()).into());
+                    }
+                }
+            }
             if let Change::Set(key, field, value) = &mut entry.change {
                 let label = self.joined(overwrite.as_ref(), &value.label)?;
                 let label = self.attest(key, *field, value, label, false)?;

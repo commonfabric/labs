@@ -134,6 +134,7 @@ impl Walk<'_> {
             ));
             // The passes of a loop visit one read several times.
             let mut sources: Vec<(String, String, [bool; 4])> = vec![];
+            let mut source = None;
             for (i, roles) in reads {
                 let read = &self.report.reads[i];
                 let Input::State(name) = &read.input else {
@@ -165,6 +166,15 @@ impl Walk<'_> {
                     }
                 };
                 let [value, destination, branch] = roles;
+                if (value || branch)
+                    && source.is_none()
+                    && ceiling
+                        .fixed
+                        .as_ref()
+                        .is_some_and(|target| !kernel::can_write(fixed, target))
+                {
+                    source = Some((name.as_str(), !value && branch));
+                }
                 for (known, role) in
                     sources[known]
                         .2
@@ -190,7 +200,8 @@ impl Walk<'_> {
                     if kinds.len() == 1 { "reads" } else { "read" },
                 ));
             }
-            message.push_str(" Write to a destination with the same readers as the source.");
+            message.push(' ');
+            message.push_str(&crate::advice::write(field, source, false));
             self.budget.charge(self.entry, message.len() * 3)?;
             d.message = message;
             d.severity = severity;

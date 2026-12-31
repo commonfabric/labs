@@ -233,6 +233,45 @@ impl Lower<'_, '_> {
         })
     }
 
+    /// LABEL-103. A removal writes every field. Only the executor knows
+    /// whether this invocation carries the press, so this is a notice.
+    pub(super) fn notice_removal(&mut self, f: &Frame, at: Span, list: &str) -> Result<()> {
+        let relation = self.state[list].relation;
+        let fields = &self.plan.relations[&relation].fields;
+        let names = &self.lock.fields[&relation.0].active;
+        self.graph.budget.charge(&f.file, 64 * names.len())?;
+        for (name, &id) in names {
+            let Some(writers) = fields
+                .get(&FieldId(id))
+                .and_then(|field| field.write_ceiling)
+                .and_then(|id| self.plan.policies[&id].authorized_writers.as_ref())
+            else {
+                continue;
+            };
+            for clause in &writers.clauses {
+                self.graph
+                    .budget
+                    .charge(&f.file, 128 * clause.alternatives.len())?;
+                let Some(presses) = clause
+                    .alternatives
+                    .iter()
+                    .map(|atom| atom.ui_contract().or_else(|| atom.writer()?.1))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                if !presses.is_empty() {
+                    let message = crate::advice::removal(list, name, &presses);
+                    self.graph.budget.charge(&f.file, message.len())?;
+                    let mut notice = self.graph.error(&f.file, at, "LABEL-103", message);
+                    notice.severity = Severity::Notice;
+                    self.notices.push(notice);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn remove_row(&self, f: &mut Frame, e: &Expression, relation: RelationId) {
         let place = self.row_place(f, e);
         let line = self.graph.error(&f.file, e.span(), "LANG-44", "").line;
