@@ -219,8 +219,14 @@ const webkit: LabsCapability = {
   },
 };
 
-/** The Rust toolchain the CI library provides, at what each workspace pins. */
-const toolchain = cargoCapability([".", "runtime/core"]);
+/**
+ * The Rust toolchain the CI library provides, at what each workspace pins: the
+ * runtime's, and the fixture that the CI library's own Cargo tests copy.
+ */
+const toolchain = cargoCapability([
+  "base/ci/test/cargo/fixture",
+  "runtime/core",
+]);
 
 /**
  * That toolchain, with the Cargo builds of every batch needing it pointed at
