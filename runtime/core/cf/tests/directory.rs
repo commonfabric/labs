@@ -158,7 +158,10 @@ impl Server {
     }
 
     /// `check_loads` sets or removes `CF_CHECK_LOADS` for the server, and
-    /// `None` leaves it as the test process has it.
+    /// `None` leaves it as the test process has it. A server without the check
+    /// has one worker, so that it evaluates every view once, in the turn of its
+    /// space. With more workers, a view that takes longer than 25 ms starts
+    /// again on a copy, and the work log counts both evaluations.
     fn try_launch_with(
         dir: TempDir,
         deployment: u8,
@@ -169,7 +172,9 @@ impl Server {
         let mut command = Command::new(binary());
         match check_loads {
             Some(true) => command.env("CF_CHECK_LOADS", "1"),
-            Some(false) => command.env_remove("CF_CHECK_LOADS"),
+            Some(false) => command
+                .env_remove("CF_CHECK_LOADS")
+                .env("CF_DIRECTORY_WORKERS", "1"),
             None => &mut command,
         };
         let process = Process(
