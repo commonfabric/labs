@@ -2154,7 +2154,6 @@ impl Live {
                 .lock()
                 .unwrap()
                 .predecessor(self.core.space_id(), id)
-                .filter(|t| t.instance.as_slice() == message.instance)
             else {
                 return Err(ReasonClass::Dependency);
             };

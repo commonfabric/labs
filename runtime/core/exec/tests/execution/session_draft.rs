@@ -1505,6 +1505,48 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
     }
 }
 
+/// CLIENT-53: the server keeps a pattern reference without its bound inputs, so a
+/// later call finds the field unavailable. It must not find the value before.
+#[test]
+fn a_called_verb_that_sets_a_pattern_reference_replaces_the_kept_value() {
+    use commonfabric_core_exec::{
+        client::called_writes,
+        runtime::{Change, Staged},
+    };
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let labels = LabelDictionary::new();
+    let instance = [9; 32];
+    let write = |value| Staged {
+        bound_verbs: Default::default(),
+        text: None,
+        change: Change::Set(
+            session_key(instance, REL, 0),
+            KEY,
+            Datum::new(value, labels.public()),
+        ),
+        destination: Destination::Field(REL, KEY),
+        site: InstructionSite {
+            function: FunctionId(0),
+            block_path: vec![],
+            instruction: 0,
+        },
+        label: labels.public(),
+    };
+    let pattern = commonfabric_core_exec::Reference::Pattern {
+        use_id: SubPlanUseId(1),
+        bindings: Default::default(),
+    };
+    let changes = [write(Value::Int(3)), write(Value::Reference(pattern))];
+    for (count, reason) in [(1, None), (2, Some(UnavailableReason::Refused))] {
+        let kept = called_writes(&plan, &changes[..count], instance, 0, &labels).unwrap();
+        let [kept] = kept.values().collect::<Vec<_>>()[..] else {
+            panic!("one field");
+        };
+        assert_eq!((kept.reason, kept.value.is_none()), (reason, count == 2));
+    }
+}
+
 /// A selection supplies a complete record in `detail`. It keeps its fields
 /// when an event carrying just one value would wrap that value in a record.
 #[test]

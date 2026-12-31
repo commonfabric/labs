@@ -797,6 +797,10 @@ the only source of confirmed state.
   something this handler read, including rows they created. Those are the
   event's dependencies, and they are sent with it. An event does not depend
   on a pending event it read nothing from.
+  An event that carries session-scope values of another instance (CLIENT-53)
+  depends on the pending events that changed those values, or the rows of a list
+  that it states. They can be events of that other instance. The server accepts
+  such a dependency if the event came from the same session.
 - **CLIENT-139.** An event can run before an earlier one of the same space if
   neither handler can change what the other reads or changes. The core decides
   this from what the plan states of the two handlers, which its verifier has

@@ -78,6 +78,23 @@ impl TabValues {
         }
         (!read.fields.is_empty()).then_some(read)
     }
+
+    /// Whether `edits` of an event of `instance` add, remove or move rows of a
+    /// list that this states. An empty list has no row that could tell.
+    pub(super) fn lists_changed(&self, instance: &[u8], edits: &[Staged]) -> bool {
+        let lists = <[u8; 32]>::try_from(instance);
+        let lists = lists.ok().and_then(|id| self.called.get(&id));
+        lists.is_some_and(|lists| {
+            edits.iter().any(|entry| match &entry.change {
+                RowChange::Create(row, _)
+                | RowChange::Remove(row)
+                | RowChange::MoveAfter(row, _) => {
+                    lists.get(&row.relation).is_some_and(Option::is_some)
+                }
+                _ => false,
+            })
+        })
+    }
 }
 
 /// The lists of an instance that the tab has changed. The browser names a list
@@ -301,7 +318,7 @@ pub(super) fn of_called(
         let mut rows = public.then(Vec::new);
         for key in world.ordered_keys(relation) {
             let Some(known) = &mut rows else { break };
-            let row = &world.rows[&key];
+            let row = world.rows.get(&key).expect("a listed row");
             let mut stated = PlanTable::new();
             let mut fits = labels.is_public(&row.existence);
             for &id in &fields {

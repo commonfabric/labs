@@ -6,7 +6,7 @@ use super::{
     create::{CreationPolicy, Live, Shared, SpaceSlot},
     routing::Publication,
 };
-use crate::session::DeliveryOrigin;
+use crate::session::{DeliveryOrigin, SessionId};
 use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, answers::Kept, embedded, install},
@@ -1355,9 +1355,39 @@ pub(super) fn invocation(
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(installed.hash, &installed.plan, handler)
         || installed.plan.interface.opened_handlers.contains(&handler)
+        || depends_elsewhere(live, peer, event)
         || live.calls_elsewhere(peer, event, instance, &installed)
         || live.writes_elsewhere(peer, event, instance, &installed))
     .then_some(Invocation::Action)
+}
+
+/// Whether the event builds on an earlier press of another instance, because it
+/// brings values that this press changed. The queue finds an earlier event only
+/// in the instance of the later one.
+fn depends_elsewhere(live: &Live, peer: &Peer, event: &crate::protocol::EventMessage) -> bool {
+    let ids = peer.ids.lock().unwrap();
+    event.dependencies.iter().any(|id| {
+        ids.predecessor(live.core.space_id(), id)
+            .is_some_and(|earlier| earlier.instance.as_slice() != event.instance)
+    })
+}
+
+/// Notes the session rows of the members that a frame changed for `session`.
+fn note_members(
+    space: &SpaceId,
+    core: &mut ExecSpaceCore,
+    session: SessionId,
+    message: &ServerMessage,
+    ids: &mut crate::resolve::SessionIds,
+) {
+    let ServerMessage::Frame(frame) = message else {
+        return;
+    };
+    for delta in &frame.deltas {
+        if let Some(inputs) = core.changed_session_inputs(session, delta.sub_id) {
+            ids.session_inputs(*space, delta.sub_id, inputs);
+        }
+    }
 }
 
 /// Whether a handler calls an instance through an interface that none of the
@@ -2728,6 +2758,17 @@ impl Engine {
                                     crate::protocol::FrameMessage::decode_batch(&bytes)
                                 {
                                     peer.log_refusals(&self.id, &frame);
+                                    let mut ids = peer.ids.lock().unwrap();
+                                    let frame = ServerMessage::Frame(frame);
+                                    ids.batch(self.id, &frame, &[]);
+                                    let id = client.session.acting.id;
+                                    note_members(
+                                        &self.id,
+                                        self.core.get_mut(),
+                                        id,
+                                        &frame,
+                                        &mut ids,
+                                    );
                                 }
                             }
                         }
@@ -2760,16 +2801,8 @@ impl Engine {
                                     .session_inputs(client.session.acting.id, sub);
                                 ids.session_inputs(self.id, sub, inputs);
                             }
-                            if let ServerMessage::Frame(frame) = message {
-                                for delta in &frame.deltas {
-                                    let sub = delta.sub_id;
-                                    let id = client.session.acting.id;
-                                    let core = self.core.get_mut();
-                                    if let Some(inputs) = core.changed_session_inputs(id, sub) {
-                                        ids.session_inputs(self.id, sub, inputs);
-                                    }
-                                }
-                            }
+                            let id = client.session.acting.id;
+                            note_members(&self.id, self.core.get_mut(), id, message, &mut ids);
                         }
                         if matches!(message, Ok(ServerMessage::Refusal(_)))
                             || matches!(

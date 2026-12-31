@@ -1468,6 +1468,7 @@ export class RowClientHost {
               return;
             }
             // The host has dropped the event that the core waits for.
+            displays.discard(event);
             edits.finish(event);
             giveBack();
             submitted?.();

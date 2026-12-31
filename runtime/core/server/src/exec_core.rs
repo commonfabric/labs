@@ -4618,7 +4618,8 @@ impl ExecSpaceCore {
     }
 
     /// The session rows that events of this subscription can name: those of its
-    /// instance, and those of the members that the browser draws.
+    /// instance, and those of the members that the page shows. The tab can hold
+    /// values of a member that the server draws now, from a page that drew it.
     pub(crate) fn session_inputs(&self, id: SessionId, sub: u32) -> BTreeSet<[u8; 32]> {
         let Some(peer) = self.bindings.peers.get(&id) else {
             return BTreeSet::new();

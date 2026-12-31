@@ -2561,6 +2561,13 @@ impl BrowserCore {
                     prediction::dependencies(&candidates, &named, None, &[], &target);
                 causes.extend(rows);
                 dependencies.extend(events);
+            }
+            if calls.is_some() {
+                let changed = self.pending.iter().filter(|event| {
+                    event.space == request.space
+                        && spare_values.lists_changed(&event.instance, &event.edits)
+                });
+                dependencies.extend(changed.map(|event| event.id.clone()));
                 dependencies.sort();
                 dependencies.dedup();
             }

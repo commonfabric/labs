@@ -282,13 +282,18 @@ pub fn called_writes(
 ) -> Result<PlanTable<FieldUse, views::Field>, Refusal> {
     let mut fields = PlanTable::new();
     for (slot, value) in written(plan, changes, instance, partition) {
-        if whole_form(value) {
-            let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
-            let value = views::Field::pack(plan, ty, value, labels)?;
-            fields.insert(slot, value);
-        } else {
-            fields.remove(&slot);
+        let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+        let mut packed = views::Field::pack(plan, ty, value, labels)?;
+        if !whole_form(value) {
+            // A later call must not read what the field held before.
+            packed = views::Field {
+                wrapped: false,
+                reason: Some(UnavailableReason::Refused),
+                value: None,
+                ..packed
+            };
         }
+        fields.insert(slot, packed);
     }
     Ok(fields)
 }

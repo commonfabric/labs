@@ -835,6 +835,20 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
+    it("takes back the preview of a press that needs an answer which cannot come", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ awaits: [id("gone")], changes: [] });
+      expect(f.text()).toBe("pending");
+      f.committedReply.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.text()).toBe("confirmed");
+      expect(f.transport.events()).toEqual([]);
+      expect(f.notices).toHaveLength(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("marks a press on the server's drawing, and then shows what it sends", async () => {
       const f = fixture(undefined, { pendingDisplay: true });
       f.open();

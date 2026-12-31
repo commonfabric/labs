@@ -10053,6 +10053,61 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     server.stop().await;
 }
 
+/// CLIENT-44: a press can take along values that a button of another instance has
+/// just changed. It then depends on that press, also if only the rows of a list
+/// differ, and also before the first answer arrives.
+#[tokio::test]
+async fn a_press_depends_on_a_press_of_the_instance_that_it_calls() {
+    use super::gesture::{Harness, click};
+    let board = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type State={note:Default<string,"">;saved:Default<number,0>;held:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
+const add=handler<void,Pick<State,"lines">>((_,s)=>{s.lines.push({text:"line"});});
+const mark=handler<void,Pick<State,"saved"|"held">>((_,s)=>{s.saved=1;s.held="marked";});
+const clear=handler<void,Pick<State,"saved"|"lines">>((_,s)=>{s.saved=2;for(const line of s.lines)s.lines.remove(line);});
+const take=handler<void,State>((_,s)=>{s.note=`${s.held}${s.lines.length}`;});
+export const Page=pattern((s:PatternState<State>)=>({
+    note:s.note, take:take(s),
+    [UI]:<section><strong>{s.note}</strong><em>{s.held}</em>{s.lines.map(line=><i>{line.text}</i>)}
+    <button onClick={add(s)}>Add</button><button onClick={mark(s)}>Mark</button>
+    <button onClick={clear(s)}>Clear</button></section>
+}));
+"#;
+    let page = r#"
+import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{note:string;take:Verb<void>}>;
+export const Page=pattern((s:PatternState<{board:Board}>)=>({
+    [UI]:<div>{s.board}<button onClick={()=>s.board.take()}>Take</button></div>
+}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, page, 3).await;
+    let named = [("board", Value::Ref(board.1))];
+    let page = instance(&mut owner, space, &lock, 4, &named).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut app = Harness::visit(server.addr, &[(page, view, 1)]).await;
+    app.fire(0, click("Add")).await;
+    for (button, note) in [("Mark", "marked1"), ("Clear", "marked0")] {
+        let first = app.submit(0, click(button));
+        let second = app.submit(0, click("Take"));
+        let sent = |press: &super::gesture::Submission| press.event.clone().unwrap();
+        assert_eq!(
+            sent(&second).dependencies,
+            [sent(&first).client_event_id],
+            "{button}"
+        );
+        for press in [first, second] {
+            let outcome = app.settle(press).await.outcome;
+            let committed = matches!(outcome, Some(Outcome::Committed { .. }));
+            assert!(committed, "{button}: {outcome:?}");
+        }
+        assert_eq!(app.view(0).one("strong").text, note, "{button}");
+    }
+    server.stop().await;
+}
+
 /// The tab of a press that creates an instance and calls it has what those calls
 /// left there. The next press reads it (CLIENT-54).
 #[tokio::test]

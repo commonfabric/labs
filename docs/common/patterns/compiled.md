@@ -1560,8 +1560,10 @@ An action of another pattern in the same space runs in the tab that calls it. If
 a button calls `s.board.finish()` and `finish` changes a `PerSession` field or
 list of the board, the board has the new value in that tab, and every other tab
 keeps its own. This also holds for several calls in one handler and for a call
-that `finish` makes itself. A call into another space, or without a tab, such as
-one from a rule or from `cf call`, reads the default and leaves no value.
+that `finish` makes itself. If the board is in another space, or the call has no
+tab, such as one from a rule or from `cf call`, `finish` reads the defaults of
+the board's `PerSession` values, and what it writes to them is lost. The handler
+that makes the call still uses its own `PerSession` values.
 
 `PerUser` and `PerSession` do not make a value private. A value keeps the
 readers that it has. If a handler copies text that every member of the space may
