@@ -460,3 +460,45 @@ fn a_comparison_with_an_unavailable_value_fails() {
         }
     }
 }
+
+/// A row can hold a pattern that was not resolved where the row is read. A guard
+/// says so. What else uses the pattern is unavailable in a view (VIEW-79), and a
+/// rule fails, since a comparison would answer for the pattern (VIEW-84).
+#[test]
+fn only_a_guard_uses_a_pattern_that_is_not_resolved() {
+    for (test, view, rule) in [
+        ("isUnavailable(u.kind)", Some("1"), Some("1")),
+        ("!isUnavailable(u.kind)", Some("0"), Some("0")),
+        ("u.kind === u.kind", None, None),
+        ("u.kind === t.kind", None, None),
+    ] {
+        let mut tasks = Tasks::of(&format!(
+            r#"
+import {{isUnavailable, pattern, type Default, type PatternRef, type PatternState}} from "@commonfabric/pattern-language";
+interface Task {{ rank: number; kind: PatternRef<{{}}, {{ title: string }}> }}
+export const Work = pattern((s: PatternState<{{ tasks: Default<Task[], []> }}>) => ({{
+  counted: s.tasks.map((t) => s.tasks.filter((u) => {test}).length),
+}}));
+"#
+        ));
+        tasks.insert_unresolved(1, "kind");
+        let query = tasks.plan.views.values().next().unwrap().query;
+        let verified = verify_plan(&tasks.plan).unwrap();
+        let alice = session(&tasks.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let world = &tasks.world;
+        let reader = Evaluator::new(&verified, world, &alice, &identity, &bindings, &authority);
+        let mut read = |reader: &Evaluator<'_>| {
+            let counts = &mut EvalCounters::default();
+            let output = reader.query(query, &[], &mut tasks.labels, 65536, counts)?;
+            let Value::Record(fields) = &*output.rows[0].record.value else {
+                panic!("{:?}", output.rows[0].record)
+            };
+            Ok::<_, Refusal>(shown(fields.values().next().unwrap()))
+        };
+        assert_eq!(read(&reader.as_view()).unwrap().as_deref(), view, "{test}");
+        let rule = rule.map(|count| Some(count.to_string()));
+        assert_eq!(read(&reader), rule.ok_or(Refusal::Refused), "{test}");
+    }
+}

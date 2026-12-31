@@ -1827,3 +1827,114 @@ async fn a_page_keeps_the_label_of_a_pattern_that_it_cannot_show() {
         room.server.stop().await;
     }
 }
+
+/// Each form that a field for a pattern can have, all in one page. A pattern inside
+/// another value is not stored, so a page never finds one there.
+#[tokio::test]
+async fn a_page_keeps_a_pattern_in_each_form_of_a_field() {
+    let list = |row: &str| format!("Default<{{n:number;{row}}}[],[]>");
+    let (some, any) = ("X!==undefined", "X.some(e=>e.kind!==undefined)");
+    let same = "X.some(e=>e.kind===e.kind)";
+    let push = "X.push({n:1,kind:p.kind});";
+    let own = format!("PerUser<{}>", list("kind?:Kind"));
+    // The type of a field, how an event sets it, and a condition that reads it.
+    let kept = [
+        ("Kind|undefined", "X = p.kind;", some),
+        ("PerUser<Kind|undefined>", "X = p.kind;", some),
+        (&list("kind:Kind"), push, same),
+        (&list("kind?:Kind"), push, any),
+        (&list("kind:Kind|undefined"), push, any),
+        (&own, push, any),
+    ];
+    let refused = [
+        ("Default<Kind|null,null>", "X = p.kind;"),
+        ("Default<Kind[],[]>", "X = [p.kind];"),
+        ("[Kind,number]|undefined", "X = [p.kind,1];"),
+        ("{kind:Kind}|undefined", "X = {kind:p.kind};"),
+        ("{n:number;kind?:Kind}|undefined", "X = {n:1,kind:p.kind};"),
+        (
+            r#"{t:"a";kind:Kind}|{t:"b";n:number}|undefined"#,
+            r#"X = {t:"a",kind:p.kind};"#,
+        ),
+        (&list("kind:Kind|null"), push),
+        (&list("kinds:Kind[]"), "X.push({n:1,kinds:[p.kind]});"),
+        (&list("r:{kind:Kind}"), "X.push({n:1,r:{kind:p.kind}});"),
+    ];
+    let (mut state, mut handlers, mut verbs) = <(String, String, String)>::default();
+    let mut buttons = "<button onClick={add(s)}>add</button>".to_owned();
+    let mut handler = |name: &str, body: String| {
+        handlers += &format!("const {name} = handler<void,State>((_,s)=>{{ {body} }});\n");
+    };
+    let sets = kept.iter().map(|(ty, set, _)| (*ty, *set)).chain(refused);
+    for (n, (ty, set)) in sets.enumerate() {
+        state += &format!("x{n}:{ty};");
+        let set = set.replace('X', &format!("s.x{n}"));
+        let set = format!("const p = s.pool[0]; if (p!==undefined) {{ {set} }}");
+        handler(&format!("set{n}"), set);
+        verbs += &format!("set{n}:set{n}(s),");
+    }
+    for (n, (_, _, reads)) in kept.iter().enumerate() {
+        let reads = reads.replace('X', &format!("s.x{n}"));
+        handler(&format!("read{n}"), format!("if ({reads}) s.count = 100;"));
+        buttons += &format!("<button onClick={{read{n}(s)}}>read</button>");
+    }
+    let source = format!(
+        r#"import {{handler,pattern,UI,type Default,type JSX,type PatternRef,type PatternState,type PerUser}} from "@commonfabric/pattern-language";
+type Kind = PatternRef<{{}},{{[UI]:JSX.Element}}>;
+type State = {{count:Default<number,0>;pool:Default<{{kind:Kind}}[],[]>;y?:Kind;z?:PerUser<Kind>;{state}}};
+const Rule = pattern((s:PatternState<{{text:Default<string,"a rule">}}>)=>({{[UI]:<i>{{s.text}}</i>}}));
+const fill = handler<void,State>((_,s)=>{{
+    s.pool.push({{kind:Rule.bind({{}})}});
+    const p = s.pool[0];
+    if (p!==undefined) {{ s.y = p.kind; s.z = p.kind; }}
+}});
+const add = handler<void,State>((_,s)=>{{ s.count = s.count+1; }});
+{handlers}
+export const Page = pattern((s:PatternState<State>)=>({{
+    fill:fill(s), {verbs} [UI]:<main>{{`${{s.count}} added`}}{buttons}</main>
+}}));
+export default Page;"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", source.as_str())];
+    let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
+    let app = root_instance(&mut owner, space, &lock, 4).await;
+    assert_eq!(send(&mut owner, app, "fill", 11, vec![]).await, None);
+    let types = kept.iter().map(|(ty, ..)| *ty);
+    for (n, ty) in types.chain(refused.map(|(ty, _)| ty)).enumerate() {
+        let answer = send(&mut owner, app, &format!("set{n}"), 12 + n as u8, vec![]).await;
+        let expected = (n >= kept.len()).then_some(ReasonClass::Invalid);
+        assert_eq!(answer, expected, "{ty}");
+    }
+
+    let (mut tab, _) = Tab::open(&server, "the page", app, &lock).await;
+    let mut n = 40;
+    let mut press = async |button: &str| {
+        n += 1;
+        let outcome = tab.press(&mut owner, app, &lock, button, n).await;
+        matches!(outcome, Outcome::Committed { .. })
+    };
+    assert!(press("add").await);
+    for (n, (ty, ..)) in kept.iter().enumerate() {
+        assert!(!press(&format!("read{n}")).await, "{ty}");
+    }
+    // The refusals do not stop the tab.
+    assert!(press("add").await);
+    server.stop().await;
+    let path = sharded_path(&dir.path().join("directory/data"), space.0);
+    let store = Store::open(path.join("space.sqlite")).unwrap();
+    let instance = store.read(|s| s.instance(Id::from_bytes(app.1)));
+    let lineage = instance.unwrap().unwrap().lineage;
+    let mut stored = vec![];
+    let names = lock.relations.active.iter();
+    for (_, &relation) in names.filter(|(name, _)| name.starts_with("entry#Page")) {
+        let relation = RelationId(relation);
+        let rows = store.read(|s| s.scan_relation(RelationKey { lineage, relation }));
+        let fields = rows.unwrap().into_iter().flat_map(|row| row.fields);
+        stored.extend(fields.filter(|(_, value)| matches!(value, Value::Ref(_))));
+    }
+    // One is in the pool, and `y` and `z` hold one each.
+    assert_eq!(stored.len(), 3 + kept.len(), "{stored:?}");
+    assert!(stored.iter().all(|(_, value)| *value == stored[0].1));
+}
