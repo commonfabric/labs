@@ -877,7 +877,7 @@ can be sent back unchanged. The Rust client returns such text as
     earlier compiler can number requests, children and other sites by their
     order, as in `/request/0`. The server names those from the installed source
     before it compiles a save. `next_lock` does not have that source and refuses
-    such a lock with `PLAN-11`, although the save can succeed.
+    such a lock with the status `usage`, although the save can succeed.
   - A line with `"failed":true` reports that the request produced no result. For
     a write, `journaled` says whether the server may have received it. When it is
     `true`, look up the `event` with `outcome` before you retry. When it is

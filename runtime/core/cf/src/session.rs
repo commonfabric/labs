@@ -743,12 +743,16 @@ fn lock_edits(message: &Value) -> Result<Vec<LockEdit>> {
         return Ok(vec![]);
     };
     let edit = |edit: &Value| {
+        let named = |value: &Value| {
+            let name = value.as_str().filter(|name| !name.is_empty());
+            name.map(str::to_owned)
+        };
         Some(LockEdit {
-            section: edit.get("section")?.as_str()?.to_owned(),
-            name: edit.get("name")?.as_str()?.to_owned(),
+            section: named(edit.get("section")?)?,
+            name: named(edit.get("name")?)?,
             rename_to: match edit.get("rename_to")? {
                 Value::Null => None,
-                name => Some(name.as_str()?.to_owned()),
+                name => Some(named(name)?),
             },
         })
     };
@@ -767,6 +771,12 @@ fn lock_edits(message: &Value) -> Result<Vec<LockEdit>> {
 async fn next_lock(message: &Value) -> Result<Value> {
     let lock = PlanLock::parse(text(message, "lock")?)
         .map_err(|_| usage("Expected the lock of a pattern"))?;
+    if lock.numbers_sites() {
+        return Err(usage(
+            "Expected a lock without requests, children or other sites numbered by their order",
+        )
+        .into());
+    }
     let mut edits = BTreeMap::<String, Edits>::new();
     for edit in lock_edits(message)? {
         let section = edits.entry(edit.section).or_default();

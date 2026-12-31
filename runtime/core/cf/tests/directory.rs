@@ -3689,7 +3689,24 @@ export default pattern((s: PatternState<{ title: PerSpace<Default<string, "">> }
     next["edits"] = json!([{"section":"exports","name":"title"}]);
     assert_eq!(session.fail(next.clone())["status"], "usage");
     next["id"] = json!(6);
+    next["edits"] = json!([{"section":"exports","name":"title","rename_to":""}]);
+    assert_eq!(session.fail(next.clone())["status"], "usage");
+
+    // Only the installed source tells which sites a lock numbers by their order.
+    let mut numbered = lock.clone();
+    numbered["derivedSites"]["active"]["entry#default/request/0"] = json!(1);
+    next["id"] = json!(7);
     next["edits"] = json!([]);
+    next["lock"] = json!(numbered.to_string());
+    let refused = session.fail(next.clone());
+    assert_eq!(refused["status"], "usage", "{refused}");
+    assert!(
+        refused.to_string().contains("numbered by their order"),
+        "{refused}"
+    );
+    next["lock"] = first["lock"].clone();
+
+    next["id"] = json!(8);
     next["modules"] = json!({"main.tsx":"export const a = 1;\n"});
     assert_eq!(
         session.fail(next.clone())["diagnostics"][0]["code"],
@@ -3697,12 +3714,12 @@ export default pattern((s: PatternState<{ title: PerSpace<Default<string, "">> }
     );
 
     let mut save = json!({
-        "id":7,"op":"save","space":created["address"],"entry":"main.tsx",
+        "id":9,"op":"save","space":created["address"],"entry":"main.tsx",
         "modules":{"main.tsx":source.replace("title", "heading")},"lock":first["lock"],
         "revision":1,"update_lock":true,"event":hex::encode([7; 32])
     });
     assert_eq!(session.ask(save.clone())["status"], "rejected");
-    save["id"] = json!(8);
+    save["id"] = json!(10);
     save["edits"] = json!(edits);
     save["event"] = json!(hex::encode([8; 32]));
     let saved = session.ask(save);
