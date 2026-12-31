@@ -7787,6 +7787,74 @@ fn exchange_verifies_the_policy_reference_and_bound_code_after_round_trip() {
 }
 
 #[test]
+fn a_compiled_plan_endorses_each_approved_function_except_that_of_a_handler() {
+    let mut plan = fixture();
+    let handler = plan.handlers.values().next().unwrap().function;
+    let called = (0..plan.functions.len() as u32)
+        .map(FunctionId)
+        .find(|&id| plan.handlers.values().all(|h| h.function != id))
+        .unwrap();
+    let module = [6; 32];
+    let approved = [(called, Text::from("count")), (handler, Text::from("keep"))];
+    let table = ModulePolicy {
+        module,
+        symbol: "rules".into(),
+        rules: approved
+            .iter()
+            .map(|(_, symbol)| ExchangeRule {
+                name: symbol.clone(),
+                guard: ExchangeGuard::Transformation {
+                    chain: vec![WitnessStep::Export {
+                        symbol: symbol.clone(),
+                    }],
+                    to_seal: false,
+                },
+            })
+            .collect(),
+    };
+    let digest = table.digest().unwrap();
+    plan.policies
+        .get_mut(&POLICY)
+        .unwrap()
+        .confidentiality
+        .clauses
+        .insert(PolicyClause {
+            alternatives: [PolicyAtom {
+                kind: atom_kind::MODULE_POLICY,
+                parameters: vec![
+                    AtomParameter::Digest { bytes: module },
+                    AtomParameter::Text {
+                        value: table.symbol.clone(),
+                    },
+                    AtomParameter::Digest { bytes: digest },
+                ],
+                guards: Default::default(),
+                evidence: Default::default(),
+            }]
+            .into(),
+        });
+    plan.interface.module_policies.insert(digest, table);
+    for (id, symbol) in approved {
+        let binding = transformation_binding(&plan, id, &module, &symbol).unwrap();
+        let approved = Transformation {
+            module,
+            symbol,
+            binding,
+        };
+        plan.interface.transformations.insert(id, approved);
+    }
+    let hash = executable_hash(&plan).unwrap();
+    let mut installed = InstalledPlan::from_executable(plan, hash).unwrap();
+    assert!(installed.verified().endorsed_operation(called).is_none());
+
+    installed.endorse_compiled().unwrap();
+    let verified = installed.verified();
+    assert!(verified.endorsed_operation(called).is_some());
+    // The evidence of a handler would also cover what caused it to run.
+    assert!(verified.endorsed_operation(handler).is_none());
+}
+
+#[test]
 fn templates_accept_only_known_html_components_and_drawings() {
     let mut plan = query_fixture();
     plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;

@@ -164,6 +164,20 @@ impl Host {
             .unwrap()
     }
 
+    /// The exports of `plan` about which an awake space gives evidence, in the
+    /// copy of the plan that it runs.
+    async fn endorsed(&self, space: SpaceId, plan: Hash) -> Vec<String> {
+        let read = move |live: &mut Live| {
+            let hash = PlanHash(plan);
+            let assets = live.application.plans.imports(live.core.store(), hash)?;
+            Ok(assets.entries[&hash].endorsed())
+        };
+        match with_space(&self.shared, space, read).await {
+            Ok(endorsed) => endorsed,
+            Err(_) => panic!("The space is not awake"),
+        }
+    }
+
     pub async fn stop(self) {
         drop(self.client);
         self.stop.cancel();
@@ -252,6 +266,114 @@ async fn a_release_names_the_compiler_of_a_server_that_gives_its_plan() {
     let automatic = host.create(Some(id), 17).await;
     host.follow(automatic, &publisher, Mode::Auto, 18).await;
     host.wait_for_compiler(automatic, plan, &version).await;
+    host.stop().await;
+}
+
+/// A pattern whose policy releases what `tally` returns.
+const APPROVED: &str = r#"
+import {type Confidential, exchangeRule, exchangeRules, pattern, type PatternState,
+    type PolicyOf, THIS_POLICY} from "@commonfabric/pattern-language";
+export const tally = (text: string): string => text + "!";
+export const release = exchangeRule({
+    appliesTo: THIS_POLICY,
+    pre: {integrity: [{type: "https://commonfabric.org/cfc/atom/TransformedBy",
+        identity: {kind: "verified", moduleIdentity: THIS_POLICY.moduleIdentity, symbol: "tally"}}]},
+    post: {dropClause: true}
+});
+export const rules = exchangeRules([release]);
+type State = {secret: Confidential<string, readonly [PolicyOf<typeof rules>]>};
+export const Page = pattern((s: PatternState<State>) => ({
+    result: tally(s.secret), greeting: "hello"
+}));
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_has_evidence_for_its_approved_function_once_this_server_gives_its_plan() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("public")).unwrap();
+    let mut host = Host::start(root.path()).await;
+    let source = host.create(None, 10).await;
+    let bundle = SourceBundle {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), APPROVED.into())].into(),
+        lock: None,
+    };
+    let save = Save {
+        bundle,
+        condition: Condition::First,
+        check: false,
+        update_lock: false,
+        edits: vec![],
+        event_id: [11; 32],
+    };
+    let address = host.address(source);
+    let saved = committed(host.client.send_save(&address, save).await.unwrap());
+    let lineage = saved["lineage"].as_str().unwrap().to_owned();
+    let id = crate::auth::decode_hex(&lineage).unwrap();
+    let plan = crate::auth::decode_hex(saved["plan_hash"].as_str().unwrap()).unwrap();
+
+    // This server compiled the pattern that its space saved.
+    assert_eq!(host.endorsed(source, plan).await, ["tally"]);
+    let publish = Publish {
+        audience: Some(Audience::Everyone),
+        base: 0,
+        offer_source: true,
+    };
+    let published = host.client.publish(&address, id, publish, [12; 32], |_| {});
+    committed(published.await.unwrap());
+
+    // The follower's server compiles the bundle to another plan, so the
+    // release's plan is not known to come from it.
+    other_compiler::select(&lineage, "1000", |plan| {
+        let before = plan.clone();
+        for constant in &mut plan.constants {
+            if let Constant::Value {
+                value: Literal::String { value },
+                ..
+            } = constant
+                && *value == "hello".into()
+            {
+                *value = "good day".into();
+            }
+        }
+        assert_ne!(*plan, before);
+    });
+    let publisher = Source {
+        address,
+        lineage: id,
+        publisher: SigningKey::from_seed(&[1; 32]).did().clone(),
+    };
+    let reviewed = host.create(Some(id), 13).await;
+    host.follow(reviewed, &publisher, Mode::Review, 14).await;
+    let address = host.address(reviewed);
+    let apply = host.client.apply(&address, id, Apply::Release(1), [15; 32]);
+    committed(apply.await.unwrap());
+    assert_eq!(host.compared(plan).await, None);
+    assert_eq!(host.endorsed(reviewed, plan).await, [""; 0]);
+    host.stop().await;
+
+    // Another build gives the release's plan. While its compile waits, the
+    // space runs a copy of the plan without the evidence.
+    other_compiler::clear(&lineage);
+    let mut host = Host::start(root.path()).await;
+    let shared = host.shared.clone();
+    let waiting = shared
+        .following
+        .runtime()
+        .compiler
+        .turn(true)
+        .await
+        .unwrap();
+    assert_eq!(
+        host.compiler(reviewed, plan).await.as_deref(),
+        Some("release")
+    );
+    assert_eq!(host.endorsed(reviewed, plan).await, [""; 0]);
+
+    drop(waiting);
+    let version = commonfabric_core_compiler::VERSION.to_string();
+    host.wait_for_compiler(reviewed, plan, &version).await;
+    assert_eq!(host.endorsed(reviewed, plan).await, ["tally"]);
     host.stop().await;
 }
 

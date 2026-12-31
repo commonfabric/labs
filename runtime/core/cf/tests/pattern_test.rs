@@ -1483,7 +1483,7 @@ fn a_principal_binding_cannot_replace_a_transformation_clause() {
             const owner=t.owner("Ada"); const page=App({});
             return [owner.sees(page.message,"private")];
         });
-        export const unendorsed=test("unendorsed",t=>{
+        export const computed=test("computed",t=>{
             const owner=t.owner("Ada"); const page=App({});
             return [owner.sees(page.result,"private!")];
         });"#,

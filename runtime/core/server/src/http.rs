@@ -500,6 +500,13 @@ impl PlanAssets {
         SpacePlans::default().imports(store, root)
     }
 
+    /// Loads the plan `root` as a server that opens `store` does, and returns
+    /// the exports about which that server gives evidence.
+    #[doc(hidden)]
+    pub fn endorsed_for_testing_only(store: &Store, root: PlanHash) -> HostResult<Vec<String>> {
+        Ok(Self::from_store(store, root)?.entries[&root].endorsed())
+    }
+
     /// Resolves a root and the configured providers with all of their imports.
     /// `current` names the plans whose stored bytes need no new comparison, and
     /// `private` holds the bytes of plans that the store may lack. A refused

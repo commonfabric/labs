@@ -1258,6 +1258,76 @@ export const App=pattern((s:PatternState<{title:string}>)=>({title:s.title}));"#
     }
 }
 
+/// A pattern whose policy releases what `tally` returns.
+const APPROVED: &str = r#"import {type Confidential, exchangeRule, exchangeRules, pattern,
+    type PatternState, type PolicyOf, THIS_POLICY} from "@commonfabric/pattern-language";
+export const tally=(text:string):string=>text+"!";
+export const release=exchangeRule({
+    appliesTo:THIS_POLICY,
+    pre:{integrity:[{type:"https://commonfabric.org/cfc/atom/TransformedBy",
+        identity:{kind:"verified",moduleIdentity:THIS_POLICY.moduleIdentity,symbol:"tally"}}]},
+    post:{dropClause:true}
+});
+export const rules=exchangeRules([release]);
+type State={secret:Confidential<string,readonly [PolicyOf<typeof rules>]>};
+export const App=pattern((s:PatternState<State>)=>({result:tally(s.secret)}));"#;
+
+#[tokio::test]
+async fn a_saved_pattern_has_evidence_for_its_approved_function_while_its_record_names_a_compiler()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let owner = principal(1);
+    let space = start(dir.path());
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let request = compiler::request(APPROVED).encode().unwrap();
+    let saved = service.save(owner, &request).await.unwrap();
+    space.shutdown().await.unwrap();
+    let (hash, lineage) = (saved.source.plan_hash, &saved.lock.lineage);
+    let endorsed = || {
+        let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        PlanAssets::endorsed_for_testing_only(&store, hash).unwrap()
+    };
+    assert_eq!(endorsed(), ["tally"]);
+
+    // The space opens again, and the record still names the compiler.
+    start(dir.path()).shutdown().await.unwrap();
+    assert_eq!(endorsed(), ["tally"]);
+
+    // A compiler from before the list of changes names no single compiler.
+    for (version, expected) in [("0.0.0", vec![]), (&*VERSION.to_string(), vec!["tally"])] {
+        other_compiler::select(lineage, version, |_| {});
+        let space = start(dir.path());
+        let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+        let recompiled = service.recompile_plan(owner, hash).await.unwrap();
+        assert_eq!(recompiled.source.plan_hash, hash);
+        space.shutdown().await.unwrap();
+        other_compiler::clear(lineage);
+        assert_eq!(endorsed(), expected, "{version}");
+    }
+}
+
+#[test]
+fn a_plan_without_a_source_record_has_no_evidence_for_its_approved_function() {
+    let dir = tempfile::tempdir().unwrap();
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = commonfabric_core_compiler::compile_in_process(&compiler::request(APPROVED))
+    else {
+        panic!("Cannot compile the pattern")
+    };
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    assert!(!plan.interface.transformations.is_empty());
+    let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    store.install_plan_with_source(&plan, None).unwrap();
+    let hash = PlanHash(compiled.plan_hash);
+    assert_eq!(
+        PlanAssets::endorsed_for_testing_only(&store, hash).unwrap(),
+        [""; 0]
+    );
+}
+
 #[tokio::test]
 async fn save_and_recompile_a_real_pattern_with_a_compiler_generated_lock() {
     let dir = tempfile::tempdir().unwrap();

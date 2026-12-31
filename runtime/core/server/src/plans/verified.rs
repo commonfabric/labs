@@ -94,6 +94,17 @@ impl PlanAsset {
             .get_or_init(|| crate::exec_core::window::addresses_only(self))
     }
 
+    /// The exports of the plan about which this server gives evidence to a
+    /// rule that requires `TransformedBy`.
+    pub(crate) fn endorsed(&self) -> Vec<String> {
+        let plan = self.verified();
+        let approved = plan.executable().interface.transformations.iter();
+        approved
+            .filter(|(id, _)| plan.endorsed_operation(**id).is_some())
+            .map(|(_, op)| String::from_utf8_lossy(op.symbol.index_key()).into_owned())
+            .collect()
+    }
+
     /// The windows that the engine can read through an index.
     pub(crate) fn windows(&self) -> &BTreeMap<QueryId, SortedWindow> {
         &self.windows
@@ -187,7 +198,11 @@ impl VerifiedPlans {
     }
 
     fn forget(&self, space: u64, hash: PlanHash) {
-        let removed = self.plans.lock().expect("verified plans").remove(&(space, hash));
+        let removed = self
+            .plans
+            .lock()
+            .expect("verified plans")
+            .remove(&(space, hash));
         drop(removed);
     }
 
