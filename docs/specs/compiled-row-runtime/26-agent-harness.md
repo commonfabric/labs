@@ -820,7 +820,7 @@ for itself (IDENT-17). It adds these:
 | --- | --- | --- |
 | What confidentiality do the arguments of an event carry when the session acts for a person and an agent's model composed them? | At least the bound on reads the session stated, applied by the server, as the first row of [What this asks of the engine](#what-this-asks-of-the-engine) says. | It is a rule about what CFC decides. |
 | May a deployment name a harness's key as a mediator, so that the server takes the conversation's label the harness holds in place of that bound? | No, until the first question is ruled. An event would also need a part to carry it. | The same. |
-| May a request from a pattern carry a direct command, and may a child act on its parent's? | A part of a request is one where the person the run is for gave exactly this text by a press (LABEL-129, RUN-15), which [specs#169](https://github.com/commonfabric/specs/pull/169) asks. Otherwise a person's command comes in through the process that starts the harness (AGENT-50, RUN-26). A child acts under its parent turn's evidence within what its profile grants (AGENT-55). | AH-CFC-12 calls delegation a policy transition. What the transition grants is CFC's. |
+| May a child act on its parent's command? | A child acts under its parent turn's evidence within what its profile grants (AGENT-55). A press that gives a direct command to the parent covers one turn (§18.3.1.1, LABEL-129, RUN-15). | AH-CFC-12 calls delegation a policy transition. What the transition grants is CFC's. |
 
 See the [conformance statement](conformance-statement.md) for implementation
 coverage and the [correspondence procedure](../../development/cfc-spec-correspondence.md)

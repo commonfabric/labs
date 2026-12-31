@@ -55,7 +55,7 @@ These give people the most:
 | Change | A person notices | Needs first |
 | --- | --- | --- |
 | 1.5 | The shopping list opens, and one private price reads "Not shown to you" | nothing |
-| 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2; specs#157, specs#158 |
+| 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2; specs#178, specs#158 |
 | 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 3.4 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.2, 8.2 |
 
@@ -73,7 +73,7 @@ only a part of the change needs it.
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 5.11 trial | Can `Live` open the store of a test? One day, no merge |  |  | Until 5.11, every change to a write or a role is also made in `workloads/src/pattern_test/execution.rs` |
-| 15.2 | The first specs pull requests: specs#172, specs#161, #157, #158, A, #166, B, F |  |  |  |
+| 15.2 | The first specs pull requests: specs#172, specs#161, A, #166, B, F |  |  |  |
 
 ### Step 1: these need nothing that is missing
 
@@ -89,7 +89,7 @@ only a part of the change needs it.
 | 1.1c | Keep the delegation lifetime cap on retry | Every rollback build reads `delegation-lifetime-ms` |  | A retry returns `budget` without the cap |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
 | 2.2 | Data of a space carries the clause | 2.1 |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
-| 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
+| 3.2 | The kernel's release | 2.1 | specs#178, specs#158 | No caller |
 | 8.2 (part 2) | Pages for every session | Deploy the `cf` and harness that sign `Authority::Export` |  |  |
 | 13.2 | One text for each refusal |  |  | Its first text lands with 3.4, because it names `ReleasedByAction`. The check for a wished collection goes only after 1.6 |
 | 11.5b, 11.5c | `commonfabric/infra` removes both keys, then the fields go | 11.5a on every host | | 11.5a is the oldest build to go back to |
@@ -101,7 +101,7 @@ Change 1.3 and the server part of 8.2 both edit `event.rs`. Land 1.3 first.
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 3.4 | Declare and use the release | 3.2; tests in another space: 2.2 | specs#157, specs#158 | Convert every composer here: after 3.5 an unconverted one stores posts that others cannot read |
+| 3.4 | Declare and use the release | 3.2; tests in another space: 2.2 | specs#178, specs#158 | Convert every composer here: after 3.5 an unconverted one stores posts that others cannot read |
 | 1.4 | A refused write says why | 1.3 |  |  |
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
@@ -168,7 +168,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 7.4 | Remove the rest of the recognition | 7.3 | specs#158 |  |
 | 11.6b | Remove `Surface` and the endorsements | 7.3 | specs#158 |  |
 | 8.4 | A browser that belongs to an agent | 8.2, 3.5, [labs#10917](https://github.com/commonfabric/labs/pull/10917) |  |  |
-| 8.8 | Standing instructions | 7.2 | specs#169 |  |
+| 8.8 | Standing instructions | 7.2 | §18.3.1.1 | A command covers one turn |
 | 8.10 | `agent()` checks that the words ask for the act | 8.9, 7.2 | F | Measure how often it asks without need |
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |
 | 11.10 | Publishing and following, and a release beside an invitation | 11.9 | D, B |  |
