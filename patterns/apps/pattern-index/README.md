@@ -39,6 +39,9 @@ cf call "$index/share" '{"space":"did:peer:…","lineage":"…","publisher":"did
 - `release` is the newest statement and `history` the earlier ones from the
   first, all in hexadecimal. A later release has to continue the history the
   index already lists.
+- Every statement is a release. A verifying reader accepts no other kind, so a
+  publication that was handed over, retracted or deprecated cannot be listed
+  past that statement.
 - A listing holds at most 64 earlier statements, so the index lists a
   publication up to its release 65.
 - Whoever shares a publication first is the only one who changes or removes its
