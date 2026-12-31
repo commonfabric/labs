@@ -2659,13 +2659,7 @@ async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
             spaces.tab = agent(&spaces, scope.clone()).await;
         }
         let called = reply(&mut spaces.tab, event).await;
-        let mut class = refused(&called);
-        // A reply from the log states `policy` for this class, see
-        // `ReasonClass::recorded`.
-        if revoked && class == Some(ReasonClass::Policy) {
-            class = Some(ReasonClass::ENDED);
-        }
-        assert_eq!(class, refusal, "{scope:?} {called:?}");
+        assert_eq!(refused(&called), refusal, "{scope:?} {called:?}");
         spaces
             .count(if refusal.is_none() { 2.0 } else { 1.0 })
             .await;

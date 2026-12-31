@@ -146,17 +146,19 @@ dedicated worker.
   before submitting that gesture, because the
   reply contains both. When a view waits for a new baseline, that paint is not
   possible, and the text field values in the reply wait too. A composition
-  counts as an edit when it starts and when it ends. A value that waited for it
-  is applied after the field has reported the composed text, so the value cannot
-  replace that text first. Not every browser sends an event for the text that a
-  composition leaves in an element with `onInput`, so the client reports that
-  text itself. The binding of a text field is required to do three things, and
-  where a kept component does not, the component is changed. It neither submits
-  nor replaces text while an input-method composition is in progress. It shows a
-  value that arrives from the core, a reset to the empty string included, when
-  the component's property already holds that value and only the inner field
-  differs. It delivers one event for one gesture, for a component that today
-  sends both its own event and a native one.
+  counts as an edit when it starts and when it ends. A value that waited for
+  it is applied after the field has reported the composed text, so the value
+  cannot replace that text first. Not every browser sends an event for the
+  text that a composition leaves in an element with `onInput`, so the client
+  reports that text itself. When a person leaves the field and no event has
+  ended the composition, the client ends it, so that this text and what they
+  type in the next field are sent. The binding of a text field is required to do
+  three things, and where a kept component does not, the component is changed.
+  It neither submits nor replaces text while an input-method composition is in
+  progress. It shows a value that arrives from the core, a reset to the empty
+  string included, when the component's property already holds that value and
+  only the inner field differs. It delivers one event for one gesture, for a
+  component that today sends both its own event and a native one.
 - **CLIENT-12.** The first screen has a combined budget of 470,000 gzip
   bytes for WebAssembly and client JavaScript (CORE-17). Gzip each executable
   separately and sum the sizes. JavaScript includes the shell, browser host,
@@ -1342,8 +1344,10 @@ require.
   screen, and evidence is signed only for values that the control showed
   and a delivery holds. If the list replaces the screen, a reviewed
   gesture is refused with the message that the page changed. Another
-  gesture is handled if the core still has its row and its control, as
-  after any update that arrives just before a press.
+  gesture, also an edit of a text field, goes to the element of the new
+  screen that has the same template in the same rows. It is refused with
+  that message if there is not exactly one, or if its element was in an
+  embedded view.
 
   A text editor on the applied list is read-only. It asks for its address
   and opens its text after the core's first change list. An editor that this
