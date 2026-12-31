@@ -14,7 +14,10 @@ use commonfabric_core_exec::{Datum, Reference, RowKey, Value, World, client};
 use commonfabric_core_identity::sha256;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_store::{binding::Store, events::PrincipalId};
+use commonfabric_core_store::{
+    binding::Store,
+    events::{EventTarget, PrincipalId},
+};
 
 use super::{Identifier, Resolver, Target};
 use crate::{
@@ -42,6 +45,10 @@ struct Delivered {
     live: BTreeMap<(Identifier, u32, u64), Visible>,
     known: BTreeSet<(Identifier, Identifier)>,
     order: VecDeque<(Identifier, Identifier)>,
+    /// The retry targets of this session's presses. A repeated event ID for
+    /// different targets cannot name a unique predecessor.
+    presses: BTreeMap<(Identifier, Identifier), Option<EventTarget>>,
+    pressed: VecDeque<(Identifier, Identifier)>,
     /// How many connections have joined.
     connections: u64,
     /// How many refused events the session has logged.
@@ -218,10 +225,11 @@ impl MountIdentity {
     }
 }
 
+/// Bound the histories of released identifiers and press targets separately.
+const MAX_IDENTIFIERS: usize = 65_536;
+
 impl Delivered {
     fn sent(&mut self, space: Identifier, id: Identifier) {
-        // Only one-shot results and receipts share the history budget.
-        const MAX_IDENTIFIERS: usize = 65_536;
         let key = (space, id);
         if self.known.insert(key) {
             self.order.push_back(key);
@@ -304,6 +312,35 @@ impl SessionIds {
         head.view.labels = Published::default();
         head.view.plans = Published::default();
         self.mount(space, head);
+    }
+
+    /// Keeps the target needed to look up a press in the space's receipt log.
+    pub(crate) fn press(&self, space: Identifier, event: &EventMessage) {
+        let Some(target) = crate::queue::event_target(event) else {
+            return;
+        };
+        let key = (space, sha256(&event.client_event_id));
+        let mut table = self.table();
+        if let Some(previous) = table.presses.get_mut(&key) {
+            if *previous != Some(target) {
+                *previous = None;
+            }
+            return;
+        }
+        table.presses.insert(key, Some(target));
+        table.pressed.push_back(key);
+        if table.pressed.len() > MAX_IDENTIFIERS {
+            let first = table.pressed.pop_front().unwrap();
+            table.presses.remove(&first);
+        }
+    }
+
+    pub(crate) fn predecessor(&self, space: Identifier, id: &[u8]) -> Option<EventTarget> {
+        self.table()
+            .presses
+            .get(&(space, sha256(id)))
+            .copied()
+            .flatten()
     }
 
     /// Records a released identifier only on the session that received it.
@@ -443,7 +480,7 @@ impl Resolver<'_> {
         ids: &SessionIds,
         event: &EventMessage,
         installed: bool,
-        verified: Option<(PlanHash, &ExecutablePlan)>,
+        verified: Option<(PlanHash, PlanHash, &ExecutablePlan)>,
     ) -> Result<Datum, ReasonClass> {
         use ReasonClass::{Invalid, NotFound, Unavailable};
         // Each reference among the arguments is resolved under `access`.
@@ -458,16 +495,20 @@ impl Resolver<'_> {
         else {
             return Err(NotFound);
         };
-        if event.plan.is_some_and(|hash| hash != instance.plan.0) {
-            return Err(Invalid);
-        }
-        // The directory has already verified these exact installed bytes.
-        // Session identity, target visibility and reference checks still run.
+        // The directory verifies the path from the installed page to the
+        // handler. An applied handler declares its own argument types.
         let declarations;
         let plan = match verified {
-            Some((hash, plan)) if hash == instance.plan => plan,
+            Some((page, handler, plan))
+                if page == instance.plan && event.plan == Some(handler.0) =>
+            {
+                plan
+            }
             Some(_) => return Err(Invalid),
             None => {
+                if event.plan.is_some_and(|hash| hash != instance.plan.0) {
+                    return Err(Invalid);
+                }
                 declarations =
                     super::Declarations::load(store, instance.plan).map_err(|_| Unavailable)?;
                 &declarations.plan
@@ -817,8 +858,9 @@ impl Visible {
                 self.edits(&mut input, delivered)?;
                 continue;
             }
-            if tag == 4 {
-                delivered.extend(commonfabric_core_abi::resolve::session_rows(&mut input)?);
+            if matches!(tag, 4 | 5) {
+                let named = commonfabric_core_abi::resolve::session_rows(tag, &mut input)?;
+                delivered.extend(named);
                 continue;
             }
             let key = (Source::Relation(input.u32()?), input.fixed()?);
@@ -1221,6 +1263,7 @@ mod visibility_tests {
             },
             created_at: 0.,
             owning_row: None,
+            provenance: Default::default(),
             arguments: Default::default(),
             dependencies: vec![],
         };
@@ -1308,6 +1351,7 @@ mod visibility_tests {
             session_values: vec![0; 4],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         };
         assert!(ids.permits(&event));
         let mut delta = 1u32.to_le_bytes().to_vec();

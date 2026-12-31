@@ -1,7 +1,10 @@
 //! Keeps a list's scan identity through filtering, sorting, windows, search
 //! and the final projection of item holes and event arguments.
 use super::*;
-use crate::lower::search::Ranker;
+use crate::{
+    frontend::member_of,
+    lower::{search::Ranker, sites::path_in},
+};
 mod indexed;
 
 pub(super) struct CollectionRows {
@@ -24,12 +27,16 @@ struct Pipeline {
     ready: Set<InputId>,
     wishes: Set<String>,
     guards: Vec<GuardedInput>,
+    /// The inputs whose availability a stage tests. Rows reach the other stages
+    /// although such an input has no value, so these get the reason as well.
+    tested: Set<InputId>,
 }
 
 pub(super) struct PipelineOutput {
     pub nodes: Vec<QueryNode>,
     pub inputs: Set<ViewInput>,
     pub parameters: Vec<Parameter>,
+    pub guards: Vec<GuardedInput>,
     pub edge: QueryEdge,
     pub value: Value,
     pub mapped: bool,
@@ -66,6 +73,50 @@ impl Pipeline {
         }
         QueryArgument::Parameter { id: p.id }
     }
+
+    /// Adds inputs whose availability a new stage tests, and gives the reason of
+    /// a missing one to the stages before it.
+    fn test_inputs(&mut self, inputs: Vec<InputId>) {
+        let known = self.tested.len();
+        self.tested.extend(inputs);
+        if self.tested.len() == known {
+            return;
+        }
+        let missing = |id| {
+            self.parameters.iter().any(|p| {
+                p.id == id
+                    && matches!(p.source, ParameterSource::Input { input }
+                        if self.tested.contains(&input))
+            })
+        };
+        for node in &mut self.nodes {
+            if let Operator::Project {
+                function,
+                arguments,
+                ..
+            } = &mut node.operator
+            {
+                let shared = QueryArgument::shared_function(arguments);
+                for argument in arguments {
+                    if let QueryArgument::Parameter { id } = *argument
+                        && missing(id)
+                    {
+                        let consumers = shared.into_iter().chain([*function]);
+                        self.guards.extend(consumers.map(|consumer| GuardedInput {
+                            parameter: id,
+                            path: vec![],
+                            consumer,
+                        }));
+                        *argument = QueryArgument::GuardedParameter {
+                            id,
+                            path: vec![],
+                            available: false,
+                        };
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Frame {
@@ -97,18 +148,51 @@ impl Frame {
     }
 }
 
-/// The object and the field that `e` reads, as in `s.mine.items` or
-/// `s.mine?.items`.
-fn member_of<'e, 'a>(e: &'e Expression<'a>) -> Option<(&'e Expression<'a>, &'e str)> {
-    let member = match e.get_inner_expression() {
-        Expression::StaticMemberExpression(member) => member,
-        Expression::ChainExpression(chain) => match &chain.expression {
-            ChainElement::StaticMemberExpression(member) => member,
-            _ => return None,
-        },
+/// Whether `e` is `[]`.
+fn empty(e: &Expression) -> bool {
+    matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty())
+}
+
+/// The list that `e` gives where an instance is there, if it gives no rows
+/// otherwise. A query reads no rows from the list of an absent instance, so the
+/// test adds nothing: `s.topic && s.topic.items`, `s.topic?.items ?? []` or
+/// `s.topic === undefined ? [] : s.topic.items`. `text` is the source.
+fn list_if_present<'e, 'a>(e: &'e Expression<'a>, text: &str) -> Option<&'e Expression<'a>> {
+    let written = |e: &Expression| {
+        let span = e.get_inner_expression().span();
+        text.get(span.start as usize..span.end as usize)
+    };
+    let absent = |e: &Expression| matches!(e.get_inner_expression(), Expression::Identifier(id) if id.name == "undefined");
+    let (test, there, list) = match e.get_inner_expression() {
+        Expression::LogicalExpression(either) if either.operator.as_str() == "&&" => {
+            (&either.left, true, &either.right)
+        }
+        Expression::LogicalExpression(either) => {
+            return empty(&either.right).then_some(&either.left);
+        }
+        Expression::ConditionalExpression(c) if empty(&c.alternate) => {
+            (&c.test, true, &c.consequent)
+        }
+        Expression::ConditionalExpression(c) if empty(&c.consequent) => {
+            (&c.test, false, &c.alternate)
+        }
         _ => return None,
     };
-    Some((&member.object, &member.property.name))
+    let (tested, present) = match test.get_inner_expression() {
+        Expression::BinaryExpression(b) => {
+            let present = match b.operator.as_str() {
+                "!==" => true,
+                "===" => false,
+                _ => return None,
+            };
+            let sides = [(&b.left, &b.right), (&b.right, &b.left)];
+            let (tested, _) = sides.into_iter().find(|(_, other)| absent(other))?;
+            (tested, present)
+        }
+        _ => (test, true),
+    };
+    let (instance, _) = member_of(list)?;
+    (present == there && written(tested) == written(instance)).then_some(list)
 }
 
 impl<'a> Lower<'a, '_> {
@@ -586,7 +670,7 @@ impl<'a> Lower<'a, '_> {
             return Ok(self
                 .state
                 .get(&name)
-                .filter(|s| s.field.is_none() && self.plan.inputs[&s.input].wish.is_none())
+                .filter(|s| s.field.is_none())
                 .map(|_| false));
         }
         let mut inputs = Vec::new();
@@ -666,11 +750,34 @@ impl<'a> Lower<'a, '_> {
         let prefix = sources.len() as u32;
         prune(&mut sources, live);
         let mut arguments = vec![];
-        for param in params {
-            if !live.contains_key(&ValueId(prefix + param.id.0)) {
-                continue;
+        let types = &self.projection.as_ref().unwrap().base.types;
+        let is_wrapper = |param: &Parameter| {
+            let ty = types[param.id.0 as usize];
+            matches!(self.plan.types[ty.0 as usize], TypeDef::Available { .. })
+        };
+        let is_live = |param: &&Parameter| live.contains_key(&ValueId(prefix + param.id.0));
+        // The inputs whose availability the callback itself tests. It then handles
+        // that the value is missing.
+        let mut tested = vec![];
+        for param in params.iter().filter(is_live) {
+            if let ParameterSource::Input { input } = param.source
+                && is_wrapper(param)
+                && !guards.contains(&ValueId(param.id.0))
+            {
+                tested.push(input);
             }
-            if guards.contains(&ValueId(param.id.0)) {
+        }
+        pipe.test_inputs(tested);
+        for param in params.iter().filter(is_live) {
+            let wrapper = is_wrapper(param);
+            let mut guarded = guards.contains(&ValueId(param.id.0));
+            if let ParameterSource::Input { input } = param.source
+                && pipe.tested.contains(&input)
+            {
+                pipe.inputs.insert(ViewInput::Binding { input });
+                guarded = true;
+            }
+            if guarded {
                 pipe.parameter(param);
                 pipe.guards.push(GuardedInput {
                     parameter: param.id,
@@ -680,14 +787,16 @@ impl<'a> Lower<'a, '_> {
                 arguments.push(QueryArgument::GuardedParameter {
                     id: param.id,
                     path: vec![],
-                    available: true,
+                    available: wrapper,
                 });
                 continue;
             }
             match param.source {
                 ParameterSource::Input { input } => {
+                    // The rows of a wished list are not stored in this instance.
                     if let Some(slot) = self.state.values().find(|s| s.input == input)
                         && slot.field.is_none()
+                        && self.plan.inputs[&input].wish.is_none()
                     {
                         let TypeDef::Array { element } = self.plan.types[param.ty.0 as usize]
                         else {
@@ -724,7 +833,11 @@ impl<'a> Lower<'a, '_> {
         Some((key, init))
     }
 
-    fn list_initializer(&self, file: &str, mut e: &'a Expression<'a>) -> &'a Expression<'a> {
+    pub(super) fn list_initializer(
+        &self,
+        file: &str,
+        mut e: &'a Expression<'a>,
+    ) -> &'a Expression<'a> {
         for _ in 0..64 {
             let Some((_, init)) = self.list_alias(file, e) else {
                 break;
@@ -732,6 +845,27 @@ impl<'a> Lower<'a, '_> {
             e = init;
         }
         e.get_inner_expression()
+    }
+
+    /// The field of the state that `e` stands for, as `s.mine`, or a constant with
+    /// this value.
+    fn state_field(&self, f: &Frame, e: &'a Expression<'a>) -> Option<String> {
+        let source = self.list_initializer(&f.file, e);
+        for e in [e, source] {
+            if let Some(Binding::Field(name)) = self.binding(f, e) {
+                return Some(name);
+            }
+        }
+        // `const { mine } = s` copies the value of the field.
+        let Expression::Identifier(id) = source else {
+            return None;
+        };
+        let (file, symbol) = self.graph.symbol(&f.file, id)?;
+        let from = self.graph.sources[file.as_str()].taken.get(&symbol);
+        let from = from.filter(|v| !v.each && v.kind == VariableDeclarationKind::Const)?;
+        let whole = matches!(self.binding(f, from.value), Some(Binding::State));
+        let path = whole.then(|| path_in(from.pattern, symbol))??;
+        Some(path.strip_prefix('.')?.to_owned())
     }
 
     // Evaluate a captured array and its lookup tables once. Sorting and slicing
@@ -1068,13 +1202,11 @@ impl<'a> Lower<'a, '_> {
             return Ok(None);
         };
         let input = &self.plan.inputs[&slot.input];
-        Ok(
-            (staged && slot.field.is_none() && input.wish.is_none()).then_some(CollectionRows {
-                owned: input.default.is_some(),
-                search,
-                equality,
-            }),
-        )
+        Ok((staged && slot.field.is_none()).then_some(CollectionRows {
+            owned: input.default.is_some(),
+            search,
+            equality,
+        }))
     }
 
     /// Assigns the longest keys first so an equality can share an ordered
@@ -1092,6 +1224,9 @@ impl<'a> Lower<'a, '_> {
         for (id, read) in reads {
             let relation = read.relation;
             let def = &self.plan.relations[&relation];
+            let Some(declared) = read.declares_read(&self.plan, id) else {
+                continue;
+            };
             let existing = def.indexes.iter().find_map(|(&id, index)| {
                 matches!(index,IndexDef::Ordered{keys} if read.accepts(def,keys)).then_some(id)
             });
@@ -1107,9 +1242,9 @@ impl<'a> Lower<'a, '_> {
                             0
                         }
                 });
-                if let Some(eq) = &read.equality {
+                for test in &read.filter.tests {
                     number = number.rotate_left(13)
-                        ^ eq.field.0.wrapping_mul(0x9e3779b1)
+                        ^ test.field.0.wrapping_mul(0x9e3779b1)
                         ^ keys.len() as u32;
                 }
                 while indexes.contains_key(&SearchIndexId(number)) {
@@ -1119,6 +1254,9 @@ impl<'a> Lower<'a, '_> {
                 indexes.insert(index, IndexDef::Ordered { keys });
                 index
             });
+            if !declared {
+                continue;
+            }
             self.plan
                 .interface
                 .index_reads
@@ -1178,7 +1316,7 @@ impl<'a> Lower<'a, '_> {
         let Some(slot) = self.state.get(&name) else {
             return Ok(None);
         };
-        if slot.field.is_some() || self.plan.inputs[&slot.input].wish.is_some() {
+        if slot.field.is_some() {
             return Ok(None);
         }
         let relation = slot.relation;
@@ -1516,6 +1654,7 @@ impl<'a> Lower<'a, '_> {
             nodes: pipe.nodes,
             inputs: pipe.inputs,
             parameters: pipe.parameters,
+            guards: pipe.guards,
             edge,
             value,
             mapped,
@@ -1871,7 +2010,7 @@ impl<'a> Lower<'a, '_> {
             }
             | ViewInput::BindingRelation { relation, .. } = input
                 && !self.plan.relations[relation].allow_skip
-                && self.plan.reply(RuleId(relation.0)).is_none()
+                && self.plan.response_field(RuleId(relation.0)).is_none()
             {
                 let name = self
                     .lock
@@ -1895,29 +2034,10 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// What to write instead of listing `e` in this place, if `e` is a list of an
-    /// instance, or gives an empty list where that is absent. `None` for an
-    /// instance that a call gives, such as a part, because a page cannot pass
-    /// that to a pattern.
+    /// instance. `None` for an instance that a call gives, such as a part, because
+    /// a page cannot pass that to a pattern.
     fn list_of_instance(&self, file: &str, e: &'a Expression<'a>) -> Option<String> {
-        let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
-        let mut test = None;
-        let list = match e.get_inner_expression() {
-            Expression::LogicalExpression(either)
-                if either.operator.as_str() != "&&" && empty(&either.right) =>
-            {
-                either.left.get_inner_expression()
-            }
-            Expression::ConditionalExpression(c) if empty(&c.alternate) => {
-                test = Some(&c.test);
-                c.consequent.get_inner_expression()
-            }
-            Expression::ConditionalExpression(c) if empty(&c.consequent) => {
-                test = Some(&c.test);
-                c.alternate.get_inner_expression()
-            }
-            e => e,
-        };
-        let (object, list) = member_of(list)?;
+        let (object, list) = member_of(e)?;
         let instance = object.get_inner_expression().span();
         let checked = self.graph.checked(file, instance).ok()?.present();
         let Ty::Instance(_) = &checked else {
@@ -1932,29 +2052,8 @@ impl<'a> Lower<'a, '_> {
         {
             return None;
         }
-        let text = |span: Span| {
-            let source = self.graph.sources[file].program.source_text;
-            source.get(span.start as usize..span.end as usize)
-        };
-        let instance = text(instance)?;
-        // The advice repeats a test for an absent instance and no other one.
-        if let Some(test) = test {
-            let named = |e: &Expression| text(e.get_inner_expression().span()) == Some(instance);
-            let absent = |e: &Expression| match e.get_inner_expression() {
-                Expression::NullLiteral(_) => true,
-                Expression::Identifier(id) => id.name == "undefined",
-                _ => false,
-            };
-            let presence = match test.get_inner_expression() {
-                Expression::BinaryExpression(b) => {
-                    named(&b.left) && absent(&b.right) || absent(&b.left) && named(&b.right)
-                }
-                _ => named(test),
-            };
-            if !presence {
-                return None;
-            }
-        }
+        let source = self.graph.sources[file].program.source_text;
+        let instance = source.get(instance.start as usize..instance.end as usize)?;
         let guard = match checked.fields()?.get(list)?.ty {
             Ty::Optional(_) | Ty::Nullable(_) => format!("topic.{list} && "),
             _ => String::new(),
@@ -2045,13 +2144,19 @@ impl<'a> Lower<'a, '_> {
         if depth > 64 {
             return Err(self.plan_error(&file, site, "list pipeline too deep"));
         }
+        let text = self.graph.sources[file.as_str()].program.source_text;
+        if let Some(list) = list_if_present(e, text) {
+            return self.list_source(pipe, list, site, depth + 1);
+        }
         // A direct array member already has a named binding. Feed it to
         // the keyed list so its provider occurrences survive reordering.
-        if let Expression::StaticMemberExpression(member) = e.get_inner_expression()
-            && let Some(Binding::Field(name)) = self.binding(base, &member.object)
+        if let Some((object, list)) = member_of(e)
+            && let Some(name) = self.state_field(base, object)
+            && let field = (name.clone(), list.to_owned())
             && let Some(&input) = self
                 .projections
-                .get(&(name.clone(), member.property.name.to_string()))
+                .get(&field)
+                .or_else(|| self.optional_lists.get(&field))
         {
             let ty = self.plan.inputs[&input].ty;
             let ty = match self.plan.types[ty.0 as usize] {
@@ -2105,7 +2210,7 @@ impl<'a> Lower<'a, '_> {
                 rel.policies.existence,
                 rel.policies.write_ceiling != rel.policies.declared_floor,
             ));
-            if self.plan.inputs[&slot.input].wish.is_some() || slot.field.is_some() {
+            if slot.field.is_some() {
                 let input = slot.input;
                 pipe.inputs.insert(ViewInput::Binding { input });
                 return Ok(pipe.add(
@@ -2473,6 +2578,7 @@ impl<'a> Lower<'a, '_> {
         }
         let callback = f.block.instructions.len();
         let start = f.callback_start();
+        let mut public = Set::new();
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
@@ -2494,6 +2600,7 @@ impl<'a> Lower<'a, '_> {
             f.branch.extend(pipe.trace.iter().cloned());
             let root = self.template_root(&mut f, &mut projection, body.returned())?;
             self.install_template(Some(&f), template, root, &mut projection)?;
+            public = self.public_columns(&mut projection);
             self.record_public(&f.file, &mut projection)?;
             self.item = outer;
             let fields = projection
@@ -2533,7 +2640,7 @@ impl<'a> Lower<'a, '_> {
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
         if !wrote_capture
             && let Some(function) =
-                self.share_row_work(&mut f, arg.span(), callback, &mut arguments)?
+                self.share_row_work(&mut f, arg.span(), callback, &mut arguments, &public)?
         {
             // The shared function receives the same guarded inputs.
             for argument in &arguments {
@@ -2546,6 +2653,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
+        self.compute_first(&mut f, &public)?;
         let file = f.file.clone();
         let function = self
             .finish(f, value.ty, false)
@@ -2572,6 +2680,39 @@ impl<'a> Lower<'a, '_> {
                 first: false,
             },
         ))
+    }
+
+    /// Tells the author that the server computes these rows because they read
+    /// stored values, and that it finds a list of the tab empty (CLIENT-142).
+    fn notice_tab_list(&mut self, file: &str, span: Span, inputs: &Set<ViewInput>) {
+        let of_tab =
+            |relation: &RelationId| self.plan.relations[relation].scope == Scope::PerSession;
+        let read = |slot: &Slot| {
+            let relation = slot.relation;
+            slot.field.is_none() && inputs.contains(&ViewInput::Relation { relation })
+        };
+        let Some(name) = (self.state.iter())
+            .find(|(_, slot)| of_tab(&slot.relation) && read(slot))
+            .map(|(name, _)| name.clone())
+        else {
+            return;
+        };
+        let stored = inputs.iter().any(|input| match input {
+            ViewInput::Relation { relation }
+            | ViewInput::ThroughField {
+                target: relation, ..
+            }
+            | ViewInput::BindingRelation { relation, .. } => !of_tab(relation),
+            // An engine can bind a stored field in the browser. A server
+            // that computes the list without that binding finds no tab rows.
+            ViewInput::Binding { input } => {
+                (self.state.values()).any(|slot| slot.input == *input && !of_tab(&slot.relation))
+            }
+            _ => false,
+        });
+        if stored {
+            self.notice(file, span, TAB_LIST, &empty_tab_list(&name));
+        }
     }
 
     pub(super) fn list(
@@ -2682,6 +2823,7 @@ impl<'a> Lower<'a, '_> {
         }
         self.sinks.push(Sink {
             write: false,
+            observes_replaced: false,
             direct: None,
             destination: Trace::new(),
             site: last.ok_or_else(|| f.fail("missing list projection"))?,
@@ -2691,6 +2833,7 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             ceiling: vec![],
+            writers: None,
             dynamic: true,
         });
         let from = pipe
@@ -2702,6 +2845,7 @@ impl<'a> Lower<'a, '_> {
             from: NodeId(from as u32),
         };
         let inputs = pipe.inputs;
+        self.notice_tab_list(&f.file, c.span, &inputs);
         self.plan.views.insert(
             view,
             ViewDef {

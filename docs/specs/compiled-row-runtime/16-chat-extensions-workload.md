@@ -226,14 +226,11 @@ views can hide a shared instance, and a copy can look the same as the
 original. A run therefore records an identity at each point where an instance
 is created, and checks identities and instance counts, not only visible text.
 
-Two rules this workload uses are behind settings that are off unless a
-deployment turns them on
-([Labels and policy](08-labels-and-policy.md#settings-for-proposed-relaxations)).
-R4's check for Dan needs `release_by_gesture`, and the announcement line in
-W5 and W6 needs `skip_for_integrity`. The suite runs twice, with both off
-and with both on. With a setting off, the conditions that name it are
-replaced by the ones stated beside them for that case, and a run records
-which settings were on.
+R4's check for Dan depends on
+[`release_by_gesture`](08-labels-and-policy.md#settings-for-proposed-relaxations).
+The suite runs with that setting off and on, and records its value.
+In both runs, W5 and W6 omit a summary that lacks the required evidence
+only where the listing and its provider both permit `skip` (LABEL-92).
 
 For each run, record:
 
@@ -739,15 +736,12 @@ Pass when:
 - Cy's active list is refused at every step, because it orders every
   member by `activity`, which Cy may not read for the Secrets and the
   Restricted polls.
-- With `skip_for_integrity` on: while a Restricted poll is among the
+- While a Restricted poll is among the
   latest 20, the announcement line is refused for Ada as well as for Cy.
   Ada may read the poll, so the refusal is for integrity alone: the poll's
   `summary` lacks `ModeratorAuthored`, and its kind permits no `skip`.
   Without one, the line shows the latest Announcement among the latest 20,
   or nothing if there is none.
-- With it off, the announcement line is refused for every viewer whenever
-  one of the latest 20 lacks `ModeratorAuthored`, and shows the latest
-  message when all 20 carry it.
 - Cy's Task list shows each Task's title and `details.due`, and no
   `details.note`. The Tasks with no `due` come last, both in an ascending
   and in a descending sort. Sorted by `details.note`, Cy's read is
@@ -777,11 +771,10 @@ Pass when:
 - Adding the Sticker checked Sticker's plan against the message interface
   once.
 - The chat's plan identity is unchanged.
-- With `skip_for_integrity` on, the announcement line shows Ada's
+- The announcement line shows Ada's
   Announcement for every viewer. Bea's Text, with the same words, is never
   shown there, and neither is the Sticker, though Sticker joined after the
-  chat was compiled. With it off, the line is refused, and no viewer is
-  shown Bea's Text or the Sticker there.
+  chat was compiled.
 - Bea's "Feature" on the Announcement sets its `featured` flag. Bea's
   "Feature" on her Text is refused before the verb runs, and writes
   nothing.

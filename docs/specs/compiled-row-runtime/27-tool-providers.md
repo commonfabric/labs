@@ -94,7 +94,8 @@ trait Provider {
   | Disposition | `ok`; `failed`, with a class and whether the model can correct it; `refused`, with a class; `withheld`, with a class; or `pending`, on a person or on the provider |
   | Model view | What the model may be shown: text, typed fields, and attachments, within the tool's bound on size |
   | Raw output | The whole output, for the run's records and not for the model |
-  | Label | The label of the model view |
+  | Label | The outer label covers membership, order, count and every part without a label of its own |
+  | Parts | An optional list. Each part names a text span by index or a field by JSON Pointer, indexes the outcome's label table and may state its own origin. TOOL-8 applies to each part. A part inherits the confidentiality of its enclosing parts and keeps its own evidence |
   | Referents | The things the view names: an identity, a kind, a label, and a summary of shape for each |
   | Usage | What a model call inside the provider consumed, if there was one |
   | Resources | Anything durable the call created outside the session, with how it is found, how long it is kept, and how it is removed (AH-TOOL-9) |
@@ -205,7 +206,7 @@ engine's protocol, and a _server outcome_ is the outcome of
   ([READ-8](19-interface-and-reads.md)). A description's label is the
   label of its instance's existence, until the row of module 08 on who may
   read an instance's interface is ruled.
-- **TOOL-17.** A read's outcome carries the label of the rows it returned,
+- **TOOL-17.** A read's outcome labels each returned row and each field separately,
   from the label identifiers the server sent with them
   ([READ-10](19-interface-and-reads.md),
   [CLIENT-20](09-client-and-rendering.md)). Each row or instance a result
@@ -241,12 +242,10 @@ engine's protocol, and a _server outcome_ is the outcome of
   | No record, and the retry window has passed | `failed`, with the class `unknown-effect`, and the call is not sent again |
 
   The provider never sends an event again after a committed, an
-  `Undisclosed`, or a refused outcome. An outcome's label is the one the
-  server sends with its result or its detail. Where the server sends none,
-  the label is the engine session's bound on reads, which the server holds
-  everything it sends such a session within (IDENT-17). The two fixed
-  views carry the same label, because the disposition has a label of its
-  own (CALL-15).
+  `Undisclosed`, or a refused outcome. The provider uses the label of the observation
+  the server shows, including the disposition alone (CALL-28). If the server
+  supplies none, the engine session's bound on reads covers what the server
+  may have revealed (IDENT-17).
 - **TOOL-19.** Where the description says a verb needs a person's
   confirmation
   ([EFFECT-45](10-effects-and-agents.md#tools)), the provider records the
@@ -335,6 +334,42 @@ tools. It is a mediator for what a process in the container read.
 - **TOOL-32.** A skill acquired from a registry is fetched at a commit the
   provider pins, is identified by the digest of its content, and is kept in
   the harness's home. Acquiring one does not allow its scripts.
+- **TOOL-47.** `search_skills` searches the registry the configuration names
+  and returns metadata alone: a skill's identifier, name and source, and an
+  install count whose name says that nobody verified it. A description that
+  the registry sends is left out. Every string is bounded and loses its
+  terminal sequences, control characters and hidden characters, and a result
+  whose identifier has another form is counted and left out. A query can
+  hold what the model read, so a search is under AGENT-56.
+- **TOOL-48.** `acquire_skill` is a change, under AGENT-29 to AGENT-31 and
+  AGENT-56. It resolves the default branch of the skill's repository to a
+  commit once, and every later request names that commit. It checks each
+  file against the content that the commit's tree names. It admits the
+  regular files below the skill's directory, within bounds on their number,
+  size, depth and names. A link, a submodule, a hidden file, a path that a
+  file system could read as another, or a listing the host cut short refuses
+  the whole skill, and the refusal names its reason. So does a file under
+  `scripts/` that is not text. A package holds at most 256 files of at most
+  256 KiB each and 16 MiB in total. Acquisition follows no redirect.
+  Its outcome holds the skill's metadata and none of the skill's text.
+- **TOOL-49.** The harness records the identifier, commit, source address
+  and digests of an acquired skill for the session that acquired it. That
+  session, and a child it started whose profile reads the same store, list
+  and read the skill; no other session does. A read compares the file with
+  its digest and refuses content that changed. The text carries the label of
+  an external ingest from its address (TOOL-8), whatever the label of the
+  provider's entry asserts. A skill with `disable-model-invocation: true`
+  stays out of the catalog. To use it, the person gives a direct command
+  consisting of `/` followed by its name, including the owner and repository
+  for an acquired skill. The skills provider matches that command in the
+  current turn on each resource read and each approved local script call.
+  Acquired scripts run only inside the sandbox. A missing skill gives
+  `not-found`.
+- **TOOL-50.** Searching and acquiring are a provider entry of their own,
+  labeled by origin and with a destination, and reading is another. A
+  session that may no longer send anything to the registry can still read
+  what it acquired. A store holds content of one label. The gate checks
+  a transfer to the registry, including any release under AGENT-30.
 
 ### The knowledge provider
 
@@ -361,13 +396,10 @@ tools. It is a mediator for what a process in the container read.
   (AGENT-44). Each has the tools of its role and a ceiling, and returns a
   typed result. The provider supplies the browser's tools and starts no
   run.
-- **TOOL-37.** What may be typed into a site, and what a role may be
-  shown of a page, are decided by the kernel's test of a flow on the labels
-  of the value and of the site. A value behind a handle is sent to a site
-  only when that test passes. What label a site has is a row of
-  [module 26's rulings](26-agent-harness.md#rulings-needed).
-- **TOOL-38.** The lists that say which facts may be released to which
-  sites are configuration. A local passage selection has no site destination.
+- **TOOL-37.** The kernel checks what reaches a site as a send to everyone
+  (AGENT-56). This includes a value passed by handle. The ceiling of the
+  session bounds the page shown to the model.
+- **TOOL-38.** A local passage selection has no site destination.
   The provider receives its own admitted views for that run, their source
   records, the run clock and the context's assumption mark. It returns only
   a reference to the model. The private outcome follows the
@@ -380,8 +412,7 @@ supplies Loom's tools and the Weaver's actions this way, and the harness
 holds no name of either.
 
 - **TOOL-39.** A _tool endpoint_ is an entry of a profile: where to
-  connect, a secret, a trust kind, the tools allowed from it, the spaces
-  whose addresses it may be sent, and a `caller` object of the caller's
+  connect, a secret, a trust kind, the tools allowed from it, its recipient, and a `caller` object of the caller's
   own that is sent with every request and never read.
 - **TOOL-40.** The protocol is HTTP with JSON bodies, over a Unix socket or
   a loopback address:
@@ -403,11 +434,9 @@ holds no name of either.
 - **TOOL-42.** The endpoint's descriptors are read once, when the session
   is accepted (TOOL-4). A descriptor that does not match the schema of
   descriptors refuses the session.
-- **TOOL-43.** A handle in a reference position is sent to an endpoint as the
-  referent's address only if the endpoint's entry admits the referent's space
-  and the referent matches the type the position declares. Otherwise the call is
-  refused before it is sent (AH-TOOL-8). A referent whose space is not known is
-  admitted by no entry.
+- **TOOL-43.** A handle in a reference position denotes an address of
+  the type the position declares. The loop checks its label together with
+  the conversation for the endpoint's recipient (AGENT-56).
 - **TOOL-44.** An endpoint whose kind is mediator returns a label with
   every outcome. The endpoint's kind is the configuration's, whatever the
   endpoint says of itself (TOOL-8).
@@ -435,6 +464,8 @@ holds no name of either.
 | The address a fetch checked is not the address it connected to | TOOL-27 | T-TOOL-8 | G-027 |
 | A value behind a handle is typed into a site its label does not flow to | TOOL-37 | T-TOOL-11 | G-057 |
 | A skill a model found adds a tool or runs outside the sandbox | TOOL-30 to TOOL-32 | T-TOOL-12 | G-024 |
+| A search of a skill registry sends private text to it | TOOL-47, TOOL-50 | T-TOOL-12 | G-024 |
+| A skill's files are not the ones that were acquired | TOOL-48, TOOL-49 | T-TOOL-12 | G-024 |
 
 ## Tests
 
@@ -465,8 +496,8 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   named `addOrder` is offered under that name, and a verb named `finish`
   under the name TOOL-14 makes from it. Each verb's class is the class of
   its declared effects. The author's description is in a part marked as
-  quoted material. A read of the query gives an outcome whose label is the
-  join of its rows' labels, and the model names each row by a handle
+  quoted material. A read of the query gives an outcome with the labels of its
+  rows and fields. The model names each visible row by a handle
   (TOOL-17). A list of 500 rows is read in pages. Between two pages the last
   row that was shown leaves the list, then the last row shown moves to its
   end, then a row is added and one that was not shown moves to the front.
@@ -517,11 +548,10 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   neither a Unix socket nor loopback is refused when the session is
   opened. The endpoint's secret is in no request the scripted gateway
   received, no event, no file of the sandbox, and no file of the export
-  other than as a digest. The snapshot names the endpoint and the spaces
-  it admits.
-- **T-TOOL-11. A value and a site.** A handle whose value's label does not
-  flow to a site's label is refused as input to that site, and nothing is
-  sent to the browser host. A value whose label flows is sent. The browser
+  other than as a digest. The snapshot names the endpoint and its recipient.
+- **T-TOOL-11. A value and a site.** A private value passed by handle
+  reaches no site without an authorized release (AGENT-30). A public
+  value can be sent. The browser
   host receives operations on a page bound to a site and nothing else, and
   a browsing task runs as a child with records of its own (TOOL-35,
   TOOL-36). A search that the model service runs is absent from the
@@ -532,11 +562,17 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   sandbox through the shell tool. The tool that runs a script outside the
   sandbox is absent from a profile that does not name it, is
   absent from a parent whose child's profile names it, and is listed apart
-  from the sandbox's tools where it is present.
-- **T-TOOL-13. A handle to an endpoint.** A handle whose referent is in a
-  space the endpoint's entry does not admit, and a handle whose referent
-  is not of the type the position declares, are each refused before any
-  request to the endpoint.
+  from the sandbox's tools where it is present. A model that a person told
+  to do so finds a skill on a registry the test runs, acquires it, reads it and
+  runs its script in the sandbox. A listing that TOOL-48 refuses is refused
+  before the skill is downloaded. After a private read without a release,
+  a search and an acquisition are refused, nothing reaches the registry, and the acquired
+  skill is still read. Its content is changed on disk and the next read is
+  refused. A child reads what its parent acquired and another session does
+  not.
+- **T-TOOL-13. A handle to an endpoint.** An address can reach a service
+  across spaces and without a space. A handle of the wrong type is refused
+  before the endpoint receives the request.
 - **T-TOOL-14. A proposal.** A verb whose policy requires a person's
   confirmation is called. The outcome is `pending` on a person, the server
   holds one proposal and no order, and the run's status is `awaiting`.
@@ -612,8 +648,13 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   which provider holds it, is not decided.
 - **How the pattern index learns of a saved pattern.** TOOL-34 leaves it
   to the index. The index's own move to this engine is not specified.
-- **Where an acquired skill is kept.** Today it is written into a space.
-  TOOL-32 keeps it in the harness's home. A skill a person wants on every
-  machine would need a pattern to hold it.
+- **An acquired skill on several machines.** TOOL-32 keeps it in one
+  harness's home. A skill a person wants on every machine would need a
+  pattern to hold it.
+- **One mount for all acquired skills.** The sandbox mounts a whole store,
+  so a command can list and read what other sessions of the same store
+  acquired. The files are public, and which ones are there is not. A mount
+  for each session would need the sandbox provider to take mounts from
+  another provider.
 - **Which built-in tools may run beside others.** See the open question of
   [module 26](26-agent-harness.md#open-questions).

@@ -13,7 +13,12 @@ import {
   FrameWriter,
   readEnvelope,
 } from "./binary.ts";
-import { readEditor, writeEditor } from "./collaborative.ts";
+import {
+  editorField,
+  editorFields,
+  readEditor,
+  writeEditor,
+} from "./collaborative.ts";
 import { limits } from "./limits.ts";
 import type {
   ClientMessage,
@@ -112,6 +117,34 @@ function dictionaries(read: FrameReader) {
 
 const eventPlanTag = 1;
 
+/** The feature of a server that reads what the core states with an event. */
+export const eventProvenance = "event-provenance";
+export const statementTag = 12;
+
+function readStatement(value: Bytes, previous: Bytes | undefined) {
+  if (previous || value.length < 8) throw new TypeError("Invalid statement");
+  return value;
+}
+
+/**
+ * Removes the number of the delivery that the page showed, before an event goes
+ * out on another connection. The numbers start again there.
+ */
+export function withoutDelivery(bytes: Bytes): Bytes {
+  const event = decodeMessage(bytes);
+  if (event.kind !== "event" || !event.statement) return bytes;
+  const start = event.statement.byteOffset - bytes.byteOffset;
+  return bytes.slice().fill(0, start, start + 8);
+}
+
+/** States which delivery the page showed when the person made an event. */
+export function withDelivery(event: EventMessage, delivery: bigint) {
+  if (!event.statement) return event;
+  const statement = event.statement.slice();
+  new DataView(statement.buffer).setBigUint64(0, delivery, true);
+  return { ...event, statement };
+}
+
 /** Encodes a session message with its tagged fields. */
 export function encodeMessage(message: RowMessage): Bytes {
   const writer = new FrameWriter();
@@ -121,6 +154,7 @@ export function encodeMessage(message: RowMessage): Bytes {
     case "edit":
     case "presence":
     case "editorClosed":
+    case "editors":
       writeEditor(writer, message);
       break;
     case "subscribe":
@@ -245,6 +279,17 @@ export function encodeMessage(message: RowMessage): Bytes {
         writer.u8(5);
         break;
       }
+      if (message.reason === "refused" && message.code === "unknown") {
+        writer.u8(255);
+        break;
+      }
+      if (
+        message.reason === "refused" &&
+        (message.code === "not-supported" || message.code === "no-view")
+      ) {
+        writer.u8(message.code === "not-supported" ? 6 : 7);
+        break;
+      }
       if (message.reason === "refused" && message.code === "budget") {
         writer.u8(4);
         writer.u8(limits.indexOf(message.bound.limit));
@@ -267,7 +312,9 @@ export function encodeMessage(message: RowMessage): Bytes {
     default:
       throw new TypeError("Invalid message tag");
   }
-  const extensions: [number, Bytes][] = [];
+  const extensions: [number, Bytes][] = "view" in message && "hole" in message
+    ? editorFields(message)
+    : [];
   if (message.kind === "event" && message.planHash !== undefined) {
     if (!/^[0-9a-f]{64}$/.test(message.planHash)) {
       throw new TypeError("Invalid event plan hash");
@@ -294,6 +341,15 @@ export function encodeMessage(message: RowMessage): Bytes {
     extensions.push([2, field.finish()]);
   }
   if (message.kind === "subscribe") {
+    if (message.page) {
+      if (message.view !== 0) throw new TypeError("Page with a view number");
+      extensions.push([
+        11,
+        new TextEncoder().encode(
+          (message.page === "public" ? "\x00" : "\x01") + "[UI]",
+        ),
+      ]);
+    }
     if (message.once) extensions.push([3, Uint8Array.of(1)]);
     if (message.projection !== undefined) {
       const field = new FrameWriter("payload");
@@ -324,12 +380,33 @@ export function encodeMessage(message: RowMessage): Bytes {
     if (message.sessionValues?.length) {
       extensions.push([10, message.sessionValues]);
     }
+    if (message.provenance?.length) {
+      if (!message.sessionValues?.length) {
+        throw new TypeError("Provenance without session values");
+      }
+      extensions.push([statementTag, message.provenance]);
+    }
+  }
+  if (message.kind === "event" && message.statement?.length) {
+    extensions.push([statementTag, message.statement]);
   }
   if (
     message.kind === "save" || message.kind === "saved" ||
     message.kind === "bundle"
   ) writeAdministration(message, extensions);
   return writer.finishMessage(extensions, message.session);
+}
+
+/** How to pass over the payload of a message kind that has a session route. */
+function routedPayload(kind: number): "message" | "seq" | "fields" | undefined {
+  if (kind <= 12 || kind >= 34 && kind <= 36 || kind === 45) return "message";
+  if (kind >= 20 && kind <= 29) return kind % 2 ? "seq" : "fields";
+  if (kind === 17 || kind === 37 || kind === 38) return "fields";
+}
+
+/** Whether `routeFrame()` can route this message kind. */
+export function hasRoute(kind: number): boolean {
+  return routedPayload(kind) !== undefined;
 }
 
 /** Translates a row frame between the connection and a single-session client.
@@ -339,13 +416,10 @@ export function encodeMessage(message: RowMessage): Bytes {
 export function routeFrame(bytes: Bytes, target?: number) {
   const { kind, body } = readEnvelope(bytes);
   const reader = new FrameReader(body, "payload");
-  if (kind <= 12 || kind >= 34 && kind <= 36) {
-    readMessage(reader, kind);
-  } else if (kind >= 20 && kind <= 29) {
-    if (kind % 2) reader.u64();
-  } else if (kind !== 17 && kind !== 37 && kind !== 38) {
-    throw new TypeError("Unsupported session message");
-  }
+  const payload = routedPayload(kind);
+  if (!payload) throw new TypeError("Unsupported session message");
+  if (payload === "message") readMessage(reader, kind);
+  else if (payload === "seq") reader.u64();
   const prefix = body.length - reader.rest().length;
   const fields: [number, Bytes][] = [];
   const { session = 0 } = new FrameReader(body.subarray(prefix), "payload")
@@ -373,8 +447,10 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
   let branch: bigint | undefined;
   if (message.kind === "event") {
     let planHash: string | undefined;
+    let statement: Bytes | undefined;
     const route = reader.endMessage((tag, value) => {
       if (tag === 6) branch = readBranch(value, branch);
+      if (tag === statementTag) statement = readStatement(value, statement);
       if (tag !== eventPlanTag) return;
       if (planHash !== undefined || value.length !== 32) {
         throw new TypeError("Invalid event plan hash");
@@ -386,6 +462,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       ...route,
       ...(planHash !== undefined && { planHash }),
       ...(branch !== undefined && { branch }),
+      ...(statement && { statement }),
     };
   } else if (
     message.kind === "first" || message.kind === "frame" ||
@@ -394,13 +471,26 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     const refusals: { subId: number; requestId: number; code: "not-found" }[] =
       [];
     let generation: bigint | undefined;
+    let page: "public" | "private" | undefined;
     let once: boolean | undefined;
     let rows: boolean | undefined;
     let projection: number[] | undefined;
     let sessionValues: Bytes | undefined;
+    let provenance: Bytes | undefined;
     const route = reader.endMessage((tag, value) => {
       if (message.kind === "subscribe" && tag === 6) {
         branch = readBranch(value, branch);
+      }
+      if (message.kind === "subscribe" && tag === 11) {
+        if (
+          page || message.view !== 0 || value[0] > 1 ||
+          value.length !== 5 ||
+          value[1] !== 0x5b || value[2] !== 0x55 || value[3] !== 0x49 ||
+          value[4] !== 0x5d
+        ) {
+          throw new TypeError("Invalid page subscription");
+        }
+        page = value[0] === 0 ? "public" : "private";
       }
       if (message.kind === "subscribe" && tag === 9) {
         if (rows || value.length !== 1 || value[0] !== 1) {
@@ -414,6 +504,10 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
           throw new TypeError("Invalid session values");
         }
         sessionValues = value;
+        return;
+      }
+      if (message.kind === "subscribe" && tag === statementTag) {
+        provenance = readStatement(value, provenance);
         return;
       }
       if (message.kind === "subscribe" && (tag === 3 || tag === 4)) {
@@ -452,6 +546,9 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       generation = new FrameReader(value, "payload").u64();
     });
     if (message.kind === "subscribe") {
+      if (provenance && !sessionValues) {
+        throw new TypeError("Provenance without session values");
+      }
       if (generation !== undefined && !message.positions) {
         throw new TypeError("Missing generation positions");
       }
@@ -462,10 +559,12 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
           ? { positions: { ...message.positions, generation } }
           : {}),
         ...(branch !== undefined && { branch }),
+        ...(page && { page }),
         ...(once ? { once } : {}),
         ...(rows ? { rows } : {}),
         ...(projection ? { projection } : {}),
         ...(sessionValues ? { sessionValues } : {}),
+        ...(provenance ? { provenance } : {}),
       };
     }
     if (
@@ -496,6 +595,14 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       };
     }
     return { ...message, ...route };
+  } else if ("hole" in message && "view" in message) {
+    let at: ReturnType<typeof editorField> | undefined;
+    const route = reader.endMessage((tag, value) => {
+      const field = editorField(tag, value);
+      if (field.at && at) throw new TypeError("Duplicate editor address");
+      if (field.at) at = field;
+    });
+    return { ...message, ...route, ...at };
   } else if (message.kind !== "unknown") {
     return { ...message, ...reader.endMessage() };
   }
@@ -578,6 +685,7 @@ function readMessage(
     case 34:
     case 35:
     case 36:
+    case 45:
       return readEditor(read, kind);
     case 0: {
       const subId = read.u32();
@@ -707,17 +815,34 @@ function readMessage(
             bound: { limit, value },
           };
       }
-      if (reason === 5) {
+      if (reason === 5 || reason === 6 || reason === 7) {
         return {
           kind: "refusal",
           seq,
           subId,
           requestId,
           reason: "refused",
-          code: "unavailable",
+          code: reason === 5
+            ? "unavailable"
+            : reason === 6
+            ? "not-supported"
+            : "no-view",
         };
       }
-      if (reason > 1) throw new TypeError("Invalid refusal reason");
+      // Each of these belongs to the other kind of request.
+      if (reason === 2 || reason === 3) {
+        throw new TypeError("Invalid refusal reason");
+      }
+      if (reason > 1) {
+        return {
+          kind: "refusal",
+          seq,
+          subId,
+          requestId,
+          reason: "refused",
+          code: "unknown",
+        };
+      }
       return reason === 1
         ? {
           kind: "refusal",
@@ -953,6 +1078,9 @@ export function encodeSettled(message: Settled): Bytes {
     case "admitted":
       state.u8(1);
       break;
+    case "unknown":
+      state.u8(255);
+      break;
     case "not-recorded":
       state.u8(2);
       if (BigInt.asIntN(64, reply.trimmedBeforeMs) !== reply.trimmedBeforeMs) {
@@ -993,7 +1121,9 @@ export function decodeSettled(bytes: Bytes): Settled {
       if (outcome.kind === "busy" || outcome.kind === "rejected") {
         throw new TypeError("Expected durable outcome");
       }
-      state = { kind: "found", outcome: { clientEventId, ...outcome } };
+      state = outcome.kind === "unknown"
+        ? outcome
+        : { kind: "found", outcome: { clientEventId, ...outcome } };
       break;
     }
     case 1:
@@ -1006,11 +1136,12 @@ export function decodeSettled(bytes: Bytes): Settled {
       };
       break;
     default:
-      throw new TypeError("Invalid settlement state");
+      state = { kind: "unknown" };
+      payload.rest();
   }
   payload.end();
   const metadata = fields.get(3);
-  if (metadata) {
+  if (metadata && state.kind !== "unknown") {
     if (
       state.kind !== "not-recorded" ||
       (metadata.length !== 8 && metadata.length !== 16)

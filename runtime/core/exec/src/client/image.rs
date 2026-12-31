@@ -416,6 +416,10 @@ pub(super) struct Refresh<'a> {
 }
 
 impl Decoded {
+    pub(super) fn row(&self, key: &RowKey) -> Option<&Row> {
+        self.rows.get(key)
+    }
+
     pub fn refresh(
         &self,
         confirmed: &Confirmed,
@@ -868,6 +872,8 @@ fn bind_inputs(
     plan: &ExecutablePlan,
     public: &TimedLabel,
 ) -> Result<(), Refusal> {
+    // The state of a call is found under this instance (LANG-136).
+    world.issue_instance = Some(Id::from_bytes(policy.instance));
     for (&input, field) in &policy.inputs {
         let relation = plan
             .relations

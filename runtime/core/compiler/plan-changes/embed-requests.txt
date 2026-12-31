@@ -1,0 +1,1 @@
+An embedding names its request rule, and a nearest search can compute its keys when a stored row changes.

@@ -30,10 +30,7 @@ fn entry(address: &str) -> Value {
 }
 
 fn provider(value: Value) -> Result<Browsing, Fault> {
-    Browsing::new(
-        &serde_json::from_value(value).unwrap(),
-        Some(Label::default()),
-    )
+    Browsing::new(&serde_json::from_value(value).unwrap())
 }
 
 #[test]
@@ -64,7 +61,6 @@ fn t_tool_11_configuration_requires_a_fixed_site_and_explicit_destination() {
         bad["source"]["built_in"]["settings"][name] = json!("local");
         assert!(provider(bad).is_err());
     }
-    assert!(Browsing::new(&serde_json::from_value(base).unwrap(), None).is_err());
 }
 
 #[test]
@@ -101,10 +97,6 @@ fn open_internet_rejects_local_names_literals_and_ambiguous_origins() {
     }
     base["source"]["built_in"]["settings"]["site"] = json!("https://example.org");
     assert!(provider(base.clone()).is_ok());
-    let private =
-        serde_json::from_value(json!({"confidentiality":[[{"user":"baker"}]],"integrity":[]}))
-            .unwrap();
-    assert!(Browsing::new(&serde_json::from_value(base).unwrap(), Some(private)).is_err());
 }
 
 #[derive(Default)]
@@ -146,18 +138,13 @@ struct Reader {
 
 impl Reader {
     async fn open(host: &BrowserHost, png_limit: u64) -> Self {
-        Self::with_bounds(host, png_limit, Label::default(), Label::default()).await
+        Self::with_ceiling(host, png_limit, Label::default()).await
     }
 
-    async fn with_bounds(
-        host: &BrowserHost,
-        png_limit: u64,
-        ceiling: Label,
-        release: Label,
-    ) -> Self {
+    async fn with_ceiling(host: &BrowserHost, png_limit: u64, ceiling: Label) -> Self {
         let entry: ProviderEntry =
             serde_json::from_value(entry(&host.address().to_string())).unwrap();
-        let provider = Browsing::new(&entry, Some(release)).unwrap();
+        let provider = Browsing::new(&entry).unwrap();
         let mut profile = kit_base_profile().unwrap();
         profile.ceiling = ceiling.clone();
         profile.providers.push(entry);
@@ -428,7 +415,7 @@ async fn expired_calls_and_cross_session_access_never_reach_the_host() {
 }
 
 #[tokio::test]
-async fn a_page_requires_both_bounds_and_keeps_the_first_input_across_public_calls() {
+async fn the_browser_keeps_released_inputs_and_withholds_a_blind_result() {
     let host = BrowserHost::start(SITE, |_| {
         Some(Reply::page(
             "https://bread.test/list",
@@ -439,26 +426,18 @@ async fn a_page_requires_both_bounds_and_keeps_the_first_input_across_public_cal
     let private: Label =
         serde_json::from_value(json!({"confidentiality":[[{"user":"baker"}]],"integrity":[]}))
             .unwrap();
-    for (ceiling, release) in [
-        (private.clone(), Label::default()),
-        (Label::default(), private.clone()),
-    ] {
-        let mut reader = Reader::with_bounds(&host, 0, ceiling, release).await;
-        reader.context.conversation = private.clone();
-        assert!(matches!(
-            reader.read("text").await.disposition,
-            Disposition::Refused { .. }
-        ));
-        assert_eq!(reader.provider.retained_inputs(), Some(Label::default()));
-    }
-    assert!(host.recorded().is_empty());
-    let mut reader = Reader::with_bounds(&host, 0, private.clone(), private.clone()).await;
+    let mut reader = Reader::with_ceiling(&host, 0, private.clone()).await;
     reader.context.conversation = private.clone();
     assert_eq!(reader.read("text").await.disposition, Disposition::Ok);
-    reader.context.call = "second".into();
-    reader.context.conversation = Label::default();
-    assert_eq!(reader.read("text").await.disposition, Disposition::Ok);
-    assert_eq!(reader.provider.retained_inputs(), Some(private));
+    assert_eq!(reader.provider.retained_inputs(), Some(private.clone()));
+
+    let mut blind = Reader::open(&host, 0).await;
+    blind.context.conversation = private;
+    assert!(matches!(
+        blind.read("text").await.disposition,
+        Disposition::Withheld { .. }
+    ));
+    assert_eq!(blind.provider.retained_inputs(), Some(Label::default()));
     assert_eq!(host.recorded().len(), 2);
 }
 

@@ -442,7 +442,7 @@ impl Read<'_, '_> {
             id: Id::from_bytes([0; 32]),
             record: Datum::new(
                 Value::Reference(Reference::Row(RowKey::start(relation))),
-                self.observation.clone(),
+                self.computed(),
             ),
             order: ordinal(0),
         };
@@ -476,7 +476,11 @@ impl Read<'_, '_> {
     ) -> Option<Rows> {
         let e = self.evaluator;
         if query.row_set_mode != RowSetMode::Strict
-            || e.plan().relations[&relation].scope != Scope::PerSpace
+            || !(e.plan().relations[&relation].scope == Scope::PerSpace
+                || e.mounted.is_some_and(|m| {
+                    m.supports(e.plan().relations[&relation].scope)
+                        && m.access.source.relation().relation == relation
+                }))
             || self.counts.observations.is_some()
             || e.derivations.is_some()
             || !self.unavailable.is_empty()
@@ -605,6 +609,10 @@ impl Read<'_, '_> {
             .ok()?;
         self.reserve_rows(&sample, n).ok()?;
         self.charge(n + 1).ok()?;
+        if first {
+            // A first match depends on earlier observations across rows.
+            self.share();
+        }
         let mut args = Vec::new();
         self.append_arguments(&mut args, arguments, params).ok()?;
         let mut hits = index.candidates(self.evaluator, site.function, &args, self.labels)?;
@@ -690,7 +698,8 @@ impl Read<'_, '_> {
         let observation = self.observation.clone();
         let fuel = std::mem::replace(&mut self.fuel, Fuel::new(u64::MAX));
         let row = self.for_row(|read| {
-            read.shared.clone_from(scan_label);
+            read.shared = Observed::default();
+            cfc::depend(read.labels, &mut read.shared, scan_label)?;
             read.index_row(index, site, i)
         });
         let row = row.ok()?;
@@ -716,7 +725,12 @@ impl Read<'_, '_> {
         } else {
             self.predicate(function, row)?
         };
-        row.record.label = cfc::join(self.labels, &self.shared, &row.record.label)?;
+        if kept {
+            row.record.label = self
+                .labels
+                .passed_on(&[&row.record.label], LedBy::Data(&self.shared))
+                .map_err(|_| Refusal::Refused)?;
+        }
         if !first {
             self.shared = shared;
         }

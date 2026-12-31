@@ -97,6 +97,7 @@ fn save(
                 lock: &lock,
                 previous_lock,
                 recompiled: None,
+                created: Default::default(),
                 consumers: &[],
                 diagnostics: vec![],
             })
@@ -105,7 +106,7 @@ fn save(
 }
 
 #[test]
-fn publishing_binds_the_owner_session_running_compile_history_and_audience() {
+fn publishing_binds_the_owner_running_compile_history_and_audience() {
     let key = SigningKey::from_seed(&[41; 32]);
     let actor = PrincipalId(key.did().digest());
     let p = plan(1, 1);
@@ -131,7 +132,7 @@ fn publishing_binds_the_owner_session_running_compile_history_and_audience() {
     };
     let mut agent = event(actor, &[2; 16]);
     agent.session.acts_for = true;
-    refused(publish(&mut s, agent, &first), ReasonClass::Guard);
+    refused(publish(&mut s, agent, &first), ReasonClass::SCOPE);
     let mut corrupt = first.clone();
     corrupt.signature[0] ^= 1;
     refused(
@@ -322,8 +323,33 @@ fn publishing_binds_the_owner_session_running_compile_history_and_audience() {
     assert!(verify_publication!(&records).is_some());
 }
 
+#[test]
+fn an_agent_delivers_the_publishers_signed_release() {
+    let key = SigningKey::from_seed(&[2; 32]);
+    let actor = PrincipalId(key.did().digest());
+    let mut s = create("delegated-publication", actor);
+    let p = plan(1, 1);
+    save(&mut s, event(actor, &[1; 16]), &p, false).unwrap();
+    let signed = statement(&key, 1, 1, None, release(&verify_plan(&p).unwrap()));
+    let e = agent_for(&mut s, actor, &[2; 16]);
+    let receipt = submit_publication!(
+        &mut s,
+        e,
+        Verb::Publish,
+        &signed.encode().unwrap(),
+        Some(Audience::Members),
+        None
+    )
+    .unwrap();
+    committed(&receipt);
+}
+
 fn agent(s: &mut SpaceInstance, key: &'static [u8]) -> Event<'static> {
-    let mut e = event(SECOND, key);
+    agent_for(s, SECOND, key)
+}
+
+fn agent_for(s: &mut SpaceInstance, actor: PrincipalId, key: &'static [u8]) -> Event<'static> {
+    let mut e = event(actor, key);
     e.session.acts_for = true;
     e.session.session_signing_key = [8; 32];
     s.set_call(Some(Call {
@@ -635,26 +661,28 @@ fn public_release_history_survives_source_edits_and_checks_previous_and_revision
     if let Action::Release { bundle, .. } = &mut first_action {
         *bundle = s.release_candidate(owner, lineage).unwrap().saved.bundle_id;
     }
+    let other = SigningKey::from_seed(&[45; 32]);
+    let wrong = statement(&other, 1, 1, None, first_action.clone());
     let first = statement(&key, 1, 1, None, first_action);
     let bytes = first.encode().unwrap();
-    let mut wrong = event(owner, &[2; 16]);
-    wrong.session.session_signing_key = [1; 32];
     refused(
         submit_publication!(
             s,
-            wrong,
+            event(owner, &[2; 16]),
             Verb::Publish,
-            &bytes,
+            &wrong.encode().unwrap(),
             Some(Audience::Everyone),
             None
         )
         .unwrap(),
         ReasonClass::Guard,
     );
+    let mut delivery = event(owner, &[3; 16]);
+    delivery.session.session_signing_key = [1; 32];
     committed(
         &submit_publication!(
             s,
-            event(owner, &[3; 16]),
+            delivery,
             Verb::Publish,
             &bytes,
             Some(Audience::Everyone),

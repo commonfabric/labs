@@ -427,6 +427,8 @@ impl<'a> Walk<'a, '_> {
                     continue;
                 }
                 Copy { value } => match get(*value)? {
+                    // A copied set inspects its member again on the first lookup.
+                    Symbol::Set(_) => return None,
                     // A copy of a text costs its length once more.
                     Symbol::Field(v) if Scalar::new(v).is_none_or(|v| v.width() != 0) => {
                         return None;

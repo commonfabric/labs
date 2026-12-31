@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, io::Read as _};
 use commonfabric_core_exec::{cfc::Session, eval::Evaluator, runtime::*};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{
-    Atom, Clearance, IntegrityAtom, Label, LabelDictionary, MemoPosition, TimedLabel,
+    Atom, Clearance, IntegrityAtom, Label, LabelDictionary, MemoPosition, Recipient, TimedLabel,
     make_principal,
 };
 use commonfabric_core_verify::{VerifiedPlan, verify_plan};
@@ -103,7 +103,12 @@ fn bound_world(
             };
             world.integrity.insert(
                 id,
-                Clearance::new(&make_principal(0, &[]), &[floor], MemoPosition::default()),
+                Clearance::new(
+                    &make_principal(0, &[]),
+                    &[floor],
+                    MemoPosition::default(),
+                    None,
+                ),
             );
         }
     }

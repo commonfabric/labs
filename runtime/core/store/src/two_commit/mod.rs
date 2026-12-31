@@ -74,7 +74,8 @@ pub fn encode_label(label: &FactoredLabel) -> Result<Vec<u8>> {
     ))
 }
 
-pub(crate) fn decode_label(bytes: &[u8]) -> Result<FactoredLabel> {
+/// Decodes a label that `encode_label` encoded.
+pub fn decode_label(bytes: &[u8]) -> Result<FactoredLabel> {
     let Expression(plain, units) =
         rmp_serde::from_slice(bytes).map_err(|_| Error::Format("Invalid trigger label"))?;
     let units = units

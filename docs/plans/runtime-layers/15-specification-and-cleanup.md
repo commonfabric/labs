@@ -13,15 +13,6 @@ procedure](../../development/cfc-spec-correspondence.md) says both.
 
 ## Today
 
-**Markers.** 35 of the 60 permitted `SPEC-PENDING` markers are in use, 25 for
-specs#126. Three name merged pull requests: `loop/src/calls.rs:743`,
-`loop/src/session.rs:1992` and `cf-harness/src/service.rs:1292` in `harness/`.
-Paths are in `runtime/core/`.
-
-**Rule 7** (`08-labels-and-policy.md`, "Rulings needed") puts each relaxation
-behind a setting that is off, lists five such settings, and holds back a
-deployment while a marker has no ruling. `decisions.md:73` says the same.
-
 **A page is evaluated three times.** `bindings.rs` in
 `server/src/directory/application/` computes it. `views::check` or
 `check_window` evaluates the scene of the delivered values (line 1343).
@@ -54,7 +45,7 @@ of plan 5 ends that. `editor_rows` sends only the fields that a control shows.
 
 ### Changes to the CFC specification, in order
 
-A to F are new, and A is written. The first six serve the changes that give
+A to G are new, and A is written. The first six serve the changes that give
 people the most. B and F come next, because 10.2 and 8.9 land early. The others
 are written when their plan starts.
 
@@ -64,15 +55,16 @@ are written when their plan starts.
 | 2 | specs#161, one option to choose | Only the person concerned may read the answer that they may not read a value | 1.5 for `isRefused` |
 | 3 | specs#157, as it is | A release removes a clause only if it covers every alternative | 3.2 |
 | 4 | specs#158, as it is | A press on a declared control publishes what the control showed, without an endorsement. The audience of a field without readers is the members of its space, and a member of X may lift `Space(X)` | 3.2, 3.4 |
-| 5 | A: specs#173, open | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit. A declaration that names the acting person is bound at the write. Still to add: a space fits another one if everybody who reads the second reads the first (plan 2) | 2.5, 2.5b, 13.1 |
+| 5 | A: specs#173, open | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit. A declaration that names the acting person is bound at the write. Still to add: a space fits another one if everybody who reads the second reads the first (plan 2) | 2.5, 13.1 |
 | 6 | specs#166, amended | One statement for every service, not only models. Typed text has the readers of its field | 6.2a, 6.5, 6.6 |
 | 7 | E | A refused list withholds its place and not the page (§8.17.2) | 1.6 |
-| 8 | specs#50, one sentence | The runtime names no second author for an unchanged value | 4.2 for `attest`, 4.3 |
+| 8 | specs#50, one sentence | The runtime names no second author for an unchanged value | 4.3 |
 | 9 | B | Members change by a press that showed person, role and space, or by what F accepts. An event may come from a person without a role if the code declares it | 10.2, 10.5 |
 | 10 | F | An agent's statement is evidence that its person asked for an act. It can release what the agent read, for now, with a reason, although §3.8.4 asks for more. It also releases that the agent acted, for this one act, and is accepted with an act that is not an event. It is weaker than a command, and the person's policy says for which acts it is enough (text in plan 8; §3.8.4, §4.9.6, §18.3.6) | 8.9 |
 | 11 | specs#169, amended | A declared control gives a command, also for acts outside the space | 8.5, 8.6, 8.8 |
-| 12 | D | The label of a saved revision, and the evidence that a restored value keeps | 11.8, 11.11 |
+| 12 | D | The label of a saved revision and the clause that names it on what it writes | 11.8 |
 | 13 | C | A signed statement that a server carries is evidence of the acting person. How long a membership answer holds. Opening an embedded address tells its server | 9.6 |
+| 14 | G | A space answers only people who have a role in it. An entry in its member list can name a group. The fact that admitted a write is part of what decided it, and joining releases it ([plan 16](16-groups.md)) | 16.1, 16.3 to 16.9 |
 
 Most changes follow specs#158, so it states only what 3.2 and 3.4 need.
 specs#157 is based on `codex/cfc-chain-proofs`, not on `main`; its author says
@@ -80,9 +72,8 @@ whether it can move. The code conforms to specs#165 already. specs#168 uses the
 gate of A and follows it.
 
 Each pull request has one marker, at the function of the kernel that decides.
-Change 1 frees three, and the merge of specs#126 frees 25. A change of what CFC
-decides that carries out no ruling still waits for one. The repair of a leak
-that CFC already forbids needs neither a ruling nor a marker.
+A change to what CFC decides waits for a ruling. A repair of a leak that CFC
+already forbids needs neither a ruling nor a marker.
 
 ### Checks
 
@@ -96,40 +87,26 @@ that CFC already forbids needs neither a ruling nor a marker.
 
 ## Changes
 
-1. **Text that is out of date.** Remove the three markers, and in rule 7 and
-   `decisions.md:73` the settings and the condition on a deployment. Each row of
-   the table of settings goes with its code (plans 3, 10, 11). Move the answered
-   rows out of "Rulings needed"; 16 stay.  +60 −150. With 11.1. Depends on
-   nothing.
 2. **Specs pull requests** as ordered above, each with prose, pseudocode, Lean
    and paper. Depends on nothing.
-3. **Requirements that contradict the guide.** This change edits text only:
-   EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the label
-   of the row", not "the grant check"), and DATA-57 (the owner of a space
-   removes a statement if the pattern declares it). Remove the repeats LANG-24,
-   EFFECT-2, XSPACE-42 and VIEW-28. The other texts change in the pull request
-   that changes the code:
+3. This change has landed. The following requirements change with the code
+   that implements them.
 
    | With | Requirement | New text |
    | --- | --- | --- |
    | 1.3 | LABEL-74 | A check that lacks an input ends with a fault, not with the reason `label` |
    | 3.4 | LABEL-98 | A press on a declared control can release a wished value |
-   | 6.2a | EFFECT-46, LIFE-89 | The label of the request and the recipient decide, not a ceiling, also in `cf test` |
    | 6.5 | TOOL-8, TOOL-44 | A setting does not lower a label. The kernel decides from evidence |
-   | 8.1 | LABEL-54 | An agent's session gets changes when a person's does |
-   | 8.3 | FOLLOW-4 | The signature of the release decides, not the kind of session |
+   | 8.2 | LABEL-54 | An agent's session gets changes when a person's does |
    | 8.7 | AGENT-33, AH-CFC-9 | No mode in which labels do not decide. Only an act outside the space needs a command |
+   | 8.7 | AGENT-30, 39, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19 | As plan 8 says under Specification |
+   | 8.12 | TOOL-20, TOOL-48 to 50 | An agent lists what its person sees. A skill belongs to the person |
    | 9.5 | EFFECT-58 | The receipt also holds in another space, which gets the bytes |
    | 10.4 | CLIENT-73, CLIENT-126 | A declared control in the pattern suffices, without a surface of the shell |
    | 11.6 | LABEL-103 | The template belongs to the handler's plan. No deployment policy admits it |
 
-   REPLICA-38 stays until specs#143 says whether a device may keep rows; nothing
-   is built. +40 −90. Depends on 1.
-4. **Postponed: citations.** 60 of the 116 requirements of module 08 say what a
-   label means. Each names its section, and the pull request lists them. One
-   without a section goes into a table "No section yet" at the end, with the
-   pull request that will say it, or "none". No specs pull request is opened for
-   a requirement alone, and no code waits for this.
+   REPLICA-38 follows the owner's ruling of December 31, 2026. [Keep the rows in
+   the browser](../client-row-store.md) builds it.
 5. This change has landed. "Today" describes the result.
 6. **The repeated check becomes a test, if the measurement says so.** First
    measure, with a local build that returns after the first loop of
