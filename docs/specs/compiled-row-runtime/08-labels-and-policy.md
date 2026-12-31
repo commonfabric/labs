@@ -302,8 +302,10 @@ Checks run in four places:
   checked against the stored clause (§8.12.5). The principal is the one of
   LABEL-24 and LABEL-99. For the values given at an installation it is
   whoever installs. A default in a pattern's source has no writer and gets
-  no clause, and neither does a field that each principal has for itself. A
-  role in the clause is stored with the members it has at the write. The
+  no clause. For a field that each principal or session has for itself, the
+  engine puts the declared readers on the written value and includes them in
+  the observation of the outcome. A role in the clause is stored with the
+  members it has at the write. The
   clause is added after the event is admitted, so it does not limit the
   other writes of the event. This requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
