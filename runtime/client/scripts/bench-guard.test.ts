@@ -3,6 +3,7 @@ import { expect } from "@std/expect";
 import { minOf } from "@commonfabric/collections/math";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { findCause } from "./bench-cause.ts";
 import {
   checkEnvironment,
   commitsSince,
@@ -17,6 +18,7 @@ import {
   runVersions,
   slownessOf,
   table,
+  timeLimits,
 } from "./bench-guard.ts";
 
 describe("bench-guard", () => {
@@ -398,7 +400,7 @@ describe("bench-guard", () => {
     it("returns the accepted version and a search limit by default", () => {
       expect(readOptions({ "report-only": false }, accepted)).toEqual({
         baseline: accepted,
-        searchMinutes: 150,
+        searchMinutes: 190,
         reportOnly: false,
       });
     });
@@ -441,6 +443,43 @@ describe("bench-guard", () => {
         "| Fry a donut, socket bytes | 1000 B | 1000 B | +0.0% |",
       );
       expect(text.split("\n")).toHaveLength(6);
+    });
+  });
+
+  describe("timeLimits()", () => {
+    /** Searches `count` commits when each version takes `minutes` to time. */
+    async function search(count: number, minutes: number) {
+      const versionMinutes = 25;
+      const limits = timeLimits({ versionMinutes }, 190);
+      const commits = Array.from({ length: count }, (_, i) => "c" + i);
+      let elapsed = 0;
+      const timer = (limit: number) => ({
+        slowness: (commit: string) => {
+          elapsed += minutes;
+          return Promise.resolve([commits.indexOf(commit) >= 40 ? 1 : 0]);
+        },
+        hasTime: () => elapsed + versionMinutes <= limit,
+      });
+      const cause = await findCause(
+        { accepted: "a", commits, passed: "c0" },
+        timer(limits.search),
+        timer(limits.check),
+      );
+      return { cause, elapsed };
+    }
+
+    it("leaves time to confirm a commit that took seven timings to find", async () => {
+      const { cause, elapsed } = await search(64, 19);
+      expect(cause).toEqual({ after: "c39", commits: ["c40"] });
+      expect(elapsed).toBe(9 * 19);
+    });
+
+    it("leaves time to confirm when the search used all of its own", async () => {
+      expect(timeLimits({ versionMinutes: 25 }, 190))
+        .toEqual({ search: 190, check: 240 });
+      const { cause, elapsed } = await search(64, 190 / 7);
+      expect(cause.commits).toEqual(["c40"]);
+      expect(elapsed).toBeGreaterThan(190);
     });
   });
 });

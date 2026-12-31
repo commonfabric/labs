@@ -46,7 +46,7 @@ rules and the commit.
 | An agent, a sender, a restricted session | no | exported verbs | senders only |
 | Evidence, effects, new instances | no | yes | yes |
 | Paired edits, branches, a system verb | no | yes | no |
-| Calls to instances of the space, also with writes and from a called handler | yes | yes, not on a branch, from a response or to an instance that the event creates | "unsupported" |
+| Calls to instances of the space, also with writes and from a called handler | yes | yes, including an instance the event creates, except on a branch or from a response | "unsupported" |
 | A called handler that uses a `PerSession` value | "Unbound provider session" | `unsupported` | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
@@ -108,11 +108,11 @@ enum RowOwner { Instance, Author }
 ## Changes
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
-present choice until 7, so each change leaves `main` working. 1, 4c, 4e and 6 need
-nothing, 4d needs a ruling in `commonfabric/specs`, 4b needs 2, 7 needs 2, 4b and
-6, 11 comes directly after 7 if its trial succeeds, 8 and 9 follow in order, and
-10 comes at the end, because no person notices it. Open pull requests that come
-first: labs#10959 before 2, labs#11056 before 8.
+present choice until 7, so each change leaves `main` working. 1 and 4c need
+nothing. 4d needs a ruling in `commonfabric/specs`, 4b needs 2 and 7 needs 2,
+4b and the [cost target](#cost). 11 comes directly after 7 if its trial succeeds.
+8 and 9 follow in order. 10 comes at the end, because no person notices it.
+Open pull requests that come first: labs#10959 before 2, labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
@@ -218,15 +218,6 @@ comes first. *Tests:* a page changes a public count and calls a verb that throws
 if a private number is large; the event is refused for each number, and it commits
 if only the readers of the number may read the count.
 
-**4e. Calls to a new instance.** (+200/-20) An event can create an instance but
-cannot call it, because the store has it only after the commit. Load such an
-instance from its staged creation, so that `const slip = Slip({}); slip.note({
-text })` works in one handler.
-
-**6. Cost.** (+350/-150) Open `LabelStore` once for each event. Record the
-figures under [Cost](#cost) in the pull request. If one is missed, the same
-change keeps the rows of an instance between events, as `Worlds` does.
-
 **7. Remove the queue's implementation.** (+200/-2,700 with tests) All page
 events go to the directory. Delete `invocation`, `calls_references`,
 `BrowserBindings::evaluate`, `Transaction::deliver`, `event_preparer`, the event
@@ -297,13 +288,19 @@ another instance.
 
 ## Cost
 
-- Both implementations hold the space's turn for the whole event, so waiting
-  does not change. A press can get slower, because the directory opens
-  `LabelStore` several times and loads rows again that the queue keeps.
-- Figures, before 6 and 7: median and 95th percentile of the time
-  (`CF_WORK_LOG`) and the processor time of a press, with 100 and 10,000 rows, 1
-  and 20 open pages. The rows decoded must not grow with the list. 7 waits until
-  both times are within 10% of the queue's.
+- Both paths hold the space's turn for the whole event. The directory opens
+  the label dictionary once for an ordinary press. It checks the dictionary
+  against the projection's snapshot and the committed head. A change to the
+  classes, policies or grants requires a fresh dictionary.
+- The directory keeps decoded storage rows for one instance. It drops changed
+  rows at each commit and drops the set on a gap, a restore, a write outside
+  the log or a change of plan. Each press selects its rows again and evaluates
+  the labels for its own reader.
+- Before 7, compare the median and 95th percentile of the time
+  (`CF_WORK_LOG`) and the processor time of a press, with 100 and 10,000 rows,
+  1 and 20 open pages. Record SQLite rows read, read steps and rows decoded.
+  The rows decoded must not grow with the list. 7 waits until both times are
+  within 10% of the queue's.
 - 11 records the time of `cf test patterns/` before and after. If the tests get
   slower, the pull request says which part of the server's path costs it, because
   each press on a page pays the same.

@@ -1171,6 +1171,46 @@ impl Lower<'_, '_> {
         Ok(Some(self.install_policy(path, "authorizedWriters", policy)))
     }
 
+    /// Reports a write through a field that a page passes to a child when
+    /// the field's writer clause admits no handler of the child (LANG-120).
+    pub(super) fn foreign_write(
+        &self,
+        id: HandlerId,
+        sink: &Sink,
+        writers: &Map<PolicyId, Vec<HandlerId>>,
+    ) -> Option<Error> {
+        let policy = sink.writers?;
+        let condition = self
+            .plan
+            .policies
+            .get(&policy)?
+            .authorized_writers
+            .as_ref()?;
+        if !condition.clauses.iter().any(|c| c.alternatives.is_empty()) {
+            return None;
+        }
+        let writers = writers.get(&policy).filter(|ids| !ids.is_empty())?;
+        let name = |id: &HandlerId| {
+            let names = &self.lock.handlers.active;
+            let name = names.iter().find(|(_, number)| **number == id.0)?.0;
+            Some(format!("`{}`", name.rsplit('#').next()?))
+        };
+        let allowed = writers
+            .iter()
+            .map(name)
+            .collect::<Option<Vec<_>>>()?
+            .join(" or ");
+        let field = sink.name.strip_prefix("write to ").unwrap_or(&sink.name);
+        let mut error = sink.at.clone();
+        error.rule = "PLAN-50".into();
+        error.message = format!(
+            "{} may not write `{field}`. Only {allowed} may write this field. \
+             Take a verb of the page as an input and call it from the view.",
+            name(&id)?
+        );
+        Some(error)
+    }
+
     fn install_policy(&mut self, path: &str, role: &str, mut policy: PolicyDef) -> PolicyId {
         policy.integrity = canonical_integrity(policy.integrity);
         let id = PolicyId(self.lock.policies.active[&policy_path(Some(&self.lock), path, role)]);

@@ -246,6 +246,10 @@ pub struct Evaluator<'a> {
     /// reason in its place (VIEW-79). For a handler, an effect or a rule the
     /// whole query fails.
     pub(crate) isolated: bool,
+    /// A finished call whose result the reader may not read reads as pending.
+    pub(crate) unread_as_pending: bool,
+    /// Set once an expression of the query needed such a result.
+    pub(crate) needed_unread: Option<&'a std::cell::Cell<bool>>,
     /// Set where the world lacks relations that the plan reads. An expression
     /// that needs one of them fails by itself, and none can ask whether it is
     /// there.
@@ -336,6 +340,8 @@ impl<'a> Evaluator<'a> {
             empty_rooms: None,
             depth: 0,
             isolated: false,
+            unread_as_pending: false,
+            needed_unread: None,
             partial: false,
         }
     }
@@ -1024,6 +1030,11 @@ impl<'a> Evaluator<'a> {
                     Refusal::Refused
                 });
             }
+            // An omitted optional input denotes absence and supplies no evidence (§8.10.3.1).
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
+            if def.default.is_none() && self.world.left_out.contains_key(&id) {
+                return Ok(Datum::new(Value::Undefined, labels.public()));
+            }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
         if !self.in_scope(row) {
@@ -1117,20 +1128,24 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-/// The inputs of `part` that read as their declared default, because its page does
-/// not pass them. Nothing stores a value for such a field yet (DATA-37). The
-/// browser has the session fields.
+/// Inputs the page leaves out (DATA-37). A named part reads its declared
+/// default or, for an optional input without a default, `undefined`. The
+/// viewer's own fields, wishes and instance members have separate sources.
 pub fn left_out(
     part: &ExecutablePlan,
+    named: bool,
     passed: impl Fn(&InputId) -> bool,
 ) -> impl Iterator<Item = InputId> {
     part.inputs.iter().filter_map(move |(id, input)| {
-        let reads_default = input.default.is_some()
+        let optional = named
+            && input.scope != Some(Scope::PerUser)
+            && matches!(part.types[input.ty.0 as usize], TypeDef::Optional { .. });
+        let omitted = (input.default.is_some() || optional)
             && input.wish.is_none()
             && input.scope != Some(Scope::PerSession)
             && !part.interface.member_inputs.contains_key(id)
             && !passed(id);
-        reads_default.then_some(*id)
+        omitted.then_some(*id)
     })
 }
 

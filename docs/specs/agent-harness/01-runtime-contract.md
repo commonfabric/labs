@@ -117,8 +117,8 @@ NOT expand the allowed tool surface.
 summary, outcome, timing, and policy/mediation disposition. Sensitive raw inputs
 MAY be retained only inside the declared artifact boundary.
 
-**AH-TOOL-4.** A side-effecting tool call MUST be attributable to an authorized
-prompt slot or another explicit authority grant. Model intent alone is not an
+**AH-TOOL-4.** A call that changes something outside the fabric MUST be
+attributable to an authorized prompt slot or another explicit authority grant. Model intent alone is not an
 authority grant.
 
 **AH-TOOL-5.** Recoverable tool failures MUST return typed failure information

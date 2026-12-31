@@ -210,7 +210,7 @@ fn empties(value: &Datum, lost: &PlanSet<Id>) -> bool {
 
 /// What a field holds without the `lost` rows. A required field without a
 /// default has nothing to hold.
-fn without_rows(
+pub(super) fn without_rows(
     plan: &ExecutablePlan,
     field: &FieldDef,
     value: &Datum,
@@ -234,7 +234,7 @@ fn without_rows(
 }
 
 /// Whether the value refers to one of the rows.
-fn names(value: &Datum, rows: &PlanSet<Id>) -> bool {
+pub(super) fn names(value: &Datum, rows: &PlanSet<Id>) -> bool {
     match &*value.value {
         Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
             rows.contains(&row.id)

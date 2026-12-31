@@ -97,6 +97,7 @@ pub(crate) struct Database {
     pub(super) changed_groups: std::cell::RefCell<super::aggregate::Changes>,
     pub(super) db: Connection,
     pub(super) memory: bool,
+    pub(super) partial_projections: bool,
     work: Cell<Work>,
     // File-backed images can outlive the scan connection that installed them.
     pub(crate) blob_work: Arc<std::sync::Mutex<Work>>,
@@ -196,6 +197,7 @@ impl Database {
             declarations: Default::default(),
             labels: Default::default(),
             db,
+            partial_projections: false,
             memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
             can_end: Cell::new(false),
             blob_work: Default::default(),

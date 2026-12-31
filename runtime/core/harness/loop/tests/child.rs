@@ -46,7 +46,7 @@ fn kit_tools() -> Vec<KitTool> {
     vec![
         tool("look", ToolEffect::Read, "the parent's tool output"),
         tool("peek", ToolEffect::Read, "the child's tool output"),
-        tool("change", ToolEffect::Change, "changed"),
+        tool("change", ToolEffect::External, "changed"),
     ]
 }
 
@@ -241,14 +241,13 @@ async fn t_agent_10_a_child_changes_under_its_parents_evidence_and_names_the_del
         .await;
 
     let delegate_call = world.outcomes(&session)[0].record.call.clone();
-    // The class of the `delegate` call is the widest its profile grants,
-    // and the call passed the gate as a call of that class.
+    // The child checks the command when its call leaves.
     assert_eq!(
         world.outcomes(&session)[0].record.effect,
-        Some(harness_records::EffectClass::Change)
+        Some(harness_records::EffectClass::External)
     );
     let gate = world
-        .decisions(&session)
+        .decisions(&child_of(&world, &session).unwrap())
         .into_iter()
         .find(|decision| decision.check == Check::Gate)
         .unwrap();
@@ -267,30 +266,29 @@ async fn t_agent_10_a_child_changes_under_its_parents_evidence_and_names_the_del
 }
 
 #[tokio::test]
-async fn t_agent_10_a_child_that_may_change_is_refused_at_the_delegate_call_without_evidence() {
-    let world = world(parent(), helper(&["change"]), kit_tools());
-    world
-        .script
-        .push([delegate("delete the draft"), says("done")]);
+async fn t_agent_10_a_child_checks_authority_only_when_it_changes_something_outside() {
+    let mut tools = kit_tools();
+    tools.push(tool("archive", ToolEffect::Change, "archived"));
+    let world = world(parent(), helper(&["change", "archive"]), tools);
+    world.script.push([
+        delegate("organize"),
+        calls(&[("archive", json!({})), ("change", json!({}))]),
+        says("organized"),
+        says("done"),
+    ]);
     let session = world.open("one").await;
-
     world
-        .turn(
-            &session,
-            vec![part(PromptRole::Context, "have the draft deleted")],
-        )
+        .turn(&session, vec![part(PromptRole::Context, "organize")])
         .await;
-
+    let child = child_of(&world, &session).unwrap();
+    assert_eq!(world.kit.invoked_of("archive").len(), 1);
+    assert!(world.kit.invoked_of("change").is_empty());
     assert_eq!(
-        world.outcomes(&session)[0].record.outcome.disposition,
+        world.outcomes(&child)[1].record.outcome.disposition,
         Disposition::Refused {
             class: Class::evidence()
         }
     );
-    assert!(child_requests(&world).is_empty());
-    assert!(world.kit.invoked().is_empty());
-    assert_eq!(child_of(&world, &session), None);
-    assert_eq!(world.store.sessions().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1263,7 +1261,7 @@ async fn agent_55_a_child_makes_no_call_of_a_class_wider_than_its_delegate_call_
         let mut returned = outcome("shifted", Some(Label::default()));
         returned.described = vec![harness_records::DescribedTool {
             sink: None,
-            descriptor: descriptor("shift", ToolEffect::Change),
+            descriptor: descriptor("shift", ToolEffect::External),
             label: Some(Label::default()),
         }];
         Ok(returned)
@@ -1278,8 +1276,7 @@ async fn agent_55_a_child_makes_no_call_of_a_class_wider_than_its_delegate_call_
     ]);
     let session = world.open("one").await;
 
-    // The parent's turn holds evidence, and the `delegate` call passed the
-    // gate as a read.
+    // The parent's turn holds evidence. The child opened with a read.
     world.turn(&session, vec![command("have it shifted")]).await;
 
     assert_eq!(
@@ -1555,16 +1552,16 @@ async fn a_childs_own_prompt_limits_its_parents_next_write() {
             .turn(&session, vec![part(PromptRole::Context, "report")])
             .await;
         assert!(world.kit.invoked_of("change").is_empty());
-        let reason = if declared {
-            harness_records::write_reason::EXCEEDS
+        let class = if declared {
+            Class::label()
         } else {
-            harness_records::write_reason::UNKNOWN
+            Class::evidence()
         };
         assert!(
             world
                 .decisions(&session)
                 .iter()
-                .any(|d| d.reason.as_deref() == Some(reason))
+                .any(|d| d.class.as_ref() == Some(&class))
         );
     }
 }

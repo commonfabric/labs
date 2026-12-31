@@ -23,19 +23,20 @@ impl CallReads {
 
 /// Who began a chain of events, and how their evaluations are queued.
 pub(super) struct Scan {
+    pub(super) request: Option<[u8; 32]>,
     pub(super) writer: RuleWriter,
     pub(super) personal: bool,
     pub(super) handler: u32,
     pub(super) batch: u64,
 }
 
-impl Scan {
-    fn queued(&self, follow: restore::Follow) -> DeferredScan {
+impl DeferredScan {
+    pub(super) fn after(writer: &RuleWriter, follow: restore::Follow) -> Self {
         DeferredScan {
             depth: follow.depth.saturating_sub(1),
             follow: Some(follow),
             unfinished: Default::default(),
-            writer: self.writer.clone(),
+            writer: writer.clone(),
             deadline: 0,
             targets: Default::default(),
             failed: Default::default(),
@@ -322,6 +323,7 @@ impl Live {
         pending: &mut VecDeque<PendingInternal>,
     ) -> HostResult<Self> {
         let start = || restore::Follow {
+            request: scan.request,
             presses: scan.writer.presses.clone(),
             immediate: true,
             changed: false,
@@ -360,11 +362,14 @@ impl Live {
                 Some(queued) => queued,
                 // A handler already queued its own scan in the same
                 // batch. Keep its first hop for independent calls.
-                None if scan.personal => scan.queued(restore::Follow {
-                    changed: true,
-                    depth: 1,
-                    ..start()
-                }),
+                None if scan.personal => DeferredScan::after(
+                    &scan.writer,
+                    restore::Follow {
+                        changed: true,
+                        depth: 1,
+                        ..start()
+                    },
+                ),
                 None => continue,
             };
             if queued.writer == scan.writer
@@ -409,7 +414,7 @@ impl Live {
             let event = event.reserve_internal(scan.writer.actor, target);
             let event = event.ok_or("Missing event number")?;
             let batch = Some(scan.batch);
-            let queued = scan.queued(follow);
+            let queued = DeferredScan::after(&scan.writer, follow);
             let bytes = rmp_serde::to_vec_named(&queued)?;
             let (mut store, resume) = self.core.pause_rows()?;
             store.write(|w| {
