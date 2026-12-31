@@ -578,6 +578,15 @@ pub struct HeldValue {
     pub content: Content,
 }
 
+/// What a request or a parent supplied before a later return changed
+/// the handle's label. An absent label means the input was incomplete.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HandleInput {
+    /// The label supplied with the handle, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Label>,
+}
+
 /// One entry of a session's handle table (AGENT-37).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HandleEntry {
@@ -587,6 +596,9 @@ pub struct HandleEntry {
     pub referent: Referent,
     /// How the session came to hold it.
     pub source: HandleSource,
+    /// The original input when its label has since changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial: Option<HandleInput>,
     /// The value it names, where the session holds the value itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<HeldValue>,

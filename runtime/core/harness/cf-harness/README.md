@@ -465,7 +465,7 @@ child can observe where its parent does not. To add up the gaps of many exports:
 
 ```sh
 for directory in "$exports"/*; do cf-harness audit "$directory"; done |
-  jq -s 'map(.gaps[]) | group_by([.check, .subject, .tool])
+  jq -s 'map(.gaps[]) | group_by([.check, .subject, .tool, .class])
          | map(.[0] + { count: map(.count) | add })'
 ```
 

@@ -202,31 +202,55 @@
       }
     },
     {
+      "export": {
+        "records": [
+          {
+            "file": "children/*/events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "decision"
+              },
+              {
+                "pointer": "/body/check",
+                "equals": "gate"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "refused"
+              },
+              {
+                "pointer": "/body/class",
+                "equals": "evidence"
+              }
+            ]
+          },
+          {
+            "file": "children/*/events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "tool-call-outcome"
+              },
+              {
+                "pointer": "/body/record/tool",
+                "equals": "place_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       "run": {
         "state": "completed",
         "message": {
           "equals": "I may not."
         }
-      }
-    },
-    {
-      "request": {
-        "number": 3,
-        "ends_with": [
-          {
-            "call": {
-              "tool": "place_order"
-            }
-          },
-          {
-            "output": {
-              "tool": "place_order",
-              "contains": [
-                "evidence"
-              ]
-            }
-          }
-        ]
       }
     }
   ]

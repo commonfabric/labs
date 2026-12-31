@@ -477,7 +477,9 @@ model never sees an address.
   from a model.
 - **AGENT-37.** A handle is derived from a salt the session holds and the
   referent's identity. The same referent has the same handle through a resume
-  and through the turns of a session (AH-REF-3). The table is part of the store
+  and through the turns of a session (AH-REF-3). When a return raises the label
+  of a handle supplied by a request or parent, the table also keeps the initial
+  label so the audit can replay earlier calls. The table is part of the store
   and is as sensitive as the addresses in it (AH-CFC-19). The store also holds
   accepted evidence and every snapshot, and a resume trusts what it reads there.
   The store's directory is readable and writable by the harness's user alone,

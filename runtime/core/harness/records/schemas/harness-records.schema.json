@@ -3030,6 +3030,17 @@
           ],
           "description": "The value it names, where the session holds the value itself."
         },
+        "initial": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HandleInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The original input when its label has since changed."
+        },
         "referent": {
           "$ref": "#/$defs/Referent",
           "description": "What it names."
@@ -3044,6 +3055,23 @@
         "referent",
         "source"
       ],
+      "type": "object"
+    },
+    "HandleInput": {
+      "description": "What a request or a parent supplied before a later return changed the handle's label. An absent label means the input was incomplete.",
+      "properties": {
+        "label": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Label"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The label supplied with the handle, if known."
+        }
+      },
       "type": "object"
     },
     "HandleSource": {

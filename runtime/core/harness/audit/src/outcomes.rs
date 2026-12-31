@@ -19,7 +19,28 @@ pub(super) struct Disclosed {
     pending: BTreeMap<String, Label>,
 }
 
+fn initial_label(entry: &HandleEntry) -> Option<&Label> {
+    match &entry.initial {
+        Some(input) => input.label.as_ref(),
+        None => entry.referent.label.as_ref(),
+    }
+}
+
 impl Disclosed {
+    pub(super) fn at_open(table: &HandleTable) -> Self {
+        let mut disclosed = Self::default();
+        for entry in &table.entries {
+            if !matches!(entry.source, HandleSource::Outcome(_))
+                && let Some(label) = initial_label(entry)
+            {
+                disclosed
+                    .known
+                    .insert(entry.referent.identity.clone(), label.clone());
+            }
+        }
+        disclosed
+    }
+
     pub(super) fn advance(&mut self) {
         for (id, label) in std::mem::take(&mut self.pending) {
             self.known
@@ -27,6 +48,26 @@ impl Disclosed {
                 .and_modify(|prior| *prior = prior.join(&label))
                 .or_insert(label);
         }
+    }
+
+    /// A delegate starts after preceding reads have returned. A visible
+    /// part may have raised the label even when the outer view was public.
+    pub(super) fn check_child(&mut self, table: &HandleTable) -> Result<()> {
+        self.advance();
+        for entry in &table.entries {
+            if matches!(entry.source, HandleSource::Parent(_)) && entry.held.is_none() {
+                let given = initial_label(entry);
+                require(
+                    match (self.known.get(&entry.referent.identity), given) {
+                        (Some(minimum), Some(label)) => bounded(minimum, label),
+                        (None, None) => true,
+                        _ => false,
+                    },
+                    "AUD-24: inherited handle label",
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn remember(&mut self, identity: &str, label: Label) {
@@ -40,10 +81,7 @@ impl Disclosed {
         if let Some(held) = &entry.held {
             return Some(&held.label);
         }
-        match entry.source {
-            HandleSource::Outcome(_) => self.known.get(&entry.referent.identity),
-            HandleSource::Request(_) | HandleSource::Parent(_) => entry.referent.label.as_ref(),
-        }
+        self.known.get(&entry.referent.identity)
     }
 }
 
@@ -90,20 +128,14 @@ fn visible(event: &Event) -> Option<(&ToolOutcome, Option<&Label>)> {
 /// with. It can be above the labels in `events`, since the handle is stored
 /// before the outcome's event. It is never below one of them, and has no
 /// integrity that one of them lacks (AGENT-37).
-fn keeps_labels(entry: &HandleEntry, events: &[Event]) -> bool {
+fn keeps_labels(entry: &HandleEntry, label_at_call: Option<&Label>, events: &[Event]) -> bool {
     events.iter().filter_map(visible).all(|(outcome, label)| {
         outcome
             .referents
             .iter()
             .filter(|r| r.identity == entry.referent.identity)
             .filter_map(|r| r.label.as_ref().or(label))
-            .all(|returned| {
-                entry
-                    .referent
-                    .label
-                    .as_ref()
-                    .is_some_and(|held| bounded(returned, held))
-            })
+            .all(|returned| label_at_call.is_some_and(|held| bounded(returned, held)))
     })
 }
 
@@ -683,7 +715,10 @@ impl Records {
                     let mut returned = label.clone();
                     for part in &parts {
                         if part.at.names(visible, i) {
-                            returned = returned.join(&part.label);
+                            // The enclosing part restricts readers. It does
+                            // not change who authored the reference.
+                            returned.0.confidentiality =
+                                returned.join(&part.label).0.confidentiality;
                         }
                     }
                     disclosed.remember(&referent.identity, returned);
@@ -745,7 +780,24 @@ impl Records {
                 )?;
                 self.value(&value.content)?;
             }
-            require(keeps_labels(entry, &self.events), "AUD-24: handle label")?;
+            let final_label = entry.referent.label.as_ref();
+            if let Some(initial) = &entry.initial {
+                require(
+                    !matches!(entry.source, HandleSource::Outcome(_))
+                        && entry.held.is_none()
+                        && final_label.is_some_and(|held| {
+                            initial
+                                .label
+                                .as_ref()
+                                .is_none_or(|first| bounded(first, held))
+                        }),
+                    "AUD-24: initial handle label",
+                )?;
+            }
+            require(
+                keeps_labels(entry, final_label, &self.events),
+                "AUD-24: handle label",
+            )?;
             match &entry.source {
                 HandleSource::Outcome(call) => {
                     let returned = self.events.iter().any(|event| {
@@ -848,20 +900,32 @@ impl Records {
             })
             .ok_or("AGENT-53: missing input")?;
         let input = parent.value(input)?;
-        let named = input["handles"].as_array().is_some_and(|tokens| {
-            parent
-                .handles
-                .entries
-                .iter()
-                .filter(|held| held.referent.identity == entry.referent.identity)
-                .any(|held| tokens.iter().any(|t| t == held.handle.as_str()))
-        });
-        require(named, "AUD-5: handle the parent did not name")?;
+        let named = input["handles"]
+            .as_array()
+            .and_then(|tokens| {
+                parent.handles.entries.iter().find(|held| {
+                    held.referent.identity == entry.referent.identity
+                        && tokens.iter().any(|t| t == held.handle.as_str())
+                })
+            })
+            .ok_or("AUD-5: handle the parent did not name")?;
+        if !matches!(named.source, HandleSource::Outcome(_))
+            && let Some(label) = initial_label(named)
+        {
+            require(
+                initial_label(entry).is_some_and(|held| bounded(label, held)),
+                "AUD-24: inherited input label",
+            )?;
+        }
         let started = parent.events.iter().position(
             |event| matches!(&event.body, EventBody::ChildStarted(s) if s.child.call == *call),
         );
         require(
-            keeps_labels(entry, &parent.events[..started.unwrap_or(position)]),
+            keeps_labels(
+                entry,
+                initial_label(entry),
+                &parent.events[..started.unwrap_or(position)],
+            ),
             "AUD-24: inherited handle label",
         )
     }
@@ -879,18 +943,38 @@ mod tests {
         .unwrap();
         let entry = &mut table.entries[0];
         entry.held = None;
-        entry.source = HandleSource::Outcome("read".into());
         let private = Label(kernel::Label {
             confidentiality: vec![vec![kernel::Atom::User("ada".into())]],
             ..Default::default()
         });
         entry.referent.label = Some(private.clone());
-        let mut disclosed = Disclosed::default();
-        disclosed.remember(&entry.referent.identity, Label::default());
-        disclosed.advance();
-        disclosed.remember(&entry.referent.identity, private);
-        assert!(disclosed.input(entry).unwrap().is_public());
-        disclosed.advance();
-        assert_eq!(disclosed.input(entry), entry.referent.label.as_ref());
+        for source in [
+            HandleSource::Outcome("read".into()),
+            HandleSource::Request("input".into()),
+            HandleSource::Parent("delegate".into()),
+        ] {
+            let returned = matches!(source, HandleSource::Outcome(_));
+            table.entries[0].source = source;
+            table.entries[0].initial = (!returned).then(|| HandleInput {
+                label: Some(Label::default()),
+            });
+            let mut disclosed = Disclosed::at_open(&table);
+            let entry = &table.entries[0];
+            if returned {
+                assert!(disclosed.input(entry).is_none());
+                disclosed.remember(&entry.referent.identity, Label::default());
+                disclosed.advance();
+            }
+            disclosed.remember(&entry.referent.identity, private.clone());
+            assert!(disclosed.input(entry).unwrap().is_public());
+            disclosed.advance();
+            assert_eq!(disclosed.input(entry), entry.referent.label.as_ref());
+        }
+        table.entries[0].initial = Some(HandleInput { label: None });
+        assert!(
+            Disclosed::at_open(&table)
+                .input(&table.entries[0])
+                .is_none()
+        );
     }
 }

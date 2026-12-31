@@ -439,6 +439,122 @@ mod tests {
     }
 
     #[test]
+    fn a_transfer_uses_only_the_tools_the_session_offered() {
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        session.tools.retain(|tool| tool.as_str() != "save_note");
+        let names: Vec<_> = session
+            .offered_by_providers()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["run_command", "read_file", "list_flavors", "confirm_order"]
+        );
+        assert!(!session.grants_change(
+            "save_note",
+            crate::Leaving {
+                to: Recipient::Everyone,
+                changes: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn a_transfer_depends_on_where_the_provider_runs_and_who_receives_its_input() {
+        use crate::{EffectClass, Leaving, NetworkPosture, ProviderSource, RunsIn};
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        let local = NetworkPosture::None {};
+        let online = NetworkPosture::General {};
+        let entry = &mut session.profile.providers[0];
+        assert_eq!(
+            entry.leaving(EffectClass::Change, RunsIn::Sandbox, &local),
+            None
+        );
+        assert_eq!(
+            entry.leaving(EffectClass::Read, RunsIn::Sandbox, &online),
+            Some(Leaving {
+                to: Recipient::Everyone,
+                changes: true
+            })
+        );
+        entry.source = ProviderSource::BuiltIn {
+            provider: "fabric".into(),
+            settings: Map::new(),
+        };
+        assert_eq!(
+            entry.leaving(EffectClass::Change, RunsIn::Service, &online),
+            None
+        );
+        assert_eq!(
+            entry.leaving(EffectClass::External, RunsIn::Service, &local),
+            Some(Leaving {
+                to: Recipient::Deployment,
+                changes: true
+            })
+        );
+    }
+
+    #[test]
+    fn a_transfer_uses_a_numbered_release_only_on_a_closed_provider_input() {
+        use commonfabric_core_kernel::Check;
+        let context: crate::CallContext =
+            serde_json::from_str(include_str!("../examples/CallContext.change.json")).unwrap();
+        let session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        let mut tool = session.command("save_note").unwrap().0.clone();
+        let target = crate::Leaving {
+            to: Recipient::Everyone,
+            changes: true,
+        };
+        let send = |selected| target.may_leave(Some(&context.ceiling), &context.evidence, selected);
+        tool.input_schema = json!({"type":"object","additionalProperties":false});
+        let input = json!({"cf_release":{"command":1,"reason":"Share the note"}});
+        assert_eq!(tool.release(&input), Some(0));
+        assert_eq!(send(tool.release(&input)), Ok(()));
+        assert_eq!(send(Some(1)), Err(Check::Readers));
+        for release in [
+            json!({"command":0,"reason":"Share the note"}),
+            json!({"command":1,"reason":" "}),
+            json!({"command":1,"reason":"Share the note","extra":true}),
+        ] {
+            assert_eq!(
+                send(tool.release(&json!({"cf_release":release}))),
+                Err(Check::Readers)
+            );
+        }
+        for schema in [
+            json!({"type":"object"}),
+            json!({"type":"object","properties":{"cf_release":{}},"additionalProperties":false}),
+        ] {
+            tool.input_schema = schema;
+            assert_eq!(tool.release(&input), None);
+        }
+    }
+
+    #[test]
+    fn a_transfer_accounts_for_the_mount_named_by_a_valid_request() {
+        use crate::Mount;
+        let mounts = [Mount {
+            source: "/repo".into(),
+            target: "/workspace".into(),
+            label: None,
+            writable: false,
+        }];
+        assert!(Mount::file(&mounts, "/workspace", "./notes", false).is_some());
+        for name in [".", "../notes", "a/../notes", "notes\0"] {
+            assert!(Mount::file(&mounts, "/workspace", name, false).is_none());
+        }
+        assert!(Mount::file(&mounts, "/workspace", "notes", true).is_none());
+        assert!(Mount::valid_shell(
+            &json!({"command":"pwd","terminal":"run_1.a-b"})
+        ));
+        for terminal in ["", "-run", "a/b", "a b", &"a".repeat(33)] {
+            assert!(!Mount::valid_shell(
+                &json!({"command":"pwd","terminal":terminal})
+            ));
+        }
+    }
+
+    #[test]
     fn an_old_snapshot_grants_no_private_access_even_to_a_future_child() {
         let mut doc: Value = serde_json::from_str(SESSION).unwrap();
         let endpoint = &mut doc["profile"]["providers"][1]["source"]["tool_endpoint"];

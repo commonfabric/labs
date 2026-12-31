@@ -233,3 +233,58 @@ fn a_shell_reports_mounted_labels_to_the_network_gate() {
         Err(commonfabric_core_kernel::Check::Readers)
     );
 }
+
+#[test]
+fn a_transfer_from_a_file_uses_just_its_mount_while_a_terminal_sees_both() {
+    let (root, mut profile) = fixture();
+    let context: harness_records::CallContext =
+        serde_json::from_str(include_str!("../../records/examples/CallContext.read.json")).unwrap();
+    let other = root.path().canonicalize().unwrap().join("other");
+    fs::create_dir(&other).unwrap();
+    profile.mounts.push(Mount {
+        source: other.display().to_string(),
+        target: "/other".into(),
+        writable: false,
+        label: Some(context.ceiling.clone()),
+    });
+    let mounts = Mounts::open(&profile, &root.path().join("work"), &[]).unwrap();
+    for (tool, path, expected) in [
+        ("read_file", "/other/note", &context.ceiling),
+        ("view_image", "/other/image", &context.ceiling),
+        ("write_file", "/workspace/note", &context.conversation),
+    ] {
+        let input = json!({"path":path});
+        let request = Request::new(tool, &input, &context, &mounts).unwrap();
+        assert_eq!(&request.label, expected);
+        assert_eq!(request.args.last().unwrap(), path);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request.stdin).unwrap(),
+            input
+        );
+    }
+    assert!(
+        Request::new(
+            "edit_file",
+            &json!({"path":"/other/note"}),
+            &context,
+            &mounts
+        )
+        .is_none()
+    );
+    let named = json!({"terminal":"one","command":"pwd"});
+    let request = Request::new("bash", &named, &context, &mounts).unwrap();
+    assert_eq!(request.terminal.as_deref(), Some("one"));
+    assert_eq!(request.label, context.ceiling);
+    let invalid = json!({"terminal":"../two","command":"pwd"});
+    assert!(Request::new("bash", &invalid, &context, &mounts).is_none());
+}
+
+#[test]
+fn a_transfer_from_a_networked_shell_is_described_as_an_outside_change() {
+    use harness_records::ToolEffect;
+    for (network, expected) in [(false, ToolEffect::Change), (true, ToolEffect::External)] {
+        let tool = tools::describe(&ToolName::new("bash").unwrap(), network, true).unwrap();
+        assert_eq!(tool.descriptor.effect, expected);
+        assert!(tool.descriptor.input_schema["properties"]["terminal"].is_object());
+    }
+}

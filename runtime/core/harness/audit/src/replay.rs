@@ -155,7 +155,7 @@ impl Records {
         }
         let mut seen = BTreeSet::new();
         let mut captures = BTreeMap::new();
-        let mut disclosed = crate::outcomes::Disclosed::default();
+        let mut disclosed = crate::outcomes::Disclosed::at_open(&self.handles);
         let mut pending = VecDeque::new();
         // The event after which the calls that can share a batch begin.
         let mut batch = 0;
@@ -508,7 +508,9 @@ impl Records {
                                 .is_none_or(|p| p == &held.snapshot.profile),
                         "AGENT-43: child records",
                     )?;
-                    if matches!(event.body, EventBody::ChildCompleted(_)) {
+                    if matches!(event.body, EventBody::ChildStarted(_)) {
+                        disclosed.check_child(&held.handles)?;
+                    } else {
                         let report = held
                             .events
                             .iter()
@@ -767,6 +769,7 @@ mod tests {
                     handle: shown.clone(),
                     referent: visible,
                     source: HandleSource::Outcome(id.clone()),
+                    initial: None,
                     held: None,
                 },
                 HandleEntry {
@@ -779,6 +782,7 @@ mod tests {
                         shape: "a withheld part".into(),
                     },
                     source: HandleSource::Outcome(id.clone()),
+                    initial: None,
                     held: Some(part),
                 },
             ],
@@ -1075,6 +1079,66 @@ mod tests {
         assert_eq!(
             replay_read(&records, &checks),
             Err("AGENT-27: part without a result")
+        );
+    }
+
+    #[test]
+    fn a_later_child_inherits_the_visible_parts_label_on_a_public_reference() {
+        let (mut records, mut checks) = read();
+        let event = &mut records.events[0];
+        let EventBody::ToolCallOutcome(out) = &mut event.body else {
+            unreachable!()
+        };
+        let result = out.raw.as_mut().unwrap().outcome.as_mut().unwrap();
+        let private = result.labels[1].clone();
+        result.labels[0] = private.clone();
+        checks[3].raw.as_mut().unwrap().labels[0].label = private.clone();
+        event.labels.as_mut().unwrap().event = Some(private.clone());
+        let author = kernel::IntegrityAtom::AuthoredBy {
+            sender: "ada".into(),
+            message_id: None,
+        };
+        result.referents[0]
+            .label
+            .as_mut()
+            .unwrap()
+            .0
+            .integrity
+            .push(author.clone());
+        let mut restricted = private;
+        restricted.0.integrity.push(author);
+        records.handles.entries[0].referent.label = Some(restricted);
+
+        let event = &records.events[0];
+        let EventBody::ToolCallOutcome(out) = &event.body else {
+            unreachable!()
+        };
+        let input = Content::Inline(json!({}));
+        let (_, tool) = records.described_call(out, event, &input, 0, true).unwrap();
+        let mut disclosed = crate::outcomes::Disclosed::at_open(&records.handles);
+        records
+            .outcome(
+                out,
+                event,
+                &checks
+                    .iter()
+                    .map(|d| (d, event.schema.revision))
+                    .collect::<Vec<_>>(),
+                &Label::default(),
+                (&input, tool),
+                &mut disclosed,
+            )
+            .unwrap();
+        let mut child = records.handles.clone();
+        child.entries.truncate(1);
+        child.entries[0].source = HandleSource::Parent("delegate".into());
+        disclosed.check_child(&child).unwrap();
+        child.entries[0].initial = Some(HandleInput {
+            label: Some(Label::default()),
+        });
+        assert_eq!(
+            disclosed.check_child(&child),
+            Err("AUD-24: inherited handle label")
         );
     }
 
