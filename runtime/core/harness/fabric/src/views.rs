@@ -385,11 +385,11 @@ fn projection(
                         hidden.push((pointer.to_owned(), slot.take()));
                         *slot = json!({"withheld":"...................."});
                     };
-                    if !commonfabric_core_kernel::within_ceiling(&label.0, &ceiling.0) {
+                    if !label.0.within_observation(&ceiling.0) {
                         mask("");
                     } else {
                         for (pointer, field) in &parts {
-                            if !commonfabric_core_kernel::within_ceiling(&field.0, &ceiling.0) {
+                            if !field.0.within_observation(&ceiling.0) {
                                 mask(pointer);
                             }
                         }

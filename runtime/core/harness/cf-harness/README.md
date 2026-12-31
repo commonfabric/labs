@@ -137,13 +137,10 @@ A configuration:
 ```json
 {
   "gateways": {},
-  "surfaces": { "desktop": ["did:key:z6MkAda"] },
-  "command_line": { "surface": "desktop", "subject": "did:key:z6MkAda" },
   "connections": {
     "standard_io": { "inline_profiles": true },
     "socket": {
       "desktop": {
-        "commands": { "desktop": ["did:key:z6MkAda"] },
         "credential_owners": ["ada"],
         "export_roots": ["/var/harness/exports"]
       },
@@ -184,19 +181,32 @@ the profile. A harness that has its limit of runs in flight claims nothing until
 one ends. So where two harnesses of one person list different profiles, set
 `unlisted_ms` in both to more than the longest wait for a free place.
 
-A request gives no direct command, whoever wrote its text. A prompt part whose
-label names another person or an outside source is quoted material, and every
-other part is context. A structured request states who wrote each part. The
-worker takes authorship from the space instance. In an application queue, each
-part of a structured request, its schema and the names of its inputs are quoted
-material with the label that the server gives the field. If that label exceeds
-the ceiling of the profile, no model reads the request. It ends with an error
-that names `promptParts` and the profile's `ceiling`. Under an enforcing mode,
-the run can make a changing call only to a tool whose provider declares a write
-sink. The mode must be `enforce-explicit`, the profile must state
-`prompt_confidentiality`, and the sink must admit what the call carries. Without
-`prompt_confidentiality` the confidentiality of the write is unknown and the
-call is refused. The built-in providers declare no sink.
+Only an unquoted part of a structured request in the space outbox can be a
+direct command. The handler must store the text the requester gave by the press
+that started the run, either intact or after `trim()`, in a field that declares
+`CommandByAction` (`LABEL-129`). The command lets the run make changing calls.
+Plain queue text carries no command.
+
+A press counts for one run. The harness records it in its store. If one press
+starts two runs, two harnesses with separate stores can each accept it once. The
+same holds if a second harness takes over a request after the lease of the first
+one has ended. Its prompt then says that an earlier run may have acted on the
+request.
+
+No other part is a command, whoever wrote its text. A part whose label names
+another person or an outside source is quoted material, and every other part is
+context. A structured request states who wrote each part. The worker takes
+authorship from the space instance. In an application queue, each part of a
+structured request, its schema and the names of its inputs are quoted material
+with the label that the server gives the field. If that label exceeds the
+ceiling of the profile, no model reads the request. It ends with an error that
+names `promptParts` and the profile's `ceiling`. None of them is a command.
+Under an enforcing mode, a run without a command can make a changing call only
+to a tool whose provider declares a write sink. The mode must be
+`enforce-explicit`, the profile must state `prompt_confidentiality`, and the
+sink must admit what the call carries. Without `prompt_confidentiality` the
+confidentiality of the write is unknown and the call is refused. The built-in
+providers declare no sink.
 
 With `home: false` the worker connects to the configured pattern instance. It
 follows its `requests` and calls its `claim`, `renew`, `reportProgress`
@@ -235,9 +245,9 @@ the request's `readCeiling` before opening the run and writing to the queue. In
 a space that not everyone can read, the worker reads the queue as the requester,
 and every part of the prompt and the inputs carry the space's readers. A profile
 with a public ceiling then ends each request before the first model request. A
-request that the harness ends for such a reason has that reason as its result.
-It is plain text and no JSON, so the page of a structured request reads it as
-the `error`, and a request of the direct protocol gets it as its answer. A
+request that the harness ends for such a reason has that reason as its result. A
+pattern reads the message in `error` and the class in `stopClass`, under the
+same label. A request of the direct protocol gets the message alone. A
 structured request carries the schema that `submit_result` must satisfy in
 `resultSchema`. The model reads it in a part of the prompt. That part has the
 response label of the request, or none where the response label is public and
@@ -289,19 +299,19 @@ name. The harness reads these settings from the profile alone.
 
 ## Who may give a command
 
-The right to give a direct command belongs to the connection (RUN-26).
+A prompt typed into `cf-harness run` gives one command. The process that starts
+`serve --stdio` supplies captures for direct commands too. The issuer of the
+session's Fabric delegation is the person who gave the command. The harness uses
+only the providers the session opened. With no delegation it records the local
+operator. With more than one distinct issuer the text is context.
 
-- The process that started `serve --stdio` may give the commands of every
-  surface and subject of `surfaces`. `run` gives its prompt as the command of
-  the person `command_line` names, and as context where it names nobody.
-- A connection of the socket presents a secret with `connect`, and the secret
-  says which entry of `connections.socket` it has. It may give the commands that
-  entry lists. An entry that states nothing lets a connection open sessions and
-  no more. With no entry stated there is one, `default`, that states nothing.
+A socket entry supplies context. A worker accepts the person's press for the run
+it starts (RUN-15). A later rule that reads the same text supplies context. A
+capture with a different digest or one that another turn used supplies no
+authority (AGENT-50).
 
-A part whose evidence names any other surface or subject is context, and the
-turn runs. So is a part whose evidence holds the digest of other bytes, and one
-whose capture another turn used (AGENT-50).
+A connection of the socket presents a secret with `connect` to select an entry
+of `connections.socket`. With no entry stated there is one, `default`.
 
 An entry also says whose stored model credentials the connection's sessions may
 use, in `credential_owners`. With none listed they use no stored credential: a
@@ -681,12 +691,20 @@ must not share it stores with different names.
 
 `acquire_skill` needs a person's direct command in the turn. It resolves the
 default branch of the skill's repository to a commit and downloads the skill's
-directory at that commit: at most 128 files, 256 KiB each and 4 MiB together. It
-refuses the whole skill, with the paths, if the directory holds a link, a
+directory at that commit: at most 256 files, 256 KiB each and 16 MiB together.
+It refuses the whole skill, with the paths, if the directory holds a link, a
 submodule, a hidden file or a name outside `A-Z a-z 0-9 . _ -`. It also refuses
-one with a file under `scripts/` that is not text, or whose `SKILL.md` sets
-`disable-model-invocation: true` or `user-invocable: false`. The requests are
-anonymous, and GitHub limits how many one address may send in an hour.
+one with a file under `scripts/` that is not text. The requests are anonymous,
+and GitHub limits how many one address may send in an hour.
+
+A skill that sets `disable-model-invocation: true` in `SKILL.md` can be
+acquired. It stays out of `list_skills`. To use it, send a direct command
+consisting of its name after a slash, such as `/starter` or
+`/baker/skills/bread`. The skills provider allows reads only on that turn. For a
+local skill, the same command is required for an approved host script. An
+acquired skill can run scripts only inside the sandbox. The setting does not
+change which files the sandbox can read on its mounts. A missing skill returns
+`not-found`. A skill with `user-invocable: false` allows model selection alone.
 
 A skill's text is a stranger's. It reaches the model as quoted material with the
 label of its address, and it adds no tool. `run_skill_script`, which runs

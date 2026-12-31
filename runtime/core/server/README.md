@@ -311,9 +311,11 @@ engine collects the checked deliveries in session order before releasing the
 batch. Spaces without separate readers run on the engine thread.
 
 Set `CF_WORK_LOG` to a file path to record the store work of each request to a
-space. The server appends one JSON line for each request: its kind (`subscribe`,
-`window`, `event` or `other`), its time in `micros` from acquiring the worker
-with the space turn held to its outcome (including wake and any wait for an
+space. The server appends one JSON line per turn. A one-time read also records a
+`subscribe` line for each evaluation on a copy, even if the server has to
+evaluate it again. Sum the lines for the total work. Each line gives the kind
+(`subscribe`, `window`, `event` or `other`), the time in `micros` spent
+evaluating the copy or holding the turn (including wake and any wait for an
 engine worker, excluding waits for the turn and the lookup queue), the
 `rows_read`, `rows_decoded`, `pages_read` and `read_steps` (SQLite virtual
 machine instructions in read statements) that the store binding counted on the

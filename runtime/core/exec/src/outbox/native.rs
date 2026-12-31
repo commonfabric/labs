@@ -61,8 +61,9 @@ pub fn direct_event_input(
 
 pub struct Request {
     pub bytes: Vec<u8>,
-    /// The author's key in its canonical form (EFFECT-86). It names the answer
-    /// together with the bytes, and the destination does not get it.
+    /// The author's canonical key (EFFECT-86), or the bound model and dimension
+    /// for an embedding (SEARCH-30). This key names the answer together with
+    /// the bytes. The destination receives only the bytes.
     pub key: Vec<u8>,
     pub label: TimedLabel,
     schema: Shape,
@@ -70,6 +71,10 @@ pub struct Request {
 
 enum Shape {
     Text,
+    Embedding {
+        model: [u8; 32],
+        dimension: usize,
+    },
     Object(Json),
     /// The body of a successful response, as text.
     HttpText,
@@ -150,6 +155,16 @@ fn header_names(response: &Json) -> Option<BTreeMap<String, String>> {
 }
 
 impl Request {
+    /// Names the answer by the installed model and dimension (SEARCH-30).
+    pub fn embedding(text: &Text, label: TimedLabel, model: [u8; 32], dimension: usize) -> Self {
+        Self {
+            bytes: text.index_key().to_vec(),
+            key: super::derived::embedding_parameters(model, dimension),
+            label,
+            schema: Shape::Embedding { model, dimension },
+        }
+    }
+
     /// An inactive arm and a missing or blank input have no request key.
     pub fn idle(payload: &Datum) -> bool {
         let Value::Record(fields) = present(payload) else {
@@ -354,6 +369,11 @@ impl Request {
                     _ => Value::Text(body.into()),
                 }
             }
+            Shape::Embedding { model, dimension } => Value::Vector {
+                origin: crate::effects::embed::embedding_origin(*model, *dimension),
+                components: crate::effects::embed::decode_embedding_components(*dimension, bytes)
+                    .ok()?,
+            },
             Shape::Text => Value::Text(response_json(bytes)?["text"].as_str()?.into()),
             Shape::Object(schema) => decode_value(schema, &response_json(bytes)?, label)?,
         })
@@ -637,7 +657,7 @@ fn everyone_can_read_a_request_with_a_typed_text_unless_it_has_readers() {
     };
     let reader = Atom::User(sender.clone());
     let person = make_principal(0, std::slice::from_ref(&reader));
-    let asking = Clearance::new(&person, &[], MemoPosition::default());
+    let asking = Clearance::new(&person, &[], MemoPosition::default(), None);
     let private = vec![vec![reader.clone()]];
     for (integrity, confidentiality, sent) in [
         (vec![], vec![], true),

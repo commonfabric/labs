@@ -86,17 +86,21 @@ impl Target {
         self.encode(false)
     }
 
-    // The signed target distinguishes an export (2) from either form of
-    // handler target (0 without an owning row, 1 with one).
+    // The signed target binds the namespace and the presence of a row in
+    // one byte. The wire target uses the row bit alone.
     fn encode(&self, export: bool) -> Result<Vec<u8>> {
         let mut w = Writer::payload();
         w.bytes(&self.instance)?;
         w.u32(self.handler)?;
-        if export {
-            check(self.owning_row.is_none())?;
-            w.byte(2)?;
-        } else {
-            option(&mut w, self.owning_row)?;
+        let tag = match (export, self.owning_row.is_some()) {
+            (false, false) => 0,
+            (false, true) => 1,
+            (true, false) => 2,
+            (true, true) => 3,
+        };
+        w.byte(tag)?;
+        if let Some(row) = &self.owning_row {
+            w.bytes(row)?;
         }
         Ok(w.finish())
     }
@@ -559,11 +563,7 @@ impl Signed {
                         match &e.authority {
                             Authority::Ordinary => w.byte(0)?,
                             Authority::Export => {
-                                check(
-                                    e.target.owning_row.is_none()
-                                        && e.after_burst_id.is_none()
-                                        && e.sealed_burst.is_none(),
-                                )?;
+                                check(e.after_burst_id.is_none() && e.sealed_burst.is_none())?;
                                 w.byte(4)?;
                             }
                             Authority::Reviewed(r) => {

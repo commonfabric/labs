@@ -2809,6 +2809,24 @@ async fn changed_by(
 }
 
 #[tokio::test]
+async fn a_caveat_keeps_a_captured_command_quoted_and_the_change_unmade() {
+    let world = World::new(profile(), vec![change()]);
+    let session = world.open("one").await;
+    let mut part = captured_command("delete the draft", "capture-a");
+    part.label = Some(Label(kernel::Label {
+        confidentiality: vec![vec![kernel::Atom::Caveat {
+            kind: kernel::PROMPT_RISK.into(),
+            source: [42; 32],
+        }]],
+        integrity: vec![],
+    }));
+    assert_eq!(
+        changed_by(&world, &session, vec![part]).await,
+        (false, PromptRole::Quote)
+    );
+}
+
+#[tokio::test]
 async fn agent_50_a_capture_authorizes_one_turn_of_one_session() {
     let text = "delete the draft";
     let mut world = World::new(profile(), vec![change()]);
@@ -3907,7 +3925,7 @@ async fn agent_56_a_call_leaves_the_deployment_only_where_the_conversation_flows
     assert_eq!(
         outcomes[2].record.outcome.disposition,
         Disposition::Refused {
-            class: Class::new("destination").unwrap()
+            class: Class::label()
         }
     );
     let destinations: Vec<Verdict> = world
@@ -5641,6 +5659,61 @@ async fn assumed_labels_survive_turns_and_restore_and_incomplete_writes_have_no_
             .iter()
             .any(|d| d.reason.as_deref() == Some(harness_records::write_reason::UNKNOWN))
     );
+}
+
+#[tokio::test]
+async fn a_request_cannot_replace_the_prompt_confidentiality_of_its_profile() {
+    let mut p = profile();
+    p.ceiling = secret("ada");
+    p.prompt_confidentiality = Some(sink(secret("ada")).confidentiality);
+    let world = World::new(p, vec![]);
+    let mut request = world.request("one");
+    request.prompt_confidentiality = Some(sink(Label::default()).confidentiality);
+    let refusal = world.harness.open(request.clone()).await.unwrap_err();
+    assert_eq!(refusal.field.as_deref(), Some("prompt_confidentiality"));
+    assert!(world.store.sessions().unwrap().is_empty());
+
+    request.prompt_confidentiality = Some(sink(secret("ada")).confidentiality);
+    assert!(!world.harness.open(request).await.unwrap().existing);
+}
+
+#[tokio::test]
+async fn a_request_keeps_its_prompt_confidentiality_across_retry_and_restore() {
+    let mut p = profile();
+    p.ceiling = secret("ada");
+    let mut world = World::new(p, vec![change()]);
+    world
+        .kit
+        .sinks
+        .lock()
+        .unwrap()
+        .insert("change".into(), sink(Label::default()));
+    let mut request = world.request("one");
+    request.idempotency_key = Some("key".into());
+    request.prompt_confidentiality = Some(sink(secret("ada")).confidentiality);
+    let session = world.harness.open(request.clone()).await.unwrap().session;
+
+    world.restart(None);
+    let mut changed = request.clone();
+    changed.prompt_confidentiality = Some(sink(Label::default()).confidentiality);
+    let refusal = world.harness.open(changed).await.unwrap_err();
+    assert_eq!(refusal.field.as_deref(), Some("prompt_confidentiality"));
+    let retry = world.harness.open(request).await.unwrap();
+    assert!(retry.existing);
+    assert_eq!(retry.session, session);
+
+    world.harness.restore(&session, None).await.unwrap();
+    world
+        .script
+        .push([calls(&[("change", json!({}))]), says("done")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "save")])
+        .await;
+    assert!(world.kit.invoked_of("change").is_empty());
+    assert!(world.decisions(&session).iter().any(|d| {
+        d.check == Check::Gate
+            && d.reason.as_deref() == Some(harness_records::write_reason::EXCEEDS)
+    }));
 }
 
 #[tokio::test]

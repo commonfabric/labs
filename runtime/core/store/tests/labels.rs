@@ -379,7 +379,7 @@ fn t_label_3_reopens_exact_atoms_clauses_and_row_label_components() {
         assert_eq!(labels.dictionary().resolve(&bound), Ok(&timed));
         for (now, allowed) in [(55, true), (56, false)] {
             let principal = make_principal(now, &decision_facts[2]);
-            let clearance = Clearance::new(&principal, &[], labels.position());
+            let clearance = Clearance::new(&principal, &[], labels.position(), None);
             assert_eq!(
                 clearance.allows(labels.dictionary().resolve(&bound).unwrap()),
                 allowed
@@ -411,7 +411,7 @@ fn t_label_3_reopens_exact_atoms_clauses_and_row_label_components() {
                     .flat_map(|now| decision_facts.iter().map(move |facts| (now, facts)))
                 {
                     let clearance =
-                        Clearance::new(&make_principal(now, facts), &[], Default::default());
+                        Clearance::new(&make_principal(now, facts), &[], Default::default(), None);
                     output.push(checker.can_access_id(&clearance, &joined).unwrap());
                 }
             }
@@ -533,8 +533,8 @@ fn decision_matrix(
                 || grant_for(2, "release")
                 || (grant_for(3, "release") && !labels.is_consumed(claim));
             let endorsed = grant_for(4, "endorse");
-            let access = Clearance::new(&principal, &[], labels.position());
-            let mut integrity = Clearance::new(&principal, &floor, labels.position());
+            let access = Clearance::new(&principal, &[], labels.position(), None);
+            let mut integrity = Clearance::new(&principal, &floor, labels.position(), None);
             if endorsed {
                 integrity = integrity.with_trust_closure(
                     [IntegrityDerivation {
@@ -606,6 +606,7 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
         class: classes[2],
         id: claims_id,
     };
+    assert_eq!(labels.grant_revision(), (4, 0));
     let before_revocation = decision_matrix(&labels, classes, &claim);
     labels
         .write(&mut store, |tx| {
@@ -616,6 +617,7 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
         .unwrap();
     let before = decision_matrix(&labels, classes, &claim);
     assert_ne!(before, before_revocation);
+    assert_eq!(labels.grant_revision(), (3, 1));
     assert_eq!(
         before.flows,
         [
@@ -648,6 +650,7 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
     let labels = LabelStore::open(&store).unwrap();
     assert_eq!(labels.position(), position);
     assert_eq!(labels.policies(), &declarations);
+    assert_eq!(labels.grant_revision(), (3, 1));
     assert_eq!(labels.grant(&active.id), Some(&active));
     assert!(labels.grant(&[2; 32]).is_none());
     assert!(labels.is_consumed(&claim));
@@ -656,6 +659,275 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
         ..claim
     }));
     assert_eq!(decision_matrix(&labels, classes, &claim), before);
+}
+
+#[test]
+fn a_value_read_through_a_link_keeps_its_author_and_both_limits_on_readers() {
+    use commonfabric_core_kernel::{Access, Check, Recipient};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("linked")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let written = |writer: &str| Label {
+        confidentiality: vec![vec![user("alice"), user(writer)]],
+        integrity: vec![authored(writer)],
+    };
+    let (value, link) = labels
+        .write(&mut store, |tx| {
+            Ok((
+                tx.intern_class(written("ben"))?,
+                tx.intern_class(written("cara"))?,
+            ))
+        })
+        .unwrap();
+    let value = labels.label(value).unwrap().clone();
+    let link = labels.label(link).unwrap().clone();
+    let read = labels.passed_on(&value, &link).unwrap();
+    let label = labels.dictionary().resolve(&read).unwrap();
+    assert_eq!(label.integrity(), &[authored("ben")]);
+
+    let position = labels.position();
+    let person =
+        |name: &str, limit| Clearance::new(&make_principal(0, &[user(name)]), &[], position, limit);
+    assert_eq!(
+        labels.may_send(&person("alice", None), &read, Recipient::Service),
+        Ok(Access::Allowed)
+    );
+    let limit = vec![vec![user("ben")]];
+    for asking in [
+        person("ben", None),
+        person("cara", None),
+        person("alice", Some(&limit)),
+    ] {
+        assert!(matches!(
+            labels.may_send(&asking, &read, Recipient::Service),
+            Ok(Access::Refused(denied)) if denied.check() == Check::Readers
+        ));
+    }
+}
+
+#[test]
+fn redirecting_a_link_preserves_the_supplier_of_an_already_bound_reference() {
+    use commonfabric_core_ir::{identity::Id, plan::InputId};
+    use commonfabric_core_store::instances::{
+        Binding, Column, Link, Mark, PatternReference, Source,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("redirect");
+    let mut store = Store::open(&path).unwrap();
+    store.prepare_instances().unwrap();
+    store.install_plan(&relation_plan()).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let supplier = |name| Label {
+        integrity: vec![authored(name)],
+        ..Label::default()
+    };
+    let (readers, alice, ben) = labels
+        .write(&mut store, |tx| {
+            Ok((
+                tx.intern_class(private("reader"))?,
+                tx.intern_class(supplier("alice"))?,
+                tx.intern_class(supplier("ben"))?,
+            ))
+        })
+        .unwrap();
+    let column = Column {
+        relation: RELATION,
+        field: FieldId(10),
+    };
+    let owner = Id::from_bytes([1; 32]);
+    let link = Link {
+        instance: [42; 32],
+        relation: RELATION.relation.0,
+        row: RESOURCE,
+        field: column.field.0,
+        label: readers,
+        supplier: alice,
+        writable: false,
+    };
+    let redirected = Link {
+        supplier: ben,
+        ..link.clone()
+    };
+    let hash = store.active_plan(LINEAGE).unwrap().unwrap();
+    let bound = |link: &Link| PatternReference {
+        home: [4; 32],
+        hash: hash.0,
+        lineage: LINEAGE.0,
+        inputs: BTreeMap::from([(
+            1,
+            Binding {
+                source: Source::Reference(link.clone()),
+                fields: BTreeMap::new(),
+                allow_skip: false,
+            },
+        )]),
+    };
+    let first = bound(&link);
+    let second = bound(&redirected);
+    assert_ne!(first.digest().unwrap(), second.digest().unwrap());
+    let (a, b) = store
+        .write(|writer| {
+            writer.upsert(RELATION, &row(1, RowLabels::default()))?;
+            assert!(!writer.registered_pattern(LINEAGE)?);
+            writer.advance_pattern(LINEAGE, None, hash)?;
+            assert!(writer.registered_pattern(LINEAGE)?);
+            assert_eq!(writer.redirect(column, owner, Some(&link))?, Mark::First);
+            let a = writer.intern_pattern(&first)?;
+            assert_eq!(
+                writer.redirect(column, owner, Some(&redirected))?,
+                Mark::Unchanged
+            );
+            let b = writer.intern_pattern(&second)?;
+            assert_ne!(a, b);
+            assert_eq!(writer.intern_pattern(&first)?, a);
+            assert_eq!(writer.pattern_reference(a)?.as_ref(), Some(&first));
+            assert_eq!(writer.bound_inputs(LINEAGE)?, [InputId(1)].into());
+            Ok((a, b))
+        })
+        .unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let mut reader = store.reader().unwrap();
+    reader
+        .read(|snapshot| {
+            assert!(snapshot.marked(column)?);
+            assert_eq!(
+                snapshot.overrides(column, &[owner])?,
+                BTreeMap::from([(owner, redirected)])
+            );
+            assert_eq!(snapshot.current_pattern(&first)?, hash);
+            assert_eq!(snapshot.pattern_reference(a)?.as_ref(), Some(&first));
+            assert_eq!(snapshot.pattern_reference(b)?, Some(second));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .write(|writer| writer.redirect(column, owner, None))
+            .unwrap(),
+        Mark::Last
+    );
+    reader
+        .read(|snapshot| {
+            assert!(!snapshot.marked(column)?);
+            assert!(snapshot.overrides(column, &[owner])?.is_empty());
+            assert_eq!(snapshot.pattern_reference(a)?, Some(first));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_personal_field_keeps_its_writer_and_counts_only_for_its_owner() {
+    use commonfabric_core_ir::identity::{Id, SiteId};
+    use commonfabric_core_store::{
+        events::PrincipalId,
+        instances::{Labeled, StateKey},
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("personal")).unwrap();
+    store.prepare_instances().unwrap();
+    store.install_plan(&relation_plan()).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let label = labels
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                integrity: vec![authored("alice")],
+                ..private("alice")
+            })
+        })
+        .unwrap();
+    let person = PrincipalId([7; 32]);
+    let other = PrincipalId([8; 32]);
+    let site = SiteId([5; 32]);
+    let key = StateKey {
+        lineage: LINEAGE,
+        site,
+        partition: &person.0,
+    };
+    let child = LineageId([9; 32]);
+    let parent = row(1, RowLabels::default());
+    let owner = Id::from_bytes(parent.id);
+    let value = Labeled {
+        value: Value::Text(b"by alice".to_vec()),
+        label,
+    };
+    store
+        .write(|writer| {
+            writer.upsert(RELATION, &parent)?;
+            writer.record_part(owner, site, LINEAGE, parent.owner, child)?;
+            writer.handle_state(key, owner, &value, |_, _| Ok(value.clone()))
+        })
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    reader
+        .read(|snapshot| {
+            assert_eq!(snapshot.stored_parts(LINEAGE)?, [child].into());
+            assert_eq!(snapshot.state_lineages(&person.0)?, [LINEAGE]);
+            let stored = snapshot.owned_state(key, &[owner])?;
+            assert_eq!(stored[&owner], value);
+            let handle = labels.label(stored[&owner].label).unwrap();
+            assert_eq!(
+                labels.dictionary().resolve(handle).unwrap().integrity(),
+                &[authored("alice")]
+            );
+            let other_key = StateKey {
+                partition: &other.0,
+                ..key
+            };
+            assert!(snapshot.owned_state(other_key, &[owner])?.is_empty());
+            let instance = parent.owner;
+            let column = |person, writes: &[_], deletes: &[_]| {
+                snapshot.personal_column_bytes(
+                    RELATION,
+                    site,
+                    (instance, false),
+                    person,
+                    writes,
+                    deletes,
+                )
+            };
+            let part = |person, writes: &[Labeled], deletes: &[_]| {
+                snapshot.personal_part_bytes(
+                    LINEAGE,
+                    instance,
+                    person,
+                    writes.iter().map(|v| (site, owner, v)),
+                    deletes,
+                )
+            };
+            let charged = |v: &Labeled| 32 + rmp_serde::to_vec(v).unwrap().len() as u64;
+            let bytes = charged(&value);
+            assert_eq!(column(person, &[], &[])?, bytes);
+            assert_eq!(part(person, &[], &[])?, bytes);
+            assert_eq!(column(other, &[], &[])?, 0);
+            assert_eq!(part(other, &[], &[])?, 0);
+            let replacement = Labeled {
+                value: Value::Text(b"edited by alice".to_vec()),
+                label,
+            };
+            let expected = charged(&replacement);
+            let next = [(LINEAGE, site, owner, replacement.clone())];
+            assert_eq!(column(person, &next, &[])?, expected);
+            assert_eq!(part(person, &[replacement], &[])?, expected);
+            let removed = [(RELATION, parent.id)];
+            assert_eq!(column(person, &[], &removed)?, 0);
+            assert_eq!(part(person, &[], &removed)?, 0);
+            Ok(())
+        })
+        .unwrap();
+    store.write(|writer| writer.remove_owned(owner)).unwrap();
+    reader
+        .read(|snapshot| {
+            assert!(snapshot.stored_parts(LINEAGE)?.is_empty());
+            assert!(snapshot.owned_state(key, &[owner])?.is_empty());
+            Ok(())
+        })
+        .unwrap();
 }
 
 /// The author of a value does not matter. A class that the table does not have
@@ -1012,7 +1284,8 @@ fn store_12_commits_metadata_and_the_first_row_with_one_sync_and_rolls_back_both
             let handle = labels.label(saved.labels.existence).unwrap();
             let shape = labels.dictionary().resolve(handle).unwrap();
             let owner = [user("owner")];
-            let clearance = Clearance::new(&make_principal(15, &owner), &[], labels.position());
+            let clearance =
+                Clearance::new(&make_principal(15, &owner), &[], labels.position(), None);
             assert!(clearance.allows(shape));
             let source = fixture_declaration(&labels.policies()[&(LINEAGE, PolicyId(0))]);
             assert!(can_write(
@@ -1659,7 +1932,8 @@ fn reopens_independent_exchange_deadlines_with_the_same_class_id() {
                         for (now, allowed) in [(last_allowed, true), (last_allowed + 1, false)] {
                             let principal = make_principal(now, &facts);
                             assert_eq!(
-                                Clearance::new(&principal, &[], labels.position()).allows(resolved),
+                                Clearance::new(&principal, &[], labels.position(), None)
+                                    .allows(resolved),
                                 allowed
                             );
                         }
@@ -1723,6 +1997,17 @@ fn equal_classes_keep_independent_deadlines_at_each_row_position() {
     let mut labels = LabelStore::open(&store).unwrap();
     let existence = expiry_label(10);
     let field = expiry_label(20);
+    let bindings = [
+        (LabelPosition::RowExistence, existence.clone()),
+        (LabelPosition::Field(10), field.clone()),
+        (LabelPosition::RowDeclared, expiry_label(11)),
+        (LabelPosition::RowDerived, expiry_label(12)),
+        (LabelPosition::RowIntegrity, expiry_label(13)),
+        (LabelPosition::RowLink, expiry_label(14)),
+        (LabelPosition::RefLink(10), expiry_label(15)),
+        (LabelPosition::RefSupplier(10), expiry_label(16)),
+        (LabelPosition::RefRequirement(10), expiry_label(17)),
+    ];
     let class = labels
         .write(&mut store, |tx| {
             let class = tx.intern_class_shape(&existence)?;
@@ -1731,19 +2016,23 @@ fn equal_classes_keep_independent_deadlines_at_each_row_position() {
                 1,
                 RowLabels {
                     existence: class,
-                    ..Default::default()
+                    declared: class,
+                    derived: class,
+                    integrity: class,
+                    link: class,
                 },
             );
             row.field_labels.insert(10, class);
+            row.reference_labels.insert(
+                10,
+                ReferenceLabels {
+                    link: class,
+                    supplier: class,
+                    requirement: class,
+                },
+            );
             row.expiry = Some(commonfabric_core_store::TimestampSecs(30));
-            tx.upsert_row_with_deadlines(
-                RELATION,
-                &row,
-                &[
-                    (LabelPosition::RowExistence, existence.clone()),
-                    (LabelPosition::Field(10), field.clone()),
-                ],
-            )?;
+            tx.upsert_row_with_deadlines(RELATION, &row, &bindings)?;
             Ok(class)
         })
         .unwrap();
@@ -1758,11 +2047,13 @@ fn equal_classes_keep_independent_deadlines_at_each_row_position() {
             let row = snapshot.get(RELATION, &[1; 32])?.unwrap();
             assert_eq!(row.labels.existence, class);
             assert_eq!(row.field_labels[&10], class);
-            for (slot, expected) in [
-                (LabelPosition::RowExistence, existence),
-                (LabelPosition::Field(10), field),
+            for (slot, expected) in bindings.into_iter().chain([
                 (LabelPosition::Visibility(Index::Owner), expiry_label(30)),
-            ] {
+                (
+                    LabelPosition::Visibility(Index::Inverse(10)),
+                    expiry_label(30),
+                ),
+            ]) {
                 let handle = labels.row_label(snapshot, RELATION, &row, slot).unwrap();
                 assert_eq!(labels.dictionary().resolve(&handle).unwrap(), &expected);
             }
@@ -2076,7 +2367,7 @@ fn t_label_3_persists_the_kernel_join_used_by_a_row() {
                 let clearance =
                     [vec![user("left"), user("right")], vec![user("left")]].map(|facts| {
                         let principal = make_principal(0, &facts);
-                        Clearance::new(&principal, &[], labels.position())
+                        Clearance::new(&principal, &[], labels.position(), None)
                             .allows(labels.dictionary().resolve(&stored).unwrap())
                     });
                 Ok((row, flows, clearance))

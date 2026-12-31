@@ -18,6 +18,37 @@
         {
           "additionalProperties": false,
           "properties": {
+            "caveat": {
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "source": {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 32,
+                  "minItems": 32,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "kind",
+                "source"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "caveat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "service": {
               "type": "string"
             }

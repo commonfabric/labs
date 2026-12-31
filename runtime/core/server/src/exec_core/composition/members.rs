@@ -5,7 +5,7 @@ use crate::{directory::application::passed_on, exec_core::diagnostics};
 use commonfabric_core_exec::availability::Reason;
 use commonfabric_core_exec::eval::member::{self, FailedRead, Member, Rows};
 use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
-use commonfabric_core_kernel::{Label, TimedLabel};
+use commonfabric_core_kernel::{Label, LedBy, TimedLabel};
 use commonfabric_core_verify::{MemberResult, StoredRow, Translation};
 
 /// Translating an export and projecting the rows it names share this allowance.
@@ -300,7 +300,8 @@ impl Declaration<'_> {
             }
             let mut value = projected_member(world, id, interface, export);
             if let Some(value) = &mut value {
-                value.label = labels.observe(&value.label, mark)?;
+                let by = labels.observed(mark)?;
+                value.label = labels.passed_on(&[&value.label], LedBy::Data(&by))?;
             }
             // A list that failed is the source of its rows too, so that a view
             // of them fails for the same reason.
@@ -366,6 +367,23 @@ pub(crate) fn projected_member(
         let reason = mark.reason().unwrap_or(UnavailableReason::Refused);
         Some(Datum::new(Value::Reason(reason), mark.label.clone()))
     })
+}
+
+/// A page can be retained only when no query sources remain.
+pub(crate) fn remove_windows(
+    world: &mut World,
+    key: (Id, InterfaceId),
+    fields: impl IntoIterator<Item = ExportFieldId>,
+) {
+    let Some(sources) = world.member_queries.get_mut(&key) else {
+        return;
+    };
+    for field in fields {
+        sources.remove(&Member::Window(field));
+    }
+    if sources.is_empty() {
+        world.member_queries.remove(&key);
+    }
 }
 
 /// Records a member that its provider failed to compute. The reader learns
@@ -676,6 +694,13 @@ impl Frame {
                 Some(crate::http::web_view(provider).is_some()),
             );
         }
+        // A selected export can have a window from an earlier projection.
+        // Only a window that fits the current provider may supply a later read.
+        remove_windows(
+            world,
+            (handle, interface),
+            projected.iter().filter_map(|(slot, _, _)| slot.2),
+        );
         for rows in received {
             checked(member::receive(world, session, handle, rows, labels))?;
         }
@@ -693,7 +718,8 @@ impl Frame {
             match value {
                 Ok(mut value) => {
                     let status = unavailable(Some(&value), &audience, labels)?;
-                    value.label = labels.observe(&value.label, &audience)?;
+                    let by = labels.observed(&audience)?;
+                    value.label = labels.passed_on(&[&value.label], LedBy::Data(&by))?;
                     world.member_unavailable.insert(slot, status);
                     world.member_values.insert(slot, value);
                 }
@@ -882,7 +908,7 @@ impl Frame {
                 if let LabelExpr::Declared { policy } = decl.plan.views[&view].label {
                     let floor = self.world.policies.get(&policy);
                     let floor = floor.ok_or("Missing export policy")?;
-                    datum.label = labels.join_ids(&datum.label, floor)?;
+                    datum.label = labels.passed_on(&[&datum.label], LedBy::Declared(floor))?;
                 }
                 return self.projection(view, datum, labels);
             }
@@ -937,42 +963,11 @@ impl Frame {
             .ok_or("Unknown export")?;
         let mut datum = checked(row.field(column.field))?.clone();
         // The reader gets the value whole, so it keeps its integrity (LABEL-116).
-        for shape in [&row.record.label, &output.existence] {
-            datum.label = labels.observe(&datum.label, shape)?;
-        }
+        let mut by = labels.observed(&row.record.label)?;
+        labels.depend(&mut by, &output.existence)?;
+        datum.label = labels.passed_on(&[&datum.label], LedBy::Data(&by))?;
         if let Some(floor) = floor {
-            datum.label = labels.declare(&datum.label, floor)?;
-        }
-        // A direct singleton copy carries the original field's evidence. Comparing
-        // the resulting words alone cannot distinguish a copy from a computation.
-        if datum.reason().is_none()
-            && let Some(input) =
-                commonfabric_core_exec::eval::composition::direct(&decl.plan, view, column.field)
-            && let Some((row, field)) = self.world.inputs.get(&input)
-        {
-            let row = self.world.rows.get(row).ok_or("Missing direct export")?;
-            // The evaluator wraps the value of an optional input, and gives
-            // `undefined` for one that its row does not hold.
-            let copy = match &*datum.value {
-                Value::Some(inner) => &inner.value,
-                _ => &datum.value,
-            };
-            match row.fields.get(field) {
-                Some(source) if source.value == datum.value || source.value == *copy => {
-                    let observed = labels.join_ids(&datum.label, &source.label)?;
-                    let shape = labels.resolve(&observed)?;
-                    let certified = commonfabric_core_kernel::FactoredLabel::new(
-                        Label {
-                            confidentiality: shape.confidentiality().to_vec(),
-                            integrity: labels.resolve(&source.label)?.integrity().to_vec(),
-                        },
-                        shape.exchange_units().to_vec(),
-                    )?;
-                    datum.label = labels.intern(certified)?;
-                }
-                None if *datum.value == Value::Undefined => {}
-                _ => return Err("Changed direct export".into()),
-            }
+            datum.label = labels.passed_on(&[&datum.label], LedBy::Declared(floor))?;
         }
         self.projection(view, datum, labels)
     }
@@ -1411,8 +1406,9 @@ impl Frame {
             .and_then(|r| r.fields.get_mut(column))
             .ok_or("No stored value")?;
         let mut value = projection.datum.clone();
-        value.label = labels.join_ids(&reference.label, &value.label)?;
-        value.label = labels.join_ids(&old.label, &value.label)?;
+        let mut by = labels.observed(&reference.label)?;
+        labels.depend(&mut by, &old.label)?;
+        value.label = labels.passed_on(&[&value.label], LedBy::Data(&by))?;
         if !commonfabric_core_exec::cfc::readable(&value, self.session.clearance(), labels)? {
             return Err("Redirect unavailable".into());
         }
@@ -1613,7 +1609,8 @@ impl Frame {
             &provider.plan,
             address.clone(),
         ))?;
-        value.label = labels.join_ids(&target.label, &value.label)?;
+        let by = labels.observed(&target.label)?;
+        value.label = labels.passed_on(&[&value.label], LedBy::Data(&by))?;
         if !commonfabric_core_exec::cfc::readable(&value, self.session.clearance(), labels)? {
             return Err("Text unavailable".into());
         }
@@ -1683,6 +1680,25 @@ fn a_reader_learns_whether_a_value_failed_under_the_label_of_the_value() {
         assert_eq!(*status.value, Value::Bool(expected));
         assert_eq!(&status.label, label);
     }
+}
+
+#[test]
+fn dropping_the_last_window_leaves_a_page_without_query_sources() {
+    let mut world = World::default();
+    let key = (Id::from_bytes([3; 32]), InterfaceId(1));
+    let first = ExportFieldId(0);
+    let second = ExportFieldId(1);
+    let sources = world.member_queries.entry(key).or_default();
+    let hidden = Datum::new(Value::Bool(true), LabelDictionary::default().public());
+    for field in [first, second] {
+        sources.insert(Member::Window(field), Err(hidden.clone()));
+    }
+    remove_windows(&mut world, key, [first]);
+    let remaining = &world.member_queries[&key];
+    assert!(!remaining.contains_key(&Member::Window(first)));
+    assert!(remaining.contains_key(&Member::Window(second)));
+    remove_windows(&mut world, key, [second]);
+    assert!(world.member_queries.is_empty());
 }
 
 /// Two dictionaries can belong to one space. Changing dictionaries alone

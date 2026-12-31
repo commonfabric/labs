@@ -514,15 +514,19 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
         store.take_work();
         let before = binding::thread_io();
         if let Some(batch) = batch {
-            core.bindings
-                .prepare_events(core.image.as_mut().unwrap(), &store, &batch.events)?;
+            core.bindings.prepare_events(
+                core.image.as_mut().unwrap(),
+                &store,
+                &Worlds::default(),
+                &batch.events,
+            )?;
         } else {
             core.prepare_view(&mut store, &labels, actor, &scan_request(instance))?;
         }
         let verified = core.assets.root(hash).unwrap().installed.verified();
         let policy = core
             .bindings
-            .policy(*instance.as_bytes(), &plan, &labels, actor, 0)?;
+            .policy(*instance.as_bytes(), &plan, &labels, actor, 0, None)?;
         let mut worlds = Worlds::default();
         let image = core.image.as_ref().unwrap();
         let projection = worlds.project(
@@ -1135,7 +1139,9 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
         assert_eq!((counts, copied), ((0, 0), (1, 0)));
     }
 
-    let policy = core.bindings.policy(instance, &plan, &labels, actor, now)?;
+    let policy = core
+        .bindings
+        .policy(instance, &plan, &labels, actor, now, None)?;
     let mut other = Worlds::default();
     let mut rows = |optional: &BTreeSet<_>| -> HostResult<_> {
         let projection = other.project_without(
@@ -1959,6 +1965,74 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     Ok(())
 }
 
+/// A place can keep the readers that it declares and also the evidence of who
+/// wrote the value (LABEL-130). The queue stores only labels that the space has.
+#[test]
+fn a_space_has_the_labels_of_what_a_person_stores_in_a_place_that_names_them() {
+    let compiled = compile(
+        r#"
+import {pattern, type AnyOf, type Confidential, type CurrentPrincipal, type Default,
+    type PatternState, type Principal, type RepresentsCurrentUser,
+    type UserRole} from "@commonfabric/pattern-language";
+type Person = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+type Shared = readonly [AnyOf<readonly [Person, UserRole<"baker">]>];
+interface Review {
+    by: RepresentsCurrentUser<Principal>;
+    hint: Confidential<string, readonly [Person]>;
+}
+interface State {
+    baker: Principal;
+    reviews: Confidential<Default<Review[], []>, Shared>;
+    open: Default<string, "">;
+}
+export const Page = pattern((s: PatternState<State>) => ({open: s.open}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let ada = PrincipalId([2; 32]);
+    let name = subject(ada);
+    let baker = compiled.updated_lock.exports.active["input:entry#Page.baker"];
+    let roles = [(InputId(baker), vec!["did:key:baker".to_owned()])].into();
+    let labels = stored_labels(&plan, ada, |policy| audience(policy, &name, &roles));
+
+    let shapes = |labels: Vec<Label>| {
+        let shapes = labels.into_iter().map(FactoredLabel::try_from);
+        shapes.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let user = |name: &str| Atom::User(name.into());
+    let shared = vec![user(&name), user("did:key:baker")];
+    let represents = IntegrityAtom::RepresentsPrincipal {
+        subject: name.clone(),
+    };
+    // The review, its `by`, and its `hint`, which declares fewer readers.
+    let expected = shapes(vec![
+        Label {
+            confidentiality: vec![shared.clone()],
+            integrity: vec![],
+        },
+        Label {
+            confidentiality: vec![shared.clone()],
+            integrity: vec![represents],
+        },
+        Label {
+            confidentiality: vec![shared, vec![user(&name)]],
+            integrity: vec![],
+        },
+    ]);
+    let found = shapes(labels);
+    for shape in &found {
+        assert!(
+            expected
+                .iter()
+                .any(|allowed| allowed.confidentiality() == shape.confidentiality()),
+            "Unexpected readers in {shape:?}"
+        );
+    }
+    for shape in expected {
+        assert!(found.contains(&shape), "{shape:?} is not in {found:?}");
+    }
+}
+
 /// A row that a new instance starts with has no label, so it takes no private
 /// value. An argument keeps the label of each value in it.
 #[test]
@@ -2272,7 +2346,12 @@ fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> 
             not_kept: vec![lost(98, [6; 32]), lost(99, row), lost(99, row)],
             observation: None,
         };
-        Receipts::detached(&store, core)?.deliver_to(&store, receiver, target, &mut receipt)?;
+        Receipts::detached(&store, core)?.deliver_to(
+            &store,
+            (receiver, None),
+            target,
+            &mut receipt,
+        )?;
         Ok(receipt)
     };
     // The first row is not there. The two others are one place.

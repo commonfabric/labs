@@ -23,49 +23,56 @@ the guide.
   it. It drops an author even when both labels are equal.
 - `observe` joins readers and keeps the integrity of the value. `declare` is the
   same for a label that comes from the plan. They differ for `TransformedBy`.
+- `depend` adds a `TimedLabel` to an `Observed` set of dependencies and returns
+  `Result<(), KernelFault>`.
+- `combined` joins the dependencies of a branch and its operands. Both inputs
+  and the result are `Observed`.
+- `computed` returns the `TimedLabel` of a new value from its dependencies.
+- `passed_on` gives an unchanged value a label based on its sources and what
+  led to it. It returns `Result<TimedLabel, KernelFault>`. Callers must handle
+  a failure to resolve or combine the labels. See [Target](#target).
 
-All take and return `TimedLabel`, so each call site decides again whether it
-passes a value on. Paths below are in `runtime/core/`; "keeps" and "drops" refer
-to who wrote the value.
+Paths below are in `runtime/core/`. "Keeps" and "drops" refer to who wrote
+the value.
 
 | Where | Function | Integrity | Should be |
 | --- | --- | --- | --- |
 | `exec/src/runtime/machine.rs` | `operation_label` | drops | compute |
-| | `passed`, `with_branch`, `select`, `datum`; `transfer` | keep; drops for a mutable local | pass on |
+| | `passed`, `with_branch`, `select`, `datum`; `transfer` | keep | pass on |
 | `exec/src/runtime/machine/state.rs` | `read_field` with `overwrite_label` | keeps, own code | pass on |
-| | `write_field`, `create_row`, `join_write` | drops; `passed_authorship` adds the author back for `EventOrigin::Engine`, `copied_integrity` certificates if the handler has only field reads and writes | pass on |
-| `operations.rs`, `collaborative.rs` in the same folder | `Issue`, the event of a rule; `stage_editor`, a live edit | drops | pass on; compute |
+| | `write_field`, `create_row`, `join_write` | `passed_claims` keeps another person's authorship and the claims a firing passes on, `copied_integrity` keeps certificates for simple field copies | pass on |
+| `operations.rs`, `collaborative.rs` in the same folder | `Issue`, the event of a rule; `stage_editor`, a live edit | keeps; drops | pass on; compute |
 | `exec/src/cfc/mod.rs`, `exec/src/sources/mod.rs`, `exec/src/eval/mod.rs` | `project_field`, `project_label`; `observe`; `input`, `list_input` | keeps | read |
-| `exec/src/runtime/collaborative.rs`, `exec/src/members/interface.rs` | `project_text`; row check, `reproject` | drops | read |
+| `exec/src/runtime/collaborative.rs`, `exec/src/members/interface.rs` | `project_text`; row check, `reproject` | keep | read |
 | `exec/src/instances/query.rs`, `server/src/exec_core.rs` | the row loop; `RowAccess::effective` | differs, own code | read |
-| `server/src/directory/application/inputs.rs` | `Reference::label`, a link to a field of another instance | drops, own code | read |
+| `server/src/directory/application/inputs.rs` | `Reference::label`, a link to a field of another instance | keeps | read |
 | `exec/src/eval/query.rs` | `depend`, `share`, `observe` | limits only | observation |
-| | `guarded_parameter` | drops | pass on |
-| `exec/src/eval/query/aggregate.rs`, `exec/src/eval/member.rs` | `Min`, `Max`, `canonical_distinct`; `translate`, `Selection::finish` | drops | pass on |
+| | `guarded_parameter` | keeps | pass on |
+| `exec/src/eval/query/aggregate.rs`, `exec/src/eval/member.rs` | `Min`, `Max`, `canonical_distinct`; `translate`, `Selection::finish` | keeps | pass on |
 | `exec/src/eval/query/aggregate.rs`, `exec/src/eval/derived.rs` | `Count`, `Exists`, `Sum`, `Average`; `Group::label` | drops | compute |
-| `exec/src/render/composition.rs`, `render/targets.rs`, `client/views.rs`, `client/slots.rs` | unwrapping an optional value | drops | pass on |
+| `exec/src/render/composition.rs`, `render/targets.rs`, `client/views.rs`, `client/slots.rs` | unwrapping an optional value | keeps | pass on |
 | `exec/src/across/mod.rs`, `server/src/exec_core/mounts.rs` | `transfer_observing`; projected members | keeps | pass on |
-| `server/src/exec_core/composition/members.rs` | one exported value; redirects; shared text | drops; the first is restored if it is a direct copy of an input | pass on |
-| `exec/src/members/mod.rs`, `server/src/exec_core/composition/mod.rs` | `resolve_send` and its copy, the argument of a call; `first_rows` | drops, fields of an argument keep | pass on; write |
+| `server/src/exec_core/composition/members.rs` | one exported value; redirects; shared text | keep | pass on |
+| `exec/src/members/mod.rs`, `server/src/exec_core/composition/mod.rs` | `resolve_send` and its copy, the argument of a call; `first_rows` | keeps, first rows drop | pass on; write |
 
 Four functions join a value with its parts: `Datum::joined_label`, `joined`
 (`client/views.rs`), `result_label` (`client/outcome.rs`) and `disclosure`
 (`outbox/native.rs`).
 
-Within one instance, `map`, `filter`, conditions, loops, locals, `Map` lookups
-and field access keep the author. What loses or falsifies it:
+A value that another instance supplies keeps its author. A query passes on
+the chosen value, including the evidence common to equal keys. A record that
+`distinct` rebuilds is new and each field keeps its own evidence. A write
+adds no claim about the acting person to another person's unchanged text.
 
-1. A copy by a person's own event. If the field declares
-   `AuthoredByCurrentUser`, `attest` names the person who acts as the author of
-   the other person's text. `supplied_label` (`exec/src/client/mod.rs`) names
-   the sender for every event argument, also for a text of Ada's.
-2. A value or list of another instance, `min`, `max`, `distinct`, and first rows
-   of a new instance.
-3. A live edit of a shared text. `stage_editor` leaves the whole text without an
+Where an author can still be lost or misidentified:
+
+1. `supplied_label` (`exec/src/client/mod.rs`) names the sender for every
+   event argument, also for a text of Ada's.
+2. A live edit of a shared text. `stage_editor` leaves the whole text without an
    author, even if one person made every edit. A handler replaces the whole text
    (`text_write`) and its label. Neither names a false author. `attest` refuses
    a live edit if the field requires an author.
-4. A record or list in one field. The store has one label for the field, and
+3. A record or list in one field. The store has one label for the field, and
    `decode` (`exec/src/client/image.rs`) puts it on every part. Ada's quote,
    stored by Bea in a record in a field for one's own words, reads as Bea's.
 
@@ -81,17 +88,21 @@ and it cannot be used as the label of a value by accident.
 
 ```rust
 /// Limits, and certificates that every input has.
-pub struct Observed(TimedLabel);
+pub struct Observed(Option<TimedLabel>);
 
 impl LabelDictionary {
     /// Adds an input to what a result depends on.
-    pub fn depend(&mut self, on: &mut Observed, input: &TimedLabel);
+    pub fn depend(&mut self, on: &mut Observed, input: &TimedLabel)
+        -> Result<(), KernelFault>;
+    /// Combines two sets of dependencies.
+    pub fn combined(&mut self, branch: &Observed, operands: &Observed)
+        -> Result<Observed, KernelFault>;
     /// The label of a new value.
     pub fn computed(&self, from: &Observed) -> TimedLabel;
     /// The label of an unchanged value. With several sources of one equal
     /// value, it keeps the evidence that all of them have.
     pub fn passed_on(&mut self, sources: &[&TimedLabel], by: LedBy<'_>)
-        -> TimedLabel;
+        -> Result<TimedLabel, KernelFault>;
 }
 pub enum LedBy<'a> { Data(&'a Observed), Declared(&'a TimedLabel) }
 ```
@@ -113,9 +124,9 @@ says that this person's own event wrote the value, also if the handler computed
 it, as with `text + "!"` or a composed message. The mark `cf:direct-event` says
 that the person entered this text, apart from white space at its ends. Among web
 addresses that are not constants of the plan, only one with the mark opens
-(`may_follow` in `kernel/src/links.rs`), and only the mark can support a
-command. A page that says that a person wrote exact words goes by the mark. The
-harness worker uses authors only to call a text a quotation (`role` in
+(`may_follow` in `kernel/src/links.rs`). A page that says that a person wrote
+exact words goes by the mark. The harness worker uses authors only to call a
+text a quotation (`role` in
 `harness/cf-harness/src/worker.rs`), and a command needs a captured
 `PromptSlotBound`. One place mixes the two: for a request to an agent,
 `direct_event_input` (`exec/src/outbox/native.rs`) finds typed text by the shape
@@ -143,37 +154,14 @@ of their text (LABEL-120, CFC §8.7.2). Another operation joins them only if no
 other value decides its result and a person reads the same characters in the same
 order. The operation decides this, and not whether the text changed.
 
-These no longer exist: `copied_integrity`, `passed_authorship`, `join_write`,
-`overwrite_label`, `without_authorship`, the repair of a direct
-copy in `composition/members.rs`, the private `join` functions, and three of the
+These no longer exist: `copied_integrity`, `passed_claims`, `join_write`,
+`overwrite_label`, the private `join` functions, and three of the
 four functions for nested values.
 
 ## Changes
 
-1. **One pair of operations.** Add `Observed`, `computed` and `passed_on` to the
-   kernel, and a test that enumerates every `IntegrityAtom`. Move the machine
-   (`branch`, `operands`, `fuel_label`) and `Read` (`observation`, `shared`) to
-   `Observed`. No label changes. The three operations that trim take the label of
-   `computed` and add the named evidence of their one argument. *A person notices*
-   nothing. About +250, −200. Depends on nothing.
-2. **Values from other instances, and choices in a query.** Starts when
-   [#11066](https://github.com/commonfabric/labs/pull/11066) has landed. Replace
-   its label code and `without_authorship` by `passed_on`. Convert the rows
-   "pass on" of the table outside `state.rs`. `passed_on` is used only if the
-   result has the same stored encoding as its source. A record that
-   `canonical_distinct` rebuilds is a new record; its fields keep theirs. Remove
-   the repair of direct copies, and the code that takes the mark from a value of
-   another server (`resolve` and `remote_ingest` in `exec/src/remote/`, which
-   change 10 of plan 9 deletes; first find what drops or keeps the mark on the
-   path of `cf-peer/1`), so that a typed link opens there too. Tests:
-   `exec/tests/execution/authorship.rs` gets a table of operations, each with
-   one author, two authors, and a private choice that must keep the text from a
-   second person; `workloads/tests/pattern_test.rs` shows a text of another
-   instance. From this change on, `attest` adds nothing to a value that carries
-   another person's authorship. *A person notices:* an embedded board, and
-   "latest note", say who wrote each text. About +450, −250. Depends on 1.
 3. **A person's own copy.** `write_field`, `create_row`, `commit`, `stamp_field`
-   and `stage_editor` call `cfc::write`. Remove `passed_authorship`,
+   and `stage_editor` call `cfc::write`. Remove `passed_claims`,
    `join_write` and `copied_integrity`. `attest` looks for another person's
    authorship in the value and its parts. Without any, it states what it states
    today: `AuthoredBy` in a person's session, `AuthoredFor` in an agent's,
@@ -191,10 +179,9 @@ four functions for nested values.
    unreadable for Bea. Topics then stores the trimmed address of a link and
    draws it as a link. *A person notices:* a pinned message says who wrote it,
    and a link that somebody typed into a topic opens in a private space. About
-   +350, −420. Depends on 1; on change 5 of plan 3, because a click would
-   otherwise store Ada's text as Bea's in every field; and on the change of plan
-   2 that gives each write its own label, which itself needs only change 1 of
-   this plan.
+   +350, −420. Depends on change 5 of plan 3, because a click would
+   otherwise store Ada's text as Bea's in every field, and on the change of
+   plan 2 that gives each write its own label.
 4. **One read.** This and change 5 can wait until everything else has landed: no
    refusal and no leak depends on them. Replace the rows "read" of the table by
    `cfc::read`, one file for each commit. `first_rows` uses `cfc::write`; its
@@ -202,11 +189,11 @@ four functions for nested values.
    Keep `Row::index_label`, which works on class numbers, and test it against
    `read`. Test: one row, read by handler, view, reference, member, window,
    index and rule, gives one label. *A person notices:* a page and a button
-   agree on who may see a value. About +350, −550. Depends on 2 and 3.
+   agree on who may see a value. About +350, −550. Depends on 3.
 5. **Close the old way.** Make `join_ids`, `observe` and `declare` private.
    Convert `outbox/dialog.rs`, `client/presence.rs`, `client/local_model.rs` and
    `client/prediction.rs`. Keep `Datum::joined_label` alone. About +120, −250.
-   Depends on 4. Changes 1 to 5: about +1,520, −1,670.
+   Depends on 4. Changes 3 to 5: about +820, −1,220.
 
 7. **One's own words can be edited.** `attest` in
    `exec/src/runtime/machine/state.rs` refuses three things that no label
@@ -239,18 +226,17 @@ four functions for nested values.
 
 ## Open question: does the existence of a row take away a certificate?
 
-A new value keeps `PolicyCertified` only if every input has it. Reading a stored
-field also observes the existence of its row, and that label names no
-certificate. If it counts as an input, nothing computed from a stored field is
-ever certified. Change 1 has to know, because it decides what is given to
-`depend`.
+A new value keeps `PolicyCertified` only if every input has it. Row existence
+counts as an input and carries no certificate. The open question is whether
+existence should add only limits on readers.
 
-Today it counts. `read_stored_field` (`exec/src/runtime/machine/state.rs`) gives
-the existence label to `use_read_label`, which joins it into the branch label. A
-query starts with a label without certificates (`ExecutionOrigin::Query` and
-`Machine::query`), so a list that a view makes has none either. In a handler
-that stores into a field with `RequiresIntegrity`, where `sealed`, `other`,
-`open` and the list `both` are certified:
+In `exec/src/runtime/machine/state.rs`, `read_stored_field` calls `existence`.
+The helper `observe_existence` gives `use_read_label` the joined row and link
+label. The branch then depends on that label. A query starts with a label
+without certificates (`ExecutionOrigin::Query` and `Machine::query`), so a list
+that a view makes has none either. The table shows what a handler can store in
+a field with `RequiresIntegrity` when `sealed`, `other`, `open` and the list
+`both` are certified.
 
 | Stored value | Result |
 | --- | --- |
@@ -306,11 +292,8 @@ which ones those are. Plans do not change.
 
 ## Cost
 
-- *Per event and per page:* `join_ids` has a memo and `observe` has none, and
-  more values will have integrity. Give `passed_on` a memo in change 1, without
-  labels that have a deadline, as in `join_ids`. The key holds everything that
-  the result depends on: the class numbers of all sources, the one of `by`, and
-  whether that is data or a declaration.
+- *Per event and per page:* more values will have integrity. For a value
+  chosen by data, `passed_on` uses the memo of `observe`.
 
 - *Per stored row:* one class number for a field whose label differs from the
   row's. The table of classes grows with pairs of author and readers.
@@ -318,28 +301,24 @@ which ones those are. Plans do not change.
   when they are read. `eval/query/rows.rs` groups by readers alone. Check that
   `ProviderIndexes` and shared views do.
 - *Measure* processor time and allocations for one event and one delivery with
-  1,000 rows by 1, 10 and 100 authors, before and after changes 1, 2 and 3. Stop
+  1,000 rows by 1, 10 and 100 authors, before and after change 3. Stop
   if a delivery takes more than 3% longer.
 
 ## Risks
 
-- *A value gains an author that is not true.* The table test in change 2 fails
-  when an operation is added to the plan format without a case.
+- *A value gains an author that is not true.* Extend the table in
+  `exec/tests/execution/authorship.rs` with each new choice in a query.
 - *The value's own label counts as a reason for choosing it.* `read_field` adds
   it to the operands first. `passed_on` must get what was observed before that,
   as `select` does.
 - *An app copies another person's text into a field for one's own words.* It
   names the wrong author today. Run `bin/cf test patterns/` for change 3. Lunch
   Poll, Topics, Lobby and FabriChat declare such fields.
-- *A comparison of whole labels starts to fail* because one side now has an
-  author, for example in `same_visibility`.
 
 ## Specification
 
-- LABEL-116 already states the rule. Add: `min`, `max` and `distinct` choose a
-  value; equal values keep only common evidence; it holds for values of other
-  instances and for writes by any event. LABEL-108 and LABEL-112: a session's
-  copy keeps its author as a firing's does.
+- LABEL-108, LABEL-112 and LABEL-116: a session's copy keeps its author as a
+  firing's does, including the parts of a value.
 - The comment on `AuthoredByCurrentUser` in `base/api/cfc.ts` says that whoever
   stores a copy of another person's text is its author. It holds for text that
   they paste, and not for text that code moves. Correct it with change 3.

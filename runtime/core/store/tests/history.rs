@@ -602,7 +602,7 @@ fn a_branch_takes_the_first_row_of_a_person() {
     let written = writes(vec![first.clone()], &[]);
     branch.record(&mut store, event(1), written).unwrap();
     assert!(branch.events()[0].outcome.applied());
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     let read = branch.get(&store, WRITER, &public, R, &first.id).unwrap();
     assert_eq!(read, Some(&first));
 }
@@ -684,7 +684,7 @@ fn a_value_for_the_current_person_keeps_the_label_that_it_has() {
     // The label of the value withholds it from everybody else.
     let read = |person: &str, id: u8| {
         let user = Atom::User(person.into());
-        let clearance = Clearance::new(&make_principal(10, &[user]), &[], Default::default());
+        let clearance = Clearance::new(&make_principal(10, &[user]), &[], Default::default(), None);
         branch.get(&store, OWNER, &clearance, R, &[id; 32])
     };
     for person in ["writer", "other"] {
@@ -723,7 +723,7 @@ fn a_branch_reads_a_row_with_a_value_declared_for_somebody_else() {
     let clearance = |names: &[&str]| {
         let users = names.iter().map(|&name| Atom::User(name.into()));
         let users = users.collect::<Vec<_>>();
-        Clearance::new(&make_principal(10, &users), &[], Default::default())
+        Clearance::new(&make_principal(10, &users), &[], Default::default(), None)
     };
     let other = clearance(&["other"]);
     let read = branch.get(&store, OWNER, &other, R, &[1; 32]).unwrap();
@@ -1171,6 +1171,73 @@ fn an_undo_cannot_make_an_authorship_or_representation_claim_for_a_field() {
 }
 
 #[test]
+fn a_caveat_raised_after_a_write_applies_to_branches_and_undo() {
+    use commonfabric_core_kernel::{Clearance, PROMPT_RISK, make_principal};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(&dir.path().join("history"));
+    submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+    submit(&mut store, 2, writes(vec![row(1, 2)], &[]));
+    let mut policy = declaration(&["Ada"], None);
+    policy.confidentiality.clauses.insert(plan::PolicyClause {
+        alternatives: [PolicyAtom {
+            kind: atom_kind::CAVEAT,
+            parameters: vec![
+                AtomParameter::Text {
+                    value: PROMPT_RISK.into(),
+                },
+                AtomParameter::Digest { bytes: [42; 32] },
+            ],
+            guards: Default::default(),
+            evidence: Default::default(),
+        }]
+        .into(),
+    });
+    declare(&mut store, policy);
+    let mut labels = LabelStore::open(&store).unwrap();
+    let weaker = declaration(&["Ada"], None);
+    assert!(
+        labels
+            .write(&mut store, |tx| tx.record_policy(P, weaker))
+            .is_err()
+    );
+    let branch = Branch::fork(&mut store, OWNER, 9, 2).unwrap();
+    let read = |person: &str, display: bool| {
+        let user = Atom::User(person.into());
+        let mut clearance =
+            Clearance::new(&make_principal(10, &[user]), &[], Default::default(), None);
+        if display {
+            clearance = clearance.for_labeled_delivery();
+        }
+        branch
+            .member_source(&store, OWNER, &clearance, R, &[1; 32])
+            .unwrap()
+            .unwrap()
+    };
+    for withheld in [read("Ada", false), read("Ben", true)] {
+        assert!(!withheld.fields.contains_key(&1));
+        assert!(!withheld.field_labels.contains_key(&1));
+    }
+    assert_eq!(read("Ada", true).fields[&1], Value::Int(2));
+
+    undo(&mut store, 2, input(3)).unwrap();
+    let restored = get(&store, 1).unwrap();
+    assert_eq!(restored.fields[&1], Value::Int(1));
+    let labels = LabelStore::open(&store).unwrap();
+    let shape = labels.class_shape(restored.field_labels[&1]).unwrap();
+    assert!(
+        shape
+            .confidentiality()
+            .contains(&vec![Atom::caveat(PROMPT_RISK, [42; 32]).unwrap()])
+    );
+    assert!(
+        shape
+            .confidentiality()
+            .contains(&vec![Atom::User("Ada".into())])
+    );
+}
+
+#[test]
 fn a_skipped_undo_leaves_no_new_label_classes() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = setup(&dir.path().join("history"));
@@ -1441,7 +1508,7 @@ fn a_branch_names_a_failed_floor_only_to_a_reader() {
     let proposed = declaration(&["member"], Some("author"));
     b.tighten(&mut s, OWNER, P, proposed).unwrap();
     let read = |people: &[Atom]| {
-        let clearance = Clearance::new(&make_principal(10, people), &[], Default::default());
+        let clearance = Clearance::new(&make_principal(10, people), &[], Default::default(), None);
         b.get(&s, WRITER, &clearance, R, &[1; 32]).map(|_| ())
     };
     assert!(matches!(read(&[]), Err(Error::Unauthorized(WRITER))));
@@ -1463,7 +1530,7 @@ fn branch_snapshot_and_live_authority() {
     let mut b = Branch::fork(&mut s, WRITER, 7, 1).unwrap();
     let stale = Branch::open(&s, WRITER, 7).unwrap();
     submit(&mut s, 2, writes(vec![row(1, 100)], &[]));
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     assert_eq!(
         b.get(&s, WRITER, &public, R, &[1; 32])
             .unwrap()
@@ -1525,6 +1592,7 @@ fn branch_snapshot_and_live_authority() {
         &make_principal(10, &[Atom::User("member".into())]),
         &[],
         Default::default(),
+        None,
     );
     assert_eq!(b.base_batch(), 1);
     assert_eq!(
@@ -1828,6 +1896,7 @@ fn bind_effect(s: &mut Store) {
             false,
             &outbox::Binding {
                 idempotent: true,
+                response_role: None,
                 response_label: Default::default(),
                 instance: [1; 32],
                 handler: 1,
@@ -2357,7 +2426,7 @@ fn embedded_branch_steps_recover_without_a_source_blob() {
             .unwrap();
         let restored = Branch::open(&dest, WRITER, 7).unwrap();
         assert_eq!(restored.events(), branch.events());
-        let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+        let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
         let recovered = restored
             .get(&dest, WRITER, &public, R, &local.id)
             .unwrap()
@@ -2383,7 +2452,7 @@ fn branch_member_absence_respects_a_separate_membership_ceiling() {
         .set_member(Subject::Principal(OWNER), Some(Role::Owner))
         .unwrap();
     let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     assert!(
         branch
             .member_source(&store, OWNER, &public, R, &[7; 32])

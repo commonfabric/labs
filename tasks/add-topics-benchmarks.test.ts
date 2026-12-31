@@ -29,6 +29,7 @@ describe("add-topics-benchmarks", () => {
       [key + "shellSwitch"]: timing,
       [key + "shellSave"]: timing,
       [key + "commentNext.local"]: timing,
+      [key + "commentThird.local"]: timing,
       [key + "saveAlone"]: timing,
     },
   };
@@ -77,7 +78,7 @@ describe("add-topics-benchmarks", () => {
       const { metrics } = parseBenchmarkReport(
         addTopicsBenches(history.join(""), report(readable), 4800),
       );
-      expect(metrics.size).toBe(readable.length + 13);
+      expect(metrics.size).toBe(readable.length + 14);
       expect(
         metrics.get(
           "runtime/client/scripts/bench-demos.ts > " +

@@ -1371,7 +1371,7 @@ impl Client {
                     arguments: m.arguments.clone(),
                     dependencies,
                     session_scope_values: m.session_values.clone(),
-                    authority: Authority::Ordinary,
+                    authority: Authority::Export,
                     // An earlier server takes no signature over a statement.
                     statement: if self.statements {
                         m.statement.clone()

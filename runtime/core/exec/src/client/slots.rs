@@ -447,6 +447,7 @@ impl Trees {
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
                     | Change::Ended { .. }
+                    | Change::Unreturned { .. }
                     | Change::ViewRefused { .. }
                     | Change::Baseline
                     | Change::TextLost
@@ -527,9 +528,7 @@ fn member_text(
             && let Some(mut text) = field(FieldId(export.0))
         {
             for source in [existence, &value.label] {
-                text.label = labels
-                    .join_ids(source, &text.label)
-                    .map_err(|_| Refusal::Refused)?;
+                text.label = crate::cfc::observe(labels, &text.label, source)?;
             }
             minimum.push(((*interface, *id), (export, text)));
             break;

@@ -197,7 +197,7 @@ impl<'a> Batch<'a> {
 pub(crate) struct DeclaredLabel {
     pub(crate) fixed: Option<kernel::Label>,
     pub(crate) runtime: bool,
-    /// Number of clauses, alternatives and principal bytes in the fixed part.
+    /// Number of clauses, alternatives and parameter bytes in the fixed part.
     pub(crate) work: usize,
 }
 
@@ -217,6 +217,10 @@ impl DeclaredLabel {
         for clause in &policy.confidentiality.clauses {
             work += 1;
             for atom in &clause.alternatives {
+                if let Some((kind, source)) = atom.caveat() {
+                    work += 1 + kind.len() + source.len();
+                    continue;
+                }
                 let [AtomParameter::Principal { value }] = atom.parameters.as_slice() else {
                     return Self::RUNTIME;
                 };
@@ -251,6 +255,10 @@ fn lower_bound(policy: &PolicyDef, public_destination: bool) -> Option<kernel::L
     for clause in &policy.confidentiality.clauses {
         let mut alternatives = vec![];
         for atom in &clause.alternatives {
+            if let Some((kind, source)) = atom.caveat() {
+                alternatives.push(kernel::Atom::caveat(kind, source)?);
+                continue;
+            }
             let name = match atom.parameters.as_slice() {
                 [AtomParameter::Principal { value }] => {
                     std::str::from_utf8(value.index_key()).ok()?.to_owned()
@@ -805,7 +813,7 @@ pub(crate) fn derive(
                     effects.reads.relations.insert(relation);
                     effects.reads.fields.insert(FieldUse {
                         relation,
-                        field: ExecutablePlan::REPLY,
+                        field: plan.response_field(*rule).expect("request rule"),
                     });
                 }
                 Operation::SendVerb { reference, .. } => {
@@ -816,6 +824,9 @@ pub(crate) fn derive(
                 Operation::InstanceCreate { sub_plan, .. }
                 | Operation::InstanceCreateRef { sub_plan, .. } => {
                     effects.creates_instances.insert(*sub_plan);
+                }
+                Operation::Space { action, .. } => {
+                    effects.sends.insert(EventTarget::Space { action: *action });
                 }
                 Operation::SendMember {
                     interface, verb, ..

@@ -610,11 +610,17 @@ impl<'a> Lower<'a, '_> {
                     .get_mut(&handler)
                     .ok_or_else(|| f.fail("missing child handler"))?;
                 h.bound = true;
+                let (parameters, result) = (vec![h.argument_row_type], h.result);
                 let state = h
                     .state
                     .iter()
                     .map(|(&id, &input)| (id, Capture::Input { input }))
                     .collect();
+                // The verb can ask for less than the child gives it.
+                let signature = self.ty(TypeDef::Signature { parameters, result });
+                self.ty(TypeDef::Reference {
+                    kind: RefKind::Verb { signature },
+                });
                 bindings.insert(input, Capture::Verb { handler, state });
                 let local = self.entry
                     && commonfabric_core_verify::predictable(&self.plan, handler, |_| true);
@@ -818,8 +824,8 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// The fields of a drawn pattern that its handlers cannot use yet (DATA-36).
-    /// A part with session state needs the browser. The server can bind a
-    /// stored field passed by the page when it composes the part.
+    /// An omitted scalar belongs to the application site. A list still
+    /// needs its own relation, including when its default is empty.
     fn stored_fields(
         &self,
         f: &Frame,
@@ -838,7 +844,11 @@ impl<'a> Lower<'a, '_> {
             };
             let passed = args.iter().find(|(arg, _)| arg == name);
             if matches!(field.ty.present(), Ty::Instance(_))
-                || passed.is_none() && schema::scope(field) == Ok(Scope::PerSession)
+                || passed.is_none()
+                    && (schema::scope(field) == Ok(Scope::PerSession)
+                        || !matches!(field.ty.present(), Ty::Array(..))
+                            && (schema::attribute(field, "Default").is_some()
+                                || matches!(field.ty, Ty::Optional(_))))
             {
                 continue;
             }

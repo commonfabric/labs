@@ -25,6 +25,7 @@ pub mod atom_kind {
     pub const REVIEWED_HANDLER: u32 = 12;
     /// A principal wrote it, or a delegate did for them.
     pub const AUTHORED_FOR: u32 = 13;
+    pub const CAVEAT: u32 = 14;
     pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
 }
 
@@ -54,6 +55,18 @@ record! {
         action: Text,
         surface: Text,
         integrity: Vec<Text>,
+    }
+}
+
+impl CommandControl {
+    pub fn new(handler: HandlerId, contract: &UiContract) -> Self {
+        let integrity = contract.required_event_integrity.iter();
+        Self {
+            handler,
+            action: contract.action.as_str().into(),
+            surface: contract.trusted_pattern.as_str().into(),
+            integrity: integrity.map(|name| name.as_str().into()).collect(),
+        }
     }
 }
 
@@ -104,6 +117,14 @@ impl PolicyDef {
         contract.is_none().then_some(id)
     }
 
+    /// The controls whose presses this policy names for a write. Each can be a
+    /// condition of its own or belong to one of the writers.
+    pub fn actions(&self) -> impl Iterator<Item = UiContract> {
+        let clauses = self.authorized_writers.iter().flat_map(|c| &c.clauses);
+        let atoms = clauses.flat_map(|clause| &clause.alternatives);
+        atoms.filter_map(|atom| atom.ui_contract().or_else(|| atom.writer()?.1))
+    }
+
     /// Returns a mandatory write condition independently of handler alternatives.
     pub fn condition(&self, kind: u32) -> Option<&PolicyAtom> {
         self.authorized_writers
@@ -116,6 +137,21 @@ impl PolicyDef {
 }
 
 impl PolicyAtom {
+    /// The concept URI and the reference of its source entry.
+    pub fn caveat(&self) -> Option<(&str, [u8; 32])> {
+        if self.kind != atom_kind::CAVEAT || !self.guards.is_empty() || !self.evidence.is_empty() {
+            return None;
+        }
+        let [
+            AtomParameter::Text { value },
+            AtomParameter::Digest { bytes },
+        ] = self.parameters.as_slice()
+        else {
+            return None;
+        };
+        Some((std::str::from_utf8(value.index_key()).ok()?, *bytes))
+    }
+
     /// Whether evidence that meets this requirement also meets `required`.
     /// Requiring that a principal wrote a value is
     /// stricter than also accepting what a delegate wrote for them.
@@ -241,6 +277,21 @@ record! {
     /// A conjunction of clauses, each containing alternative atoms.
     Confidentiality {
         clauses: PlanKeys<PolicyClause>,
+    }
+}
+
+impl Confidentiality {
+    /// Reports whether one of the readers is the acting person.
+    pub fn names_actor(&self) -> bool {
+        let mut atoms = self.clauses.iter().flat_map(|clause| &clause.alternatives);
+        atoms.any(|atom| {
+            matches!(
+                atom.parameters.as_slice(),
+                [AtomParameter::Context {
+                    value: ContextValue::Principal
+                }]
+            )
+        })
     }
 }
 
@@ -410,6 +461,55 @@ impl ExecutablePlan {
             || self.field_actions(verb.handler).next().is_some()
     }
 
+    /// A principal in an inactive arm has no value. Recognize only the
+    /// compiler's direct read of the present principal, with no fallback.
+    pub fn captured_principal(&self, function: FunctionId) -> Option<FieldId> {
+        let body = &self.functions.get(function.0 as usize)?.body;
+        let [read, present, choose] = body.instructions.as_slice() else {
+            return None;
+        };
+        let Operation::RowGet {
+            row: ValueId(0),
+            field,
+        } = read.operation
+        else {
+            return None;
+        };
+        let Operation::If {
+            condition: ValueId(2),
+            yes,
+            no,
+        } = &choose.operation
+        else {
+            return None;
+        };
+        let [get] = yes.body.instructions.as_slice() else {
+            return None;
+        };
+        let Operation::OptionalGet { value } = get.operation else {
+            return None;
+        };
+        (body.parameters.len() == 1
+            && matches!(self.types.get(choose.result?.0 as usize), Some(TypeDef::Principal))
+            && matches!(present.operation, Operation::OptionalIsSome { value: ValueId(1) })
+            && yes.arguments.get(value.0 as usize) == Some(&ValueId(1))
+            && matches!(yes.body.exit, Exit::Yield { value: Some(id) } if id.0 as usize == yes.body.parameters.len())
+            && no.body.instructions.is_empty()
+            && matches!(no.body.exit, Exit::InvalidValue)
+            && matches!(body.exit, Exit::Return { value: Some(ValueId(3)) }))
+            .then_some(field)
+    }
+
+    /// A change of access requires a reviewed press even when the handler
+    /// writes no field of its own. Leaving needs only the caller's entry.
+    pub fn reviews_membership(&self, id: HandlerId) -> bool {
+        self.handlers.get(&id).is_some_and(|h| {
+            h.effects.sends.iter().any(
+                |s| matches!(s, EventTarget::Space { action } if *action != SpaceAction::Leave),
+            )
+        })
+    }
+
     /// Adds bound field writers to the routing index. An export alone
     /// supplies no evidence of a press.
     pub fn bound_field_writers(&self) -> impl Iterator<Item = HandlerId> {
@@ -418,7 +518,10 @@ impl ExecutablePlan {
             .values()
             .any(|p| p.condition(atom_kind::UI_ACTION).is_some());
         self.handlers.iter().filter_map(move |(&id, h)| {
-            (named && h.bound && self.field_actions(id).next().is_some()).then_some(id)
+            (h.bound
+                && (self.reviews_membership(id)
+                    || named && self.field_actions(id).next().is_some()))
+            .then_some(id)
         })
     }
 

@@ -43,17 +43,11 @@ The daily limits on paid requests apply to the whole space. The server stores
 the counts after each commit and reads them on restart. A stop between those
 writes can lose the count for that commit.
 
-**A press still needs the role `writer`** to send a request
-(`Senders::admits`), wherever its answer is written.
-
-**No server can ask for an embedding.** Nothing in `server/src` fills
-`World::embeddings`, and nothing there answers `Read::Embedding`.
-
 ## Target
 
 A pattern never chooses an address: `fetch` takes a path. So only a person who
 follows a link and the browser of an agent reach an address that the operator
-did not list, and there it counts as everyone. The kind `embed` (2c) is
+did not list, and there it counts as everyone. The kind `embed` is
 repeatable and idempotent, like `model` and, for GET, `http`, so a page may
 cause its requests and they survive a restart.
 
@@ -84,22 +78,6 @@ Only the person who asked, and a session that acts for them within its
 delegation, may use this. They pay for the run of their harness.
 
 ## Changes
-
-**2b. The role follows from where the answer is written.** The role test in
-`Senders::admits` goes for presses too. A press needs what `needed_role`
-(plan 5, change 1) says for the fields that the receiving handler can write. _Tests,_
-`stock_effects.rs`: a reader's press stores an answer in their `PerUser` field,
-and with a shared field nothing is sent. _A person notices:_ somebody who may
-only read can use "Explain this". +100 −50. Depends on plan 5, change 1.
-
-**2c. A search by meaning works on a server.** A service of the kind `embed`
-states its model and the length of its vectors. The server fills
-`World::embeddings` with it, sends the texts that a page or a rule needs, and
-stores each vector as an answer (SEARCH-30 to 33). The field `sinks` of
-`server.json` goes with this change, if `commonfabric/infra` has `services` for
-every host by then. _Tests:_ `workloads/search/`, and in `cf/tests/services.rs`
-a page that finds a row by its meaning; a private row is found by its reader
-alone. _A person notices:_ the search by meaning in Topics works.
 
 **6. The caller limits the result, or does not.** Remove `ceiling` and
 `prompt_confidentiality` of a profile (`records/src/profile.rs`) and the
@@ -145,7 +123,7 @@ and tool endpoints too.
 - Unknown fields stop startup. The server accepts `sinks` and records the
   identifiers of its bindings so that pages keep their stored answers when
   `commonfabric/infra` switches the hosts to `services`. Only `services` supplies
-  connectors. The field `sinks` goes with change 2c.
+  connectors. Remove `sinks` only when every host has switched.
 - For 6 and 7, whoever runs a harness changes `configuration.json` and
   `profiles.json`. Startup names the fields. A stored request with a grant can
   still be read.

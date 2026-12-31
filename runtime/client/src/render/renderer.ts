@@ -1,6 +1,8 @@
 import { parseDid } from "@commonfabric/identity/peer";
 import { takeActivation } from "@commonfabric/ui-handles";
 
+import { accessActs } from "./access.ts";
+import type { Act } from "../trusted/interaction.ts";
 import { eventPlace } from "./place.ts";
 import {
   ownsActivationPath,
@@ -213,7 +215,7 @@ interface Mounted {
   owner?: Mounted;
   slot?: Slot | Region;
   list?: List;
-  item?: { key: ListKey };
+  item?: { key: ListKey; readonly inserted: number };
 }
 
 interface HoleWriter {
@@ -357,6 +359,9 @@ export interface ReviewTarget {
 
   /** Key of the owning row. The server's answer can replace one made here. */
   readonly owningRow: string | undefined;
+
+  /** Membership changes drawn by this control. */
+  readonly acts?: Act[];
 
   /** What the page showed for each hole when it made this target. */
   disclosed: Record<string, string>;
@@ -517,6 +522,7 @@ export class Renderer {
   readonly #endComposition: EventListener;
   readonly #afterComposition: EventListener;
   #composing: DomNode | null = null;
+  #insertions = 0;
   #applying = false;
   #disposed = false;
 
@@ -706,6 +712,7 @@ export class Renderer {
         this.#options.onRefused?.(change);
         return;
       case "Baseline":
+      case "Unreturned":
         return;
       case "Unmount":
       case "SetHole":
@@ -745,6 +752,18 @@ export class Renderer {
       case "Rekey":
         return this.#changeList(change, report);
     }
+  }
+
+  /** The number of list items inserted so far, including those since removed. */
+  get insertions(): number {
+    return this.#insertions;
+  }
+
+  /** When the enclosing list item appeared, also for a control inside a part. */
+  insertedAt(ref: InstanceRef): number | undefined {
+    let at = this.#instance(ref);
+    while (at && !at.item) at = at.owner;
+    return at?.item?.inserted;
   }
 
   #instance(ref: InstanceRef): Mounted | undefined {
@@ -1004,6 +1023,9 @@ export class Renderer {
         hole,
         targets.map(({ path, name, sink, component, shape }) => {
           const node = atPath(fragment, path);
+          if ((node as DomElement).localName === "cf-access") {
+            Reflect.set(node, "accessHere", this.#options.guestSpace?.(subId));
+          }
           const { write, dispose, refused }: ReturnType<typeof makeWriter> =
             (sink.kind === "InsideLink" || sink.kind === "OutsideLink") &&
               name === "href"
@@ -1175,6 +1197,18 @@ export class Renderer {
           get owningRow() {
             return owner?.item?.key.toString() ?? mounted.path.at(-1)?.row;
           },
+          acts: typeof Element !== "undefined" && element instanceof Element
+            ? accessActs(
+              element,
+              new Set(
+                review.discloses.flatMap((id) =>
+                  (holes.get(id) ?? []).flatMap(({ node }) =>
+                    node instanceof Element ? [node] : []
+                  )
+                ),
+              ),
+            )
+            : [],
           disclosed,
           view,
           columns,
@@ -1668,7 +1702,7 @@ export class Renderer {
         return;
       }
       list.items.set(change.key, item);
-      item.item = { key: change.key };
+      item.item = { key: change.key, inserted: ++this.#insertions };
       return;
     }
     const item = list.items.get(change.key);

@@ -547,6 +547,7 @@ mod event {
                 let role = match r.u32().ok()? {
                     1 => Role::Reader,
                     2 => Role::Writer,
+                    3 => Role::Owner,
                     _ => return None,
                 };
                 let mut next = r.u32().ok()?;
@@ -618,7 +619,11 @@ mod event {
         let verb = if handler == SpaceVerbId::Leave as u32 {
             SpaceVerb::Leave
         } else {
-            if count != 1 + u32::from(handler == 1) || r.u32().ok()? != 1 || r.byte().ok()? != 5 {
+            let conditional = handler == SpaceVerbId::Delete as u32 && count == 2;
+            if count != 1 + u32::from(handler == 1 || conditional)
+                || r.u32().ok()? != 1
+                || r.byte().ok()? != 5
+            {
                 return None;
             }
             let len = r.u32().ok()? as usize;
@@ -645,6 +650,15 @@ mod event {
                     )
                 }
                 SpaceVerbId::Revoke => SpaceVerb::Revoke(subject),
+                SpaceVerbId::Delete if conditional => {
+                    if r.u32().ok()? != 2 || r.byte().ok()? != 1 {
+                        return None;
+                    }
+                    SpaceVerb::DeleteWithGuard {
+                        space: key.try_into().ok()?,
+                        only_if_unshared: crate::payload::boolean(&mut r).ok()?,
+                    }
+                }
                 SpaceVerbId::Delete => SpaceVerb::Delete(key.try_into().ok()?),
                 _ => return None,
             }

@@ -548,6 +548,11 @@ pub struct World {
     /// Imported configured values admitted by the host for this exact invocation.
     #[cfg(not(target_arch = "wasm32"))]
     pub configured: PlanTable<(InterfaceId, SubPlanUseId), Datum>,
+    /// The source and the plan of each pattern reference that this world has from
+    /// the store or from another instance. A comparison needs them, since a world
+    /// knows a pattern of its own by another number than a stored reference to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub patterns: PlanTable<SubPlanUseId, (LineageId, PlanHash)>,
     /// Audited provider omissions. Missing evidence leaves the read strict.
     pub listing_omissions: PlanTable<(QueryId, RowKey), ListingOmission>,
     /// Field partitions materialized by the host for this authenticated snapshot.
@@ -674,6 +679,7 @@ pub enum Destination {
     Membership(RelationId),
     Handler(HandlerId),
     Effect(EffectId),
+    Space,
     Member(InterfaceId, VerbId),
     Verb(commonfabric_core_ir::identity::Id),
     Collection(commonfabric_core_ir::identity::Id),
@@ -689,6 +695,7 @@ pub enum Change {
     MoveAfter(RowKey, RowKey),
     Send(HandlerId, Datum),
     Enqueue(EffectId, Datum),
+    Space(SpaceAction, Option<Datum>),
     SendMember(Datum, InterfaceId, VerbId, Datum),
     SendVerb(Datum, Datum),
     Collection(CollectionEdit),
@@ -721,6 +728,7 @@ impl Change {
             Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => {
                 [Some(value), None, None, None]
             }
+            Self::Space(_, subject) => [subject.as_mut(), None, None, None],
             Self::SendMember(target, _, _, value)
             | Self::SendVerb(target, value)
             | Self::CreateInstance {
@@ -944,11 +952,19 @@ impl World {
 
     /// Retains row identity order within each occurrence position.
     pub(super) fn sort_keys(&self, keys: &mut [RowKey]) {
+        if self.row_order.is_empty() {
+            return;
+        }
         let position = |key: &RowKey| {
             self.row_order
                 .get(key)
                 .map_or((true, 0), |(position, _)| (false, *position))
         };
+        // Resolve each position once on the server. The browser shares a
+        // single stable sort across the different element types.
+        #[cfg(not(target_arch = "wasm32"))]
+        keys.sort_by_cached_key(position);
+        #[cfg(target_arch = "wasm32")]
         stable_sort_by(keys, |a, b| position(a).cmp(&position(b)));
     }
 

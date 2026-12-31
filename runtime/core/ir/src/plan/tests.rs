@@ -2,6 +2,7 @@ use commonfabric_core_oplib::{Fault, Fuel, collections::Error};
 
 use super::*;
 
+mod commands;
 mod golden;
 mod operands;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2187,6 +2188,101 @@ fn a_policy_names_its_sole_handler_beside_its_write_conditions() {
     assert_eq!(two.sole_handler(), None);
     assert!(!two.has_write_conditions());
     assert_eq!(policy(&[]).sole_handler(), None);
+}
+
+#[test]
+fn a_shared_place_keeps_the_readers_that_name_the_acting_person() {
+    let policy = |parameter| {
+        let atom = PolicyAtom {
+            kind: 0,
+            parameters: vec![parameter],
+            guards: Default::default(),
+            evidence: Default::default(),
+        };
+        let named = PolicyAtom {
+            parameters: vec![AtomParameter::Int { value: 1 }],
+            ..atom.clone()
+        };
+        PolicyDef {
+            integrity: IntegrityExpr::None,
+            confidentiality: Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [named, atom].into(),
+                }]
+                .into(),
+            },
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        }
+    };
+    let context = |value| policy(AtomParameter::Context { value });
+    let (listed, column, constant, later) = (PolicyId(1), PolicyId(2), PolicyId(3), PolicyId(4));
+    let mut plan = generated_plan(0).executable;
+    plan.policies = [
+        (listed, context(ContextValue::Principal)),
+        (column, context(ContextValue::Principal)),
+        (constant, policy(AtomParameter::Int { value: 2 })),
+        (later, context(ContextValue::Time)),
+    ]
+    .into();
+    plan.interface.field_scopes = PlanMap::new();
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.scope = Scope::PerSpace;
+    relation.policies.existence = Some(listed);
+    relation.policies.declared_floor = Some(listed);
+    let set = |plan: &mut ExecutablePlan, floor, storage| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let field = relation.fields.get_mut(&FIELD).unwrap();
+        (field.floor, field.storage) = (floor, storage);
+    };
+    let kept =
+        |plan: &ExecutablePlan, field| -> Vec<_> { plan.stored_readers(RELATION, field).collect() };
+
+    set(&mut plan, Some(column), StorageClass::Column);
+    assert_eq!(kept(&plan, None), [listed]);
+    assert_eq!(kept(&plan, Some(FIELD)), [listed, column]);
+    assert!(plan.replaces_unseen(RELATION, FIELD));
+    // Only the floor already checked on the row can be left out.
+    let on_edit = |plan: &ExecutablePlan| {
+        plan.readers_for_write(RELATION, Some(FIELD), false)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(on_edit(&plan), [column]);
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .policies
+        .existence = Some(column);
+    assert_eq!(on_edit(&plan), [listed, column]);
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .policies
+        .existence = Some(listed);
+    // The next text is an edit of the one before it.
+    set(&mut plan, Some(column), StorageClass::CollaborativeText);
+    assert_eq!(kept(&plan, Some(FIELD)), [listed, column]);
+    assert!(!plan.replaces_unseen(RELATION, FIELD));
+
+    for fixed in [constant, later] {
+        set(&mut plan, Some(fixed), StorageClass::Column);
+        assert_eq!(kept(&plan, Some(FIELD)), [listed]);
+    }
+
+    // Each person has this column for themselves.
+    let own = [(use_field(), Scope::PerUser)];
+    plan.interface.field_scopes = own.into();
+    assert_eq!(kept(&plan, None), [listed]);
+    assert!(kept(&plan, Some(FIELD)).is_empty());
+    assert!(!plan.replaces_unseen(RELATION, FIELD));
+    plan.interface.field_scopes = PlanMap::new();
+
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.scope = Scope::PerSession;
+    assert!(kept(&plan, None).is_empty());
+    assert!(kept(&plan, Some(FIELD)).is_empty());
+    assert_eq!(plan.stored_readers(RelationId(99), None).count(), 0);
 }
 
 /// A plan whose last constant is the shape of

@@ -1531,10 +1531,19 @@ async fn call_through_an_ended_session(
         let mut peer = accept_session(&listener, &server, &person, writer).await?;
         describe_target(&mut peer, person.signer.did().digest()).await?;
         let sent = binary(&mut peer).await?;
-        assert_eq!(
-            interaction::Signed::decode(&sent).unwrap().session_slot,
-            slot as u16
-        );
+        let check_call = |bytes: &[u8]| {
+            let signed = interaction::Signed::decode(bytes).unwrap();
+            assert_eq!(signed.session_slot, slot as u16);
+            let interaction::Body::Invoke(interaction::Invocation {
+                action: interaction::Action::Event(event),
+                ..
+            }) = signed.body
+            else {
+                panic!("Expected a signed verb call")
+            };
+            assert_eq!(event.authority, interaction::Authority::Export);
+        };
+        check_call(&sent);
         let ended = Instant::now();
         if let Some(end) = end {
             send(&mut peer, slot, end.encode().unwrap()).await?;
@@ -1575,10 +1584,7 @@ async fn call_through_an_ended_session(
         send(&mut peer, 0, settled.encode().unwrap()).await?;
         if !recorded {
             let resent = binary(&mut peer).await?;
-            assert_eq!(
-                interaction::Signed::decode(&resent).unwrap().session_slot,
-                slot as u16
-            );
+            check_call(&resent);
             let seq = if writer { 1 } else { 2 };
             let frame = FrameMessage {
                 seq,

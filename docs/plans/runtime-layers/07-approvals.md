@@ -47,8 +47,8 @@ it is embedded. Plan 12, change 1 repairs this.
 | `server/src/directory/application/event.rs`: `system_admits`, `proposes`; `event/calls.rs`: `receive_call` | proposals | hash, the `delegate` argument | the label names the agent (1); delete (3, 4) |
 | `event.rs` (three places), `directory/engine.rs`: `supplied.contains` | proposals | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
 | `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | proposals | hash | delete (4) |
-| `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home, profile, proposals | lineage, `Home.owner`, `Home.profileRoot` | default roots as data (6) |
-| `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` (6) |
+| `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home and Profile | signed source, lineage and named inputs | the deployment declares the default roots |
+| `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` |
 | `runtime/shell/src/row/directory.ts`, `entry.ts`; `addProfile` in `connection.ts`; `cf/src/retire.rs` | Home | about 15 names of verbs and outputs | plan 10, change 4 |
 | The space instance; the root of a new space | a reserved lineage; a lineage that somebody chose | lineage | nothing: the first is infrastructure without an author, the second is data |
 
@@ -106,10 +106,17 @@ component `cf-author` draws who wrote the row, from the row's label: "Your
 agent" if the label has `AuthoredFor` with the viewer as `principal`, "Ben's
 agent" for another principal, and the person otherwise. From change 3 of plan 11
 on, the server attaches `AuthoredFor { principal, delegate }` to what an agent
-writes. No handler copies this into a field, and no text can imitate it.
+writes. Replay must preserve this label so that the byline still identifies
+the same author. No handler copies the label into a field, and no text can
+imitate it.
 `cf-author` replaces `cf-cfc-authorship`, which compares a name that the pattern
 supplies with the label and has no control in `runtime/ui`. Any pattern can use
-it, for example beside a message. Every pattern that satisfies `Asking` can take
+it. Topics, Shared note and Lunch Poll show nicknames beside this byline.
+Profile says "entered by" beside external identities. The label identifies
+the publisher and carries no confirmation from the outside service
+([CLIENT-145](../../specs/compiled-row-runtime/09-client-and-rendering.md)).
+
+Every pattern that satisfies `Asking` can take
 questions, and gets no right by it. The harness uses the root of the person's
 own space, unless its caller names another address.
 
@@ -160,13 +167,11 @@ it cannot be reached. The other questions work.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1. Home takes questions | plan 11, change 3 | +500, −80 | `asks.test.tsx`: the owner sees "Your agent" for a delegate, and not for a page of their own session or on a second device, also after a replay; another person's agent reads as that person's agent; another person sees no question and no count; dismissing works; `why` renders as text; a reference without `done` is refused, by the compiler and again by the server at the call | nothing yet |
-| 2. The harness asks | 1; plan 3, change 4 (the declared release); plan 2, change 2; plan 13, change 1 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person sees no card before the press, neither in the list nor in a count, and reads the order after it. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
+| 1. Home takes questions | plan 11, change 3 | +500, −80 | `asks.test.tsx` checks privacy, dismissal, withdrawal, and a second session where the owner sees "You" and `why` as text. `runtime/core/exec/src/client/mod.rs` checks "Your agent", "You", and "Ben's agent" on confirmed values. `runtime/core/compiler/tests/lowering.rs` rejects a card built without `done`. `runtime/core/server/tests/support/instance_bindings.rs` checks that Home keeps a question pending when a call carries a reference whose `done` is unavailable (XSPACE-37). | nothing yet |
+| 2. The harness asks | 1; stored readers on the card (LABEL-130); plan 3, change 4 (the declared release); plan 2, change 2 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person sees no card before the press, neither in the list nor in a count, and reads the order after it. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
 | 3. Remove the proposals pattern | 2 | +60, −2,300 | Remove those of T-EFFECT-18 and `an_earlier_release_of_the_proposals_keeps_their_rules`. Add one with a pattern under another name that takes questions | The JSON is gone |
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |
 | 5. An approval in a dialog is evidence | nothing | +40, −5 | `exec/tests/dialogs_agents.rs` checks the signer, call, replay and limits. A field that asks for the person's own words refuses model text after approval. | nothing |
-| 6. Default roots are data | last, after everything else in this plan | +250, −400 | A deployment with a different Home, whose owner input has another name | nothing |
-| 7. A name beside a text comes from the label | 1 | +200, −120 | The tests of the four patterns: Ben types "Ada" as a name, and everybody sees that Ben wrote the text; an identity that Ada typed in reads "entered by Ada" | "Ben", where a page now says what Ben typed |
 
 1. **Home takes questions.** Add `asks.tsx`, the entries with the link, and
    Home's `[TITLE]`, which `panels.ts` reads. Add `cf-author` to `runtime/ui`,
@@ -193,21 +198,6 @@ it cannot be reached. The other questions work.
    call's row. The model stays its source. The verified approval goes to
    `stage` as evidence of its own, bound to that row. Its limits apply to
    the call.
-6. **Default roots are data.** The signed description lists, for each purpose
-   ("home", "profile"), a source, a lineage and the inputs to bind, each to a
-   constant or to "the creator" (`principal_input` in the lock marks inputs that
-   hold a person). One function in the server creates the root, and
-   `installHome`, `ensurePersonalRoot` and `cf` call it.
-
-7. **A name beside a text comes from the label.** Topics, Shared note and Lunch
-   Poll store the name that somebody typed and draw it as the author, with
-   nothing that says who really wrote the text. They use `cf-author`, and a
-   typed name remains as a nickname beside it. The page of a profile lists
-   "External identities" (`patterns/system/profile/main.tsx`). The label of each
-   says only who published it. Nothing records whether an outside service
-   confirmed it, although the records are called `VerifiedIdentityRecord`. So
-   the page says "entered by Ada" beside each. An identity that a service
-   confirmed needs evidence from that service, and is not part of this change.
 
 ## Stored data, running clients and cost
 
@@ -233,8 +223,7 @@ it cannot be reached. The other questions work.
 
 - Remove EFFECT-54, T-EFFECT-18 and the text on tag 9 in READ-4. READ-19: the
   description says which evidence a verb accepts (plan 8, change 9). TOOL-19 and
-  T-TOOL-14: the harness asks and follows the instance. CLIENT gets a
-  requirement for `cf-author`: it draws only what the label says.
+  T-TOOL-14: the harness asks and follows the instance.
 - EFFECT-45 becomes: "Where an act needs evidence and the person has not asked
   for it, an agent prepares the act in the pattern and asks its person with a
   reference to it. The person's press on that pattern's control commits it."

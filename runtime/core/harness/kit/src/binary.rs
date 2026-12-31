@@ -1,15 +1,14 @@
 //! The driver of the harness's own binary.
 //!
 //! It starts `cf-harness serve --stdio` over a home of its own, with a
-//! configuration that names the scripted gateway and the kit's surface, and
+//! configuration that names the scripted gateway, and
 //! speaks the control protocol on the process's standard input and output.
 //! It writes the profile, its child profiles, and the prompt parts of a
 //! scenario as the records crate does, and reads back the messages as the
 //! JSON the harness sent.
 //!
-//! The kit is a surface of RUN-26 (HTEST-10): the configuration names it and
-//! the subject it speaks for, and the kit, which started the process, may
-//! give its commands. It writes the evidence of each prompt part whose
+//! As the process that starts the harness (HTEST-10), the kit supplies
+//! the evidence of each prompt part whose
 //! `evidence` is `kit`, and sends any other part as the scenario states it.
 
 use std::{
@@ -47,11 +46,10 @@ use crate::{
     wire::WireFormat,
 };
 
-/// The name of the kit's surface in the configuration it writes.
+/// The source of a command captured by the kit.
 pub const SURFACE: &str = "kit";
 
-/// The subject the kit's surface may speak for (RUN-26). A scenario that
-/// binds a command to another subject states one the surface may not.
+/// The person who gives the kit a command.
 pub const SUBJECT: &str = "did:key:z6MkKitOwner";
 
 /// The variable that holds the API key the configuration names, and the key.
@@ -176,8 +174,8 @@ pub fn placed(profile: &Profile, workspace: &Path) -> Profile {
     profile
 }
 
-/// Writes the harness's home for a run: its configuration, which names the
-/// scripted gateway, the kit's surface, and what a connection may do, and for a gateway that takes a sign-in, the credential file.
+/// Writes the harness's configuration and, for a gateway that takes a
+/// sign-in, the credential file.
 pub fn prepare(setup: &Setup<'_>) -> std::io::Result<Place> {
     let place = Place {
         real_sandbox: setup.tier == crate::scenario::Tier::Second,
@@ -268,7 +266,6 @@ pub fn configuration(setup: &Setup<'_>, place: &Place) -> Value {
     merge(&mut gateways, &Value::Object(setup.gateways.clone()));
     json!({
         "gateways": gateways,
-        "surfaces": { SURFACE: [SUBJECT] },
         "connections": {
             "standard_io": { "inline_profiles": true, "default_label": nothing,
                              "export_roots": [&place.exports] },

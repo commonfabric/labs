@@ -167,6 +167,7 @@ pub const OPERATIONS: &[(&str, usize)] = &[
     ("ReasonIs", 1),
     ("Send", 3),
     ("Enqueue", 3),
+    ("Space", 2),
     ("SendMember", 2),
     ("SendVerb", 2),
     ("Context", 2),
@@ -225,6 +226,7 @@ const HANDLER_ONLY: &[&str] = &[
     "InstanceCreateRef",
     "Send",
     "Enqueue",
+    "Space",
     "SendMember",
     "SendVerb",
     "Context",
@@ -2040,6 +2042,18 @@ impl Builder<'_> {
                     Enqueue {
                         effect: schema::REQUEST,
                         request,
+                    },
+                    None,
+                    0,
+                )
+            }
+            "Space" => {
+                let action = SpaceAction::Leave;
+                self.effects.sends.insert(EventTarget::Space { action });
+                self.push(
+                    Space {
+                        action,
+                        subject: None,
                     },
                     None,
                     0,

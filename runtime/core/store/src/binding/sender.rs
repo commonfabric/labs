@@ -175,6 +175,41 @@ impl Snapshot<'_> {
         }
         Ok(changed.values().map(|bytes| bytes + 32).sum())
     }
+
+    /// Personal fields of a part belong to the instance that holds its
+    /// application. Include rows the same event adds or drops.
+    pub fn personal_part_bytes<'a>(
+        &self,
+        lineage: LineageId,
+        instance: [u8; 32],
+        person: PrincipalId,
+        writes: impl Iterator<Item = (SiteId, Id, &'a crate::instances::Labeled)>,
+        deletes: &[RowKey],
+    ) -> Result<u64> {
+        let mut changed = BTreeMap::new();
+        for (site, owner, value) in writes {
+            changed.insert(
+                (*owner.as_bytes(), site.0),
+                crate::instances::encode(value)?.len() as u64,
+            );
+        }
+        self.db.scan(
+            "SELECT p.owner,p.site,length(s.payload) FROM part_owners p
+             JOIN owner_state s USING(owner,site,lineage)
+             WHERE p.lineage=? AND p.instance=? AND s.partition=?",
+            params![lineage.0, instance, person.0],
+            |raw| {
+                changed
+                    .entry((raw.get(0)?, raw.get(1)?))
+                    .or_insert(raw.get(2)?);
+                Ok(true)
+            },
+        )?;
+        for (_, id) in deletes {
+            changed.retain(|(owner, _), _| owner != id);
+        }
+        Ok(changed.values().map(|bytes| bytes + 32).sum())
+    }
 }
 
 pub(crate) type Origins = BTreeMap<RowKey, Option<PrincipalId>>;

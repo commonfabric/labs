@@ -1,7 +1,7 @@
 //! Runs the rules whose trigger query reads another space itself, after that
 //! space has published a change (SERVER-62). Its writers do not wait for them.
 use super::*;
-use crate::directory::fence::Faults;
+use crate::directory::{catalog::add_presses, fence::Faults};
 
 /// A watching space, and the space that has changed.
 type Key = (SpaceId, SpaceId);
@@ -204,6 +204,16 @@ impl Attempt {
         let live = live.replace_causes(&causes, &cause)?;
         let depths = causes.iter().map(|cause| cause.depth);
         cause.depth = depths.fold(cause.depth, u32::min);
+        // The rules run once for all these changes. If the last one waits again,
+        // it stands for the others too.
+        let known = cause.writer.presses.len();
+        for earlier in &causes {
+            add_presses(&mut cause.writer.presses, &earlier.writer.presses);
+        }
+        if cause.writer.presses.len() > known {
+            let presses = &cause.writer.presses;
+            directory.catalog.keep_presses(cause.id, presses)?;
+        }
         let (id, depth) = (cause.id, cause.depth);
         let deferred = Arc::<Mutex<BTreeMap<_, _>>>::default();
         let turn = RuleTurn {
@@ -220,7 +230,7 @@ impl Attempt {
         let (live, busy) = directory.fire_queued(live, turn, held)?;
         let retry = deferred.lock().unwrap().remove(&id);
         let elapsed = began.elapsed();
-        if matches!(retry, Some(RuleRetry::At(_))) {
+        if matches!(retry, Some(RuleRetry::At(_) | RuleRetry::Undecided(_))) {
             directory.waves.lock().unwrap().pause(held, elapsed);
         }
         let mut taken = self.taken.lock().unwrap();
@@ -373,18 +383,16 @@ impl Shared {
                     #[cfg(test)]
                     self.rest(key, false);
                 }
-                Settled::Deferred(at, elapsed) => {
+                Settled::Deferred(at, limits, elapsed) => {
                     // A change can already be among those this attempt ran for.
                     // Its notification must not shorten the pause (VIEW-112).
                     tokio::select! {
                         _ = self.stop.cancelled() => return,
                         _ = self.next_round(elapsed) => (),
                     }
-                    let delay = at.saturating_sub(crate::lifecycle::now());
-                    let delay = std::time::Duration::from_millis(delay);
                     tokio::select! {
                         _ = self.stop.cancelled() => return,
-                        _ = tokio::time::sleep(delay) => (),
+                        () = self.time_or_word(at, limits.as_ref()) => (),
                         _ = changed.notified() => (),
                     }
                 }
@@ -579,7 +587,10 @@ impl Shared {
             }
             (_, Some(error), _) => Settled::Failed(error),
             (Some(last), None, Some((id, _, retry))) if last.id == id => match retry {
-                RuleRetry::At(at) => Settled::Deferred(at, taken.elapsed),
+                RuleRetry::At(at) => Settled::Deferred(Some(at), None, taken.elapsed),
+                RuleRetry::Undecided(at) => {
+                    Settled::Deferred(at, last.writer.limits.clone(), taken.elapsed)
+                }
                 RuleRetry::Reopened => {
                     let error = "This server refuses the plan of an instance";
                     crate::auth::log_error(&format!("{} wait", rules_of(key)), error);
@@ -602,8 +613,9 @@ pub(super) enum Settled {
     /// Why the rules could not run, or why the queue could not be read or
     /// written. The changes stay there, and the rules run again after a delay.
     Failed(String),
-    /// The next deadline and the minimum pause before sending more events.
-    Deferred(u64, std::time::Duration),
+    /// The last change waits until this time for the allowance of a rule, or for
+    /// word about the session with these limits.
+    Deferred(Option<u64>, Option<Arc<SessionLimits>>, std::time::Duration),
 }
 
 #[cfg(test)]

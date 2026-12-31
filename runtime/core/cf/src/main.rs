@@ -300,7 +300,7 @@ async fn run(cli: Cli) -> Result<Value> {
         }
         Identity {
             action: Some(args::Identity::Retire { confirm }),
-        } => retire::run(&mut client, confirm).await,
+        } => retire::run(&mut client, confirm, &mut review).await,
         Agent(action) => agent::run(&mut client, &cli, action, &mut review).await,
         Home(args::Home::Setup { entry, lock }) => {
             install::home(&mut client, entry.as_deref(), lock.as_deref(), true).await

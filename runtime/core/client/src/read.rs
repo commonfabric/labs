@@ -902,6 +902,7 @@ fn preview_terms(changes: &Changes<Field>) -> Result<Json> {
     let role = match role {
         1 => "reader",
         2 => "writer",
+        3 => "owner",
         _ => return Err("Invalid invitation role".into()),
     };
     let mut terms = json!({

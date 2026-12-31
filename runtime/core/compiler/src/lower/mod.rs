@@ -839,7 +839,7 @@ pub(crate) fn build(
                 && target
                     .rules
                     .keys()
-                    .any(|&rule| target.reply(rule).is_some())
+                    .any(|&rule| target.response_field(rule).is_some())
             {
                 return Err(graph.error(
                     file,
@@ -901,16 +901,24 @@ pub(crate) fn build(
             });
         }
         let debug = flow::debug(&plan, &flows, &diagnostics);
+        let undeclared = view::undeclared_control(&plan);
         let (artifact, debug_frame, blank) = emit::with_debug(plan, debug, &imports, |verified| {
             blank_control(private_texts, verified)
         })
-        .map_err(|e| match e {
-            emit::EmitError::Invalid(PlanRejection::UndisclosedArgument(template, node))
+        .map_err(|e| match (e, undeclared) {
+            (emit::EmitError::Invalid(PlanRejection::UndisclosedArgument(template, node)), _)
                 if let Some(error) = undisclosed.remove(&(template, node)) =>
             {
                 error
             }
-            _ => error("PLAN-7", format!("invalid executable: {e:?}")),
+            (
+                emit::EmitError::Invalid(PlanRejection::InvalidEventBinding),
+                Some((site, message)),
+            ) => match undisclosed.remove(&site) {
+                Some(control) => Error { message, ..control },
+                None => error("LANG-122", message),
+            },
+            (e, _) => error("PLAN-7", format!("invalid executable: {e:?}")),
         })?;
         if let Some(blank) = blank {
             return Err(blank);

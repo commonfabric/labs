@@ -772,17 +772,17 @@ pub(super) fn visible_edits(
 fn unconfirmed(change: &mut RowChange, labels: &mut LabelDictionary) -> Result<(), Refusal> {
     let strip = |value: &mut Datum, labels: &mut LabelDictionary| {
         visit_value(value, &mut |part| {
-            part.label = labels
-                .without_authorship(&part.label)
-                .map_err(|_| Refusal::Refused)?;
+            let inputs = labels.observed(&part.label).map_err(|_| Refusal::Refused)?;
+            part.label = labels.computed(&inputs);
             Ok(())
         })
     };
     match change {
         RowChange::Create(_, row) => {
-            row.existence = labels
-                .without_authorship(&row.existence)
+            let inputs = labels
+                .observed(&row.existence)
                 .map_err(|_| Refusal::Refused)?;
+            row.existence = labels.computed(&inputs);
             for value in row.fields.values_mut() {
                 strip(value, labels)?;
             }

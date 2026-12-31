@@ -52,6 +52,10 @@ pub enum Recipient {
     /// request sent.
     Service,
 
+    /// A service that receives each part with its label and checks the
+    /// observation policy before exposing that part to a model.
+    LabeledService,
+
     /// Others can see what arrives, or read it back later.
     Everyone,
 }
@@ -59,7 +63,7 @@ pub enum Recipient {
 impl Recipient {
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
     fn accepts(self, public: bool) -> bool {
-        self == Self::Service || public
+        self != Self::Everyone || public
     }
 
     /// Checks the recipient of data already delivered to the acting person.
@@ -90,7 +94,9 @@ impl LabelDictionary {
         if self.can_access_id(who, value)? {
             return Ok(Access::Allowed);
         }
-        self.check_exchange(value, who.facts())?;
+        for facts in who.facts() {
+            self.check_exchange(value, facts)?;
+        }
         let readable = who.requires_evidence() && self.can_access_id(&who.requiring(&[]), value)?;
         let check = if readable {
             Check::Integrity
@@ -104,7 +110,7 @@ impl LabelDictionary {
     /// service. The person must be allowed to read it. A service that others
     /// can read takes only labels without confidentiality restrictions.
     pub fn may_send(&mut self, asking: &Clearance, value: &TimedLabel, to: Recipient) -> Checked {
-        let read = self.check_read(asking, value)?;
+        let read = self.check_read(&asking.for_service(to), value)?;
         if read == Access::Allowed && !to.accepts(self.is_public(value)) {
             return Ok(refused(Check::Readers, value, None));
         }
@@ -153,7 +159,12 @@ mod tests {
     }
 
     fn person(facts: &[Atom], required: &[IntegrityPattern]) -> Clearance {
-        Clearance::new(&make_principal(0, facts), required, MemoPosition::default())
+        Clearance::new(
+            &make_principal(0, facts),
+            required,
+            MemoPosition::default(),
+            None,
+        )
     }
 
     fn check_of(access: Checked) -> Option<Check> {
@@ -238,6 +249,63 @@ mod tests {
         assert_eq!(check_of(stranger), Some(Check::Readers));
         let written = labels.check_write(&ballot, &public);
         assert_eq!(check_of(written), Some(Check::FieldReaders));
+    }
+
+    /// A policy releases a value to the members of a space. A limit admits the value
+    /// if one of the persons whom it names is a member.
+    #[test]
+    fn a_policy_is_evaluated_for_the_persons_of_a_limit() {
+        let reference = PolicyRef {
+            module: [1; 32],
+            symbol: "readers".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        };
+        let member = |name: &str| {
+            let (space, principal) = ([3; 32], name.into());
+            vec![user(name), Atom::SpaceReader { space, principal }]
+        };
+        let mut labels = LabelDictionary::new();
+        labels.install_exchange(vec![ModulePolicy {
+            reference: reference.clone(),
+            rules: vec![ExchangeRule::Reader],
+        }]);
+        let policy = Atom::ModulePolicy(Box::new(reference));
+        let ballot = labels
+            .intern(Label {
+                confidentiality: vec![vec![policy]],
+                ..Label::default()
+            })
+            .unwrap();
+        for (limit, expected) in [
+            (vec![], Some(Check::Readers)),
+            (vec![vec![user("ada")]], Some(Check::Readers)),
+            (vec![member("ada")], None),
+            (vec![vec![user("ada")], member("ben")], None),
+        ] {
+            let position = MemoPosition::default();
+            let facts = member("ada");
+            let who = Clearance::new(&make_principal(0, &facts), &[], position, Some(&limit));
+            assert_eq!(check_of(labels.check_read(&who, &ballot)), expected);
+        }
+        // The reader's own exchange succeeds, but evaluating the limit
+        // exhausts the exchange budget. The kernel must report the fault.
+        let many = (0..65)
+            .map(|i| Atom::SpaceReader {
+                space: [3; 32],
+                principal: i.to_string(),
+            })
+            .collect();
+        let who = Clearance::new(
+            &make_principal(0, &member("ada")),
+            &[],
+            MemoPosition::default(),
+            Some(&vec![many]),
+        );
+        assert_eq!(
+            labels.check_read(&who, &ballot),
+            Err(KernelFault::Exchange(ExchangeFailure::Exhausted))
+        );
     }
 
     #[test]

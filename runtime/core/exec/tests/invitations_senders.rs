@@ -243,10 +243,6 @@ fn t_share_1_owner_views_and_reviewed_terms() {
     s.set_invitation_settings(SETTINGS);
     for (i, args) in [
         Invite {
-            role: Owner,
-            ..OPEN
-        },
-        Invite {
             role: Sender,
             ..OPEN
         },
@@ -315,6 +311,10 @@ fn t_share_1_owner_views_and_reviewed_terms() {
     for (i, args) in [
         Invite {
             role: Writer,
+            ..OPEN
+        },
+        Invite {
+            role: Owner,
             ..OPEN
         },
         Invite {
@@ -917,6 +917,7 @@ fn clearance(user: &str) -> Clearance {
         &make_principal(10, &[Atom::User(user.into())]),
         &[],
         MemoPosition::default(),
+        None,
     )
 }
 

@@ -771,7 +771,6 @@ impl Run {
                 .grant
                 .as_ref()
                 .is_none_or(|grant| effect <= grant.class);
-            // SPEC-PENDING https://github.com/commonfabric/specs/pull/131
             // A host-declared sink cannot expand a delegated grant.
             let reason = if evidence.is_empty() && granted && effect == EffectClass::Change {
                 match (mode, sink) {
@@ -836,7 +835,8 @@ impl Run {
             && mode != EnforcementMode::Disabled
         {
             let entry = &self.live.profile().providers[self.live.providers[*place].entry];
-            if enforcing(mode) && !labels::within(&head.conversation, &self.live.profile().ceiling)
+            if enforcing(mode)
+                && !labels::observable(&head.conversation, &self.live.profile().ceiling)
             {
                 return self
                     .refuse(prepared, Shown::refused(LoopClass::Ceiling.into(), NO_FLOW))
@@ -876,7 +876,7 @@ impl Run {
                         (false, true) => Verdict::Refused,
                         (false, false) => Verdict::Gap,
                     },
-                    class: (!allowed).then(|| LoopClass::Destination.into()),
+                    class: (!allowed).then(Class::label),
                     raw: Some(DecisionBasis {
                         recipient: Some(recipient),
                         labels: compared,
@@ -885,10 +885,7 @@ impl Run {
                 });
                 if !allowed && enforcing(mode) {
                     return self
-                        .refuse(
-                            prepared,
-                            Shown::refused(LoopClass::Destination.into(), NO_FLOW),
-                        )
+                        .refuse(prepared, Shown::refused(Class::label(), NO_FLOW))
                         .await;
                 }
             }
@@ -1574,7 +1571,7 @@ impl Run {
 
         let within = assigned
             .as_ref()
-            .is_some_and(|label| labels::within(label, &ceiling));
+            .is_some_and(|label| labels::observable(label, &ceiling));
         #[cfg(feature = "faults")]
         let within = within || self.has(crate::config::Defect::LabelCheckSkipped);
         if mode != EnforcementMode::Disabled {
@@ -1664,7 +1661,7 @@ impl Run {
                 hidden[i] = true;
                 continue;
             }
-            let within = labels::within(&part.label, &ceiling);
+            let within = labels::observable(&part.label, &ceiling);
             hidden[i] = !within && enforcing(mode);
             if mode != EnforcementMode::Disabled {
                 let verdict = if within {
