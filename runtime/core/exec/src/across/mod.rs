@@ -118,7 +118,7 @@ pub fn transfer_observing(
         }
         let mut label = translate(&value.label, from, to)?;
         if audience != &to.public() {
-            label = to.observe(&label, audience)?;
+            label = crate::cfc::observe(to, &label, audience)?;
         }
         let result = Datum::new(data, label);
         // An opaque occurrence can follow the record. A cursor with provider

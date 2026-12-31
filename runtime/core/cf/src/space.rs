@@ -81,7 +81,6 @@ pub(crate) async fn delegate(
     if root.did() != client.principal() {
         return Err(usage("Expected issuer's root key").into());
     }
-    let mut lifetime = None;
     let (name, arguments) = match action {
         Action::Issue {
             delegate,
@@ -129,7 +128,6 @@ pub(crate) async fn delegate(
                 valid_from(issued),
                 expires,
             )?;
-            lifetime = expires.map(|end| end - link.not_before);
             let bytes = link.encode()?;
             keys::private(out, &bytes)?;
             eprintln!(
@@ -155,29 +153,14 @@ pub(crate) async fn delegate(
         }
         Action::List { .. } => unreachable!(),
     };
-    let mut reply = client
+    let reply = client
         .call(&export(home, name)?, arguments, event, review)
         .await?;
     // Without a definite refusal the home can hold the link, so its file stays.
-    if let Action::Issue { acts_for, out, .. } = action
+    if let Action::Issue { out, .. } = action
         && matches!(reply["status"].as_str(), Some("refused" | "rejected"))
     {
         std::fs::remove_file(out)?;
-        if let Some(lifetime) = lifetime.filter(|_| reply["class"] == "budget") {
-            let setting = if *acts_for {
-                "acts_for_ms"
-            } else {
-                "represents_ms"
-            };
-            reply["message"] = json!(format!(
-                "The server refused to record the delegation and gave no reason. {} is removed. \
-                 One possible reason is the lifetime of {:.1} days: the server's setting \
-                 `{setting}` limits it, to 30 days by default. For a shorter delegation, set \
-                 --expires to an earlier Unix time in milliseconds.",
-                out.display(),
-                lifetime as f64 / 86_400_000.0,
-            ));
-        }
     }
     Ok(reply)
 }

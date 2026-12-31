@@ -8,8 +8,8 @@ use commonfabric_core_exec::{
     eval::{EvalCounters, EventOrigin, QueryOutput, event_fields},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
-use commonfabric_core_kernel::{Clearance, Label, LabelDictionary, MemoPosition, TimedLabel};
-use commonfabric_core_store::schema::outcome::{Disposition, ObservationLabel};
+use commonfabric_core_kernel::{Label, LabelDictionary, MemoPosition, TimedLabel};
+use commonfabric_core_store::schema::outcome::Disposition;
 use commonfabric_core_verify::upgrade::Arguments;
 
 mod members;
@@ -709,64 +709,11 @@ impl Frame {
         event: Datum,
         ingress: u64,
     ) -> HostResult<Run> {
-        self.with_handler(
-            decl,
-            identity,
-            labels,
-            handler,
-            event,
-            |eval, args, labels| {
-                checked(eval.run_handler(handler, args, ingress, labels, 16_777_216))
-            },
-        )
-        .map_err(|error| format!("Cannot run handler: {error:?}"))?
-    }
-
-    /// The forwarding handler and its receiver answer the same person. Keep
-    /// the receiver's observation with any detail that person may see.
-    pub(crate) fn invoke(
-        &self,
-        decl: &Declaration,
-        identity: &SpaceIdentity,
-        labels: &mut LabelDictionary,
-        (handler, event): (HandlerId, Datum),
-        ingress: u64,
-        viewer: &Clearance,
-    ) -> (
-        Result<(Run, Disposition), Disposition>,
-        Option<ObservationLabel>,
-    ) {
-        self.with_handler(
-            decl,
-            identity,
-            labels,
-            handler,
-            event,
-            |eval, args, labels| {
-                eval.invoke_labeled(handler, args, ingress, labels, 16_777_216, viewer)
-            },
-        )
-        .unwrap_or_else(|error| (Err(error), None))
-    }
-
-    fn with_handler<R>(
-        &self,
-        decl: &Declaration,
-        identity: &SpaceIdentity,
-        labels: &mut LabelDictionary,
-        handler: HandlerId,
-        event: Datum,
-        execute: impl FnOnce(&Evaluator<'_>, Vec<Datum>, &mut LabelDictionary) -> R,
-    ) -> Result<R, Disposition> {
         if self.read_only || self.hash != decl.plan.hash() {
-            return Err(Disposition::PlanChanged);
+            return Err("Plan changed".into());
         }
-        let def = decl
-            .plan
-            .executable()
-            .handlers
-            .get(&handler)
-            .ok_or(Disposition::PlanChanged)?;
+        let plan = decl.plan.executable();
+        let def = plan.handlers.get(&handler).ok_or("Missing handler")?;
         let bindings = Default::default();
         let authority = Default::default();
         let mut eval = Evaluator::new(
@@ -783,11 +730,10 @@ impl Frame {
             args.push(if let Some(v) = self.arguments.get(&input) {
                 v.clone()
             } else {
-                eval.input(input, labels)
-                    .map_err(|error| error.disposition())?
+                checked(eval.input(input, labels)).map_err(|e| format!("Input {input:?}: {e}"))?
             });
         }
-        Ok(execute(&eval, args, labels))
+        checked(eval.run_handler(handler, args, ingress, labels, 16_777_216))
     }
 
     pub fn read_view(
@@ -817,6 +763,33 @@ impl Frame {
 
 /// The rows that a creation writes out for the new instance's own lists.
 pub type FirstRows = BTreeMap<RelationId, Vec<PlanTable<FieldId, Datum>>>;
+
+/// Gives a reference to a pattern the number and the name that `world` knows it by.
+/// `None` if the value is no such reference. A new number makes a new value, so
+/// that does not keep the evidence about the old one.
+pub fn number_pattern(
+    world: &mut World,
+    interface: InterfaceId,
+    value: &Datum,
+    (use_id, name): (SubPlanUseId, (LineageId, PlanHash)),
+    labels: &mut LabelDictionary,
+) -> HostResult<Option<Datum>> {
+    let Value::Reference(Reference::Pattern { bindings, .. }) = &*value.value else {
+        return Ok(None);
+    };
+    let bindings = bindings.clone();
+    let reference = Value::Reference(Reference::Pattern { use_id, bindings });
+    let label = if reference == *value.value {
+        value.label.clone()
+    } else {
+        let by = labels.observed(&value.label)?;
+        labels.computed(&by)
+    };
+    let value = Datum::new(reference, label);
+    world.patterns.insert(use_id, name);
+    world.configured.insert((interface, use_id), value.clone());
+    Ok(Some(value))
+}
 
 /// Separates the lists that a creating handler wrote out from the arguments
 /// that the new instance binds. The verifier admits a record for a list
@@ -1040,9 +1013,14 @@ impl Frame {
             .ok_or("Incompatible verb")?;
         let sent =
             Arguments::required(&source.plan, *interface, *verb).ok_or("Missing contract")?;
-        let mut event =
-            commonfabric_core_exec::members::member_argument(&provider.plan, sent, received, event)
-                .map_err(|_| "Invalid verb argument")?;
+        let mut event = commonfabric_core_exec::members::member_argument(
+            &provider.plan,
+            sent,
+            received,
+            event,
+            labels,
+        )
+        .map_err(|_| "Invalid verb argument")?;
         // The sender can hold the value of an optional field as `Some`.
         event_fields(&provider.plan, export.argument_row_type, &mut event, labels)
             .map_err(|_| "Invalid verb argument")?;
@@ -1066,23 +1044,24 @@ impl Frame {
                 else {
                     return Err("Expected pattern".into());
                 };
-                let (use_id, name) = number(*use_id, bindings, labels).ok_or("Unknown pattern")?;
-                self.world.patterns.insert(use_id, name);
-                let bindings = bindings.clone();
-                let reference = Value::Reference(Reference::Pattern { use_id, bindings });
-                let value = Datum::new(reference, value.label.clone());
-                let configured = &mut self.world.configured;
-                configured.insert((interface, use_id), value.clone());
-                numbered.insert(field.0, value);
+                let number = number(*use_id, bindings, labels).ok_or("Unknown pattern")?;
+                let value = number_pattern(&mut self.world, interface, value, number, labels)?;
+                numbered.insert(field.0, value.ok_or("Expected pattern")?);
             }
         }
-        if !numbered.is_empty() {
+        if numbered
+            .iter()
+            .any(|(field, value)| values.get(field) != Some(value))
+        {
             let mut values = values.clone();
             values.extend(numbered);
-            event = Datum::new(Value::Record(values), event.label.clone());
+            let inputs = labels.observed(&event.label)?;
+            event = Datum::new(Value::Record(values), labels.computed(&inputs));
         }
-        let selection = labels.join_ids(&entry.label, &target.label)?;
-        event.label = labels.join_ids(&event.label, &selection)?;
+        let mut by = labels.observed(&entry.label)?;
+        labels.depend(&mut by, &target.label)?;
+        event.label =
+            labels.passed_on(&[&event.label], commonfabric_core_kernel::LedBy::Data(&by))?;
         Ok((export.handler, event))
     }
 }

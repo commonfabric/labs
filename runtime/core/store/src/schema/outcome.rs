@@ -107,27 +107,25 @@ impl SessionReason {
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 #[repr(u8)]
 pub enum Unsupported {
-    /// A change that a rehearsal branch cannot hold (changes 4a and 9 of plan
+    /// A change that a rehearsal branch cannot hold (changes 4c and 9 of plan
     /// 5).
     Branch = 0,
-    /// A call to another instance from a rule, a response or a called handler, or
-    /// together with other changes (change 4a of plan 5, and changes 2 and 3 of
-    /// plan 9 across spaces).
+    /// A call to another space from a rule or a called handler, or together with
+    /// other changes (changes 2 and 3 of plan 9). Also a call from the handler of a
+    /// response, or to an instance that the same event creates.
     Call = 1,
     /// An argument of a call that is a reference, a file or a vector, or that has
-    /// declared readers (change 4a of plan 5, and changes 4 and 5 of plan 9).
+    /// declared readers (changes 4 and 5 of plan 9).
     Argument = 2,
     /// A value of a tab in an event that no page of this instance sent (change
     /// 4b of plan 5).
     TabValue = 3,
     /// A file that belongs to another space (change 5 of plan 9).
     File = 4,
-    /// A change to a field that shows a value of another instance (change 4a of
-    /// plan 5), or a link to a field in the user or the session scope. No plan
-    /// changes such a link.
+    /// A change to a field that shows a value of another instance, or a link to a
+    /// field in the user or the session scope. No plan changes such a link.
     Linked = 5,
-    /// A new instance from a rule or a response, or more than one in an event
-    /// (change 4a of plan 5).
+    /// A new instance from a rule or a response.
     Instance = 6,
     /// A new instance whose plan has a field that the space's table lacks or
     /// stores with another type, or a row that does not fit its table. No plan
@@ -229,21 +227,6 @@ impl ReasonClass {
         }
     }
 
-    /// The class that a durable record states for this one.
-    ///
-    /// A release reads all stored refusals when it opens a space, and a class
-    /// that it does not know keeps the space closed. If a deployed release does
-    /// not start, the release before it runs again on the same data. A class can
-    /// therefore enter a record only after a release that reads it has run. The
-    /// plan `docs/plans/runtime-layers/01-reasons.md` says when these three can.
-    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-    pub fn recorded(self) -> Self {
-        match self {
-            Self::Role(_) | Self::Session(_) | Self::Unsupported(_) => Self::Label,
-            known => known,
-        }
-    }
-
     /// Why a person who has `role` may not do an act that needs `required`.
     /// Only a person who may read the space learns that it has such an act
     /// (DATA-61).
@@ -328,10 +311,12 @@ pub enum Limit {
     ValueDepth = 8,
     /// Paid requests of a space in a day (EFFECT-87).
     DailyCalls = 9,
+    /// Maximum lifetime of this kind of delegation, in milliseconds (IDENT-8).
+    DelegationLifetimeMs = 10,
 }
 
 impl Limit {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::EventBytes,
         Self::Fuel,
         Self::CommitPages,
@@ -342,6 +327,7 @@ impl Limit {
         Self::CallDepth,
         Self::ValueDepth,
         Self::DailyCalls,
+        Self::DelegationLifetimeMs,
     ];
 
     /// The static identifier used by text presentation surfaces.
@@ -357,6 +343,7 @@ impl Limit {
             Self::CallDepth => "call-depth",
             Self::ValueDepth => "value-depth",
             Self::DailyCalls => "daily-calls",
+            Self::DelegationLifetimeMs => "delegation-lifetime-ms",
         }
     }
 }
@@ -697,6 +684,26 @@ impl ObservationLabel {
             self.id = Self::SPLIT | count;
         }
         self.label = joined;
+    }
+
+    /// Adds what a called verb read to the disposition. Its result is not part
+    /// of the outcome, so the label of that result is left out.
+    pub fn with_call(&mut self, called: &Self) {
+        let whole = self.label.clone();
+        let split = self.disposition_label();
+        let mut own = Self {
+            id: 0,
+            label: split.clone().unwrap_or_else(|| whole.clone()),
+        };
+        let called = called
+            .disposition_label()
+            .unwrap_or_else(|| called.label.clone());
+        own.with_result(&called);
+        own.id = 0;
+        if split.is_some() {
+            own.with_result(&whole);
+        }
+        *self = own;
     }
 
     /// Restricts a stored observation to the disposition (CALL-15). An

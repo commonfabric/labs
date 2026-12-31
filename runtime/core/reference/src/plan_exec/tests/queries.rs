@@ -22,8 +22,12 @@ fn field_reader(
     relation: Option<RelationId>,
     field: FieldId,
 ) -> FunctionId {
+    let TypeDef::Row { fields } = &plan.types[row.0 as usize] else {
+        panic!("expected a row")
+    };
+    let ty = fields[&field].ty;
     let mut body = Body::new(&[row]);
-    let value = body.add(Operation::RowGet { row: v(0), field }, Some(INT));
+    let value = body.add(Operation::RowGet { row: v(0), field }, Some(ty));
     let mut effects = EffectSummary::default();
     if let Some(relation) = relation {
         effects.reads.relations.insert(relation);
@@ -32,7 +36,7 @@ fn field_reader(
     typed_function(
         plan,
         body.finish(ret(value.0)),
-        INT,
+        ty,
         &[],
         FunctionKind::Pure,
         effects,
@@ -952,6 +956,155 @@ fn a_query_that_stops_has_the_label_of_the_rows_read_before() {
         assert_eq!(error.fault, RunFault::FuelExhausted);
         assert_eq!(error.label, fixture.secret, "{fuel} of {projected}");
     }
+}
+
+fn authored_by(labels: &mut LabelDictionary, sender: &str) -> TimedLabel {
+    labels
+        .intern(Label {
+            integrity: vec![IntegrityAtom::AuthoredBy {
+                sender: sender.into(),
+                message_id: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+/// The minimum has one writer, and the maximum has two. The second copy of
+/// the maximum must count even if the first copy is the first row of the group.
+#[test]
+fn extrema_keep_what_the_matching_values_have_in_common() {
+    for ty in [INT, NUMBER] {
+        let mut fixture = Fixture::new();
+        let (mut plan, _) = query_fixture(&mut fixture);
+        let alice = authored_by(&mut fixture.labels, "alice");
+        let bob = authored_by(&mut fixture.labels, "bob");
+        let value = |n: i64| {
+            if ty == INT {
+                Value::Int(n)
+            } else {
+                Value::Number(Number::new(n as f64))
+            }
+        };
+        let ordered = fixture
+            .world
+            .rows
+            .iter_mut()
+            .filter(|(key, _)| key.relation == RELATION);
+        for ((_, row), (n, label)) in
+            ordered.zip([(2, &alice), (1, &alice), (2, &bob), (1, &alice)])
+        {
+            row.fields
+                .insert(FIELD, Datum::new(value(n), label.clone()));
+        }
+
+        plan.relations
+            .get_mut(&RELATION)
+            .unwrap()
+            .fields
+            .get_mut(&FIELD)
+            .unwrap()
+            .ty = required(ty);
+        plan.types[ROW.0 as usize] = TypeDef::Row {
+            fields: [(FIELD, required(ty))].into(),
+        };
+        let measure = field_reader(&mut plan, ROW, Some(RELATION), FIELD);
+        let mut body = Body::new(&[ROW]);
+        let zero = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty: INT,
+            value: Literal::Int { value: 0 },
+        });
+        let key = body.add(Operation::Constant { constant: zero }, Some(INT));
+        let key = typed_function(
+            &mut plan,
+            body.finish(ret(key.0)),
+            INT,
+            &[],
+            FunctionKind::Pure,
+            EffectSummary::default(),
+            BTreeSet::new(),
+        );
+        let (low, high) = (FieldId(1), FieldId(2));
+        let row_type = add_type(
+            &mut plan,
+            TypeDef::Row {
+                fields: [
+                    (FIELD, required(INT)),
+                    (low, required(ty)),
+                    (high, required(ty)),
+                ]
+                .into(),
+            },
+        );
+        let pick = |kind| Aggregate {
+            kind,
+            value: Some(measure),
+            predicate: None,
+            empty: None,
+        };
+        let query = plan.queries.get_mut(&QueryId(0)).unwrap();
+        query.nodes.push(QueryNode {
+            row_type,
+            operator: Operator::Group {
+                from: edge(0, ROW),
+                key,
+                aggregates: [
+                    (low, pick(AggregateKind::Min)),
+                    (high, pick(AggregateKind::Max)),
+                ]
+                .into(),
+                site: SiteId([2; 32]),
+            },
+        });
+        query.output = edge(1, row_type);
+        let result = evaluate(&mut fixture, &plan, QueryId(0), 4096);
+        let rows = records(&result);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][&low.0], Datum::new(value(1), alice));
+        assert_eq!(rows[0][&high.0], fixture.public(value(2)));
+    }
+}
+
+/// A scalar distinct key is returned in first occurrence order. A key that
+/// two people supplied loses the first person's evidence.
+#[test]
+fn distinct_scalar_choices_keep_only_their_common_evidence() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let mark = authored_by(&mut fixture.labels, "alice");
+    let other = authored_by(&mut fixture.labels, "bob");
+    for (key, row) in &mut fixture.world.rows {
+        if key.relation == RELATION {
+            let slot = fixture.world.row_order[key].0;
+            row.fields.get_mut(&FIELD).unwrap().label = match slot {
+                0 | 1 => mark.clone(),
+                3 => other.clone(),
+                _ => fixture.public.clone(),
+            };
+        }
+    }
+    let reader = field_reader(&mut plan, ROW, Some(RELATION), FIELD);
+    let query = plan.queries.get_mut(&QueryId(0)).unwrap();
+    query.nodes.push(QueryNode {
+        row_type: INT,
+        operator: Operator::Distinct {
+            from: edge(0, ROW),
+            key: reader,
+            site: SiteId([3; 32]),
+        },
+    });
+    query.output = edge(1, INT);
+    let result = evaluate(&mut fixture, &plan, QueryId(0), 4096);
+    let values = &*result.result.unwrap().value;
+    assert_eq!(
+        *values,
+        Value::Array(vec![
+            Datum::new(Value::Int(1), mark),
+            fixture.public(Value::Int(2)),
+            fixture.public(Value::Int(-1)),
+        ])
+    );
 }
 
 #[test]

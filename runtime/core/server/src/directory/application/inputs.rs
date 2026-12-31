@@ -1534,7 +1534,6 @@ pub(crate) fn reference(
             LabelPosition::RowDerived
         };
         let own = labels.row_label(snapshot, key, &stored, field).ok()?;
-        label = labels.join(&label, &own).ok()?;
         for position in [
             LabelPosition::RowDeclared,
             LabelPosition::RowExistence,
@@ -1543,6 +1542,7 @@ pub(crate) fn reference(
             let part = labels.row_label(snapshot, key, &stored, position).ok()?;
             label = labels.join(&label, &part).ok()?;
         }
+        let label = labels.passed_on(&own, &label).ok()?;
         let evidence = Label {
             confidentiality: vec![],
             integrity: labels.dictionary().resolve(&own).ok()?.integrity().to_vec(),
@@ -2238,7 +2238,10 @@ pub(super) fn observe_instances(
     use commonfabric_core_exec::{Reference, Value as V};
     if let V::Reference(Reference::Handle(id)) = &*value.value {
         if let Some(existence) = protected.get(id) {
-            value.label = labels.observe(&value.label, existence).ok()?;
+            let by = labels.observed(existence).ok()?;
+            value.label = labels
+                .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))
+                .ok()?;
         }
         return Some(());
     }

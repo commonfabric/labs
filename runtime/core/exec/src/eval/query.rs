@@ -12,7 +12,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Clearance, LabelDictionary, Observed, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, LedBy, Observed, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,
     collections::{MAX_ELEMENTS, MAX_VALUE_BYTES},
@@ -256,7 +256,9 @@ pub(super) fn evaluate(
             let fields = crate::map_vec(fields.keys(), |id| (id.0, failed.clone()));
             row.record = Datum::new(Value::Record(crate::table(fields)), failed.label.clone());
         }
-        cfc::include(read.labels, &read.shared, &mut row.record.label)?;
+        row.record.label = read
+            .labels
+            .passed_on(&[&row.record.label], LedBy::Data(&read.shared))?;
     }
     read.counts.rows_returned += rows.len() as u64;
     Ok(QueryOutput {
@@ -1517,6 +1519,8 @@ impl Read<'_, '_> {
                         {
                             output[i].record = row.record.clone();
                         }
+                    } else {
+                        self.equal_key(&mut output[i].record, &group)?;
                     }
                 }
                 if compare.is_none() {
@@ -1658,6 +1662,9 @@ impl Read<'_, '_> {
                         match &*array.value {
                             Value::Some(value) => value,
                             Value::Undefined => return Ok(vec![]),
+                            // The list is required where the instance is
+                            // optional.
+                            Value::Array(_) if member => array,
                             _ => return Err(Refusal::InvalidInput),
                         }
                     } else {
@@ -1920,7 +1927,9 @@ impl Read<'_, '_> {
                 checked = (0..args.len()).collect();
             }
             for row in &mut output[start..] {
-                cfc::include(self.labels, &self.shared, &mut row.record.label)?;
+                row.record.label = self
+                    .labels
+                    .passed_on(&[&row.record.label], LedBy::Data(&self.shared))?;
             }
             if !first {
                 self.shared = shared;
@@ -2712,7 +2721,10 @@ impl Read<'_, '_> {
             ty = declared.ty;
             value = match fields.get(&field.0) {
                 Some(value) => value.clone(),
-                None if declared.optional => Datum::new(Value::Undefined, value.label),
+                None if declared.optional => {
+                    let by = self.labels.observed(&value.label)?;
+                    Datum::new(Value::Undefined, self.labels.computed(&by))
+                }
                 None => return Err(Refusal::InvalidInput),
             };
             if let Value::Some(child) = &*value.value {
@@ -2721,7 +2733,9 @@ impl Read<'_, '_> {
             }
             value = self.guarded_integrity(declared.requires_integrity, value)?;
         }
-        cfc::include(self.labels, &self.shared, &mut value.label)?;
+        value.label = self
+            .labels
+            .passed_on(&[&value.label], LedBy::Data(&self.shared))?;
         Ok(value)
     }
 
@@ -3746,7 +3760,9 @@ impl Evaluator<'_> {
         let mut rows = rows?;
         // Which rows are inside the window depends on all of them.
         for row in &mut rows {
-            cfc::include(read.labels, &read.observation, &mut row.record.label)?;
+            row.record.label = read
+                .labels
+                .passed_on(&[&row.record.label], LedBy::Data(&read.observation))?;
         }
         Ok(QueryOutput {
             rows,

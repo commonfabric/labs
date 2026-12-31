@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use commonfabric_core_ir::{
     identity::{Cause, Id, SiteId, SpaceIdentity, mint},
     partition::Partition,
-    plan::{FieldId, InputId, InputKind, LineageId, ParameterId, PlanHash, QueryId, RelationId},
+    plan::{
+        FieldId, InputId, InputKind, LineageId, ParameterId, PlanHash, QueryId, RelationId, ViewId,
+    },
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
@@ -232,6 +234,17 @@ pub fn part_site(parent: Option<SiteId>, site: SiteId) -> SiteId {
     let mut path = b"CF/part/site/1".to_vec();
     path.extend(parent.0);
     path.extend(site.0);
+    SiteId(commonfabric_core_ir::bundle::content_hash(&path))
+}
+
+/// A choice belongs to the declaration, even when two references use
+/// different bindings or a save changes its plan hash. Each declaration's
+/// view has its own number in the lineage's lock (DATA-77).
+pub fn chosen_site(site: SiteId, lineage: LineageId, view: ViewId) -> SiteId {
+    let mut path = b"CF/part/choice/1".to_vec();
+    path.extend(site.0);
+    path.extend(lineage.0);
+    path.extend(view.0.to_be_bytes());
     SiteId(commonfabric_core_ir::bundle::content_hash(&path))
 }
 

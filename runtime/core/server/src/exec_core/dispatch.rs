@@ -803,7 +803,13 @@ impl Transaction<'_, '_> {
                     _ => false,
                 })
             {
-                return Err("Unbound provider session".into());
+                return Ok(Delivery::Stopped(if hidden {
+                    Disposition::Undisclosed
+                } else {
+                    Disposition::Refused {
+                        reason: call::Reason::unsupported(call::Unsupported::TabValue),
+                    }
+                }));
             }
             let space = &host.roots.space;
             if let Some(disposition) =

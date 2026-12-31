@@ -166,6 +166,17 @@ impl Machine<'_, '_, '_> {
                 return self.immutable_result(Value::Undefined);
             }
         }
+        // A stored row can change, and a snapshot decides which refused fields
+        // of a record stop the read.
+        #[cfg(not(target_arch = "wasm32"))]
+        if match source.value.as_ref() {
+            Value::Record(data) => data.get(&field.0).is_some_and(|item| {
+                matches!(*item.value, Value::Reason(UnavailableReason::Refused))
+            }),
+            _ => true,
+        } {
+            self.varies();
+        }
         match source.value.as_ref() {
             Value::Record(data) => match data.get(&field.0) {
                 None => self.immutable_result(Value::Undefined),
@@ -881,10 +892,7 @@ impl Machine<'_, '_, '_> {
                         self.check_integrity(output.ty.requires_integrity, &value.label)?;
                     }
                     if kind == LibraryOpId::MEMBER_VALUE || kind == LibraryOpId::MEMBER_VIEW {
-                        // Selection contributes confidentiality. The direct export
-                        // retains only the evidence on that exact stored value.
-                        let observed = self.operation_label()?;
-                        value.label = self.overwrite_label(&observed, &value.label)?;
+                        value.label = self.passed(&value.label)?;
                         return Ok(Some(Slot::immutable(value)));
                     }
                     // RULING-PENDING(LABEL-95) Keep the projected source's label on ranges.
@@ -1476,8 +1484,7 @@ impl Machine<'_, '_, '_> {
                         Value::Some(inner) => inner.clone(),
                         _ => event,
                     };
-                    let used = self.operation_label()?;
-                    event.label = Self::join(self.labels, &event.label, &used)?;
+                    event.label = self.passed(&event.label)?;
                     pending
                         .events
                         .borrow_mut()
@@ -1756,6 +1763,7 @@ impl Machine<'_, '_, '_> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.varies();
             let &(lineage, hash) = self.environment.world.patterns.get(&number)?;
             Some(PatternName::Source(lineage, hash))
         }

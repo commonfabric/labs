@@ -34,6 +34,16 @@ Paths under `server/`, `exec/`, `kernel/`, `abi/` and `verify/` are in
 
 Facts that decide the design:
 
+- **A sub-pattern keeps state at the place that applies it** (ways 1 and 2).
+  The owner is the instance or the list element identified by DATA-41.
+  A map, sort or filter keeps the source row's identity. A join uses the
+  pair of rows, a group its key, and a distinct element its value. Several
+  elements from one row have sub-keys. Where a value chooses the pattern,
+  each choice keeps its own state. The first write stores a field with its
+  declared label joined with the label of the owner's existence and the
+  choice. Removing the owner removes the state of every choice. A field
+  passed in from the page follows the page's declaration (DATA-36 to
+  DATA-42, DATA-77).
 - **One session covers all spaces of a server** (CONN-12): one socket
   (`identityConnections` in `shell/src/row/entry.ts`), and one position for each
   space in `BrowserCore` (`exec/src/client/mod.rs`).
@@ -118,7 +128,6 @@ not find or print the text of a part that is not open.
 | 3 | 1, change 1 of plan 1 | +950, −120 | A new `parts.browser.test.ts` in `client/integration/`: the same instance, space, server and another server as a parameter; one part refused while others work; a cycle; Tab opens a part below the screen; a part arrives while the person types; of 200 cards only those near the screen open. | Parts from other spaces appear, and one that they may not open says why |
 | 5 | Measurements for 1 and 20 parts in one space: the time to a full first screen and the bytes for one change are not worse than before. Not at the same time as change 9 of plan 5. | +150, −1,500 | Rewrite `nested_member_mounts_reuse_verified_providers_on_main_and_branch` in `t_tgt_15.rs`, both `directory_delivered_member_view_…` in `routing.rs` and `exec/tests/execution/slots.rs` for two subscriptions. `cf read` prints the address of a part. | A page with many parts reacts faster |
 | 6 | 3, change 6 of plan 9 | +700, −30 | Those of change 3 with another server, which stops and returns; the browser connects to the page's server only; a press in a part counts there, and its evidence is refused for another instance; without a valid statement nothing is passed on; in a part, a picture opens, an upload is stored by the other server and its event is accepted there, a video starts in the middle, and a guest loads its files; a person without access gets the same answer as for a missing file. | A page from a friend's server appears in theirs |
-| 7 | Nothing. A trusted control inside such a part needs 1 | +900 | The four cases above | A list row can remember that it is unfolded |
 
 1. **A press names the place where the control was drawn.** _Which
    subscription:_ the mount of a root carries it (`Change::Mount` in
@@ -132,8 +141,8 @@ not find or print the text of a part that is not open.
    2): the evidence adds the path from the root, a template, a row and a slot
    for each level, as `Mount` and the address of an editor have them.
    With `editor-occurrence` a person can edit in the instance's own view,
-   including its conditions and lists. Editors in applied patterns stay
-   read-only until change 7.
+   including its conditions and lists. The server follows the same path to
+   the shared text of a sub-pattern.
    `ReviewLabels` (`client/src/trusted/interaction.ts`) keeps labels for each
    mount. `review_path` follows `Application`, and `review_action` evaluates the
    sub-pattern for that row, as `collect` does. The instance is always the one
@@ -154,7 +163,7 @@ not find or print the text of a part that is not open.
    `collect` and in `mounts_instances` (`exec_core/window.rs`); `Member`,
    `Source::member` and its two implementations (`Windows` in `mounts.rs`,
    `DirectoryWindows` in `application/windows.rs`); `applied`; the entries for
-   instances in the list `undrawn`, which stays for sub-patterns (change 7);
+   instances in the list `undrawn`, which stays for sub-patterns;
    `shows_members` in `exec_core/demand.rs`; `ChildKey::Member` in
    `exec/src/render/composition.rs`, `client/slots.rs` and
    `client/projected.rs`. Then `exec/src/client/member.rs` and
@@ -186,32 +195,6 @@ not find or print the text of a part that is not open.
    places of those parts say so. `connect-src 'self'` stays in
    `server/src/page_policy.rs`. The list of origins stays too: a page that
    another host serves uses it (CONN-20).
-
-7. **A sub-pattern keeps state of its own** (ways 1 and 2). A handler of a part
-   can write a stored field that the page passes in. The field belongs to the
-   page. Its scope, label and rules govern the write. A field that a part keeps
-   for itself needs storage at the place where the page applies the part.
-
-   - _c:_ state of its own, as LANG-54 and DATA-36 to DATA-42 have it, outside a
-     list and in each row of one. Each row names the row or the instance that it
-     belongs to and the place that applies the sub-pattern, in the scope that
-     the field declares. A row that is missing reads as the defaults and is
-     written by the first write. Removing the owner removes the state. A state
-     row has the label that its field declares, joined with the existence label
-     of its owner, so nobody learns of a row that they may not know. The save
-     compares the declarations with the stored state in the same pull request.
-     Depends on the comparison of stored rows for created instances at
-     a save. This change also makes the server serve the shared text of a
-     sub-pattern. Until then `ExecSpaceCore::editor_stream` answers
-     `End::Unsupported` for an address with a path.
-   - _d:_ the same in computed lists, and for a pattern that a value chooses.
-     Its state also names that pattern, so another choice starts with the
-     defaults, and the first one finds its state again. Depends on c.
-
-   _Tests:_ a counter for two people in each scope, after a reorder, a filter
-   that hides and shows the row, a reload, and after the owner is removed. A
-   counter of a recipe that Ben may not know shows him nothing. A rating that
-   the pattern declares private stays private; `PerUser` alone promises nothing.
 
 **Later, after measuring:** the server could send the first parts with the page,
 as `server/src/session/first_view.rs` does for the opening page.

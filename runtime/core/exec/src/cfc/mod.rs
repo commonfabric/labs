@@ -42,13 +42,20 @@ impl Stored {
                 None => own,
             }
         };
-        (resolve(&self.facts), resolve(&self.display))
+        // A projection checks both the session and its display. Both carry
+        // the label all the way to the receiving client.
+        (
+            resolve(&self.facts).for_labeled_delivery(),
+            resolve(&self.display).for_labeled_delivery(),
+        )
     }
 }
 
 use crate::runtime::{Run, RunFault};
 use commonfabric_core_ir::plan::{ContextValue, ParameterSource, Text};
-use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, Observed, TimedLabel};
+use commonfabric_core_kernel::{
+    Clearance, KernelFault, LabelDictionary, LedBy, Observed, TimedLabel,
+};
 
 use crate::{Datum, Refusal, RowKey, Value, World};
 
@@ -416,7 +423,10 @@ pub(crate) fn observe(
     if observation == &labels.public() {
         return Ok(value.clone());
     }
-    labels.observe(value, observation).map_err(Refusal::from)
+    let by = labels.observed(observation)?;
+    labels
+        .passed_on(&[value], LedBy::Data(&by))
+        .map_err(Refusal::from)
 }
 
 /// Adds the label that the plan declares for the place of a value.
@@ -428,7 +438,9 @@ pub(crate) fn declare(
     if declared == &labels.public() {
         return Ok(value.clone());
     }
-    labels.declare(value, declared).map_err(Refusal::from)
+    labels
+        .passed_on(&[value], LedBy::Declared(declared))
+        .map_err(Refusal::from)
 }
 
 /// The label of a read of a whole collection. The read is refused if the host
@@ -630,6 +642,9 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
     }
     if !atom.guards.is_empty() || !atom.evidence.is_empty() {
         return Ok(None);
+    }
+    if let Some((kind, source)) = atom.caveat() {
+        return Ok(Atom::caveat(kind, source));
     }
     let atom = match (atom.kind, atom.parameters.as_slice()) {
         (

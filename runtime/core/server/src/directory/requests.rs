@@ -118,7 +118,13 @@ pub(super) fn settle(
             return Ok(refused(Reason::budget()));
         }
     }
-    let floor = peer.verified.write_bound();
+    let floor = match crate::lifecycle::statement::read(&message.statement) {
+        Ok(statement) => crate::lifecycle::statement::write_floor(
+            peer.verified.write_bound(),
+            statement.as_ref(),
+        ),
+        Err(_) => return Ok(invalid()),
+    };
     let mut label = if matches!(command, Command::Remove) {
         // Everybody who may read the request sees that it is gone, and knows
         // then that the pattern had its answer. So the step needs a session
@@ -232,7 +238,8 @@ impl<'a> Reader<'a> {
         Self {
             peer,
             classes,
-            clearance: crate::describe::clearance(person, classes, limit.as_ref()),
+            clearance: crate::describe::clearance(person, classes, limit.as_ref())
+                .for_labeled_delivery(),
         }
     }
 

@@ -32,7 +32,7 @@ mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
 
-mod bindings;
+pub(super) mod bindings;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
 pub(crate) use windows::review_path;
@@ -223,9 +223,9 @@ pub(super) struct Worker {
     /// The fields for which the operator was told that an instance on an
     /// earlier plan cannot write a row, or that its value was dropped.
     unmatched: RefCell<std::collections::BTreeSet<(RelationKey, FieldId)>>,
-    /// The instances for which the operator was told that others cannot read
-    /// them, with their plans.
-    unreadable: RefCell<std::collections::BTreeSet<(Id, PlanHash)>>,
+    /// The instances of which the operator was told that something cannot be
+    /// read, with their plans.
+    unreadable: RefCell<std::collections::BTreeSet<(Id, PlanHash, &'static str)>>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<RuleKey, event::Settled>,
     /// The spaces that each trigger query reads, as the catalog has them.

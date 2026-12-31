@@ -248,6 +248,7 @@ fn request() -> OutboxRequest {
         request_label: 2,
         expires_at_ms: DEADLINE,
         response_role: None,
+        response_plan: None,
         response_target: EventTarget {
             instance: [6; 32],
             handler: 7,

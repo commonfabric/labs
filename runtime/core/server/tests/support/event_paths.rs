@@ -6,7 +6,7 @@ use commonfabric_core_abi::collaborative::{
     self, Action, Delivery, Editor, Request, Submission, Update,
 };
 use commonfabric_core_ir::collaborative::Change;
-use commonfabric_core_server::directory::CreationPolicy;
+use commonfabric_core_server::{directory::CreationPolicy, protocol::Unsupported};
 use commonfabric_core_store::{binding::Row, schema::RelationKey};
 use futures_util::StreamExt;
 use std::{
@@ -220,6 +220,51 @@ impl Board<'_> {
     }
 }
 
+/// Keeps what a real installation keeps for each provider of the harness: its
+/// instance, and the source with the lock that names its verbs.
+fn install_members(root: &Path, source: &str, compiled: &commonfabric_core_compiler::CompiledPlan) {
+    use commonfabric_core_store::{
+        binding::{SourceFiles, SourcePlan},
+        instances::Instance,
+    };
+    let mut store = Store::open(installed::path(root, 7)).unwrap();
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
+    };
+    let record = files.record("test").unwrap();
+    let mut plans = vec![decode_hashed_executable(&compiled.plan_bytes).unwrap().0];
+    for i in 0..compiled.links.len() {
+        if let Ok(bytes) = std::fs::read(root.join(format!("{i}.plan"))) {
+            plans.push(decode_hashed_executable(&bytes).unwrap().0);
+        }
+    }
+    let sources: Vec<_> = plans
+        .iter()
+        .map(|plan| SourcePlan {
+            plan,
+            entry: "main.tsx",
+            export: "default",
+            debug: None,
+        })
+        .collect();
+    store
+        .install_plans_with_source(&sources, &record, Some(&files))
+        .unwrap();
+    for plan in &plans[1..] {
+        let lineage = plan.header.lineage;
+        let member = Instance {
+            id: store.configured_instance(lineage).unwrap(),
+            plan: store.active_plan(lineage).unwrap().unwrap(),
+            owner: None,
+            lineage,
+        };
+        store.write(|w| w.install_root_candidate(member)).unwrap();
+    }
+    store.park().unwrap();
+}
+
 async fn compare(
     source: &str,
     person: u8,
@@ -230,6 +275,7 @@ async fn compare(
         let plan = compile_board(source);
         let dir = tempfile::tempdir().unwrap();
         let members = gesture::Harness::seed_members(dir.path(), &plan, &[1, 2], None);
+        install_members(dir.path(), source, &plan);
         let (_, hash) = decode_hashed_executable(&plan.plan_bytes).unwrap();
         (dir, hash, plan.updated_lock, Some(members["Note"].0))
     } else if matches!(press, Press::Shelf) {
@@ -253,7 +299,7 @@ async fn compare(
     // same lower bound on it in both copies before either server opens.
     if matches!(
         press,
-        Press::Button("make") | Press::Once | Press::Shelf | Press::Dependent
+        Press::Button("make") | Press::Member | Press::Once | Press::Shelf | Press::Dependent
     ) {
         advance_clock(dir.path(), hash);
     }
@@ -590,25 +636,37 @@ async fn a_button_calls_the_instance_in_a_stored_field() {
     assert_eq!(ordinary, directory);
 }
 
-// The queue resolves this receiver through Members. The directory does
-// not find it, even before it can check how many calls the handler sends.
 #[tokio::test]
 async fn a_button_calls_a_member_in_the_space() {
     let [queue, directory] = compare(CARDS, 1, Press::Member, true).await;
     queue.commits();
-    directory.refuses(ReasonClass::NotFound);
-    assert!(directory.frames[0].deltas.is_empty());
-    assert_ne!(queue.rows, directory.rows);
+    assert_eq!(queue, directory);
 }
 
 #[tokio::test]
 async fn a_button_calls_another_instance_twice() {
-    let source = CARDS.replace("item.toggle();", "item.toggle(); item.toggle();");
+    let source = CARDS.replace(
+        "item.toggle();",
+        "item.toggle(); item.toggle(); item.toggle();",
+    );
     let [queue, directory] = compare(&source, 1, Press::Member, true).await;
     queue.commits();
-    directory.refuses(ReasonClass::NotFound);
-    assert_ne!(queue.rows, directory.rows);
-    assert!(directory.frames[0].deltas.is_empty());
+    assert_eq!(queue, directory);
+}
+
+#[tokio::test]
+async fn a_button_calls_an_instance_and_writes_a_row() {
+    let source = CARDS.replace(
+        "const send = handler<{item: InstanceRef<Card>}, {}>(({item}) => { item.toggle(); });",
+        r#"const send = handler<{item: InstanceRef<Card>}, Pick<Reader, "cards">>(({item}, s) => {
+  item.toggle(); s.cards.push({name: "Sent"}); item.toggle(); item.toggle();
+});"#,
+    );
+    assert_ne!(source, CARDS);
+    let [queue, directory] = compare(&source, 1, Press::Member, true).await;
+    queue.commits();
+    assert!(contains(&queue.frames[0].deltas[0].delta, "Sent"));
+    assert_eq!(queue, directory);
 }
 
 #[tokio::test]
@@ -620,7 +678,7 @@ async fn a_called_member_needs_a_value_of_its_tab() {
         )
         .replace("!s.pinned", "s.on");
     let [queue, directory] = compare(&source, 1, Press::Member, true).await;
-    assert_eq!(queue.outcome(), &Outcome::Fault);
-    directory.refuses(ReasonClass::NotFound);
+    queue.refuses(ReasonClass::Unsupported(Unsupported::TabValue));
+    directory.refuses(ReasonClass::Unsupported(Unsupported::TabValue));
     assert_eq!(queue.rows, directory.rows);
 }

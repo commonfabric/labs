@@ -140,35 +140,6 @@ impl EventOutcome {
         }
     }
 
-    /// This outcome with the class of [`ReasonClass::recorded`], if that is
-    /// another class than the one that the sender is told.
-    pub(crate) fn recorded(&self) -> Option<Self> {
-        let class = match self {
-            Self::Refused(RefusalReason::Denied(reason)) => reason.class(),
-            Self::Invocation { receipt, .. } => match &receipt.disposition {
-                Disposition::Refused { reason } => reason.class(),
-                _ => return None,
-            },
-            _ => return None,
-        };
-        let recorded = class.recorded();
-        if recorded == class {
-            return None;
-        }
-        let reason = RefusalReason::Denied(Reason::restored(recorded));
-        Some(match self {
-            Self::Invocation { receipt, applied } => {
-                let mut receipt = receipt.clone();
-                receipt.disposition = reason.disposition();
-                Self::Invocation {
-                    receipt,
-                    applied: *applied,
-                }
-            }
-            _ => Self::Refused(reason),
-        })
-    }
-
     /// Replaces a provisional decision after a failed commit check.
     pub fn refuse(&mut self, reason: RefusalReason) {
         if let Self::Invocation { receipt, applied } = self {
@@ -685,21 +656,17 @@ mod outcome_tests {
             applied: false,
         };
         outcome.record_invocation(Some(held));
-        let recorded = outcome.recorded().unwrap();
-        for (entry, expected) in [(outcome, class), (recorded, ReasonClass::Label)] {
-            let EventOutcome::Invocation { receipt, applied } = entry else {
-                unreachable!()
-            };
-            assert!(!applied);
-            let Disposition::Refused { reason } = receipt.disposition else {
-                panic!("Expected a refusal");
-            };
-            assert_eq!(reason.class(), expected);
-            assert!(reason.detail().is_none());
-            let shown = receipt.observation.unwrap();
-            assert_eq!(shown.id, 0);
-            assert_eq!(shown.label, decision);
-        }
+        let EventOutcome::Invocation { receipt, applied } = outcome else {
+            unreachable!()
+        };
+        assert!(!applied);
+        assert_eq!(
+            receipt.disposition,
+            RefusalReason::from(class).disposition()
+        );
+        let shown = receipt.observation.unwrap();
+        assert_eq!(shown.id, 0);
+        assert_eq!(shown.label, decision);
     }
 
     #[test]

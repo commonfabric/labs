@@ -2125,14 +2125,14 @@ export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
 
 #[tokio::test]
 async fn a_refused_creation_leaves_no_rows_behind() {
-    // An event creates at most one instance, so the second creation refuses
-    // the first one with its rows.
+    // The handler fails after it has created two instances with rows.
     let source = notes_with_lines(
         r#"  s.marks.push({ mark: "early" });
   for (const text of ["one", "two"]) {
     const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text }] });
     s.topics.push({ name: "New", piece });
   }
+  throw new Error("No more notes.");
 "#,
     );
     let (dir, hash, lock) = seed_pattern(&source);

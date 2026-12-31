@@ -192,6 +192,10 @@ function checkLabel(bytes: Bytes) {
           default:
             return invalid();
         }
+      case 7:
+        text();
+        r.bytes(32);
+        return;
       case 6:
         r.bytes(32);
         return;

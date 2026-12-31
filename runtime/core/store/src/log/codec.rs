@@ -209,11 +209,9 @@ fn skip_values(cursor: &mut Cursor<&[u8]>, count: usize) -> Option<()> {
 }
 
 impl EventOutcome {
-    /// Encodes the same verdict format for accepted and refused events. A
-    /// refusal states the class of
-    /// [`ReasonClass::recorded`](crate::schema::outcome::ReasonClass::recorded).
+    /// Encodes the verdict, including the refusal class returned to the sender.
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
-        encode(OUTCOME_PREFIX, self.recorded().as_ref().unwrap_or(self))
+        encode(OUTCOME_PREFIX, self)
     }
 
     /// Decodes a complete durable verdict from the events table.
@@ -435,21 +433,22 @@ mod recorded_class_tests {
     }
 
     #[test]
-    fn a_verdict_states_a_class_that_earlier_servers_read_and_reads_every_class() {
-        let policy =
-            EventOutcome::Refused(RefusalReason::Denied(Reason::restored(ReasonClass::Label)));
+    fn a_verdict_keeps_the_refusal_class_and_its_case() {
+        let old = rmp_serde::to_vec("Policy").unwrap();
+        assert_eq!(rmp_serde::to_vec(&ReasonClass::Label).unwrap(), old);
+        assert_eq!(
+            rmp_serde::from_slice::<ReasonClass>(&old).unwrap(),
+            ReasonClass::Label
+        );
         for class in [
+            ReasonClass::Label,
+            ReasonClass::Guard,
             ReasonClass::Role(Role::Owner),
             ReasonClass::ENDED,
             ReasonClass::Unsupported(Unsupported::File),
         ] {
-            let told = EventOutcome::Refused(RefusalReason::from(class));
-            assert_eq!(told.encode().unwrap(), policy.encode().unwrap());
-            let stated = encode(OUTCOME_PREFIX, &told).unwrap();
-            assert_eq!(EventOutcome::decode(&stated).unwrap(), told);
+            let told = EventOutcome::Refused(RefusalReason::Denied(Reason::restored(class)));
+            assert_eq!(EventOutcome::decode(&told.encode().unwrap()).unwrap(), told);
         }
-        let guard = EventOutcome::Refused(RefusalReason::from(ReasonClass::Guard));
-        let kept = guard.encode().unwrap();
-        assert_eq!(EventOutcome::decode(&kept).unwrap(), guard);
     }
 }

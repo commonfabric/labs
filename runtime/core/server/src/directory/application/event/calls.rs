@@ -19,6 +19,7 @@ use crate::{
         answers::{Asked, Pending},
     },
     interconnect::GateRefusal,
+    lifecycle::chain::SessionLimits,
     persistence,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -34,7 +35,7 @@ use commonfabric_core_exec::{
     space_instance::{Busy, QueueSlot},
 };
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_kernel::{Label, LabelDictionary, TimedLabel, join_confidentiality};
+use commonfabric_core_kernel::{Label, LabelDictionary, LedBy, TimedLabel, join_confidentiality};
 use commonfabric_core_store::{
     calls::{self as table, Cause},
     events::AdmissionConfig,
@@ -60,9 +61,7 @@ pub(in crate::directory) struct Calls {
     callers: BTreeMap<u64, Vec<Caller>>,
     /// Only the original sender can recover the answer after a disconnect.
     recovery: BTreeMap<u64, Pending>,
-    /// The sessions that made the calls, by the sequence of the call. A grant
-    /// is not durable, so a call that it limits is refused if its session has
-    /// ended or the server has restarted.
+    /// The sessions that made the calls, by the sequence of the call.
     makers: BTreeMap<u64, Weak<Peer>>,
 }
 
@@ -253,7 +252,7 @@ struct Call {
     principal: [u8; 32],
     /// The identifier of the session's key, which the called handler can read.
     session_key: String,
-    /// Whether the session's grant limits what the call can do.
+    /// Whether the session had limits, which are stored beside the call.
     limited: bool,
     /// Who signed for the person, as the commits of the call record it.
     provenance: Option<Provenance>,
@@ -308,6 +307,8 @@ pub(in crate::directory) struct Delivery {
     /// the call ends without it.
     program: Result<super::super::compose::Program, Disposition>,
     maker: Option<Weak<Peer>>,
+    /// The server's own session with the limits of the one that made the call.
+    kept: Option<Arc<Peer>>,
 }
 
 impl Delivery {
@@ -315,10 +316,20 @@ impl Delivery {
         PrincipalId(self.call.principal)
     }
 
-    /// The session that made the call, while it is open.
+    /// The session that made the call. Once it has ended, the server's own
+    /// session with the same limits, because the server has accepted the call
+    /// (IDENT-20). None if the call has only its person.
     pub(in crate::directory) fn maker(&self) -> Option<Arc<Peer>> {
         let maker = self.maker.as_ref().and_then(Weak::upgrade);
-        maker.filter(|peer| peer.active())
+        let open = maker.filter(|peer| peer.active() && peer.verified.live(now()).is_ok());
+        open.or_else(|| self.kept.clone())
+    }
+
+    /// The session whose access the call has, if that is not all access of its
+    /// person: `maker`, if it has limits or can also read as somebody else.
+    fn session<'a>(&self, maker: Option<&'a Arc<Peer>>) -> Option<&'a Peer> {
+        let maker = maker.map(|peer| &**peer);
+        maker.filter(|peer| self.call.limited || peer.verified.has_read_grant())
     }
 
     /// Whose authority a rule in a third space has if it reads what the call
@@ -326,7 +337,8 @@ impl Delivery {
     /// its grant limits the rule too.
     pub(in crate::directory) fn cause(&self, maker: Option<&Arc<Peer>>) -> RuleCause {
         match maker {
-            Some(peer) => RuleCause::session(peer),
+            Some(peer) if !peer.detached => RuleCause::session(peer),
+            Some(peer) => RuleCause::detached(RuleWriter::new(self.principal(), Some(peer))),
             None => RuleCause::detached(RuleWriter {
                 actor: self.principal(),
                 session: None,
@@ -374,6 +386,9 @@ pub(in crate::directory) enum Delivered {
     Answered(Answer),
     /// The caller's rate or the space's queue admits no event now.
     Full,
+    /// Nobody can say now whether the delegation of the session that made the
+    /// call, and that had these limits, was revoked.
+    Undecided(Arc<SessionLimits>),
     /// The verb reads a space that another request holds.
     Needs(SpaceId),
 }
@@ -471,14 +486,12 @@ impl Execution<'_> {
     }
 
     /// Lets a handler's calls take along the labels of what it read. The
-    /// field that receives a value in another space decides whether it admits
-    /// the label. A space that knows no instance elsewhere keeps the ceiling.
+    /// field that receives a value decides whether it admits the label.
     pub(super) fn admit_calls(
         &self,
         plan: &ExecutablePlan,
         handler: HandlerId,
         world: &mut World,
-        known: &BTreeMap<Id, ExternalInstance>,
         labels: &mut LabelDictionary,
     ) -> Option<()> {
         let sends = &plan.handlers.get(&handler)?.effects.sends;
@@ -490,10 +503,6 @@ impl Execution<'_> {
         });
         let mut calls = calls.peekable();
         calls.peek()?;
-        let mut reader = self.reader.borrow_mut();
-        if known.is_empty() && !reader.read(|s| s.has_external_instances()).ok()? {
-            return None;
-        }
         // Every label is within a clause that nobody satisfies.
         let ceiling = labels.intern(Label {
             confidentiality: vec![vec![]],
@@ -656,9 +665,14 @@ impl Execution<'_> {
                 },
             );
         }
+        let mut by = labels
+            .observed(&entry.label)
+            .map_err(super::Unprepared::fault)?;
+        labels
+            .depend(&mut by, &target.label)
+            .map_err(super::Unprepared::fault)?;
         let label = labels
-            .join_ids(&entry.label, &target.label)
-            .and_then(|label| labels.join_ids(&label, &event.label))
+            .passed_on(&[&event.label], LedBy::Data(&by))
             .map_err(super::Unprepared::fault)?;
         let label = labels.resolve(&label).map_err(super::Unprepared::fault)?;
         let label =
@@ -844,7 +858,7 @@ impl Call {
         }
         let label = labels.intern(self.label.clone()).ok()?;
         let event = Datum::new(Value::Record(values), label);
-        member_argument(provider, sent, received, &event).ok()
+        member_argument(provider, sent, received, &event, labels).ok()
     }
 
     fn target(&self) -> EventTarget {
@@ -1175,8 +1189,7 @@ impl Live {
             generation: self.generation,
             principal: queued.principal,
             session_key: did(&peer.session.session_signing_key),
-            // The call also reads what the session alone may read.
-            limited: peer.verified.limits().is_some() || peer.verified.has_read_grant(),
+            limited: peer.verified.limits().is_some(),
             provenance: peer.provenance(),
             delegate: peer.creator_delegate(),
             caller: target.instance,
@@ -1207,9 +1220,11 @@ impl Live {
             event: &record.event,
         };
         let space = call.to.space;
+        let limits = peer.verified.limits();
+        let limits = limits.map(|limits| (&limits.name, limits.bytes.as_slice()));
+        let review = record.review.as_ref();
         let (mut store, resume) = self.core.pause_rows()?;
-        let sequence =
-            store.write(|w| table::insert(w, cause, &space, &bytes, record.review.as_ref()))?;
+        let sequence = store.write(|w| table::insert(w, cause, &space, &bytes, review, limits))?;
         self.core = resume(store)?;
         if let Some(edits) = &mut edits {
             edits.wait(self.engine.as_mut(), peer, target.instance, sequence);
@@ -1268,8 +1283,16 @@ impl Live {
             let reason = call::Reason::unavailable();
             Disposition::Refused { reason }
         });
+        let kept = match pending.limits {
+            Some((name, bytes)) => SessionLimits::read(name, bytes),
+            None => None,
+        };
+        let host = self.application.directory.upgrade();
+        let kept = kept.map(|limits| Peer::limited(&limits, host.as_deref()));
+        let kept = kept.transpose()?;
         Ok(Some(Delivery {
             sequence: pending.sequence,
+            kept,
             key,
             program,
             maker: self
@@ -1307,9 +1330,12 @@ impl Live {
 
     /// Whether the person who made a call may see the called instance.
     fn shows(&self, delivery: &Delivery, id: Id) -> HostResult<bool> {
+        let maker = delivery.maker();
+        if let Some(peer) = delivery.session(maker.as_ref()) {
+            return Ok(self.readable_instance(peer, id, None).is_some());
+        }
         if delivery.call.limited {
-            let maker = delivery.maker();
-            return Ok(maker.is_some_and(|peer| self.readable_instance(&peer, id, None).is_some()));
+            return Ok(false);
         }
         let actor = delivery.principal();
         Ok(self.core.role(actor).is_some() && self.reads_instance(id, actor)?)
@@ -1334,7 +1360,7 @@ impl Live {
                     ..Answer::unchanged(Disposition::Undisclosed)
                 }));
             }
-            let session = maker.as_deref().filter(|_| delivery.call.limited);
+            let session = delivery.session(maker.as_ref());
             return self
                 .answer((delivery.principal(), session), &target, outcome)
                 .map(Some);
@@ -1403,18 +1429,26 @@ impl Live {
         let handler = receiver.export.handler;
         let required = verb_role(provider.plan.executable(), handler).unwrap_or(Role::Reader);
         let maker = delivery.maker();
-        let session = maker.as_deref().filter(|_| call.limited);
+        let session = delivery.session(maker.as_ref());
+        // An earlier server did not store the limits.
         if call.limited && session.is_none() {
             return Ok((self, Delivered::refused(ReasonClass::Unavailable)));
+        }
+        if let Some(peer) = session {
+            if peer.verified.undecided(now())
+                && let Some(limits) = peer.verified.limits()
+            {
+                return Ok((self, Delivered::Undecided(limits.clone())));
+            }
+            // The delegation has ended (IDENT-20).
+            if !peer.active() {
+                return Ok((self, Delivered::refused(ReasonClass::ENDED)));
+            }
         }
         let role = match session {
             Some(peer) => peer.access(&self),
             None => self.core.role(actor),
         };
-        if session.is_some_and(|peer| peer.verified.live(now()).is_err()) {
-            let ended = ReasonClass::ENDED;
-            return Ok((self, Delivered::refused(ended)));
-        }
         let installed = self.installation(id, actor, row.plan)?;
         let Some(installed) = installed else {
             return Ok((self, Delivered::refused(ReasonClass::NotFound)));
@@ -1881,7 +1915,7 @@ impl Live {
             && effects.removed_owners.is_empty()
             && effects.external.is_empty()
             && effects.patterns.is_empty()
-            && effects.child.is_none();
+            && effects.children.is_empty();
         let settles = effects.settles.as_ref().map(|settled| settled.sequence);
         let refusable = settles.is_none();
         let mut decision = overlay.commit_decision.clone();

@@ -126,13 +126,12 @@ impl Policy {
                 .is_some_and(|grant| revoked(&grant.issuer, grant.id, &grant.delegate))
     }
 
-    fn accepts(&self, link: &Delegation) -> bool {
+    fn exceeded_lifetime_limit(&self, link: &Delegation) -> Option<u64> {
         let cap = match link.kind {
             Kind::Represents => self.represents_ms,
             Kind::ActsFor => self.acts_for_ms,
         };
-        link.expires
-            .is_none_or(|end| end.saturating_sub(link.not_before) <= cap)
+        (link.expires?.saturating_sub(link.not_before) > cap).then_some(cap)
     }
 }
 
@@ -303,6 +302,7 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    pub(crate) views: commonfabric_core_abi::ViewEncoding,
     /// Whether the browser can show that a sub-pattern is not drawn.
     pub(crate) failed_parts: bool,
     pub(crate) list_reason: bool,
@@ -429,6 +429,7 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        views: Default::default(),
         failed_parts: false,
         list_reason: false,
         parts: false,
@@ -571,7 +572,10 @@ pub(crate) fn verify_delegated(
             }
             .map_err(|_| invalid)?;
             policy
-                .filter(|p| p.accepts(&link) && server.is_some_and(|s| link.holds_on(s)))
+                .filter(|p| {
+                    p.exceeded_lifetime_limit(&link).is_none()
+                        && server.is_some_and(|s| link.holds_on(s))
+                })
                 .map(|_| link)
                 .ok_or(invalid)
         })
@@ -647,6 +651,7 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        views: Default::default(),
         failed_parts: false,
         list_reason: false,
         parts: false,
@@ -683,7 +688,7 @@ pub(crate) fn redact_for_viewer(
             {
                 return;
             }
-            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. } => return,
+            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. } | Atom::Caveat { .. } => return,
             _ => {}
         }
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).expect("fixed key");
@@ -933,7 +938,15 @@ impl Verified {
     }
 
     pub(crate) fn accepts(&self, link: &Delegation) -> bool {
-        self.policy.as_ref().is_some_and(|p| p.accepts(link))
+        self.delegation_limit(link)
+            .is_ok_and(|limit| limit.is_none())
+    }
+
+    /// Returns the cap in milliseconds if the link exceeds it. A server
+    /// without a delegation policy accepts no link.
+    pub(crate) fn delegation_limit(&self, link: &Delegation) -> Result<Option<u64>, ReasonClass> {
+        let policy = self.policy.as_ref().ok_or(ReasonClass::Unavailable)?;
+        Ok(policy.exceeded_lifetime_limit(link))
     }
 
     /// What an answer tells this session of the lists of its tab.

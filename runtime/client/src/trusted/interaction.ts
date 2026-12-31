@@ -1030,6 +1030,7 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "compact-views",
   "parts",
   "failed-parts",
   "list-reason",
@@ -1055,6 +1056,7 @@ export const pageFeatures = ["base", "presence", "parts"] as const;
 /** Features that change what the server sends and that a browser core reads. */
 const coreFeatures: readonly Feature[] = [
   "mount-reuse",
+  "compact-views",
   "failed-parts",
   "list-reason",
   "tab-list-changes",

@@ -639,7 +639,7 @@ pub struct World {
 }
 
 /// The explicit fields and complete upstream order saved at a window cursor.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct QueryCursor {
     pub fields: PlanTable<FieldId, Datum>,
     pub input_order: Rc<QueryOrder>,
@@ -647,7 +647,7 @@ pub struct QueryCursor {
 }
 
 /// The stable order position produced by an upstream query operator.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum QueryOrder {
     Scan {
         occurrence: Option<u64>,
@@ -903,15 +903,32 @@ impl World {
         field: FieldId,
         labels: &mut LabelDictionary,
     ) -> Result<Option<TimedLabel>, crate::Refusal> {
-        let Some(row) = self.rows.get(key) else {
+        let Some(value) = self.rows.get(key).and_then(|row| row.fields.get(&field)) else {
             return Ok(None);
         };
-        let declared = self.field_labels.get(&(key.relation, field));
-        let (Some(value), Some(declared)) = (row.fields.get(&field), declared) else {
+        let Some(place) = self.place_label(key, field, labels)? else {
+            return Ok(None);
+        };
+        let label = labels.join_ids(&place, &value.label);
+        label.map(Some).map_err(crate::Refusal::from)
+    }
+
+    /// The label of a field of a row, also where the field has no value. `None`
+    /// if there is no such row or field.
+    pub fn place_label(
+        &self,
+        key: &RowKey,
+        field: FieldId,
+        labels: &mut LabelDictionary,
+    ) -> Result<Option<TimedLabel>, crate::Refusal> {
+        let (Some(row), Some(declared)) = (
+            self.rows.get(key),
+            self.field_labels.get(&(key.relation, field)),
+        ) else {
             return Ok(None);
         };
         let mut label = crate::cfc::row_membership(self, key, labels)?;
-        for part in [&row.existence, declared, &value.label] {
+        for part in [&row.existence, declared] {
             label = labels.join_ids(&label, part)?;
         }
         Ok(Some(label))

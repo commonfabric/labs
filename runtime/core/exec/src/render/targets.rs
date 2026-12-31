@@ -166,7 +166,7 @@ impl Target {
                 ty = value;
             }
             while let Value::Some(inner) = &*value.value {
-                let label = cfc::join(labels, &value.label, &inner.label)?;
+                let label = cfc::observe(labels, &inner.label, &value.label)?;
                 value = inner.clone();
                 value.label = label;
             }

@@ -315,6 +315,37 @@ fn a_card_scanning_its_own_list_keeps_the_mounted_window() {
     }
 }
 
+#[test]
+fn a_chosen_pattern_can_share_a_server_mount_with_a_tab_field() {
+    let source = r#"
+import {pattern,handler,UI,type JSX,type PatternRef,type PatternState,type Default,type PerUser,type PerSession} from "@commonfabric/pattern-language";
+const Side = pattern((s:PatternState<{own?:PerUser<number>}>)=>({[UI]:<span>{s.own}</span>}));
+interface Count { n:Default<number,0> }
+const bump=handler<void,Count>((_,s)=>{s.n+=1;});
+const Card=pattern((s:PatternState<Count>)=>({[UI]:<button onClick={bump(s)}>{s.n}</button>}));
+type Choice=PatternRef<{},{[UI]:JSX.Element}>;
+interface Page { items:Default<{kind:Choice}[],[]> }
+const add=handler<void,Page>((_,s)=>{s.items.push({kind:Card.bind({})});});
+export default pattern((s:PatternState<Page>)=>({
+    [UI]:<div><Side/><button onClick={add(s)}>Add</button>{s.items.map(item=><item.kind/>)}</div>
+}));
+"#;
+    for (field, mounted) in [
+        ("own?:PerUser<number>", false),
+        ("own:PerSession<Default<number,0>>", true),
+    ] {
+        let compiled = compile(&source.replace("own?:PerUser<number>", field));
+        let dir = tempfile::tempdir().unwrap();
+        for link in &compiled.links {
+            write(dir.path(), &decode_executable(&link.plan_bytes).unwrap());
+        }
+        let page = decode_executable(&compiled.plan_bytes).unwrap();
+        let hash = write(dir.path(), &page);
+        let assets = PlanAssets::catalog(dir.path(), hash, &[]).unwrap();
+        assert_eq!(demand::passes_storage(&assets, [&page]), mounted, "{field}");
+    }
+}
+
 /// A handler can make instances of a pattern that keeps fields. The page shows
 /// them through references, and they are no parts of it. So they do not decide
 /// whether the server composes the page, and it still follows what they look up.
