@@ -5412,9 +5412,7 @@ impl Shared {
                     if invocation.is_none() && !crate::exec_core::is_refresh(event) {
                         let edit = event.handler == commonfabric_core_abi::collaborative::EDIT;
                         let handler = commonfabric_core_ir::plan::HandlerId(event.handler);
-                        let refusal = if edit && !access.can_write() {
-                            Some(peer.missing_role(live, Role::Writer))
-                        } else if peer.verified.all_verbs() {
+                        let refusal = if peer.verified.all_verbs() {
                             None
                         } else if edit {
                             Some(ReasonClass::SCOPE)
@@ -5430,7 +5428,7 @@ impl Shared {
                                         &peer.verified,
                                         &installed.plan,
                                         handler,
-                                        Some(&live.core),
+                                        super::follow::Revisions::Store(live.core.store()),
                                     )
                                 });
                             (!permitted).then_some(ReasonClass::SCOPE)
@@ -5751,16 +5749,8 @@ impl Shared {
                     // that admitted this description, including child instances.
                     d.existence = Some(peer.verified.entry(p.existence)?);
                     if branch.is_none()
-                        && let Some(files) = live
-                            .core
-                            .store()
-                            .source_bundle(p.hash)
-                            .ok()?
-                            .and_then(|v| v.files)
-                        && let Some(text) = files
-                            .modules
-                            .get(&files.entry)
-                            .and_then(|b| std::str::from_utf8(b).ok())
+                        && let Some(entry) = live.core.store().source_entry(p.hash).ok()?
+                        && let Ok(text) = std::str::from_utf8(&entry)
                     {
                         crate::describe::descriptions(&mut d, text);
                     }
@@ -6561,8 +6551,11 @@ impl Shared {
                 // A predicted name has no ID yet. The directory checks the
                 // resolved arguments and tab values against this session after
                 // looking up the press that created each row.
+                // An editor sends offsets encoded in a separate submission.
+                // The mounted editor and field are checked by the writer.
                 let mounted_input = matches!(invocation, Some(super::engine::Invocation::Action))
-                    && !m.dependencies.is_empty()
+                    && (m.handler == commonfabric_core_abi::collaborative::EDIT
+                        || !m.dependencies.is_empty())
                     && m.instance.as_slice().try_into().is_ok_and(|id| {
                         peer.ids.lock().unwrap().contains(live.core.space_id(), id)
                     });
@@ -6624,6 +6617,18 @@ impl Shared {
                     if matches!(&kind, Some(crate::protocol::Outcome::Busy { .. })) {
                         peer.await_repeat(&admission, id, &m.client_event_id);
                         live.notes.forget_reads();
+                    }
+                    // An edit rejected before the batch has no commit to
+                    // refresh its stream. Discard the author's stale cursor
+                    // and send the checked baseline before the refusal.
+                    if mounted_input
+                        && m.handler == commonfabric_core_abi::collaborative::EDIT
+                        && let Some(outcome) = &kind
+                        && !matches!(outcome, crate::protocol::Outcome::Receipt(_))
+                        && let Some(engine) = &mut live.engine
+                    {
+                        engine.settle_edit(peer, m, outcome);
+                        live = live.send_carets()?;
                     }
                     let event = kind.map(|kind| EventOutcome {
                         client_event_id: m.client_event_id.clone(),
@@ -13333,7 +13338,7 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
     fn conditional_editor(before: &str, second: &str, show: bool) -> String {
         format!(
             r#"
-import {{handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type Text}} from "@commonfabric/pattern-language";
+import {{handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerUser,type Text}} from "@commonfabric/pattern-language";
 type Private = Confidential<Default<Text,"">,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
 interface PageState {{ a: Default<Text,"">; b: {second}; show: Default<boolean,{show}>; title: Default<string,"Page"> }}
 const fill = handler<{{value:string}},Pick<PageState,"b">>(({{value}},s)=>{{s.b=value;}});
@@ -13362,6 +13367,19 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             EditorPage,
         ) -> HostResult<()>,
     ) -> HostResult<()> {
+        editor_page_with_policy(source, Default::default(), check)
+    }
+
+    fn editor_page_with_policy(
+        source: &str,
+        policy: super::super::CreationPolicy,
+        check: impl FnOnce(
+            &Shared,
+            &mut Turn,
+            [(&Arc<Peer>, &mut DeliveryQueue); 2],
+            EditorPage,
+        ) -> HostResult<()>,
+    ) -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, mut owner, mut inbox) = connect(&host);
         let (_other_lease, mut other, mut others) = connect_as(&host, AuthorityCase::Direct, 4);
@@ -13373,7 +13391,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             root.path(),
             super::super::CreationPolicy {
                 default: Some(1),
-                ..Default::default()
+                ..policy
             },
         )?;
         let (id, _) = create_space(&directory, &owner)?;
@@ -13766,6 +13784,21 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
 
     #[test]
     fn a_part_serves_its_own_shared_text_to_another_writer() -> HostResult<()> {
+        check_part_editor(Default::default)?;
+        #[cfg(feature = "measure")]
+        {
+            let forced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            check_part_editor(|| super::super::CreationPolicy {
+                force_directory: Some(forced.clone()),
+                ..Default::default()
+            })?;
+            // One missing and one mounted occurrence in each of two pages.
+            assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 4);
+        }
+        Ok(())
+    }
+
+    fn check_part_editor(policy: impl Fn() -> super::super::CreationPolicy) -> HostResult<()> {
         use commonfabric_core_exec::client::views::Edit;
         use commonfabric_core_ir::plan::SubPlanTarget;
         let source = r#"
@@ -13784,8 +13817,9 @@ export const Page=pattern((s:PatternState<State>)=>({
             } else {
                 source.to_owned()
             };
-            with_editor_page(
+            editor_page_with_policy(
                 &source,
+                policy(),
                 |shared, turn, [(owner, inbox), (other, others)], page| {
                     let plan = &page.plan.plan;
                     let view = crate::http::root_view(plan).unwrap();
@@ -13962,6 +13996,51 @@ export const Page=pattern((s:PatternState<State>)=>({
             verb: card.verb,
             plan: live.instance_plan(owner, instance, None).unwrap(),
         })
+    }
+
+    #[test]
+    fn a_reader_can_edit_the_text_in_their_own_editor() -> HostResult<()> {
+        let source = conditional_editor("", r#"PerUser<Default<Text,"">>"#, true);
+        with_editor_page(
+            &source,
+            |shared, turn, [(owner, inbox), (reader, messages)], page| {
+                grant_role(
+                    turn.slot.live.as_mut().unwrap(),
+                    owner,
+                    2,
+                    reader,
+                    Role::Reader,
+                )?;
+                let root = crate::http::root_view(&page.plan.plan).unwrap().0;
+                open_view(shared, turn, reader, messages, page.instance, root, 1)?;
+                let editor = &placed_editors(turn.id, &page, 1)[0];
+                assert!(type_into(
+                    shared,
+                    turn,
+                    reader,
+                    messages,
+                    &page,
+                    editor,
+                    (51, "typed")
+                )?);
+                assert_eq!(
+                    ask_editor(shared, turn, reader, messages, editor, Action::Snapshot)?,
+                    Update::Snapshot {
+                        version: 1,
+                        value: "typed".encode_utf16().collect(),
+                    }
+                );
+                open_view(shared, turn, owner, inbox, page.instance, root, 1)?;
+                assert_eq!(
+                    ask_editor(shared, turn, owner, inbox, editor, Action::Snapshot)?,
+                    Update::Snapshot {
+                        version: 0,
+                        value: vec![],
+                    }
+                );
+                Ok(())
+            },
+        )
     }
 
     #[test]

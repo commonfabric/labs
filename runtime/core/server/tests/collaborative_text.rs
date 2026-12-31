@@ -105,6 +105,12 @@ async fn generation_keeps_the_editor_stream_attached_to_the_session() {
 }
 
 async fn exercise_editors(delegated: bool, source: &str) {
+    for directory in [false, true] {
+        exercise_writer(delegated, source, directory).await;
+    }
+}
+
+async fn exercise_writer(delegated: bool, source: &str, directory: bool) {
     let dir = tempfile::tempdir().unwrap();
     let CompileResponse::Analyzed {
         executable: Some(executable),
@@ -155,7 +161,12 @@ async fn exercise_editors(delegated: bool, source: &str) {
     if delegated {
         installed::home(dir.path(), 3);
     }
-    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let forced = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        force_directory: directory.then(|| forced.clone()),
+        ..Default::default()
+    };
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
     let connect = |n| socket::connect_view(addr, 1, hash, n, false, view.0);
     let (mut alice, _) = connect(2).await;
     let (mut bob, _) = connect(3).await;
@@ -245,7 +256,7 @@ async fn exercise_editors(delegated: bool, source: &str) {
         Update::Snapshot { version: 0, .. }
     ));
     let instance = alice.instance;
-    let edit = |id: u8| {
+    let edit = |id: u8, base| {
         ClientMessage::Event(EventMessage {
             client_event_id: vec![id; 32],
             space: installed::id(1).to_vec(),
@@ -259,7 +270,7 @@ async fn exercise_editors(delegated: bool, source: &str) {
             owning_row: None,
             arguments: Submission {
                 editor: editor.clone(),
-                base: 0,
+                base,
                 changes: vec![Change {
                     from: 1,
                     to: 1,
@@ -287,7 +298,7 @@ async fn exercise_editors(delegated: bool, source: &str) {
             verbs: Covered::Only(vec![([1; 32], "save".into())]),
             ..Scope::ALL
         };
-        for (id, scope) in [(67, reader), (68, named)] {
+        for (id, scope) in [(68, reader), (69, named)] {
             let open = socket::agent(addr, 3, scope).await;
             let (mut limited, _) = socket::view_in(open, addr, 1, hash, false, view.0).await;
             send(&mut limited, request(Action::Snapshot)).await;
@@ -295,7 +306,13 @@ async fn exercise_editors(delegated: bool, source: &str) {
                 next(&mut limited).await,
                 Update::Snapshot { version: 0, .. }
             ));
-            send(&mut limited, edit(id)).await;
+            send(&mut limited, edit(id, 0)).await;
+            if id == 68 {
+                assert!(matches!(
+                    next(&mut limited).await,
+                    Update::Snapshot { version: 0, .. }
+                ));
+            }
             assert!(matches!(outcome(&mut limited).await,
                 Outcome::Rejected { reason } | Outcome::Refused { reason }
                 if reason.class() == ReasonClass::SCOPE));
@@ -303,7 +320,7 @@ async fn exercise_editors(delegated: bool, source: &str) {
     }
     {
         let (author, other) = (&mut alice, &mut bob);
-        send(author, edit(65)).await;
+        send(author, edit(65, 0)).await;
         assert_eq!(
             next(author).await,
             Update::Edit {
@@ -326,7 +343,7 @@ async fn exercise_editors(delegated: bool, source: &str) {
         ));
         assert!(matches!(outcome(author).await, Outcome::Committed { .. }));
     }
-    send(&mut bob, edit(66)).await;
+    send(&mut bob, edit(66, 0)).await;
     assert_eq!(
         next(&mut bob).await,
         Update::Edit {
@@ -391,6 +408,20 @@ async fn exercise_editors(delegated: bool, source: &str) {
             value: "aABbc".encode_utf16().collect()
         }
     );
+    // A submission against a future version must also restore the
+    // author's cursor. Its text never reaches the field.
+    send(&mut bob, edit(67, 3)).await;
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Snapshot {
+            version: 2,
+            value: "aABbc".encode_utf16().collect()
+        }
+    );
+    assert!(matches!(
+        outcome(&mut bob).await,
+        Outcome::Refused { .. } | Outcome::Rejected { .. }
+    ));
     // A page opens all of its editors at once.
     let (page, _) = connect(2).await;
     let (template, ..) = plan.shared_editors().next().unwrap();
@@ -448,9 +479,13 @@ async fn exercise_editors(delegated: bool, source: &str) {
         .expect("waiting for the server to stop")
         .unwrap()
         .unwrap();
-    // Only the two edits advance the durable queue.
+    // The directory also settles the reader's refused edit. A named verb
+    // limit excludes the editor before admission.
     installed::wait_for_park(installed::path(dir.path(), 1));
-    assert_eq!(durable_batch(), before + 2);
+    assert_eq!(durable_batch(), before + 3 + u64::from(delegated));
+    if directory {
+        assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
     if delegated {
         use commonfabric_core_kernel::IntegrityAtom;
         use commonfabric_core_store::{binding::Store, labels::LabelStore, log::read_batch};
@@ -458,7 +493,7 @@ async fn exercise_editors(delegated: bool, source: &str) {
         let (ingress, class) = store
             .read(|snapshot| {
                 let head = snapshot.image_positions()?;
-                let batch = read_batch(snapshot, head.generation, head.batch)?.unwrap();
+                let batch = read_batch(snapshot, head.generation, head.batch - 1)?.unwrap();
                 let event = &batch.events[0];
                 assert_eq!(event.principal, installed::id(3));
                 Ok((event.ingress, event.arguments[0].label))

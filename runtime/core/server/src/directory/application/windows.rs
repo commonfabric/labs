@@ -867,9 +867,22 @@ impl Live {
         positions: Option<Positions>,
     ) -> Option<Application> {
         use crate::directory::gesture;
+        use commonfabric_core_abi::collaborative::{EDIT, Submission};
         use commonfabric_core_exec::render::event_binding;
-        let control = super::super::engine::applied_control(message)?;
-        let at = &control.at;
+        let (sub_id, at, node) = if message.handler == EDIT {
+            let editor = Submission::decode(&message.arguments)?.editor;
+            let at = editor.at?;
+            if message.plan != Some(at.plan)
+                || message.space != at.space
+                || message.instance != at.instance
+            {
+                return None;
+            }
+            (editor.sub_id, at, None)
+        } else {
+            let control = super::super::engine::applied_control(message)?;
+            (control.sub_id, control.at, Some(control.node))
+        };
         let first = at.path.first()?;
         let mut page = self.instance_plan(peer, at.instance, None)?;
         page.ui = Some(Ui::load(
@@ -917,7 +930,7 @@ impl Live {
             peer,
             at.instance,
             &page,
-            control.sub_id,
+            sub_id,
             delivered,
             TemplateId(first.template),
             &mut projection,
@@ -936,8 +949,13 @@ impl Live {
                 if plan.hash().0 != at.plan {
                     return None;
                 }
+                // The editor names a hole in this part. Its input is
+                // checked against the text editors of the resolved plan.
+                let Some(node) = node else {
+                    return Some((part, None));
+                };
                 let template = plan.templates.get(&TemplateId(at.template))?;
-                let (_, binding) = event_binding(&template.root, &mut (control.node as usize))?;
+                let (_, binding) = event_binding(&template.root, &mut (node as usize))?;
                 let (bindings, authority) = Default::default();
                 let eval = Evaluator::new(
                     &plan,

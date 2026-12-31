@@ -704,7 +704,12 @@ impl Transaction<'_, '_> {
             if let Some(session) = host.roots.sessions.get(&actor.id)
                 && (owner && !session.cap().is_owner()
                     || !crate::directory::application::permits_control(
-                        session, definition, handler, None,
+                        session,
+                        definition,
+                        handler,
+                        crate::directory::follow::Revisions::Snapshot(
+                            self.overlay.durable_snapshot(),
+                        ),
                     ))
             {
                 return Ok(Some(refused(ReasonClass::SCOPE)));

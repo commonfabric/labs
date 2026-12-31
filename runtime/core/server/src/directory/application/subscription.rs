@@ -500,21 +500,14 @@ impl Subscription {
             self.serves(live, &installed, crate::lifecycle::now() as i64)?;
         }
         let plan = &installed.plan;
-        if self.browser.is_some()
-            || installed.branch.is_none()
-                && live
-                    .core
-                    .store()
-                    .installation(plan.header.lineage)
-                    .ok()?
-                    .is_some()
+        let store = live.core.store();
+        if self.browser.is_some() {
+            installed.ui = Some(super::Ui::load(store, plan, installed.hash, self.instance)?);
+        } else if installed.branch.is_none()
+            && let Some(ui) =
+                super::Ui::installed(store, plan, installed.hash, self.instance).ok()?
         {
-            installed.ui = Some(super::Ui::load(
-                live.core.store(),
-                plan,
-                installed.hash,
-                self.instance,
-            )?);
+            installed.ui = Some(ui);
         }
         let assets = if !plan.sub_plans.is_empty() {
             Some(

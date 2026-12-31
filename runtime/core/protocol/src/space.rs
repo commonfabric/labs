@@ -541,6 +541,7 @@ mod event {
                 let role = match r.u32().ok()? {
                     1 => Role::Reader,
                     2 => Role::Writer,
+                    3 => Role::Owner,
                     _ => return None,
                 };
                 let mut next = r.u32().ok()?;

@@ -518,6 +518,33 @@ impl Engine {
             .collect()
     }
 
+    /// Identify the editor through the same subscription that serves its text.
+    pub(super) fn editor_input(
+        &self,
+        peer: &Peer,
+        editor: &commonfabric_core_abi::collaborative::Editor,
+        hash: commonfabric_core_ir::plan::PlanHash,
+        instance: SpaceId,
+    ) -> Option<commonfabric_core_ir::plan::InputId> {
+        let actor = self.clients.get(&peer.id)?.session.acting;
+        self.core
+            .borrow()
+            .editor_input(actor, editor, hash, &instance)
+    }
+
+    /// Record the event ID before the committed version reaches subscribers.
+    pub(super) fn settle_edit(
+        &mut self,
+        peer: &Peer,
+        message: &crate::protocol::EventMessage,
+        outcome: &crate::protocol::Outcome,
+    ) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            let id = client.session.acting.id;
+            self.paused().settle_edit(id, message, outcome);
+        }
+    }
+
     pub(super) fn mounted(
         &self,
         peer: &Peer,
@@ -1226,9 +1253,11 @@ pub(super) fn invocation(
     if crate::exec_core::is_refresh(event) {
         return directory_mounted.then_some(Invocation::Action);
     }
-    // Only the queue keeps the versions of a shared text.
+    // The queue commits only the events of writers. The directory checks
+    // the role each field needs, including a reader's own text.
+    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer);
     if event.handler == commonfabric_core_abi::collaborative::EDIT {
-        return None;
+        return (directory_mounted || admits_reader).then_some(Invocation::Action);
     }
     if event.plan != Some(installed.hash.0) && applied_control(event).is_some() {
         return Some(Invocation::Action);
@@ -1300,11 +1329,10 @@ pub(super) fn invocation(
             .upgrade()
             .is_some_and(|directory| directory.remote.connected())
         && live.has_presentation(peer, 0, instance, &installed);
-    // The queue commits only the events of writers.
-    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer);
     (directory_only
         || admits_reader
         || directory_mounted
+        || live.embedding_keys_enabled(&installed.plan)
         || references
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()

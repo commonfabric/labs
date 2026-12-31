@@ -89,10 +89,7 @@ impl super::Directory {
         space: [u8; 32],
         event: &[u8],
     ) -> HostResult<bool> {
-        if !peer.verified.covers(&space)
-            || peer.verified.bounded()
-            || !peer.verified.permits(super::views::LINEAGE.0, "save")
-        {
+        if !peer.verified.covers(&space) || !peer.permits_save() {
             return Ok(false);
         }
         self.recorded(pool, peer, space, branch, None, event).await
@@ -242,10 +239,7 @@ impl super::Directory {
             let generation = live.generation;
             let unchanged = live.core.store().unchanged();
             let (result, held) = if let Some(Some(id)) = install {
-                if !peer.verified.permits(super::views::LINEAGE.0, "save")
-                    || peer.verified.bounded()
-                    || !live.can_read_branch_receipt(peer, id)
-                {
+                if !peer.permits_save() || !live.can_read_branch_receipt(peer, id) {
                     admission.branch_outcome = Some(Box::new(BranchOutcome::Denied));
                     return Ok(turn);
                 }
@@ -528,9 +522,7 @@ impl Live {
             None => None,
         };
         let install = commonfabric_core_protocol::outcome_query::installation_branch(key.target);
-        if (install.is_some() || key.target == content_hash(b"cf-save-v2\0"))
-            && !peer.verified.bounded()
-            && peer.verified.permits(super::views::LINEAGE.0, "save")
+        if (install.is_some() || key.target == content_hash(b"cf-save-v2\0")) && peer.permits_save()
         {
             let actor = peer.session.principal;
             let receipt = if let Some(Some(id)) = install {

@@ -14,7 +14,7 @@ pub mod facts;
 mod holds;
 pub(crate) mod window;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
-pub(crate) use editor::{Cursor, Stream};
+pub(crate) use editor::{Cursor, Stream, writer as editor_writer};
 pub use engine::{
     HeadReader, LoadedInstance, PublishedExport, PublishedSpaceHead, SpaceEngine, Target,
 };
@@ -29,7 +29,7 @@ pub(crate) mod fixture;
 mod revisions;
 pub(crate) mod roots;
 mod seed;
-pub(crate) use seed::{bound_columns, bound_value, missing_singletons};
+pub(crate) use seed::{bound_columns, bound_value, default_singleton, missing_singletons};
 #[cfg(test)]
 mod tests;
 use demand::Demand;

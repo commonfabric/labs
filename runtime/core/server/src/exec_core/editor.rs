@@ -8,7 +8,7 @@ use commonfabric_core_store::sequencer::text::{self as history, Field};
 
 /// A submission belongs to its writer. The resulting text may also contain
 /// edits by other writers, so its contents do not inherit that claim.
-pub(super) fn writer<'a>(
+pub(crate) fn writer<'a>(
     editor: &mut Evaluator<'a>,
     delegate: Option<&'a str>,
     trigger: Option<&'a commonfabric_core_kernel::TimedLabel>,
@@ -64,6 +64,18 @@ fn addressed(plan: &ExecutablePlan, editor: &Editor) -> Option<InputId> {
         }
     };
     plan.shared_editor(template, hole)
+}
+
+impl ExecSpaceCore {
+    pub(crate) fn editor_input(
+        &self,
+        actor: ActingSession,
+        editor: &Editor,
+        hash: PlanHash,
+        instance: &[u8],
+    ) -> Option<InputId> {
+        self.bindings.editor_input(actor, editor, hash, instance)
+    }
 }
 
 impl BrowserBindings {

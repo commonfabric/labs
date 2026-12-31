@@ -485,9 +485,7 @@ export const Topics = pattern((s: PatternState<Note>)=>({
 "#;
     let [queue, directory] = compare(source, 1, Press::Edit, true).await;
     queue.commits();
-    directory.refuses(ReasonClass::NotFound);
-    assert!(directory.frames[0].deltas.is_empty());
-    assert_ne!(queue.rows, directory.rows);
+    assert_eq!(queue, directory);
 }
 
 #[tokio::test]

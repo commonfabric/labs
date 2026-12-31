@@ -523,7 +523,7 @@ impl InstancePlan {
         for export in &mut description.exports {
             if export.callable.is_some()
                 && (!super::follow::permits(
-                    Some(core),
+                    super::follow::Revisions::Store(core.store()),
                     &peer.verified,
                     &self.plan,
                     commonfabric_core_ir::plan::VerbId(export.id),

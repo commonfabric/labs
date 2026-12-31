@@ -4043,6 +4043,8 @@ pub(super) struct Effects {
     pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
     pub child: Option<Child>,
+    /// A browser edit has one permanent target and one checked value class.
+    pub editor: Option<(Staged, commonfabric_core_store::sequencer::text::Field, u32)>,
     pub edits: Vec<commonfabric_core_exec::runtime::collaborative::durable::Write>,
     pub part_text: Vec<PartText>,
     /// Full operation and value labels for the comparison of independent loads.
@@ -4141,12 +4143,24 @@ impl Effects {
         fn lenders(effects: &Effects) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
             effects.lenders.iter().map(|(id, plan)| (*id, plan.hash))
         }
+        // The two reads intern labels in separate dictionaries. Compare
+        // the edit and its permanent target here and the resolved labels
+        // in edit_labels, just as for edits made by a handler.
+        let editor = |effects: &Self| {
+            effects.editor.as_ref().map(|(entry, field, class)| {
+                let Change::Set(_, _, value) = &entry.change else {
+                    unreachable!("An editor sets one field")
+                };
+                (*field, *class, entry.text.clone(), value.value.clone())
+            })
+        };
         self.space_changes == other.space_changes
             && self.left == other.left
             && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
             && self.child == other.child
+            && editor(self) == editor(other)
             && self.edits == other.edits
             && self.part_text.len() == other.part_text.len()
             && self.part_text.iter().zip(&other.part_text).all(|(a, b)| {

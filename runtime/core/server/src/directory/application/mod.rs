@@ -2925,7 +2925,11 @@ impl Execution<'_> {
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
-            if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
+            if plan
+                .rules
+                .keys()
+                .any(|&id| plan.response_field(id).is_some())
+            {
                 let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 let host = std::rc::Rc::new(Requests::new(
                     &installed.plan.verified(),
@@ -2945,6 +2949,9 @@ impl Execution<'_> {
                     }),
                 ));
                 provider_expiry.include(host.expiry());
+                self.application
+                    .effects
+                    .bind_embeddings(plan, &mut world, labels);
                 world.requests = Some(host.clone());
                 // A branch sends no request (LIFE-21), so a view waits for a
                 // response that the branch does not have.

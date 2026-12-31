@@ -4,6 +4,7 @@
 //! space has answered.
 
 use super::{Execution, Live, Peer, Projection, Ui, owner};
+use crate::directory::follow::Revisions;
 use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
@@ -26,6 +27,7 @@ use crate::{
     },
     queue::rejected,
 };
+use commonfabric_core_abi::collaborative::{EDIT, Submission};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Value, client,
@@ -106,6 +108,7 @@ pub(super) enum Input<'a> {
     ),
     Member(RuleId, commonfabric_core_ir::identity::Id),
     Demand(&'a super::demand::Reader<'a>, &'a super::demand::Activation),
+    Edit(&'a Peer, &'a EventMessage),
     Verb(&'a Peer, &'a EventMessage, Role, Origin<'a>),
     Call(&'a calls::Received<'a>),
     Response(&'a ResponseEvent),
@@ -200,6 +203,9 @@ impl super::Worker {
     ) -> HostResult<()> {
         if let Outcome::Receipt(receipt) = outcome {
             m.outcome_target().ok_or("Invalid invocation site")?;
+            if m.handler == EDIT {
+                crate::exec_core::hide_version(receipt);
+            }
             self.receipts.deliver_in(
                 store,
                 &peer.verified,
@@ -912,11 +918,26 @@ impl Live {
         }
         if installed.ui.is_some()
             && !crate::exec_core::is_refresh(message)
-            && !permits_control(&peer.verified, &installed.plan, handler, Some(&self.core))
+            && !permits_control(
+                &peer.verified,
+                &installed.plan,
+                handler,
+                Revisions::Store(self.core.store()),
+            )
         {
             return Ok((self, Some(rejected(ReasonClass::SCOPE)), None));
         }
         let mut staged_issues = false;
+        let editor = message.handler == EDIT && native && installed.ui.is_some();
+        if editor
+            && (message.evidence.is_some()
+                || message.owning_row.is_some()
+                || !message.session_values.is_empty()
+                || !message.dependencies.is_empty()
+                || Submission::decode(&message.arguments).is_none())
+        {
+            return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
+        }
         let opened = peer.engine && installed.plan.interface.opened_handlers.contains(&handler);
         let proposals = settings.supplied.proposals(installed.hash);
         let proposes = proposals.is_some_and(|r| r.propose == Some(message.handler));
@@ -1089,7 +1110,8 @@ impl Live {
         }
         let home = installed.plan.reads_home();
         let bound = peer.verified.write_bound();
-        let direct_prompt = !peer.session.acts_for
+        let direct_prompt = !editor
+            && !peer.session.acts_for
             && bound.is_none()
             && installed.plan.handlers[&handler]
                 .effects
@@ -1323,7 +1345,9 @@ impl Live {
                     _ => Some(Cow::Borrowed(message)),
                 };
                 let signed = peer.verified.invocation_proof(message);
-                let resolved = if let Some(resolved) = resolved_pair {
+                let resolved = if editor {
+                    Ok(message.clone())
+                } else if let Some(resolved) = resolved_pair {
                     Ok(resolved)
                 } else if let Some(current) = current {
                     self.resolve_arguments(
@@ -1375,10 +1399,13 @@ impl Live {
                     // RULING-PENDING(LABEL-92) The same authenticated session
                     // supplies the arguments and session inputs (CLIENT-53).
                     arguments[0].label = label;
-                    arguments.push(LoggedArgument {
-                        value: message.session_values.clone(),
-                        label,
-                    });
+                    // Text submissions carry no tab controls to replay.
+                    if !editor {
+                        arguments.push(LoggedArgument {
+                            value: message.session_values.clone(),
+                            label,
+                        });
+                    }
                 }
                 // Merge admits the branch input under a 32-byte retry key.
                 // Reserve its space now so the event can settle on replay.
@@ -1404,7 +1431,8 @@ impl Live {
                     time,
                     seed,
                 );
-                let missing_evidence = message.evidence.is_none()
+                let missing_evidence = !editor
+                    && message.evidence.is_none()
                     && settings.requires_review(installed.hash, &installed.plan, handler);
                 let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
                 {
@@ -1423,14 +1451,12 @@ impl Live {
                         )
                     })?
                 } else {
-                    execution.run(
-                        Input::Verb(peer, message, required, Origin::Live(settings)),
-                        &installed,
-                        instance,
-                        handler,
-                        &queued,
-                        registry,
-                    )
+                    let input = if editor {
+                        Input::Edit(peer, message)
+                    } else {
+                        Input::Verb(peer, message, required, Origin::Live(settings))
+                    };
+                    execution.run(input, &installed, instance, handler, &queued, registry)
                 };
                 let prepared = prepared.and_then(|writes| {
                     crate::exec_core::columns::fits(&peer.columns, [&writes.2.session_columns])
@@ -1824,6 +1850,10 @@ impl Live {
                                 session_changed = true;
                             }
                         }
+                        let outcome = Outcome::Receipt(receipt);
+                        if editor && let Some(engine) = &mut self.engine {
+                            engine.settle_edit(peer, message, &outcome);
+                        }
                         origin = peer.verified.delivery_origin(message, applied);
                         let mut combine = std::collections::BTreeSet::from([peer.id]);
                         if changed && self.engine.is_some() {
@@ -1838,7 +1868,7 @@ impl Live {
                             origin,
                         )?;
                         frames = deliveries;
-                        (store, Outcome::Receipt(receipt), applied)
+                        (store, outcome, applied)
                     }
                 };
                 if let Some(burst) = &burst_entry {
@@ -2374,7 +2404,7 @@ impl Live {
         plan: &ExecutablePlan,
     ) -> Result<(HandlerId, Role), ReasonClass> {
         let members = self.core.store().members();
-        verb_access(peer, handler, plan, members, Some(&self.core))
+        verb_access(peer, handler, plan, members, self.core.store())
     }
 
     /// Checks a bound action without interpreting a colliding verb number.
@@ -2399,6 +2429,9 @@ impl Live {
             instance,
         )?);
         let handler = HandlerId(message.handler);
+        if message.handler == EDIT && branch.is_none() {
+            return Some((instance, installed, handler, Role::Reader));
+        }
         if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
             return None;
         }
@@ -2711,6 +2744,7 @@ fn causes_rules(overlay: &EventOverlay, requests: &[OutboxRequest], effects: &Ef
         || !overlay.personal_columns.is_empty()
         || !overlay.parts.is_empty()
         || !requests.is_empty()
+        || effects.editor.is_some()
         || effects.call.is_some()
         || effects.child.is_some()
 }
@@ -2721,7 +2755,7 @@ pub(crate) fn permits_control(
     session: &crate::lifecycle::chain::Verified,
     plan: &ExecutablePlan,
     handler: HandlerId,
-    core: Option<&SpaceInstance>,
+    revisions: Revisions<'_, '_>,
 ) -> bool {
     session.all_verbs()
         || plan
@@ -2733,7 +2767,7 @@ pub(crate) fn permits_control(
                     .verbs
                     .get(&verb)
                     .is_some_and(|v| v.handler == handler)
-                    && crate::directory::follow::permits(core, session, plan, verb)
+                    && crate::directory::follow::permits(revisions, session, plan, verb)
             })
 }
 
@@ -2744,7 +2778,7 @@ fn verb_access(
     handler: u32,
     plan: &ExecutablePlan,
     members: &Members,
-    core: Option<&SpaceInstance>,
+    store: &Store,
 ) -> Result<(HandlerId, Role), ReasonClass> {
     let verb = VerbId(handler);
     let handler = plan
@@ -2758,7 +2792,7 @@ fn verb_access(
                 .is_some_and(|def| def.exported_verb == Some(verb))
         })
         .ok_or(ReasonClass::NotFound)?;
-    if !crate::directory::follow::permits(core, &peer.verified, plan, verb) {
+    if !crate::directory::follow::permits(Revisions::Store(store), &peer.verified, plan, verb) {
         // Only a session that can read learns which verbs there are (DATA-61).
         let members = SpaceRoles::new(members);
         let reads = roles::role(peer.session.principal, &members)
@@ -2885,6 +2919,283 @@ impl Execution<'_> {
         .map_err(|_| ReasonClass::Unavailable)?
     }
 
+    /// An editor names a field of its mounted view. Its offsets refer to a
+    /// version of that field, and only the author learns which event made
+    /// the next version. Keep the version in the log for a resumed stream.
+    fn prepare_edit(
+        &self,
+        peer: &Peer,
+        message: &EventMessage,
+        installed: &InstancePlan,
+        instance: SpaceId,
+        verified: &commonfabric_core_exec::VerifiedPlan<'_>,
+    ) -> Result<Prepared, ReasonClass> {
+        use crate::exec_core::{
+            bound_columns, collaborative, composition::mapped_edit, default_singleton,
+        };
+        use commonfabric_core_store::schema::Value as Stored;
+        let actor = peer.session.principal;
+        let submission = Submission::decode(&message.arguments).ok_or(ReasonClass::Invalid)?;
+        let live = self.live.ok_or(ReasonClass::Unavailable)?;
+        let part = if let Some(applied) = &self.applied {
+            let part = applied
+                .take()
+                .or_else(|| live.applied_action(peer, message, None))
+                .ok_or(ReasonClass::NotFound)?;
+            Some(part)
+        } else {
+            None
+        };
+        let nested = submission
+            .editor
+            .at
+            .as_ref()
+            .is_some_and(|at| !at.path.is_empty());
+        if nested != part.is_some() {
+            return Err(ReasonClass::NotFound);
+        }
+        let input = live
+            .engine
+            .as_ref()
+            .and_then(|engine| {
+                engine.editor_input(peer, &submission.editor, installed.hash, instance)
+            })
+            .ok_or(ReasonClass::NotFound)?;
+        let plan = &installed.plan;
+        let mut state = None;
+        let Projection {
+            mut world,
+            session,
+            policy,
+            mut labels,
+            classes,
+            external_fields,
+            borrowed,
+            configured,
+            positions,
+            ..
+        } = if let Some(part) = part {
+            state = Some(part.state);
+            part.projection
+        } else {
+            self.project_with(
+                actor,
+                Some(peer),
+                instance,
+                installed,
+                false,
+                &mut Default::default(),
+                None,
+                peer.limit(live).as_ref(),
+            )
+            .ok_or(ReasonClass::NotFound)?
+        };
+        let address = world.inputs.get(&input).ok_or(ReasonClass::NotFound)?;
+        let field = collaborative::field(plan, address);
+        let relation = address.0.relation;
+        if external_fields.contains(&FieldUse {
+            relation,
+            field: address.1,
+        }) || borrowed.contains_key(&relation)
+        {
+            return Err(ReasonClass::Unsupported(Unsupported::Linked));
+        }
+        let part = if let Some(rows) = &state {
+            let at = rows.get(&address.0).ok_or(ReasonClass::NotFound)?;
+            let history = self
+                .reader
+                .borrow_mut()
+                .read(|snapshot| {
+                    commonfabric_core_exec::runtime::collaborative::durable::load(
+                        snapshot, field, true,
+                    )
+                })
+                .map_err(|_| ReasonClass::Unavailable)?;
+            world.text.insert(address.clone(), history);
+            Some(at)
+        } else {
+            None
+        };
+        let (mut caller, viewer) = policy.session(&session, 0, &labels)?;
+        caller.bind_session_key(peer.verified.signer().as_str().into());
+        if let Some(creator) = live.core.instance_creator(Id::from_bytes(instance)) {
+            caller.bind_owner(did(&creator.0).as_str().into());
+        }
+        if !world.may_receive_presence(&mut labels, &viewer, input) {
+            return Err(ReasonClass::Policy);
+        }
+        let delegate = peer.provenance().map(|proof| did(&proof.delegate.0));
+        let trigger = peer
+            .verified
+            .write_bound()
+            .map(|label| labels.intern(label))
+            .transpose()
+            .map_err(|_| ReasonClass::Policy)?;
+        let bindings = Default::default();
+        let authority = Default::default();
+        let mut editor = Evaluator::new(
+            verified,
+            &world,
+            &caller,
+            &self.application.identity,
+            &bindings,
+            &authority,
+        );
+        crate::exec_core::editor_writer(&mut editor, delegate.as_deref(), trigger.as_ref());
+        let (mut run, version) = mapped_edit(
+            &editor,
+            &mut labels,
+            input,
+            (submission.base, submission.changes),
+        )?;
+        let entry = run.changes.pop().ok_or(ReasonClass::Invalid)?;
+        let scope = write_scope(plan, &entry.change).ok_or(ReasonClass::Invalid)?;
+        let required =
+            needed_role(scope, None).ok_or(ReasonClass::Unsupported(Unsupported::TabValue))?;
+        if peer.access(live).is_none_or(|role| role < required) {
+            return Err(peer.missing_role(live, required));
+        }
+        live.core.check_sender_commit(actor, Some(required))?;
+        let Change::Set(key, column, value) = &entry.change else {
+            return Err(ReasonClass::Invalid);
+        };
+        if (key, column) != (&address.0, &address.1) {
+            return Err(ReasonClass::Invalid);
+        }
+        let shape = labels
+            .resolve(&value.label)
+            .map_err(|_| ReasonClass::Policy)?;
+        let class = classes.find_class(shape).ok_or(ReasonClass::Policy)?;
+        let mut effects = Effects::default();
+        if super::cursor::check_loads() {
+            let operation = labels
+                .resolve(&entry.label)
+                .map_err(|_| ReasonClass::Policy)?;
+            effects.edit_labels.push(operation.clone());
+            effects.edit_labels.push(shape.clone());
+        }
+        let personal = scope == Scope::PerUser;
+        let disposition = Disposition::Committed {
+            positions: call::Positions {
+                space: positions.space + u64::from(!personal),
+                user: personal.then(|| positions.user.unwrap_or_default() + 1),
+            },
+            result: call::Shown::Value(Stored::Int(
+                version.try_into().map_err(|_| ReasonClass::Invalid)?,
+            )),
+            minted: vec![],
+        };
+        let mut overlay =
+            EventOverlay::new(invocation(self.generation, message, disposition, true));
+        if let Some(at) = part {
+            use commonfabric_core_exec::runtime::collaborative::durable;
+            use commonfabric_core_store::{
+                instances::Labeled,
+                sequencer::{OwnedWrite, PartEdit},
+            };
+            // The mapper needs the original row. Only the sparse value and
+            // history belong to the part, as for an assignment by a handler.
+            let previous = &world.rows[key].fields[column];
+            let ty = plan.relations[&relation].fields[column].ty.ty;
+            let initial = Labeled {
+                value: client::encode_field(plan, ty, previous)?,
+                label: classes
+                    .find_class(
+                        labels
+                            .resolve(&previous.label)
+                            .map_err(|_| ReasonClass::Policy)?,
+                    )
+                    .ok_or(ReasonClass::Policy)?,
+            };
+            let partition = if personal { policy.partition } else { 0 };
+            effects.part_text.push(super::compose::PartText {
+                field,
+                plan: plan.clone(),
+                row: at.text_seed(field, partition, &initial),
+            });
+            durable::prepare(
+                &entry,
+                |_| Ok(field),
+                |_| Ok(class),
+                |write| {
+                    effects.edits.push(write);
+                    Ok(())
+                },
+            )
+            .map_err(|_| ReasonClass::Policy)?;
+            overlay.parts.insert((at.instance, partition));
+            overlay.part_text.push(PartEdit {
+                field,
+                instance: at.instance,
+                principal: personal.then_some(actor.0),
+                write: OwnedWrite {
+                    site: at.column(&FieldUse {
+                        relation,
+                        field: *column,
+                    }),
+                    lineage: at.lineage,
+                    owner: at.owner,
+                    value: Labeled {
+                        value: client::encode_field(plan, ty, value)?,
+                        label: class,
+                    },
+                },
+            });
+            return Ok((overlay, vec![], effects));
+        }
+        effects.editor = Some((entry, field, class));
+        // A person's defaulted singleton may exist only in the projection.
+        // Stage its original text before applying the mapped operation.
+        let missing = self
+            .reader
+            .borrow_mut()
+            .read(|s| {
+                if s.get(field.relation, &field.row)?.is_some() {
+                    return Ok(None);
+                }
+                let id = Id::from_bytes(instance);
+                let bindings = match s.instance(id)? {
+                    Some(child) => s.authenticated_bindings(child)?,
+                    None => s.bindings(id)?,
+                };
+                Ok(Some((
+                    bound_columns(&policy.inputs, &bindings),
+                    s.indexes(field.relation)?,
+                )))
+            })
+            .map_err(|_| ReasonClass::Unavailable)?;
+        if let Some((bound, indexes)) = missing {
+            let mut row = default_singleton(
+                plan,
+                &policy,
+                relation,
+                field.row,
+                personal.then_some(actor),
+                &classes,
+                &bound,
+            )
+            .map_err(|_| ReasonClass::Policy)?;
+            // Configured roots key a personal row by its reader. A directory
+            // instance also distinguishes that reader's row in every sibling.
+            if !configured {
+                row.owner = owner(instance, actor.0, scope);
+            }
+            // The projected default has no indexes. Its first durable copy
+            // needs the same visibility classes as an ordinary assignment.
+            row.visibility
+                .extend(indexes.into_iter().map(|index| (index, 0)));
+            crate::exec_core::index_classes(
+                &mut row,
+                &plan.relations[&relation],
+                &classes,
+                |shape| classes.find_class(shape),
+            )
+            .map_err(|_| ReasonClass::Policy)?;
+            overlay.upserts.push((field.relation, row));
+        }
+        Ok((overlay, vec![], effects))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
@@ -2920,7 +3231,9 @@ impl Execution<'_> {
         let actor = PrincipalId(event.principal);
         let declined = |d| {
             let outcome = match input {
-                Input::Verb(_, m, ..) => invocation(self.generation, m, d, false),
+                Input::Edit(_, m) | Input::Verb(_, m, ..) => {
+                    invocation(self.generation, m, d, false)
+                }
                 Input::Call(call) => calls::receipt(self.generation, call.key, d, false),
                 Input::Response(_) | Input::Member(..) | Input::Demand(..) | Input::Issue(..) => {
                     EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
@@ -2929,6 +3242,18 @@ impl Execution<'_> {
             Ok((EventOverlay::new(outcome), vec![], Effects::default()))
         };
         let (peer, definition, required) = match input {
+            Input::Edit(peer, message) => {
+                // Offsets are checked against the version in the writer.
+                // Keep its refusal for a retry even if the text moves on.
+                return match self.prepare_edit(peer, message, installed, instance, &verified) {
+                    Err(class @ (ReasonClass::Invalid | ReasonClass::Expired)) => {
+                        declined(Disposition::Refused {
+                            reason: call::Reason::new(class),
+                        })
+                    }
+                    result => result,
+                };
+            }
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
                     .session_handler(handler)
@@ -3832,6 +4157,7 @@ impl Execution<'_> {
                 fuel = plan.rules[&activation.id].budget.fuel;
                 batch.pop().ok_or(ReasonClass::Invalid)?
             }
+            Input::Edit(..) => unreachable!("An editor supplies no handler argument"),
             Input::Verb(..) => {
                 let mut argument = supplied.ok_or(ReasonClass::Invalid)?;
                 let author = match (evaluator.origin, &delegate) {
@@ -7030,6 +7356,15 @@ fn commit_batch(
                 ));
             }
             let (mut overlay, requests) = prepared.take().expect("single event");
+            if let Some((entry, field, class)) = &effects.editor {
+                commonfabric_core_exec::runtime::collaborative::durable::stage(
+                    view,
+                    &mut overlay,
+                    entry,
+                    |_| Ok(*field),
+                    |_| Ok(*class),
+                )?;
+            }
             // Handler assignments and typing advance the same history.
             // Keep the mapper's working rows out of the page's catalog.
             let mut parts = effects
@@ -7241,7 +7576,12 @@ impl super::Worker {
         let (handler, required) = if event.arguments.len() == 4 {
             let handler = HandlerId(verb);
             if !peer.verified.cap().is_owner()
-                || !permits_control(&peer.verified, &installed.plan, handler, None)
+                || !permits_control(
+                    &peer.verified,
+                    &installed.plan,
+                    handler,
+                    Revisions::Store(store),
+                )
             {
                 return Err(ReasonClass::SCOPE.into());
             }
@@ -7263,7 +7603,7 @@ impl super::Worker {
             );
             (handler, Role::Owner)
         } else {
-            verb_access(peer, verb, &installed.plan, store.members(), None)?
+            verb_access(peer, verb, &installed.plan, store.members(), store)?
         };
         if !peer.active() || peer.verified.live(now()).is_err() {
             return Err(ReasonClass::ENDED.into());

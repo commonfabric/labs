@@ -275,7 +275,7 @@ export async function wire(
           { 2: found(1) },
           "update",
         );
-        checkTopic(comment.frame, list(9), comment.id, { 1: title });
+        checkTopic(comment.frame, list(9), comment.id, { 3: title });
         break;
       }
     }
