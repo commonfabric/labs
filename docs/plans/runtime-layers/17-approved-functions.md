@@ -161,16 +161,21 @@ of plan 3 for a clause with alternatives.
 
 **4. A function can ask for the whole list.** Until this change, the page
 chooses what the function counts. It can pass Ana's vote and two rows that it
-made up or already knows, and a minimum of three does not help. So the type of a
-parameter can say that it takes a whole stored list, and which rules that list
-has to declare:
+made up or already knows, and a minimum of three does not help. So the parameter
+of the function requires evidence that it gets a whole stored list, and says
+which rules that list has to declare:
 
 ```tsx
 // Shown for illustration only.
-export const tally = (votes: WholeList<Vote[], typeof signal>) => /* … */;
+export const tally = (
+  votes: RequiresIntegrity<Vote[], WholeList<typeof signal>>,
+) => /* … */;
 ```
 
-The spelling is a placeholder. The argument meets this if all of these hold:
+`RequiresIntegrity` is the existing form for a requirement (LANG-91).
+`WholeList` is a placeholder for the claim that a list is complete
+(`CompleteCollection`, CFC §8.5.6). The argument meets the requirement if all of
+these hold:
 
 - It is a list that this instance stores, with every row. A list that was
   filtered, cut, sorted into a new list or put together does not count, nor does
@@ -183,20 +188,20 @@ Nothing has to be checked for each row, because the declaration of the list
 already holds for every row. `signal` stores the author of the vote, and `tally`
 counts people by `principalOf`.
 
-A call with any other argument still runs. Its result gets no evidence, so
-nothing is released. The compiler reports a call that can never meet the
-parameter. The verifier includes the requirement in the
-`transformation_binding`, so evidence for a function always means that its
-requirements were met. A rule needs no new form. _Where:_ the types of
-parameters in `compiler/src/types/`, the plan of a function in
-`ir/src/plan/function.rs`, and `nested_call`. _Tests:_ in `provenance.rs`, the
-page passes the stored list (released), and then each of these, none released:
-the list without one row, the list with a row that the page made, three rows of
-the list, another list of the same type that a second handler also writes, a
-list with the same rules in another instance. In `compiler/tests/lowering.rs`,
-the message for a filtered list. _Person:_ nothing. An author can let code that
-nobody has read call the function. +450 −20. Depends on 2 and on
-[the ruling](#specification).
+With any other argument the function does not run, as with an argument of the
+wrong type (CFC §8.10, LABEL-93). Its result is refused, and the page says "Not
+shown to you" there. So evidence for a function always means that its
+requirements were met, and a rule needs no new form. The compiler reports a call
+that can never meet the parameter. The verifier includes the requirement in the
+`transformation_binding`. _Where:_ the types of parameters in
+`compiler/src/types/`, the plan of a function in `ir/src/plan/function.rs`, and
+`nested_call`. _Tests:_ in `provenance.rs`, the page passes the stored list
+(released), and then each of these, for which the function does not run: the
+list without one row, the list with a row that the page made, three rows of the
+list, another list of the same type that a second handler also writes, a list
+with the same rules in another instance. In `compiler/tests/lowering.rs`, the
+message for a filtered list. _Person:_ nothing. An author can let code that
+nobody has read call the function. +450 −20. Depends on 2.
 
 ## Later
 
@@ -264,17 +269,18 @@ This plan comes from reading the code. Nothing in it was run.
    list from a part in both cases.
 6. What the reference interpreter (`reference/src/plan_exec/`) does. It gives no
    evidence of this kind today.
+7. How the requirement of change 4 names the list. `CompleteCollection` names
+   one list by reference. The function knows only what the list has to declare,
+   so the comparison has to look up the declaration of the list in the claim.
 
 ## Specification
 
-CFC needs nothing for changes 1 to 3: §8.9.3 gives every computed value this
-evidence, and §5.3.5 says what it may release. Change 4 needs a ruling: that the
-requirements of a function's own parameters count as input requirements
-(§8.10.3), and that they are part of what its evidence says.
-[Input requirements](../cfc-argument-input-requirements.md) asks the same
-question for the Cell runtime. §8.5.6 already has the claim that a list is
-complete (`CompleteCollection`), and a filtered list loses it (§8.5.5). In the
-runtime specification, LABEL-126 and LANG-27 say that no server gives it, and
-LABEL-116 says what it covers. LABEL-92 says that a value above the reader's
-clearance is withheld at the read, which stays true outside an approved
-function.
+CFC has what these changes need. §8.9.3 gives every computed value this
+evidence, and §5.3.5 says what it may release and that a policy can require
+evidence about the input. A parameter states its requirement as §8.8 and §8.10.3
+say, and a function whose input does not meet it is not run (§8.10). §8.5.6 has
+the claim that a list is complete, and a filtered list loses it (§8.5.5). In the
+runtime specification, LABEL-126 and LANG-27 say that no server gives evidence
+about a function, and LABEL-116 says what the evidence covers. LABEL-92 says
+that a value above the reader's clearance is withheld at the read, which stays
+true outside an approved function.

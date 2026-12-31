@@ -117,7 +117,7 @@ Change 1.3 and the server part of 8.2 both edit `event.rs`. Land 1.3 first.
 | 10.5 | `sender` ends | 2.1, 2.2 | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
 | 8.9 | An agent states what it releases or whom it invites | 3.2, 8.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
 | 17.3 | A rule releases to the readers of the space | 3.2, 17.2 |  |  |
-| 17.4 | A function can ask for the whole list | 17.2 | A new one |  |
+| 17.4 | A function can ask for the whole list | 17.2 |  |  |
 | 14.3 | The address is shown | 2.1, 2.2, 3.2 | specs#172 | A private value in a Markdown link leaves unseen until this change. Open pages reload |
 
 One after the other, because they edit the same file: `event.rs`: 3.4,
