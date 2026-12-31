@@ -329,7 +329,9 @@ export const MikasShop = pattern(
                 </div>
               )}
             </cf-theme>
-            <div>
+            <div
+              style={`font-family:${shopTheme.fontFamily};--cf-theme-font-family:${shopTheme.fontFamily};--cf-theme-border-radius:${shopTheme.borderRadius};--cf-theme-color-primary:${shopTheme.colors.primary};--cf-theme-color-primary-foreground:${shopTheme.colors.primaryForeground};--cf-theme-color-surface:${shopTheme.colors.surface};--cf-theme-color-border:${shopTheme.colors.border};--cf-theme-color-text:${shopTheme.colors.text};--cf-theme-color-text-muted:${shopTheme.colors.textMuted}`}
+            >
               {isKeeper && !s.drawing && (
                 <div style={TOOLS_FIRST}>
                   <div style={LEFT}>
