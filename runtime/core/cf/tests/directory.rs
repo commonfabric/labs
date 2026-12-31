@@ -1210,11 +1210,13 @@ fn a_delegation_that_the_home_does_not_record_leaves_no_file() {
     assert!(!s.dir.path().join("agent.link").exists());
     assert_eq!(s.ok(&["create", "--home"])["address"], **home);
     let end = (now() + 40 * 86_400_000).to_string();
-    let refused = s.run(1, &[&issue[..], &["--expires", &end]].concat(), 25);
-    let message = refused["message"].as_str().unwrap();
-    for part in ["40.0 days", "`acts_for_ms`", "30 days", "--expires"] {
-        assert!(message.contains(part), "{message}");
-    }
+    let refused = s.run(1, &[&issue[..], &["--expires", &end]].concat(), 28);
+    assert_eq!(refused["class"], "budget");
+    assert_eq!(
+        refused["detail"]["Limit"]["limit"],
+        "delegation-lifetime-ms"
+    );
+    assert_eq!(refused["detail"]["Limit"]["value"], 30_u64 * 86_400_000);
     assert!(!s.dir.path().join("agent.link").exists());
     s.ok(&issue);
     s.run(2, &["members", home, "--delegation", "agent.link"], 0);
