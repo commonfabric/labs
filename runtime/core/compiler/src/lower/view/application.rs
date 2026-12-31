@@ -46,33 +46,45 @@ enum ArgumentValue<'a> {
 }
 
 impl<'a> Lower<'a, '_> {
-    // An inactive arm has no reference to pass to the child or handler.
-    // Store None there and unwrap only at the active binding's use site.
+    /// Builds the capture functions once the projection has a row type.
     pub(super) fn resolve_captures(
         &mut self,
         file: &str,
         view: ViewId,
         row_type: TypeId,
-        deferred: Map<FieldId, TypeId>,
+        deferred: Map<FieldId, Deferred>,
     ) -> Result<()> {
         if deferred.is_empty() {
             return Ok(());
         }
         let mut functions = Map::new();
-        for (field, ty) in deferred {
+        for (field, capture) in deferred {
             let mut f = self.frame(file, true);
             let row = f.param(row_type);
-            let optional = self.optional(ty);
-            let value = f.push(
-                optional,
-                Operation::RowGet { row: row.id, field },
-                Trace::new(),
-            );
-            let value = self.present(&mut f, value)?;
+            let read = Operation::RowGet { row: row.id, field };
+            let value = match capture {
+                Deferred::Present(ty) => {
+                    // An inactive arm has no reference to pass. Unwrap
+                    // only where the active binding uses it.
+                    let column = f.push(self.optional(ty), read, Trace::new());
+                    self.present(&mut f, column)?
+                }
+                Deferred::Concat { literal, prefix } => {
+                    let ty = self.ty(TypeDef::String);
+                    let text = f.push(ty, read, Trace::new());
+                    let fixed = f.push(ty, Operation::Constant { constant: literal }, Trace::new());
+                    let parts = if prefix {
+                        vec![fixed, text]
+                    } else {
+                        vec![text, fixed]
+                    };
+                    self.library(&mut f, Op::StringConcat, TypeDef::String, parts)
+                }
+            };
             f.block.exit = Exit::Return {
                 value: Some(value.id),
             };
-            functions.insert(field, self.finish(f, ty, false)?);
+            functions.insert(field, self.finish(f, value.ty, false)?);
         }
         for template in self.plan.templates.values_mut().filter(|t| t.view == view) {
             resolve_node(&mut template.root, &functions);

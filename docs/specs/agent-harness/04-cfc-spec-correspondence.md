@@ -140,6 +140,15 @@ pattern host are in
 [`LABEL-129`](../compiled-row-runtime/08-labels-and-policy.md) and
 [`RUN-15`](../compiled-row-runtime/28-harness-runs-and-records.md).
 
+For an input that carries a prompt caveat, the single-loop observation
+policy uses the permission in §18.3 of `18-runtime-implementation-profiles.md`
+to “admit caveated text.” Every reader clause still has to fit. The role is
+`quote` even if the surface also presents a capture. The loop checks the
+effective label, including the host declaration and the captured input. Replay
+checks the recorded role. The observation leaves the source clauses on the
+conversation and its writes. It supplies no screening evidence (§8.10.5)
+and changes no audit clause.
+
 ### `AH-CFC-12` and `AH-CFC-12a` split attenuation in two
 
 §18.2.4.3 attenuates a delegation along two axes at once, and separating them

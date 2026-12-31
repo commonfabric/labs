@@ -230,6 +230,8 @@ fn t_agent_2_no_function_joins_labels_or_tests_a_flow_outside_the_kernel() {
         "join_integrity",
         "can_write",
         "within_ceiling",
+        "within_observation",
+        "has_caveat",
         "can_access",
         "is_more_restrictive_cnf",
         "atom_le",

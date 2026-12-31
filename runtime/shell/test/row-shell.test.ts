@@ -7,6 +7,7 @@ import { ActionRefused } from "../../client/src/driver/mod.ts";
 import {
   boundWelcome,
   deviceKeys,
+  recordStore,
   savedDevice,
 } from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
@@ -272,38 +273,6 @@ function browser(
     activation,
     shown: shown.promise,
     [Symbol.dispose]: restore,
-  };
-}
-
-/** An IndexedDB factory for `binaryRecords`, over the entries of `data`. */
-function recordStore(data: Map<string, unknown>) {
-  const store = {
-    get(key: string) {
-      const request: { result: unknown; onsuccess?: () => void } = {
-        result: structuredClone(data.get(key)),
-      };
-      queueMicrotask(() => request.onsuccess?.());
-      return request;
-    },
-    put: (value: unknown, key: string) => data.set(key, structuredClone(value)),
-    delete: (key: string) => data.delete(key),
-  };
-  return {
-    open() {
-      const open: { result: object; onsuccess?: () => void } = {
-        result: {
-          transaction() {
-            const tx: { objectStore(): typeof store; oncomplete?: () => void } =
-              { objectStore: () => store };
-            queueMicrotask(() => queueMicrotask(() => tx.oncomplete?.()));
-            return tx;
-          },
-          close() {},
-        },
-      };
-      queueMicrotask(() => open.onsuccess?.());
-      return open;
-    },
   };
 }
 
