@@ -50,6 +50,8 @@ export const agentRequests =
       owner.sees(home.agentRuns, [{ requestId: "job", status: "pending" }]),
       owner.sees(home.agentNotices, []),
       visitor.lacks(control("tab", "Agent runs", home)),
+      visitor.sees(home.agentNotices, []),
+      visitor.sees(home.agentRuns, []),
       owner.sends(home.announceAgent, {
         queue: "queue",
         space: "origin",

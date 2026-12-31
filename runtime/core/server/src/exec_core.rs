@@ -389,6 +389,26 @@ pub(crate) fn audience(
     })
 }
 
+/// A policy can refer to both the declaring space and an input of the instance.
+pub(crate) fn space_audience(
+    plan: &ExecutablePlan,
+    space: [u8; 32],
+    def: &PolicyDef,
+    name: &str,
+    roles: &PlanTable<InputId, Vec<String>>,
+) -> HostResult<Label> {
+    Ok(Label {
+        confidentiality: checked(commonfabric_core_exec::cfc::space_readers(
+            plan,
+            &def.confidentiality,
+            name,
+            space,
+            roles,
+        ))?,
+        ..Default::default()
+    })
+}
+
 fn private(name: &str) -> Label {
     Label {
         confidentiality: vec![vec![Atom::User(name.into())]],
@@ -424,6 +444,60 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
             ..represented
         },
     ]
+}
+
+/// The labels of what a person stores in the shared places whose readers name
+/// them (LABEL-130), and of the indexes over it, each also with the evidence of
+/// its writer that it can have. A declaration that `audience` cannot bind adds
+/// none.
+pub(crate) fn stored_labels(
+    plan: &ExecutablePlan,
+    principal: PrincipalId,
+    audience: impl Fn(&PolicyDef) -> HostResult<Label>,
+) -> Vec<Label> {
+    let mut places = BTreeSet::new();
+    for (&relation, definition) in &plan.relations {
+        let row = plan.stored_readers(relation, None).collect::<BTreeSet<_>>();
+        let mut add = |fields: &[FieldId], row: &BTreeSet<PolicyId>| {
+            let fields = fields.iter().copied().map(Some);
+            let mut policies = row.clone();
+            policies.extend(fields.flat_map(|field| plan.stored_readers(relation, field)));
+            if !policies.is_empty() {
+                places.insert(policies);
+            }
+        };
+        add(&[], &row);
+        for &field in definition.fields.keys() {
+            add(&[field], &BTreeSet::new());
+            add(&[field], &row);
+        }
+        for index in definition.indexes.values() {
+            if let IndexDef::Ordered { keys } = index {
+                let fields = keys.iter().filter_map(|key| match key.column {
+                    OrderColumn::Field { field } => Some(field),
+                    _ => None,
+                });
+                add(&fields.collect::<Vec<_>>(), &row);
+            }
+        }
+    }
+    let [_, authored, represented, direct, ..] = principal_labels(principal);
+    let evidence = [Label::default(), authored, represented, direct];
+    places
+        .iter()
+        .filter_map(|policies| {
+            let labels = policies.iter().map(|id| audience(&plan.policies[id]));
+            let labels = labels.collect::<HostResult<Vec<_>>>().ok()?;
+            Some(labels.into_iter().flat_map(|label| label.confidentiality))
+        })
+        .flat_map(|readers| {
+            let confidentiality = readers.collect::<Vec<_>>();
+            evidence.clone().map(|evidence| Label {
+                confidentiality: confidentiality.clone(),
+                ..evidence
+            })
+        })
+        .collect()
 }
 
 /// The classes a delegate's writes need beside the
@@ -671,23 +745,6 @@ impl BrowserBindings {
         Ok(labels)
     }
 
-    fn policy_label(
-        &self,
-        plan: &ExecutablePlan,
-        def: &PolicyDef,
-        name: &str,
-    ) -> HostResult<Label> {
-        Ok(Label {
-            confidentiality: checked(commonfabric_core_exec::cfc::space_readers(
-                plan,
-                &def.confidentiality,
-                name,
-                self.roots.space,
-            ))?,
-            ..Default::default()
-        })
-    }
-
     /// Lists the label classes that the store must hold before a policy of an
     /// installed plan is bound for a reader, and before a row of a writer is
     /// attested.
@@ -716,15 +773,21 @@ impl BrowserBindings {
                         .filter(|r| !r.is_empty())
                 })
                 .collect();
-            for &principal in principals {
-                let name = subject(principal);
-                for def in plan.policies.values() {
-                    for roster in &rosters {
-                        initial.push(match roster {
-                            Some(roles) => audience(def, &name, roles)?,
-                            None => self.policy_label(plan, def, &name)?,
-                        });
+            let empty = PlanTable::new();
+            for roster in rosters {
+                let roles = roster.unwrap_or(&empty);
+                let readers = |def: &PolicyDef, name: &str| {
+                    space_audience(plan, self.roots.space, def, name, roles)
+                };
+                for &principal in principals {
+                    let name = subject(principal);
+                    for def in plan.policies.values() {
+                        initial.push(readers(def, &name)?);
                     }
+                }
+                for &writer in writers {
+                    let name = subject(writer);
+                    initial.extend(stored_labels(plan, writer, |def| readers(def, &name)));
                 }
             }
         }
@@ -834,7 +897,10 @@ impl BrowserBindings {
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
             let admits = self.roots.admits(actor, labels, policy.time);
-            if !directory.readable(&name, admits, labels, policy.time, root_read) {
+            let keeps = |id: &InputId| {
+                crate::directory::application::inputs::keeps_readers(plan, state.inputs.get(id))
+            };
+            if !directory.readable(&name, admits, labels, policy.time, root_read, keeps) {
                 return Ok(None);
             }
             self.roots.check_shapes(
@@ -846,25 +912,18 @@ impl BrowserBindings {
                     .map(Option::as_ref),
             )?;
         }
-        if let Some(directory) = &state.selection.directory
-            && !directory.roles.is_empty()
-        {
-            crate::directory::application::inputs::bind_roster(
-                plan,
-                &directory.roles,
-                &mut policy,
-                labels,
-                actor.principal,
-            )
-            .ok_or("Invalid role bindings")?;
-        } else {
-            for (&id, def) in &plan.policies {
-                let binding = class(labels, self.policy_label(plan, def, &name)?)?;
-                policy.bindings.insert(id, binding);
-                let floors = checked(integrity_floor(&def.integrity, &name))?;
-                if !floors.is_empty() {
-                    policy.floors.insert(id, floors);
-                }
+        let empty = PlanTable::new();
+        let roles = state
+            .selection
+            .directory
+            .as_ref()
+            .map_or(&empty, |d| &d.roles);
+        for (&id, def) in &plan.policies {
+            let label = space_audience(plan, self.roots.space, def, &name, roles)?;
+            policy.bindings.insert(id, class(labels, label)?);
+            let floors = checked(integrity_floor(&def.integrity, &name))?;
+            if !floors.is_empty() {
+                policy.floors.insert(id, floors);
             }
         }
         policy.policy_space =

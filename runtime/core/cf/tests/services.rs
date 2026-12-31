@@ -486,32 +486,41 @@ fn semantic_search_ranks_by_meaning_and_reuses_stored_answers() {
 
 #[test]
 fn semantic_search_does_not_show_another_readers_private_hit() {
-    private_search("Confidential<Default<Item[], []>, Own>");
+    // A strict search over a shared list must refuse the whole read when
+    // any row is withheld (LABEL-39 and LABEL-85).
+    let reply = private_search("Confidential<Default<Item[], []>, Own>");
+    assert_eq!(reply, json!({"status":"refused", "class":"not-found"}));
 }
 
 #[test]
 fn semantic_search_indexes_the_writers_personal_list_before_any_page_opens() {
-    private_search("PerUser<Default<Item[], []>>");
+    // The second reader has a separate, empty list.
+    let reply = private_search("PerUser<Default<Item[], []>>");
+    assert_hit(&reply, "");
 }
 
-fn private_search(items: &str) {
+/// Reads as a second member, then checks that the writer still sees the hit.
+fn private_search(items: &str) -> Value {
     let provider = Provider::start();
     let source = SEARCH.replace("Default<Item[], []>", items);
     let (host, space, hit) = search(&provider, &source);
     host.page(1, &hit).shows("kitten");
     host.admits(1, &space, &did(2), "reader");
-    // The export is a single string, including when the search has no hits.
-    for (person, expected) in [(2, ""), (1, "kitten")] {
-        let reply = host.cf(person, &["read", &hit]);
-        let fields: Vec<_> = reply["edits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|edit| edit["fields"].as_object())
-            .flat_map(|fields| fields.values())
-            .collect();
-        assert_eq!(fields, [&json!(expected)], "{reply}");
-    }
+    let reply = host.cf(2, &["read", &hit]);
+    assert_hit(&host.cf(1, &["read", &hit]), "kitten");
+    reply
+}
+
+/// The export is a single string, including when the search has no hits.
+fn assert_hit(reply: &Value, expected: &str) {
+    let fields: Vec<_> = reply["edits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("Expected search results, got {reply}"))
+        .iter()
+        .filter_map(|edit| edit["fields"].as_object())
+        .flat_map(|fields| fields.values())
+        .collect();
+    assert_eq!(fields, [&json!(expected)], "{reply}");
 }
 
 #[test]

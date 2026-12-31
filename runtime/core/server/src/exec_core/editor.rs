@@ -22,6 +22,7 @@ impl Demand {
                 && let Some(value) = row.row.fields.get_mut(&binding.field.0)
             {
                 *value = Stored::Text(vec![]);
+                row.row.field_labels.remove(&binding.field.0);
             }
         }
     }
