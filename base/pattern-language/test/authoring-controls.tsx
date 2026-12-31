@@ -38,6 +38,12 @@ export const displayControls = (state: Picked) => {
         Note
       </cf-text>
       <cf-separator orientation="vertical" decorative />
+      <cf-progress value={state.count} max={10} />
+      <cf-progress indeterminate />
+      <cf-hover-reveal revealed={state.count > 2}>
+        Message
+        <cf-text slot="actions">React</cf-text>
+      </cf-hover-reveal>
       <cf-chip
         label={state.picked}
         color="primary"
@@ -63,6 +69,12 @@ export const displayControls = (state: Picked) => {
       <cf-chip variant="primary" />
       {/* @ts-expect-error A heading level is a number. */}
       <cf-heading level="2" />
+      {/* @ts-expect-error A progress value is a number. */}
+      <cf-progress value="60" />
+      {/* @ts-expect-error A progress bar takes no minimum. */}
+      <cf-progress min={1} />
+      {/* @ts-expect-error The actions are revealed or not. */}
+      <cf-hover-reveal revealed="always" />
       {/* @ts-expect-error A list item's click carries no value. */}
       <cf-list-item oncf-click={needsValue(state)} />
       {/* @ts-expect-error The pattern set the label, so the click does not echo it. */}

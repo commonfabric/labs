@@ -388,9 +388,7 @@ impl Execution<'_> {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         }
         // `outgoing` sends a call to another space if the event does nothing else.
-        if let Some(to) = self.foreign_instance(calls.known, id)?
-            && to.space != live.core.space_id()
-        {
+        if self.outgoing_target(calls.known, id)?.is_some() {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         }
         let contract_verb = sender
@@ -521,7 +519,7 @@ impl Execution<'_> {
             )?;
         }
         self.show_argument(calls, (live, peer), part, handler, &mut argument, labels)?;
-        self.admit_calls(plan, handler, &mut part.world, labels);
+        self.admit_calls(plan, handler, &mut part.world, labels)?;
         part.lenders.extend(self.lend(
             actor,
             (plan, handler),

@@ -872,15 +872,13 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
     );
     drop(store);
     let store = Store::open(&path)?;
-    // The log and the table of events state a class that earlier servers read.
-    let policy = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
-    assert_eq!(record(&store, 0, 1).events[1].outcome, policy);
+    assert_eq!(record(&store, 0, 1).events[1].outcome, refused);
     let kept: Vec<u8> = Connection::open(&path)?.query_row(
         "SELECT outcome FROM events WHERE ingress=2",
         [],
         |row| row.get(0),
     )?;
-    assert_eq!(kept, policy.encode()?);
+    assert_eq!(EventOutcome::decode(&kept)?, refused);
     assert_eq!(kept, refused.encode()?);
     let current = rows(&store);
     assert_eq!(

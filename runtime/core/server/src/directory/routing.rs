@@ -2935,7 +2935,10 @@ impl Shared {
             let Some(branch) = super::admin::merge_id(m) else {
                 return Ok(None);
             };
-            if turn.slot.wake(self, id).is_err() {
+            if self
+                .wake_as(&mut turn.slot, id, peer, Some(request))
+                .is_err()
+            {
                 return Ok(None);
             }
             let Some(live) = turn.slot.live.as_ref().filter(|l| m.instance == l.instance) else {
@@ -2983,7 +2986,10 @@ impl Shared {
         {
             return Ok(None);
         }
-        if turn.slot.wake(self, id).is_err() {
+        if self
+            .wake_as(&mut turn.slot, id, peer, Some(request))
+            .is_err()
+        {
             return Ok(None);
         }
         let Some(live) = turn.slot.live.as_mut() else {
@@ -3138,25 +3144,32 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
-        if !slot.fenced()
-            && let Err(error) = slot.wake(self, id)
-            && !slot.fenced()
-        {
-            if retryable_wake(&*error) {
-                // The space can open for the next event of the same page.
-                if let Request::View(ClientMessage::Event(m), _) = &request {
-                    peer.await_repeat(&admission, id, &m.client_event_id);
+        let opened = if slot.fenced() {
+            false
+        } else {
+            let public = extensions.branch.is_none().then_some(&request);
+            match self.wake_as(slot, id, peer, public) {
+                Ok(opened) => opened,
+                // A failed opening can itself start the recovery delay.
+                Err(_) if slot.fenced() => false,
+                Err(error) if retryable_wake(&*error) => {
+                    // The space can open for the next event of the same page.
+                    if let Request::View(ClientMessage::Event(m), _) = &request {
+                        peer.await_repeat(&admission, id, &m.client_event_id);
+                    }
+                    peer.defer(&request);
+                    return Ok(());
                 }
-                peer.defer(&request);
-                return Ok(());
+                Err(error) => {
+                    eprintln!(
+                        "Directory wake failed for {}: {}",
+                        crate::auth::redacted_space(&id),
+                        crate::auth::scrub_log_text(&error.to_string())
+                    );
+                    return Err(error);
+                }
             }
-            eprintln!(
-                "Directory wake failed for {}: {}",
-                crate::auth::redacted_space(&id),
-                crate::auth::scrub_log_text(&error.to_string())
-            );
-            return Err(error);
-        }
+        };
         if let Some(wait) = slot.fenced_for_ms() {
             // An event that failed may have committed, and only the reopened
             // space can tell. Its client repeats the event until then.
@@ -3179,6 +3192,10 @@ impl Shared {
         } else {
             admission
         };
+        if !opened {
+            peer.refuse(&request);
+            return Ok(());
+        }
         let home = slot.home(id);
         let mut write = match &request {
             Request::View(ClientMessage::Event(event), _) => {
@@ -22401,8 +22418,8 @@ export const Cards=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),cr
         Ok(())
     }
 
-    /// A private name cannot determine a public creation or a public write
-    /// by a called handler. Leaving other rows out must preserve both refusals.
+    /// A call keeps the name's readers. The card can store it in a private
+    /// field. Neither a shared field nor a public creation can reveal it.
     #[tokio::test]
     async fn a_private_name_stays_private_in_a_creation_and_a_call() -> HostResult<()> {
         let code = CARDS_WITH_PRIVATE_TEXT
@@ -22410,16 +22427,19 @@ export const Cards=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),cr
                 "names:Default<{name:string}[],[]>",
                 "names:Confidential<Default<{name:string}[],[]>,Mine>",
             )
-            .replace("said:Said", r#"said:PerSpace<Default<string,"">>"#)
             .replace(
                 "const create=",
                 r#"const seed=handler<void,State>((_,s)=>{
     const card:CardRef=Card({text:"start"});
-    s.cards.push({title:"found",card});
+    s.cards.push({title:"found",card}); s.seen="seeded";
 });
 const create="#,
             )
             .replace("create:create(s)", "seed:seed(s),create:create(s)");
+        let verbs = [("seed", "seeded"), ("tell", "seeded"), ("said", "said one")];
+        rows_of_verbs(&code, "name", verbs).await?;
+
+        let code = code.replace("said:Said", r#"said:PerSpace<Default<string,"">>"#);
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, first, _output) = connect(&host);
         let dir = tempfile::tempdir()?;

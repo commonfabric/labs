@@ -503,8 +503,9 @@ impl Execution<'_> {
         handler: HandlerId,
         world: &mut World,
         labels: &mut LabelDictionary,
-    ) -> Option<()> {
-        let sends = &plan.handlers.get(&handler)?.effects.sends;
+    ) -> Result<(), ReasonClass> {
+        let definition = plan.handlers.get(&handler).ok_or(ReasonClass::Invalid)?;
+        let sends = &definition.effects.sends;
         let calls = sends.iter().filter_map(|target| match target {
             commonfabric_core_ir::plan::EventTarget::Member { interface, verb } => {
                 Some(Destination::Member(*interface, *verb))
@@ -512,13 +513,15 @@ impl Execution<'_> {
             _ => None,
         });
         let mut calls = calls.peekable();
-        calls.peek()?;
+        if calls.peek().is_none() {
+            return Ok(());
+        }
         // Every label is within a clause that nobody satisfies.
         let ceiling = labels.intern(Label {
             confidentiality: vec![vec![]],
             integrity: vec![],
         });
-        let ceiling = ceiling.ok()?;
+        let ceiling = ceiling.map_err(|_| ReasonClass::Policy)?;
         for call in calls {
             let policy = WritePolicy {
                 ceiling: ceiling.clone(),
@@ -526,7 +529,7 @@ impl Execution<'_> {
             };
             world.destinations.insert(call, policy);
         }
-        Some(())
+        Ok(())
     }
 
     /// Checks a handler's only change as a call into another space. Returns

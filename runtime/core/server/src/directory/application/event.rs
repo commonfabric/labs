@@ -3936,7 +3936,7 @@ impl Execution<'_> {
                 }
             }
         }
-        self.admit_calls(plan, handler, &mut world, &mut labels);
+        self.admit_calls(plan, handler, &mut world, &mut labels)?;
         // Only these events write to a list of another instance so far.
         let lends = installed.branch.is_none()
             && matches!(input, Input::Verb(..) | Input::Call(_) | Input::Response(_));
@@ -4350,25 +4350,24 @@ impl Execution<'_> {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
-        // Dense renumbering needs the omitted prefix. Retry before preparing
-        // any effects, with fresh allocation counters and the same ingress.
-        if !full && !world.append_fits(&run.changes) {
-            return self.prepare(
-                input, installed, instance, handler, event, registry, true, prefix,
-            );
-        }
         // The labels of a call into another space can depend on every row.
-        if narrowed && !full {
+        let calls_another_space = || -> Result<bool, ReasonClass> {
             for entry in &run.changes {
                 if let Change::SendMember(target, ..) = &entry.change
                     && let Some(id) = target.instance()
                     && self.outgoing_target(&external, id)?.is_some()
                 {
-                    return self.prepare(
-                        input, installed, instance, handler, event, registry, true, prefix,
-                    );
+                    return Ok(true);
                 }
             }
+            Ok(false)
+        };
+        // Dense renumbering needs the omitted prefix. Retry before preparing
+        // any effects, with fresh allocation counters and the same ingress.
+        if !full && (!world.append_fits(&run.changes) || narrowed && calls_another_space()?) {
+            return self.prepare(
+                input, installed, instance, handler, event, registry, true, prefix,
+            );
         }
         let refuse_foreign_files = |run: &Run,
                                     plan: &ExecutablePlan,

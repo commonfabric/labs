@@ -178,6 +178,15 @@ jobs:
           deno run --allow-read --allow-write tasks/add-writer-benchmarks.ts \
             "$RUNNER_TEMP/writers.json" bench-results/results.json
 
+      # One person edits a shared note that 10 or 60 other people have open.
+      - name: 🏋️ Time an edit that many people watch
+        timeout-minutes: 10
+        run: |
+          deno task bench-watchers --output "$RUNNER_TEMP/watchers.json"
+          deno run --allow-env --allow-read --allow-write \
+            tasks/add-watcher-benchmarks.ts \
+            "$RUNNER_TEMP/watchers.json" bench-results/results.json
+
       # Opens pattern pages in the web shell and presses their controls. The times
       # join the report. The counts of rows, bytes and writes are the same on any
       # machine, so the run fails when they grow past the accepted ones.
