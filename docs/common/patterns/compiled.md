@@ -2970,6 +2970,31 @@ press changes nothing, and the person is asked to check the page and to try
 again. The same happens for a row that the handler created in a loop. Such a row
 can be used as soon as the server has answered.
 
+## Two presses before the first answer
+
+A handler can change a field of the tab, for example by emptying the text that
+it saves. If a second press passes that field as an argument or sends the text
+that the field shows, the page waits for the first answer. It then checks the
+arguments and the displayed text that could have changed. If any changed, it
+sends nothing. A second press on "File" therefore files nothing if the first
+one saved the text and cleared the field. The page also drops a press that
+only repeats a refused one.
+
+If the handler reads the field itself, the press waits only when the browser
+cannot tell what the earlier handler did to the field. The handler gets the
+value at the time of the press, with any changes from the earlier answer.
+Later typing does not change that value. Reviewed controls follow the
+separate rule for a trusted press (CLIENT-65).
+
+To make a repeated press harmless, empty the field in the handler that saves its
+value. A press with a text that the person typed in between goes out at once, and
+so does a press that uses no field that the earlier one can change, such as "+1"
+on a stored number.
+
+The rule covers one page and one instance. A program that calls the verb twice
+runs it twice. If the page of a parent passes its own field to a part, a press in
+the part does not wait for a press in the parent.
+
 ## Show a pending action
 
 A press can change an item and its counts together before the server
