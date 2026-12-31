@@ -122,7 +122,8 @@ It uses the core's admission, handler, commit, and labeled read paths.
 - `fills`, `presses`, and `lacks` select controls by role and accessible name
   in the principal's rendered template. Use `field(name)`, `button(name)`, or
   `control(role, name)`. With several instances, pass the instance last, as in
-  `button("Add flavor", poll)`. The runner evaluates bindings. Filling a
+  `button("Add flavor", poll)`. `ada.presses(button("Map"), { at: [0.25, 0.8] })`
+  presses at a place in the control. The runner evaluates bindings. Filling a
   `cf-input` or `cf-textarea` sends its `oncf-input` event and then its
   `onInput` event, if it binds both. Pressing an enabled paired control signs
   the event for its template, action, row and projected disclosures. Use
@@ -248,8 +249,8 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
   who may write can start it. What the step of somebody else makes due starts
   after the next step of a person who may write. With `agent<PerUser<Result>>`
   each of them has a run. A test cannot show the label that a run's own reading
-  would add to its result, or that a deployment refuses to send a labeled prompt
-  to its harness.
+  would add to its result, that a deployment refuses to send a labeled prompt to
+  its harness, or which text of a prompt is a command (LABEL-129).
 - A refused event reads as `error` in the call's value and is not sent again.
   If the refusal depends on something that a person may not read, that person
   may not read the error either. If a later step of the test fails, its

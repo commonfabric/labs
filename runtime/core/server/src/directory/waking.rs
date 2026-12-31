@@ -163,8 +163,8 @@ mod tests {
         http::socket::Request,
         lifecycle::{Deployment, Lease},
         protocol::{
-            ClientMessage, Describe, EventMessage, Outcome, ReadOptions, ServerMessage,
-            SubscribeMessage, ViewWindow,
+            ClientMessage, Describe, EventMessage, Outcome, ReadOptions, Refusal, RefusalMessage,
+            ServerMessage, SubscribeMessage, ViewWindow,
         },
     };
 
@@ -232,6 +232,7 @@ mod tests {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         };
         Request::View(ClientMessage::Event(message), Default::default())
     }
@@ -314,7 +315,7 @@ mod tests {
         if !is_open(directory, space).await? {
             shared.ingress.lock().unwrap().remove(&space);
         }
-        if let Some(admission) = shared.admit(peer, &mut request, true) {
+        if let Some(admission) = shared.admit(peer, &mut request, true, None) {
             shared.dispatch(
                 Some(shared.turn(space).await?),
                 admission,
@@ -386,7 +387,11 @@ mod tests {
         assert!(!is_open(directory, id).await?);
 
         let turn = shared.turn(id).await?;
-        let uploaded = shared.upload(turn, &outsider, "text/plain".into(), b"text");
+        assert!(!shared.may_download(turn, &outsider)?);
+        assert!(!is_open(directory, id).await?);
+
+        let turn = shared.turn(id).await?;
+        let uploaded = shared.upload(turn, &outsider, "text/plain".into(), b"text", false);
         assert!(matches!(uploaded, Ok(None)));
         assert!(!is_open(directory, id).await?);
 
@@ -529,7 +534,7 @@ mod tests {
                 shared.ingress.lock().unwrap().remove(&id);
             }
             let mut preview = subscribe(id, &[], 5, parameters(&INVITATION));
-            let admission = shared.admit(&guest.1, &mut preview, true).unwrap();
+            let admission = shared.admit(&guest.1, &mut preview, true, None).unwrap();
             let turn = shared.turn(id).await?;
             shared.dispatch(
                 Some(turn),
@@ -587,8 +592,15 @@ mod tests {
         assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
         let journal = space.file("restore")?;
         std::fs::rename(&journal, journal.with_extension("aside"))?;
-        let failed = answer(directory, &mut outsider, id, describe(id, instance)).await;
-        assert!(failed.is_err());
+        let reply = answer(directory, &mut outsider, id, describe(id, instance)).await?;
+        assert!(matches!(
+            ServerMessage::decode(&reply)?,
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::Busy { .. },
+                ..
+            })
+        ));
+        assert!(directory.shared.turn(id).await?.slot.fenced());
         Ok(())
     }
 }

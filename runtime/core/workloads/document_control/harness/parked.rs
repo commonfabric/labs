@@ -12,6 +12,7 @@ pub fn run() {
     for history in [100, 1000, 10000] {
         let dir = tempfile::tempdir().unwrap();
         let mut board = fixture::Fixture::new(&dir.path().join("topics"), false, false);
+        board.follow_filing_window();
         board.seed(100, |_| String::new());
         let key = board.engine.key(TOPICS);
         let after = board.wake().durable().space_position;

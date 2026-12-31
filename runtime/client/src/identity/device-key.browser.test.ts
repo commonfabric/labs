@@ -90,6 +90,30 @@ describe("device-key in a browser", { ignore: unitOnly }, () => {
     });
   });
 
+  it("changes no record in Chrome where one of the values cannot be stored", async () => {
+    await visit(chrome, async (page) => {
+      const stored = await page.evaluate(async () => {
+        const { binaryRecords }: typeof Host = await import(
+          "/records.js" as string
+        );
+        const records = binaryRecords();
+        await records.write("old", 1);
+        const failed = await records.updateAll(
+          ["old", "new"],
+          () => [undefined, () => {}],
+        ).then(() => false, () => true);
+        const kept = await records.readAll(["old", "new"]);
+        await records.updateAll(["old", "new"], ([old]) => [undefined, old]);
+        return { failed, kept, moved: await records.readAll(["old", "new"]) };
+      });
+      expect(stored).toEqual({
+        failed: true,
+        kept: [1, undefined],
+        moved: [undefined, 1],
+      });
+    });
+  });
+
   it("makes a key in Chrome whose signatures verify", async () => {
     const statement = new TextEncoder().encode("cf-row/test\0statement");
     await visit(chrome, async (page) => {

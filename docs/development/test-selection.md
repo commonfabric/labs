@@ -131,7 +131,8 @@ the crates it builds and those they depend on by path, and the size budget and
 the ABI's two builds by the lockfile and the toolchain too. Two tests of the
 pattern language start the compiler: `compare.test.ts` compares what it refuses
 with a record, and `table-parity.test.ts` compares its table with the
-declarations. A change to the compiler's crates, or to another file that
+declarations, and the verifier's component names with those that the browser
+has. A change to the compiler's crates, or to another file that
 `native.ts` names for the test, reaches them as well. Beyond what a change
 reaches, each is chosen by its history, like any other test. A package's own
 unit suite leaves out the files `native.ts` claims, so a member whose tests all
@@ -438,7 +439,9 @@ workflow. A run's lanes come from two jobs.
   `apt-get` writes to the job's log directly, so that a stall shows how far it
   got, and each `apt-get` command is stopped after five minutes. The two
   commands that install WebKit write there too. Each is stopped after four
-  minutes and runs up to three times.
+  minutes and runs again. The download of WebKit itself runs up to three times.
+  The installation of its libraries keeps the packages that it has fetched, so
+  it runs until three tries in a row have fetched nothing new.
 - A capability that fails to open costs only the batches needing it. The lane
   says why it did not open, runs every other batch, and fails, with each batch
   it did not run named in its closing summary and raised as an error annotation
@@ -697,7 +700,8 @@ budget is charged, so that a failure the machine causes is not reported as the
 change's. A dry run names such units, under what is missing, among those left
 out. Every unit left out is named, and the last line of the output says how many
 units and tests neither the pull request nor the run covers: how many the time
-limit left out, and how many the run sets apart on this machine. It does not
+limit left out, and how many the run sets apart on this machine, with what is
+missing. Where the run starts no test, the line says that first. It does not
 count what a stopped run did not get to, which a warning of its own reports.
 Under those set apart stand the commands that run the Rust test programs among them.
 
@@ -712,6 +716,13 @@ flake rate excused, and the units left out, each with why. The run's
 directory, holding the servers' logs and stores and the runners' reports, is
 kept wherever the run did not pass, an error included, and the run says where
 it is.
+
+The command exits with 0 where the run passed, or where the pull
+request leaves out no test that the change reaches; with 1 where the run failed;
+with 2 for a command line that it cannot read; and with 3 where the pull request
+leaves out tests and the run could start none of them. A run that starts only
+some of them exits with 0 or 1, so read its last line too. A dry run exits
+with 0.
 
 The run writes nothing the lanes' cost model is fitted from. Its tests'
 records go where a local `deno task test` sends them: to the store under a

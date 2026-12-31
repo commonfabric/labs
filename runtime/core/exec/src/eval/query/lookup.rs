@@ -382,7 +382,7 @@ impl Read<'_, '_> {
             id: Id::from_bytes([0; 32]),
             record: Datum::new(
                 Value::Reference(Reference::Row(RowKey::start(relation))),
-                self.observation.clone(),
+                self.computed(),
             ),
             order: ordinal(0),
         };
@@ -641,7 +641,8 @@ impl Read<'_, '_> {
         let observation = self.observation.clone();
         let fuel = std::mem::replace(&mut self.fuel, Fuel::new(u64::MAX));
         let row = self.for_row(|read| {
-            read.shared.clone_from(scan_label);
+            read.shared = Observed::default();
+            cfc::depend(read.labels, &mut read.shared, scan_label)?;
             read.index_row(index, site.1, site.3, i)
         });
         let row = row.ok()?;
@@ -667,7 +668,7 @@ impl Read<'_, '_> {
         } else {
             self.predicate(function, row)?
         };
-        row.record.label = cfc::join(self.labels, &self.shared, &row.record.label)?;
+        cfc::include(self.labels, &self.shared, &mut row.record.label)?;
         if !first {
             self.shared = shared;
         }

@@ -101,6 +101,9 @@ interface Navigation {
   /** Enables owner controls on the signed development relay. */
   history?: boolean;
 
+  /** Whether the signed session can refer to unchanged child views. */
+  mountReuse?: boolean;
+
   viewer: number;
   viewers: string[];
   localEditors?: [number, number][];

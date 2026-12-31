@@ -9,6 +9,7 @@ import {
 import {
   BROWSER_HOST_HANDOFF_REASONS,
   type BrowserHostPageOperation,
+  type BrowserHostRefusal,
   type HarnessBrowserHost,
 } from "./contracts/browser-host.ts";
 import { type CfcConfClause, parseIfcLabel } from "./labels.ts";
@@ -49,6 +50,11 @@ export const consoleTool: Descriptor = {
     },
   },
 };
+
+/** The refusals of a host that has not begun the operation. */
+const NOT_STARTED: ReadonlySet<string> = new Set(
+  ["invalid", "wrong-kind"] satisfies BrowserHostRefusal[],
+);
 
 /** One instance per private channel. The runner owns public return handles. */
 export class ConsoleBrowser {
@@ -121,8 +127,13 @@ export class ConsoleBrowser {
       operation = plan.operation;
     }
     this.#busy = true;
+    // The owner can act on the page before a hand-off fails, and the result of
+    // an unnamed page does not say whether they did.
+    const handedOffBefore = this.#handedOff;
+    if (operation.action === "handoff") this.#handedOff = true;
     try {
       const result = await this.#host.perform({ operation }, this.#stop.signal);
+      if (NOT_STARTED.has(result.status)) this.#handedOff = handedOffBefore;
       const origin = result.page && httpOriginOf(result.page.url);
       if (result.page) {
         joinClauses(
@@ -136,7 +147,6 @@ export class ConsoleBrowser {
       if (result.status !== "ok") {
         return failure("Browser operation refused (" + result.status + ")");
       }
-      if (operation.action === "handoff") this.#handedOff = true;
       const label = { confidentiality: [...this.#held] };
       if (this.#handedOff) {
         return {
