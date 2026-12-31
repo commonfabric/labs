@@ -253,9 +253,9 @@ enum Shown<T> { Value(T), Withheld }
   and the server's build, so they are delivered without a label. A client
   shows a class it does not know as a refusal with no detail, and `session`
   or `unsupported` with an entry it does not know as that class. The log keeps
-  `policy` without a detail in place of these three classes, because the
-  release before does not open a space whose log has a class that it does
-  not know. An event that is sent again gets its answer from the log.
+  the refusal class and its case. An event that is sent again gets that
+  verdict, even if the session's role has changed. A stored `policy` remains
+  `policy`.
 
   | Entry of `unsupported` | What the runtime cannot do yet |
   | --- | --- |
@@ -291,6 +291,7 @@ enum Shown<T> { Value(T), Withheld }
   | `call-depth` | A run's calls would nest deeper than a run's calls may ([CORE-73](04-core-execution.md#fuel)) |
   | `value-depth` | A value's records and arrays would nest deeper than a value's may (CORE-72) |
   | `daily-calls` | The space has sent its number of paid requests for the day (EFFECT-87) |
+  | `delegation-lifetime-ms` | The delegation exceeds this kind's maximum lifetime in milliseconds (IDENT-8). The reply names the cap. The log keeps only the class `budget` for this limit |
   | `unsealed-chain` | A session's unsealed `micro` chain would exceed `max_unsealed_frames` or `max_unsealed_bytes` ([CLIENT-115](09-client-and-rendering.md)) before a seal arrives |
   | `batch-pair` | An `event` carrying a `sealed_burst` attachment and its burst together exceed what one empty batch of SERVER-22 admits ([CLIENT-115](09-client-and-rendering.md)). The message is `rejected` before admission without consuming either retry key so the caller seals the burst separately first |
 - **CALL-30.** Each bound of CALL-29 is a constant of the deployment, and

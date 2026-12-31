@@ -82,6 +82,11 @@ export const Controls = pattern((state: PatternState<State>) => ({
         oncf-remove={remove(state)}
       />
       <cf-text>Removals: {state.removals}</cf-text>
+      <cf-progress value={state.taps} max={4} />
+      <cf-hover-reveal revealed={state.removals > 0}>
+        <p>Message</p>
+        <cf-button slot="actions">React</cf-button>
+      </cf-hover-reveal>
       <cf-list-item
         label="Settings"
         description={state.picked}
