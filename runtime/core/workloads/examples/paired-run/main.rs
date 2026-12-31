@@ -6,6 +6,7 @@ mod page;
 
 use commonfabric_core_client::random;
 use commonfabric_core_compiler::compile_test_file;
+use commonfabric_core_exec::client::Unpredicted;
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::{bundle::content_hash, pattern_test::*};
 use commonfabric_core_server::{
@@ -37,6 +38,8 @@ struct Record {
     step: String,
     class: String,
     outcome: Option<String>,
+    /// What the browser lacked to show the whole result itself.
+    lacks: Option<String>,
     detail: Vec<String>,
 }
 
@@ -112,9 +115,17 @@ struct Run<'a> {
     typed: HashMap<(usize, usize, String), Value>,
 }
 
+/// A press and what the page showed for it.
+struct Press {
+    class: Class,
+    outcome: Option<String>,
+    lacks: Option<String>,
+    detail: Vec<String>,
+}
+
 /// What a step gave.
 enum Step {
-    Pressed(Class, Option<String>, Vec<String>),
+    Pressed(Press),
     Silent,
 }
 
@@ -138,6 +149,22 @@ impl Run<'_> {
             page.sync().await?;
         }
         Ok(())
+    }
+
+    /// Names what the browser lacked for a press.
+    fn lacks(&self, instance: usize, unpredicted: Option<Unpredicted>) -> String {
+        match unpredicted {
+            Some(Unpredicted::Part) => "a part that the server draws".into(),
+            Some(Unpredicted::Inputs(ids)) => {
+                let name = |id| self.fixture.input(instance, id).unwrap_or("another plan's");
+                let names: Vec<_> = ids.into_iter().map(name).collect();
+                format!("inputs: {}", names.join(", "))
+            }
+            Some(Unpredicted::Verb) => "a verb of an instance".into(),
+            Some(Unpredicted::Server) => "work of the server".into(),
+            Some(Unpredicted::Rows) => "rows or labels".into(),
+            None => "a view that the server finishes".into(),
+        }
     }
 
     async fn press(
@@ -191,8 +218,14 @@ impl Run<'_> {
             }
             let (class, detail) =
                 compare(&before.elements, &predicted.elements, &predicted.elements);
-            return Ok(Step::Pressed(class, None, detail));
+            return Ok(Step::Pressed(Press {
+                class,
+                outcome: None,
+                lacks: None,
+                detail,
+            }));
         };
+        let unpredicted = page.unpredicted().cloned();
         let answer = page.settle(message).await?;
         let outcome = debug(&answer.outcome);
         let outcome = outcome.split([' ', '{', '(']).next().unwrap_or_default();
@@ -201,7 +234,14 @@ impl Run<'_> {
             &predicted.elements,
             &answer.settled.elements,
         );
-        Ok(Step::Pressed(class, Some(outcome.into()), detail))
+        let lacks = matches!(class, Class::Waited | Class::Partly | Class::Different)
+            .then(|| self.lacks(control.instance, unpredicted));
+        Ok(Step::Pressed(Press {
+            class,
+            outcome: Some(outcome.into()),
+            lacks,
+            detail,
+        }))
     }
 
     async fn repeat(&mut self, action: &Action) -> Result<Step> {
@@ -261,6 +301,7 @@ impl<'a> Job<'a> {
             step: step.map_or(String::new(), |step| step.source.clone()),
             class: class.into(),
             outcome: None,
+            lacks: None,
             detail: vec![],
         }
     }
@@ -286,11 +327,12 @@ impl<'a> Job<'a> {
             let result = run.repeat(&step.action).await;
             records.extend(match result {
                 Ok(Step::Silent) => None,
-                Ok(Step::Pressed(class, outcome, detail)) => {
-                    let name = serde_json::to_value(class).expect("a name");
+                Ok(Step::Pressed(press)) => {
+                    let name = serde_json::to_value(press.class).expect("a name");
                     Some(Record {
-                        outcome,
-                        detail,
+                        outcome: press.outcome,
+                        lacks: press.lacks,
+                        detail: press.detail,
                         ..self.record(Some(step), name.as_str().expect("a name"))
                     })
                 }

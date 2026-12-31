@@ -6,6 +6,7 @@ use commonfabric_core_abi::{
 };
 use commonfabric_core_client::random;
 use commonfabric_core_compiler::isolated::{read_frame, write_frame};
+use commonfabric_core_exec::client::Unpredicted;
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_protocol::{
     lifecycle::{PROTOCOL, open_proof},
@@ -48,6 +49,8 @@ pub fn now_ms() -> f64 {
 /// One element of the page. Its own text leaves out that of its children.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Element {
+    /// The same for as long as the page keeps the element.
+    pub number: u32,
     pub tag: String,
     pub text: String,
     pub own: String,
@@ -75,7 +78,7 @@ impl Renderer {
             .args(["run", "--frozen", "tests/support/renderer.ts"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .map(Self)
             .map_err(debug)
@@ -286,6 +289,11 @@ impl Page {
         let gesture = self.renderer.request(b'G', &request)?;
         let reply = self.core.submit(&timed(gesture));
         self.paint(b'S', &reply)
+    }
+
+    /// Why the browser did not compute the last press.
+    pub fn unpredicted(&self) -> Option<&Unpredicted> {
+        self.core.unpredicted()
     }
 
     /// Sends an event and delivers everything up to its answer.

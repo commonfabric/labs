@@ -49,6 +49,13 @@ impl Core {
         self.browser.never_waits = true;
     }
 
+    /// Why this core did not compute the last press.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn unpredicted(&self) -> Option<&commonfabric_core_exec::client::Unpredicted> {
+        self.browser.unpredicted.as_ref()
+    }
+
     /// Applies a server message using the row-client CRAB envelope.
     pub fn deliver(&mut self, bytes: &[u8]) -> Vec<u8> {
         let result = self.deliver_message(bytes);

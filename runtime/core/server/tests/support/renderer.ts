@@ -48,6 +48,16 @@ function write(bytes: Uint8Array) {
   }
 }
 
+const numbers = new WeakMap<typeof root, number>();
+let numbered = 0;
+
+/** Returns the same number for an element as long as the page keeps it. */
+function numberOf(element: typeof root): number {
+  const known = numbers.get(element) ?? ++numbered;
+  numbers.set(element, known);
+  return known;
+}
+
 /** Keeps DOM order across nested regions and keyed list moves. */
 function elements(parent: typeof root): (typeof root)[] {
   return parent.elements().flatMap((child) => [child, ...elements(child)]);
@@ -99,6 +109,7 @@ function paint(batch: SubmitResult) {
     wait: "wait" in batch ? batch.wait : undefined,
     unreturned: batch.changes.some((change) => change.kind === "Unreturned"),
     elements: elements(root).map((element) => ({
+      number: numberOf(element),
       tag: element.localName,
       text: element.textContent,
       attributes: Object.fromEntries(element.attributes),

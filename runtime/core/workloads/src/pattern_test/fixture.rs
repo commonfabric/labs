@@ -110,6 +110,15 @@ impl<'a> Fixture<'a> {
         Some((self.0.instances[instance].id, view))
     }
 
+    /// The name of an input in the pattern of an instance.
+    pub fn input(&self, instance: usize, id: InputId) -> Option<&str> {
+        let source = self.0.instances[instance].source;
+        let names = source.names[&ScopeName::Export].iter();
+        let mut inputs = names.filter(|(name, _)| name.starts_with("input:"));
+        let (name, _) = inputs.find(|(_, found)| **found == id.0)?;
+        name.rsplit('.').next()
+    }
+
     pub fn step(&mut self, action: &Action) -> Result<()> {
         self.0.step(action)
     }

@@ -35,6 +35,8 @@ pub mod tab_lists;
 pub mod views;
 mod waiting;
 use commonfabric_core_ir::identity::Id;
+#[cfg(not(target_arch = "wasm32"))]
+pub use prediction::Unpredicted;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
@@ -570,6 +572,10 @@ pub struct BrowserCore {
     /// server use it.
     #[cfg(not(target_arch = "wasm32"))]
     pub never_waits: bool,
+    /// Why the last press was not computed here. A program that compares pages
+    /// reports it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub unpredicted: Option<Unpredicted>,
     pending: Vec<Pending>,
     session_local: Vec<SessionOverlay>,
     // Only paints register templates. Changes queued between paints
@@ -2589,6 +2595,31 @@ impl BrowserCore {
                     observed.fields.insert((row.clone(), *field), value);
                 }
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let handler = remote.or(match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            });
+            let inputs = handler.iter().flat_map(|id| {
+                let state = &verified.handlers[id].state;
+                state.values().copied()
+            });
+            let absent: Vec<_> = inputs
+                .filter(|id| !world.inputs.contains_key(id))
+                .collect();
+            self.unpredicted = if projected {
+                Some(Unpredicted::Part)
+            } else if !absent.is_empty() {
+                Some(Unpredicted::Inputs(absent))
+            } else if let Target::Verb(_) = target {
+                Some(Unpredicted::Verb)
+            } else if remote.is_some() || binding.prediction == Prediction::ConfirmedOnly {
+                Some(Unpredicted::Server)
+            } else {
+                capture_declared.then_some(Unpredicted::Rows)
+            };
         }
         let independent_of;
         let mut lists = TabLists::new();
