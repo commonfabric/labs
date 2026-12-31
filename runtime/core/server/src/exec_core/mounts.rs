@@ -1038,6 +1038,7 @@ fn mount(
         &bindings,
         &authority,
     );
+    child.repeated_calls = eval.repeated_calls;
     let sub = BrowserSubscription {
         id: request.id,
         space: request.space.clone(),
@@ -1376,8 +1377,18 @@ fn application(
         let Some(instance) = values.get(&member.instance) else {
             continue;
         };
+        let named = match &*instance.value {
+            Value::Some(named) => named,
+            // The list of an absent instance is absent as well.
+            Value::Undefined => {
+                let instance = instance.clone();
+                values.entry(id).or_insert(instance);
+                continue;
+            }
+            _ => instance,
+        };
         let (Value::Reference(Reference::Handle(handle)), Some(interface)) = (
-            &*instance.value,
+            &*named.value,
             instance_interface(child, child.inputs.get(&member.instance)?),
         ) else {
             return None;
@@ -1391,7 +1402,10 @@ fn application(
         let Some(mut value) = projected_member(context, *handle, interface, export) else {
             continue;
         };
-        let by = labels.observed(&instance.label).ok()?;
+        let mut by = labels.observed(&instance.label).ok()?;
+        if matches!(*instance.value, Value::Some(_)) {
+            labels.depend(&mut by, &named.label).ok()?;
+        }
         value.label = labels
             .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))
             .ok()?;

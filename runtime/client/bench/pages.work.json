@@ -42,39 +42,48 @@
   },
   "topics": {
     "load": {
-      "bytes": 131399,
-      "rows": 118,
+      "bytes": 94977,
+      "rows": 70,
       "syncs": 0,
-      "transactions": 0
+      "transactions": 0,
+      "readSteps": 2269
     },
     "presses": {
       "#1 First topic*": {
         "local": true,
         "bytes": 8564,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 50,
+        "readSteps": 635
       },
       "#2 Second topic*": {
         "local": true,
         "bytes": 8566,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 19,
+        "readSteps": 635
       },
       "Words": {
         "local": true,
         "bytes": 6723,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 19,
+        "readSteps": 635
       },
       "Activity": {
         "local": true,
         "bytes": 6723,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 19,
+        "readSteps": 635
       }
     }
   },

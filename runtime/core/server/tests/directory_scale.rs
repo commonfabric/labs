@@ -1481,6 +1481,7 @@ fn a_space_that_opens_removes_old_answers_from_its_journal() {
         let binding = Binding {
             idempotent: false,
             response_role: None,
+            plan: None,
             response_label: Default::default(),
             instance: [22; 32],
             handler: 9,
