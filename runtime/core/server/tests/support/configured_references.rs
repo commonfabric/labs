@@ -927,15 +927,16 @@ async fn a_branch_shows_the_offers_of_its_chat() {
     let branch = Some(fork_now(&mut room.owner, room.space, n).await);
     let texts = ["one", "two", "Reds", "Blues"];
     assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
-    // An event on a branch cannot send to another instance.
+    // The call reaches the chat on the branch. It already has the Reds'
+    // offer, so it keeps the first name and stores no new reference.
     let n = room.next();
     let new = vec![
         ("name", Argument::Text("three".into())),
         ("other", Argument::Bool(false)),
     ];
     let sent = send_on(&mut room.owner, installer, "install", n, new, branch).await;
-    assert_eq!(sent, Some(ReasonClass::Unsupported(Unsupported::Branch)));
-    assert_eq!(room.page_on(branch, 1, &["three"]).await, [0]);
+    assert_eq!(sent, None);
+    assert_eq!(room.page_on(branch, 1, &["one", "three"]).await, [1, 0]);
     // What happens in the space afterwards does not change the branch.
     room.rename(room.chat.0, "one", "first").await;
     room.remove(blues).await;
