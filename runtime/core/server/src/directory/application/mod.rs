@@ -185,6 +185,7 @@ pub(super) struct Worker {
 
     pub space: RefCell<Option<ExecSpaceCore>>,
     pub(super) pages: RefCell<Arc<cursor::Pages>>,
+    event_rows: RefCell<crate::exec_core::EventRows>,
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
@@ -509,6 +510,7 @@ impl Worker {
 
     pub(super) fn clear_page(&mut self) {
         self.plans.forget_roots();
+        self.event_rows.take();
         self.pages.get_mut().page.lock().expect("index page").take();
         self.changed = None;
     }
@@ -793,6 +795,7 @@ impl Worker {
             next_sweep: None,
             compared: Default::default(),
             space_id: Default::default(),
+            event_rows: Default::default(),
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
@@ -864,6 +867,7 @@ impl Worker {
             next_sweep: None,
             compared: Default::default(),
             space_id: self.space_id,
+            event_rows: Default::default(),
             pages: RefCell::new(core.pages()),
             receipts: Receipts::detached(store, &core)?,
             space: RefCell::new(Some(core)),
@@ -1093,10 +1097,14 @@ thread_local! {
     pub(crate) static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+type EventLabels = std::cell::Cell<Option<Box<LabelStore>>>;
+
 /// Reads the space for one evaluation, including the instances it calls.
 struct Execution<'a> {
     /// A merge has the live space but no tab of the original writer.
     replaying: bool,
+    /// The main writer lends its dictionary to the event's first projection.
+    event_labels: Option<&'a EventLabels>,
     // The projection of the pressed application, for this invocation only.
     applied: Option<Box<std::cell::Cell<Option<windows::Application>>>>,
     // Gesture evidence belongs to the admission even when the handler refuses.
@@ -1375,6 +1383,7 @@ impl Live {
     fn execution(&self) -> Execution<'_> {
         Execution {
             replaying: false,
+            event_labels: None,
             applied: None,
             render_slice: Default::default(),
             used: Default::default(),
@@ -1413,8 +1422,10 @@ impl Live {
         limit: Option<&ReadLimit>,
         wishes: bool,
         began: Option<commonfabric_core_store::events::PrincipalId>,
+        event_labels: Option<&EventLabels>,
     ) -> Option<Projection> {
         let mut execution = self.execution();
+        execution.event_labels = event_labels;
         execution.began = began;
         execution.capture = capture;
         execution.windows = Some(windows);
@@ -1579,7 +1590,16 @@ impl Execution<'_> {
             _ => None,
         };
         let (mut store, head, mut publication) = reader
-            .read(|s| Ok(subscription::PublicationRead::load(s, publication)))
+            .read(|s| {
+                if self.capture.is_none()
+                    && self.creation.is_none()
+                    && let Some(labels) = self.event_labels.and_then(|slot| slot.take())
+                    && labels.current_at(s)
+                {
+                    return Ok(Some((*labels, s.image_positions()?, None)));
+                }
+                Ok(subscription::PublicationRead::load(s, publication))
+            })
             .ok()??;
         let mut rows = vec![];
         let creation = self
@@ -1764,13 +1784,34 @@ impl Execution<'_> {
             }
             let unreadable =
                 || commonfabric_core_store::binding::Error::Format("Unreadable directory row");
+            let mut kept = self.event_labels.map(|_| {
+                let mut kept = self.application.event_rows.borrow_mut();
+                kept.begin(
+                    instance,
+                    installed.hash,
+                    live.core.store().unlogged_row_writes(),
+                    &head,
+                );
+                kept
+            });
             let mut rows = Vec::new();
             for slot in source.slots() {
                 let header = source.row_header(slot).ok_or_else(unreadable)?;
                 if selected::try_wanted(wanted, &header, |id| source.try_field(slot, id))? {
-                    #[cfg(test)]
-                    DECODED.set(DECODED.get() + 1);
-                    rows.push(source.unindexed_row(slot).ok_or_else(unreadable)?);
+                    let load = || {
+                        #[cfg(test)]
+                        DECODED.set(DECODED.get() + 1);
+                        source.unindexed_row(slot)
+                    };
+                    let row = match &mut kept {
+                        Some(kept) => kept.read(key, &header, load),
+                        None => load(),
+                    }
+                    .ok_or_else(unreadable)?;
+                    if cursor::check_loads() {
+                        assert_eq!(source.unindexed_row(slot).as_ref(), Some(&row));
+                    }
+                    rows.push(row);
                 }
             }
             Ok(rows)
