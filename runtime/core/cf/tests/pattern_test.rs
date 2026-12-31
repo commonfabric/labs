@@ -1193,18 +1193,18 @@ export const fill = test("a fill sends both events", (t) => {
     }
 }
 
-/// LABEL-103. A page can name the handler that may write its title and have parts with
-/// handlers of their own.
+/// LABEL-103. The part reads the saved title and writes its own title.
+/// Only the page's save handler writes the saved title.
 #[test]
 fn a_page_with_a_named_writer_has_parts_with_handlers_of_their_own() {
     let dir = scenario(
         r#"
-        import {handler,pattern,UI,type Default,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
-        type Both = {title:string;n:number};
+        import {handler,pattern,UI,type Default,type PatternState,type PerSession,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        type Both = {saved:string;title:PerSession<Default<string,"">>;n:number};
         const add = handler<{},{n:number}>((_,s)=>{s.n = s.n + 1;});
-        const write = handler<{},{title:string}>((_,s)=>{s.title = "part";});
+        const write = handler<{},Pick<Both,"title">>((_,s)=>{s.title = "part";});
         const Shows = pattern((s:PatternState<Both>)=>({
-            [UI]:<section><cf-button onClick={add(s)}>Add here</cf-button><cf-button onClick={write(s)}>Write here</cf-button>{s.title}</section>
+            [UI]:<section><cf-button onClick={add(s)}>Add here</cf-button><cf-button onClick={write(s)}>Write here</cf-button>{s.saved}{s.title}</section>
         }));
         const Counts = pattern((s:PatternState<{n:number}>)=>({
             [UI]:<section><cf-button onClick={add(s)}>Add there</cf-button></section>
@@ -1213,7 +1213,7 @@ fn a_page_with_a_named_writer_has_parts_with_handlers_of_their_own() {
         const save = handler<{},Pick<State,"title">>((_,s)=>{s.title = "saved";});
         export default pattern((s:PatternState<State>)=>({
             title:s.title, n:s.n,
-            [UI]:<div><cf-button onClick={save(s)}>Save</cf-button><Shows title={s.title} n={s.n}/><Counts n={s.n}/></div>
+            [UI]:<div><cf-button onClick={save(s)}>Save</cf-button><Shows saved={s.title} n={s.n}/><Counts n={s.n}/></div>
         }));
         "#,
         r#"

@@ -72,7 +72,7 @@ const codec = startWithWorker(() => {
   return editorCodec(browserCoreCodec, first.sub.instance, config.localEditors);
 });
 let submission: PromiseWithResolvers<void> | undefined;
-const actions: string[] = [];
+const gestures = new Set<{ waiting: boolean }>();
 let toolbar: ReturnType<typeof mountHistory> | undefined;
 let subscription = first.sub.subId;
 const unsaved = new Map<HTMLElement, HTMLElement>();
@@ -117,7 +117,7 @@ function show(id?: bigint) {
   return baseline.promise;
 }
 
-/** Captures labels before focus changes, including gestures queued behind a delivery. */
+/** Stops accepting gestures while the page waits to reload. */
 class BrowserHost extends RowClientHost {
   override submit(
     gesture: RenderEvent,
@@ -125,33 +125,17 @@ class BrowserHost extends RowClientHost {
     current?: () => boolean,
   ) {
     if (root.inert) return;
-    const element = document.activeElement;
-    actions.push(
-      element?.getAttribute("aria-label")?.trim() ||
-        element?.closest("button,cf-button")?.textContent?.trim() ||
-        gesture.eventType + " " + gesture.bindingIndex,
-    );
-    submission ??= Promise.withResolvers<void>();
-    super.submit(
-      gesture,
-      evidence,
-      current && (() => {
-        const shown = current();
-        // The host drops this gesture, so the worker gives no answer to it.
-        if (!shown) finishGesture();
-        return shown;
-      }),
-    );
+    super.submit(gesture, evidence, current);
   }
 }
 
-/** The host processes submissions in order, even across asynchronous worker calls. */
-function finishGesture() {
-  actions.shift();
-  if (!actions.length) {
-    submission?.resolve();
-    submission = undefined;
+/** An update waits for worker replies. The closing server sends no more answers. */
+function checkSubmitted() {
+  if (gestures.size && !(root.inert && [...gestures].every((g) => g.waiting))) {
+    return;
   }
+  submission?.resolve();
+  submission = undefined;
 }
 
 let retry: ReturnType<typeof setTimeout> | undefined;
@@ -199,34 +183,35 @@ export const host = createHost({
   },
   // A relay reset replaces the signing session while the browser socket stays open.
   recoverSaves: () => socket?.readyState === WebSocket.OPEN,
+  onGesture(gesture) {
+    const element = document.activeElement;
+    const label = element?.getAttribute("aria-label")?.trim() ||
+      element?.closest("button,cf-button")?.textContent?.trim() ||
+      gesture.eventType + " " + gesture.bindingIndex;
+    const press = { waiting: false };
+    gestures.add(press);
+    submission ??= Promise.withResolvers<void>();
+    return {
+      waiting(held) {
+        press.waiting = held;
+        checkSubmitted();
+      },
+      finish(result) {
+        if (result?.event) {
+          events.track(result.event, label, undefined, result.independentOf);
+        }
+        gestures.delete(press);
+        checkSubmitted();
+      },
+    };
+  },
   codec: {
     ...codec,
-    encodeGesture(gesture, behind) {
-      try {
-        return codec.encodeGesture(gesture, behind);
-      } catch (error) {
-        finishGesture();
-        throw error;
-      }
-    },
     decodeSubmit(bytes) {
       const decoded = codec.decodeSubmit(bytes);
-      const result = decoded.event && branch !== undefined
+      return decoded.event && branch !== undefined
         ? { ...decoded, event: { ...decoded.event, branch } }
         : decoded;
-      if (result.event) {
-        if (result.subId !== subscription) {
-          throw new Error("Retired event binding");
-        }
-        events.track(
-          result.event,
-          actions[0],
-          undefined,
-          result.independentOf,
-        );
-      }
-      finishGesture();
-      return result;
     },
   },
   onTextEdit(event) {
@@ -362,6 +347,7 @@ export const host = createHost({
         !(end.kind === "closing" && end.reason === "features")
       ) return;
       root.inert = true;
+      checkSubmitted();
       clearTimeout(retry);
       // A submitted gesture may still be in the worker when closing arrives.
       if (submission) await submission.promise;

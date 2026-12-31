@@ -459,6 +459,36 @@ export default pattern((s: PatternState<State>) => ({{ items: s.items.length, ad
     }
 }
 
+/// The label of a replaced value is known only at run time, and it counts only
+/// where the value can belong to somebody else.
+#[test]
+fn a_public_write_depends_on_a_replaced_value_of_another_person_only() {
+    use flow::Decision::{Allowed, DecidedAtRunTime};
+
+    for (mine, decision) in [
+        ("Private<Default<string, \"\">>", DecidedAtRunTime),
+        ("PerUser<Private<Default<string, \"\">>>", Allowed),
+        ("MaxConfidentiality<Default<string, \"\">, Me>", Allowed),
+    ] {
+        let source = format!(
+            r#"
+import {{handler,pattern,type Confidential,type CurrentPrincipal,type Default,type MaxConfidentiality,type PatternState,type PerUser}} from '@commonfabric/pattern-language';
+type Me=readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}];
+type Private<T>=Confidential<T,Me>;
+interface State {{ title: Default<string, "">; mine: {mine} }}
+const save=handler<void, State>((_, s) => {{ s.title = "a"; s.mine = "b"; }});
+export default pattern((s: PatternState<State>) => ({{ save: save(s) }}));"#
+        );
+        let (compiled, _) = accepted(&request(&source));
+        let title = compiled
+            .flows
+            .iter()
+            .find(|flow| flow.sink == "write to title")
+            .unwrap();
+        assert_eq!(title.decision, decision, "{mine}");
+    }
+}
+
 #[test]
 fn a_private_text_is_shown_only_by_the_control_that_edits_it() {
     let source = |fields: &str, body: &str, view: &str| {
@@ -2857,6 +2887,76 @@ export const App=pattern((s:PatternState<Counter>)=>({[UI]:<Button count={s.coun
         Binding::Input {
             input: InputId(app.updated_lock.exports.active["state:entry#App.count"])
         }
+    );
+}
+
+/// The page alone may write its title. Its child reads the title in the view and
+/// in a handler, and writes it only through a verb of the page.
+#[test]
+fn a_child_reads_a_field_that_only_its_page_writes() {
+    let source = |policy: &str, body: &str| {
+        request(
+            &r#"
+import {UI,pattern,handler,type Default,type PatternState,type PerSession,type Verb,type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+interface Row {name:WriteAuthorizedBy<string,typeof add>}
+interface Plain {name:string}
+interface State {title:POLICY; rows:Default<Row[],[]>; list:WriteAuthorizedBy<Default<Plain[],[]>,typeof add>}
+const add=handler<void,State>((_,s)=>{s.title="Pear";s.rows.push({name:"Pear"});s.list.push({name:"Pear"});});
+interface Part {text:string; rows:Row[]; list:Plain[]; save:Verb<void>; presses:PerSession<Default<number,0>>}
+const use=handler<void,Part>((_,s)=>{BODY});
+const Memo=pattern((s:PatternState<Part>)=>({
+    [UI]:<button onClick={use(s)}>{s.text} {s.rows.length} {s.list.length} {s.presses}</button>
+}));
+export const App=pattern((s:PatternState<State>)=>({
+    add:add(s), [UI]:<div><Memo text={s.title} rows={s.rows} list={s.list} save={add(s)}/></div>
+}));
+"#
+            .replace("POLICY", policy)
+            .replace("BODY", body),
+        )
+    };
+    let one = r#"WriteAuthorizedBy<Default<string,"">,typeof add>"#;
+    let several = r#"WriteAuthorizedBy<Default<string,"">,readonly [typeof add]>"#;
+    for policy in [one, several] {
+        linked(&source(policy, r#"if(s.text==="Pear") s.presses+=1;"#));
+        linked(&source(policy, r#"if(s.text==="") s.save();"#));
+        // The list says who adds and removes its rows, and not who changes a field.
+        linked(&source(
+            policy,
+            r#"for(const row of s.list) row.name="Plum";"#,
+        ));
+        for (body, field) in [
+            (r#"s.text="Plum";"#, "text"),
+            (r#"for(const row of s.rows) row.name="Plum";"#, "name"),
+            (r#"s.list.push({name:"Plum"});"#, "list"),
+        ] {
+            let request = source(policy, body);
+            let message = format!("`use` may not write `{field}`. Only `add` may write");
+            refused_with(&request, &message, body);
+        }
+    }
+}
+
+#[test]
+fn a_child_writes_only_the_title_that_the_page_allows() {
+    let page = |field: &str| {
+        request(&r#"
+import {handler,pattern,UI,type Default,type PatternState,type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+type State = {title:WriteAuthorizedBy<Default<string,"">,typeof save>;draft:Default<string,"">};
+const save = handler<void,State>((_,s)=>{s.title=s.draft;});
+type Part = {title:string};
+const write = handler<void,Part>((_,s)=>{s.title="part";});
+const Editor = pattern((s:PatternState<Part>)=>({[UI]:<button onClick={write(s)}>Write</button>}));
+export const Page = pattern((s:PatternState<State>)=>({
+    save:save(s), [UI]:<Editor title={s.FIELD}/>
+}));
+"#.replace("FIELD", field))
+    };
+    linked(&page("draft"));
+    refused_with(
+        &page("title"),
+        "`write` may not write `title`. Only `save` may write",
+        "the saved title",
     );
 }
 

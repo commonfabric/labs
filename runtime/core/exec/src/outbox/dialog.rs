@@ -454,6 +454,7 @@ fn decode(
     if fields.len() == 1
         && let Some(written) = object(&text)
         && let Some(inner) = field(&written, "text")
+        && (written.len() == 1 || written.len() == 2 && field(&written, "calls").is_some())
     {
         text = string(inner)?;
         fields = written;

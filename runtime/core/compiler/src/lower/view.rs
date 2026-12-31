@@ -3361,6 +3361,7 @@ impl<'a> Lower<'a, '_> {
             site.instruction -= if mapped { 1 } else { 2 };
             self.sinks.push(Sink {
                 write: false,
+                observes_replaced: false,
                 direct: None,
                 destination: Trace::new(),
                 site,
@@ -3370,6 +3371,7 @@ impl<'a> Lower<'a, '_> {
                 branch: f.branch.clone(),
                 earlier: f.earlier.clone(),
                 ceiling,
+                writers: None,
                 dynamic,
             });
             let mut bound = vec![];

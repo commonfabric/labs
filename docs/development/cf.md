@@ -847,11 +847,15 @@ can be sent back unchanged. The Rust client returns such text as
   - `call` takes an `address`, an `args` record and an explicit hex event
     ID in `event`. A request requiring interactive consent is declined.
   - `create` takes optional `home` and `root`, `save` takes a `space`, an
-    `entry`, `modules` by path, and optional `lock`, `revision` and
-    `update_lock`, `set_root` takes a `space` and an `instance`, and `redeem`
+    `entry`, `modules` by path, and optional `lock`, `revision`, `update_lock`
+    and `edits`, `set_root` takes a `space` and an `instance`, and `redeem`
     takes an `address`, an `invitation` and an optional `secret`. Each takes an
     `event`. A save without a `revision` requires a new lineage. With
-    `"check":true` nothing is installed, and no `event` is needed.
+    `"check":true` nothing is installed, and no `event` is needed. `edits`
+    renames or gives up names of the lock, as `--rename` and `--retire` do, and
+    needs `"update_lock":true`:
+    `[{"section":"SECTION","name":"OLD","rename_to":"NEW"}]`, with `null` as the
+    new name to give up the old one.
   - `outcome` takes the same `event` to look up a journaled result, and `replay`
     sends the journaled request again. `probe` looks up a result without
     recording it here. `pending` lists the events with no recorded result, and
@@ -867,6 +871,14 @@ can be sent back unchanged. The Rust client returns such text as
     meanwhile. Within one session, a second request that would send it is refused.
   - `bundle` takes an `entry` path and an optional `root`, and returns the
     `entry` and `modules` for `save`. It does not contact the server.
+  - `next_lock` takes an `entry`, `modules`, a `lock` and optional `edits`, and
+    returns the `lock` that a `save` with `update_lock` would give. The session
+    compiles the source itself and does not contact the server. Compare the two
+    locks to find the stored data that the save would delete. A lock from an
+    earlier compiler can number requests, children and other sites by their
+    order, as in `/request/0`. The server names those from the installed source
+    before it compiles a save. `next_lock` does not have that source and refuses
+    such a lock with the status `usage`, although the save can succeed.
   - A line with `"failed":true` reports that the request produced no result. For
     a write, `journaled` says whether the server may have received it. When it is
     `true`, look up the `event` with `outcome` before you retry. When it is

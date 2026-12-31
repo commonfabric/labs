@@ -587,10 +587,16 @@ impl Pending {
         }
         // Filter both runs even on the first replay after a new local edit.
         run.changes
-            .retain(|edit| !self.superseded(edit, replay.local));
-        if self.shifted(&run, replay.local) {
+            .retain(|edit| !self.superseded(edit, replay.local, replay.through));
+        if self.shifted(&run, replay.local, replay.through) {
             failed.insert(self.id.clone());
             return Some(Replayed::Shifted(run));
+        }
+        // A later entry can already have made an event. Its stored changes
+        // still count for prediction, but the press preceded its tab edits.
+        if self.ordinal > replay.through {
+            run.changes
+                .retain(|edit| !edit.is_session(replay.plan.executable()));
         }
         if let Some(changes) = &mut revisions {
             for entry in &run.changes {
@@ -697,22 +703,25 @@ fn creations<'a>(
 }
 
 impl Pending {
-    fn superseded(&self, edit: &Staged, local: &[SessionOverlay]) -> bool {
+    fn superseded(&self, edit: &Staged, local: &[SessionOverlay], through: u64) -> bool {
         local.iter().any(|state| {
-            state.ordinal > self.ordinal && state.reaches(self) && state.replaces(edit)
+            state.ordinal > self.ordinal
+                && state.ordinal <= through
+                && state.reaches(self)
+                && state.replaces(edit)
         })
     }
 
     /// Replaying a loop reuses its provisional ordinals. A different set
     /// of creations must never take over the elements of the previous run.
-    fn shifted(&self, run: &crate::runtime::Run, local: &[SessionOverlay]) -> bool {
+    fn shifted(&self, run: &crate::runtime::Run, local: &[SessionOverlay], through: u64) -> bool {
         if !self.allocations.values().any(|made| made.place.is_none()) {
             return false;
         }
         let before = creations(
             self.edits
                 .iter()
-                .filter(|edit| !self.superseded(edit, local)),
+                .filter(|edit| !self.superseded(edit, local, through)),
         );
         let after = creations(&run.changes);
         before.len() != after.len()
@@ -789,7 +798,7 @@ pub(super) fn visible_edits(
         for edit in current {
             let presence = matches!(&edit.change, RowChange::Set(key, field, _)
                 if plan.relations[&key.relation].fields[field].storage == StorageClass::Presence);
-            if !(event.predict || presence) || event.superseded(edit, local) {
+            if !(event.predict || presence) || event.superseded(edit, local, u64::MAX) {
                 continue;
             }
             let mut edit = edit.clone();

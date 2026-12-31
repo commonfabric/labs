@@ -53,7 +53,7 @@ you replace a table, rename `generatedShape` so that the new timings are not
 compared with timings of the earlier shape. A snapshot may give each reply a
 `sentAt` number. Replies are then submitted in that order, which decides what
 heads the Activity list. `--topics-sizes 4800` generates a board of about the
-team board's size.
+team board's size, and `--generated-only` leaves out the snapshot board.
 
 Run a local demo client and wire smoke test with
 `deno task bench-row-demos --suite topics --quick --no-record`. For a

@@ -74,7 +74,9 @@ impl Machine<'_, '_, '_> {
             None if self.environment.in_scope(key) => {
                 stored().or_else(|| self.overlay.fetched.get(key))
             }
-            None => None,
+            // A partial world omits the partition of a sought row. The
+            // seek checked its partition before admitting it to this run.
+            None => self.overlay.fetched.get(key),
         }
     }
 
@@ -1362,10 +1364,13 @@ impl Machine<'_, '_, '_> {
             }
         }
         let attempted = self.operation_label()?;
-        // Prior field labels bound the observation of atomic admission.
         let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
+                && self
+                    .lent(key.relation)
+                    .map_or(self.plan, Lent::plan)
+                    .observes_replaced(key.relation, *field)
                 && let Some(previous) = previous_field_label(self.snapshot, key, *field)
                     .cloned()
                     .or_else(|| {
@@ -1548,6 +1553,19 @@ impl Machine<'_, '_, '_> {
         let lent = self.lent(relation);
         let plan = lent.map_or(self.plan, Lent::plan);
         let world = lent.map_or(self.environment.world, Lent::rules);
+        // A personal field's declaration protects the stored value and the
+        // receipt. It says nothing about the event's other writes.
+        if let Some(field) = field
+            && !plan.shared_place(relation, Some(field))
+        {
+            let declared = world
+                .field_labels
+                .get(&(relation, field))
+                .ok_or_else(Failure::policy_unavailable)?;
+            self.observe(declared)?;
+            *label = self.labels.declare(label, declared)?;
+            return Ok(());
+        }
         let mut bind_collection = true;
         if let Some(row) = row
             && let Some(collection) = plan.stored_readers(relation, None).next()

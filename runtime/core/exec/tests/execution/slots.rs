@@ -535,7 +535,10 @@ fn once_and_per_row_applications_bind_the_site_and_current_owner() {
         .iter()
         .filter_map(|command| match command {
             Command::MountSlot {
-                key: ChildKey::Application { owner, .. },
+                key:
+                    ChildKey::Application {
+                        owner, named: true, ..
+                    },
                 ..
             } => Some(*owner),
             _ => None,
@@ -701,7 +704,9 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
             Command::MountSlot {
                 key:
                     ChildKey::Application {
-                        owner: Some(owner), ..
+                        owner: Some(owner),
+                        named: false,
+                        ..
                     },
                 plan,
                 ..

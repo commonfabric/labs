@@ -477,9 +477,9 @@ communicate.
   instance does not depend on that session (VIEW-90). An event that has the
   principal of the person, as that of an `agent` call has, has the limits of the
   same session, also after that session has ended, until an `acts-for` link of
-  it has expired or was revoked (IDENT-20). If the session had all of the
-  person's access and has ended, such an event does not run yet where its rule
-  reads the exports of another instance. A session that has all of the person's
+  it has expired or was revoked (IDENT-20). The server can load the
+  exports of another instance for such an event even after the person's tab
+  closes (VIEW-90). A session that has all of the person's
   access adds no limit to a call. The call then depends on the person's access
   when it runs, and not on that session or its key.
 
