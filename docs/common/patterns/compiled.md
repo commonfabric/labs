@@ -384,9 +384,11 @@ together. If the event is refused, none of them exist.
 An event can create several instances, also in a loop. It must be an event that
 someone sends: from a control on the page, or by calling the verb. When `once`
 or the response to a web request runs the handler, the event is refused with
-`unsupported`, and none of its changes are saved. The same happens if the
-handler calls an instance that it has just created, because the instance exists
-only when the event is saved. If a handler creates instances through a
+`unsupported`, and none of its changes are saved.
+
+A handler can call a verb on the instance it just created. The verb sees the
+new instance's inputs and first rows. If the call fails, the event saves
+nothing, including the new instance. If a handler creates instances through a
 `PatternRef` in several places, give the constant in each place its own name.
 
 When you save a new version of a pattern, the instances that it has created take
@@ -541,6 +543,12 @@ may be optional or allow `null`, and the list of the parent may not be a `Wish`.
 If the patterns are in two files, export the `interface` from one and import it
 in the other.
 
+A child can read a field that only a handler of its page may write, such as
+a title of type `WriteAuthorizedBy<string, typeof rename>`. To change it,
+the child takes a verb that the page binds to `rename`. Its view can call
+the verb with `onClick={() => s.rename({ text: "Pear" })}`. The compiler
+reports a direct assignment by a handler of the child at the write.
+
 A child can also take an object that the view writes, as in
 `<Pair both={{ title: s.title, price: "x" }} />`. Declare its type as a `type`.
 An input whose type is an `interface`, as in `item: Item`, refers to a stored
@@ -602,7 +610,7 @@ A new instance starts with public data only:
   their own rows in it, or when it is a list of statements. The same holds when
   one of its columns has a policy, a scope, a reference, a file or collaborative
   text. Leave the collection out, and add the rows through a verb of the new
-  instance in a later event.
+  instance in the same event or a later one.
 - The list for `UserRole<"owner">` can be empty. If the role is the only way
   to read a value, nobody can read it, even the person who made the instance.
   Another alternative in the same `AnyOf` can still grant access.
