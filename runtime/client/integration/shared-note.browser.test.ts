@@ -32,7 +32,7 @@ import {
   type TextEdit,
   textHandler,
 } from "../src/protocol/mod.ts";
-import { chrome, root, unitOnly, withShell } from "./browser.ts";
+import { checkAuthor, chrome, root, unitOnly, withShell } from "./browser.ts";
 
 import { receive } from "./directory.ts";
 
@@ -425,7 +425,13 @@ describe("shared-note", { ignore: unitOnly }, () => {
         const thread = viewer.page.locator("article");
         await thread.getByText(comment, exact).waitFor();
         expect(await thread.locator("blockquote").innerText()).toBe(quote);
-        await thread.getByText("Alice", exact).waitFor();
+        await checkAuthor(
+          thread,
+          "Comment posted by",
+          "Alice",
+          alice,
+          viewer,
+        );
         expect(await viewer.button("Delete").count()).toBe(
           viewer === alice ? 1 : 0,
         );
@@ -444,7 +450,7 @@ describe("shared-note", { ignore: unitOnly }, () => {
       async function checkReply(viewer: Viewer) {
         const thread = viewer.page.locator("article");
         await thread.getByText(reply, exact).waitFor();
-        await thread.getByText("Bob", exact).waitFor();
+        await checkAuthor(thread, "Reply posted by", "Bob", bob, viewer);
       }
 
       for (const viewer of viewers) await checkReply(viewer);

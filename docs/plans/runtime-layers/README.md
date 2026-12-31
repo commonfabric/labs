@@ -65,7 +65,7 @@ These give people the most:
 | 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 12.1 |
 | 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 12.1; specs#157, specs#158 |
-| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.1, 3.4, 4.2 |
+| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.1, 3.4 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.1, 3.2, 8.2, 10.2 |
 | 10.3 | "Invite" and "Remove" are one press, in any pattern | labs#11033, 3.1, 5.4a, 10.2 |
 | 11.4 | One incomplete entry no longer hides the chat | nothing |
@@ -119,7 +119,6 @@ only a part of the change needs it.
 | 2.2 | Data of a space carries the clause | 2.1, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 2.5b | A replaced value does not limit the other writes |  | A | A handler that writes a private `Text` again and a shared field stays refused |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
-| 4.2 | Values of other instances keep their author |  | specs#50 (in part) |  |
 | 4.7 | One's own words can be edited |  |  |  |
 | 8.2 | Pages for every session | 8.1, 11.3 |  | Its first part alone first: a server with the second part needs the `cf` and the harness of the first |
 | 10.2 | One check for an act | 3.1 | B | An agent cannot invite until 8.9, as today. It can leave a space. Pages reload |
@@ -160,7 +159,7 @@ One after the other, because they edit the same file: `event.rs`: 5.4a,
 | --- | --- | --- | --- | --- |
 | 2.4 | Values leave with the clause | 2.3a | A | Open pages reload. Until 3.6, a copy of a private note that a call made closes when its person leaves the space that it came from. Until 3.8, a stored value that a handler passes to another space reads "Not shown to you" there for whoever is not in both |
 | 2.5 | A write keeps the label of its value | 2.3a, 2.5b, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
-| 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 4.2, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
+| 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | 5.4a, branch `claude/child-session-state-66b773` |  | A tab open before reloads |
 | 5.6 | Cost of the directory's path | 5.4a |  |  |
 | 9.2 | Several calls, calls with writes | 5.4a; signed acts: 10.2 |  | Deliver waiting rows before 9.3b |
@@ -216,7 +215,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 11.10 | Publishing and following, and a release beside an invitation | 11.9, 10.2 | D, B |  |
 | 10.4 | The sidebar shows Home | 10.3, 9.2, 12.1, 12.3 | B | Deploy it when no Home records an unfinished join or leave |
 | 15.6 | The repeated check becomes a test | 1.5, measurement |  | Afterwards the server no longer catches a mistake in choosing rows |
-| 4.4, 4.5 | One read; close the old way | 4.2, 4.3 | specs#50 | No refusal and no leak depends on them |
+| 4.4, 4.5 | One read; close the old way | 4.3 | specs#50 | No refusal and no leak depends on them |
 
 ### Step 7: other servers, and what follows the rest
 
@@ -295,9 +294,7 @@ The plans rely on these, and nobody has verified them:
    stop receiving. Afterwards they receive from everybody.
 8. 3.5: provenance adds about 40 bytes for each clause of each argument. It has
    to stay below the limit of an event.
-9. 4.2: `same_visibility` and other comparisons of whole labels fail when one
-   side gains an author.
-10. 12.6: how the other server checks an event that is passed on. Its signatures
-    are bound to the session with the page's server (`session_anchor`, CONN-26),
-    and a `micro` frame has a hash with a key that only the page and that server
-    share (`micro_mac_key`).
+9. 12.6: how the other server checks an event that is passed on. Its signatures
+   are bound to the session with the page's server (`session_anchor`, CONN-26),
+   and a `micro` frame has a hash with a key that only the page and that server
+   share (`micro_mac_key`).

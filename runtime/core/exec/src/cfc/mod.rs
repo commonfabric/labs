@@ -48,7 +48,9 @@ impl Access {
 
 use crate::runtime::{Run, RunFault};
 use commonfabric_core_ir::plan::{ContextValue, ParameterSource, Text};
-use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, Observed, TimedLabel};
+use commonfabric_core_kernel::{
+    Clearance, KernelFault, LabelDictionary, LedBy, Observed, TimedLabel,
+};
 
 use crate::{Datum, Refusal, RowKey, Value, World};
 
@@ -392,8 +394,9 @@ pub(crate) fn observe(
     if observation == &labels.public() {
         return Ok(value.clone());
     }
+    let by = labels.observed(observation).map_err(|_| Refusal::Refused)?;
     labels
-        .observe(value, observation)
+        .passed_on(&[value], LedBy::Data(&by))
         .map_err(|_| Refusal::Refused)
 }
 
@@ -407,7 +410,7 @@ pub(crate) fn declare(
         return Ok(value.clone());
     }
     labels
-        .declare(value, declared)
+        .passed_on(&[value], LedBy::Declared(declared))
         .map_err(|_| Refusal::Refused)
 }
 
