@@ -1,0 +1,686 @@
+# Keep the rows in the browser, in one SQLite store
+
+The browser gets one store for the rows that it was sent. The store is SQLite
+with the tables of the server, first in memory and then also on disk. Views and
+presses read it with the evaluator that the server uses. A page then shows the
+result of a press at once wherever its rows are there, opens from the saved rows
+after a reload, and goes on without a connection.
+
+[Client replica](../specs/compiled-row-runtime/30-client-replica.md) (module 30)
+specifies the store. This plan says in which order it is built, what each change
+touches, and how we know that it works. It includes step 5, "Long lists", of
+[Show a change before the server answers](show-changes-at-once.md).
+
+The changes are numbered R1.1, R1.2 and so on. A number without the R is a
+change of the [runtime layers plans](runtime-layers/README.md).
+
+## What a person sees
+
+| After | What changes for a person |
+| --- | --- |
+| R2 | More buttons show their result at once, also on pages with links, titles, pictures and values from other spaces. Going back to a page that was open a moment ago shows it at once |
+| R3 | Nothing new by itself. Pages with several lists and embedded patterns use less data, and two views of the same rows always agree |
+| R4 | After a reload or a restart of the browser, a page that was open before appears at once, with its drafts and with presses that have no answer yet |
+| R5 | A press that changes another instance shows its result at once in both |
+| R6 | The same for long lists, such as Topics and chats. Scrolling a little does not wait |
+| R7 | Choices, filters and lists of one tab work in every handler and view, as other data does |
+| R8 | A new card, topic or chat opens at once, and the person can type in it before the server has answered |
+| R9 | The app opens without a connection, shows what it has, and sends the queued actions later |
+
+## Where the work stands
+
+A press waits for the server mostly because the page as a whole is sent as
+finished views. Counted at `e57a777f90`: 146 entries of `patterns/` draw a page,
+and the pages have 1,051 controls. 68 of these pages are finished on the server,
+with 886 controls. 120 of the 255 views on those 68 pages need nothing but rows.
+
+1,000 of the 1,051 controls change something that a view of their page reads. The
+table says for how many of them the browser could show everything that changes.
+Each line includes the ones above it. It assumes that the person may read the
+rows and that the lists are short.
+
+| The browser can also compute | Controls, of 1,000 |
+| --- | ---: |
+| What it computes today, on pages that are not finished on the server | 178 |
+| Views with links, titles and images | 253 |
+| Views that read looked-up values or other instances | 607 |
+| Pages with embedded patterns | 823 |
+
+What exists and what this plan replaces:
+
+| Part | Today | After this plan |
+| --- | --- | --- |
+| Confirmed rows in the browser | A copy for each subscription, in maps (`Snapshot` in `exec/src/client/mod.rs`) | One row in one table, used by all subscriptions |
+| Which lists the browser has whole | Decided for the page: one view with a link turns it off for all (`Holds::new` in `server/src/exec_core/holds.rs`) | A record for each list or part of a list |
+| Rows for predicted presses | Two mechanisms: held lists, and the rows of `prediction_rows` in `demand.rs` | One: the rows in the store |
+| Values of one tab | Their own overlay, messages, limits and recovery (CLIENT-53, 54 and 142 to 144) | Rows in the same tables, with the tab as their partition |
+| Rows after a reload | None | Read from disk |
+| Events after a reload | The shell keeps none. Only the demo page saves text edits and sends them again, and it does not show them (`PendingEventsStore`) | Sent again and shown at once |
+
+Paths under `exec/`, `server/`, `store/`, `abi/`, `wasm/` and `workloads/` are in
+`runtime/core/`. Paths under `client/` and `shell/` are in `runtime/`.
+
+## Rulings that this plan follows
+
+The owner ruled on these on December 31, 2026. The
+[proposed specification](https://github.com/commonfabric/specs/pull/143) states
+them in §8.17.7 and §8.17.8.
+
+1. **A client keeps what it was sent** until the label of a row expires, the
+   client learns that access ended, the person signs out, or the delegation of
+   the device ends. The server does not confirm the rows again, and a policy does
+   not ask whether a client may keep them. Data that needs a stricter rule stays
+   on the server or gets an earlier expiry.
+2. **The browser copy needs no encryption** of its own.
+3. **Unsent actions stay** when access ends, and go when the person signs out.
+4. **The browser may compute a view from a looked-up value** that the server sent
+   it. The server does the lookup. The person needs the authority to read the
+   value itself. The value carries its own labels and those of the reference and
+   of the inputs that chose it. The browser never does the lookup again.
+
+Two earlier decisions of the owner also apply. In a long list some rows may show
+a result at once while others wait
+([Decisions](show-changes-at-once.md#decisions)). The size limit of the browser
+module may rise for SQLite.
+
+## Design
+
+### The rule for a missing row
+
+The browser accepts every request that the server accepts. The evaluator is the
+same one, with the same operators. There is one reason to wait, which is that an
+input is not in the store. A shape of a view or a handler is never a reason.
+
+So every read of the evaluator has one of two results: the rows, or the name of
+the part of a list that is missing. A view with a missing input keeps what the
+server last sent for it. A handler with a missing input is not predicted, and its
+event is sent (CLIENT-50).
+
+Work that needs the server stays there: a lookup in another space, a search, a
+model call, a random number, the clock of the server and a reviewed control. Its
+result is one more input (ruling 4).
+
+### Tables
+
+One database for each pair of a reader and a deployment (REPLICA-1), with these
+tables:
+
+| Table | Content |
+| --- | --- |
+| One table for each relation of a pattern in a space | The rows, with the columns and indexes that `store/src/schema/plan.rs` creates on the server. The table name includes a local number for the space, because two spaces can run different versions of a pattern |
+| `ranges` | What is complete: space, owner, partition, relation, index, the equal values of the index, first and last key, and the position up to which the rows are current. A whole list is a range without ends |
+| `range_rows` | Which rows a range accounts for. A row goes when the last range that has it goes |
+| `outputs` | Views that the server finished, with their rows in order |
+| `lookups` | Looked-up values, with their labels and the position of their inputs |
+| `labels`, `plans`, `meta` | As REPLICA-4 says |
+| `events` | Events without an answer (from R4) |
+
+`ranges` and `range_rows` take the place of `holds` and `held_by` in REPLICA-4,
+`outputs` that of `held_output`, and rows with a tab partition that of
+`session_rows`. R3.2 changes REPLICA-4 with the code. A _hold_ stays what a
+subscription asks for. A _range_ is what the browser has. Several holds can use
+one range.
+
+The scope of a row is in the columns `part` and `owner`, as on the server. A row
+of the space has partition 0 and the instance as its owner. A row of a person has
+the person's partition. A row of a tab gets a partition for tabs, with an owner
+made from the tab and the instance.
+
+### Presses that wait for an answer
+
+The rows on the page are the confirmed rows with the writes of the waiting
+presses. The store in memory holds exactly this state:
+
+1. The confirmed rows are committed.
+2. The writes of the waiting presses are in one open savepoint above them.
+3. When a frame arrives, the core rolls the savepoint back, applies the frame,
+   commits, opens a new savepoint, and runs the presses that still wait again
+   (CLIENT-45).
+
+Every view and every handler then reads one set of tables with the ordinary
+indexes. No code merges an overlay into a window, a count or a seek.
+
+A view inside a trusted surface shows confirmed rows only (CLIENT-51). The core
+computes these views after the frame is committed and before it opens the new
+savepoint. It keeps the result until the next frame.
+
+The database on disk gets only confirmed rows (REPLICA-7).
+
+### Two databases
+
+| | In memory | On disk |
+| --- | --- | --- |
+| Where | In the worker of each tab, beside the core | In a second worker. One tab at a time has it, decided by a browser lock (REPLICA-49) |
+| Content | The rows of the open pages and the waiting presses | All ranges within the budget, and the events |
+| Used for | Every view and every press | Opening a page, and starting the app |
+| Waits | None | Nothing on the page waits for a write (REPLICA-51). Only the sending of an event waits until it is saved |
+
+The second worker keeps a slow write away from the core, because the file
+interface that SQLite needs is synchronous. Both workers load the same compiled
+module.
+
+For each applied message the core makes a _batch_ of the rows, ranges and labels
+that changed. A batch states labels by their content and not by the number that
+the session gave them, so another tab can apply it, and applying it twice does no
+harm.
+
+### Decoded rows
+
+A row in SQLite is encoded. The evaluator reads decoded rows. The server has the
+same problem and keeps small relations decoded in memory while it seeks in SQLite
+for large ones (`Source` in `exec/src/eval/indexed.rs`). The browser does the
+same with the same limit, 256 rows of a list. The decoded rows are a cache over
+the table and are dropped with the row's version.
+
+### What was measured
+
+SQLite 3.46.0 was compiled to WebAssembly with a table like that of a pattern
+with four fields and four indexes, and run in Deno on a laptop. Times are medians
+in milliseconds, without the decoding of rows and the evaluator.
+
+| Rows | Insert all | Press: edit, read a window of 50, undo | Read a window of 50 | Read all rows | Memory |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | 1.8 | 0.10 | 0.06 | 0.06 | 0.1 MB |
+| 1,000 | 5.3 | 0.12 | 0.06 | 1.5 | 0.5 MB |
+| 10,000 | 159 | 0.50 | 0.07 | 40 | 3.7 MB |
+| 50,000 | 704 | 3.7 | 0.07 | 190 | 18 MB |
+
+The press also counts the rows with one value through an index, which is the part
+that grows. The window does not grow. Reading a whole list on every press is too
+slow from some thousand rows on, so a long list needs ranges (R6).
+
+Optimized for size, SQLite adds 270,649 bytes with gzip. The module has 675,910
+today, so both together stay below the limit of 1,048,576.
+
+## The changes
+
+"Done when" states what has to be true to merge. Every change also has to pass
+the [paired run](#the-paired-run) of R1.4 as soon as that exists.
+
+### R1. Groundwork
+
+These do not depend on each other.
+
+| Change | Content | Where | Done when |
+| --- | --- | --- | --- |
+| R1.1 | The `SPEC-PENDING` marker in `holds.rs` goes, and the links to specs#143 become section numbers. Module 30 states the rulings already | `server/src/exec_core/holds.rs`, `docs/specs/compiled-row-runtime/{08,30}`, `tasks/spec-snapshot.json` | specs#143 is merged |
+| R1.2 | A lifetime in a label works | See below | A value with a lifetime of one minute is gone from the server's answers and from an open page after one minute |
+| R1.3 | `rusqlite` 0.44 on the server | `store/Cargo.toml`, `Cargo.lock` | The store tests pass, a store written by the earlier version opens, and the server benchmarks stay within 5% |
+| R1.4 | The count and the paired run | `server/examples/count_pages.rs`, `server/src/exec_core/facts.rs`, `workloads/src/pattern_test/` | Both run in CI and write their numbers |
+
+**R1.2.** An author can say that a value lives for a number of seconds. CFC
+§4.1.2 converts this to an absolute time when the label is made. The kernel has
+the atom (`Atom::Ttl`), refuses every read of it, and nothing converts it, so a
+value with a lifetime cannot be read at all. The change:
+
+- `cfcAtom.ttl(seconds)` beside `expires(timestamp)` in `base/api/cfc.ts`, the
+  static types, and the compiler.
+- A stored field gets `Expires(now + seconds)` when a commit writes it, with the
+  time of the event.
+- A computed view gets it when it is evaluated. While a page is connected, the
+  server sends a later time before half of the lifetime has passed. Without a
+  connection the value goes at its time.
+- The browser drops an expired row or value at its time, also while the page is
+  open and also without a connection. `RowIndex::expire` in
+  `exec/src/client/image.rs` does it for rows today, on the next paint. The host
+  sets a timer for the earliest time.
+
+This is the means for "stricter data" of ruling 1, so it comes first.
+
+**R1.3.** `rusqlite` supports `wasm32-unknown-unknown` from 0.38 on, through
+`sqlite-wasm-rs`. It needs neither `wasm-bindgen` nor Emscripten. The server uses
+0.32.1 with SQLite 3.46.0. One version for both keeps one set of SQL. A pool of
+file handles in the browser needs SQLite 3.54 or later, because earlier ones have
+a locking error that can damage the file. Read
+[Dependencies](../development/DEPENDENCIES.md) for the procedure.
+
+**R1.4.** The count gets the table under
+[Where the work stands](#where-the-work-stands) as its output, and counts a
+control with a preview (`data-pending-*`) in a column of its own and never as
+local.
+
+#### The paired run
+
+The tests of the patterns press the controls of their pages. They run on the
+server's evaluator alone (`workloads/src/pattern_test/`), so no such test sees
+what the browser draws before the answer. The paired run gives each press to a
+`BrowserCore` as well, with the messages that the server would send. It compares:
+
+1. the page that the core shows before the answer,
+2. the page after the answer.
+
+It reports each press as _equal_, _waited_ (with the missing input) or
+_different_. _Different_ fails the test unless the server's time, a random number
+or another person's change explains it. This is T-REPLICA-4 for real pages, and
+it finds a wrong prediction that no written test expects.
+
+### R2. More views computed in the browser
+
+These changes work on the present code, need no SQLite, and stay in use after R3.
+
+| Change | Content | Where | Done when |
+| --- | --- | --- | --- |
+| R2.1 | Decide for each view, not for the page | `server/src/exec_core/holds.rs`, `demand.rs` | The 120 views that need only rows are computed in the browser |
+| R2.2 | Links, titles and images in the browser | `holds.rs`, `links.rs`, `projection.rs`, `exec/src/client/{views,projected}.rs`, `abi/src/browser/` | A press on a page with links shows its result at once |
+| R2.3 | Looked-up values as inputs | `holds.rs` (`inputs`), `demand.rs`, `exec/src/client/views.rs`, `abi/src/browser/` | A list that mixes own rows with names from Home shows a press at once |
+| R2.4 | Longer lists | `holds.rs` | 1,000 rows and 512 KiB for a page. The first message stays below that of the finished page, or the list is not held |
+| R2.5 | Keep the last pages open | `shell/src/row/{navigation,pattern-history,entry}.ts`, `client/src/host/row-client-host.ts` | Going back shows the page within one frame of the screen, with its scroll position |
+
+**R2.1.** `Holds::new` gives up for the whole page if one of twelve conditions
+holds. Each condition belongs to a view, a part or a handler. The new rule is that
+a view is computed on the server only if this view needs something that the
+browser does not have.
+
+| Condition today | Reaches after the change |
+| --- | --- |
+| A checked link, title, image or value | The view that has it, until R2.2 |
+| A reviewed control or a trusted surface | The views inside that surface |
+| Embedded instances and member interfaces | The view that shows the instance. 12.5 removes most of this |
+| Answers to requests | The view that reads the answer |
+| Shared text and its editors | The view with the editor |
+| Rows from `prediction_rows` | Nothing. They are rows as all others |
+| References to other rows (`targets`) | Nothing if the target rows are sent too, otherwise the view |
+| A reviewed writer | The handler |
+| Controls that the browser cannot assign to a view | The view that has them |
+
+The same holds for taking rows back: one missing list turns only the views that
+read it into finished views. Which views are sent as rows follows only from the
+plan, the stored labels and the number and size of rows that the person may read
+([What may reach the page](show-changes-at-once.md#what-may-reach-the-page)).
+
+**R2.2.** The kernel runs in the browser already and checks values that the last
+stage of a view computes (CLIENT-55). For a link two answers are missing there:
+the address of a stored reference (`LinkResolver::inside`), and whether the
+operator admits an outside address (`LinkResolver::outside`). The server sends
+both with the row, as an entry for the field. The browser draws a link only if it
+has the entry. A view whose function makes an address that has no entry keeps the
+server's result. An image from outside is a request to another server, so it
+follows the same rule. A title needs only the kernel. `redact_properties` in
+`projection.rs` moves to the shared crate, so that both sides replace a refused
+text in the same way.
+
+**R2.3.** `inputs` in `holds.rs` returns nothing for a view that reads a wish,
+another space, a search, or a function that only the server runs. After the
+change it returns the result of that operator as an input. The server evaluates
+the operator for this person, joins the labels that ruling 4 names, checks the
+whole result for the person and the display, and sends it. It sends the result
+again when it changes.
+
+The browser uses the result unless a waiting press changed something that the
+lookup reads. Then the view waits, because only the server can look up again. The
+plan names these inputs. For example, a page that shows the names of the members
+from Home can add a member's message at once. A page whose search text just
+changed waits for the search.
+
+**R2.4.** Today a page gets at most 50 rows and 512 KiB. The time in the core
+grows with the rows: a press takes 0.35 ms with 50 and between 3.59 and 5.44 ms
+with 1,000. That is below the 16 ms of one frame of the screen.
+
+**R2.5.** The shell ends the subscriptions of a page when the person leaves it.
+After the change it takes the page's elements out of the document, keeps up to
+five pages and ten minutes, and keeps their subscriptions open. The server must
+not count such a page as present. The message for this is the flag `held` of
+REPLICA-24, which a subscription can also get later. The server stops sending
+presence, streams and provisional output to it. When the server is short of
+memory it ends these subscriptions first, and the page then opens as today.
+
+### R3. One store in memory
+
+| Change | Content | Where | Done when |
+| --- | --- | --- | --- |
+| R3.1 | The store crate builds for the browser | `store/`, `wasm/`, `wasm-size-ceiling.txt` | A test in the module creates the tables of each pattern in `patterns/`, and the size and speed limits below hold |
+| R3.2 | Fill the store from the server's messages | `exec/src/client/store.rs` (new), `client/mod.rs`, `client/image.rs` | In every test the store and the present maps have equal rows after each message |
+| R3.3 | Read from the store | `exec/src/eval/indexed.rs`, `client/{mod,image,views,projected,prediction}.rs` | `Snapshot.confirmed`, `decoded`, `support` and `held_lists` are gone |
+| R3.4 | Waiting presses in a savepoint | `client/prediction.rs`, `client/matching.rs` | The overlay code for waiting presses is gone. The paired run has no new difference |
+| R3.5 | Send a row once for a session | `abi/src/browser/`, `server/src/exec_core/`, `server/src/directory/routing.rs` | A page with 20 cards that read one list gets the list once |
+
+**R3.1.** `store/src/binding` has about 17,000 lines, and all of it is built only
+for the server. The browser needs the part that reads and writes rows: `rows.rs`,
+`columns.rs`, `probe.rs`, `aggregate.rs`, `groups.rs` and the creation of tables
+from `schema/plan.rs`. This part moves to `store/src/tables/`, takes a connection,
+and has no file, log, lease or thread. The server's `Snapshot` and the browser's
+store both use it. The feature `client` turns it on for WebAssembly.
+
+`eval/indexed/{first,groups}.rs`, `Source::Sqlite`, `Mount` and `InstanceIndex`
+lose their exclusion from WebAssembly.
+
+Limits, measured in the real module in Chrome, Safari and Firefox:
+
+| What | Limit |
+| --- | --- |
+| Size with gzip | Below 1,048,576 bytes. If it does not fit, the limit rises to what was measured, and the pull request says so |
+| First screen of an empty browser | At most 30 ms later than before |
+| Press with 50 rows | At most 0.6 ms (0.35 ms today) |
+| Press with 1,000 rows | At most 5.5 ms (3.59 to 5.44 ms today) |
+| `deliver` and `tick` with 50, 200 and 1,000 rows | At most 1.5, 3 and 10 ms (1.21, 2.70 and 9.54 ms today) |
+
+If a press with 50 rows is slower than the limit, R3.3 keeps the decoded rows of
+all short lists in memory and uses SQLite only for long lists and for saving. The
+rest of the plan does not depend on which of the two it is.
+
+**R3.2 and R3.3** land one after the other, so that the comparison of both runs in
+CI for some days. A field that the server withheld is stored as withheld and not
+as absent. Where two subscriptions got different fields of one row, the table has
+the fields of both. The person may read each of them.
+
+**R3.5.** A message gets a section for ranges beside the ones for subscriptions.
+A range names its list, its ends and its changes. A subscription names the ranges
+that it reads. The session needs the new feature `ranges` (CONN-7). To a session
+without it the server sends what it sends today, until no older build is in use.
+
+After R3.5 the server also sends the rows of views that no press changes, if they
+are smaller than the finished view. That is what makes a filter of the tab, a
+second page over the same list and a page without a connection work.
+
+### R4. The same store on disk
+
+| Change | Content | Where | Done when |
+| --- | --- | --- | --- |
+| R4.1 | The worker with the file | `client/src/worker/store-worker.ts` (new), `wasm/`, `exec/src/client/store.rs` | T-REPLICA-2 and the fault tests pass in Chrome, Safari and Firefox |
+| R4.2 | When saved rows go | the same, `shell/src/row/sign-in.ts` | T-REPLICA-10 passes |
+| R4.3 | Open a page from the saved rows | `client/src/boot/`, `client/src/host/row-client-host.ts`, `exec/src/client/` | A saved page is drawn before the socket opens, and its elements stay when the server's rows arrive |
+| R4.4 | Send only the changes since then | `server/src/exec_core/projection.rs` (`resume`), `store/src/binding/` | Opening a saved page without changes sends no row and reads none on the server |
+| R4.5 | Several tabs | `store-worker.ts` | T-REPLICA-14 passes |
+| R4.6 | Events in the same file, sent and shown again after a reload | `client/src/host/{pending-events,records}.ts`, `shell/src/row/entry.ts`, `exec/src/client/` | A press without an answer is on the page after a reload |
+| R4.7 | The budget | `store-worker.ts` | T-REPLICA-11 passes |
+
+**R4.1.** The file layer is the one that keeps its file handles open
+(`opfs-sahpool`). It needs no isolation of the page, which the shell could not
+have, and it exists in the browsers released since March 2023. It allows one
+connection, which is why one worker has the file. Where the browser has no such
+storage, as in some private windows, the store stays in memory and the app works
+as after R3. A file that cannot be opened is thrown away after its events were
+read (REPLICA-45).
+
+This change and R4.2 land together. No build may write rows that it cannot remove.
+
+**R4.2.** Saved rows go in these cases. The list is that of REPLICA-40.
+
+| Cause | What goes |
+| --- | --- |
+| The server removes a row, because it was deleted or the person may not read it any more | The row |
+| The label of a row expires | The row, before anything reads it |
+| The server refuses a view, except for a limit or because it is busy | The ranges that only this view uses, and their rows |
+| The server ends the session because its authority ended, or the delegation of the device expires | All rows of that person. Events that were not sent stay |
+| The person signs out, or another key is linked to the device | The file |
+| The space was restored from a backup (its generation changed) | The rows of the space |
+
+The browser compares the end of the delegation with its own clock. It does not
+defend against a wrong clock (ruling 1). The shell has no control for signing out
+yet, so R4.2 adds one beside the name of the person. It says how many actions were
+not sent and go with it.
+
+**R4.3.** The order at the start: read who the person is, open the file, load the
+plan and the ranges of the page into memory, draw, connect. The server's first
+message replaces the rows. The core compares the new page with the drawn one and
+changes only the differences, as it does for a new version of a pattern
+(`Earlier` in `client/mod.rs`). A press before the connection is a press without a
+connection (R9), so it works.
+
+**R4.4.** `resume` refuses a subscription with input holds today and sends
+everything. After the change a subscription states the position of each range. The
+server reads the changes since then from the batch log, checks each row against
+what the person may read, and sends the smaller of the changes and the whole
+range (REPLICA-17). It sends the whole range if the person's access to the space
+changed (REPLICA-21). Whether a change index has to replace the log is decided by
+the measured cost for a long list.
+
+**R4.6.** The shell uses `PendingEvents` in memory, so a press without an answer is
+lost with the page. The demo page has the queue on disk already
+(`PendingEventsStore`, in IndexedDB) and knows how to ask for the outcome of an
+event that may have run. The shell takes over that logic with the file as its
+storage. After a start the core runs each saved event again on
+the saved rows, so the page shows its result (REPLICA-35).
+
+### R5. Other instances
+
+These need 12.5, after which every embedded instance has a subscription of its
+own, and 9.2, after which a call that writes in another instance commits in one
+event.
+
+| Change | Content | Done when |
+| --- | --- | --- |
+| R5.1 | Lists that contain references to instances are sent as rows (`carries_instances` and `targets` in `holds.rs`) | A list of cards, each an instance, shows a removed card at once |
+| R5.2 | A view that reads an export of another instance is computed from that instance's rows, if the store has its plan and its ranges. Otherwise the export is a looked-up value (R2.3) | A press in a card changes the count on the board at once |
+| R5.3 | A press that calls a verb of another instance is predicted in both, if the store has what both handlers read | "Done" in a card closes the topic on the board at once |
+
+A prediction in another instance has the same limits as on the server: the called
+handler runs with the plan, the rows and the labels of its own instance. If the
+store lacks an input of the called handler, the whole press waits. A press never
+shows one half of its result.
+
+Where: `exec/src/client/{member,prediction}.rs`, `server/src/exec_core/{holds,demand}.rs`.
+
+### R6. Long lists
+
+Topics shows 50 rows of a list with thousands. A range covers the window and some
+rows after it.
+
+| Change | Content | Done when |
+| --- | --- | --- |
+| R6.0 | The specs pull request for a row that waits | The specification says what a waiting row in a list may reveal |
+| R6.1 | The server sends a range of an index with its ends | The window of Topics comes as rows, and its first message is not larger than today |
+| R6.2 | The browser inserts, moves and removes a row inside a range | A tick, an edit, a new row and a removed row show at once in the window |
+| R6.3 | Counts and sums over a list that the browser does not have whole | "120 open" becomes "119 open" at once |
+| R6.4 | Rows before and after the window (REPLICA-23) | Scrolling by one page sends no request that the person waits for |
+
+**R6.0.** The server sends a row of a range only if the person and the display may
+read all of its fields. A row with a field that they may not read comes finished,
+and its controls wait. The owner accepted on December 25, 2026 that a person can
+learn from this that the row contains something hidden. CFC does not state it.
+
+**R6.1.** A range is one part of one index: equal values for the first fields and
+an interval for the next. The server has these seeks for the lists that
+[Look up the rows of a filtered list](lookups-in-views.md) covers. Steps 1, 6 and
+7 of that plan decide which pages get ranges. The position of a row in a list
+without a sort order can reveal how many rows of other people lie between
+(LABEL-81). So a message says only which sent row comes before, and the browser
+makes its own position from that.
+
+**R6.2.** The browser knows the sort key of the edited row and both ends of the
+range. If the new key is inside, the row moves there. If it is outside, the row
+leaves the window, and the next row of the range takes its place. If the range has
+no more rows, the list is shorter until the answer.
+
+**R6.3.** The server sends the count as a finished value. For a waiting press the
+browser knows the old and the new version of each changed row, so it can add the
+difference (CLIENT-49). This works for a count and a sum. For a smallest or
+largest value it works unless the changed row had that value. Then the value
+waits.
+
+### R7. Values of one tab are rows
+
+A field or list with the scope `PerSession` belongs to one tab. Today it has its
+own storage, messages, limits and recovery. After this step it is a row with the
+tab as its partition, in the same tables, with the same windows, seeks and
+indexes.
+
+| Change | Content | Where | Done when |
+| --- | --- | --- | --- |
+| R7.1 | Tab rows in the browser's store | `exec/src/client/{session,tab_lists,mod}.rs` | `SessionOverlay` and `tab_lists.rs` are gone |
+| R7.2 | A copy on the server, in memory | `server/src/resolve/session.rs`, `store/src/tables/`, `exec/src/eval/indexed.rs` (`Mount::supports`) | A view on the server filters by a field of the tab through an index |
+| R7.3 | An event returns its changes to tab rows as rows | `server/src/exec_core/{dispatch,columns,answers}.rs`, `server/src/directory/application/`, `abi/src/browser/` | The tests of 5.4b and of labs#11260 pass on the new path |
+| R7.4 | Remove the old path | the files above, CLIENT-7, 53, 54, 142, 143, 144 | No message has a type of its own for tab values |
+| R7.5 | Save the rows of a tab | `store-worker.ts` | A draft is there after a reload |
+
+**Who has which copy.** The browser has the main copy. A change that only the tab
+needs stays there, and nothing is sent. The server gets the rows of a tab only if
+a handler that it runs or a view that it computes reads them. The plan says which
+these are.
+
+**On the server** the rows are in an SQLite database in memory, one for each tab.
+They are never in the file of a space, its log or its backups (DATA-24). The
+evaluator reads each relation from one place, so a session relation is read from
+the tab's database and every other one from the snapshot of the space. This gives
+`PerSession` the indexes that
+[labs#11722](https://github.com/commonfabric/labs/pull/11722) gives to `PerUser`.
+
+**Messages.** The browser sends changes of tab rows as row changes with a running
+number. An event states the number that it was made at. Messages of a session
+arrive in order, so the server has the rows when it runs the event. If the server
+has dropped the copy, it asks, and the browser sends all rows that the plan names.
+The browser sends the labels of the rows as claims, as it does for the values of
+an event (CLIENT-140). The server joins the label that the field declares. A list
+that not everybody may read can then be sent too, which CLIENT-53 forbids now
+because the message has no labels.
+
+**An event with both.** A handler that writes stored rows and tab rows is one
+event. Its changes to the tab come back in the frame of the commit, as changes of
+rows. A refused event changes nothing. After a lost connection the browser asks
+for the outcome and gets the same changes, as long as the server has the copy.
+
+**Limits.** 1 MiB for a tab and 256 MiB for a server process. At the limit the
+server drops the copy that was used last the longest time ago and asks for it
+when it is needed again. A single tab with more than 1 MiB of rows that the server
+needs gets the present refusal `budget`.
+
+**The open pull requests.**
+[labs#11765](https://github.com/commonfabric/labs/pull/11765) (5.4b),
+[labs#11260](https://github.com/commonfabric/labs/pull/11260) and
+[labs#11320](https://github.com/commonfabric/labs/pull/11320) repair behavior that
+people meet now. They can land before this step. Their tests then say what R7.3
+has to do. No further message type for tab values is added after them.
+
+What stays as it is: a rule cannot read tab rows (CLIENT-56), and a stored row
+cannot refer to one.
+
+### R8. New instances
+
+A handler that creates an instance is not predicted today. The browser cannot
+make the identifier, and it does not have the plan of the new instance.
+
+| Change | Content | Done when |
+| --- | --- | --- |
+| R8.1 | Send the plans that a control of the page can create an instance of, after the first message (they are kept, REPLICA-59) | The plan is there before the press |
+| R8.2 | Predict the creation. The new row and the new instance get provisional identifiers (CLIENT-46). The browser runs the initial values of the new instance | "New card" adds the card at once |
+| R8.3 | Show the new instance from the store. It has no subscription until the server names the instance. Then the subscription opens and the elements stay | The new card shows its content at once |
+| R8.4 | A press in the new instance before the answer names it by the event and the place that created it, as CLIENT-46 does for rows | A person can type a title in a new card at once |
+| R8.5 | The shell opens a new instance as a page before it has an address, and sets the address when it arrives | "New chat" opens the chat at once |
+
+If the server refuses the creation, the card goes away, and every press that was
+made in it is refused with it. The page says why, and a typed text goes into the
+list of refused actions (REPLICA-37). An instance in a new space needs the server
+first and waits.
+
+Where: `exec/src/client/{prediction,matching,member}.rs`, `server/src/exec_core/`,
+`compiler/src/needs.rs`, `client/src/host/row-client-host.ts`,
+`shell/src/row/navigation.ts`.
+
+### R9. Without a connection
+
+| Change | Content | Where | Done when |
+| --- | --- | --- | --- |
+| R9.1 | The app starts without a connection. A service worker keeps the files of the build by their digest and answers a page request with the saved shell | `shell/src/service-worker.ts` (new), `server/src/{http,page_policy}.rs`, `client/src/boot/{assets,reload}.ts` | With the server stopped, a new browser window draws a saved page |
+| R9.2 | The server description is saved for the time it states | `client/src/host/transport.ts` | The same |
+| R9.3 | The queue: limits, the two kinds of REPLICA-32, the list of refused actions | `pending-events.ts`, `shell/src/row/waiting.ts` | T-REPLICA-8 passes |
+| R9.4 | Hold pages that the person has not opened yet | `shell/src/row/`, `server/src/directory/routing.rs` (REPLICA-24, 28, 29) | The pages that the Home list shows open without a connection |
+
+**R9.1.** The service worker serves files and nothing else. It never sees a row or
+a key. When the server announces another build, the app loads that build as today.
+The update of the service worker and `reload.ts` have to agree on one build, so
+this change starts with a test of an update while two tabs are open.
+
+**R9.4.** The first version holds the pages that Home and the open page link to,
+within the budget, when the app has been idle for ten seconds. Such a hold does
+not keep a space awake (REPLICA-28).
+
+#### What works for an instance that is held whole
+
+| Action without a connection | From |
+| --- | --- |
+| Open it and look at it, also after a restart | R4, and R9.1 after the browser was closed |
+| Edit fields, tick, add, remove and sort rows | R4 |
+| Filters, choices and drafts of the tab | R4, and all lists after R7 |
+| Search in a list with an ordinary filter | R6 |
+| A press that changes another instance that is also held | R5 |
+| Create an instance of a pattern whose plan is held, and work in it | R8 |
+| Edit a text that several people edit | Edits are queued. Text of other people is merged when the server answers |
+| Search by meaning or in the text index, ask a model, read a page of the web | Never. The page shows the last result |
+| Reviewed controls | Never. They need a fresh proof (REPLICA-31) |
+| Pictures and files that were not opened before | Not in this plan |
+
+### R10. Remove what is no longer needed
+
+- `data-pending-*` previews, in 29 files under `patterns/` and in
+  `client/src/render/pending.ts`. They show what an author expects and not what
+  the handler does. No new ones are added from now on, except where the server has
+  to answer, such as a reviewed control. The count shows which controls still need
+  one.
+- `prediction_rows` and support rows as mechanisms of their own, after R6.
+- `client/src/boot/retention.ts`, which only its test uses, after R4.
+- `show-changes-at-once.md` moves to the history after R6.
+
+## Order
+
+```text
+R1.1 ─ R1.2 ─────────────────────────────┐
+R1.3 ───────────── R3.1 ─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─ R4 ─┬─ R9
+R1.4 ─ R2.1 ─ R2.2 ─ R2.3 ─ R2.4                          ├─ R6 (after R6.0)
+R2.5                                                      ├─ R7
+12.5, 9.2 ────────────────────────────────── R5 ─ R8 ─────┘
+```
+
+R1 to R4 come first and in this order, except that R2 and R3.1 to R3.2 can run at
+the same time. R4 follows directly after R3. R5, R6 and R7 touch different files
+for the most part and can run at the same time after R3.5. R8 needs R5. R9.1 needs
+R4.3.
+
+The three changes that give the most for their size are R2.1, R2.2 and R2.3. They
+do not wait for SQLite.
+
+| Depends on | Why |
+| --- | --- |
+| [labs#11755](https://github.com/commonfabric/labs/pull/11755) (12.5) | R2.1 and R5 assume that an embedded instance has its own subscription. R2.1 can start before it |
+| [labs#11759](https://github.com/commonfabric/labs/pull/11759) (9.2) | R5.3 predicts what one commit does |
+| [labs#11765](https://github.com/commonfabric/labs/pull/11765) (5.4b) | R7.3 takes over its tests |
+| [labs#11459](https://github.com/commonfabric/labs/pull/11459) | What a creating handler reads, for R8 |
+| Steps 1, 6 and 7 of [lookups in views](lookups-in-views.md) | Which lists have a range, for R6 |
+| [specs#143](https://github.com/commonfabric/specs/pull/143) | Rulings 1 to 4. Code may land before it, with the marker |
+
+R2.1 edits `holds.rs` and `demand.rs`, and 12.5 removes parts of both. Whichever
+lands second takes the merge.
+
+## Risks
+
+| Risk | What we do |
+| --- | --- |
+| SQLite and decoding are slower than the maps for a short list | The limits of R3.1 decide before anything depends on it |
+| The browser shows something that the server then changes | The paired run. A difference is a defect of the prediction, and not a reason for another refusal |
+| A second implementation of the server's rules grows in the browser | Both sides use one crate for tables, evaluator and kernel. A rule for the browser alone needs a reason in its pull request |
+| A saved row outlives the person's access | It goes with the next connection, with its expiry or with the delegation. The owner accepted the time in between |
+| Two tabs with different builds use one file | The file states its format. A build that does not know it uses memory only, and leaves the file alone until the older tab is closed |
+| The first page gets slower because more is sent | The server compares sizes (R2.4 and R3.5) and sends plans for later presses after the first message |
+| The server holds more for tabs and pages in the background | Limits in R2.5 and R7.2, and these go first when memory is short |
+
+## What this adds
+
+Every wait, limit, refusal, label and state that the plan adds. A change that
+needs another one names it in its pull request.
+
+| Kind | What | Change |
+| --- | --- | --- |
+| Wait | An event is sent after it is saved on disk (REPLICA-33). The result is on the page before that | R4.6 |
+| Wait | A view waits if a press changed the input of a lookup. Today such a view always waits | R2.3 |
+| Wait | An event waits for one round trip if the server dropped its copy of the tab's rows | R7.2 |
+| Limit | 1,000 rows and 512 KiB of rows for a page beside its windows. Above it, views come finished | R2.4 |
+| Limit | Five pages and ten minutes in the background | R2.5 |
+| Limit | 200 MB on disk for a person and a deployment. Above it, the pages that were used last the longest time ago go | R4.7 |
+| Limit | 1 MiB of rows of a tab on the server, 256 MiB in all | R7.2 |
+| Limit | 1,000 queued events, 10 MB and 30 days. At the limit a new press is refused with the reason | R9.3 |
+| Refusal | None beside the last line. A file that cannot be used turns saving off and refuses nothing | R4, R9 |
+| Label | None. `Expires` is set where an author wrote a lifetime | R1.2 |
+| State | A view is `stored` or `current` (REPLICA-14). The shell reads it, a pattern cannot | R4.3 |
+| State | A subscription is `held` (REPLICA-24) | R2.5 |
+
+## Open decisions
+
+1. **What a page from saved rows says.** Proposed: nothing while the browser is
+   connecting. After two seconds without a connection the shell shows one line,
+   "Not connected. This page is from 10:42." The page works as usual.
+2. **How much to hold ahead (R9.4).** Proposed: what Home and the open page link
+   to. The alternative is a switch "Keep available offline" on a space, which holds
+   all of it.
+3. **The numbers** under [What this adds](#what-this-adds). They are starting
+   values that the measurements of each change confirm or replace.
+
+None of them holds up R1 to R3.

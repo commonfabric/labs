@@ -105,8 +105,8 @@ already forbids needs neither a ruling nor a marker.
    | 10.4 | CLIENT-73, CLIENT-126 | A declared control in the pattern suffices, without a surface of the shell |
    | 11.6 | LABEL-103 | The template belongs to the handler's plan. No deployment policy admits it |
 
-   REPLICA-38 stays until specs#143 says whether a device may keep rows; nothing
-   is built.
+   REPLICA-38 follows the owner's ruling of December 31, 2026. [Keep the rows in
+   the browser](../client-row-store.md) builds it.
 5. This change has landed. "Today" describes the result.
 6. **The repeated check becomes a test, if the measurement says so.** First
    measure, with a local build that returns after the first loop of
