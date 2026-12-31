@@ -55,6 +55,8 @@ import { refusingCore } from "../../client/test/refusing-core.fixture.ts";
 import { rowLocation } from "../src/row/location.ts";
 import {
   installBuild,
+  installWorkerHold,
+  releaseWorker,
   seedCounter,
   withDirectory,
 } from "./row-shell-directory.ts";
@@ -68,7 +70,7 @@ interface HostPage {
   mount(id: string, address: string, wasm?: string): Promise<void>;
   failure(id: string, address: string): Promise<string>;
   restyle(id: string): void;
-  settled(): Promise<void>;
+  settled(id?: string): Promise<void>;
   close(id: string): Promise<void>;
   readable(path: string): Promise<number | string>;
   errors: string[];
@@ -131,6 +133,8 @@ globalThis.host = {
     mount.ended.then((end) => {
       const reason = end.message?.reason;
       element.dataset.lost = end.unconfirmed?.map((a) => a.label).join() ?? "";
+      element.dataset.sent = end.unconfirmed?.filter((a) => a.clientEventId)
+        .map((a) => a.label).join() ?? "";
       element.dataset.ended = end.kind + (reason ? " " + reason : "");
     });
   },
@@ -143,7 +147,7 @@ globalThis.host = {
     }
   },
   restyle: (id) => mounts.get(id).setTheme({colorScheme:"light",density:"spacious",colors:{text:"#654321"}}),
-  settled: async () => { await Promise.all([...mounts.values()].map(m => m.whenSettled())); },
+  settled: async (id) => { await Promise.all((id ? [mounts.get(id)] : [...mounts.values()]).map(m => m.whenSettled())); },
   close: (id) => mounts.get(id).close(),
   async readable(path) {
     try {
@@ -897,6 +901,57 @@ async function drive(page: Page) {
         expect(await page.locator("#first").innerHTML()).toBe("");
         expect(sessions).toHaveLength(opened);
         network.silent = network.onAction = undefined;
+        await mount("first");
+        await counter("first", 8).waitFor();
+
+        // It also names the action that the worker had not yet handed back.
+        // The mount waits for the worker only after its first answer.
+        await page.evaluate(() => host.settled("first"));
+        await page.evaluate(installWorkerHold);
+        await page.evaluate("worker.held = []");
+        await counter("first", 8).click();
+        for (const session of sessions.filter((s) => s.open)) {
+          session.page.send(Buffer.from(encodeControl({
+            kind: "closing",
+            reason: "protocol",
+          })));
+          session.page.close();
+        }
+        await page.evaluate(releaseWorker);
+        await endedAs("first", "ended protocol");
+        expect(await unconfirmed()).toBe("8");
+        // The worker did hand it back, so it became an action.
+        expect(await page.locator("#first").getAttribute("data-sent"))
+          .toBe("8");
+        await mount("first");
+        await counter("first", 8).waitFor();
+
+        // It does not wait for a worker that never loads. It names a click
+        // that needs it, and also when the host closes the mount.
+        const abandon = async (clicks: boolean, end: "protocol" | "closed") => {
+          await page.evaluate(() => host.close("first"));
+          await page.evaluate("worker.held = []");
+          await mount("first");
+          await counter("first", 8).waitFor();
+          if (clicks) await counter("first", 8).click();
+          if (end === "closed") await page.evaluate(() => host.close("first"));
+          else {
+            for (const session of sessions.filter((s) => s.open)) {
+              session.page.send(Buffer.from(encodeControl({
+                kind: "closing",
+                reason: end,
+              })));
+              session.page.close();
+            }
+          }
+          await endedAs("first", end === "closed" ? end : "ended " + end);
+          expect(await page.locator("#first").innerHTML()).toBe("");
+          return await unconfirmed();
+        };
+        expect(await abandon(false, "protocol")).toBe("");
+        expect(await abandon(true, "protocol")).toBe("8");
+        expect(await abandon(true, "closed")).toBe("8");
+        await page.evaluate("worker.held = undefined");
         await mount("first");
         await counter("first", 8).waitFor();
 
@@ -1857,13 +1912,38 @@ const rowsPattern = await Deno.readTextFile(
 /** Closes a mount while a press in a new row waits for the row's identifier. */
 async function exerciseNewRow(page: Page, address: string, server: string) {
   let silent = false;
+  let refuses = false;
+  let connection: WebSocketRoute | undefined;
   const socket = new URL("/ws", server);
   socket.protocol = "ws:";
   await page.routeWebSocket(socket.href, (route) => {
+    connection = route;
     const upstream = route.connectToServer();
     upstream.onMessage((message) => {
-      if (!silent) route.send(message);
+      if (silent) return;
+      const bytes = new Uint8Array(message as Buffer);
+      const reply = refuses && hasRoute(bytes[5])
+        ? decodeServerMessage(bytes)
+        : undefined;
+      const asked = reply?.kind === "first"
+        ? reply
+        : reply?.kind === "frame"
+        ? reply.deltas.find((d) => d.requestId)
+        : undefined;
+      if (!reply || !("seq" in reply) || !asked?.requestId) {
+        route.send(message);
+        return;
+      }
+      refuses = false;
+      route.send(Buffer.from(encodeMessage({
+        kind: "refusal",
+        seq: reply.seq,
+        subId: asked.subId,
+        requestId: asked.requestId,
+        reason: "refused",
+      })));
     });
+    route.onClose(() => upstream.close());
   });
   const first = page.locator("#first");
   const press = (name: string) =>
@@ -1891,7 +1971,28 @@ async function exerciseNewRow(page: Page, address: string, server: string) {
   await first.getByRole("button", { name: "Choose" }).nth(1).click();
   await press("Water");
   expect(await close()).toBe("Plant,Choose,Water");
+  expect(await first.getAttribute("data-sent")).toBe("Plant");
   expect(await page.evaluate(() => host.errors)).toEqual([]);
+
+  // The next session refuses the view, and the page opens the address again.
+  // The mount still names the presses that waited in the refused view.
+  silent = false;
+  await mount();
+  const chooses = first.getByRole("button", { name: "Choose" });
+  await chooses.nth(1).waitFor();
+  silent = true;
+  await press("Plant");
+  await chooses.nth(2).click();
+  await press("Water");
+  silent = false;
+  refuses = true;
+  await connection!.close();
+  await page.waitForFunction(() => host.errors.length > 0);
+  await chooses.nth(2).waitFor();
+  await page.evaluate(() => host.settled());
+  expect(refuses).toBe(false);
+  expect(await close()).toBe("Choose,Water");
+  expect(await first.getAttribute("data-sent")).toBe("");
 }
 
 describe("press in a new row", () => {

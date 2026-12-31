@@ -529,6 +529,12 @@ export class RowClientHost {
 
   /** The gestures that are not events yet, with their view. */
   readonly #unentered = new Map<RenderEvent, ViewSubscription>();
+
+  /** How many gestures are in the queue or in the core. */
+  #entering = 0;
+
+  /** Ends the wait of `gesturesEntered()`. */
+  #entered?: PromiseWithResolvers<void>;
   #recoveryEpoch = 0;
 
   /** A busy reply leaves the view waiting until its retry opens or ends. */
@@ -1157,9 +1163,9 @@ export class RowClientHost {
         confirmed = gesture;
         // The gesture enters in this job, the first after a prepared preview,
         // which another job would make invalid.
-        this.#enqueue(() => {
+        this.#enqueue(this.#gestureJob(() => {
           if (this.#takeWaiting()) return this.#queue.shift()!.run();
-        });
+        }));
       },
     };
   }
@@ -1531,7 +1537,7 @@ export class RowClientHost {
       },
     };
     if (turn) turn.end(gesture);
-    else this.#enqueue(gesture.run);
+    else this.#enqueue(this.#gestureJob(gesture.run));
   }
 
   /** Whether the event of an earlier press still needs its answer. */
@@ -1581,6 +1587,21 @@ export class RowClientHost {
   }
 
   /**
+   * Waits until the core has turned the gestures of the person into events, so
+   * that `close()` can give them to a journal. A gesture that waits for the
+   * answer to an earlier one is left out. Returns nothing if there is no
+   * gesture to wait for, or if the core has not answered a delivery yet: its
+   * download can take forever. The wait ends without the events if the host
+   * closes, which it does when the core fails. `unentered` then has the
+   * gestures.
+   */
+  gesturesEntered(): Promise<void> | undefined {
+    if (this.#closing || !this.#applied || !this.#entering) return;
+    this.#entered ??= Promise.withResolvers<void>();
+    return this.#entered.promise;
+  }
+
+  /**
    * The gestures that the core has not turned into events, oldest first. It
    * keeps those that the host had when it closed.
    */
@@ -1588,9 +1609,36 @@ export class RowClientHost {
     return Array.from(this.#unentered, ([event, view]) => ({ event, view }));
   }
 
+  /** Counts a gesture as entering until `run` has ended. */
+  #gestureJob(run: Job["run"]): Job["run"] {
+    this.#entering++;
+    const end = () => {
+      this.#entering--;
+    };
+    return () => {
+      let entered: void | Promise<void>;
+      try {
+        entered = run();
+      } catch (error) {
+        end();
+        throw error;
+      }
+      if (entered) return entered.finally(end);
+      end();
+    };
+  }
+
+  /** Ends the wait for gestures once none is entering. */
+  #checkEntered(): void {
+    if (this.#entering) return;
+    this.#entered?.resolve();
+    this.#entered = undefined;
+  }
+
   /** Releases the session, rendered DOM, listeners, and scheduled work. */
   close(): Promise<void> {
     if (this.#closing) return this.#closing;
+    this.#entered?.resolve();
     this.journalUnsent();
     // Cleanup can dispose the renderer once a synchronous callback returns.
     this.#closing = Promise.resolve().then(() => this.#releaseSession());
@@ -3615,6 +3663,7 @@ export class RowClientHost {
             this.#inFlight = undefined;
             this.#settleEdits();
             this.#takeWaiting();
+            this.#checkEntered();
             this.#drain();
           });
           return;
@@ -3624,6 +3673,7 @@ export class RowClientHost {
       }
       this.#settleEdits();
       this.#takeWaiting();
+      this.#checkEntered();
     }
     this.#running = false;
     this.#prepareIfIdle();
@@ -3636,7 +3686,7 @@ export class RowClientHost {
    */
   #takeWaiting(): boolean {
     const ready = this.#line.release().map(({ run }) => ({
-      run,
+      run: this.#gestureJob(run),
       connectionScoped: false,
       deliveryBytes: 0,
     }));
