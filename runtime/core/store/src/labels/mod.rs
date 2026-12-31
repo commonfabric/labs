@@ -167,6 +167,10 @@ fn policy_label(policy: &PolicyDef) -> Result<Label> {
                 return Err(Error::Write("Unresolved policy constraints"));
             }
             atoms.push(match (atom.kind, atom.parameters.as_slice()) {
+                (atom_kind::CAVEAT, _) if clause.alternatives.len() == 1 => atom
+                    .caveat()
+                    .and_then(|(kind, source)| Atom::caveat(kind, source))
+                    .ok_or(Error::Write("Invalid caveat"))?,
                 (atom_kind::EXPIRES, [AtomParameter::Time { ticks }])
                     if clause.alternatives.len() == 1 =>
                 {

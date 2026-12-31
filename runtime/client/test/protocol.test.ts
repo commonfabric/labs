@@ -305,6 +305,7 @@ describe("protocol", () => {
       "call-depth",
       "value-depth",
       "daily-calls",
+      "delegation-lifetime-ms",
     ]);
     for (const limit of limits) {
       const message = {
@@ -375,7 +376,7 @@ describe("protocol", () => {
     }
   });
 
-  it("reads a label with every kind of integrity claim", async () => {
+  it("reads a caveat and every kind of integrity claim", async () => {
     const path = new URL(
       "../../core/protocol/tests/label.hex",
       import.meta.url,

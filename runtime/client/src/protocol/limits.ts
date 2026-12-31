@@ -15,6 +15,7 @@ export const limits = [
   "call-depth",
   "value-depth",
   "daily-calls",
+  "delegation-lifetime-ms",
 ] as const;
 
 /** A withheld view stays subscribed and can be drawn again. */

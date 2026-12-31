@@ -253,19 +253,19 @@ enum Shown<T> { Value(T), Withheld }
   and the server's build, so they are delivered without a label. A client
   shows a class it does not know as a refusal with no detail, and `session`
   or `unsupported` with an entry it does not know as that class. The log keeps
-  `policy` without a detail in place of these three classes, because the
-  release before does not open a space whose log has a class that it does
-  not know. An event that is sent again gets its answer from the log.
+  the refusal class and its case. An event that is sent again gets that
+  verdict, even if the session's role has changed. A stored `policy` remains
+  `policy`.
 
   | Entry of `unsupported` | What the runtime cannot do yet |
   | --- | --- |
   | `branch` | Record this change in a rehearsal branch, or carry it out in a merge |
-  | `call` | Call another instance from a rule, a response, a branch, an agent's session or a called handler, or together with other changes |
+  | `call` | Call another instance from the handler of a response, call an instance that the same event creates, or call an instance of another space from a rule, a branch, an agent's session or a called handler, or together with other changes (XSPACE-70) |
   | `argument` | Send a reference, a file or a vector to another space |
   | `tab-value` | Use a value of a tab in an event that no page of the instance sent |
   | `file` | Store a file that belongs to another space |
   | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
-  | `instance` | Create an instance from a rule or a response, or more than one in an event |
+  | `instance` | Create an instance from a rule or a response |
   | `tables` | Create an instance whose plan has a field that the space's table lacks or stores with another type (LIFE-15), or write a row that does not fit its table (STORE-23) |
   | `service` | Send a request to a service that the server does not offer |
   | `agent-queue` | Send this event to the queue of agent requests |
@@ -291,6 +291,7 @@ enum Shown<T> { Value(T), Withheld }
   | `call-depth` | A run's calls would nest deeper than a run's calls may ([CORE-73](04-core-execution.md#fuel)) |
   | `value-depth` | A value's records and arrays would nest deeper than a value's may (CORE-72) |
   | `daily-calls` | The space has sent its number of paid requests for the day (EFFECT-87) |
+  | `delegation-lifetime-ms` | The delegation exceeds this kind's maximum lifetime in milliseconds (IDENT-8). The reply names the cap. The log keeps only the class `budget` for this limit |
   | `unsealed-chain` | A session's unsealed `micro` chain would exceed `max_unsealed_frames` or `max_unsealed_bytes` ([CLIENT-115](09-client-and-rendering.md)) before a seal arrives |
   | `batch-pair` | An `event` carrying a `sealed_burst` attachment and its burst together exceed what one empty batch of SERVER-22 admits ([CLIENT-115](09-client-and-rendering.md)). The message is `rejected` before admission without consuming either retry key so the caller seals the burst separately first |
 - **CALL-30.** Each bound of CALL-29 is a constant of the deployment, and

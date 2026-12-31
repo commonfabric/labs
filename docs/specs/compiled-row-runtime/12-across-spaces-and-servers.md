@@ -464,10 +464,15 @@ communicate.
   because an earlier delivery can have run.
 - **XSPACE-70.** The called space checks a delegated or narrowed session as it
   checks one that calls the verb directly: which spaces, role and verbs its
-  grant covers, and whether the grant still holds. The runtime does not store
-  the grant. If the session ends, the server restarts, or the calling space is
-  opened again after a failure, before the call runs, the call is refused as
-  `unavailable`. What the call changed can make an event of a rule due, in the
+  grant covers. The server stores these limits with the call, and no key and no
+  signature. If the session ends, the server restarts, or the calling space is
+  opened again after a failure, before the call runs, the call runs with the
+  same limits. It is refused with class `session` and the case `ended` if an
+  `acts-for` link of the session has expired or was revoked by then (IDENT-20).
+  A session that could also read as another person cannot do so once it has
+  ended. The person's own access is checked then. A call whose limits the server
+  cannot read is refused as `unavailable`.
+  What the call changed can make an event of a rule due, in the
   called space or in another one. An event that runs as the creator of its
   instance does not depend on that session (VIEW-90). An event that has the
   principal of the person, as that of an `agent` call has, has the limits of the
@@ -483,14 +488,12 @@ communicate.
   event, or from an event with a paired edit; one that is not its handler's
   only change; an argument that holds a reference, a file, an opaque value, a
   vector, or reviewed text; a verb that needs a reviewed gesture, or that calls
-  into a further space; and a space that this server does not hold. A called
-  verb can send one event to another instance of its space, if that is its only
-  change and the receiver has no effects. The runtime does not pass on a label
-  with such an event yet, so it refuses the call if its argument, or what decided
-  it, is not public. For example, data that the calling space has stored has the
-  readers of that space. As after a direct call, a called verb can read the
-  exports of other instances, create an instance, and store a pattern with
-  arguments.
+  into a further space; and a space that this server does not hold. As after a
+  direct call, a called verb can call other instances of its space, read the
+  exports of other instances, create instances, and store a pattern with
+  arguments. A call to another instance of its space keeps the label of the
+  argument and of what decided the call. For example, data that the calling
+  space has stored has the readers of that space.
   A call waits without an outcome while the called space cannot run it, or if
   that space leaves this server after the call is recorded. A call to an
   instance whose plan the core cannot run does not wait (LIFE-98).
@@ -714,6 +717,8 @@ after the first ([VIEW-87](07-queries-views-and-rules.md)).
   branch from before the removal still shows that instance. An upgrade does
   not check the binding of a removed consumer. If the provider is removed,
   the consumer can drop the input. An input it keeps must keep its kind.
+  Reinstalling an accepted release after a restore skips this upgrade check
+  ([FOLLOW-46](25-releases-and-following.md)).
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never

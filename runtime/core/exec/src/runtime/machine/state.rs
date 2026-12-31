@@ -948,7 +948,8 @@ impl Machine<'_, '_, '_> {
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
-                match &*datum.value {
+                match &*written(datum).value {
+                    Value::Undefined if column.ty.optional => continue,
                     Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
                     Value::Reference(Reference::Row(row))
                         if self.represented_rows.get(row) == Some(&subject) => {}
@@ -959,20 +960,6 @@ impl Machine<'_, '_, '_> {
                 (self.environment.origin != EventOrigin::Engine)
                     .then_some(IntegrityAtom::RepresentsPrincipal { subject })
             };
-            if !creating
-                && column
-                    .write_ceiling
-                    .and_then(|id| {
-                        plan.policies[&id]
-                            .condition(atom_kind::HANDLER)
-                            .or_else(|| plan.policies[&id].condition(atom_kind::REVIEWED_HANDLER))
-                    })
-                    .is_none()
-            {
-                // A vacuously satisfied conjunction names no writer.
-                crate::cfc::Cause::Policy.refused();
-                return Err(Failure::policy_unavailable());
-            }
             let claims = Self::resolve(self.labels, &written(datum).label)?.integrity();
             if !claims.iter().any(|atom| {
                 atom.author()

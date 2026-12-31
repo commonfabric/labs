@@ -25,7 +25,10 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     members::{Role, Subject},
     outbox::{self, Egress, Outbox, OutboxResponse},
-    schema::{BlobRef, Index, RelationKey, Value, outcome::ReasonClass},
+    schema::{
+        BlobRef, Index, RelationKey, Value,
+        outcome::{ReasonClass, Unsupported},
+    },
     search,
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
@@ -1171,6 +1174,73 @@ fn an_undo_cannot_make_an_authorship_or_representation_claim_for_a_field() {
 }
 
 #[test]
+fn a_caveat_raised_after_a_write_applies_to_branches_and_undo() {
+    use commonfabric_core_kernel::{Clearance, PROMPT_RISK, make_principal};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(&dir.path().join("history"));
+    submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+    submit(&mut store, 2, writes(vec![row(1, 2)], &[]));
+    let mut policy = declaration(&["Ada"], None);
+    policy.confidentiality.clauses.insert(plan::PolicyClause {
+        alternatives: [PolicyAtom {
+            kind: atom_kind::CAVEAT,
+            parameters: vec![
+                AtomParameter::Text {
+                    value: PROMPT_RISK.into(),
+                },
+                AtomParameter::Digest { bytes: [42; 32] },
+            ],
+            guards: Default::default(),
+            evidence: Default::default(),
+        }]
+        .into(),
+    });
+    declare(&mut store, policy);
+    let mut labels = LabelStore::open(&store).unwrap();
+    let weaker = declaration(&["Ada"], None);
+    assert!(
+        labels
+            .write(&mut store, |tx| tx.record_policy(P, weaker))
+            .is_err()
+    );
+    let branch = Branch::fork(&mut store, OWNER, 9, 2).unwrap();
+    let read = |person: &str, display: bool| {
+        let user = Atom::User(person.into());
+        let mut clearance =
+            Clearance::new(&make_principal(10, &[user]), &[], Default::default(), None);
+        if display {
+            clearance = clearance.for_labeled_delivery();
+        }
+        branch
+            .member_source(&store, OWNER, &clearance, R, &[1; 32])
+            .unwrap()
+            .unwrap()
+    };
+    for withheld in [read("Ada", false), read("Ben", true)] {
+        assert!(!withheld.fields.contains_key(&1));
+        assert!(!withheld.field_labels.contains_key(&1));
+    }
+    assert_eq!(read("Ada", true).fields[&1], Value::Int(2));
+
+    undo(&mut store, 2, input(3)).unwrap();
+    let restored = get(&store, 1).unwrap();
+    assert_eq!(restored.fields[&1], Value::Int(1));
+    let labels = LabelStore::open(&store).unwrap();
+    let shape = labels.class_shape(restored.field_labels[&1]).unwrap();
+    assert!(
+        shape
+            .confidentiality()
+            .contains(&vec![Atom::caveat(PROMPT_RISK, [42; 32]).unwrap()])
+    );
+    assert!(
+        shape
+            .confidentiality()
+            .contains(&vec![Atom::User("Ada".into())])
+    );
+}
+
+#[test]
 fn a_skipped_undo_leaves_no_new_label_classes() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = setup(&dir.path().join("history"));
@@ -1830,6 +1900,7 @@ fn bind_effect(s: &mut Store) {
             &outbox::Binding {
                 idempotent: true,
                 response_role: None,
+                plan: None,
                 response_label: Default::default(),
                 instance: [1; 32],
                 handler: 1,
@@ -2142,7 +2213,9 @@ fn a_branch_refuses_a_file_of_another_space() {
     assert!(branch.events()[0].outcome.applied());
     assert_eq!(
         branch.events()[1].outcome,
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
+            Unsupported::File
+        )))
     );
 }
 
