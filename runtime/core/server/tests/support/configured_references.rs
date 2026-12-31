@@ -1938,3 +1938,63 @@ export default Page;"#
     assert_eq!(stored.len(), 3 + kept.len(), "{stored:?}");
     assert!(stored.iter().all(|(_, value)| *value == stored[0].1));
 }
+
+/// An optional pattern that a page leaves out of a part, or that is empty, is absent
+/// there. A part that gets a pattern which the page cannot resolve is not drawn, as
+/// with any other input that failed. The browser composes the parts of the first
+/// page, and the server those of the second.
+#[tokio::test]
+async fn a_pattern_that_is_left_out_of_a_part_is_absent_there() {
+    let card = |name: &str| {
+        format!(
+            r#"const {name} = pattern((s:PatternState<{{text:string;kind?:Kind}}>)=>({{
+    [UI]:<p>{{`${{s.text}} is here`}}<b>{{isUnavailable(s.kind) ? "withheld" : s.kind===undefined ? "absent" : "present"}}</b></p>
+}}));
+"#
+        )
+    };
+    let cards = ["LeftOut", "Empty", "Chosen"].map(card).concat();
+    for drawn in ["", "{s.pool.map(e=><e.kind/>)}"] {
+        let source = format!(
+            r#"import {{handler,isUnavailable,pattern,UI,type Default,type JSX,type PatternRef,type PatternState}} from "@commonfabric/pattern-language";
+type Kind = PatternRef<{{}},{{[UI]:JSX.Element}}>;
+type State = {{count:Default<number,0>;pool:Default<{{kind:Kind}}[],[]>;chosen?:Kind;empty?:Kind}};
+const Rule = pattern((s:PatternState<{{text:Default<string,"a rule">}}>)=>({{[UI]:<i>{{s.text}}</i>}}));
+{cards}const fill = handler<void,State>((_,s)=>{{
+    s.pool.push({{kind:Rule.bind({{}})}});
+    const p = s.pool[0];
+    if (p!==undefined) s.chosen = p.kind;
+}});
+const add = handler<void,State>((_,s)=>{{ s.count = s.count+1; }});
+export const Page = pattern((s:PatternState<State>)=>({{
+    fill:fill(s),
+    [UI]:<main>{{`${{s.count}} added`}}<LeftOut text="one"/><Empty text="two" kind={{s.empty}}/>
+        <Chosen text="three" kind={{s.chosen}}/>{drawn}<button onClick={{add(s)}}>add</button></main>
+}}));
+export default Page;"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let modules = [("main.tsx", source.as_str())];
+        let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
+        let app = root_instance(&mut owner, space, &lock, 4).await;
+        let count = |page: &[u8]| {
+            let texts = ["one is here", "two is here", "three is here"];
+            let states = ["absent", "withheld", "present"];
+            (
+                texts.map(|text| times(page, text)),
+                states.map(|text| times(page, text)),
+            )
+        };
+        let (_, page) = Tab::open(&server, "the empty page", app, &lock).await;
+        assert_eq!(count(&page), ([1; 3], [3, 0, 0]), "{drawn}");
+        assert_eq!(send(&mut owner, app, "fill", 11, vec![]).await, None);
+        let (mut tab, page) = Tab::open(&server, "the page", app, &lock).await;
+        assert_eq!(count(&page), ([1, 1, 0], [2, 0, 0]), "{drawn}");
+        let (mut other, _) = Tab::open(&server, "a second tab", app, &lock).await;
+        let outcome = other.press(&mut owner, app, &lock, "add", 12).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        tab.follow("the changed page", vec!["1 added"]).await;
+        server.stop().await;
+    }
+}
