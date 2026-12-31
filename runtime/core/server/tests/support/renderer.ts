@@ -64,13 +64,13 @@ function elements(parent: typeof root): (typeof root)[] {
 }
 
 /** Text of an element without that of the elements inside it. */
-function ownText(element: (typeof root)): string {
+function ownText(element: typeof root): string {
   return element.childNodes.filter((node) => node.kind === "text")
     .map((node) => node.textContent).join("");
 }
 
 /** What the renderer gave a component besides its attributes. */
-function properties(element: (typeof root)): Record<string, unknown> {
+function properties(element: typeof root): Record<string, unknown> {
   const plain = document.createElement(element.localName);
   return Object.fromEntries(
     Object.entries(element).filter(([name, value]) =>

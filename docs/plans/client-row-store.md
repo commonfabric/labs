@@ -38,15 +38,39 @@ the browser can compute every view that changes, and for 260 it can compute some
 The table says for how many of the 1,000 controls the browser could show
 everything that changes. Each line includes the ones above it. It assumes that the
 person may read the rows and that the lists are short. The count treats each entry
-as the first page of its space.
+as the first page of its space. For 150 of the controls the author wrote what the
+page shows until the answer (`data-pending-*`). These have a column of their own,
+because the page shows the author's text and not the result.
 
-| The browser can also compute | Controls, of 1,000 |
+| The browser can also compute | Controls, of 850 | With a preview, of 150 |
+| --- | ---: | ---: |
+| What it computes now | 114 | 5 |
+| Every view that needs nothing but rows | 165 | 13 |
+| Views with links, titles and images | 238 | 15 |
+| Views that read looked-up values or other instances | 513 | 94 |
+| Pages with embedded patterns | 687 | 136 |
+
+The [paired run](#the-paired-run) repeats the tests of the patterns in browser
+pages on a server. It reaches 907 presses:
+
+| What the page shows before the answer | Presses |
 | --- | ---: |
-| What it computes now | 119 |
-| Every view that needs nothing but rows | 178 |
-| Views with links, titles and images | 253 |
-| Views that read looked-up values or other instances | 607 |
-| Pages with embedded patterns | 823 |
+| Everything that the answer changes | 303 |
+| A part of it | 58 |
+| Nothing | 480 |
+| The answer changes nothing on the page either | 66 |
+| Something that the answer then changes | 0 |
+
+For the 538 presses with a missing part it names what the browser lacked:
+
+| Missing | Presses |
+| --- | ---: |
+| Inputs of the handler | 359 |
+| A view that comes finished | 109 |
+| Rows or labels | 45 |
+| Work that only the server does | 25 |
+
+Most of the first line has one cause, which R2.6 removes.
 
 What exists and what this plan replaces:
 
@@ -235,7 +259,7 @@ These do not depend on each other.
 | R1.1 | The `SPEC-PENDING` marker in `holds.rs` goes, and the links to specs#143 become section numbers. Module 30 states the rulings already | `server/src/exec_core/holds.rs`, `docs/specs/compiled-row-runtime/{08,30}`, `tasks/spec-snapshot.json` | specs#143 is merged |
 | R1.2 | A lifetime in a label works | See below | A value with a lifetime of one minute is gone from the server's answers and from an open page after one minute |
 | R1.3 | `rusqlite` 0.44 on the server | `store/Cargo.toml`, `Cargo.lock` | The store tests pass, a store written by the earlier version opens, and the server benchmarks stay within 5% |
-| R1.4 | The count and the paired run | `server/examples/count_pages.rs`, `server/src/exec_core/facts.rs`, `workloads/src/pattern_test/` | Both run in CI and write their numbers |
+| R1.4 | The count and the paired run. Built | `server/examples/count_pages.rs`, `server/src/exec_core/facts.rs`, `workloads/tests/paired-run/`, `workloads/src/pattern_test/fixture.rs` | The paired run is a test in CI and writes its numbers. The count writes its table |
 
 **R1.2.** An author can say that a value lives for a number of seconds. CFC
 §4.1.2 converts this to an absolute time when the label is made. The kernel has
@@ -270,25 +294,40 @@ reads the start of an internal structure of SQLite. That structure has to be
 compared with the new version first. The browser does not use this file. Read
 [Dependencies](../development/DEPENDENCIES.md) for the procedure.
 
-**R1.4.** The count gets the table under
-[Where the work stands](#where-the-work-stands) as its output, and counts a
-control with a preview (`data-pending-*`) in a column of its own and never as
-local.
+**R1.4.** The count writes the first table under
+[Where the work stands](#where-the-work-stands), and the paired run the other two.
 
 #### The paired run
 
-The tests of the patterns press the controls of their pages. They run on the
-server's evaluator alone (`workloads/src/pattern_test/`), so no such test sees
-what the browser draws before the answer. The paired run gives each press to a
-`BrowserCore` as well, with the messages that the server would send. It compares:
+The tests of the patterns press the controls of their pages. `cf test` runs them
+on the server's evaluator alone (`workloads/src/pattern_test/`), so it does not see
+what the browser draws before the answer. The paired run (`workloads/tests/paired-run/`)
+starts a server with a space for each test and repeats the steps on it. Each person
+of the test has pages with the browser's core and its renderer. For each press it
+compares:
 
-1. the page that the core shows before the answer,
-2. the page after the answer.
+1. the page before the press,
+2. the page that the core shows before the answer,
+3. the page after the answer.
 
-It reports each press as _equal_, _waited_ (with the missing input, or with the
-work that only the server does) or _different_. _Different_ fails the test unless the server's time, a random number
-or another person's change explains it. This is T-REPLICA-4 for real pages, and
-it finds a wrong prediction that no written test expects.
+An element with something that is on neither the first nor the third page is a
+wrong prediction and fails the test. This is T-REPLICA-4 for real pages, and it
+finds a wrong prediction that no written test expects.
+
+The evaluator of `cf test` runs beside the server with the same steps, because a
+step can name a row by an expression over the state. The server gives a new row an
+identifier of its own. Its answer lists the new rows, and the paired run matches
+them to those of the evaluator.
+
+It leaves out 242 steps and says why for each. Some steps cannot be reached
+because of an earlier one. It cannot repeat these steps itself:
+
+- A reviewed action that the test describes by its contract and not by a control.
+- Time that the test lets pass, and answers that it invents for the server.
+- A press that the test expects to be refused.
+- A call of a verb that has the number of a handler. The page reads that number as
+  the handler, so the call goes over another session, where the values of the page's
+  tab are missing.
 
 ### R2. More views computed in the browser
 
@@ -301,6 +340,7 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.3 | Looked-up values as inputs | `holds.rs` (`inputs`), `demand.rs`, `exec/src/client/views.rs`, `abi/src/browser/` | A list that mixes own rows with names from Home shows a press at once |
 | R2.4 | Relative places, then longer lists | `holds.rs`, `exec_core.rs`, `abi/src/browser/`, `exec/src/client/` | Removing one row sends one row. 1,000 rows and 512 KiB for a page. The first message stays below that of the finished page, or the list is not held |
 | R2.5 | Keep the last pages open | `shell/src/row/{navigation,pattern-history,entry}.ts`, `client/src/host/row-client-host.ts` | Going back shows the page within one frame of the screen, with its scroll position |
+| R2.6 | Presses of an instance that got its inputs when it was made | `server/src/exec_core/install.rs`, `exec_core.rs`, `holds.rs` | A counter that was made with a value shows a press at once |
 
 **R2.1.** A page starts from finished views if `finished` in `demand.rs` finds a
 reason for it. `Holds::new` then decides for each view whether its rows go
@@ -384,6 +424,13 @@ later, and lets the client keep the drawing. The server stops sending presence,
 streams and provisional output to it. A session can have 256 subscriptions. When a
 new page needs more, or the server is short of memory, the subscriptions of hidden
 pages end first, and such a page then opens as today.
+
+**R2.6.** `DirectoryInputs::unbound_fields` lets the server send the own fields of
+an instance only if nobody gave the instance an input, because a link to another
+instance needs the server. An input that was given as a plain value when the
+instance was made is stored with the instance. The server can send it with its label, as it
+sends the other fields. Every pattern that another one makes with a starting value
+has this form, such as `Counter({ value: 2 })`.
 
 ### R3. One store in memory
 
@@ -704,11 +751,11 @@ not keep a space awake (REPLICA-28).
 ## Order
 
 ```text
-R1.4 ─ R2.1 ─ R2.2 ─ R2.3 ─ R2.4 ─┐
-R1.3 ─ R3.1 ──────────────────────┴─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─┬─ R4 ─ R9
-R1.1, R1.2 ─ before R4                                          ├─ R6 (after R6.0)
-R2.5 ─ at any time                                              ├─ R7
-12.5, 9.2 ─ before R5                                           └─ R5 ─ R8
+R1.4 ─ R2.1 ─ R2.6 ─ R2.2 ─ R2.3 ─ R2.4 ─┐
+R1.3 ─ R3.1 ─────────────────────────────┴─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─┬─ R4 ─ R9
+R1.1, R1.2 ─ before R4                                                 ├─ R6 (after R6.0)
+R2.5 ─ at any time                                                     ├─ R7
+12.5, 9.2 ─ before R5                                                  └─ R5 ─ R8
 ```
 
 R1 to R4 come first and in this order. R2 and R3.1 can run at the same time. R3.2

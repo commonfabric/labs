@@ -2489,6 +2489,12 @@ fn argument_payload(frame: &[u8]) -> Option<&[u8]> {
 }
 
 #[cfg(test)]
+fn start<'a>(plan: &'a TestPlan, test: &Test) -> Runner<'a> {
+    let seed = [1; 32];
+    setup::open(plan, test, seed, setup::Origin::seeded(&seed, None)).unwrap()
+}
+
+#[cfg(test)]
 fn compile_scenario(pattern: &str, test: &str) -> TestPlan {
     compile_modules(&[("main.tsx", pattern), ("main.test.ts", test)])
 }
@@ -2531,7 +2537,7 @@ export const add = test("create a row", t => {
   return [ada.sends(app.add, {})];
 });"#,
     );
-    let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
+    let mut runner = start(&plan, &plan.tests[0]);
     let snap = runner.snapshot(0, 0).unwrap();
     let decl = runner.instances[0].declaration(0).unwrap();
     let handler = decl.handler("add").unwrap();
@@ -2721,7 +2727,7 @@ export const add = test("create a card", t => {
         .replace("REFUSED", refused)
         .replace("TOTALS", totals);
     let plan = compile_scenario(&source, &test);
-    let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
+    let mut runner = start(&plan, &plan.tests[0]);
     for step in &plan.tests[0].steps {
         runner.step(&step.action).unwrap();
     }
@@ -2918,7 +2924,7 @@ export const check = test("guard a projection", t => {
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     runner.step(&test.steps[0].action).unwrap();
     assert_eq!(
         runner.step(&test.steps[1].action).unwrap_err(),
@@ -2966,7 +2972,7 @@ export const check = test("read a code", t => {
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     for step in &test.steps[..3] {
         runner.step(&step.action).unwrap();
     }
@@ -3049,7 +3055,7 @@ export const check = test("ask about a door", t => {
         ),
     ]);
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     for step in &test.steps {
         runner.step(&step.action).unwrap();
     }
@@ -3095,7 +3101,7 @@ export const check = test("guard a page", t => {
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     runner.step(&test.steps[0].action).unwrap();
     assert_eq!(
         runner.step(&test.steps[1].action).unwrap_err(),
@@ -3122,7 +3128,7 @@ export const check = test("share the set across rows", t => {
     for count in ["seen.add(r.title).size", "mark(seen, r.title)"] {
         let plan = compile_scenario(&pattern.replace("COUNT", count), scenario);
         let test = &plan.tests[0];
-        let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+        let mut runner = start(&plan, test);
         runner.step(&test.steps[0].action).unwrap();
     }
 }
@@ -3143,7 +3149,7 @@ export const check = test("return only the first item", t => {
 });"#;
     let plan = compile_scenario(&pattern.replace("BODY", body), scenario);
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     runner.step(&test.steps[0].action).unwrap();
 }
 
@@ -3195,7 +3201,7 @@ export const check = test("slice only when enabled", t => {
 });"#;
     let plan = compile_scenario(&pattern.replace("EXPRESSION", expression), scenario);
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     for step in &test.steps {
         runner.step(&step.action).unwrap();
     }
@@ -3290,7 +3296,7 @@ export const check = test("filter after adding the title", t => {
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     runner.step(&test.steps[0].action).unwrap();
 }
 
@@ -3318,7 +3324,7 @@ export const check = test("filter before adding the title", t => {
     ] {
         let plan = compile_scenario(&pattern.replace("MUTATION", mutation), scenario);
         let test = &plan.tests[0];
-        let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+        let mut runner = start(&plan, test);
         runner.step(&test.steps[0].action).unwrap();
     }
 }
@@ -3445,7 +3451,7 @@ export const add = test("push through an optional array", t => {
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     for step in &test.steps {
         runner.step(&step.action).unwrap();
     }
@@ -3489,7 +3495,7 @@ export const add = test("shallow array spread", t => {
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     for step in &test.steps {
         runner.step(&step.action).unwrap();
     }
@@ -3539,7 +3545,7 @@ export const add = test("shallow collection snapshots", t => {
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     for step in &test.steps {
         runner.step(&step.action).unwrap();
     }
@@ -3578,7 +3584,7 @@ export const add = test("append", t => {
 });"#;
     let plan = compile_scenario(pattern, test);
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     let (denied, allowed) = test.steps.split_last().unwrap();
     for step in allowed {
         runner.step(&step.action).unwrap();
@@ -3641,7 +3647,7 @@ export const add = test("private priority", t => {
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     for step in &test.steps {
         runner.step(&step.action).unwrap();
     }
@@ -3699,7 +3705,7 @@ export const notes = test("personal notes", t => {
   ];
 });"#,
     );
-    let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
+    let mut runner = start(&plan, &plan.tests[0]);
     let ada = runner.snapshot(0, 0).unwrap();
     let second = runner.snapshot(1, 0).unwrap();
     let ben = runner.snapshot(2, 0).unwrap();
@@ -3827,7 +3833,7 @@ export const check = test("read stored check-ins", t => {
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     let (private_read, allowed) = test.steps.split_last().unwrap();
     for step in allowed {
         runner.step(&step.action).unwrap();
@@ -3866,7 +3872,7 @@ export const check = test("read recursive rows", t => {
             .replace("STEPS", steps),
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     for step in &test.steps {
         runner.step(&step.action)?;
     }
@@ -3946,7 +3952,7 @@ export const add = test("add an item", t => {
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     for step in &test.steps {
         runner.step(&step.action).unwrap();
     }
@@ -3980,7 +3986,7 @@ export const select = test("personal selection",t=>{
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     for step in &test.steps {
         runner.step(&step.action).unwrap();
     }

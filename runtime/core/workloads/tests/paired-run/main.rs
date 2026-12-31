@@ -1,12 +1,13 @@
 //! Repeats every pattern test in browser pages on a server. A press must not
 //! show anything before the answer that neither the page before the press nor
-//! the page after the answer shows (T-REPLICA-4).
+//! the page after the answer shows (T-REPLICA-4). Each page has to stay open
+//! to the end of its test.
 #![cfg(not(target_arch = "wasm32"))]
 
 mod compare;
 mod page;
 mod repeat;
-#[path = "../../server/tests/support/review.rs"]
+#[path = "../../../server/tests/support/review.rs"]
 mod review;
 
 use compare::Class;
@@ -16,7 +17,7 @@ use std::{
 };
 
 /// How many tests share the files, so that they can run at the same time.
-const PARTS: usize = 12;
+const PARTS: usize = 24;
 
 fn test_files(dir: &Path, found: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("a folder of patterns") {
@@ -40,7 +41,7 @@ fn check(part: usize) {
     let _ = write!(std::io::stderr(), "{}", repeat::table(&records));
     let wrong: Vec<_> = records
         .iter()
-        .filter(|record| record.class == Class::Different)
+        .filter(|record| matches!(record.class, Class::Different | Class::Lost))
         .map(|record| serde_json::to_string_pretty(record).expect("a record"))
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -77,4 +78,16 @@ parts! {
     part_10 9
     part_11 10
     part_12 11
+    part_13 12
+    part_14 13
+    part_15 14
+    part_16 15
+    part_17 16
+    part_18 17
+    part_19 18
+    part_20 19
+    part_21 20
+    part_22 21
+    part_23 22
+    part_24 23
 }

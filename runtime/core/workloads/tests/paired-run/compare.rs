@@ -140,3 +140,61 @@ pub fn compare(
     }
     (Class::Partly, missing)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// A page with a paragraph for each text, numbered in order from one.
+    fn page(texts: &[&str]) -> Vec<Element> {
+        let numbered = (1..).zip(texts);
+        let paragraph = |(number, text): (u32, &&str)| Element {
+            number,
+            tag: "p".into(),
+            text: text.to_string(),
+            own: text.to_string(),
+            attributes: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            value: Value::Null,
+            checked: false,
+            events: vec![],
+        };
+        numbered.map(paragraph).collect()
+    }
+
+    #[test]
+    fn a_press_is_classed_by_what_the_answer_still_changes() {
+        for (before, predicted, settled, class) in [
+            (vec!["1"], vec!["2"], vec!["2"], Class::Equal),
+            (vec!["1"], vec!["1"], vec!["1"], Class::Unchanged),
+            (vec!["1"], vec!["1"], vec!["2"], Class::Waited),
+            (
+                vec!["1", "a"],
+                vec!["2", "a"],
+                vec!["2", "b"],
+                Class::Partly,
+            ),
+            (vec!["1"], vec!["3"], vec!["2"], Class::Different),
+            (vec!["1"], vec!["1", "new"], vec!["2"], Class::Different),
+            (vec!["1"], vec!["1", ""], vec!["1", "new"], Class::Different),
+        ] {
+            let pages = [&before, &predicted, &settled].map(|texts| page(texts));
+            let (found, detail) = compare(&pages[0], &pages[1], &pages[2]);
+            assert_eq!(
+                found, class,
+                "{before:?} {predicted:?} {settled:?}: {detail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_order_of_neither_page_is_different() {
+        let [first, second, third] = [0, 1, 2].map(|i| page(&["a", "b", "c"])[i].clone());
+        let before = [first.clone(), second.clone(), third.clone()];
+        let settled = [second.clone(), first.clone(), third.clone()];
+        let predicted = [third, second, first];
+        let (class, _) = compare(&before, &predicted, &settled);
+        assert_eq!(class, Class::Different);
+    }
+}

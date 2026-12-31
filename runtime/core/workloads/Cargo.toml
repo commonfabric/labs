@@ -68,14 +68,6 @@ path = "chat-extensions/tests.rs"
 name = "mail"
 path = "mail/tests.rs"
 
-[[test]]
-name = "paired-run"
-path = "paired-run/tests.rs"
-
-[[example]]
-name = "paired-run"
-path = "paired-run/main.rs"
-
 [[example]]
 name = "mail-store"
 path = "mail/figures.rs"
