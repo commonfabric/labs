@@ -50,6 +50,16 @@ the label of the reference (`members.rs` in `server/src/exec_core/composition/`,
 `server/src/directory/remote.rs`), so a stored answer reaches everybody who may
 read the reference.
 
+### Undo and branch events
+
+An undo uses the declarations of the version that owns each row (LIFE-100).
+Where the declaration names the current person or the people of an input, the
+value keeps its recorded readers. Each read still applies the live declaration.
+
+A branch reports `unsupported` for an event that creates an instance, sends to
+another instance ([change 4c of plan 5](05-one-event-path.md)) or stores a new
+reference to a pattern. A merge runs the event again (LIFE-23).
+
 ## Target
 
 Only the kernel creates a `Denied`, and only a `Denied` gives a new refusal
@@ -143,18 +153,6 @@ place, as a sub-pattern does, and its fixed text goes. *Removed:*
 `server/tests/support/instance_bindings.rs`: a second list stays; adding and
 removing the private row changes the mark and nothing else; a member's `PerUser`
 row leaves the list of another member whole. +600 −300. Depends on 5.
-
-**7. An undo looks up the version that each row uses.** Built (LIFE-100). A row
-has the declarations of the plan that its own instance runs
-(`store/src/history/declarations.rs`), so "Undo" works on the instances that a
-page creates and, after an update of them, in the rest of the space. A branch
-opens them and takes their events. A value whose declared label names the
-current person can be undone and shown on a branch. The undo leaves its readers
-as they were. On a branch, a value that is declared for somebody else withholds
-only itself, as on the main line. Not built: labels that name the people of an
-input, and an event on a branch that creates an instance, sends to another
-instance or stores a new reference to a pattern. These acts are refused
-with `unsupported` and the case `branch`.
 
 **8. Later: a version that cannot be read takes only its own pattern from a
 branch.** Opening a branch replays its events in order. If one of them saved a

@@ -80,7 +80,6 @@ exception names the change that removes it.
 | Read a list | Another node of one deployment | `not-found` | 9.8 |
 | Read a list | Another deployment | `not-found` | 9.6, 9.8 |
 | Wake a rule with a change to its source | Both peer cases | No value | 9.8, 9.9 |
-| See why the called handler failed | One space | `policy` | 1.3 |
 | See why a value is hidden | All five places | `not-found` | 1.5 |
 | Read while the peer is away | Both peer cases | `not-found` | 1.5 |
 | Store a change from a rule's source | Two spaces on one node | `policy` | 2.5 |

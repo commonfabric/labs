@@ -617,7 +617,7 @@ impl Branch {
                     if row.issuer.is_some_and(|issuer| issuer != actor.0) {
                         authorize(store, actor, Role::Owner)?;
                     }
-                    policy.delete(store, relation, row, &[])?;
+                    policy.delete(store, relation, row, None)?;
                 }
                 writes.insert((relation, id), None);
             }

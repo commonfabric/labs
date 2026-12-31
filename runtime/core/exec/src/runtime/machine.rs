@@ -215,6 +215,8 @@ struct Slot {
     datum: Datum,
     mutable: Option<Rc<RefCell<LocalCollection>>>,
     scan_item: bool,
+    /// The integrity that an instruction needs to use this state input.
+    requires: Option<PolicyId>,
 }
 
 impl Slot {
@@ -223,6 +225,7 @@ impl Slot {
             datum,
             mutable: None,
             scan_item: false,
+            requires: None,
         }
     }
 
@@ -256,6 +259,7 @@ impl Slot {
             datum: Datum::new(Value::Undefined, datum.label),
             mutable: Some(cell),
             scan_item: false,
+            requires: None,
         }
     }
 }
@@ -666,6 +670,9 @@ pub(crate) fn execute(
             }
         }
         let mut inputs = crate::map_vec(args, Slot::immutable);
+        if let Some(id) = handler {
+            vm.mark_state(id, inputs.get_mut(1..).unwrap_or_default())?;
+        }
         for (index, rows) in query.scans {
             let arg = &mut inputs[index];
             *arg = Slot::scan(rows, arg.datum.label.clone());
@@ -897,7 +904,16 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(value)
     }
 
+    /// Reads the value of a slot for an instruction that uses it.
     fn datum(&mut self, slot: &Slot) -> Step<Datum> {
+        let value = self.peek(slot)?;
+        if slot.requires.is_some() {
+            self.check_use(slot.requires, &value)?;
+        }
+        Ok(value)
+    }
+
+    fn peek(&mut self, slot: &Slot) -> Step<Datum> {
         let mut datum = slot.datum.clone();
         if let Some(cell) = &slot.mutable {
             let local = cell.borrow();
@@ -919,7 +935,7 @@ impl<'p> Machine<'p, '_, '_> {
     /// Like `datum()`, except that it borrows a value that cannot change.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn datum_ref<'f>(&mut self, slot: &'f Slot) -> Step<Cow<'f, Datum>> {
-        if slot.mutable.is_some() {
+        if slot.mutable.is_some() || slot.requires.is_some() {
             return self.datum(slot).map(Cow::Owned);
         }
         self.operand(&slot.datum.label)?;
@@ -953,7 +969,7 @@ impl<'p> Machine<'p, '_, '_> {
     /// Stops at a value of another instance that failed. A view goes on with
     /// the parts that did not fail. Nothing else runs on a value of which a
     /// part failed (VIEW-84), since a comparison would answer for that part.
-    fn whole(&mut self, value: &Datum) -> Step<()> {
+    fn whole(&mut self, value: &Datum, name: Option<&Text>) -> Step<()> {
         if matches!(*value.value, Value::Reason(_)) {
             self.available(value.clone())?;
         } else if self.isolated || !value.has_failure() {
@@ -961,6 +977,9 @@ impl<'p> Machine<'p, '_, '_> {
         }
         let label = value.joined_label(self.labels)?;
         self.use_read_label(&label)?;
+        if self.handler.is_some() && value.reason() == Some(UnavailableReason::Error) {
+            return Err(Self::failed_member(name));
+        }
         Err(Failure::read_refused())
     }
 
@@ -1069,6 +1088,7 @@ impl<'p> Machine<'p, '_, '_> {
             datum: slot.datum.with_label(label),
             mutable: slot.mutable.clone(),
             scan_item: slot.scan_item,
+            requires: slot.requires,
         })
     }
 
@@ -1214,6 +1234,14 @@ impl<'p> Machine<'p, '_, '_> {
         self.result(value, false).map(Some)
     }
 
+    /// Name the member that failed without disclosing its provider's error.
+    fn failed_member(name: Option<&Text>) -> Failure {
+        let mut message: Vec<u16> = "The value \"".encode_utf16().collect();
+        message.extend(name.map(Text::to_utf16).unwrap_or_default());
+        message.extend("\" of another instance is not available.".encode_utf16());
+        RunFault::FailedAssertion(Text::from_utf16(&message)).into()
+    }
+
     /// Reads a member that has no value. One that its provider failed to
     /// supply makes only the expression around it in a view unavailable
     /// (VIEW-80), and refuses an event by the member's name (VIEW-84). In any
@@ -1232,10 +1260,7 @@ impl<'p> Machine<'p, '_, '_> {
                 return self.immutable_result(Value::Reason(UnavailableReason::Error));
             }
             if failed && self.handler.is_some() {
-                let mut message: Vec<u16> = "The value \"".encode_utf16().collect();
-                message.extend(name.map(Text::to_utf16).unwrap_or_default());
-                message.extend("\" of another instance is not available.".encode_utf16());
-                return Err(RunFault::FailedAssertion(Text::from_utf16(&message)).into());
+                return Err(Self::failed_member(name));
             }
         }
         // The host gives a missing and an unreadable member the same status.

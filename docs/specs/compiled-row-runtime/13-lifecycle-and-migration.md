@@ -1291,7 +1291,10 @@ an outcome, a retry key, and a place in the batch log
   revocations in place, leaves out expired rows and keeps a raised floor in
   force. An undo and a branch work for the instances that a page creates,
   also when an update of the page gave the later ones another version, and
-  for values whose declared label names the current person.
+  for values whose declared label names the current person. An undo keeps
+  the recorded readers of a value whose declaration names people through an
+  input. A branch reports an unsupported creation, call or new pattern
+  reference as `unsupported`.
 - **T-LIFE-9. Parity.** For each workload pattern, a pattern test covers
   each behavior kept from the original, by a send and by an activation of
   the rendered control, with no browser. The cases include a person who has

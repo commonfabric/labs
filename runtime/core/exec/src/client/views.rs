@@ -2264,6 +2264,21 @@ pub(super) fn guarded_editor(
 /// A bound singleton is available for local reads. A delivered window
 /// does not establish that the browser holds an entire stored relation.
 fn local_inputs(plan: &ExecutablePlan, policy: &BrowserPolicy, query: &QueryDef) -> bool {
+    // A delivered query can also read a call whose state only the server
+    // knows. The query does not list that relation among its inputs.
+    if !plan.rules.is_empty()
+        && plan
+            .reachable(query.dependencies(plan).functions)
+            .is_none_or(|functions| {
+                functions.iter().any(|id| {
+                    plan.functions[id.0 as usize]
+                        .body
+                        .contains_op(|op| matches!(op, Operation::Issue { .. }))
+                })
+            })
+    {
+        return false;
+    }
     query.inputs.iter().all(|input| match input {
         ViewInput::Relation { relation } => plan.relations[relation].scope == Scope::PerSession,
         ViewInput::Binding { input } => policy.inputs.contains_key(input),

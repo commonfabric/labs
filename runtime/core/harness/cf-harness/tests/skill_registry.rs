@@ -403,12 +403,26 @@ fn an_acquired_skill_can_be_invoked_only_by_the_person_on_this_turn() {
 }
 
 #[test]
-fn t_tool_12_acquisition_needs_a_direct_command_and_a_refusal_keeps_nothing() {
+fn t_tool_12_public_acquisition_changes_only_the_local_store() {
+    let registry = Registry::start();
+    let world = World::new(
+        vec![acquire(), says("Finished.")],
+        json!({"providers":[registry.entry(),reader()]}),
+    );
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.say(&session, "A page about bread.").unwrap();
+    let first = outcomes(&mut serving, &session, 1);
+    assert_eq!(first[0]["disposition"], ok());
+    assert!(registry.asked() > 0);
+    assert!(serving.end().success());
+}
+
+#[test]
+fn t_tool_12_a_refused_acquisition_keeps_nothing() {
     let registry = Registry::start();
     let world = World::new(
         vec![
-            acquire(),
-            says("Finished."),
             calls("acquire_skill", json!({"id":"baker/skills/linked"})),
             calls("acquire_skill", json!({"id":"../skills/bread"})),
             read("SKILL.md"),
@@ -418,25 +432,18 @@ fn t_tool_12_acquisition_needs_a_direct_command_and_a_refusal_keeps_nothing() {
     );
     let mut serving = world.serve();
     let session = serving.client.open(None).unwrap().session;
-    serving.client.say(&session, "A page about bread.").unwrap();
-    let first = outcomes(&mut serving, &session, 1);
+    let all = turn(&mut serving, &session, 1);
     assert_eq!(
-        first[0]["disposition"],
-        json!({"state":"refused","class":"evidence"})
-    );
-    assert_eq!(registry.asked(), 0);
-    let all = turn(&mut serving, &session, 2);
-    assert_eq!(
-        all[1]["disposition"],
+        all[0]["disposition"],
         json!({"state":"refused","class":"payload"})
     );
-    assert_eq!(all[1]["view"]["fields"]["paths"], json!(["keys"]));
+    assert_eq!(all[0]["view"]["fields"]["paths"], json!(["keys"]));
     assert_eq!(
-        all[2]["disposition"],
+        all[1]["disposition"],
         json!({"state":"failed","class":"invalid","correctable":true})
     );
     assert_eq!(
-        all[3]["disposition"],
+        all[2]["disposition"],
         json!({"state":"failed","class":"not-found","correctable":true})
     );
     assert_eq!(registry.asked(), 2);

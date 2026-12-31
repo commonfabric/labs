@@ -3517,6 +3517,7 @@ impl Execution<'_> {
             }
             .ok_or(ReasonClass::NotFound)?
         };
+        let narrowed = projection.narrowed;
         if let Some(rows) = prefix {
             // Only the projection knows which stored fields supply the inputs.
             let edited = rows.keys().map(|(key, _)| key.relation);
@@ -3907,7 +3908,7 @@ impl Execution<'_> {
                     });
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
-                    let target = self.foreign_instance(&external, id);
+                    let target = self.foreign_instance(&external, id)?;
                     if let Some(target) = target
                         && let Some(directory) = self.application.directory.upgrade()
                         && directory.elsewhere(target.space)
@@ -3967,7 +3968,7 @@ impl Execution<'_> {
                     }
                     // While the other space is closed, a handler can store a
                     // reference that this space has already, or not use it.
-                    let stored = !wished && self.foreign_instance(&BTreeMap::new(), id).is_some();
+                    let stored = !wished && self.foreign_instance(&BTreeMap::new(), id)?.is_some();
                     if projected.is_none()
                         && stored
                         && live.withhold(
@@ -4041,7 +4042,7 @@ impl Execution<'_> {
                 }
             }
         }
-        self.admit_calls(plan, handler, &mut world, &mut labels);
+        self.admit_calls(plan, handler, &mut world, &mut labels)?;
         // Only these events write to a list of another instance so far.
         let lends = installed.branch.is_none()
             && matches!(input, Input::Verb(..) | Input::Call(_) | Input::Response(_));
@@ -4483,9 +4484,21 @@ impl Execution<'_> {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
+        // The labels of a call into another space can depend on every row.
+        let calls_another_space = || -> Result<bool, ReasonClass> {
+            for entry in &run.changes {
+                if let Change::SendMember(target, ..) = &entry.change
+                    && let Some(id) = target.instance()
+                    && self.outgoing_target(&external, id)?.is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
         // Dense renumbering needs the omitted prefix. Retry before preparing
         // any effects, with fresh allocation counters and the same ingress.
-        if !full && !world.append_fits(&run.changes) {
+        if !full && (!world.append_fits(&run.changes) || narrowed && calls_another_space()?) {
             return self.prepare_event(
                 input,
                 installed,

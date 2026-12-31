@@ -78,6 +78,32 @@ impl Recipient {
     pub fn may_send(self, delivered: &crate::Label) -> bool {
         self.accepts(delivered.confidentiality.is_empty())
     }
+
+    /// Checks one transfer of already delivered inputs. Only a command
+    /// selected for this transfer can lift its author's restrictions.
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn may_leave<'a>(
+        self,
+        known: Option<&crate::Label>,
+        changes: bool,
+        mut commands: impl Iterator<Item = &'a crate::PromptSlotInfluence>,
+        release: Option<usize>,
+    ) -> Result<(), Check> {
+        let known = known.ok_or(Check::Readers)?;
+        if !self.may_send(known) {
+            let command = release.and_then(|index| commands.nth(index));
+            if !command.is_some_and(|command| {
+                command.role == crate::PromptSlotRole::DirectCommand
+                    && crate::links::may_lift(known, &command.subject)
+            }) {
+                return Err(Check::Readers);
+            }
+        } else if changes && !commands.any(|c| c.role == crate::PromptSlotRole::DirectCommand) {
+            return Err(Check::Integrity);
+        }
+        Ok(())
+    }
 }
 
 /// The answer of a check.
