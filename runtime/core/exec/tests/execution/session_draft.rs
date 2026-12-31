@@ -981,21 +981,69 @@ fn a_press_waits_only_for_a_value_that_it_reads() {
         let earlier = press(&mut core, first, 2.).event.unwrap();
         let next = press(&mut core, 0, 3.);
         let what = (first, filled, set);
-        let awaited = if waits {
-            vec![earlier.id.clone()]
-        } else {
-            vec![]
-        };
-        assert_eq!(next.awaits, awaited, "{what:?}");
         assert_eq!(next.event.is_none(), waits, "{what:?}");
-        if waits {
+        assert_eq!(next.wait.is_some(), waits, "{what:?}");
+        if let Some(wait) = next.wait {
+            assert_eq!(wait.earlier, [earlier.id.clone()], "{what:?}");
             core.frame(settled(2, earlier.id, Outcome::Committed))
                 .unwrap();
             core.tick(4.).unwrap();
-            let again = press(&mut core, 0, 5.);
-            assert!(again.awaits.is_empty() && again.event.is_some(), "{what:?}");
+            let gesture = Gesture {
+                binding: 0,
+                ..click(instance)
+            };
+            let mode = GestureMode::Commit {
+                behind: 0,
+                waited: wait.number,
+            };
+            let again = core.gesture_with(gesture, 5., mode, Ok).unwrap();
+            assert!(again.wait.is_none() && again.event.is_some(), "{what:?}");
         }
     }
+}
+
+/// The browser does not know what a called verb uses. A press after one that calls
+/// it and still waits therefore keeps its place (CLIENT-141).
+#[test]
+fn a_press_stays_behind_a_waiting_press_that_calls_an_instance() {
+    let source = r#"
+    import { type Default, handler, type InstanceRef, pattern, type PatternState,
+        type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
+    interface Page {
+        count: Default<number, 0>;
+        draft: PerSession<Default<string, "">>;
+        board?: InstanceRef<{ add: Verb<{ text: string }> }>;
+    }
+    const send = handler<void, Page>((_, s) => {
+        const board = s.board;
+        if (board) board.add({ text: s.draft });
+    });
+    const count = handler<void, Pick<Page, "count">>((_, s) => { s.count = s.count + 1; });
+    const set = handler<void, Page>((_, s) => { s.draft = "set"; });
+    export const ListView = pattern((s: PatternState<Page>) => ({
+        set: set(s),
+        [UI]: <div>
+            <button onClick={send(s)}>Send</button>
+            <button onClick={count(s)}>Count</button>
+        </div>,
+    }));
+    "#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    core.send_called_values(true);
+    let press = |core: &mut BrowserCore, binding, time| {
+        let gesture = Gesture {
+            binding,
+            ..click(instance)
+        };
+        core.submit(gesture, time).unwrap()
+    };
+    let first = press(&mut core, 0, 2.).event.unwrap();
+    // Nothing waits yet, so this one goes out behind the first.
+    assert!(press(&mut core, 1, 3.).event.is_some());
+    let held = press(&mut core, 0, 4.).wait.unwrap();
+    assert_eq!(held.earlier, [first.id]);
+    let later = press(&mut core, 1, 5.).wait.unwrap();
+    assert_eq!(later.earlier, [held.id]);
 }
 
 /// The result for the event's own instance has what its handler changed and what a

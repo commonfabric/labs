@@ -186,13 +186,17 @@ async fn a_press_waits_for_the_answer_to_a_call_that_changes_what_it_reads() {
     let mut app = page(EMPTY, "item.take();").await;
     write(&mut app, 0, 0).await;
     let first = app.submit(0, click("Note"));
-    assert!(app.submit(0, click("Note")).waits_for(&first));
     // The poll has its own lines, and the note's own button reads none.
     let other = app.submit(0, click("Poll"));
+    assert!(!other.waits_for(&first));
+    let again = app.submit(0, click("Note"));
+    assert!(again.waits_for(&first));
     let line = app.submit(0, click("Write").nth(0));
     assert!(!line.waits_for(&first));
     committed(&app.settle(first).await);
     committed(&app.settle(other).await);
+    // The line that the tab got since then is not in the call.
+    committed(&app.settle(again).await);
     assert_eq!(shown(&app, 0)[0], ["1", "1", "none"]);
     committed(&app.fire(0, click("Note")).await);
     assert_eq!(shown(&app, 0)[0], ["2", "0", "none"]);

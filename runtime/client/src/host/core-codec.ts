@@ -42,18 +42,11 @@ export interface RenderBatch {
 export type SubmitResult =
   & RenderBatch
   & (
-    | {
-      readonly event?: undefined;
-
-      /**
-       * The pending events whose answers the gesture needs before it can enter
-       * (CLIENT-53).
-       */
-      readonly awaits?: readonly string[];
-    }
+    | { readonly event?: undefined; readonly wait?: GestureWait }
     | {
       readonly event: EventMessage;
       readonly subId: number;
+      readonly wait?: undefined;
 
       /** The pending events that this one can run before (CLIENT-139). */
       readonly independentOf?: readonly string[];
@@ -80,6 +73,26 @@ export interface PaintedPlace {
 }
 
 /**
+ * A press that uses a value which an earlier press can still change. The host
+ * makes the same gesture again when the earlier ones have their answers.
+ */
+export interface GestureWait {
+  readonly subId: number;
+
+  /** Names the press when the host makes the gesture again. */
+  readonly number: number;
+
+  /** The identifier of the event that the press can still make. */
+  readonly id: string;
+
+  /** Whether the person made one of the earlier presses in the same way. */
+  readonly repeats: boolean;
+
+  /** The identifiers of the events of the earlier presses. */
+  readonly earlier: readonly string[];
+}
+
+/**
  * The browser core's representation of gestures and render batches. Reply
  * decoders receive the success payload after the CRAB header and status.
  * Use `FrameReader` in payload mode to read its UTF-16 text fields.
@@ -92,8 +105,9 @@ export interface HostCoreCodec {
   /**
    * Encodes one gesture as a CRAB request. The bridge adds the host time.
    * `behind` counts the `Baseline` changes applied since the person made it.
+   * `waited` is the number of a press that has waited (`GestureWait`).
    */
-  encodeGesture(event: RenderEvent, behind?: number): Bytes;
+  encodeGesture(event: RenderEvent, behind?: number, waited?: number): Bytes;
 
   /** Asks for the place of each painted template, for the editors in them. */
   encodeLocate(painted: readonly InstanceRef[]): Bytes;

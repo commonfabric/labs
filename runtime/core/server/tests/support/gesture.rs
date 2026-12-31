@@ -111,6 +111,7 @@ pub fn carries(message: &ServerMessage, text: &str) -> bool {
 pub struct View {
     elements: Vec<Element>,
     pub refused: bool,
+    wait: Option<Wait>,
     /// The page does not know what a saved event changed in it (CLIENT-144).
     pub unreturned: bool,
 }
@@ -191,18 +192,27 @@ pub struct Submission {
     actor: usize,
     pub predicted: View,
     pub event: Option<EventMessage>,
-    reply: Vec<u8>,
+    /// The gesture of a press that waits for the answer to an earlier one.
+    waits: Option<Vec<u8>>,
 }
 
 impl Submission {
-    /// Whether the core made no event of the gesture, because it needs the answer
-    /// to `earlier` first.
+    /// Whether the core keeps the press until `earlier` has its answer.
     #[allow(dead_code)]
     pub fn waits_for(&self, earlier: &Submission) -> bool {
-        let earlier = &earlier.event.as_ref().unwrap().client_event_id;
-        let mut parts = self.reply.windows(earlier.len());
-        self.event.is_none() && parts.any(|part| part == earlier)
+        let id = &earlier.event.as_ref().unwrap().client_event_id;
+        let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+        let wait = self.predicted.wait.as_ref();
+        wait.is_some_and(|wait| wait.earlier.contains(&id))
     }
+}
+
+/// What the core tells the host about such a press.
+#[derive(Clone, Debug, Deserialize)]
+struct Wait {
+    number: u32,
+    repeats: bool,
+    earlier: Vec<String>,
 }
 
 /// The actor's submission and correlated server outcome. Local gestures have no outcome.
@@ -1192,13 +1202,32 @@ impl Harness {
             actor,
             predicted: viewer.view.clone(),
             event,
-            reply,
+            waits: viewer.view.wait.is_some().then_some(encoded),
         }
+    }
+
+    /// Makes the gesture of a press that has waited again, as the host does
+    /// once the earlier presses have their answers.
+    fn look_again(&mut self, submission: Submission) -> Submission {
+        let (Some(encoded), Some(wait)) = (&submission.waits, &submission.predicted.wait) else {
+            return submission;
+        };
+        let (mut encoded, wait) = (encoded.clone(), wait.clone());
+        let number = encoded.len() - 4;
+        encoded[number..].copy_from_slice(&wait.number.to_le_bytes());
+        let submission = self.submit_timed(submission.actor, encoded);
+        assert!(submission.waits.is_none(), "The press still waits");
+        // The host says nothing about a press that repeats another one.
+        if wait.repeats && submission.event.is_none() {
+            self.viewers[submission.actor].view.refused = false;
+        }
+        submission
     }
 
     /// Send a staged event once and drain each viewer's own frames. The
     /// server sends the outcome only to the originating session.
     pub async fn settle(&mut self, submission: Submission) -> Delivery {
+        let submission = self.look_again(submission);
         let mut broadcasts = 0;
         let mut outcome = None;
         if let Some(event) = &submission.event {
@@ -1227,6 +1256,13 @@ impl Harness {
             outcome,
             broadcasts,
         }
+    }
+
+    /// Lets a viewer send each press at once, as the page of an older build
+    /// does (CLIENT-141).
+    #[allow(dead_code)]
+    pub fn never_waits(&mut self, index: usize) {
+        self.viewers[index].core.never_waits();
     }
 
     /// Dispatch, paint the immediate result, then settle any outbound event.

@@ -605,19 +605,22 @@ impl BrowserCore {
     }
 
     /// The pending events that can still change values of the tab which an event
-    /// of `page` reads. Only the server runs the verbs that they call, so this
+    /// from `press` reads. Only the server runs the verbs that they call, so this
     /// browser has the new values once it has the answer. `own` is the handler of
     /// the event if it belongs to the page's instance. The browser has no value of
     /// an instance whose plan it lacks. The event then states none.
     pub(super) fn awaited(
         &self,
-        page: &BrowserSubscription,
+        press: &waiting::Waiting,
         policy: &BrowserPolicy,
         own: Option<HandlerId>,
         calls: Option<&Calls>,
     ) -> Vec<Vec<u8>> {
-        let space = &page.space;
-        let earlier = || self.pending.iter().filter(|event| event.space == *space);
+        let space = &press.space;
+        let earlier = || {
+            let events = self.pending.iter();
+            events.filter(|event| event.space == *space && event.ordinal < u64::from(press.number))
+        };
         if !earlier().any(|event| event.calls.is_some() || !event.known) {
             return vec![];
         }
@@ -644,7 +647,7 @@ impl BrowserCore {
             let plan = plan.verified();
             let called = calls.is_some_and(|calls| calls.reach(instance));
             let verbs = plan.interface.verbs.values().map(|verb| verb.handler);
-            let own = own.filter(|_| *instance == *page.instance);
+            let own = own.filter(|_| *instance == *press.instance);
             let readers = verbs.filter(|_| called).chain(own);
             let readers: Vec<_> = readers
                 .filter_map(|handler| plan.handlers.get(&handler))
@@ -749,7 +752,7 @@ impl BrowserCore {
                 let change = RowChange::Set(key, slot.field, value);
                 edits.push(restored(&self.labels.public(), destination, change));
             }
-            self.finalize(SessionOverlay {
+            let overlay = SessionOverlay {
                 ordinal: unshown.ordinal,
                 space: unshown.space,
                 instance: instance.to_vec(),
@@ -759,20 +762,27 @@ impl BrowserCore {
                 returned: true,
                 typed: false,
                 uncertain: Default::default(),
-            });
+            };
+            for press in &mut self.waiting {
+                press.follow(&overlay);
+            }
+            self.finalize(overlay);
         }
     }
 
     /// What this tab has changed in other instances and one of their verbs can
     /// read. The server runs the verbs that a handler calls, and the event names
     /// these fields and lists (CLIENT-53). A field or list has its value if the
-    /// server may have it and the event can call the instance.
+    /// server may have it and the event can call the instance. A `press` that has
+    /// waited has the values from the time when the person made it.
     pub(super) fn called_values(
         &mut self,
         space: &[u8],
         policy: &BrowserPolicy,
         calls: &Calls,
+        press: Option<&waiting::Waiting>,
     ) -> Result<TabValues, Refusal> {
+        let waited = press.filter(|press| !press.earlier.is_empty());
         let sends = |instance: &[u8; 32]| calls.reach(instance);
         // An instance can have a new version of its pattern since the tab got a value.
         let latest = |instance: &[u8; 32], hash: PlanHash| {
@@ -816,7 +826,7 @@ impl BrowserCore {
                     }
                 }
             };
-        for state in &self.session_local {
+        for state in waited.map_or(&self.session_local, |press| &press.tab) {
             let (space, instance) = (&state.space, &state.instance);
             collect(
                 state.ordinal,
@@ -827,7 +837,8 @@ impl BrowserCore {
                 state.returned,
             );
         }
-        for event in &self.pending {
+        let before = waited.map_or(u64::MAX, |press| u64::from(press.number));
+        for event in self.pending.iter().filter(|event| event.ordinal < before) {
             let (space, instance) = (&event.space, &event.instance);
             collect(
                 event.ordinal,
