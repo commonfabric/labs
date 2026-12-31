@@ -38,6 +38,9 @@ fn repeatable(plan: &VerifiedPlan<'_>) -> Vec<bool> {
                 // The label of such a result is compared with everything that
                 // the run did, also before this call.
                 follows &= plan.static_result(*function).is_none();
+                // Two installations can endorse different transformations of
+                // the same plan. A caller would keep the endorsement with the result.
+                follows &= !plan.interface.transformations.contains_key(function);
             }
         });
         if !follows {

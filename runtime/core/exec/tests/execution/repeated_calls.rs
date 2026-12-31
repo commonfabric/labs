@@ -141,3 +141,104 @@ const above = (parent: Task | undefined): string => parent ? label(parent.text) 
     assert_ne!(before, after);
     assert_eq!(after, tasks.paint(None, 1_000_000));
 }
+
+/// A mounted instance can have its own dictionary even for a public constant.
+#[test]
+fn a_call_without_arguments_stays_with_its_viewer_and_dictionary() {
+    use super::*;
+
+    let mut plan = fixture();
+    let constant = plan_constant(&mut plan, INT, Literal::Int { value: 7 });
+    let mut body = PureBody::new(vec![]);
+    let mut value = body.constant(INT, constant);
+    for _ in 0..80 {
+        value = body.constant(INT, constant);
+    }
+    let function = body.finish(&mut plan, INT, value);
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let (bindings, authority) = Default::default();
+    let calls = RepeatedCalls::default();
+    let run = |labels: &mut LabelDictionary, name, partition| {
+        let viewer = session(labels, name, partition);
+        let world = world(labels);
+        let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let expected = eval.function(function, vec![], labels, 1000).unwrap();
+        let cached = eval.with_repeated_calls(&calls);
+        assert_eq!(
+            cached.function(function, vec![], labels, 1000).unwrap(),
+            expected
+        );
+        assert_eq!(expected.result.unwrap().label, labels.public());
+    };
+    let mut first = LabelDictionary::new();
+    run(&mut first, "alice", 0);
+    run(&mut first, "bob", 0);
+    run(&mut first, "alice", 1);
+    run(&mut LabelDictionary::new(), "alice", 0);
+    assert_eq!(calls.counts().repeated, 0);
+    run(&mut first, "alice", 0);
+    assert_eq!(calls.counts().repeated, 1);
+}
+
+/// A depth fault includes work the caller did before entering the function.
+#[test]
+fn a_nested_depth_fault_keeps_the_label_of_earlier_work() {
+    use super::*;
+    use commonfabric_core_oplib::collections::MAX_DEPTH;
+
+    let mut plan = fixture();
+    let mut body = PureBody::new(vec![INT]);
+    let (mut ty, mut value) = (INT, ValueId(0));
+    for _ in 0..=MAX_DEPTH {
+        ty = plan_type(&mut plan, TypeDef::Array { element: ty });
+        value = body.add(
+            ty,
+            Operation::ArrayNew {
+                elements: vec![value],
+            },
+        );
+    }
+    let deep = body.finish(&mut plan, ty, value);
+    let mut body = PureBody::new(vec![INT, INT]);
+    let array = plan_type(&mut plan, TypeDef::Array { element: INT });
+    body.add(
+        array,
+        Operation::ArrayNew {
+            elements: vec![ValueId(0)],
+        },
+    );
+    let result = body.add(
+        ty,
+        Operation::Call {
+            function: deep,
+            arguments: vec![ValueId(1)],
+        },
+    );
+    let caller = body.finish(&mut plan, ty, result);
+    plan.functions[caller.0 as usize].calls.insert(deep);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "alice", 0);
+    let world = world(&labels);
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let (bindings, authority) = Default::default();
+    let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    let secret = labels.intern(private()).unwrap();
+    let args = vec![
+        Datum::new(Value::Int(1), secret.clone()),
+        Datum::new(Value::Int(2), labels.public()),
+    ];
+    let expected = eval
+        .function(caller, args.clone(), &mut labels, 1_000_000)
+        .unwrap();
+    assert_eq!(expected.result.as_ref().unwrap_err().label, secret);
+    let calls = RepeatedCalls::default();
+    let cached = eval.with_repeated_calls(&calls);
+    assert_eq!(
+        cached
+            .function(caller, args, &mut labels, 1_000_000)
+            .unwrap(),
+        expected
+    );
+}

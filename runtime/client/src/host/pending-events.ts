@@ -21,7 +21,7 @@ export const EVENT_WINDOW = 16;
 
 /**
  * The larger window of a tab that closes. It leaves two places free, and one
- * more for each view, which then gives up its subscription.
+ * more for each subscription the page then releases.
  */
 const LAST_WINDOW = 30;
 
@@ -84,8 +84,11 @@ interface Pending {
   /** Display metadata kept only by queues that survive a build change. */
   readonly action?: UnconfirmedAction;
 
-  /** Earlier events this event depends on. */
-  readonly dependencies: readonly string[];
+  /**
+   * Earlier events that this event is given up with. The wire image names them
+   * all, also one with an unclear outcome, which is left out here.
+   */
+  dependencies: readonly string[];
 
   /** Earlier events that this one can run before (CLIENT-139). */
   readonly independentOf: ReadonlySet<string>;
@@ -118,11 +121,24 @@ interface Transmission {
   /** A lookup left the action waiting for another status check. */
   held?: boolean;
 
+  /**
+   * The server gave an answer that this client does not know. The event is
+   * neither sent nor asked about again in this session (CONN-28).
+   */
+  unclear?: boolean;
+
   /** Earliest time the server permits another attempt. */
   retryAt?: number;
 
   /** When the server last answered `busy`. */
   busyAt?: number;
+}
+
+/** Whether an event waits for an answer, or to be sent, in this session. */
+function waits(
+  transmission: Transmission | undefined,
+): transmission is Transmission {
+  return transmission !== undefined && !transmission.unclear;
 }
 
 /** The events of one space that wait during a flush. */
@@ -177,9 +193,15 @@ export class PendingEvents {
   /** Spaces that have replied to an event on this connection. */
   readonly #answered = new Set<string>();
 
-  /** Whether an invocation still needs a terminal reply, including retries. */
+  /**
+   * Whether an invocation still needs a terminal reply in this session,
+   * including retries.
+   */
   get pending() {
-    return this.#events.size > 0;
+    for (const { transmission } of this.#events.values()) {
+      if (!transmission?.unclear) return true;
+    }
+    return false;
   }
 
   /** Returns the target space of an event retained for settlement. */
@@ -192,9 +214,12 @@ export class PendingEvents {
     return this.#events.get(clientEventId)?.subId;
   }
 
-  /** Canceled sends can still have an ID while a reply is in flight. */
+  /**
+   * Whether an event still waits for an answer in this session. Canceled
+   * sends can still have an ID while a reply is in flight.
+   */
   hasTransmission(id: string): boolean {
-    return this.#events.get(id)?.transmission !== undefined;
+    return waits(this.#events.get(id)?.transmission);
   }
 
   /**
@@ -276,13 +301,16 @@ export class PendingEvents {
     return actions;
   }
 
-  /** The actions without a final answer, grouped by space, oldest first. */
+  /**
+   * The actions that wait for an answer in this session, grouped by space,
+   * oldest first.
+   */
   get waiting(): WaitingActions[] {
     const spaces = new Map<string, WaitingActions>();
     for (
       const { action, transmission, space, since } of this.#events.values()
     ) {
-      if (!action || !transmission) continue;
+      if (!action || !waits(transmission)) continue;
       const known = spaces.get(space);
       spaces.set(
         space,
@@ -292,6 +320,20 @@ export class PendingEvents {
       );
     }
     return [...spaces.values()];
+  }
+
+  /**
+   * The events that the server may not have read on this connection, and the
+   * later ones that depend on them. If the server ended the session because it
+   * could not read an event, that event is one of these.
+   */
+  get unread(): Set<string> {
+    const unread = new Set(this.#unread.map(({ id }) => id));
+    const ids = new Set<string>();
+    for (const [id, { dependencies }] of this.#events) {
+      if (unread.has(id) || dependencies.some((d) => ids.has(d))) ids.add(id);
+    }
+    return ids;
   }
 
   /** Whether an action still has to be sent, for the first time or again. */
@@ -326,6 +368,7 @@ export class PendingEvents {
     const removed = new Set<string>();
     const failed = new Set<string>();
     const busy = new Set<string>();
+    const unclear = new Set<string>();
 
     for (const outcome of outcomes) {
       // A second send of an event can be answered after the event is gone.
@@ -345,9 +388,17 @@ export class PendingEvents {
         } else if (pending.outstandingSends === 0) {
           removed.add(outcome.clientEventId);
         }
+      } else if (outcome.kind === "unknown" && transmission) {
+        transmission.sent = true;
+        transmission.held = false;
+        transmission.unclear = true;
+        unclear.add(outcome.clientEventId);
       } else {
         removed.add(outcome.clientEventId);
-        if (outcome.kind !== "committed" && outcome.kind !== "undisclosed") {
+        if (
+          outcome.kind !== "committed" && outcome.kind !== "undisclosed" &&
+          outcome.kind !== "unknown"
+        ) {
           failed.add(outcome.clientEventId);
         }
         // A stale review requires a fresh disclosure from the subscribed view.
@@ -368,6 +419,11 @@ export class PendingEvents {
     const again = new Map<string, string[]>();
     // A core-produced dependency always points to an earlier event.
     for (const [id, pending] of this.#events) {
+      // The page's core forgets the dependency too. From here on only the
+      // server decides whether the later event can run.
+      pending.dependencies = pending.dependencies.filter((dependency) =>
+        !unclear.has(dependency)
+      );
       if (
         pending.dependencies.some((dependency) => failed.has(dependency))
       ) {
@@ -378,7 +434,7 @@ export class PendingEvents {
         this.#events.delete(id);
         continue;
       }
-      if (!transmission) continue;
+      if (!waits(transmission)) continue;
       const { space, independentOf } = pending;
       const earlier = again.get(space) ?? [];
       if (busy.has(id) || !earlier.every((other) => independentOf.has(other))) {
@@ -432,13 +488,18 @@ export class PendingEvents {
     transmission.sent = false;
   }
 
+  /** Whether the page waits for the stored outcome of an event that it sent. */
+  isHeld(id: string): boolean {
+    return this.#events.get(id)?.transmission?.held ?? false;
+  }
+
   /** Fences old gestures and leaves journaled attempts to their recovery owner. */
   uncertain(journaled = false) {
     const events: EventMessage[] = [];
     const failures = new Map<string, RecoveryProblem>();
     for (const [id, pending] of this.#events) {
       const tx = pending.transmission;
-      if (!tx) continue;
+      if (!waits(tx)) continue;
       if (!tx.attempted) {
         if (pending.reviewed) {
           tx.held = true;
@@ -489,7 +550,7 @@ export class PendingEvents {
     const unsent = new Set<string>();
     for (const [id, pending] of this.#events) {
       const tx = pending.transmission;
-      if (!tx) continue;
+      if (!waits(tx)) continue;
       if (!tx.attempted && !restored.has(id)) {
         if (!pending.reviewed) continue;
         unsent.add(id);
@@ -503,16 +564,28 @@ export class PendingEvents {
     return { ids, unsent };
   }
 
+  /** Forgets which events the lost connection carried. */
+  disconnected(): void {
+    this.#unread = [];
+    this.#answered.clear();
+  }
+
+  /** Lets a new session ask about the events that the last one left unclear. */
+  nextSession(): void {
+    for (const { transmission } of this.#events.values()) {
+      if (transmission) transmission.unclear = false;
+    }
+  }
+
   /**
-   * Marks all outstanding events for retransmission on a new connection. The
-   * delays that the server stated on the last one end with it, because the
+   * Marks all events that wait for an answer for retransmission. The delays
+   * that the server stated on the last connection end with it, because the
    * server can have been restarted to repair what they waited for.
    */
   resend(): void {
-    this.#unread = [];
-    this.#answered.clear();
+    this.disconnected();
     for (const { transmission } of this.#events.values()) {
-      if (!transmission) continue;
+      if (!waits(transmission)) continue;
       transmission.sent = false;
       transmission.bytes = withoutDelivery(transmission.bytes);
       transmission.retryAt = undefined;
@@ -608,6 +681,11 @@ export class PendingEvents {
     return nextRetry;
   }
 
+  /** Removes events that are not to be sent again, whatever becomes of them. */
+  forget(ids: ReadonlySet<string>): void {
+    for (const id of ids) this.#events.delete(id);
+  }
+
   /** Drops the session's cached events. */
   clear(): void {
     this.#events.clear();
@@ -688,6 +766,8 @@ export interface EventStorage {
     key: string,
     records: ReturnType<PendingEvents["snapshot"]> | undefined,
   ): unknown;
+  /** Replaces a record by what `change` returns for it, in one transaction. */
+  update(key: string, change: (records: unknown) => unknown): unknown;
 }
 
 /** A failed read leaves the session usable but prevents replacing its queue. */
@@ -699,6 +779,8 @@ export class PendingEventsStore {
   readonly #storage?: EventStorage;
   #queue = new PendingEvents();
   #restored = new Set<string>();
+  /** The actions whose removal from storage has begun. */
+  readonly #forgetting = new Set<string>();
   #cancelCheck?: () => void;
   #epoch = 0;
   #loaded = false;
@@ -727,14 +809,43 @@ export class PendingEventsStore {
     this.#dropped = dropped;
   }
 
+  /** Whether recovery still holds this event instead of sending it again. */
+  isHeld(id: string): boolean {
+    return this.#queue.isHeld(id);
+  }
+
   /** Returns the exact ordered list for a storage failure prompt. */
   get actions(): UnconfirmedAction[] {
     return this.#queue.actions;
   }
 
-  /** The actions without a final answer, grouped by space, oldest first. */
+  /**
+   * The actions that wait for an answer in this session, grouped by space,
+   * oldest first.
+   */
   get waiting(): WaitingActions[] {
     return this.#queue.waiting;
+  }
+
+  /**
+   * The actions that the server may not have read on this connection, and the
+   * later ones that depend on them.
+   */
+  get unread(): UnconfirmedAction[] {
+    const ids = this.#queue.unread;
+    return this.actions.filter((action) => ids.has(action.clientEventId));
+  }
+
+  /** The actions that no earlier page has stored. */
+  get unsaved(): UnconfirmedAction[] {
+    return this.actions.filter((action) =>
+      !this.#restored.has(action.clientEventId)
+    );
+  }
+
+  /** Whether an earlier page made the action, so that no view here did. */
+  restored(clientEventId: string): boolean {
+    return this.#restored.has(clientEventId);
   }
 
   /** Whether an action still has to be sent, for the first time or again. */
@@ -808,6 +919,34 @@ export class PendingEventsStore {
     }
   }
 
+  /**
+   * Gives up the actions `ids`, in storage first. No write stores them from
+   * now on, unless the removal fails. The record keeps the actions that
+   * another page has stored under the same key.
+   */
+  async forget(ids: ReadonlySet<string>) {
+    this.stopRecovery();
+    for (const id of ids) this.#forgetting.add(id);
+    try {
+      if (this.#saved || this.#restored.size) {
+        await (this.#storage ?? binaryRecords()).update(
+          this.#key,
+          (records) => {
+            if (!Array.isArray(records)) return records;
+            const kept = records.filter((action) =>
+              !ids.has(action.clientEventId)
+            );
+            return kept.length ? kept : undefined;
+          },
+        );
+      }
+    } finally {
+      for (const id of ids) this.#forgetting.delete(id);
+    }
+    this.#queue.forget(ids);
+    for (const id of ids) this.#restored.delete(id);
+  }
+
   /** Recovers an uncertain action from its exact journaled invocation. */
   async recover(
     id: string,
@@ -843,6 +982,9 @@ export class PendingEventsStore {
       case "busy":
       case "rejected":
         await hold(true);
+        return state;
+      case "unknown":
+        await this.settle({ kind: "unknown", clientEventId: id });
         return state;
       case "found":
         if (state.outcome.clientEventId !== id) {
@@ -881,10 +1023,21 @@ export class PendingEventsStore {
     });
   }
 
+  /** Forgets which events the lost connection carried. */
+  disconnected(): void {
+    this.#queue.disconnected();
+  }
+
   /** Makes unsettled retries ready on the next authenticated connection. */
   reconnect(): void {
+    this.nextSession();
     this.#queue.uncertain();
     this.#queue.resend();
+  }
+
+  /** Lets a new session ask about the actions that the last one left unclear. */
+  nextSession(): void {
+    this.#queue.nextSession();
   }
 
   /** Forgets a send that failed in the page, before it is settled. */
@@ -904,14 +1057,16 @@ export class PendingEventsStore {
       this.#dropped?.(clientEventId);
     }
     if (!known) return;
-    if (outcome.kind !== "busy" && (this.#restored.delete(id) || this.#saved)) {
+    // The journal keeps an event until its answer is final.
+    if (outcome.kind === "busy" || outcome.kind === "unknown") return;
+    if (this.#restored.delete(id) || this.#saved) {
       await this.#saveQueue();
     }
   }
 
   /**
    * Sends both restored and new actions when the journal owns transmission.
-   * `closing` is the number of views that a closing tab gives up afterwards.
+   * `closing` is the number of subscriptions a closing tab then releases.
    */
   flush(send: (bytes: Bytes) => boolean, now: number, closing?: number) {
     const limit = closing === undefined ? EVENT_WINDOW : LAST_WINDOW - closing;
@@ -934,6 +1089,7 @@ export class PendingEventsStore {
     settled: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
     flush: () => void,
     report: (error: unknown) => void,
+    subscribing?: () => Promise<unknown> | undefined,
   ) {
     this.stopRecovery();
     const epoch = this.#epoch;
@@ -945,6 +1101,14 @@ export class PendingEventsStore {
     const check = async (ids: string[]) => {
       for (const id of ids) {
         if (epoch !== this.#epoch) return;
+        // A later lookup can belong to a view that joined during this pass.
+        // While it subscribes, the connection can close or change again.
+        for (;;) {
+          const views = subscribing?.();
+          if (!views) break;
+          await views;
+          if (epoch !== this.#epoch) return;
+        }
         const space = this.#queue.spaceFor(id);
         const opens = space === undefined ? undefined : closed.get(space);
         if (opens !== undefined && opens > Date.now() && !unsent.has(id)) {
@@ -968,6 +1132,9 @@ export class PendingEventsStore {
             break;
           }
           case "not-applied":
+            break;
+          case "unknown":
+            settled({ kind: "unknown", clientEventId: id });
             break;
           case "fresh-gesture-required":
           case "unknowable":
@@ -1010,7 +1177,8 @@ export class PendingEventsStore {
   #saveQueue() {
     return this.#write(
       this.#queue.snapshot().filter((action) =>
-        this.#saved || this.#restored.has(action.clientEventId)
+        !this.#forgetting.has(action.clientEventId) &&
+        (this.#saved || this.#restored.has(action.clientEventId))
       ),
     );
   }

@@ -56,6 +56,7 @@ fn vectors() -> Vec<RowMessage> {
             },
             |disposition| {
                 Outcome::Receipt(Box::new(call::Outcome {
+                    not_kept: vec![],
                     observation: None,
                     event: Some(vec![b'a' + index as u8]),
                     request: None,
@@ -243,7 +244,7 @@ fn call_29_every_bound_round_trips_with_its_value() {
 #[test]
 fn call_29_observations_follow_wire_details_even_for_future_limits() {
     let vectors: Vec<_> = include_str!("limits.hex").lines().map(hex).collect();
-    assert_eq!(vectors.len(), call::Limit::ALL.len() + 4);
+    assert_eq!(vectors.len(), call::Limit::ALL.len() + 6);
     for (i, bytes) in vectors.iter().enumerate() {
         let response = call::Response::decode(None, bytes);
         if i >= call::Limit::ALL.len() + 2 {
@@ -448,6 +449,7 @@ fn delivery_matches_decoding_for_opened_receipts_and_predictions() {
             event: None,
             request: Some(2),
             generation: 7,
+            not_kept: vec![],
             observation: None,
             disposition: Disposition::Committed {
                 positions: Default::default(),

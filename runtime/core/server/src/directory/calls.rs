@@ -278,6 +278,7 @@ impl Shared {
             return Ok(Delivered::Answered(answer));
         }
         let id = turn.id;
+        let previous_members = live.core.membership_position();
         let person = delivery.principal().0;
         // The rules and the views of the called pattern can read the caller's
         // Home as well, so it is loaded also for a verb that does not.
@@ -316,6 +317,8 @@ impl Shared {
             delivered = Some(reply);
             Ok(live)
         });
+        let updated =
+            updated.and_then(|()| self.finish_membership(id, &mut turn.slot, previous_members));
         // A Home that failed must not stay published.
         if home {
             self.publish_home(id, &mut turn.slot)?;

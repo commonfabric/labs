@@ -36,9 +36,7 @@
               "secret": {
                 "value": "placed-by-the-kit"
               },
-              "spaces": [
-                "did:key:z6MkShop"
-              ]
+              "recipient": "deployment"
             }
           },
           "trust": "mediator",

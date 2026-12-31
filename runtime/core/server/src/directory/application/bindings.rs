@@ -6,7 +6,7 @@ use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
     exec_core::{
-        demand::{passes_collection, shows_members},
+        demand::{passes_storage, shows_members},
         embedded, install,
     },
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
@@ -28,11 +28,12 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+#[derive(Default)]
 pub(in crate::directory) struct Ui {
     pub(super) inputs: Option<Vec<[u32; 3]>>,
     pub(super) edits: std::cell::RefCell<Controls>,
     /// What the last run leaves in the tab of its event (CLIENT-54).
-    pub(super) returned: std::cell::RefCell<Option<Vec<(FieldUse, views::Field)>>>,
+    pub(super) returned: std::cell::RefCell<Option<client::TabChanges>>,
 }
 
 impl Ui {
@@ -42,22 +43,27 @@ impl Ui {
         hash: PlanHash,
         instance: [u8; 32],
     ) -> Option<Self> {
-        let lineage = plan.header.lineage;
-        let configured = install::is_configured(store, lineage, instance).ok()?;
-        let inputs = if configured {
-            Some(if plan.inputs.is_empty() {
-                Vec::new()
-            } else {
-                install::local_bindings(store, plan, hash).ok()?.inputs
-            })
-        } else {
-            None
+        Some(
+            Self::installed(store, plan, hash, instance)
+                .ok()?
+                .unwrap_or_default(),
+        )
+    }
+
+    /// A row subscription only needs controls when the lineage has an installation.
+    pub(super) fn installed(
+        store: &Store,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+        instance: [u8; 32],
+    ) -> HostResult<Option<Self>> {
+        let Some(descriptor) = store.installation(plan.header.lineage)? else {
+            return Ok(None);
         };
-        Some(Self {
-            inputs,
-            edits: Default::default(),
-            returned: Default::default(),
-        })
+        Ok(Some(Self {
+            inputs: install::ui_inputs(store, &descriptor, plan, hash, instance)?,
+            ..Default::default()
+        }))
     }
 
     pub(super) fn supplied(&self, store: &Store, actor: PrincipalId) -> Option<u32> {
@@ -225,12 +231,10 @@ impl Waiting {
     }
 }
 
-/// The session values that a mount shows, and those that its next delivery
-/// returns to the browser.
+/// The session values shared by the views of a mount.
 #[derive(Default)]
 pub(super) struct Mounted {
     pub(super) controls: Controls,
-    pub(super) returned: Vec<client::SessionResult>,
     pub(super) waiting: Waiting,
 }
 
@@ -333,7 +337,7 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
     // The browser does not get an instance that a row names. Only it has the
     // fields that a part keeps.
     let shows = !parts.keep_field && plans.iter().any(|plan| shows_members(plan));
-    Some(shows || passes_collection(assets, plans))
+    Some(shows || passes_storage(assets, plans))
 }
 
 /// Validates a CLIENT-110 destination without contacting it.
@@ -390,11 +394,11 @@ impl Live {
             if directory.elsewhere(target.space) {
                 // The address cache keeps the cut that showed the target.
                 return self
-                    .application
+                    .notes
                     .observed
                     .borrow()
                     .contains_key(&target.space)
-                    .then(|| self.application.remote.borrow().address(peer, &target))
+                    .then(|| self.notes.remote.borrow().address(peer, &target))
                     .flatten();
             }
             remote = self.source(target.space)?;
@@ -581,8 +585,10 @@ pub(super) fn collection<'a>(
                                     {
                                         return Ok(contextual.get(&(key, *id)).cloned());
                                     }
-                                    let clearance =
-                                        crate::describe::clearance_at(principal, classes, time);
+                                    // The evaluator applies the limit of the session.
+                                    let clearance = crate::describe::clearance_at(
+                                        principal, classes, time, None,
+                                    );
                                     branch
                                         .member_source(store, principal, &clearance, key, id)
                                         .map_err(|_| {
@@ -847,10 +853,52 @@ pub(super) fn restore_controls(
 }
 
 /// A live subscription owns the only strong reference to its controls.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Mounts(BTreeMap<Key, Weak<Mutex<Mounted>>>);
 
 impl Live {
+    /// Only the main branch can recover an answer after a reconnect.
+    pub(in crate::directory) fn return_again(
+        &self,
+        peer: &Peer,
+        kept: &crate::exec_core::answers::Kept,
+    ) -> bool {
+        self.give_back(peer, kept, None)
+    }
+
+    /// Returns the answer through the subscription that sent the event. Two
+    /// views can share a mount but have separate pending events. A live answer
+    /// also needs the same mount.
+    pub(super) fn give_back(
+        &self,
+        peer: &Peer,
+        kept: &crate::exec_core::answers::Kept,
+        mount: Option<&State>,
+    ) -> bool {
+        let Some(subscriber) = self.subscribers.get(&peer.id) else {
+            return false;
+        };
+        for (&id, demand) in &subscriber.demands {
+            if (mount.is_none() && demand.branch.unwrap_or(0) != 0)
+                || kept.subscription.is_some_and(|sub| sub != id)
+            {
+                continue;
+            }
+            // A save can have replaced the plan while the page was away. The
+            // pending event still names the plan that produced its answer.
+            if let Some(app) = &demand.application
+                && let Some(browser) = &app.browser
+                && (app.instance() == kept.instance
+                    || browser.providers.contains_key(&kept.instance))
+                && mount.is_none_or(|state| browser.mounts().any(|m| Arc::ptr_eq(state, m)))
+            {
+                *browser.returned.lock().expect("event answer") = Some(kept.result.clone());
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns the controls for an active mount in this exact signing session.
     pub(super) fn mounted_controls(
         &self,
@@ -1066,12 +1114,14 @@ impl Destinations {
         Some(addresses)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn release(
         &mut self,
         live: &Live,
         peer: &Peer,
         installed: &InstancePlan,
         policy: &BrowserPolicy,
+        position: &commonfabric_core_store::image::Positions,
         image: &mut views::Image,
         dependencies: &mut BTreeSet<[u8; 32]>,
     ) -> Option<()> {
@@ -1089,11 +1139,6 @@ impl Destinations {
             live.release_links(peer, plan, image, dependencies);
             return Some(());
         }
-        let position = live
-            .reader
-            .borrow_mut()
-            .read(|s| s.image_positions())
-            .ok()?;
         let authority = Authority {
             peer: peer.id,
             generation: position.generation,
@@ -1139,10 +1184,7 @@ impl Destinations {
                         && old.is_head(&head)
                     {
                         dependencies.insert(*space);
-                        live.application
-                            .remote_dependencies
-                            .borrow_mut()
-                            .insert(*space);
+                        live.notes.remote_dependencies.borrow_mut().insert(*space);
                         foreign.insert(*id, (*space, old.clone()));
                         next.0.insert(*id, self.addresses.0[id].clone());
                         continue;
@@ -1169,7 +1211,7 @@ impl Destinations {
                     let mut targets = BTreeSet::new();
                     if let Some(address) = live.link_address(peer, *id, &mut targets) {
                         if let Some(&space) = targets.iter().find(|&t| t != id) {
-                            let observed = live.application.observed.borrow();
+                            let observed = live.notes.observed.borrow();
                             foreign.insert(*id, (space, observed.get(&space)?.cut.clone()));
                         }
                         next.0.insert(*id, address);
@@ -1223,6 +1265,7 @@ pub(super) struct Browser {
     controls: State,
     // The values of the subscription's message, until the first projection.
     resumed: Mutex<Vec<u8>>,
+    returned: Mutex<Option<client::SessionResult>>,
     detached: bool,
     rows: BTreeMap<[u8; 32], RelationId>,
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
@@ -1263,6 +1306,7 @@ impl Browser {
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
             resumed: Mutex::new(request.session_values.clone()),
+            returned: Mutex::default(),
             detached,
             rows: Default::default(),
             window: None,
@@ -1332,7 +1376,6 @@ impl Subscription {
         let mut request = request.clone();
         let prepared = projection.prepare_search(
             live,
-            peer,
             &mut request,
             installed,
             verified,
@@ -1364,17 +1407,24 @@ impl Subscription {
             let token = self.window.token.clone();
             let labels = std::mem::take(labels);
             let (policy, session, request) = (policy.clone(), session.clone(), request.clone());
-            live.projection_worker()
-                .ok()?
-                .run(move |worlds| {
-                    Ok(worlds.project_window(
-                        token, installed, identity, labels, inputs, policy, session, request,
-                        browser, project,
-                    ))
-                })
-                .ok()??
-                .inspect_err(|&error| *failure = Some(error))
-                .ok()?
+            let draw = move |worlds: &mut crate::exec_core::Worlds| {
+                worlds.project_window(
+                    token, installed, identity, labels, inputs, policy, session, request, browser,
+                    project,
+                )
+            };
+            // A one-time read has its own worker and snapshot. Sharing the
+            // live projection cache would put saves behind this read again.
+            if live.application.directory.copied.is_some() {
+                draw(&mut crate::exec_core::Worlds::default())
+            } else {
+                live.projection_worker()
+                    .ok()?
+                    .run(move |worlds| Ok(draw(worlds)))
+                    .ok()?
+            }?
+            .inspect_err(|&error| *failure = Some(error))
+            .ok()?
         } else {
             let (caller, display) = policy.session(session, 0, labels).ok()?;
             let bindings = BTreeMap::new();
@@ -1476,7 +1526,7 @@ impl Subscription {
                     &crate::exec_core::mounts::Roster::new(&with_members),
                 );
                 dependencies.append(&mut windows.dependencies);
-                if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
+                if delta && !dependencies.is_disjoint(&live.notes.busy_sources.borrow()) {
                     return None;
                 }
                 parts = collected?;
@@ -1524,15 +1574,10 @@ impl Subscription {
                 peer,
                 installed,
                 policy,
+                &projection.head,
                 &mut image,
                 dependencies,
             )?;
-        }
-        if !browser {
-            views::withhold_outside_links(plan, &mut image, |l| peer.verified.admits_label(l));
-            if !subscription::admits_image(peer, &image) {
-                return None;
-            }
         }
         if !saved.is_empty() {
             for ((view, _), output) in &mut image {
@@ -1655,6 +1700,10 @@ impl Subscription {
             drop(admission);
             read.finish(projection.classes);
         }
+        // The choice of the confirmed rows above compares the full columns.
+        if windows.draws_parts {
+            views::empty_captures(plan, &mut image, labels);
+        }
         let mut expiry = projection.provider_expiry;
         expiry.include(windows.expiry);
         expiry.include(ProviderExpiry::shown(plan, request.view, policy.time));
@@ -1682,19 +1731,19 @@ impl Browser {
 
     /// Whether an event left values that no frame has brought to the tab.
     pub(super) fn has_results(&self) -> bool {
-        self.mounts()
-            .any(|mount| mount.lock().is_ok_and(|mount| !mount.returned.is_empty()))
+        self.returned.lock().is_ok_and(|result| result.is_some())
     }
 
     /// Takes the results that the session may hold. Each settles one event of
     /// this connection. A browser without a result replays the handler.
     fn take_results(&self, release: &Release<'_>) -> Option<Vec<client::SessionResult>> {
-        let mut results = vec![];
-        for mount in self.mounts() {
-            results.append(&mut mount.lock().ok()?.returned);
-        }
-        results.retain(|result| matches!(release.may_hold(result), Ok(true)));
-        Some(results)
+        let result = self.returned.lock().ok()?.take();
+        Some(
+            result
+                .into_iter()
+                .filter(|result| matches!(release.may_hold(result), Ok(true)))
+                .collect(),
+        )
     }
 
     /// Releases the results alone, for a page whose rows wait for another
@@ -2572,8 +2621,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                 clearance: &display,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             let control = views::Field {
                 wrapped: false,
@@ -2783,8 +2830,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,room:Default
                 clearance: &display,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             for (name, &view) in &lock.views.active {
                 let root = ViewId(view);
@@ -3113,7 +3158,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
                 "{s.bookmarks.map(b=><a href={b.url}>{b.label}</a>)}",
             ),
         ] {
-            check_link_copy(write, destination, false, LinkOutcome::Direct);
+            check_link_copy(write, destination, LinkSource::TYPED, LinkOutcome::Direct);
         }
     }
 
@@ -3122,7 +3167,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         check_link_copy(
             "s.bookmark=e.value;",
             r#"<span>{s.flag ? "Open" : "Closed"}</span><a href={s.bookmark}>Bookmark</a>"#,
-            false,
+            LinkSource::TYPED,
             LinkOutcome::Direct,
         );
     }
@@ -3139,20 +3184,79 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
                 r#"<a href={s.bookmarks.at(0)?.url ?? ""}>First</a>"#,
             ),
         ] {
-            check_link_copy(write, destination, false, LinkOutcome::Direct);
+            check_link_copy(write, destination, LinkSource::TYPED, LinkOutcome::Direct);
+        }
+    }
+
+    /// The mark belongs to the call and not to the verb: a control of the page
+    /// filled in the text, or a caller supplied it.
+    #[test]
+    fn t_label_42_a_press_on_an_exported_verb_marks_its_text_and_a_call_does_not() {
+        let link = "<a href={s.bookmark}>Bookmark</a>";
+        for (exported, from_view, outcome) in [
+            (true, true, LinkOutcome::Direct),
+            (true, false, LinkOutcome::Withheld),
+            (false, false, LinkOutcome::Withheld),
+        ] {
+            let source = LinkSource {
+                exported,
+                from_view,
+                private: false,
+            };
+            check_link_copy("s.bookmark=e.value;", link, source, outcome);
         }
     }
 
     #[test]
-    fn t_label_42_exported_control_and_early_return_are_withheld() {
+    fn t_label_42_a_typed_text_keeps_its_mark_until_code_computes_another() {
         let link = "<a href={s.bookmark}>Bookmark</a>";
-        check_link_copy("s.bookmark=e.value;", link, true, LinkOutcome::Withheld);
-        check_link_copy(
+        for write in [
             "if(s.flag) return; s.bookmark=e.value;",
-            link,
-            false,
-            LinkOutcome::Withheld,
+            r#"const url=e.value.trim(); if(url!=="") s.bookmark=url;"#,
+            "s.bookmark=e.value.trimStart().trimEnd();",
+            r#"s.bookmark=s.secret==="secret"?e.value:s.composed;"#,
+            r#"for(const url of ["https://example.org/first",e.value]) s.bookmark=url;"#,
+            "s.bookmark=either(s.flag,s.composed,e.value);",
+        ] {
+            check_link_copy(write, link, LinkSource::TYPED, LinkOutcome::Direct);
+        }
+        for write in [
+            r#"s.bookmark=e.value+"";"#,
+            "s.bookmark=e.value.slice(0);",
+            "s.bookmark=e.value.toLowerCase();",
+            r#"s.bookmark=e.value.trim()+"";"#,
+            "s.bookmark=`${e.value}`;",
+            r#"s.bookmark=either(s.flag,s.composed,e.value.replace("a","b"));"#,
+        ] {
+            check_link_copy(write, link, LinkSource::TYPED, LinkOutcome::Withheld);
+        }
+    }
+
+    #[test]
+    fn t_label_42_an_optional_field_keeps_the_mark_of_a_typed_text() {
+        check_link_copy(
+            "s.maybe=e.value.trim();",
+            "{s.maybe===undefined ? <i>None</i> : <a href={s.maybe}>Bookmark</a>}",
+            LinkSource::TYPED,
+            LinkOutcome::Direct,
         );
+    }
+
+    /// What decided a choice adds its limits to the address (LABEL-116). The
+    /// address keeps the mark, and it opens for the one person who may read it.
+    #[test]
+    fn t_label_42_a_choice_between_typed_addresses_has_the_limits_of_what_chose() {
+        let source = LinkSource {
+            private: true,
+            ..LinkSource::TYPED
+        };
+        for write in [
+            r#"s.bookmark=s.secret==="secret"?e.value:s.composed;"#,
+            r#"s.bookmark=(s.secret==="secret"?e.value:s.composed).trim();"#,
+        ] {
+            let link = "<a href={s.bookmark}>Bookmark</a>";
+            check_link_copy(write, link, source, LinkOutcome::Direct);
+        }
     }
 
     #[test]
@@ -3160,17 +3264,18 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         check_link_copy(
             "s.authField=e.value;",
             "<a href={s.authField}>Auth</a>",
-            false,
+            LinkSource::TYPED,
             LinkOutcome::NoWriter,
         );
         check_link_copy(
             "s.required=e.value;",
             "<a href={s.required}>Required</a>",
-            false,
+            LinkSource::TYPED,
             LinkOutcome::MissingIntegrity,
         );
     }
 
+    #[derive(Clone, Copy)]
     enum LinkOutcome {
         Direct,
         Withheld,
@@ -3178,9 +3283,26 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         MissingIntegrity,
     }
 
-    fn check_link_copy(write: &str, destination: &str, exported: bool, outcome: LinkOutcome) {
+    /// How the event reached the handler that stores the address.
+    #[derive(Clone, Copy)]
+    struct LinkSource {
+        exported: bool,
+        from_view: bool,
+        /// Only the viewer may read `s.secret` and the fields that depend on it.
+        private: bool,
+    }
+
+    impl LinkSource {
+        const TYPED: Self = Self {
+            exported: false,
+            from_view: true,
+            private: false,
+        };
+    }
+
+    fn check_link_copy(write: &str, destination: &str, by: LinkSource, outcome: LinkOutcome) {
         use commonfabric_core_exec::{Datum, Value as V, runtime::apply_rows};
-        use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
+        use commonfabric_core_kernel::{Atom, ExternalIngest, IntegrityAtom};
         let source = r#"
 import {handler,pattern,UI,type PatternState,type Default,type AuthoredByCurrentUser,type WriteAuthorizedBy,type RequiresIntegrity,type CurrentPrincipal} from '@commonfabric/pattern-language';
 type State = {
@@ -3189,8 +3311,9 @@ type State = {
  copy:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof save>>;
  authField:AuthoredByCurrentUser<string>;
  required:RequiresIntegrity<string,readonly [{kind:"authored-by";subject:CurrentPrincipal}]>;
- bookmarks:Default<{url:string;label:string}[],[]>;
+ bookmarks:Default<{url:string;label:string}[],[]>; maybe?:string;
 };
+const either=(first:boolean,a:string,b:string):string=>first?a:b;
 const save=handler<{value:string},State>((e,s)=>{
  WRITE
  s.composed="https://x.test/"+s.secret;
@@ -3213,12 +3336,38 @@ export const Links=pattern((s:PatternState<State>)=>({
 "#
         .replace("WRITE", write)
         .replace("DESTINATION", destination)
-        .replace("EXPORT", if exported { "save:save(s)," } else { "" });
+        .replace("EXPORT", if by.exported { "save:save(s)," } else { "" });
+        let member = link_member(1);
+        let source = if by.private {
+            let private = format!(
+                r#"type Private<T>=Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:"{}"}}]>;
+type State = {{"#,
+                member.principal
+            );
+            source
+                .replacen("import {", "import {type Confidential,", 1)
+                .replace("type State = {", &private)
+                .replace(
+                    r#"Default<string,"secret">"#,
+                    r#"Private<Default<string,"secret">>"#,
+                )
+                .replace("bookmark:string", "bookmark:Private<string>")
+                .replace("composed:string", "composed:Private<string>")
+                .replace("selected:string", "selected:Private<string>")
+                .replace(r#" s.attested="https://x.test/"+s.secret;"#, "")
+                .replace(" <a href={s.attested}>Attested</a>\n", "")
+        } else {
+            source
+        };
         let (plan, lock) = compile_links(&source);
         let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
         let identity = SpaceIdentity::new(&[7; 32]);
         let mut labels = LabelDictionary::new();
-        let member = link_member(1);
+        let only = Label {
+            confidentiality: vec![vec![Atom::User(member.principal.clone())]],
+            ..Label::default()
+        };
+        let classes = [(1, labels.intern(only.clone()).unwrap())].into();
         let mut policy = BrowserPolicy::default();
         let mut rows = vec![];
         bind_locked_inputs(
@@ -3231,7 +3380,9 @@ export const Links=pattern((s:PatternState<State>)=>({
         )
         .unwrap();
         for (&id, def) in &plan.policies {
-            policy.bindings.insert(id, 0);
+            policy
+                .bindings
+                .insert(id, u32::from(!def.confidentiality.clauses.is_empty()));
             if def.integrity != IntegrityExpr::None {
                 let floor = integrity_floor(&def.integrity, &member.principal).unwrap();
                 policy.floors.insert(id, floor);
@@ -3250,21 +3401,16 @@ export const Links=pattern((s:PatternState<State>)=>({
             params: vec![],
             window: Default::default(),
         };
-        assert_eq!(verified.person_input(handler, FieldId(0)), !exported);
+        assert!(verified.person_input(handler, FieldId(0)));
         for channel in ["person", "engine", "connector", "model", "forwarded"] {
-            let mut world = client::materialize(
-                &policy,
-                &plan,
-                rows.clone(),
-                &mut labels,
-                &Default::default(),
-            )
-            .unwrap();
+            let mut world =
+                client::materialize(&policy, &plan, rows.clone(), &mut labels, &classes).unwrap();
             let mut eval = Evaluator::new(
                 &verified, &world, &session, &identity, &bindings, &authority,
             );
             if channel == "person" {
                 eval.origin = commonfabric_core_exec::eval::EventOrigin::Session;
+                eval.from_view = by.from_view;
             }
             let source = if matches!(channel, "person" | "engine" | "forwarded") {
                 event::authored(PrincipalId([1; 32]))
@@ -3289,7 +3435,8 @@ export const Links=pattern((s:PatternState<State>)=>({
             };
             let label = labels.intern(source).unwrap();
             let url = format!("https://example.org/{channel}");
-            let input = Datum::new(V::Text(url.as_str().into()), label.clone());
+            // Spaces around an address do not belong to it.
+            let input = Datum::new(V::Text(format!(" {url} ").as_str().into()), label.clone());
             let root = if channel == "forwarded" {
                 labels.public()
             } else {
@@ -3324,6 +3471,28 @@ export const Links=pattern((s:PatternState<State>)=>({
                 .handler(handler, args, 1, &mut labels, 1_000_000)
                 .unwrap();
             apply_rows(&mut world, &changes, &1u32.to_le_bytes());
+            if by.private {
+                let field = FieldId(
+                    lock.fields
+                        .values()
+                        .find_map(|f| f.active.get("bookmark").copied())
+                        .unwrap(),
+                );
+                let stored = world
+                    .rows
+                    .values()
+                    .find_map(|row| row.fields.get(&field))
+                    .unwrap();
+                let stored = labels.resolve(&stored.label).unwrap();
+                assert_eq!(stored.confidentiality(), only.confidentiality);
+                assert_eq!(
+                    stored
+                        .integrity()
+                        .iter()
+                        .any(commonfabric_core_kernel::links::is_direct_event),
+                    released
+                );
+            }
             let eval = Evaluator::new(
                 &verified, &world, &session, &identity, &bindings, &authority,
             );
@@ -3348,20 +3517,25 @@ export const Links=pattern((s:PatternState<State>)=>({
                 }
             }
             actual.sort();
-            // Code composed or chose the last three.
+            // Code composed `composed` and `attested`. It chose `selected` between a typed
+            // address and its own.
+            let selected = channel == "person" && by.from_view;
             let mut expected = vec![
                 "https://example.org/".to_owned(),
                 "mailto:team@example.org".to_owned(),
                 "tel:+15550123".to_owned(),
                 if released { url.clone() } else { String::new() },
-                String::new(),
-                String::new(),
+                if selected { url.clone() } else { String::new() },
                 String::new(),
             ];
+            if !by.private {
+                expected.push(String::new());
+            }
             expected.sort();
             assert_eq!(actual, expected, "{channel}");
             let mut projected = policy.clone();
             projected.inputs.clear();
+            let table = [(1, only.clone())];
             let bytes = link_bytes(
                 &Release {
                     plan: &verified,
@@ -3370,8 +3544,9 @@ export const Links=pattern((s:PatternState<State>)=>({
                 },
                 request.clone(),
                 image,
+                if by.private { &table } else { &[] },
             );
-            assert_eq!(contains(&bytes, &url), released, "{channel}");
+            assert_eq!(contains(&bytes, &url), released || selected, "{channel}");
             assert!(!contains(&bytes, "https://x.test/secret"));
             assert!(contains(&bytes, "mailto:team@example.org"));
             assert!(contains(&bytes, "tel:+15550123"));
@@ -3382,6 +3557,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         release: &Release<'_>,
         subscription: BrowserSubscription,
         image: views::Image,
+        labels: &[(u32, Label)],
     ) -> Vec<u8> {
         let first = client::First {
             sequence: 1,
@@ -3398,7 +3574,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             }],
         };
         let checked = release
-            .first_views(&first, &[], &[], Some(&[]), image)
+            .first_views(&first, &[], labels, Some(&[]), image)
             .unwrap();
         commonfabric_core_abi::encode_first(&checked).unwrap()
     }
@@ -3777,6 +3953,7 @@ export const Links=pattern((s:PatternState<State>)=>({
                 },
                 request,
                 image,
+                &[],
             )
         };
         let reader = deliver(&world, 2, false);

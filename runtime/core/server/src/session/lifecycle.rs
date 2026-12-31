@@ -22,7 +22,7 @@ use std::{
 
 use commonfabric_core_abi::session::{
     ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, PARTS, RELEASE_SESSION,
-    Refused,
+    Refused, TAB_LIST_CHANGES,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -61,8 +61,8 @@ pub struct SessionConfig {
     pub server_build: String,
     pub events_per_second: u32,
 
-    /// How long a press can name a delivery after the next one replaced it
-    /// (CLIENT-68), and how old an act on a space can be (SPACE-25).
+    /// How long a press can name a replaced delivery (CLIENT-68) and how
+    /// long a person has to confirm a space act (SPACE-25).
     pub render_validity_ms: u64,
 
     /// Allow large signed test frames to finish verification in debug builds.
@@ -121,6 +121,7 @@ impl Requirements {
                     | "list-reason"
                     | PARTS
                     | RELEASE_SESSION
+                    | TAB_LIST_CHANGES
             )
         });
         if !unsupported.is_empty() {
@@ -163,10 +164,26 @@ impl Sessions {
     pub(crate) fn detached(
         principal: PrincipalId,
     ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        Self::of_server(|redaction| {
+            chain::direct(principal, None, now(), redaction)
+                .map_err(|_| "Invalid principal of a detached session".into())
+        })
+    }
+
+    /// As [`Self::detached`], with the limits that a session had.
+    pub(crate) fn limited(
+        limits: &std::sync::Arc<chain::SessionLimits>,
+        policy: Option<&chain::Policy>,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        Self::of_server(|redaction| chain::limited(limits, policy, redaction))
+    }
+
+    fn of_server(
+        verified: impl FnOnce([u8; 32]) -> HostResult<chain::Verified>,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
         let random = || random().map_err(|_| "No randomness for a session");
         let token = random()?;
-        let verified = chain::direct(principal, None, now(), random()?)
-            .map_err(|_| "Invalid principal of a detached session")?;
+        let verified = verified(random()?)?;
         let session = Active {
             verified: Arc::new(verified.clone()),
             expires: u64::MAX,
@@ -411,9 +428,9 @@ impl Deployment {
             body["system_patterns"] = json!({
                 "publisher":self.key.did().as_str(),
                 "space":self.key.did().as_str(),
+                "default_roots":crate::directory::system::defaults::description(self.key.did().as_str()),
                 "home_root":HOME_ROOT.compiled.updated_lock.lineage,
                 "profile_root":PROFILE_ROOT.compiled.updated_lock.lineage,
-                "harness_requests_plan":hex(&crate::directory::system::REQUESTS.hash().0),
                 "proposals":PROPOSALS.compiled.updated_lock.lineage,
             });
         }
@@ -508,6 +525,7 @@ impl Deployment {
         let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
         let parts = supports(PARTS);
+        let tab_list_changes = supports(TAB_LIST_CHANGES);
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -574,7 +592,7 @@ impl Deployment {
                 .features
                 .offers
                 .iter()
-                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION)
+                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION && *f != TAB_LIST_CHANGES)
                 .cloned()
                 .collect(),
             principal: acting,
@@ -608,6 +626,7 @@ impl Deployment {
             failed_parts,
             first_drawing,
             list_reason,
+            tab_list_changes,
             release_session,
             held_plans: Default::default(),
             parts,
@@ -806,6 +825,7 @@ impl Deployment {
             failed_parts: false,
             first_drawing: false,
             list_reason: false,
+            tab_list_changes: false,
             release_session: false,
             held_plans: Default::default(),
             parts: false,
@@ -839,6 +859,7 @@ pub(crate) struct Lease {
     pub first_drawing: bool,
     /// The page can show why a list has no rows.
     pub list_reason: bool,
+    pub tab_list_changes: bool,
     pub release_session: bool,
     /// The plans whose bytes the socket leaves out of each `first`.
     pub held_plans: crate::http::socket::HeldPlans,

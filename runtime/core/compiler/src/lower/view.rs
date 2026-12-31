@@ -75,6 +75,10 @@ struct Projection {
     holes: Map<HoleId, Hole>,
     nodes: u32,
     disclosures: Vec<Vec<ValueId>>,
+    /// The file and the place of each control in `disclosures`.
+    controls: Vec<(String, Span)>,
+    /// Each act travels as the scalar holes signed by the existing review.
+    access: Vec<(ValueId, Vec<HoleId>)>,
     /// For each entry of `disclosures`, the error for a control that sends more.
     undisclosed: Vec<Error>,
 
@@ -110,6 +114,8 @@ impl Projection {
             holes: Map::new(),
             nodes: 0,
             disclosures: vec![],
+            controls: vec![],
+            access: vec![],
             undisclosed: vec![],
             forwarded_columns: Map::new(),
             editors: PlanMap::new(),
@@ -126,6 +132,13 @@ impl Projection {
         field
     }
 
+    /// Marks the next column as a property whose value leaves the page.
+    fn public_property(&mut self, tag: &str, key: &str, at: Error) {
+        let field = FieldId(self.values.len() as u32);
+        self.public.push((field, format!("{tag} {key}"), at));
+        self.public_only.insert(field.0);
+    }
+
     fn hole(&mut self, v: Value, sink: SinkClass) -> HoleId {
         let id = HoleId(self.holes.len() as u32);
         let ty = v.ty;
@@ -133,6 +146,36 @@ impl Projection {
         self.holes.insert(id, Hole { field, ty, sink });
         id
     }
+}
+
+/// Explains why the verifier refuses a control whose press no field declares.
+pub(super) fn undeclared_control(plan: &ExecutablePlan) -> Option<((TemplateId, u32), String)> {
+    let name = |c: &UiContract| format!("`{}` on `{}`", c.action, c.trusted_pattern);
+    for (&id, template) in &plan.templates {
+        for (node, site) in template.reviewed_sites() {
+            let EventBindingTarget::Reviewed { handler, .. } = site.event.target else {
+                continue;
+            };
+            let Some(control) = site.contract(&plan.constants) else {
+                continue;
+            };
+            let fields = plan.field_actions(handler);
+            let fields = fields.filter_map(|atom| atom.ui_contract());
+            let declared: Vec<_> = plan.template_actions(handler).chain(fields).collect();
+            if !declared.is_empty() && !declared.contains(&control) {
+                let declared: Set<_> = declared.iter().map(name).collect();
+                let declared: Vec<_> = declared.into_iter().collect();
+                let message = format!(
+                    "no field that this handler writes declares the control {}. The declared \
+                     control is {}. Its name, its surface and the evidence have to be the same",
+                    name(&control),
+                    declared.join(" or ")
+                );
+                return Some(((id, node), message));
+            }
+        }
+    }
+    None
 }
 
 impl<'a> Lower<'a, '_> {
@@ -169,6 +212,7 @@ impl<'a> Lower<'a, '_> {
         p: &mut Projection,
         m: &'a StaticMemberExpression<'a>,
         call: Option<&'a CallExpression<'a>>,
+        event: &Text,
     ) -> Result<EventBinding> {
         let v = self.expr(f, &m.object)?;
         let (member, interface, verb, ty) = self.member_verb(f, v, m.property.name.as_str())?;
@@ -178,7 +222,7 @@ impl<'a> Lower<'a, '_> {
         };
         let receiver = FieldId(fields.len() as u32);
         let names = self.event_names[&(interface, verb)].clone();
-        let mut arguments = self.verb_arguments(f, p, &names, &fields, call)?;
+        let mut arguments = self.verb_arguments(f, p, event, &names, &fields, call)?;
         fields.insert(receiver, field_type(member.ty));
         arguments.insert(
             receiver,
@@ -245,6 +289,7 @@ impl<'a> Lower<'a, '_> {
 
     fn reviewable(&self, id: HandlerId) -> bool {
         self.plan.interface.reviewed_writers.contains(&id)
+            || self.plan.reviews_membership(id)
             || self.plan.field_actions(id).next().is_some()
     }
 
@@ -372,6 +417,7 @@ impl<'a> Lower<'a, '_> {
         &mut self,
         f: &mut Frame,
         p: &mut Projection,
+        event: &Text,
         names: &[String],
         fields: &Map<FieldId, FieldType>,
         call: Option<&'a CallExpression<'a>>,
@@ -379,18 +425,14 @@ impl<'a> Lower<'a, '_> {
         let mut sent = Map::new();
         let Some(call) = call else {
             for (i, name) in names.iter().enumerate() {
-                sent.insert(
-                    FieldId(i as u32),
-                    EventArgument::Payload {
-                        name: name.as_str().into(),
-                    },
-                );
+                let id = FieldId(i as u32);
+                sent.insert(id, self.host_argument(event, name, &fields[&id]));
             }
             return Ok(sent);
         };
         for (field, value) in self.event_expressions(f, names, &call.arguments)? {
             let want = self.read_type(&fields[&field]);
-            let argument = match self.sent(f, value, &fields[&field])? {
+            let argument = match self.sent(f, event, value, &fields[&field])? {
                 Some(payload) => payload,
                 None => EventArgument::Column {
                     field: p.column(self.expected(f, value, want)?),
@@ -405,6 +447,7 @@ impl<'a> Lower<'a, '_> {
     fn sent(
         &self,
         f: &Frame,
+        event: &Text,
         value: &Expression,
         field: &FieldType,
     ) -> Result<Option<EventArgument>> {
@@ -420,9 +463,35 @@ impl<'a> Lower<'a, '_> {
                  it without `?`",
             ));
         }
-        Ok(Some(EventArgument::Payload {
-            name: name.as_str().into(),
-        }))
+        Ok(Some(self.host_argument(event, name, field)))
+    }
+
+    /// The host names a dropped row by its handle, which the kernel looks up on
+    /// the page. It supplies the value of every other field, and a guest supplies
+    /// all of them.
+    fn host_argument(&self, event: &Text, name: &str, field: &FieldType) -> EventArgument {
+        if event.index_key() != b"cf-drop" {
+            return EventArgument::Payload { name: name.into() };
+        }
+        let is_row = |ty: TypeId| {
+            matches!(
+                self.plan.types[ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            )
+        };
+        let in_detail = match &self.plan.types[field.ty.0 as usize] {
+            TypeDef::Record { fields } => fields.values().any(|field| is_row(field.ty)),
+            _ => false,
+        };
+        if is_row(field.ty) || in_detail {
+            // `detail` holds nothing else (CLIENT-30).
+            return EventArgument::Handle {
+                name: "sourceCell".into(),
+            };
+        }
+        EventArgument::Payload { name: name.into() }
     }
 
     /// A direct event binding uses the same local write path as a handler.
@@ -599,7 +668,7 @@ impl<'a> Lower<'a, '_> {
                 };
                 let (_, names) = self.verb_row(&payload)?;
                 let arguments =
-                    self.verb_arguments(f, p, &names, &fields, invocation.map(|v| &**v))?;
+                    self.verb_arguments(f, p, event, &names, &fields, invocation.map(|v| &**v))?;
                 // The browser resolves the handler at the mount. The notice
                 // belongs to this press, including when several mounts use it.
                 if event.index_key() == b"cf-files" || self.local_verbs.get(&input) != Some(&true) {
@@ -623,7 +692,7 @@ impl<'a> Lower<'a, '_> {
                 )
             {
                 self.unpredicted(f, e.span());
-                return self.member_event(f, p, m, invocation.map(|v| &**v));
+                return self.member_event(f, p, m, invocation.map(|v| &**v), event);
             }
         }
         let handler = handler.ok_or_else(|| {
@@ -690,7 +759,9 @@ impl<'a> Lower<'a, '_> {
                     else {
                         return Err(f.fail("invalid event row"));
                     };
-                    let argument = if let Some(sent) = self.sent(f, &prop.value, &fields[&id])? {
+                    let argument = if let Some(sent) =
+                        self.sent(f, event, &prop.value, &fields[&id])?
+                    {
                         sent
                     } else {
                         let want = self.read_type(&fields[&id].clone());
@@ -715,13 +786,11 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("use a record literal for the event"));
             }
         } else {
+            let TypeDef::Row { fields } = &self.plan.types[argument_row_type.0 as usize] else {
+                return Err(f.fail("invalid event row"));
+            };
             for (name, id) in event_fields {
-                arguments.insert(
-                    id,
-                    EventArgument::Payload {
-                        name: name.as_str().into(),
-                    },
-                );
+                arguments.insert(id, self.host_argument(event, &name, &fields[&id]));
             }
         }
         if prediction == Prediction::ConfirmedOnly {
@@ -762,7 +831,18 @@ impl<'a> Lower<'a, '_> {
                 .copied()
                 .or_else(|| row_column(frame?, value))
         };
-        let same = |a, b| a == b || column(a).is_some_and(|v| column(b) == Some(v));
+        let record_field = |value| {
+            let Operation::RecordGet { record, field } = frame?.definition(value)? else {
+                return None;
+            };
+            Some((*record, *field))
+        };
+        let same = |a, b| {
+            a == b
+                || column(a).is_some_and(|v| column(b) == Some(v))
+                || record_field(a).is_some_and(|v| record_field(b) == Some(v))
+        };
+        let shown = (!p.disclosures.is_empty()).then(|| root.shown_holes());
         let members: Set<_> = root
             .sites()
             .into_iter()
@@ -788,16 +868,49 @@ impl<'a> Lower<'a, '_> {
                             continue;
                         };
                         for value in &p.disclosures[*node as usize] {
+                            let mut acts = p.access.iter().filter(|(id, holes)| {
+                                same(*id, *value)
+                                    && children
+                                        .iter()
+                                        .any(|child| child.shown_holes().contains(&holes[0]))
+                            });
+                            if let Some((_, holes)) = acts.next() {
+                                if acts.next().is_some() {
+                                    return Err(Error::error(
+                                        "",
+                                        "LANG-122",
+                                        "show a disclosed act once in its control",
+                                    ));
+                                }
+                                for &hole in holes {
+                                    discloses.insert(hole);
+                                    let shown = p.holes[&hole].field;
+                                    for arg in event.arguments.values_mut() {
+                                        if let EventArgument::Column { field } = arg
+                                            && same(
+                                                p.values[field.0 as usize].1.id,
+                                                p.values[shown.0 as usize].1.id,
+                                            )
+                                        {
+                                            *field = shown;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             let (&id, hole) = p
                                 .holes
                                 .iter()
-                                .filter(|(_, hole)| {
-                                    !matches!(
-                                        hole.sink,
-                                        SinkClass::InsideLink
-                                            | SinkClass::OutsideLink
-                                            | SinkClass::Title
-                                    ) && same(p.values[hole.field.0 as usize].1.id, *value)
+                                .filter(|(id, hole)| {
+                                    (members.contains(*id)
+                                        || shown.as_ref().is_some_and(|set| set.contains(*id)))
+                                        && !matches!(
+                                            hole.sink,
+                                            SinkClass::InsideLink
+                                                | SinkClass::OutsideLink
+                                                | SinkClass::Title
+                                        )
+                                        && same(p.values[hole.field.0 as usize].1.id, *value)
                                 })
                                 .min_by_key(|(id, _)| members.contains(id))
                                 .ok_or_else(|| {
@@ -846,14 +959,13 @@ impl<'a> Lower<'a, '_> {
                 .region_editors
                 .insert(id, std::mem::take(&mut p.editors));
         }
-        self.plan.templates.insert(
-            id,
-            TemplateDef {
-                view: p.view,
-                root,
-                holes: std::mem::take(&mut p.holes),
-            },
-        );
+        let template = TemplateDef {
+            view: p.view,
+            root,
+            holes: std::mem::take(&mut p.holes),
+        };
+        self.explain_words(&template, &p.controls);
+        self.plan.templates.insert(id, template);
         for node in 0..p.nodes {
             self.plan.labels.insert(
                 LabelTarget::TemplateExistence { template: id, node },
@@ -861,6 +973,48 @@ impl<'a> Lower<'a, '_> {
             );
         }
         Ok(())
+    }
+
+    /// Explains when a control's full text cannot be a command (LABEL-129).
+    /// A value that the control discloses can still be one on its own.
+    fn explain_words(&mut self, template: &TemplateDef, controls: &[(String, Span)]) {
+        let mut silent = vec![];
+        for (node, site) in &template.reviewed_sites() {
+            let EventBindingTarget::Reviewed {
+                handler, discloses, ..
+            } = &site.event.target
+            else {
+                continue;
+            };
+            let Some(contract) = site.contract(&self.plan.constants) else {
+                continue;
+            };
+            let control = CommandControl::new(*handler, &contract);
+            let mut arguments = site.event.arguments.values();
+            let typed = arguments.any(|a| matches!(a, EventArgument::Payload { .. }));
+            if typed || !self.plan.interface.commands.contains_key(&control) {
+                continue;
+            }
+            let shown = |hole| discloses.contains(&hole).then(String::new);
+            if site.words(&self.plan.constants, &shown).is_some() {
+                continue;
+            }
+            let values = site.words(&self.plan.constants, &|_| Some(String::new()));
+            let other = if values.is_some() {
+                "a value that `discloses` does not list. List it, and the whole text counts"
+            } else {
+                "something with words of its own. Show that beside the control"
+            };
+            let (action, name) = (contract.action, "data-ui-action");
+            let message = format!(
+                "a press on the control with `{name}=\"{action}\"` does not give its whole text as a command, because \
+                 beside its words it shows {other}"
+            );
+            silent.push((controls[*node as usize].clone(), message));
+        }
+        for ((file, span), message) in silent {
+            self.notice(&file, span, "LABEL-129", &message);
+        }
     }
 
     // A closed application has no source arrays or parameters. Its
@@ -1545,6 +1699,81 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// Each hole in a review signs a scalar. An act chosen at run time can
+    /// change its fields, so every case supplies the same columns. False
+    /// marks an absent field and is distinct from every membership value.
+    fn access_fields(
+        &mut self,
+        f: &mut Frame,
+        act: &Value,
+        span: Span,
+    ) -> Result<Vec<(String, Value)>> {
+        let TypeDef::Union { cases } = self.plan.types[act.ty.0 as usize].clone() else {
+            let names = self
+                .names
+                .get(&act.ty)
+                .cloned()
+                .ok_or_else(|| f.fail("expected one membership act"))?;
+            return names
+                .into_iter()
+                .map(|name| {
+                    let field = self.member(f, act.clone(), &name, span)?;
+                    Ok((name, field))
+                })
+                .collect();
+        };
+        let mut fields = Vec::new();
+        let absent = self.ty(TypeDef::Bool);
+        for name in [
+            "act", "space", "subject", "role", "limit", "until", "members",
+        ] {
+            let payload = self.ty(match name {
+                "subject" => TypeDef::Principal,
+                "limit" | "until" | "members" => TypeDef::Number,
+                _ => TypeDef::String,
+            });
+            let ty = if matches!(name, "act" | "space") {
+                payload
+            } else {
+                self.ty(TypeDef::Union {
+                    cases: [(0, payload), (1, absent)].into(),
+                })
+            };
+            let mut arms = Map::new();
+            for (&tag, &case) in &cases {
+                let mut arm = self.branch_frame(f, tag)?;
+                let value = if self
+                    .names
+                    .get(&case)
+                    .is_some_and(|names| names.iter().any(|n| n == name))
+                {
+                    let record = arm.push(
+                        case,
+                        Operation::UnionGet { union: act.id, tag },
+                        act.trace.clone(),
+                    );
+                    let field = self.member(&mut arm, record, name, span)?;
+                    self.cast_value(&mut arm, field, payload, span)?
+                } else {
+                    self.literal(&mut arm, TypeDef::Bool, Literal::Bool { value: false })
+                };
+                let column = self.cast_value(&mut arm, value, ty, span)?;
+                arms.insert(tag, arm.arm(ty, Some(column.id)));
+            }
+            let field = f.push(
+                ty,
+                Operation::Switch {
+                    value: act.id,
+                    arms,
+                    default: None,
+                },
+                act.trace.clone(),
+            );
+            fields.push((name.to_owned(), field));
+        }
+        Ok(fields)
+    }
+
     fn element(
         &mut self,
         f: &mut Frame,
@@ -1623,6 +1852,7 @@ impl<'a> Lower<'a, '_> {
                 for id in shared.values[start..]
                     .iter()
                     .map(|(_, v)| v.id)
+                    .chain(shared.access.iter().map(|(id, _)| *id))
                     .chain(shared.disclosures.iter().flatten().copied())
                     .chain(choices.disclosed.iter().flatten().copied())
                 {
@@ -1738,6 +1968,8 @@ impl<'a> Lower<'a, '_> {
         p.editors.clone_from(&shared.editors);
         p.private_texts.clone_from(&shared.private_texts);
         p.disclosures.clone_from(&shared.disclosures);
+        p.controls.clone_from(&shared.controls);
+        p.access.clone_from(&shared.access);
         p.undisclosed.clone_from(&shared.undisclosed);
         p.forwarded_columns.clone_from(&shared.forwarded_columns);
         let mut node = node.clone();
@@ -1786,6 +2018,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 binding.prediction = Prediction::ConfirmedOnly;
                 let node = p.disclosures.len() as u32;
+                p.controls.push((f.file.clone(), choices.tag));
                 p.disclosures
                     .push(choices.disclosed.clone().unwrap_or_default());
                 p.undisclosed.push(self.graph.error(
@@ -1833,8 +2066,13 @@ impl<'a> Lower<'a, '_> {
             };
             let key = id.name.as_str();
             let key = match key {
-                "$value" if tag == "cf-code-editor" || tag.starts_with("cf-cfc-") => "value",
-                "$author" | "$terms" | "$policy" | "$output" => &key[1..],
+                "$value"
+                    if matches!(tag, "cf-author" | "cf-code-editor")
+                        || tag.starts_with("cf-cfc-") =>
+                {
+                    "value"
+                }
+                "$terms" | "$policy" | "$output" => &key[1..],
                 "$cell" | "$profile" | "$messages" | "$previewMessage" => &key[1..],
                 "className" => "class",
                 "strokeWidth" => "stroke-width",
@@ -1906,6 +2144,45 @@ impl<'a> Lower<'a, '_> {
                         if events.insert(event, binding).is_some() {
                             return Err(f.fail("duplicate event"));
                         }
+                        continue;
+                    }
+                    if tag == "cf-access" && key == "value" {
+                        let act = self.expr(f, e)?;
+                        let mut holes = Vec::new();
+                        for (name, field) in self.access_fields(f, &act, a.span)? {
+                            let property = match name.as_str() {
+                                "act" => "accessAct",
+                                "space" => "accessSpace",
+                                "subject" => "accessSubject",
+                                "role" => "accessRole",
+                                "limit" => "accessLimit",
+                                "until" => "accessUntil",
+                                "members" => "accessMembers",
+                                _ => return Err(f.fail("unexpected field in a membership act")),
+                            };
+                            let shape = self.property_shape(f, tag, property, field.ty)?;
+                            let sink = SinkClass::ComponentProperty {
+                                property: property.into(),
+                            };
+                            if self.takes_public_data(tag, property, &sink, field.ty) {
+                                p.public_property(
+                                    tag,
+                                    property,
+                                    self.graph.error(&f.file, a.span, "D18", ""),
+                                );
+                            }
+                            let hole = p.hole(field, sink);
+                            holes.push(hole);
+                            let attribute = match shape {
+                                Some(shape) => Attribute::Named {
+                                    hole,
+                                    shape: shape.into(),
+                                },
+                                None => Attribute::Hole { hole },
+                            };
+                            attributes.insert(property.into(), attribute);
+                        }
+                        p.access.push((act.id, holes));
                         continue;
                     }
                     if tag == "cf-principal" && key == "value" {
@@ -2059,9 +2336,7 @@ impl<'a> Lower<'a, '_> {
                         if component && !editor && self.takes_public_data(tag, key, &sink, value.ty)
                         {
                             let at = self.graph.error(&f.file, a.span, "D18", "");
-                            let field = FieldId(p.values.len() as u32);
-                            p.public.push((field, format!("{tag} {key}"), at));
-                            p.public_only.insert(field.0);
+                            p.public_property(tag, key, at);
                         }
                         let private = match key {
                             "value" => self.private_text(f, tag, e, &value),

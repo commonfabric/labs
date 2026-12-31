@@ -227,6 +227,7 @@ macro_rules! adapter {
                         Target::Membership(relation) => Destination::Membership(relation),
                         Target::Handler(id) => Destination::Handler(id),
                         Target::Effect(_) => unreachable!(),
+                        Target::Space => Destination::Space,
                         Target::Member(interface, verb) => Destination::Member(interface, verb),
                         Target::Verb(id) => Destination::Verb(id),
                         Target::Collection(id) => Destination::Collection(id),

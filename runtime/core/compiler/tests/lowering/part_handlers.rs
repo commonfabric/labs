@@ -47,13 +47,10 @@ fn notices(page: &str) -> Vec<String> {
         .collect()
 }
 
-/// The handler uses a stored field, which a drawn pattern does not have yet.
+/// A stored list or a binding that the server cannot supply still needs a notice.
 #[test]
 fn a_part_whose_handler_cannot_run_has_a_notice() {
     for case in [
-        "n: Default<number, 0> | k.n += 1; | <Part />",
-        "n: Default<number, 0> | k.t = k.n; | <Part />",
-        "n: PerUser<Default<number, 0>> | k.n += 1; | <Part />",
         "n: number | k.n += 1; | <Part n={s.total} />",
         "n: number | k.t = k.n; | <Part n={s.total} />",
         "n: PerSession<number> | k.n += 1; | <Part n={s.tab} />",
@@ -75,7 +72,7 @@ fn a_part_whose_handler_cannot_run_has_a_notice() {
         );
     }
     let both = "a: Default<number, 0>; b: number | k.a = k.b; | <Part b={s.total} />";
-    assert!(notices(&page(both))[0].contains("that uses `a`, `b` yet"));
+    assert!(notices(&page(both))[0].contains("that uses `b` yet"));
 }
 
 /// A server that draws the parts of a page leaves out the whole pattern here.
@@ -95,6 +92,9 @@ fn a_handler_that_no_control_uses_has_a_notice() {
 #[test]
 fn other_handlers_have_no_notice() {
     for case in [
+        "n: Default<number, 0> | k.n += 1; | <Part />",
+        "n: Default<number, 0> | k.t = k.n; | <Part />",
+        "n: PerUser<Default<number, 0>> | k.n += 1; | <Part />",
         "n: PerSession<Default<number, 0>> | k.n += 1; | <Part />",
         "n: Default<number, 0> | k.n += 1; | {s.total}",
         "n: Default<number, 0> | k.t = 1; | <Part />",
@@ -112,4 +112,11 @@ fn other_handlers_have_no_notice() {
         .replace("handler<void, Own>((_, k) =>", "handler<void, {}>(() =>")
         .replace("press(k)", "k.go");
     assert_eq!(notices(&own), [""; 0]);
+}
+
+#[test]
+fn a_stored_field_passed_to_a_handler_needs_no_notice() {
+    let source = page("n: number | k.n += 1; | <Part n={s.total} />")
+        .replace("t: PerSession<Default<number, 0>>;", "");
+    assert!(notices(&source).is_empty());
 }

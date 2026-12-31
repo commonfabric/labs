@@ -1073,9 +1073,9 @@ impl<'a> Lower<'a, '_> {
             return Err(self.plan_error(
                 file,
                 body.params.span,
-                "This handler calls htmlToMarkdown, so only the server runs it, and the server \
-                 does not keep changes to `PerSession` state. Store the text in a `PerUser` or \
-                 `PerSpace` field, and change `PerSession` state in another handler.",
+                "This handler calls htmlToMarkdown or parseMail, so only the server runs it, and \
+                 the server does not keep changes to `PerSession` state. Store the result in a \
+                 `PerUser` or `PerSpace` field, and change `PerSession` state in another handler.",
             ));
         }
         self.plan.handlers.insert(id, handler);
@@ -4043,6 +4043,59 @@ impl<'a> Lower<'a, '_> {
                 )?;
                 self.write(f, name, u.span, v)
             }
+            Expression::CallExpression(c) if matches!(self.graph.operation(&f.file, c)?, Ty::Method(owner, _) if matches!(&**owner, Ty::Builtin(n) if n == "space")) =>
+            {
+                let Ty::Method(_, method) = self.graph.operation(&f.file, c)? else {
+                    unreachable!()
+                };
+                let action = match method.as_str() {
+                    "give" => match c.arguments[1]
+                        .as_expression()
+                        .map(Expression::get_inner_expression)
+                    {
+                        Some(Expression::StringLiteral(role)) if role.value == "reader" => {
+                            SpaceAction::GiveReader
+                        }
+                        Some(Expression::StringLiteral(role)) if role.value == "writer" => {
+                            SpaceAction::GiveWriter
+                        }
+                        Some(Expression::StringLiteral(role)) if role.value == "owner" => {
+                            SpaceAction::GiveOwner
+                        }
+                        _ => return Err(f.fail("give expects a literal role")),
+                    },
+                    "take" => SpaceAction::Take,
+                    "leave" => SpaceAction::Leave,
+                    "delete" => SpaceAction::Delete,
+                    _ => return Err(f.fail("expected a space verb")),
+                };
+                let subject = match c
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(Expression::get_inner_expression)
+                {
+                    None => None,
+                    Some(Expression::StringLiteral(name)) if name.value == "everyone" => None,
+                    Some(value) => Some(self.expr(f, value)?),
+                };
+                self.sink(
+                    f,
+                    c.span,
+                    "membership",
+                    subject
+                        .as_ref()
+                        .map(|s| s.trace.clone())
+                        .unwrap_or_default(),
+                    &RelationPolicies::default(),
+                    None,
+                )?;
+                f.effect(Operation::Space {
+                    action,
+                    subject: subject.map(|s| s.id),
+                });
+                Ok(())
+            }
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_)) =>
             {
@@ -4305,6 +4358,25 @@ impl<'a> Lower<'a, '_> {
         Ok((field, self.read_type(&ty), default))
     }
 
+    /// The runtime must distinguish an omitted default from an explicit write
+    /// of the same value for a command or a writer's readers (RUN-15, LABEL-130).
+    fn needs_presence(&self, columns: Columns, field: FieldId) -> bool {
+        let Columns::Stored(relation) = columns else {
+            return false;
+        };
+        let column = FieldUse { relation, field };
+        if let Some(policy) = self.plan.relations[&relation].fields[&field].floor
+            && self.plan.policies[&policy].confidentiality.names_actor()
+        {
+            return true;
+        }
+        self.plan
+            .interface
+            .commands
+            .values()
+            .any(|columns| columns.contains(&column))
+    }
+
     /// Evaluates the argument once and translates local record slots to
     /// durable field IDs. The caller fills omitted columns and checks the write.
     pub(super) fn creation_fields(
@@ -4347,7 +4419,11 @@ impl<'a> Lower<'a, '_> {
                     ) {
                     let optional = self.optional(ty);
                     let value = self.expected(f, &p.value, optional)?;
-                    self.present_or(f, value, default)?
+                    if self.needs_presence(columns, FieldId(field)) {
+                        value
+                    } else {
+                        self.present_or(f, value, default)?
+                    }
                 } else {
                     self.expected(f, &p.value, ty)?
                 };
@@ -4435,7 +4511,7 @@ impl<'a> Lower<'a, '_> {
             let value = self
                 .convert_checked_value(f, value, target, Some(&source.ty))
                 .map_err(|error| self.locate(&f.file, span, error))?;
-            let value = if use_default {
+            let value = if use_default && !self.needs_presence(columns, FieldId(field)) {
                 self.present_or(f, value, default)?
             } else {
                 value
@@ -4468,9 +4544,11 @@ impl<'a> Lower<'a, '_> {
         let mut field_checks = false;
         for (&id, def) in &rel.fields {
             if !def.ty.optional && !fields.iter().any(|e| e.field == id.0) {
-                // Nobody writes the default of a protected field, so the plan
-                // leaves the field out and the runtime fills it in (LANG-120).
-                if def.write_ceiling.is_some()
+                // Only the runtime can fill in a default without treating it as
+                // a handler write (LANG-120). A command declared on a list
+                // covers even a column without its own write condition.
+                if (def.write_ceiling.is_some()
+                    || self.needs_presence(Columns::Stored(relation), id))
                     && def.default.is_some()
                     && rel.owner_column != Some(id)
                 {

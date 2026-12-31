@@ -29,8 +29,12 @@ mod missed_changes;
 mod new_rows;
 #[path = "gesture_delivery/own_rows.rs"]
 mod own_rows;
+#[path = "gesture_delivery/part_inputs.rs"]
+mod part_inputs;
 #[path = "gesture_delivery/private_conditions.rs"]
 mod private_conditions;
+#[path = "gesture_delivery/private_presses.rs"]
+mod private_presses;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
 #[path = "gesture_delivery/shown_tab_lists.rs"]
@@ -101,6 +105,321 @@ async fn check_counter(source: &str, public: bool) {
     assert_eq!(result.broadcasts, 1);
     assert_eq!(live, ["1", "1"]);
     assert_eq!(reloaded, "1");
+}
+
+#[tokio::test]
+async fn a_child_keeps_its_own_counter_at_each_application() {
+    let source = r#"
+import {pattern, handler, UI, type PatternState, type Default, type PerSpace, type PerUser, type PerSession} from "@commonfabric/pattern-language";
+interface Count { count: PerSpace<Default<number, 0>> }
+const bump = handler<void, Count>((_, s) => { s.count += 1; });
+const Card = pattern((s: PatternState<Count & { name: string }>) => ({
+  [UI]: <div><span>{s.count}</span><button onClick={bump(s)}>{s.name}</button></div>
+}));
+const Other = pattern((_s: PatternState<{}>) => ({
+  [UI]: <div><Card name="Second"/></div>
+}));
+export default pattern((_s: PatternState<{}>) => ({
+  [UI]: <div><Card name="First"/><Other/></div>
+}));"#;
+    for scope in ["PerSpace", "PerUser", "PerSession"] {
+        let source = source.replace("PerSpace<", &format!("{scope}<"));
+        let compiled = compile(&source);
+        let lock = compiled.updated_lock.clone();
+        let dir = Harness::seed(&compiled, &[1, 2]);
+        let app = Harness::start(dir, compiled, &[]).await;
+        let (revision, lock) =
+            socket::save_pattern(app.addr, installed::id(7), &lock, 1, &source).await;
+        let mut app = app.restart(compile(&source), &[1, 2]).await;
+        assert_eq!(texts(app.view(0), "span"), ["0", "0"]);
+        let press = app.fire(0, click("First")).await;
+        if scope == "PerSession" {
+            assert!(press.submission.event.is_none());
+        } else {
+            assert!(
+                matches!(press.outcome, Some(Outcome::Committed { .. })),
+                "{scope}: {:?}",
+                press.outcome
+            );
+        }
+        assert_eq!(texts(app.view(0), "span"), ["1", "0"]);
+        let other = if scope == "PerSpace" { "1" } else { "0" };
+        assert_eq!(texts(app.view(1), "span"), [other, "0"]);
+        app.fire(1, click("Second")).await;
+        assert_eq!(texts(app.view(1), "span"), [other, "1"]);
+        app.reload(0).await;
+        let first = if scope == "PerSession" { "0" } else { "1" };
+        assert_eq!(texts(app.view(0), "span"), [first, other]);
+        if scope == "PerSpace" {
+            let changed = source.replace("s.count += 1", "s.count += 2");
+            app.edit(&changed, lock, revision).await;
+            assert_eq!(texts(app.view(0), "span"), ["1", "1"]);
+            app.fire(0, click("First")).await;
+            assert_eq!(texts(app.view(1), "span"), ["3", "1"]);
+        } else if scope == "PerUser" {
+            use commonfabric_core_abi::source::SaveResult;
+            let changed = source
+                .replace("Default<number, 0>", r#"Default<string, "">"#)
+                .replace("s.count += 1", r#"s.count = "one""#);
+            let (_, result) =
+                socket::try_save_pattern(app.addr, installed::id(7), &lock, revision, &changed)
+                    .await;
+            let SaveResult::Rejected { diagnostics } = result else {
+                panic!("{result:?}");
+            };
+            let reason = &diagnostics[0].message;
+            assert!(
+                reason.contains("count") && reason.contains("type"),
+                "{reason}"
+            );
+            app.fire(0, click("First")).await;
+            assert_eq!(texts(app.view(0), "span"), ["2", "0"]);
+        }
+        app.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_child_keeps_its_own_counter_when_a_row_moves_or_leaves_the_view() {
+    let source = r#"
+import {pattern, handler, UI, type PatternState, type Default, type PerSpace, type PerUser, type PerSession} from "@commonfabric/pattern-language";
+interface Count { count: PerSpace<Default<number, 0>> }
+const bump = handler<void, Count>((_, s) => { s.count += 1; });
+const Card = pattern((s: PatternState<Count & { name: string }>) => ({
+  [UI]: <div><span>{s.name}:{s.count}</span><button onClick={bump(s)}>{s.name}</button></div>
+}));
+interface Item { name: string; rank: number }
+interface State { items: Default<Item[], []>; hide: Default<boolean, false> }
+const add = handler<void, State>((_, s) => {
+  s.items.push({name: "One", rank: 1});
+  s.items.push({name: "Two", rank: 2});
+});
+const move = handler<void, State>((_, s) => {
+  for (const item of s.items) if (item.name === "One") item.rank = 3;
+});
+const filter = handler<void, State>((_, s) => { s.hide = !s.hide; });
+const clear = handler<void, State>((_, s) => { for (const item of s.items) s.items.remove(item); });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={add(s)}>Add</button><button onClick={move(s)}>Move</button>
+    <button onClick={filter(s)}>Filter</button><button onClick={clear(s)}>Clear</button>
+    {s.items.filter(item => !s.hide || item.name !== "One").toSorted((a,b) => a.rank - b.rank)
+      .map(item => <Card name={item.name}/>)}
+  </div>
+}));"#;
+    for scope in ["PerSpace", "PerUser", "PerSession"] {
+        let source = source.replace("PerSpace<", &format!("{scope}<"));
+        let compiled = compile(&source);
+        let dir = tempfile::tempdir().unwrap();
+        install_source(dir.path(), &source, &compiled);
+        installed::writer(dir.path(), 7, 2);
+        let lineage = decode_executable(&compiled.plan_bytes)
+            .unwrap()
+            .header
+            .lineage;
+        let mut app = Harness::start(dir, compiled, &[1, 2]).await;
+        app.fire(0, click("Add")).await;
+        assert_eq!(texts(app.view(0), "span"), ["One:0", "Two:0"]);
+        app.fire(0, click("One")).await;
+        assert_eq!(texts(app.view(0), "span"), ["One:1", "Two:0"]);
+        let other = if scope == "PerSpace" {
+            "One:1"
+        } else {
+            "One:0"
+        };
+        assert_eq!(texts(app.view(1), "span"), [other, "Two:0"]);
+        app.fire(0, click("Move")).await;
+        assert_eq!(texts(app.view(0), "span"), ["Two:0", "One:1"]);
+        app.fire(0, click("Filter")).await;
+        assert_eq!(texts(app.view(0), "span"), ["Two:0"]);
+        app.fire(0, click("Filter")).await;
+        assert_eq!(texts(app.view(0), "span"), ["Two:0", "One:1"]);
+        app.fire(0, click("Clear")).await;
+        assert!(texts(app.view(0), "span").is_empty());
+        app.fire(0, click("Add")).await;
+        assert_eq!(texts(app.view(0), "span"), ["One:0", "Two:0"]);
+        let dir = app.stop().await;
+        let store =
+            commonfabric_core_store::binding::Store::open(installed::path(dir.path(), 7)).unwrap();
+        assert!(store.read(|s| s.stored_parts(lineage)).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_child_keeps_its_own_counter_with_the_readers_of_its_row() {
+    let source = r#"
+import { pattern, handler, UI, type PatternState, type Default, type Confidential,
+  type AllowListingSkip, type CurrentPrincipal, listWithSkip } from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+interface Count { count: Default<number, 0> }
+const bump = handler<void, Count>((_, s) => { s.count += 1; });
+const Card = pattern((s: PatternState<Count & {name: string}>) => ({
+  [UI]: <div><span>{s.count}</span><button onClick={bump(s)}>{s.name}</button></div>
+}));
+interface Recipe { name: string }
+interface Page { recipes: AllowListingSkip<Confidential<Default<Recipe[], []>, Owner>> }
+const add = handler<{name: Confidential<string, Owner>}, Page>(({name}, s) => {
+  s.recipes.push({name});
+});
+export default pattern((s: PatternState<Page>) => {
+  const put = add(s);
+  return { [UI]: <div>
+    <button onClick={() => put({name: "Soup"})}>Add</button>
+    {listWithSkip(s.recipes).map(r => <Card name={r.name}/>)}
+  </div> };
+});"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    installed::writer(dir.path(), 7, 2);
+    let mut app = Harness::start(dir, compiled, &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    app.fire(0, click("Soup")).await;
+    assert_eq!(texts(app.view(0), "span"), ["1"]);
+    app.reload(1).await;
+    assert!(texts(app.view(1), "span").is_empty());
+    assert!(
+        !texts(app.view(1), "button")
+            .iter()
+            .any(|name| name == "Soup")
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_child_resets_its_own_shared_text_and_keeps_the_version() {
+    let source = r#"
+import {pattern, handler, UI, type PatternState, type Default, type Text, type TextRange} from "@commonfabric/pattern-language";
+interface Note { body: Default<Text, "start">; mark?: TextRange }
+const mark = handler<void, Note>((_, s) => { s.mark = s.body.range(1, 3); });
+const earlier = handler<void, Note>((_, s) => { s.mark = s.body.range(2, 4, 0); });
+const insert = handler<void, Note>((_, s) => { s.body.applyChanges([{from: 0, to: 0, insert: "x"}]); });
+const reset = handler<void, Note>((_, s) => { s.body = "reset"; });
+const Card = pattern((s: PatternState<Note>) => ({
+  [UI]: <div><span>{s.body}:{s.body.version}</span><button onClick={reset(s)}>Reset</button>
+    <button onClick={mark(s)}>Mark</button><button onClick={insert(s)}>Insert</button>
+    <button onClick={earlier(s)}>Earlier</button>
+    <p>{s.mark === undefined ? "none" : `${s.mark.from} to ${s.mark.to}`}</p>
+    <cf-code-editor $value={s.body}/></div>
+}));
+export default pattern((_s: PatternState<{}>) => ({[UI]: <div><Card/></div>}));"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    installed::writer(dir.path(), 7, 2);
+    let mut app = Harness::start(dir, compiled, &[1, 2]).await;
+    assert_eq!(texts(app.view(0), "span"), ["start:0"]);
+    let marked = app.fire(0, click("Mark")).await;
+    assert!(
+        matches!(marked.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        marked.outcome
+    );
+    assert_eq!(texts(app.view(1), "p"), ["1 to 3"]);
+    app.fire(0, click("Insert")).await;
+    app.reload(1).await;
+    assert_eq!(texts(app.view(1), "p"), ["2 to 4"]);
+    let earlier = app.fire(0, click("Earlier")).await;
+    assert!(
+        matches!(earlier.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        earlier.outcome
+    );
+    assert_eq!(texts(app.view(1), "p"), ["3 to 5"]);
+    let press = app.fire(0, click("Reset")).await;
+    assert!(
+        matches!(press.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        press.outcome
+    );
+    app.reload(1).await;
+    assert_eq!(texts(app.view(1), "span"), ["reset:2"]);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_child_keeps_its_own_counter_private_under_the_declared_floor() {
+    let source = r#"
+import {pattern, handler, UI, type PatternState, type Default, type Confidential, type CurrentPrincipal, type PerUser} from "@commonfabric/pattern-language";
+type Own = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface Rating { count: PerUser<Confidential<Default<number, 0>, Own>> }
+const rate = handler<void, Rating>((_, s) => { s.count += 1; });
+const Card = pattern((s: PatternState<Rating>) => ({
+  [UI]: <div><span>{s.count}</span><button onClick={rate(s)}>Rate</button></div>
+}));
+export default pattern((_s: PatternState<{}>) => ({[UI]: <div><Card/></div>}));"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    installed::writer(dir.path(), 7, 2);
+    let mut app = Harness::start(dir, compiled, &[1, 2]).await;
+    app.fire(0, click("Rate")).await;
+    app.reload(0).await;
+    assert_eq!(texts(app.view(0), "span"), ["1"]);
+    assert_eq!(texts(app.view(1), "span"), ["0"]);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_child_writes_a_passed_field_in_the_pages_scope() {
+    let source = r#"
+import {pattern, handler, UI, type PatternState, type Default, type PerSpace, type PerUser} from "@commonfabric/pattern-language";
+interface Props { value: PerSpace<number> }
+const bump = handler<void, Props>((_, s) => { s.value = s.value + 1; });
+const Card = pattern((s: PatternState<Props>) => ({
+  [UI]: <button onClick={bump(s)}>Bump</button>
+}));
+interface State { count: PerSpace<Default<number, 0>> }
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div><span>{s.count}</span><Card value={s.count} /></div>
+}));"#;
+    for (scope, second) in [("PerSpace", "1"), ("PerUser", "0")] {
+        let source = source.replace("PerSpace<", &format!("{scope}<"));
+        let compiled = compile(&source);
+        let dir = tempfile::tempdir().unwrap();
+        install_source(dir.path(), &source, &compiled);
+        installed::writer(dir.path(), 7, 2);
+        use commonfabric_core_store::{binding::Store, members::Subject};
+        Store::open(installed::path(dir.path(), 7))
+            .unwrap()
+            .set_member(Subject::Everyone, Some(Role::Reader))
+            .unwrap();
+        let mut app = Harness::start(dir, compiled, &[1, 2, 3]).await;
+        assert_eq!(texts(app.view(0), "span"), ["0"]);
+        let press = app.fire(0, click("Bump")).await;
+        assert!(
+            matches!(press.outcome, Some(Outcome::Committed { .. })),
+            "{scope}: {:?}",
+            press.outcome
+        );
+        assert_eq!(texts(app.view(0), "span"), ["1"]);
+        assert_eq!(texts(app.view(1), "span"), [second]);
+        let shared = scope == "PerSpace";
+        if shared {
+            let refused = app.fire(2, click("Bump")).await;
+            assert!(
+                matches!(refused.outcome, Some(Outcome::Refused { .. })),
+                "{:?}",
+                refused.outcome
+            );
+            assert_eq!(texts(app.view(0), "span"), ["1"]);
+        }
+        let other = app.fire(1, click("Bump")).await;
+        assert!(
+            matches!(other.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            other.outcome
+        );
+        app.reload(0).await;
+        app.reload(1).await;
+        for viewer in [0, 1] {
+            assert_eq!(
+                texts(app.view(viewer), "span"),
+                [if shared { "2" } else { "1" }]
+            );
+        }
+        app.shutdown().await;
+    }
 }
 
 /// The page can show a static child before and after it obtains a list.
@@ -777,6 +1096,91 @@ export default pattern((s: PatternState<State>) => ({
         assert_eq!(texts(app.view(viewer), "p"), ["shown7"]);
         assert!(app.receives(signer, "shown7").await);
         assert!(!app.receives(signer, "secret7").await);
+    }
+    app.shutdown().await;
+}
+
+/// A person moves a row to a zone in another part of the page. The page of the
+/// second person shows the rows only after they ask for them.
+#[tokio::test]
+async fn a_drop_takes_only_a_row_that_this_page_shows() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession, type PerSpace, UI,
+} from "@commonfabric/pattern-language";
+interface Thing { name: string; moved: Default<number, 0> }
+interface Note { name: string; moved: Default<number, 0> }
+interface State {
+  things: PerSpace<Default<Thing[], []>>;
+  notes: PerSpace<Default<Note[], []>>;
+  all: PerSession<Default<boolean, false>>;
+}
+const add = handler<void, State>((_, s) => {
+  s.things.push({ name: "Pear" });
+  s.notes.push({ name: "Letter" });
+});
+const show = handler<void, State>((_, s) => { s.all = !s.all; });
+const move = handler<{ detail: { sourceCell: Thing } }, State>(({ detail }) => {
+  detail.sourceCell.moved = detail.sourceCell.moved + 1;
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={show(s)}>All</button>
+    <h2>{s.things.map((thing) => <b>{thing.name} {thing.moved}</b>)}</h2>
+    {s.all && <section>
+      {s.things.map((thing) => <cf-drag-source $cell={thing}>{thing.name}</cf-drag-source>)}
+      {s.notes.map((note) => <cf-drag-source $cell={note}>{note.name}</cf-drag-source>)}
+    </section>}
+    {s.things.map((thing) => <cf-drop-zone oncf-drop={move(s)}>{thing.name}</cf-drop-zone>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    app.fire(0, click("All")).await;
+    let cells: Vec<_> = app
+        .view(0)
+        .all("cf-drag-source")
+        .map(|source| (source.text.clone(), source.cell.clone()))
+        .collect();
+    let [(pear, thing), (letter, note)] = cells.as_slice() else {
+        panic!("{cells:?}")
+    };
+    assert_eq!([pear, letter], ["Pear", "Letter"]);
+    let drop = |row: &serde_json::Value| on("cf-drop-zone", "cf-drop", json!({"sourceCell": row}));
+
+    let result = app.fire(0, drop(thing)).await;
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    assert_eq!(app.view(1).one("b").text, "Pear 1");
+
+    // The same answer to a row that is there and one that never was.
+    let mut unknown = thing.clone();
+    unknown["id"] = "ab".repeat(32).into();
+    for (viewer, row) in [
+        (0, note),
+        (0, &unknown),
+        (1, thing),
+        (1, note),
+        (1, &unknown),
+    ] {
+        let result = app.fire(viewer, drop(row)).await;
+        assert!(result.submission.predicted.refused, "{viewer} {row}");
+        assert!(result.submission.event.is_none(), "{viewer} {row}");
+    }
+    app.fire(1, click("All")).await;
+    let result = app.fire(1, drop(thing)).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    // Without the list, the page shows the name and not the row.
+    app.fire(0, click("All")).await;
+    let result = app.fire(0, drop(thing)).await;
+    assert!(result.submission.predicted.refused);
+    for viewer in [0, 1] {
+        app.reload(viewer).await;
+        assert_eq!(app.view(viewer).one("b").text, "Pear 2");
     }
     app.shutdown().await;
 }
@@ -2495,6 +2899,68 @@ async fn forwarded_verbs_keep_the_actor_without_signing_generated_text() {
     app.shutdown().await;
 }
 
+/// The page and an instance on it store one typed text in a single event, each
+/// under a label that the space does not have yet. Both sort by the text, so its
+/// label also decides that of an index.
+#[tokio::test]
+async fn a_typed_text_is_stored_by_the_page_and_by_a_member_in_one_event() {
+    const SHELVES: &str = r#"
+import {handler,pattern,UI,type Confidential,type Default,type InstanceRef,type Members,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
+type Lines = Confidential<Default<{text: string}[], []>, Reader>;
+type Kept = {lines: Lines};
+const keep = handler<{value: string}, Kept>((e, s) => { s.lines.push({text: e.value}); });
+export const Shelf = pattern((s: PatternState<Kept>) => ({
+  title: "Shelf", keep: keep(s),
+  [UI]: <ul>{s.lines.toSorted((a, b) => a.text < b.text ? -1 : a.text > b.text ? 1 : 0)
+    .map((line) => <li>{line.text}</li>)}</ul>,
+}));
+interface Keeper {title: string; keep: Verb<{value: string}>}
+const Adapter = pattern((s: PatternState<{item: InstanceRef<Keeper>}>) => ({[UI]: <div>{s.item}</div>}));
+export const Gallery = pattern((_: PatternState<{}>) => {
+  const shelf = Shelf({});
+  return {[UI]: <Adapter item={shelf}/>};
+});
+type State = {
+  items: Members<Keeper>;
+  cards: Default<{name: string}[], []>;
+  draft: Default<string, "">;
+  sent: Lines;
+};
+const type = handler<{value: string}, Pick<State, "draft">>((e, s) => { s.draft = e.value; });
+const send = handler<{item: InstanceRef<Keeper>}, Pick<State, "draft" | "sent">>(({item}, s) => {
+  s.sent.push({text: s.draft});
+  item.keep({value: s.draft});
+});
+export default pattern((s: PatternState<State>) => {
+  const pass = send(s);
+  return {[UI]: <div>
+    {s.cards.map((card) => <i>{card.name}</i>)}
+    <cf-input value={s.draft} oncf-input={type(s)}/>
+    {s.sent.toSorted((a, b) => a.text < b.text ? -1 : a.text > b.text ? 1 : 0)
+      .map((line) => <p>{line.text}</p>)}
+    {s.items.map((item) => <div>{item}<button type="button" onClick={() => pass({item})}>Send</button></div>)}
+  </div>};
+});
+"#;
+    let source = SHELVES.replace("READER", socket::key(1).did().as_ref());
+    let mut app = Harness::members(compile(&source), &[1], None).await;
+    let typed = on("cf-input", "cf-input", json!({"value": "typed"}));
+    for gesture in [typed, click("Send")] {
+        let outcome = app.fire(0, gesture).await.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{outcome:?}"
+        );
+    }
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("p").text, "typed");
+    // The shelf's own page shows its private rows.
+    let shelf = app.watch_provider("Shelf", 1).await;
+    assert_eq!(app.view(shelf).one("li").text, "typed");
+    app.shutdown().await;
+}
+
 /// Nobody has a row of their own in the instance until they mark it. Everybody
 /// sees what the instance shares, with a mark and without one.
 #[tokio::test]
@@ -2679,11 +3145,6 @@ async fn direct_provider_edit_reaches_only_the_authorized_member_viewer() {
 }
 
 #[tokio::test]
-async fn reviewed_owner_write_consumes_one_durable_claim() {
-    reviewed_commit(Reception::Export).await;
-}
-
-#[tokio::test]
 async fn reviewed_session_write_uses_the_browser_partition() {
     reviewed_commit(Reception::Session).await;
 }
@@ -2704,7 +3165,6 @@ async fn t_client_67_template_checks_the_exact_signed_component_record() {
 }
 
 enum Reception {
-    Export,
     Session,
     Template,
     Rename,
@@ -2712,7 +3172,6 @@ enum Reception {
 }
 
 async fn reviewed_commit(case: Reception) {
-    let reviewed = !matches!(case, Reception::Export | Reception::Session);
     let session = matches!(case, Reception::Session);
     let rename = matches!(case, Reception::Rename);
     let component = matches!(case, Reception::Input);
@@ -2723,8 +3182,7 @@ async fn reviewed_commit(case: Reception) {
             .as_millis() as u64
     }
     use commonfabric_core_abi::space::{Nonce, Review};
-    use commonfabric_core_exec::{cfc::ReviewTarget, client::session_key};
-    use commonfabric_core_ir::{bundle::content_hash, plan::atom_kind};
+    use commonfabric_core_ir::bundle::content_hash;
     use commonfabric_core_server::{
         auth::Auth,
         http::serve_directory,
@@ -2741,18 +3199,10 @@ async fn reviewed_commit(case: Reception) {
         socket.send(Message::Binary(bytes.into())).await.unwrap();
         socket.next().await.unwrap().unwrap().into_data().to_vec()
     }
-    let source = r#"import {pattern,handler,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";
-    type State={saved:Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","SaveSurface",["SaveSurface"]>,{ownerPrincipal:CurrentPrincipal}>};
-    const save=handler<{},State>((_,s)=>{s.saved="saved";});
-    export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved}));"#;
-    let source = if reviewed {
-        r#"import {pattern,handler,UI,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWrite} from "@commonfabric/pattern-language";
+    let source = r#"import {pattern,handler,UI,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWrite} from "@commonfabric/pattern-language";
         type State={title:Default<string,"Room">; notes:TrustedActionWrite<{text:string}[],typeof save,"Save","Room">;saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","Room">,{ownerPrincipal:CurrentPrincipal}>};
         const save=handler<{},State>((_,s)=>{s.saved="saved";s.notes.push({text:"one"});});
-        export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#
-    } else {
-        source
-    };
+        export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#;
     let scoped;
     let source = if session {
         scoped = source
@@ -2791,35 +3241,12 @@ async fn reviewed_commit(case: Reception) {
     let compiled = compile(source);
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let (&verb, export) = plan.interface.verbs.iter().next().unwrap();
-    let (relation, template) = if reviewed {
-        (
-            *plan.relations.keys().next().unwrap(),
-            hex(&commonfabric_core_ir::plan::template_hash(
-                plan.templates.values().next().unwrap(),
-            )
-            .unwrap()),
-        )
-    } else {
-        let (&relation, contract) = plan
-            .relations
-            .iter()
-            .find_map(|(id, r)| {
-                let policy = r.fields.values().next()?.write_ceiling?;
-                Some((
-                    id,
-                    plan.policies[&policy]
-                        .condition(atom_kind::UI_ACTION)?
-                        .ui_contract()?,
-                ))
-            })
-            .unwrap();
-        (
-            relation,
-            ReviewTarget::template_hash(export.handler, &contract),
-        )
-    };
-    let action = if reviewed { "0" } else { "Save" };
-    let binding = if reviewed { export.handler.0 } else { verb.0 };
+    let template = hex(&commonfabric_core_ir::plan::template_hash(
+        plan.templates.values().next().unwrap(),
+    )
+    .unwrap());
+    let action = "0";
+    let binding = export.handler.0;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
@@ -2827,7 +3254,11 @@ async fn reviewed_commit(case: Reception) {
         use commonfabric_core_ir::plan::Scope;
         use commonfabric_core_server::{exec_core::Bootstrap, http::PlanAssets};
 
-        assert_eq!(plan.relations[&relation].scope, Scope::PerSession);
+        assert!(
+            plan.relations
+                .values()
+                .any(|r| r.scope == Scope::PerSession)
+        );
         let path = root.join(format!("{}.plan", hex(&compiled.plan_hash)));
         std::fs::write(&path, &compiled.plan_bytes).unwrap();
         installed::seed(
@@ -2883,24 +3314,13 @@ async fn reviewed_commit(case: Reception) {
     let mut accepted = None;
     let mut committed_evidence = Vec::new();
     let mut denied = None;
-    let inputs = if component {
-        json!({"0":"detail"})
-    } else {
-        json!({})
-    };
     let signed = if component {
         json!({"detail":"saved"})
     } else {
         json!({})
     };
     for restart in [false, true] {
-        let settings =
-            serde_json::from_value(json!({"max_unspent_reviews":2,"reviewed_actions": [{
-                "kind": if reviewed { "template" } else { "verb" },
-                "plan": hash, "verb": binding, "template": template,
-                "action": action, "purpose": "save", "inputs": inputs
-            }]}))
-            .unwrap();
+        let settings = serde_json::from_value(json!({"max_unspent_reviews":2})).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = tokio::sync::oneshot::channel();
@@ -2917,7 +3337,7 @@ async fn reviewed_commit(case: Reception) {
         ));
         for signer in if restart { vec![1] } else { vec![2, 1] } {
             let mut ws = socket::authenticate(addr, 7, signer).await;
-            if reviewed {
+            {
                 use commonfabric_core_server::protocol::{SubscribeMessage, ViewWindow};
                 let subscribe = ClientMessage::Subscribe(SubscribeMessage {
                     sub_id: 1,
@@ -2940,7 +3360,7 @@ async fn reviewed_commit(case: Reception) {
                 assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
             }
             let invoke = async |ws: &mut socket::Socket, n: u8, evidence: Option<Vec<u8>>| {
-                let mounted = reviewed && n != 12;
+                let mounted = n != 12;
                 let arguments = if component {
                     use commonfabric_core_store::schema::Value;
                     let text = Value::text(&"saved".into());
@@ -2986,8 +3406,8 @@ async fn reviewed_commit(case: Reception) {
                 space_id: space,
                 verb_id: binding,
             };
-            let request = if reviewed {
-                request.encode_template(
+            let request = request
+                .encode_template(
                     instance,
                     commonfabric_core_abi::space::TemplateReview {
                         owning_row: instance,
@@ -3002,25 +3422,9 @@ async fn reviewed_commit(case: Reception) {
                         },
                     },
                 )
-            } else {
-                request.encode_pattern(instance)
-            }
-            .unwrap();
-            let owner = if reviewed {
-                hex(&instance)
-            } else {
-                let partition = if session {
-                    u32::from_le_bytes(installed::id(signer)[..4].try_into().unwrap()).max(1)
-                } else {
-                    0
-                };
-                hex(session_key(instance, relation, partition).id.as_bytes())
-            };
-            let digest = if reviewed {
-                hex(&content_hash(br#"[["0","Room"]]"#))
-            } else {
-                hex(&content_hash(b"[]"))
-            };
+                .unwrap();
+            let owner = hex(&instance);
+            let digest = hex(&content_hash(br#"[["0","Room"]]"#));
             let nonce = Nonce::decode(&exchange(&mut ws, request.clone()).await)
                 .unwrap()
                 .nonce;
@@ -3028,7 +3432,7 @@ async fn reviewed_commit(case: Reception) {
                 .unwrap()
                 .nonce;
             assert_ne!(spare, nonce);
-            if reviewed {
+            {
                 let busy = exchange(&mut ws, request.clone()).await;
                 assert!(
                     matches!(ServerMessage::decode(&busy).unwrap(),ServerMessage::Refusal(r) if matches!(r.reason,commonfabric_core_server::protocol::Refusal::Busy{..}))
@@ -3066,7 +3470,7 @@ async fn reviewed_commit(case: Reception) {
                 );
                 continue;
             }
-            if reviewed {
+            {
                 let tool = invoke(&mut ws, 12, Some(proof.clone())).await;
                 assert!(matches!(tool, Outcome::Refused { .. }), "{tool:?}");
             }
@@ -3105,7 +3509,7 @@ async fn reviewed_commit(case: Reception) {
             }
             accepted = Some(nonce);
             committed_evidence = proof.clone();
-            if reviewed {
+            {
                 let other = invoke(
                     &mut ws,
                     11,
@@ -3125,8 +3529,6 @@ async fn reviewed_commit(case: Reception) {
                     .unwrap()
                     .nonce;
                 replay = Some(sign_for(action, &template, pending, instance));
-            } else {
-                replay = Some(proof);
             }
         }
         stop.send(()).unwrap();
@@ -3352,7 +3754,7 @@ fn install_source(root: &std::path::Path, source: &str, compiled: &CompiledPlan)
         .map(|(link, plan)| SourcePlan {
             plan,
             entry: &files.entry,
-            export: &link.root,
+            export: link.root.strip_prefix("entry#").unwrap_or(&link.root),
             debug: None,
         })
         .collect();
@@ -4118,6 +4520,16 @@ async fn exercise_long_request(source: &str, compiled: &CompiledPlan) {
 
 /// Runs a verb from a connection that has ended its only subscription.
 async fn run_verb(addr: std::net::SocketAddr, compiled: &CompiledPlan, name: &str, nonce: u8) {
+    run_verb_as(addr, compiled, name, nonce, 1).await;
+}
+
+async fn run_verb_as(
+    addr: std::net::SocketAddr,
+    compiled: &CompiledPlan,
+    name: &str,
+    nonce: u8,
+    signer: u8,
+) {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::protocol::{ClientMessage, ServerMessage, UnsubscribeMessage};
@@ -4127,7 +4539,7 @@ async fn run_verb(addr: std::net::SocketAddr, compiled: &CompiledPlan, name: &st
     let hash = PlanHash(compiled.plan_hash);
     let lock = &compiled.updated_lock;
     let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
-    let (mut browser, first) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+    let (mut browser, first) = socket::connect_view(addr, 7, hash, signer, false, ui).await;
     let end = ClientMessage::Unsubscribe(UnsubscribeMessage {
         sub_id: first.sub_id,
     });
@@ -4249,6 +4661,57 @@ async fn a_rule_stores_an_answer_for_each_row_with_no_viewer() {
     assert_eq!(prompts.len(), COUNT + 1);
     assert_eq!(prompts.iter().collect::<BTreeSet<_>>().len(), COUNT + 1);
     assert_eq!(request_commits(dir.path(), &site), [4, 2, 1]);
+}
+
+/// EFFECT-86. All rows ask with the same prompt, so only the keys tell their
+/// requests apart.
+#[tokio::test]
+async fn a_changed_key_asks_again_for_its_own_row_only() {
+    // Two rows share a text, and the reference of the row tells them apart.
+    for (key, counts) in [
+        ("review.text", [2, 3, 4]),
+        ("{of: review, text: review.text}", [3, 4, 5]),
+    ] {
+        keyed_requests(key, counts).await;
+    }
+}
+
+/// Asks for three rows with the key, edits the text of one and adds a row.
+/// `counts` has the number of requests after each step.
+async fn keyed_requests(key: &str, counts: [usize; 3]) {
+    use commonfabric_core_server::launch;
+
+    let texts = ["slow", "same", "same"].map(String::from);
+    let request = format!(r#"{{prompt: "topic", key: {key}}}"#);
+    let keyed = STORE_TOPICS.replace("{prompt: review.text}", &request);
+    let source = reviews(&texts, &keyed);
+    let compiled = compile(&source);
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        site,
+        ..
+    } = serve_demand(dir.path(), &source, &compiled, "model").await;
+    let launch::Ready {
+        address: addr,
+        stop,
+        ..
+    } = ready;
+    let prompts = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let service = tokio::spawn(answer_prompts(service, prompts.clone(), Default::default()));
+    for (nonce, (verb, count)) in (1..).zip(["fill", "edit", "fill"].into_iter().zip(counts)) {
+        run_verb(addr, &compiled, verb, nonce).await;
+        wait_for_prompts(&prompts, count).await;
+        wait_for_texts(addr, &compiled, &["<topic>".into()]).await;
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    service.abort();
+    assert_eq!(*prompts.lock().unwrap(), vec!["topic"; counts[2]]);
+    let commits = [counts[0], counts[1] - counts[0], counts[2] - counts[1]];
+    assert_eq!(request_commits(dir.path(), &site), commits);
 }
 
 #[tokio::test]
@@ -4448,6 +4911,8 @@ async fn a_private_answer_stays_private_in_the_table_of_an_earlier_public_reques
         CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
     };
 
+    use commonfabric_core_server::protocol::{Refusal, ServerMessage};
+
     let source = |request: &str| {
         format!(
             r#"import {{generateText,handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState}} from "@commonfabric/pattern-language";
@@ -4508,12 +4973,20 @@ export default pattern((s:PatternState<State>)=>{{
     let server = serve_requests(dir.path(), &second, "model").await;
     run_verb(server.ready.address, &second, "hide", 9).await;
     answer_prompt(&server, view, 1, "private", "a hidden answer").await;
-    // The constant that the handler stored has no readers of its own. The page of
-    // the other person asks with that person's access and gets its own answer.
-    answer_prompt(&server, view, 2, "private", "another answer").await;
+    // Only the writer can ask with the stored prompt. The other person
+    // gets neither the private answer nor the earlier public answer.
     let (_reader, after) = read_answer(&server, view, 2).await;
-    assert!(shows(&after, "another answer"), "{after:?}");
-    assert!(!shows(&after, "a hidden answer"), "{after:?}");
+    assert!(
+        matches!(&after, ServerMessage::Refusal(r) if matches!(r.reason, Refusal::NotFound)),
+        "{after:?}"
+    );
+    // Storing the very same words as the other writer gives that writer
+    // a request of their own. It cannot revive the first writer's answer.
+    run_verb_as(server.ready.address, &second, "hide", 10, 2).await;
+    answer_prompt(&server, view, 2, "private", "another answer").await;
+    let (_reader, own) = read_answer(&server, view, 2).await;
+    assert!(shows(&own, "another answer"), "{own:?}");
+    assert!(!shows(&own, "a hidden answer"), "{own:?}");
     server.ready.stop.send(()).unwrap();
     server.task.await.unwrap().unwrap();
 }
@@ -6199,7 +6672,12 @@ export default pattern((s: PatternState<State>) => ({ make: make(s), [UI]: <div>
 /// The form and button work even when the browser lacks the note's marks.
 #[tokio::test]
 async fn a_page_with_a_form_stays_beside_the_instances_that_it_shows() {
-    show_notes(FORM_AND_NOTES, "section", "This item is not available.").await;
+    show_notes(
+        FORM_AND_NOTES,
+        "section",
+        "This page does not exist, or you cannot open it.",
+    )
+    .await;
 }
 
 /// Only another export needs the marks. The selected view can draw (CLIENT-41).

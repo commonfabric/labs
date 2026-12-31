@@ -1,6 +1,8 @@
 import { parseDid } from "@commonfabric/identity/peer";
 import { takeActivation } from "@commonfabric/ui-handles";
 
+import { accessActs } from "./access.ts";
+import type { Act } from "../trusted/interaction.ts";
 import { eventPlace } from "./place.ts";
 import {
   ownsActivationPath,
@@ -213,7 +215,7 @@ interface Mounted {
   owner?: Mounted;
   slot?: Slot | Region;
   list?: List;
-  item?: { key: ListKey };
+  item?: { key: ListKey; readonly inserted: number };
 }
 
 interface HoleWriter {
@@ -269,6 +271,20 @@ function ownsClick(element: DomElement, event: Event) {
   if (boundClicks.has(event)) return false;
   boundClicks.add(event);
   return ownsActivationPath(element, event);
+}
+
+function controlName(element: DomElement) {
+  const text = (nodes: DomElement["labels"]) =>
+    Array.from(nodes ?? [], (node) => node.textContent?.trim()).filter(Boolean)
+      .join(" ");
+  const controlName = text(element.ariaLabelledByElements) ||
+    element.getAttribute("aria-label")?.trim() || text(element.labels) ||
+    element.getAttribute("label")?.trim() ||
+    element.getAttribute("placeholder")?.trim() ||
+    (element.localName === "button" || element.localName === "cf-button"
+      ? element.textContent?.trim()
+      : undefined);
+  return controlName ? { controlName } : {};
 }
 
 /** Returns a local mount check only for an original browser activation. */
@@ -344,6 +360,9 @@ export interface ReviewTarget {
   /** Key of the owning row. The server's answer can replace one made here. */
   readonly owningRow: string | undefined;
 
+  /** Membership changes drawn by this control. */
+  readonly acts?: Act[];
+
   /** What the page showed for each hole when it made this target. */
   disclosed: Record<string, string>;
 
@@ -417,6 +436,9 @@ export interface RendererOptions {
    * `current`, which says whether the element that made it is still shown.
    */
   readonly onEvent?: (event: RenderEvent, current?: () => boolean) => void;
+
+  /** Reports a view that cannot be drawn until a fresh delivery. */
+  readonly onWithheld?: (subId: number) => void;
 
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
   /** Receives rejected writes that waited for a composition, a report or an answer. */
@@ -500,6 +522,7 @@ export class Renderer {
   readonly #endComposition: EventListener;
   readonly #afterComposition: EventListener;
   #composing: DomNode | null = null;
+  #insertions = 0;
   #applying = false;
   #disposed = false;
 
@@ -678,14 +701,18 @@ export class Renderer {
         }
         return;
       }
+      case "ViewRefused":
+        if (!this.#options.parts?.withheld(change.subId)) {
+          this.#options.onWithheld?.(change.subId);
+        }
+        return;
+      case "Ended":
+        return;
       case "Refused":
-        if (
-          change.subId !== undefined &&
-          this.#options.parts?.withheld(change.subId)
-        ) return;
         this.#options.onRefused?.(change);
         return;
       case "Baseline":
+      case "Unreturned":
         return;
       case "Unmount":
       case "SetHole":
@@ -725,6 +752,18 @@ export class Renderer {
       case "Rekey":
         return this.#changeList(change, report);
     }
+  }
+
+  /** The number of list items inserted so far, including those since removed. */
+  get insertions(): number {
+    return this.#insertions;
+  }
+
+  /** When the enclosing list item appeared, also for a control inside a part. */
+  insertedAt(ref: InstanceRef): number | undefined {
+    let at = this.#instance(ref);
+    while (at && !at.item) at = at.owner;
+    return at?.item?.inserted;
   }
 
   #instance(ref: InstanceRef): Mounted | undefined {
@@ -984,6 +1023,9 @@ export class Renderer {
         hole,
         targets.map(({ path, name, sink, component, shape }) => {
           const node = atPath(fragment, path);
+          if ((node as DomElement).localName === "cf-access") {
+            Reflect.set(node, "accessHere", this.#options.guestSpace?.(subId));
+          }
           const { write, dispose, refused }: ReturnType<typeof makeWriter> =
             (sink.kind === "InsideLink" || sink.kind === "OutsideLink") &&
               name === "href"
@@ -1112,6 +1154,7 @@ export class Renderer {
         cleanups.push(bindPicker(element, files, (files) => {
           if (this.#disposed || !this.#root.contains(element)) return;
           const gesture: RenderEvent = {
+            ...controlName(element),
             subId,
             instance,
             bindingIndex,
@@ -1154,6 +1197,18 @@ export class Renderer {
           get owningRow() {
             return owner?.item?.key.toString() ?? mounted.path.at(-1)?.row;
           },
+          acts: typeof Element !== "undefined" && element instanceof Element
+            ? accessActs(
+              element,
+              new Set(
+                review.discloses.flatMap((id) =>
+                  (holes.get(id) ?? []).flatMap(({ node }) =>
+                    node instanceof Element ? [node] : []
+                  )
+                ),
+              ),
+            )
+            : [],
           disclosed,
           view,
           columns,
@@ -1647,7 +1702,7 @@ export class Renderer {
         return;
       }
       list.items.set(change.key, item);
-      item.item = { key: change.key };
+      item.item = { key: change.key, inserted: ++this.#insertions };
       return;
     }
     const item = list.items.get(change.key);
@@ -1756,7 +1811,10 @@ export class Renderer {
     const names = event.type === "cf-selection-change"
       ? payloadNames.flatMap((name) => name === "detail" ? SELECTION : name)
       : payloadNames;
-    const place = !element.localName.includes("-") &&
+    const drop = event.type === "cf-drop" &&
+      element.localName === "cf-drop-zone" &&
+      Object.is(event.target, element) && event instanceof CustomEvent;
+    const place = (drop || !element.localName.includes("-")) &&
         names.some((name) => name === "fractionX" || name === "fractionY")
       ? eventPlace(element, event)
       : undefined;
@@ -1797,6 +1855,7 @@ export class Renderer {
     const origin = this.#instance(instance);
     if (!origin) return;
     const gesture: RenderEvent = {
+      ...controlName(element),
       subId: origin.subId,
       instance,
       bindingIndex,

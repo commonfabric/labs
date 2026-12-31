@@ -11,7 +11,8 @@
 //! computed each time.
 
 use super::*;
-use crate::runtime::Reference;
+use crate::{cfc::Session, runtime::Reference};
+use commonfabric_core_kernel::LabelId;
 use std::{
     cell::{Cell, OnceCell},
     collections::HashSet,
@@ -43,8 +44,16 @@ const ENTRY_BYTES: usize = 1024;
 /// each place that calls it, and the calls of two copies are not compared.
 #[derive(Default)]
 pub struct RepeatedCalls {
-    plans: RefCell<HashMap<PlanHash, Rc<Calls>>>,
+    viewer: OnceCell<Viewer>,
+    plans: RefCell<HashMap<(PlanHash, LabelId), Rc<Calls>>>,
     totals: Rc<Totals>,
+}
+
+/// The session that owns the paint.
+struct Viewer {
+    principal: Vec<u8>,
+    partition: Vec<u8>,
+    trust: Vec<u8>,
 }
 
 /// How often the functions ran that have calls to use again.
@@ -92,16 +101,32 @@ impl RepeatedCalls {
         self.totals.counts.get()
     }
 
-    /// The calls of the functions of one plan.
-    pub(super) fn of(&self, plan: PlanHash) -> Rc<Calls> {
+    /// A mounted plan can have its own dictionary. Even a call without
+    /// arguments returns labels that belong to that dictionary.
+    pub(super) fn of(
+        &self,
+        plan: PlanHash,
+        public: LabelId,
+        session: &Session,
+    ) -> Option<Rc<Calls>> {
+        let principal = session.principal_key();
+        let (partition, trust) = session.sharing_scope();
+        let viewer = self.viewer.get_or_init(|| Viewer {
+            principal: principal.to_vec(),
+            partition: partition.to_vec(),
+            trust: trust.to_vec(),
+        });
+        if viewer.principal != principal || viewer.partition != partition || viewer.trust != trust {
+            return None;
+        }
         let mut plans = self.plans.borrow_mut();
-        let calls = plans.entry(plan).or_insert_with(|| {
+        let calls = plans.entry((plan, public)).or_insert_with(|| {
             Rc::new(Calls {
                 functions: Default::default(),
                 totals: self.totals.clone(),
             })
         });
-        calls.clone()
+        Some(calls.clone())
     }
 }
 
@@ -124,7 +149,9 @@ impl Calls {
         let functions = self.functions.borrow();
         let found = functions.get(&id.0)?.kept.get(&hash)?.iter();
         let mut equal = found.filter(|kept| {
-            kept.start == *start && kept.args.iter().zip(args).all(|(a, b)| same(a, &b.datum))
+            kept.start == *start
+                && kept.args.len() == args.len()
+                && kept.args.iter().zip(args).all(|(a, b)| same(a, &b.datum))
         });
         equal.next().cloned()
     }
@@ -150,7 +177,10 @@ struct Function {
 /// What a call depends on besides its arguments and the limits.
 #[derive(Clone, Eq, PartialEq)]
 struct Start {
-    branch: Option<TimedLabel>,
+    branch: Observed,
+    /// A depth fault depends on all the work up to the fault.
+    work: Observed,
+    partial: bool,
     /// The depth of the call, which has a limit.
     calls: usize,
     isolated: bool,
@@ -164,13 +194,11 @@ struct Start {
 /// What a call leaves behind besides its result.
 #[derive(Debug, Eq, PartialEq)]
 struct Outcome {
-    branch: Option<TimedLabel>,
+    branch: Observed,
     /// The caller continues with the operands of the last instruction.
-    operands: Option<TimedLabel>,
-    /// The joined label of the work of this call, or none if it observed
-    /// nothing. A public label in place of none would drop the claims about a
-    /// single value from what it is joined with.
-    observed: Option<TimedLabel>,
+    operands: Observed,
+    /// The work of the run through the end of this call.
+    observed: Observed,
     /// What decided that a view's function gives its values. Each of them takes
     /// this label.
     reached: Option<TimedLabel>,
@@ -227,6 +255,8 @@ impl Machine<'_, '_, '_> {
             return result;
         };
         let start = Start {
+            work: self.fuel_label.clone(),
+            partial: self.environment.partial,
             branch: self.branch.clone(),
             calls,
             isolated: self.isolated,
@@ -284,7 +314,7 @@ impl Machine<'_, '_, '_> {
         self.varies.set(true);
     }
 
-    /// Computes a call and separates its work from what the run did so far.
+    /// Records the state a successful call leaves in the machine.
     fn outcome(
         &mut self,
         function: FunctionId,
@@ -292,13 +322,8 @@ impl Machine<'_, '_, '_> {
         calls: usize,
     ) -> Step<(Datum, Outcome)> {
         let (fuel, allocated) = (self.fuel.remaining(), self.allocated);
-        let earlier = self.fuel_label.take();
-        let result = self.compute(function, args, calls);
-        let observed = std::mem::replace(&mut self.fuel_label, earlier);
-        if let Some(label) = &observed {
-            self.observe(label)?;
-        }
-        let result = result?;
+        let result = self.compute(function, args, calls)?;
+        let observed = self.fuel_label.clone();
         let outcome = Outcome {
             branch: self.branch.clone(),
             operands: self.operands.clone(),
@@ -314,9 +339,7 @@ impl Machine<'_, '_, '_> {
     fn repeat(&mut self, outcome: &Outcome, cells: Vec<Collection>) -> Step<()> {
         self.charge(outcome.fuel)?;
         self.allocated += outcome.allocated;
-        if let Some(label) = &outcome.observed {
-            self.observe(label)?;
-        }
+        self.fuel_label.clone_from(&outcome.observed);
         self.branch.clone_from(&outcome.branch);
         self.operands.clone_from(&outcome.operands);
         self.reached.clone_from(&outcome.reached);
@@ -339,6 +362,7 @@ impl Machine<'_, '_, '_> {
         let (branch, operands) = (self.branch.clone(), self.operands.clone());
         let (work, shared) = (self.fuel_label.clone(), self.shared.clone());
         let reached = self.reached.clone();
+        let collections = self.collections.len();
         let varies = self.varies.replace(false);
         let checking = store.totals.checking.replace(true);
         let computed = self.outcome(function, args, calls);
@@ -348,27 +372,18 @@ impl Machine<'_, '_, '_> {
         };
         assert!(
             kept.outcome == computed,
-            "function {id}: {:?} and {computed:?}",
-            kept.outcome
+            "different machine state after repeating function {id}"
         );
-        assert_eq!(self.shared, shared, "shared result of function {id}");
+        assert!(self.shared == shared, "shared result of function {id}");
         assert!(
             !self.varies.get(),
             "function {id} read more than its arguments"
         );
         assert!(
             kept.result == result && Aligned::default().values(&kept.result, &result),
-            "function {id}: {:?} and {result:?}",
-            kept.result,
+            "different result after repeating function {id}"
         );
-        let observed = std::mem::replace(&mut self.fuel_label, work.clone());
-        if let Some(label) = &kept.outcome.observed {
-            self.observe(label)?;
-        }
-        assert_eq!(
-            self.fuel_label, observed,
-            "label of the work of function {id}"
-        );
+        self.collections.truncate(collections);
         self.fuel = Fuel::new(fuel);
         self.allocated = allocated;
         self.varies.set(varies);
@@ -578,26 +593,15 @@ impl Copies {
         }
         self.values.insert(at, (None, 1));
         let mut data = (**source).clone();
-        for child in children_mut(&mut data)? {
-            *child = self.datum(child)?;
-        }
+        data.visit_children_mut(|child| {
+            *child = self.datum(child).ok_or_else(Failure::invalid_value)?;
+            Ok(())
+        })
+        .ok()?;
         let copy = Rc::new(data);
         self.values.get_mut(&at)?.0 = Some(copy.clone());
         Some(copy)
     }
-}
-
-/// The values that hold others can hold an alias.
-fn children_mut(value: &mut Value) -> Option<Vec<&mut Datum>> {
-    Some(match value {
-        Value::Record(fields) => fields.values_mut().collect(),
-        Value::Object(fields) => fields.iter_mut().map(|(_, value)| value).collect(),
-        Value::Array(values) | Value::Set(values) => values.iter_mut().collect(),
-        Value::Map(entries) => entries.iter_mut().flat_map(|(k, v)| [k, v]).collect(),
-        Value::Some(value) | Value::Union { payload: value, .. } => vec![value],
-        Value::Reference(Reference::Pattern { bindings, .. }) => bindings.values_mut().collect(),
-        _ => return None,
-    })
 }
 
 /// Whether a value of this type can hold a list of references. `Positions`

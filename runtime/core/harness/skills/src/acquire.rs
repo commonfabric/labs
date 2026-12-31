@@ -285,6 +285,7 @@ impl Acquisition {
             id: id.to_string(),
             name: fetched.name,
             description: fetched.description,
+            invocation: fetched.invocation,
             commit: fetched.commit,
             directory: fetched.directory,
             origin: origin(&fetched.source, &listed),
@@ -313,7 +314,14 @@ impl Acquisition {
             .unwrap()
             .as_ref()
             .and_then(|o| o.guest.clone());
-        let mut fields = record.summary(guest.as_deref());
+        // An explicit skill gives its sandbox path on an invoked read.
+        let mut fields = if record.invocation == crate::registry::Invocation::Explicit {
+            let mut fields = record.summary(None);
+            fields["disable-model-invocation"] = json!(true);
+            fields
+        } else {
+            record.summary(guest.as_deref())
+        };
         fields["files"] = json!(record.files.keys().collect::<Vec<_>>());
         let mut outcome = shown(Disposition::Ok, None, fields);
         outcome.origin = Some(record.origin.clone());

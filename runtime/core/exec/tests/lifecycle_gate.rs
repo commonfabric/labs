@@ -1042,7 +1042,6 @@ fn input(hash: PlanHash, ingress: u64) -> Input {
         ingress,
         now_ms: 100,
         plan_hash: hash.0,
-        author: None,
     }
 }
 fn location(n: u64, field: Option<FieldId>) -> Location {
@@ -1092,7 +1091,7 @@ fn effect() -> OutboxEntry {
 }
 
 #[test]
-fn undo_skips_intervening_edits_joins_confidentiality_and_discards_old_integrity() {
+fn undo_skips_intervening_edits_joins_confidentiality_and_keeps_the_author() {
     let dir = Directory::new();
     let (mut store, hash) = history_store(&dir);
     let old = LabelStore::open(&store)
@@ -1148,14 +1147,11 @@ fn undo_skips_intervening_edits_joins_confidentiality_and_discards_old_integrity
             vec![Atom::User("old".into())]
         ]
     );
-    assert!(value.integrity().is_empty());
-    assert!(
-        labels
-            .class_shape(rows[0].labels.integrity)
-            .unwrap()
-            .integrity()
-            .is_empty()
+    assert_eq!(
+        value.integrity(),
+        labels.class_shape(old).unwrap().integrity()
     );
+    assert_eq!(rows[0].labels.integrity, 0);
 }
 
 #[test]
@@ -1174,7 +1170,7 @@ fn branch_reads_its_snapshot_but_obeys_live_revocation_and_merge_replays_in_orde
     submit(&mut store, event(hash, 1), writes([row(1, 10)]));
     let mut branch = Branch::fork(&mut store, WRITER, 1, 1).unwrap();
     submit(&mut store, event(hash, 2), writes([row(1, 20)]));
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     assert_eq!(
         branch
             .get(&store, WRITER, &public, KEY, &id(1))
@@ -1324,7 +1320,7 @@ fn recovery_respects_expiry_live_authority_and_the_retained_log() {
 }
 
 #[test]
-fn one_invalid_field_blocks_every_recovery_write_and_deletion() {
+fn recovery_preserves_the_recorded_state_under_a_raised_floor() {
     let dir = Directory::new();
     let (mut store, hash) = history_store(&dir);
     let mut passing = row(1, 10);
@@ -1334,18 +1330,20 @@ fn one_invalid_field_blocks_every_recovery_write_and_deletion() {
     overlay.deletes.push((KEY, id(1)));
     submit(&mut store, event(hash, 2), overlay);
     declare(&mut store, policy(None, true));
-    let before = physical(&store);
-    let Err(history::Error::RecoveryRefused(report)) = recover(&mut store, 1, input(hash, 3))
-    else {
-        panic!("Expected a floor refusal")
-    };
-    assert_eq!(report.failures.len(), 1);
-    assert_eq!(report.failures[0].location, location(2, Some(F)));
-    assert_eq!(report.failures[0].policy, POLICY);
+    let report = recover(&mut store, 1, input(hash, 3)).unwrap();
+    assert_eq!((report.restored, report.removed), (2, 1));
     drop(store);
     let store = dir.open(0);
-    assert_eq!(head(&store), 2);
-    assert_eq!(physical(&store), before);
+    assert_eq!(head(&store), 3);
+    let rows = physical(&store);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, id(1));
+    assert_eq!(rows[1].fields, row(2, 20).fields);
+    assert!(rows[1].field_labels.is_empty());
+    assert_eq!(
+        LabelStore::open(&store).unwrap().policies()[&POLICY],
+        policy(None, true)
+    );
 }
 
 // T-LIFE-10. Resolve each child's stored input, including the supplier
@@ -1418,7 +1416,7 @@ fn two_children_share_one_field_across_edits_and_an_upgrade() {
             &mut labels,
         )
     };
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     let signed = Clearance::new(
         &make_principal(10, &[]),
         &[IntegrityPattern::AuthoredBy {
@@ -1426,6 +1424,7 @@ fn two_children_share_one_field_across_edits_and_an_upgrade() {
             message_id: None,
         }],
         Default::default(),
+        None,
     );
     let access = |space: &mut UpgradeSpace<'_>, link: &Link, edit: Option<(u64, i64)>| {
         let target = resolve(link, &public).unwrap();

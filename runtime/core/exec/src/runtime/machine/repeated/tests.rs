@@ -107,6 +107,7 @@ fn compared(
             &make_principal(0, &[Atom::User("reader".into())]),
             &[],
             MemoPosition::default(),
+            None,
         ),
         vec![1],
         vec![],
@@ -124,7 +125,7 @@ fn compared(
         let mut runs = Vec::new();
         for call in calls {
             let origin = ExecutionOrigin::Query {
-                branch: call.branch.clone(),
+                branch: labels.observed(&call.branch).unwrap(),
                 legacy_reasons: false,
                 inputs: QueryInputs {
                     positions: Some(positions.clone()),

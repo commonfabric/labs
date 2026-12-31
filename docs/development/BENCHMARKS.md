@@ -180,26 +180,47 @@ results for 90 days.
   pattern grows.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds eight of its timings to the same report.
-  They are charted at `/bench` and served by `/bench/runs.json` and
+  `tasks/add-topics-benchmarks.ts` adds 14 of its timings to the same
+  report. They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
-  simulated network wait, so read them without the machine calibration. The two
-  times "in the web page" open the board in the web shell, as a person who has
+  simulated network wait, so read them without the machine calibration. The
+  times "in the web page" come from the web shell, as used by one person who has
   already signed in there. Read these for what a person waits for. "Server just
   started" is the first opening of the board on a new server, so it includes the
   server's first read of the board. "Second visit" opens it again in the same
-  session. The other times come from the test page, which is the demo client. It
-  does not ask the server for the drawing of the first screen, so opening and
-  reloading the board there leave out what that drawing saves. In the test page,
-  "server just started" is the first visit to a new server and also includes the
-  first read of the board. "Server already running" is a second person's visit,
-  and is the one to compare with a deployed server. The benchmark starts the
-  server anew for each sample.
+  session. "Unused for 33 seconds" opens it after nobody has used the board for
+  that long. If the server unloaded the board in that time, this includes
+  loading it again. "Save a comment without a page" is what a program waits for,
+  such as the Topics command line: a new connection, the signed comment and the
+  server's receipt, with no simulated network. The other times come from the
+  test page, which is the demo client. Both pages ask the server for the drawing
+  of the first screen. In the test page, "server just started" is the first
+  visit to a new server and also includes the first read of the board. "Server
+  already running" is a second person's visit, and is the one to compare with a
+  deployed server. The times of a save in a page run from the click to the
+  comment on that page. In the test page, one or two other people have the same
+  topic open, as the name of the time says. No time of a save includes the first
+  save on a new server, which also prepares the board for writing. The time with
+  two other people also leaves out the first save after the third person
+  arrives. The benchmark starts the server anew for each sample. A page goes on
+  loading in the background after it has drawn what a person waits for. A time
+  in a page ends when that is drawn. The bytes in the benchmark's own record are
+  counted until the page's socket has been quiet for a second.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
   to the same report under `match=bench-pages`. The next section describes the
   task.
+
+- The job then times FabriChat, Lunch Poll and Home in the web shell with
+  `deno task bench-apps`, and `tasks/add-app-benchmarks.ts` adds the times to the
+  same report under `match=bench-apps`. "Opening FabriChat, Lunch Poll and Home"
+  below describes the task.
+
+- The job then times a new person's first visit with `deno task
+  bench-first-visit`, and `tasks/add-first-visit-benchmarks.ts` adds the times to
+  the same report under `match=bench-first-visit`. "A person's first visit" below
+  describes the task.
 
 The dashboard reads only `bench-results`. The job saves its Rust dependencies in
 a build cache for later runs.
@@ -277,12 +298,85 @@ page's first view.
 `runtime/client/bench/pages.work.json` holds the accepted counts. `--check` fails
 when bytes or rows grow by more than 10%, when a page or press needs another
 transaction or sync, or when a press that did not wait for the server now does.
+For each press, `rows` is the median over all rounds. When `firstRows` is
+present, the same 10% limit also applies separately to the row count from
+the first round alone. Later presses can reuse rows in memory.
 After an intended change, or after a gain, write the new counts with `--accept`
 and commit the file. A page without accepted counts also fails the check, which
 prints the page's counts.
 
 `--pages FILE` times patterns outside the repository. The accepted counts are
 then in `FILE` with `.work.json` in place of `.json`.
+
+## Opening FabriChat, Lunch Poll and Home
+
+`deno task bench-apps` times what people wait for in three shipped apps. It
+installs them from this checkout on a new local server, fills them with
+generated data, and opens them in Chrome through the web shell. The connection is
+that of the Topics page: a 28 ms round trip and 15 Mbit/s.
+
+| App | Data | The timed change |
+| --- | --- | --- |
+| FabriChat | One room with 1,000 messages from two people | A person sends a message |
+| Lunch Poll | 10 voters, 14 restaurants and 140 votes | A person changes a vote |
+| Home | 30 space labels | The owner adds a label |
+
+Each app has four times:
+
+- **Open**: from the navigation until the newest data is drawn, on a device that is
+  signed in and has not opened the app before. The server is running and has the
+  space in memory. Signing in opens Home, so for Home this is a later visit.
+- **Reload**: the same, when the page is loaded again on that device.
+- **Your own change**: from the click or key press until the page of the person who
+  made the change draws it in its final place. FabriChat shows a preview of a
+  message earlier, which is not timed.
+- **Another person's change**: from the same click until a second page draws it.
+  Only its owner can open a Home, so there the second page is another device of the
+  owner.
+
+The first round is discarded. The change of a round is taken back before the next
+one, except in FabriChat, where the measured messages stay.
+
+The generated messages are invented. Their lengths are not measured from a real
+room. When you change the data or a size, change `dataName` in
+`runtime/client/scripts/bench-apps.ts` too, so that the new times are not compared
+with the earlier ones. `--quick` checks in a short time that the benchmark works.
+
+## A person's first visit
+
+`deno task bench-first-visit` times what a new person waits for. Each visit starts
+with an empty browser: no stored identity and no cached files. The visits share one
+new local server, and the first visit is discarded, so the server has already
+started and has made a Home and a room before. The connection has a 28 ms round
+trip and 15 Mbit/s, which also limits the download of the site's files.
+
+| Step | From | Until the page draws |
+| --- | --- | --- |
+| Open | The navigation to the site | The button "Create New Identity" |
+| Home | The click on "Create identity & sign in" | The tabs of the new Home |
+| Profile | The click that asks for a profile, and the one that confirms it | What each click leads to: the question, and the field for the name |
+| Name | The click on "Save name" | The name in the list of profiles |
+| Room | The clicks that prepare, ask for and confirm a FabriChat room | What each click leads to, the last being the link to the room |
+| Enter | The navigation to the room | The field for a message |
+
+A step with several clicks has the sum of its waits. The time that a person needs
+to read and to type is left out. The person clicks "Create New Identity" only when
+the rest of the site's files have arrived, because saving the recovery phrase takes
+longer than that download.
+
+The page offers a new person no list of rooms. Between "Name" and "Room", the
+benchmark installs FabriChat's list of rooms for the person with `cf`, and that is
+not timed. The new room uses the pattern of a room that the server already has and
+that everyone can open.
+
+"Home" is near the target "First-time Home creation" in
+[Targets and measurement](../specs/compiled-row-runtime/01-targets-and-measurement.md),
+but it starts at the click and not at the navigation, and it runs on another
+machine and connection. Do not compare the two directly.
+
+When a step does something else, change `visitData` in
+`runtime/client/scripts/bench-first-visit.ts`, so that the new times are not
+compared with the earlier ones.
 
 ## How the work of a press grows
 
@@ -480,6 +574,25 @@ When `main` can use the patterns of no commit, nothing is compared. The run then
 fails, also with `--report-only`, so that missing timings are noticed. A
 replaced baseline does not fail a run.
 
+## The nightly comparison of the apps and a first visit
+
+The Apps timing workflow (`.github/workflows/apps-timing.yml`) compares the times
+of `deno task bench-apps` and `deno task bench-first-visit`, and the bytes that
+each step moves. These are the bytes of the page's socket, and for opening the
+site in an empty browser those of its files. A page goes on loading in the
+background after it has drawn what a person waits for. The time of a step ends
+when that is drawn, and its bytes are counted until the page's socket has been
+quiet for a second. `deno task bench-apps-guard` runs the comparison locally.
+It orders the runs, repeats a failure and searches for the cause as the comparison
+of the server does.
+`runtime/client/bench/apps-timing-baseline.json` names its baseline commit and its
+limits. Its workflow passes `--report-only`, so a slowdown does not fail it.
+
+The `bench-apps.ts` and `bench-first-visit.ts` of this checkout time both versions. Each version runs its own
+`cf`, web shell and patterns, so an app that does more work also counts as slower.
+The baseline can therefore be older than the benchmark, as long as its pages have
+the same controls.
+
 ## When the nightly comparison comments on a pull request
 
 A nightly comparison that fails because of a slowdown lists the slow actions in
@@ -506,13 +619,13 @@ between nights. A hidden line in the first comment holds it.
 If your pull request got such a comment, do one of these:
 
 - **Repair the slowdown** in a new pull request. `deno task bench-topics-guard`,
-  `deno task bench-server-guard` or `deno task bench-patterns-guard` runs the same
-  comparison locally. The nightly run passes again when the action is within its
-  limit.
+  `deno task bench-server-guard`, `deno task bench-patterns-guard` or
+  `deno task bench-apps-guard` runs the same comparison locally. The nightly run
+  passes again when the action is within its limit.
 - **Accept the cost.** Move the accepted version forward to a commit that contains
-  your change, in `topics-timing-baseline.json`, `server-timing-baseline.json` or
-  `pattern-timing-baseline.json` in `runtime/client/bench/`. State the timings
-  before and after in the pull request.
+  your change, in `topics-timing-baseline.json`, `server-timing-baseline.json`,
+  `pattern-timing-baseline.json` or `apps-timing-baseline.json` in
+  `runtime/client/bench/`. State the timings before and after in the pull request.
 - **Say that it is not the cause**, in a reply. The search names the first version
   that is nearer to the slow one, and the limit is measured from the accepted version. Smaller
   slowdowns that merged earlier can therefore be part of the change.

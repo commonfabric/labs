@@ -26,9 +26,7 @@ import {
   type WebSocketRoute,
   withServer,
 } from "../../client/integration/browser.ts";
-import { buildFixture } from "../../client/scripts/native-fixture.ts";
 import { compileRust } from "../../client/scripts/rust-compiler.ts";
-import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import {
   decodeDetachedDelegation,
@@ -52,40 +50,6 @@ const systemPatterns = fromFileUrl(new URL("patterns/system", root));
 type MountedRowPage = typeof globalThis & {
   commonfabric: { viewSettled(): Promise<void> };
 };
-
-/** Installs the compiler's column bindings and the owner's initial directory row. */
-async function seed(
-  dir: string,
-  owner: string,
-  compiled: Awaited<ReturnType<typeof compileRust>>,
-) {
-  const { fixture } = await buildFixture(
-    dir,
-    fromFileUrl(new URL("../../client/demo/fixtures.rs", import.meta.url)),
-  );
-  const { lock, plans } = compiled;
-  const state = lock.relations.active["entry#Home/PerSpace"];
-  const directory = lock.relations.active["entry#Home.directory"];
-  const bootstrap = {
-    inputs: plans.flatMap((p) => p.inputs),
-    rows: [{
-      relation: state,
-      subject: owner,
-      fields: { [lock.fields[state].active.owner]: { context: "principal" } },
-    }, {
-      relation: directory,
-      fields: { [lock.fields[directory].active.label]: "My home" },
-    }],
-  };
-  await run(fixture, [], root, [
-    spaceDatabase(dir, spaceDigest(owner)),
-    plans.map((p) => join(dir, p.file)),
-    [],
-    [owner],
-    bootstrap,
-    true,
-  ]);
-}
 
 /** Checks both the decoded entity and the encoding selected by the listener. */
 async function checkAssets(origin: string, manifest: BuildManifest) {
@@ -248,7 +212,6 @@ async function withPatterns(
     const reviewed = new Map<string, { lock: string; hash: string }>();
     if (enableSenders || reviewedSources.length) {
       const settings = join(dir, "data", "creation.json");
-      const actions = [];
       for (const source of reviewedSources) {
         const out = await Deno.makeTempDir({ dir });
         const artifact = await compileRust(
@@ -256,19 +219,16 @@ async function withPatterns(
           out,
           source === chatRoom ? systemPatterns : undefined,
         );
-        expect(artifact.reviewedActions.length).toBeGreaterThan(0);
         reviewed.set(source, {
           lock: join(out, "instance.lock"),
           hash: artifact.plans[0].hash,
         });
-        for (const action of artifact.reviewedActions) actions.push(action);
       }
       await Deno.writeTextFile(
         settings,
         JSON.stringify({
           ...JSON.parse(await Deno.readTextFile(settings)),
           sender_role: enableSenders,
-          reviewed_actions: actions,
           max_file_bytes: 1024,
           max_pending_file_bytes: 4096,
           upload_lifetime_ms: 60000,
@@ -1131,7 +1091,7 @@ it("T-LANG-26 and T-CLIENT-27 promote a writer on an open Chrome connection", ()
   }));
 
 it("T-SHARE-14 starts no run without a release or readable source", () =>
-  withPatterns(async ({ page, install, writer, open }) => {
+  withPatterns(async ({ page, cli, install, writer, open }) => {
     const file = await Deno.makeTempFile({ suffix: ".tsx" });
     try {
       await Deno.writeTextFile(
@@ -1142,7 +1102,29 @@ it("T-SHARE-14 starts no run without a release or readable source", () =>
         export default pattern((s:PatternState<Room>)=>({[UI]:<div>{s.title}</div>}));
       `,
       );
-      const source = await install(file, "root");
+      // The reader can see the root. Its space installed only the executable
+      // from another space and has no publication of its own.
+      const { address: publisher } = await cli("create");
+      const { lineage } = await cli("save", publisher, file, "--first");
+      await cli("publish", publisher, lineage, "--audience", "everyone");
+      const { address } = await cli("create", "--root", lineage);
+      const { did } = await cli("identity");
+      await cli(
+        "follow",
+        address,
+        lineage,
+        "--source",
+        publisher,
+        "--publisher",
+        did,
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+      );
+      await cli("apply", address, lineage, "1");
+      await cli("instantiate", address, lineage, "--root");
+      const source = address + "/~root";
       await Deno.writeTextFile(
         file,
         `
@@ -1242,7 +1224,7 @@ it("T-CLIENT-27 sends the record event before leaving the pattern's own space", 
     }
   }, true));
 
-/** Creates a default-public Profile space from Home and names it inline. */
+/** Creates a public profile and edits it in Home. */
 async function createHomeProfile(page: Page, name: string) {
   await page.getByRole("button", { name: "Profile", exact: true }).click();
   await page.locator("#profile-picker cf-space-act button").click();
@@ -1251,7 +1233,8 @@ async function createHomeProfile(page: Page, name: string) {
     "any authenticated user on this deployment",
     "reader access to this space",
   );
-  await input(page, "Profile name").waitFor();
+  await page.locator('cf-part cf-input[aria-label="Profile name"] input')
+    .waitFor();
   await input(page, "Profile name").fill(name);
   await settled(page);
   await page.getByRole("button", { name: "Save name", exact: true }).click();
@@ -1309,7 +1292,7 @@ async function approve(page: Page, ...values: string[]) {
 function spaceReceipt(
   page: Page,
   verb: number,
-  authority: "space" | "export" = "space",
+  authority: "space" | "export" | "review" = "space",
 ) {
   const committed = Promise.withResolvers<string>();
   page.on("websocket", (socket) => {
@@ -1318,8 +1301,10 @@ function spaceReceipt(
       if (typeof payload === "string" || payload[5] !== 41) return;
       const event = decodeSigned(new Uint8Array(payload));
       if (
-        event.kind === "event" && event.target.handler === verb &&
-        event.authority.kind === authority
+        event.kind === "event" && event.authority.kind === authority &&
+        (event.authority.kind === "review"
+          ? event.authority.acts.some((act) => act.verb === verb)
+          : event.target.handler === verb)
       ) {
         target = {
           id: event.clientEventId.toHex(),
@@ -1366,9 +1351,9 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
             directInput: inputId("direct"),
           }),
         );
-        const granted = spaceReceipt(ada, spaceVerbs.grant);
-        const revoked = spaceReceipt(ada, spaceVerbs.revoke);
-        const deleted = spaceReceipt(ada, spaceVerbs.delete);
+        const granted = spaceReceipt(ada, spaceVerbs.grant, "review");
+        const revoked = spaceReceipt(ada, spaceVerbs.revoke, "review");
+        const deleted = spaceReceipt(ada, spaceVerbs.delete, "review");
         await open(manager);
         await ada.locator("cf-principal").filter({ hasText: did }).first()
           .waitFor();
@@ -1396,11 +1381,13 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await ada.getByRole("heading", { name: group, exact: true }).waitFor();
         await ada.locator("cf-principal").filter({ hasText: did }).first()
           .waitFor();
-        await ada.getByRole("link", { name: "Members", exact: true }).click();
-        await ada.getByLabel("Principal DID").fill(peer.did);
-        await ada.getByLabel("Role").selectOption("2");
-        await button(ada, "Grant").click();
-        await approve(ada, peer.did, "writer");
+        await ada.getByText("Invite a writer", { exact: true }).click();
+        await ada.locator("cf-person-input input").fill(peer.did);
+        await ada.locator("cf-person-input [role=option]").click();
+        await settled(ada);
+        await ada.locator("details button:has(cf-access article[data-shown])")
+          .click();
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         expect(await withStuckNet(granted, "Room grant")).toBe(space);
         await open(room);
         await ada.getByRole("heading", { name: group, exact: true }).waitFor();
@@ -1475,21 +1462,29 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
           .waitFor();
         expect(await ada.getByText("Invite people", { exact: true }).count())
           .toBe(0);
-        await ada.getByRole("link", { name: "Members", exact: true }).click();
-        await ada.locator("p").filter({ hasText: peer.did })
-          .getByRole("button", { name: "Revoke", exact: true }).click();
-        await approve(ada, peer.did);
+        await ada.locator("p").filter({ hasText: peer.did }).locator(
+          "button:has(cf-access article[data-shown])",
+        ).click();
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         expect(await withStuckNet(revoked, "Room revocation")).toBe(space);
         await bea.reload();
-        await bea.getByText("Address not found", { exact: true }).waitFor();
+        await bea.getByText(
+          "This page does not exist, or you cannot open it.",
+          { exact: true },
+        ).waitFor();
         expect(await bea.locator("article").count()).toBe(0);
         await open(room);
         await ada.getByRole("heading", { name: group, exact: true }).waitFor();
-        await button(ada, "delete…").click();
-        await approve(ada, "Delete this space");
+        await ada.locator("button:has(cf-access article[data-shown])").filter({
+          hasText: "Delete ",
+        }).click();
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         expect(await withStuckNet(deleted, "Room deletion")).toBe(space);
         await ada.reload();
-        await ada.getByText("Address not found", { exact: true }).waitFor();
+        await ada.getByText(
+          "This page does not exist, or you cannot open it.",
+          { exact: true },
+        ).waitFor();
       } catch (error) {
         console.log("Ada", await ada.locator("body").innerText());
         console.log("Bea", await bea.locator("body").innerText());
@@ -1709,7 +1704,9 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
 
     await page.getByRole("link", { name: "History" }).click();
     const overlay = page.locator(".row-shell > header");
-    await overlay.getByText("History unavailable").waitFor();
+    await overlay.getByText(
+      "What this action needs does not exist, or you cannot open it.",
+    ).waitFor();
     expect(await overlay.getByRole("slider").count()).toBe(0);
     const clearance = await overlay.evaluate((header) => {
       globalThis.scrollTo(0, document.documentElement.scrollHeight);
@@ -2591,7 +2588,6 @@ describe("row-assets", () => {
         ).toEqual(manifest);
         await Deno.writeFile(path, bytes);
       });
-      await seed(dir, did, compiled);
       await serve(true, async (host) => {
         const base = new URL("http://" + host);
         const origin = base.origin;
@@ -2716,11 +2712,21 @@ describe("row-assets", () => {
   });
 });
 
-it("shares Home's engine with two inline counters and retires only the removed view", () =>
-  withPatterns(async ({ page, cli, install, open }) => {
-    const home = await cli("home", "setup", entry);
-    const left = await install("patterns/examples/counter/main.tsx", "root");
-    const right = await install("patterns/examples/counter/main.tsx", "root");
+it("shares one session with two counters and retires only the removed part", () =>
+  withPatterns(async ({ page, install, open }) => {
+    const left = await install(
+      "patterns/examples/counter/main.tsx",
+      "rootless",
+    );
+    const right = await install(
+      "patterns/examples/counter/main.tsx",
+      "rootless",
+    );
+    const address = await install(
+      "runtime/shell/test/parts.fixture.tsx",
+      "root",
+      JSON.stringify({ left, right }),
+    );
     const spaces = [left, right].map((address) =>
       spaceDigest(address.split("/")[3])
     );
@@ -2780,27 +2786,18 @@ it("shares Home's engine with two inline counters and retires only the removed v
         }
       });
     });
-    await open(home.instance);
-    const main = page.locator("main");
-    const heading = main.getByRole("heading", { name: "My Spaces" });
-    await heading.waitFor();
-    await settled(page);
-    await main.evaluate((root, addresses) => {
-      for (const address of addresses) {
-        const slot = document.createElement("div");
-        slot.className = "cf-inline-space";
-        slot.setAttribute("aria-label", address);
-        root.append(slot);
-      }
-    }, [left, right]);
-    const first = main.locator(`.cf-inline-space[aria-label="${left}"]`);
-    const second = main.locator(`.cf-inline-space[aria-label="${right}"]`);
+    await open(address);
+    const heading = page.getByRole("heading", {
+      name: "Counters",
+      exact: true,
+    });
+    const first = page.locator("#left cf-part");
+    const second = page.locator("#right cf-part");
     const increment = { name: "+ Increment" };
     await Promise.all([
       first.getByRole("button", increment).waitFor(),
       second.getByRole("button", increment).waitFor(),
     ]);
-    // Both fresh cores issue their first gesture on the same session.
     await first.getByRole("button", increment).click();
     await second.getByRole("button", increment).click();
     await first.getByText("Counter is the 1st number").waitFor();
@@ -2809,14 +2806,14 @@ it("shares Home's engine with two inline counters and retires only the removed v
     expect([...events.values()].sort()).toEqual([...spaces].sort());
     expect(committed).toEqual(new Set(events.keys()));
 
-    // The journal must settle the last receipt even when the issuing
-    // worker has gone away. Keep every later delivery in wire order.
+    // Keep the reply in wire order while the page removes its target.
     expect(leftSub).toBeDefined();
     holdLeft = true;
     await first.getByRole("button", increment).click();
-    const release = await withStuckNet(held.promise, "Inline counter receipt");
-    await first.evaluate((host) => host.remove());
-    await withStuckNet(removed.promise, "Unsubscribe removed inline counter");
+    const release = await withStuckNet(held.promise, "Counter receipt");
+    await page.getByRole("button", { name: "Hide first" }).click();
+    await first.waitFor({ state: "detached" });
+    await withStuckNet(removed.promise, "Unsubscribe removed counter");
     release();
     await settled(page);
     await second.getByRole("button", increment).click();
@@ -2867,80 +2864,67 @@ function visibility(message: Locator) {
   });
 }
 
-it("shows a refusal in the window from the end of a long page, an embedded page and an inline view", () =>
+it("shows a refusal in the window from the end of a long page, an embedded page and a part", () =>
   withPatterns(async ({ page, install, open }) => {
     const source = "runtime/shell/test/refusal.fixture.tsx";
-    const address = await install(source, "root");
-    const other = await install(source, "root");
+    const other = await install(source, "rootless");
+    const address = await install(source, "root", JSON.stringify({ other }));
     const text = "The pattern says: Only one loaf is left.";
     const alerts = page.getByRole("alert");
     const buy = (view: Page | Locator, count: "one" | "two") =>
       view.getByRole("button", { name: "Buy " + count }).click();
-    const shown = async (count: number) => {
-      await alerts.nth(count - 1).waitFor({ state: "attached" });
+    const shown = async () => {
+      await alerts.waitFor({ state: "attached" });
       expect(await page.evaluate(() => scrollY)).toBeGreaterThan(1000);
-      const messages = await alerts.all();
-      expect(messages).toHaveLength(count);
-      for (const message of messages) {
-        expect(await message.textContent()).toBe(text);
-        const { contrast, ...place } = await visibility(message);
-        expect(place).toEqual({ inWindow: true, uncovered: true });
-        expect(contrast).toBeGreaterThan(4.5);
-      }
+      expect(await alerts.count()).toBe(1);
+      expect(await alerts.textContent()).toBe(text);
+      const { contrast, ...place } = await visibility(alerts);
+      expect(place).toEqual({ inWindow: true, uncovered: true });
+      expect(contrast).toBeGreaterThan(4.5);
     };
 
     await open(address);
-    await buy(page, "two");
-    await shown(1);
+    const counter = page.locator("cf-theme section").first();
+    await buy(counter, "two");
+    await shown();
     await page.emulateMedia({ colorScheme: "dark" });
-    await shown(1);
+    await shown();
     await page.emulateMedia({ colorScheme: "light" });
     await page.getByRole("button", { name: "Dismiss" }).click();
     expect(await alerts.count()).toBe(0);
-    await buy(page, "two");
-    await shown(1);
-    await buy(page, "one");
+    await buy(counter, "two");
+    await shown();
+    await buy(counter, "one");
     await alerts.waitFor({ state: "detached" });
     await page.getByText("Sold 1", { exact: true }).waitFor();
 
     await page.goto(
       rowLocation(new URL(page.url()), { address, embed: true }).href,
     );
-    await buy(page, "two");
-    await shown(1);
+    await buy(counter, "two");
+    await shown();
 
     await open(address);
     const main = page.locator("main");
-    const own = main.locator("cf-theme section").first();
-    await own.waitFor();
-    await main.locator("cf-theme").first().evaluate((root, address) => {
-      const slot = document.createElement("div");
-      slot.className = "cf-inline-space";
-      slot.setAttribute("aria-label", address);
-      root.append(slot);
-    }, other);
-    const inline = main.locator(".cf-inline-space");
-    await buy(inline, "two");
-    await shown(1);
+    await counter.waitFor();
+    const part = main.locator("cf-part");
+    await part.scrollIntoViewIfNeeded();
+    await buy(part, "two");
+    await shown();
 
-    // A press clears the message of its own view.
-    await buy(own, "two");
-    await shown(2);
-    await buy(own, "one");
-    await settled(page);
-    await own.getByText("Sold 2", { exact: true }).waitFor();
-    await shown(1);
-    await buy(own, "two");
-    await shown(2);
-    await buy(inline, "one");
-    await settled(page);
-    await shown(1);
-    await buy(inline, "two");
-    await shown(2);
-    await buy(own, "one");
-    await settled(page);
-    await shown(1);
-    await inline.evaluate((slot) => slot.remove());
+    // The page and its part share a notice. Either can start the next press.
+    await buy(counter, "one");
+    await counter.getByText("Sold 2", { exact: true }).waitFor();
+    await alerts.waitFor({ state: "detached" });
+    await buy(counter, "two");
+    await shown();
+    await buy(part, "one");
+    await part.getByText("Sold 1", { exact: true }).waitFor();
+    await alerts.waitFor({ state: "detached" });
+    await buy(part, "two");
+    await shown();
+    await buy(part, "one");
+    await part.getByText("Sold 2", { exact: true }).waitFor();
     await alerts.waitFor({ state: "detached" });
   }));
 
@@ -3370,6 +3354,49 @@ it("draws a checklist row, its editor and the counts before the reply", () =>
     );
     expect(await title.count()).toBe(0);
     expect(await status.innerText()).toBe("0 left, 0 done");
+    for (const name of ["Milk", "Rice"]) {
+      await input.fill(name);
+      await input.blur();
+      await settled(page);
+      await page.getByRole("button", { name: "Add", exact: true }).click();
+      await settled(page);
+    }
+    await page.getByLabel("Toggle 1: Milk", { exact: true }).click();
+    await settled(page);
+    const clear = page.getByRole("button", { name: "Clear completed" });
+    await hold(() => clear.click(), async () => {
+      await title.waitFor({ state: "detached" });
+      expect(await page.getByLabel("Title of Rice").count()).toBe(1);
+      expect(await status.innerText()).toBe("1 left, 0 done");
+      expect(await clear.count()).toBe(0);
+    });
+    expect(await status.innerText()).toBe("1 left, 0 done");
+  }));
+
+it("waits for a list with a hidden review before deciding it is empty", () =>
+  withPatterns(async ({ page, install, writer, open, secondDevice }) => {
+    const address = await install(
+      "runtime/shell/test/private-reviews.fixture.tsx",
+      "root",
+    );
+    const owner = await secondDevice(address);
+    await owner.getByRole("button", { name: "Write", exact: true }).click();
+    await settled(owner);
+    await owner.getByText("Hidden comment", { exact: true }).waitFor();
+    await owner.close();
+    const hold = await holdGestures(page);
+    await writer(address);
+    await open(address);
+    const check = page.getByRole("button", { name: "Check", exact: true });
+    await check.waitFor();
+    expect(await page.getByText("Hidden comment").count()).toBe(0);
+    // Treating the view as an empty list would throw locally without
+    // sending the signed press that hold waits for.
+    await hold(() => check.click(), async () => {
+      expect(await page.getByText("Empty list").count()).toBe(0);
+      expect(await page.getByText("Hidden comment").count()).toBe(0);
+    });
+    expect(await page.getByText("Hidden comment").count()).toBe(0);
   }));
 
 it("draws a parent handler passed into an embedded button before the reply", () =>

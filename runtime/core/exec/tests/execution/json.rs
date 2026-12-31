@@ -352,7 +352,7 @@ impl App {
 fn clearance(viewer: &str) -> Clearance {
     let person = [Atom::User(viewer.into())];
     let viewer = make_principal(0, &person);
-    Clearance::new(&viewer, &[], MemoPosition::default())
+    Clearance::new(&viewer, &[], MemoPosition::default(), None)
 }
 
 pub(super) fn text(value: &str) -> Value {
@@ -1219,6 +1219,157 @@ fn a_handler_converts_a_page_up_to_the_limit_of_a_string() {
     assert!(app.load(&"word ".repeat(90_000)).result.is_ok());
     let refused = app.load(&"word ".repeat(110_000)).result.unwrap_err();
     assert_eq!(refused.fault, RunFault::FuelExhausted);
+}
+
+#[test]
+fn a_handler_reads_a_large_mail_message() {
+    use base64::Engine;
+    let app = |argument: &str, raw: &str| {
+        App::new(&format!(
+            r#"
+        import {{handler, parseMail, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+        type State = {{ out: Default<string, ""> }};
+        const load = handler<{{raw: {argument}}}, State>(({{raw}}, s) => {{
+            const mail = parseMail({raw});
+            const size = JSON.stringify(mail.attachments[0]?.content.length ?? 0);
+            s.out = `${{mail.subject ?? ""}} ${{mail.text ?? ""}} ${{size}}`;
+        }});
+        export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
+    "#
+        ))
+    };
+    let mail = |size: usize| {
+        let file = "QUJD".repeat(size / 4);
+        format!(
+            "Subject: Report\nContent-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: \
+             multipart/alternative; boundary=c\n\n--c\n\nHello\n--c\nContent-Type: \
+             text/html\n\n<p>Hello\n--c--\n--b\nContent-Type: a/b\n\
+             Content-Transfer-Encoding: base64\n\n{file}\n--b--\n"
+        )
+    };
+    let shown = |size: usize| text(&format!("Report Hello {}", size / 4 * 3));
+    // An event pays for reading the bytes that it carries.
+    let mut bytes = app("Uint8Array", "raw");
+    let mut load = |size: usize| {
+        let raw = Value::Bytes(Bytes(mail(size).into_bytes()));
+        let raw = Datum::new(raw, bytes.labels.public());
+        let (run, _) = bytes.send("load", Value::Record([(0, raw)].into()), "alice");
+        run.result.is_ok().then(|| bytes.written(&run, "out"))
+    };
+    assert_eq!(load(1_200_000), Some(shown(1_200_000)));
+    // It pays for decoding base64. The handler pays for the rest.
+    let mut encoded = app("string", "Uint8Array.fromBase64(raw)");
+    let mut load = |size: usize| {
+        let raw = base64::engine::general_purpose::STANDARD.encode(mail(size));
+        let run = encoded.load(&raw);
+        match &run.result {
+            Ok(_) => Ok(encoded.written(&run, "out")),
+            Err(reason) => Err(reason.fault.clone()),
+        }
+    };
+    assert_eq!(load(500_000), Ok(shown(500_000)));
+    assert_eq!(load(700_000), Err(RunFault::FuelExhausted));
+    // Storing the text costs more than reading a file.
+    let mut load = |size: usize| {
+        let raw = format!("Subject: Report\n\n{}", "Hello ".repeat(size / 6));
+        let raw = base64::engine::general_purpose::STANDARD.encode(raw);
+        encoded.load(&raw).result.err().map(|reason| reason.fault)
+    };
+    assert_eq!(load(300_000), None);
+    assert_eq!(load(500_000), Some(RunFault::FuelExhausted));
+}
+
+/// Each parse scans the mbox separator without copying it into the result.
+/// Only the first can use the allowance for the bytes of the event.
+#[test]
+fn reading_mail_pays_only_for_the_first_parse() {
+    let mut app = App::new(
+        r#"
+        import {handler, parseMail, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{raw: Uint8Array}, State>(({raw}, s) => {
+            let count = 0;
+            for (let i = 0; i < 3; i++) count += parseMail(raw).to.length;
+            s.out = JSON.stringify(count);
+        });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    let mut run = |length| {
+        let raw = format!(
+            "From {}@example.org Tue Dec  1 10:00:00 2026\n\n",
+            "x".repeat(length)
+        );
+        let bytes = Datum::new(Value::Bytes(Bytes(raw.into_bytes())), app.labels.public());
+        let (run, _) = app.send("load", Value::Record([(0, bytes)].into()), "alice");
+        run.result.err().map(|reason| reason.fault)
+    };
+    assert_eq!(run(350_000), None);
+    assert_eq!(run(400_000), Some(RunFault::FuelExhausted));
+    assert_eq!(run(650_000), Some(RunFault::FuelExhausted));
+}
+
+#[test]
+fn a_mail_address_count_keeps_the_label_of_the_message() {
+    let mut app = App::new(
+        r#"
+        import {handler, parseMail, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{raw: Uint8Array}, State>(({raw}, s) => {
+            s.out = JSON.stringify(parseMail(raw).to.length);
+        });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    for raw in ["To: ann@example.org\n\n", "\n"] {
+        let bytes = Datum::new(
+            Value::Bytes(Bytes(raw.as_bytes().to_vec())),
+            private.clone(),
+        );
+        let (run, _) = app.send("load", Value::Record([(0, bytes)].into()), "alice");
+        let refused = run.result.unwrap_err();
+        assert!(
+            matches!(refused.fault, RunFault::WriteRefused(_)),
+            "{refused:?}"
+        );
+        assert_eq!(refused.label, private);
+    }
+}
+
+/// An address of four bytes is a record with a text.
+#[test]
+fn every_value_of_a_mail_counts_toward_the_memory_of_a_run() {
+    use base64::Engine;
+    let run = |times: usize| {
+        let mut app = App::new(&format!(
+            r#"
+        import {{handler, parseMail, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+        type State = {{ out: Default<string, ""> }};
+        const load = handler<{{raw: string}}, State>(({{raw}}, s) => {{
+            const bytes = Uint8Array.fromBase64(raw);
+            let count = 0;
+            for (let i = 0; i < {times}; i++) count += parseMail(bytes).to.length;
+            s.out = JSON.stringify(count);
+        }});
+        export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
+    "#
+        ));
+        let raw = format!("To: {}\n\n", "a@b,".repeat(4000));
+        let run = app.load(&base64::engine::general_purpose::STANDARD.encode(raw));
+        match &run.result {
+            Ok(_) => Ok(app.written(&run, "out")),
+            Err(refused) => Err(refused.fault.clone()),
+        }
+    };
+    assert_eq!(run(2), Ok(text("8000")));
+    assert_eq!(run(20), Err(RunFault::ResourceLimit));
 }
 
 #[test]

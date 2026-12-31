@@ -28,7 +28,6 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 #[repr(u8)]
 pub enum Role {
-    /// RULING-PENDING(SPACE-10). Admission as a sender requires `sender_role`.
     Sender = 0,
     Reader = 1,
     Writer = 2,

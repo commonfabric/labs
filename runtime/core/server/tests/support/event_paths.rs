@@ -1,0 +1,626 @@
+//! Compare a press with the same press on a copy of the stopped space.
+//! The page always mounts over the ordinary route. Only the event writer changes.
+
+use super::*;
+use commonfabric_core_abi::collaborative::{
+    self, Action, Delivery, Editor, Request, Submission, Update,
+};
+use commonfabric_core_ir::collaborative::Change;
+use commonfabric_core_server::directory::CreationPolicy;
+use commonfabric_core_store::{binding::Row, schema::RelationKey};
+use futures_util::StreamExt;
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+#[derive(Debug, PartialEq)]
+struct ResultOfPress {
+    frames: Vec<FrameMessage>,
+    rows: Vec<(RelationKey, Vec<Row>)>,
+}
+
+impl ResultOfPress {
+    fn read(root: &Path, mut frames: Vec<FrameMessage>) -> Self {
+        // A single browser policy begins with the count, subscription,
+        // policy and grant positions, then the server clock in seconds.
+        for frame in &mut frames {
+            let ids = &mut frame.dictionaries.identifiers;
+            if !ids.is_empty() && !ids.starts_with(&0u32.to_le_bytes()) {
+                assert!(ids.starts_with(&[1u32.to_le_bytes(), 1u32.to_le_bytes()].concat()));
+                assert_ne!(ids[24..32], [0; 8]);
+                ids[24..32].fill(0);
+            }
+        }
+        let rows = stopped::rows(&installed::path(root, 7));
+        Self { frames, rows }
+    }
+
+    fn outcome(&self) -> &Outcome {
+        &self
+            .frames
+            .iter()
+            .flat_map(|frame| &frame.outcomes)
+            .next()
+            .unwrap()
+            .kind
+    }
+
+    fn commits(&self) {
+        assert!(
+            matches!(self.outcome(), Outcome::Committed { .. }),
+            "{:?}",
+            self.outcome()
+        );
+    }
+
+    fn refuses(&self, class: ReasonClass) {
+        let (Outcome::Refused { reason } | Outcome::Rejected { reason }) = self.outcome() else {
+            panic!("Expected {class:?}, got {:?}", self.outcome())
+        };
+        assert_eq!(reason.class(), class);
+    }
+}
+
+/// Includes every frame through the receipt, with its full reply and the
+/// prediction summary that the browser uses.
+async fn receive(page: &mut socket::Socket, id: &[u8]) -> Vec<FrameMessage> {
+    let mut frames = vec![];
+    loop {
+        let ServerMessage::Frame(frame) = socket::receive(page).await else {
+            panic!("Expected the frame of a press");
+        };
+        frames.push(frame);
+        let frame = frames.last().unwrap();
+        if !frame.outcomes.is_empty() {
+            assert_eq!(frame.outcomes.len(), 1);
+            assert_eq!(frame.outcomes[0].client_event_id, id);
+            return frames;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Press<'a> {
+    Button(&'a str),
+    Refresh,
+    Dependent,
+    Older,
+    Once,
+    Fork,
+    Edit,
+    Member,
+    Shelf,
+}
+
+struct Board<'a> {
+    source: &'a str,
+    hash: PlanHash,
+    lock: PlanLock,
+    person: u8,
+    press: Press<'a>,
+    member: Option<[u8; 32]>,
+}
+
+impl Board<'_> {
+    async fn run(&self, root: &Path, force_directory: Option<Arc<AtomicUsize>>) -> ResultOfPress {
+        let policy = CreationPolicy {
+            force_directory,
+            ..Default::default()
+        };
+        let branch = matches!(self.press, Press::Fork).then(|| {
+            let store = Store::open(installed::path(root, 7)).unwrap();
+            let reserved = commonfabric_core_server::resolve::space_instance(&store).unwrap();
+            let base = store.read(|s| s.image_positions()).unwrap().batch;
+            store.park().unwrap();
+            (*reserved.as_bytes(), base.to_le_bytes().to_vec())
+        });
+        let (addr, stop, task) = installed::serve_with_policy(root, policy).await;
+        let lock = &self.lock;
+        let view = if self.member.is_some() {
+            lock.views.active["entry#default.[UI]"]
+        } else {
+            lock.views.active["entry#Topics.[UI]"]
+        };
+        let mut hash = self.hash;
+        if matches!(
+            self.press,
+            Press::Older | Press::Once | Press::Button("make")
+        ) {
+            let revision = save(addr, lock, 1, self.source).await;
+            if matches!(self.press, Press::Older) {
+                save(
+                    addr,
+                    lock,
+                    revision,
+                    &self.source.replace("<i>", "<b>").replace("</i>", "</b>"),
+                )
+                .await;
+                hash = current_plan(addr).await;
+                assert_ne!(hash, self.hash);
+            }
+        }
+        let (mut page, _) = socket::connect_view(addr, 7, hash, self.person, false, view).await;
+        let name = match self.press {
+            Press::Button(name) => name,
+            Press::Older => "add",
+            Press::Once | Press::Refresh | Press::Fork | Press::Edit => "close",
+            Press::Member => "send",
+            Press::Shelf => "tell",
+            Press::Dependent => "bump",
+        };
+        let mut event = click(&page, self.hash, lock, name, 2);
+        match self.press {
+            Press::Member => {
+                let id = self.member.unwrap();
+                let handle = commonfabric_core_exec::Reference::Handle(
+                    commonfabric_core_ir::identity::Id::from_bytes(id),
+                );
+                event.arguments.insert(
+                    0,
+                    Datum::new(Value::Reference(handle), LabelDictionary::new().public()),
+                );
+            }
+            Press::Dependent => {
+                let first = click(&page, hash, lock, "add", 1);
+                assert!(matches!(
+                    settle(&mut page, &first).await,
+                    Outcome::Committed { .. }
+                ));
+                event.dependencies.push(first.id);
+            }
+            Press::Refresh => {
+                event.handler = client::views::REFRESH;
+                event.target = Some(client::Target::Refresh);
+                let relation = lock.relations.active["entry#Topics/PerSession"];
+                let field = FieldId(lock.fields[&relation].active["draft"]);
+                let partition =
+                    u32::from_le_bytes(installed::id(self.person)[..4].try_into().unwrap()).max(1);
+                let row = client::session_key(page.instance, RelationId(relation), partition);
+                let draft =
+                    Datum::new(Value::Text("Draft".into()), LabelDictionary::new().public());
+                event.session_values.fields.insert((row, field), draft);
+            }
+            _ => {}
+        }
+        let mut frames = match self.press {
+            Press::Edit => edit(&mut page, event, self.source).await,
+            Press::Fork => fork(&mut page, event, branch.unwrap()).await,
+            _ => {
+                send(&mut page, &event).await;
+                receive(&mut page, &event.id).await
+            }
+        };
+        if matches!(self.press, Press::Once) {
+            frames.push(expect_frame(&mut page, &[1], None).await);
+        }
+        drop(page);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let mut result = ResultOfPress::read(root, frames);
+        if matches!(self.press, Press::Once) {
+            // The marker records the actual firing time in milliseconds.
+            let plan = compile_board(self.source);
+            let (plan, _) = decode_hashed_executable(&plan.plan_bytes).unwrap();
+            let rule = plan.rules.keys().next().unwrap();
+            let (_, markers) = result
+                .rows
+                .iter_mut()
+                .find(|(key, _)| key.lineage == plan.header.lineage && key.relation.0 == rule.0)
+                .unwrap();
+            assert_eq!(markers.len(), 1);
+            assert!(
+                matches!(markers[0].fields.remove(&6), Some(commonfabric_core_store::schema::Value::Int(time)) if time > 0)
+            );
+        }
+        result
+    }
+}
+
+async fn compare(
+    source: &str,
+    person: u8,
+    press: Press<'_>,
+    redirected: bool,
+) -> [ResultOfPress; 2] {
+    let (dir, hash, lock, member) = if matches!(press, Press::Member) {
+        let plan = compile_board(source);
+        let dir = tempfile::tempdir().unwrap();
+        let members = gesture::Harness::seed_members(dir.path(), &plan, &[1, 2], None);
+        let (_, hash) = decode_hashed_executable(&plan.plan_bytes).unwrap();
+        (dir, hash, plan.updated_lock, Some(members["Note"].0))
+    } else if matches!(press, Press::Shelf) {
+        let shelves = Shelves::new(source).await;
+        (shelves.dir, shelves.hash, shelves.lock, None)
+    } else {
+        let (dir, hash, lock) = seed_pattern(source);
+        (dir, hash, lock, None)
+    };
+    if person == 3 {
+        let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+        store
+            .set_member(
+                Subject::Principal(PrincipalId(installed::id(person))),
+                Some(Role::Reader),
+            )
+            .unwrap();
+        store.park().unwrap();
+    }
+    // A freshly minted identifier includes the public event time. Put the
+    // same lower bound on it in both copies before either server opens.
+    if matches!(
+        press,
+        Press::Button("make") | Press::Once | Press::Shelf | Press::Dependent
+    ) {
+        advance_clock(dir.path(), hash);
+    }
+    let board = Board {
+        source,
+        hash,
+        lock,
+        person,
+        press,
+        member,
+    };
+    let other = tempfile::tempdir().unwrap();
+    stopped::copy_world(dir.path(), other.path());
+    let count = Arc::new(AtomicUsize::new(0));
+    let runs = async {
+        let ordinary = board.run(dir.path(), None).await;
+        let directory = board.run(other.path(), Some(count.clone())).await;
+        // The dependency case sends the earlier press as well.
+        let earlier = usize::from(matches!(press, Press::Dependent));
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            usize::from(redirected) + earlier
+        );
+        [ordinary, directory]
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), runs)
+        .await
+        .expect("Both event writers replied")
+}
+
+#[tokio::test]
+async fn a_shared_write_updates_the_page_and_the_store() {
+    let [queue, directory] = compare(NOTES, 2, Press::Button("close"), true).await;
+    queue.commits();
+    assert!(contains(&queue.frames[0].deltas[0].delta, "Closed"));
+    assert_eq!(queue, directory);
+}
+
+#[tokio::test]
+async fn an_older_button_writes_through_the_installed_plan() {
+    let [queue, directory] = compare(NOTES, 1, Press::Older, true).await;
+    queue.commits();
+    assert_eq!(queue, directory);
+}
+
+#[tokio::test]
+async fn a_reader_can_change_a_personal_field_but_cannot_change_a_shared_one() {
+    let source = NOTES
+        .replace("type PerSession", "type PerUser, type PerSession")
+        .replace(
+            "count: Default<number, 0>",
+            "count: PerUser<Default<number, 0>>",
+        );
+    let [ordinary, directory] = compare(&source, 3, Press::Button("bump"), false).await;
+    ordinary.commits();
+    assert_eq!(ordinary, directory);
+    let [ordinary, directory] = compare(&source, 3, Press::Button("close"), false).await;
+    ordinary.refuses(ReasonClass::Role(Role::Writer));
+    assert_eq!(ordinary, directory);
+}
+
+#[tokio::test]
+async fn a_new_instance_and_its_reference_commit_together() {
+    let [ordinary, directory] = compare(NOTES, 1, Press::Button("make"), false).await;
+    ordinary.commits();
+    assert_eq!(ordinary, directory);
+}
+
+#[tokio::test]
+async fn a_rule_sends_a_second_change_to_the_page() {
+    let [ordinary, directory] = compare(&once_source(), 1, Press::Once, false).await;
+    ordinary.commits();
+    assert_eq!(ordinary.frames.len(), 2);
+    assert_eq!(ordinary, directory);
+}
+
+#[tokio::test]
+async fn a_refresh_sends_the_draft_back_to_the_tab() {
+    let [queue, directory] = compare(BOARD, 1, Press::Refresh, true).await;
+    queue.commits();
+    assert!(contains(&queue.frames[0].deltas[0].delta, "Draft"));
+    assert_eq!(queue, directory);
+}
+
+#[tokio::test]
+async fn a_later_press_names_an_earlier_commit() {
+    let source = NOTES
+        .replace(r#""count" | "topics""#, r#""count" | "marks""#)
+        .replace(
+            "s.count = s.count + 1;",
+            r#"s.marks.push({name: "First"});"#,
+        );
+    let [queue, directory] = compare(&source, 1, Press::Dependent, true).await;
+    queue.commits();
+    assert_eq!(queue, directory);
+}
+
+async fn fork(
+    page: &mut socket::Socket,
+    event: client::Event,
+    (reserved, base): ([u8; 32], Vec<u8>),
+) -> Vec<FrameMessage> {
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    use commonfabric_core_server::protocol::{EventMessage, call};
+    let leave =
+        ClientMessage::Unsubscribe(commonfabric_core_server::protocol::UnsubscribeMessage {
+            sub_id: 1,
+        });
+    page.send(Message::Binary(leave.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let request = ClientMessage::Event(EventMessage {
+        space: event.space,
+        instance: reserved.to_vec(),
+        handler: SpaceVerbId::Branch as u32,
+        client_event_id: event.id.clone(),
+        plan: None,
+        created_at_ms: event.created_at,
+        arguments: arguments(&[(1, call::Value::Bytes(base))].into()).unwrap(),
+        evidence: None,
+        session_values: vec![],
+        owning_row: None,
+        dependencies: vec![],
+        statement: vec![],
+    });
+    page.send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    receive(page, &event.id).await
+}
+
+#[tokio::test]
+async fn a_branch_is_created_by_the_space_verb() {
+    let [ordinary, directory] = compare(NOTES, 1, Press::Fork, false).await;
+    ordinary.commits();
+    assert_eq!(ordinary, directory);
+}
+
+async fn edit(page: &mut socket::Socket, event: client::Event, source: &str) -> Vec<FrameMessage> {
+    let plan = compile_board(source);
+    let (plan, _) = decode_hashed_executable(&plan.plan_bytes).unwrap();
+    let (&view, holes) = plan.interface.text_editors.iter().next().unwrap();
+    let editor = Editor {
+        sub_id: 1,
+        view: view.0,
+        hole: holes.keys().next().unwrap().0,
+        at: None,
+    };
+    let request = Request {
+        editor: editor.clone(),
+        action: Action::Snapshot,
+    };
+    page.send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let snapshot = page.next().await.unwrap().unwrap().into_data();
+    let snapshot = Delivery::decode(&snapshot).unwrap();
+    assert!(matches!(
+        &*snapshot[0].update,
+        Update::Snapshot { version: 0, .. }
+    ));
+    let ClientMessage::Event(mut message) =
+        ClientMessage::decode(&Core::encode_event(&event).unwrap()).unwrap()
+    else {
+        unreachable!()
+    };
+    message.handler = collaborative::EDIT;
+    let change = Change {
+        from: 1,
+        to: 1,
+        insert: vec![65],
+    };
+    message.arguments = Submission {
+        editor,
+        base: 0,
+        changes: vec![change.clone()],
+    }
+    .encode()
+    .unwrap();
+    let request = ClientMessage::Event(message);
+    page.send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let mut frames = vec![];
+    loop {
+        let data = page.next().await.unwrap().unwrap().into_data();
+        if let Some(updates) = Delivery::decode(&data) {
+            assert_eq!(
+                *updates[0].update,
+                Update::Edit {
+                    version: 1,
+                    event: Some(event.id.clone()),
+                    changes: vec![change.clone()]
+                }
+            );
+            continue;
+        }
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&data).unwrap() else {
+            panic!("Expected the edit receipt")
+        };
+        let answered = !frame.outcomes.is_empty();
+        frames.push(frame);
+        if answered {
+            return frames;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_editor_inserts_text_at_the_version_it_read() {
+    let source = r#"
+import { type Text, type Default, type PatternState, pattern, handler, UI } from "@commonfabric/pattern-language";
+interface Note { body: Default<Text,"abc"> }
+const close = handler<void,Note>((_,s)=>{s.body="end";});
+export const Topics = pattern((s: PatternState<Note>)=>({
+  body:s.body,[UI]:<div><cf-code-editor $value={s.body}/><button onClick={close(s)}>Close</button></div>
+}));
+"#;
+    let [queue, directory] = compare(source, 1, Press::Edit, true).await;
+    queue.commits();
+    assert_eq!(queue, directory);
+}
+
+#[tokio::test]
+async fn a_handler_returns_the_opening_of_the_instance_it_creates() {
+    let source = NOTES
+        .replace("handler, once", "handler, open, once")
+        .replace(
+            "s.topics.push({ name: \"New\", piece });",
+            r#"s.topics.push({ name: "New", piece }); return open(piece);"#,
+        )
+        .replace("create: make(s),", "");
+    let compiled = compile_board(&source);
+    let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let make = HandlerId(compiled.updated_lock.handlers.active["entry#make"]);
+    assert!(plan.interface.opened_handlers.contains(&make));
+    let [ordinary, directory] = compare(&source, 1, Press::Button("make"), false).await;
+    ordinary.commits();
+    let Outcome::Receipt(receipt) = &ordinary.frames[0].replies[0].kind else {
+        panic!("Missing receipt")
+    };
+    use commonfabric_core_server::protocol::{Disposition, Shown};
+    // The installed directory withholds the address of this new instance.
+    // Both routes must still store the reference and commit the handler.
+    assert!(
+        matches!(
+            &receipt.disposition,
+            Disposition::Committed {
+                result: Shown::Withheld,
+                ..
+            }
+        ),
+        "{receipt:?}"
+    );
+    assert!(contains(&ordinary.frames[0].deltas[0].delta, "New"));
+    assert_eq!(ordinary, directory);
+}
+
+#[tokio::test]
+async fn an_open_handler_returns_the_row_it_added() {
+    let source = r#"
+import {pattern, handler, open, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { rooms: Default<{title: string}[], []> };
+const make = handler<void, State>((_, s) => {
+  s.rooms.push({title: "Room"});
+  const room = s.rooms.at(-1);
+  if (room === undefined) throw new Error("Missing room");
+  return open(room);
+});
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]: <div><button onClick={make(s)}>Make</button>
+    {s.rooms.map(room => <p>{room.title}</p>)}</div>
+}));
+"#;
+    let [ordinary, directory] = compare(source, 1, Press::Button("make"), false).await;
+    ordinary.commits();
+    use commonfabric_core_server::protocol::{Disposition, Shown, call};
+    let Outcome::Receipt(receipt) = &ordinary.frames[0].replies[0].kind else {
+        panic!("Missing receipt")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(call::Value::Ref(id)),
+        ..
+    } = &receipt.disposition
+    else {
+        panic!("Missing opened room: {receipt:?}")
+    };
+    assert!(
+        ordinary
+            .rows
+            .iter()
+            .any(|(_, rows)| rows.iter().any(|row| row.id == *id))
+    );
+    assert_eq!(ordinary, directory);
+}
+
+const CARDS: &str = r#"
+import { handler, pattern, UI, type PatternState, type Default, type Members, type PerSession,
+  type InstanceRef, type Verb } from "@commonfabric/pattern-language";
+interface Pin { pinned: Default<boolean, false> }
+const toggle = handler<void, Pin>((_, s) => { s.pinned = !s.pinned; });
+export const Note = pattern((s: PatternState<Pin>) => ({
+  title: "Note", toggle: toggle(s), [UI]: <strong>{s.pinned ? "Pinned" : "Note"}</strong>
+}));
+interface Card { title: string; toggle: Verb<void> }
+const Adapter = pattern((s: PatternState<{ item: InstanceRef<Card> }>) => ({
+  [UI]: <div>{s.item}</div>
+}));
+export const Gallery = pattern((s: PatternState<Pin>) => {
+  const note = Note({});
+  return { [UI]: <div><Adapter item={note}/></div> };
+});
+interface Reader {
+  items: Members<Card>;
+  cards: Default<{name: string}[], []>;
+}
+const send = handler<{item: InstanceRef<Card>}, {}>(({item}) => { item.toggle(); });
+export default pattern((s: PatternState<Reader>) => {
+  const pin = send(s);
+  return { [UI]: <div>
+    {s.cards.map(card => <p>{card.name}</p>)}
+    {s.items.map(item =>
+      <div>{item}<button type="button" onClick={() => pin({item})}>{item.title}</button></div>
+    )}
+  </div> };
+});
+"#;
+
+#[tokio::test]
+async fn a_button_calls_the_instance_in_a_stored_field() {
+    let [ordinary, directory] = compare(SHELVES, 1, Press::Shelf, false).await;
+    ordinary.commits();
+    assert_eq!(ordinary, directory);
+}
+
+// The queue resolves this receiver through Members. The directory does
+// not find it, even before it can check how many calls the handler sends.
+#[tokio::test]
+async fn a_button_calls_a_member_in_the_space() {
+    let [queue, directory] = compare(CARDS, 1, Press::Member, true).await;
+    queue.commits();
+    directory.refuses(ReasonClass::NotFound);
+    assert!(directory.frames[0].deltas.is_empty());
+    assert_ne!(queue.rows, directory.rows);
+}
+
+#[tokio::test]
+async fn a_button_calls_another_instance_twice() {
+    let source = CARDS.replace("item.toggle();", "item.toggle(); item.toggle();");
+    let [queue, directory] = compare(&source, 1, Press::Member, true).await;
+    queue.commits();
+    directory.refuses(ReasonClass::NotFound);
+    assert_ne!(queue.rows, directory.rows);
+    assert!(directory.frames[0].deltas.is_empty());
+}
+
+#[tokio::test]
+async fn a_called_member_needs_a_value_of_its_tab() {
+    let source = CARDS
+        .replace(
+            "interface Pin {",
+            "interface Pin { on: PerSession<Default<boolean, true>>;",
+        )
+        .replace("!s.pinned", "s.on");
+    let [queue, directory] = compare(&source, 1, Press::Member, true).await;
+    queue.refuses(ReasonClass::Policy);
+    directory.refuses(ReasonClass::NotFound);
+    assert_eq!(queue.rows, directory.rows);
+}

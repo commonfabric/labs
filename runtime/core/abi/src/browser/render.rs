@@ -91,6 +91,8 @@ enum Tag {
     ListReason = 14,
     TextLost = 15,
     ViewRefused = 16,
+    Ended = 17,
+    Unreturned = 18,
 }
 
 pub(super) fn commands(
@@ -227,13 +229,21 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             list_ref(write, list)?;
             super::optional_reason(write, *reason)
         }
-        Change::Refused { event } => {
+        Change::Refused { event, reason } => {
             write.byte(Tag::Refused as u8)?;
             write.byte(u8::from(event.is_some()))?;
             if let Some(event) = event {
                 super::blob_out(write, event)?;
             }
-            Ok(())
+            super::outcome::write_reason(write, reason)
+        }
+        Change::Ended { subscription } => {
+            write.byte(Tag::Ended as u8)?;
+            write.u32(*subscription)
+        }
+        Change::Unreturned { event } => {
+            write.byte(Tag::Unreturned as u8)?;
+            super::blob_out(write, event)
         }
         Change::Threw { text } => {
             write.byte(Tag::Threw as u8)?;
@@ -559,6 +569,19 @@ mod tests {
         let mut expected = Writer::payload();
         expected.byte(11).unwrap();
         expected.text(&text.to_utf16()).unwrap();
+        assert_eq!(output.finish(), expected.finish());
+    }
+
+    #[test]
+    fn an_unreturned_answer_names_the_event_that_lost_it() {
+        let event = vec![2, 7, 3];
+        let mut output = Writer::payload();
+        change(&mut output, &Change::Unreturned { event }).unwrap();
+
+        let mut expected = Writer::payload();
+        expected.byte(18).unwrap();
+        expected.u32(3).unwrap();
+        expected.bytes(&[2, 7, 3]).unwrap();
         assert_eq!(output.finish(), expected.finish());
     }
 

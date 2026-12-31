@@ -6,10 +6,11 @@ switch to the Rust runtime removed 111 benchmark files. The
 lists them and what exists today.
 
 `deno task work-limits` fails a pull request that makes a main action in one of
-four apps do more work. The Topics page and some server operations are timed
-every night, and the work of a list of pages is compared every four hours. A test
-compares how the work of a press grows in small patterns. Other tests limit what
-single requests read, and check that some views of the Topics app use an index.
+four apps do more work. The pages of Topics, FabriChat, Lunch Poll and Home, a
+person's first visit and some server operations are timed every night, and the
+work of a list of pages is compared every four hours. A test compares how the
+work of a press grows in small patterns. Other tests limit what single requests
+read, and check that some views of the Topics app use an index.
 
 ## Goals
 
@@ -192,9 +193,9 @@ The order puts first what people use most and what nothing measures today.
 | 2 | **Nightly page timings for FabriChat, Lunch Poll and Home**, beside Topics. Actions: open, reload, the main write as seen by the author and by a second person. | These are the delays people feel. In a run of `bench-row-demos` on a busy laptop on December 15, a chat with 10,000 messages took 741 ms to show the author's own message ([record](../../runtime/core/workloads/demo-timings.jsonl)). The target is one frame. | Everyone; the speed work on these apps | Medium: it reuses the Topics check. About one machine for under an hour a night. |
 | 3 | **Nightly server timings.** The Topics engine timings that CI already takes, and single operations from `gate-a`. | They show which part became slower when a page did. CI charts some of the first set today, but no check reads it. | Runtime developers | Small: the programs exist. |
 | 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. In the same December 15 run, a burst of 100 votes took 5.2 s to reach a second person's page. | Runtime developers; whoever plans server capacity | Medium: the programs exist, but the steady load needs a Linux machine and a stable setting. |
-| 5 | **A person's first visit.** Create a Home, a profile and a first room, from an empty browser. | It is every new person's first impression. The old report had it at 11.4 s for the Home alone. No page timing covers it now, although a target does. | The onboarding work | Medium: the steps must be scripted in the published page. |
+| 5 | **A person's first visit.** Create a Home, a profile and a first room, from an empty browser. | It is every new person's first impression. The old report had it at 11.4 s for the Home alone. | The onboarding work | Built: `deno task bench-first-visit`, described in [Benchmarks](../development/BENCHMARKS.md#a-persons-first-visit). |
 | 6 | **Compile, check and install a pattern.** One small and one large pattern. | Pattern authors and agents wait for this many times a day. Nothing times it. | Pattern authors, agents | Small: it runs `cf` commands. |
-| 7 | **Information-flow checks as labels grow.** A commit with 10, 100 and 1,000 different labels. | The check runs on every write. The charts show its time at the three sizes. The nightly comparison does not include them yet. | Runtime and security developers | Small: it extends `gate-a`. |
+| 7 | **Information-flow checks as labels grow.** A commit with 10, 100 and 1,000 different labels. | The check runs on every write. The charts show its time at the three sizes. The nightly server comparison includes them. | Runtime and security developers | Built: the `labels` workload of `gate-a`, described in [Benchmarks](../development/BENCHMARKS.md#how-the-information-flow-check-grows). |
 | 8 | **Many watchers of one space.** 10, 100 and 500 people watch while one writes. | One busy room was the lowest limit found in the December 15 load test. | Runtime developers; capacity planning | Medium: `load.py` has most of it. |
 
 Build these only when a page timing points to them: the time for an event to
@@ -224,7 +225,8 @@ Each step is one item. Steps on one line can be built at the same time.
 2. Nightly server timings (3). Compile and install timings (6). The work limits
    (1) of this step are built.
 3. Nightly page timings (2), after the Topics check lands. Information-flow
-   growth (7).
-4. A person's first visit (5). Several people at once (4). Many watchers (8).
+   growth (7) of this step is built.
+4. Several people at once (4). Many watchers (8). A person's first visit (5) of
+   this step is built.
 
 The Topics page stays with `topics-bench-real-shape`.

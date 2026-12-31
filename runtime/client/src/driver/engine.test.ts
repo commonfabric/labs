@@ -38,6 +38,7 @@ function openingView() {
     () => ++request,
     () => true,
     () => {},
+    () => {},
   );
   const receive = (message: FirstMessage | RefusalMessage) =>
     view.receive(message, encodeMessage(message));
@@ -124,8 +125,11 @@ describe("EngineView", () => {
       subId,
       requestId: 1,
       reason: "refused",
+      code: "not-found",
     };
     view.receive(refusal, encodeMessage(refusal));
-    await expect(screen).rejects.toThrow("Pattern subscription refused");
+    await expect(screen).rejects.toThrow(
+      "This page does not exist, or you cannot open it.",
+    );
   });
 });

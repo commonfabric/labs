@@ -1,12 +1,9 @@
 //! Drives the durable outbox from host ticks and connector notifications.
 
-// Reserved internal destinations for the Home handoff, never exported verbs.
-pub(crate) const NOTICE: u32 = u32::MAX - 1;
-pub(crate) const CANCEL_NOTICE: u32 = u32::MAX - 2;
 pub(crate) mod answers;
+pub(crate) mod embed;
 mod harness;
-pub use harness::{AgentPayload, Harness, agent_bytes};
-pub(crate) use harness::{RequestWrite, ends_request, requests};
+pub use harness::{AgentPayload, agent_bytes};
 pub mod http;
 pub mod model;
 
@@ -18,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use commonfabric_core_exec::effects::embed::EmbeddingBinding;
 use commonfabric_core_exec::outbox::{
     Failure, OutboxCheck, OutboxResponse, RequestId, SinkId, SinkSpec, State, can_resume, recover,
 };
@@ -40,6 +38,10 @@ use crate::{HostResult, auth::did, queue::journal};
 /// sends requests for twice as long and records responses within the first half
 /// of that time, at least one of each (EFFECT-83).
 pub(crate) const RESPONSE_SHARE: Duration = Duration::from_millis(25);
+
+/// How long pages wait at most for the first of several commits that a turn
+/// makes for responses and the events of rules (EFFECT-83).
+pub(crate) const PUBLICATION_LIMIT: Duration = Duration::from_millis(50);
 
 /// Decides which turns of a space run the events of responses (EFFECT-83).
 #[derive(Default)]
@@ -141,14 +143,13 @@ pub struct Service<'a> {
     pub lifetime: Duration,
 }
 
-/// The services that the operator configured. Every pattern in every space
-/// reaches them by the name that its effect states. Requests and attempts always
+/// The built-in harness and the services that the operator configured.
+/// A pattern reaches each by the name in its effect. Requests and attempts
 /// come from the space's own store.
-#[derive(Default)]
 pub struct Registry {
     pub(crate) answers: answers::Answers,
+    pub(crate) embeddings: BTreeMap<SinkId, EmbeddingBinding>,
     migrated: BTreeSet<([u8; 32], SinkId)>,
-    harnesses: BTreeMap<SinkId, Harness>,
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
     names: BTreeMap<String, (SinkId, Duration)>,
@@ -156,6 +157,34 @@ pub struct Registry {
     rates: Rates,
     paid: BTreeSet<SinkId>,
     daily: DailyLimits,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        let id = service_id(AGENTS, "agent", None);
+        let spec = SinkSpec {
+            sink_id: id,
+            integrity: vec![answered_by(AGENTS)],
+            repeatable: false,
+            idempotent: true,
+            max_retries: 0,
+            max_requests: 64,
+            max_response_bytes: 256 * 1024,
+            recipient: commonfabric_core_kernel::Recipient::Service,
+        };
+        Self {
+            answers: Default::default(),
+            embeddings: Default::default(),
+            migrated: Default::default(),
+            specs: [(id, spec)].into(),
+            connectors: Default::default(),
+            names: [(AGENTS.into(), (id, Duration::from_secs(86_400)))].into(),
+            unsent: Default::default(),
+            rates: Default::default(),
+            paid: Default::default(),
+            daily: Default::default(),
+        }
+    }
 }
 
 /// How many requests each person sent in the current interval, on the whole
@@ -436,6 +465,24 @@ pub(crate) fn note(line: String) {
 }
 
 impl Registry {
+    /// Rule fixtures with no worker. A request admitted here must expire
+    /// before the fixture can join the directory's tasks.
+    #[cfg(test)]
+    pub(crate) fn with_agent_recipient(
+        recipient: Option<commonfabric_core_kernel::Recipient>,
+    ) -> Self {
+        let mut services = Self::default();
+        let id = service_id(AGENTS, "agent", None);
+        if let Some(recipient) = recipient {
+            services.specs.get_mut(&id).unwrap().recipient = recipient;
+            services.names.get_mut(AGENTS).unwrap().1 = Duration::from_secs(1);
+        } else {
+            services.specs.remove(&id);
+            services.names.remove(AGENTS);
+        }
+        services
+    }
+
     /// Records which stored answers a page can use and which sinks have
     /// a named service for every binding.
     pub(crate) fn set_answers(&mut self, answers: answers::Answers) {
@@ -480,6 +527,36 @@ impl Registry {
         self.specs.insert(id, spec);
         self.names.insert(name.into(), (id, lifetime));
         Ok(())
+    }
+
+    /// Gives a projection the model and recipient of its embedding sites.
+    /// Stored responses carry the service's evidence in their own label.
+    pub(crate) fn bind_embeddings(
+        &self,
+        plan: &commonfabric_core_ir::plan::ExecutablePlan,
+        world: &mut commonfabric_core_exec::World,
+        labels: &commonfabric_core_kernel::LabelDictionary,
+    ) {
+        for &rule in plan.rules.keys() {
+            let Some(name) = plan.embedding_sink(rule) else {
+                continue;
+            };
+            let Some((id, _)) = self.names.get(name) else {
+                continue;
+            };
+            let Some(binding) = self.embeddings.get(id) else {
+                continue;
+            };
+            world.embeddings.insert(
+                name.to_owned(),
+                commonfabric_core_exec::runtime::EmbeddingBinding {
+                    model: binding.model_id,
+                    dimension: binding.dimension,
+                    recipient: self.specs[id].recipient,
+                    response: labels.public(),
+                },
+            );
+        }
     }
 
     /// Finds the service that an effect names.
@@ -619,7 +696,7 @@ pub struct OutboxDispatcher {
     outbox: Outbox,
     sinks: BTreeMap<SinkId, SinkSpec>,
     active: BTreeMap<RequestId, InFlight>,
-    publications: std::collections::BTreeSet<[u8; 32]>,
+    pub(crate) requests_changed: bool,
 }
 
 impl OutboxDispatcher {
@@ -648,7 +725,7 @@ impl OutboxDispatcher {
             outbox,
             sinks,
             active: BTreeMap::new(),
-            publications: Default::default(),
+            requests_changed: false,
         })
     }
 
@@ -937,15 +1014,15 @@ impl OutboxDispatcher {
                 break;
             }
             advanced |= match recover(&mut self.outbox, id, &self.sinks)? {
-                Some(request) => match registry.harnesses.get(&sink) {
-                    Some(target) => self.harness(target, request, now)?,
-                    None => {
-                        let migrated = request.repeatable
-                            && request.binding.owning_row.is_some()
-                            && registry.migrated.contains(&(space, sink));
-                        self.without_service(&request, now, migrated)?
-                    }
-                },
+                Some(request) if sink == service_id(AGENTS, "agent", None) => {
+                    self.agent(request, now)?
+                }
+                Some(request) => {
+                    let migrated = request.repeatable
+                        && request.binding.owning_row.is_some()
+                        && registry.migrated.contains(&(space, sink));
+                    self.without_service(&request, now, migrated)?
+                }
                 None => true,
             };
         }

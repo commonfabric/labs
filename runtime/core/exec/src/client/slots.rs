@@ -446,6 +446,8 @@ impl Trees {
                     | Change::ListReason { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
+                    | Change::Ended { .. }
+                    | Change::Unreturned { .. }
                     | Change::ViewRefused { .. }
                     | Change::Baseline
                     | Change::TextLost
@@ -526,9 +528,7 @@ fn member_text(
             && let Some(mut text) = field(FieldId(export.0))
         {
             for source in [existence, &value.label] {
-                text.label = labels
-                    .join_ids(source, &text.label)
-                    .map_err(|_| Refusal::Refused)?;
+                text.label = crate::cfc::observe(labels, &text.label, source)?;
             }
             minimum.push(((*interface, *id), (export, text)));
             break;
@@ -576,7 +576,11 @@ impl<'a> Library<'a> {
             if hash == request.plan {
                 continue;
             }
-            let mut world = World::default();
+            // A member's finished view supplies no complete list.
+            let mut world = World {
+                prediction_lists: Some(Default::default()),
+                ..World::default()
+            };
             let mut evidence = policy.clone();
             evidence
                 .bindings

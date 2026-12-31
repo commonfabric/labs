@@ -97,6 +97,8 @@ class TestScheduler implements Clock, FrameScheduler {
 }
 
 class MemoryTransport implements RowTransport {
+  constructor(readonly requiresStoredOwner = false) {}
+
   welcome?: RowTransport["welcome"];
   listener?: RowTransportListener;
   connected = true;
@@ -273,9 +275,12 @@ function fixture(
       | "onTick"
       | "confirmReview"
       | "recoverEvents"
+      | "awaitingOutcome"
       | "renderer"
+      | "mountReuse"
     >
     & {
+      requiresStoredOwner?: boolean;
       callerOwnedCore?: boolean;
       paired?: boolean;
       pendingDisplay?: boolean;
@@ -285,6 +290,7 @@ function fixture(
     },
 ) {
   const {
+    requiresStoredOwner,
     callerOwnedCore,
     releaseCore,
     onLoadingChange,
@@ -296,11 +302,12 @@ function fixture(
     ...limits
   } = options ?? {};
   const { document, root } = testDom();
-  const transport = new MemoryTransport();
+  const transport = new MemoryTransport(requiresStoredOwner);
   const scheduler = new TestScheduler();
   const entries: CoreEntry[] = [];
   const deliveries: KnownServerMessage[] = [];
   const modes: string[] = [];
+  const recovered: (readonly boolean[])[] = [];
   const times: { entry: string; now: number }[] = [];
   const targets: UnsubscribeTarget[] = [];
   const notices: unknown[] = [];
@@ -423,7 +430,8 @@ function fixture(
     decodeLocate: () => [],
     decodeSubmit: decodeBatch,
     decodeChanges: decodeBatch,
-    encodeDelivery(bytes, _ordinal, mode) {
+    encodeDelivery(bytes, _ordinal, mode, answers) {
+      if (answers) recovered.push(answers);
       modes.push(mode);
       return bytes;
     },
@@ -619,6 +627,7 @@ function fixture(
     deliveries,
     resumed,
     modes,
+    recovered,
     targets,
     notices,
     loading,
@@ -627,6 +636,16 @@ function fixture(
     errors,
     open,
     show,
+    pressItem(instance: number, result: SubmitResult) {
+      gestures.push(result);
+      host.submit({
+        subId: 1,
+        instance,
+        bindingIndex: 0,
+        eventType: "click",
+        handles: {},
+      });
+    },
     submit,
     type,
     typed: () => root.elements("cf-input")[0]?.value,
@@ -943,17 +962,23 @@ describe("host", () => {
       await f.host.close();
     });
 
-    it("returns no text whose result the server does not disclose", async () => {
-      const f = send({ event: event("mine"), changes: [] });
-      f.answer({
-        kind: "undisclosed",
-        clientEventId: id("mine"),
-        generation: 1n,
+    for (
+      const [answer, outcome] of [
+        ["result the server does not disclose", {
+          kind: "undisclosed",
+          generation: 1n,
+        }],
+        ["answer the client does not know (T-CONN-19)", { kind: "unknown" }],
+      ] as const
+    ) {
+      it("returns no text whose " + answer, async () => {
+        const f = send({ event: event("mine"), changes: [] });
+        f.answer({ ...outcome, clientEventId: id("mine") });
+        f.answer(committed("other"), refused("mine", { class: "policy" }));
+        expect(f.texts.restored).toBe(0);
+        await f.host.close();
       });
-      f.answer(committed("other"), refused("mine", { class: "policy" }));
-      expect(f.texts.restored).toBe(0);
-      await f.host.close();
-    });
+    }
 
     it("returns no text to a handler that only changes the page", async () => {
       // The reply also has the late refusal of another message.
@@ -1244,6 +1269,27 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("keeps the text that the server did not keep", () => {
+      const f = answers();
+      const field = f.root.elements("cf-input")[0]!;
+      const document = { activeElement: field };
+      Object.assign(field, { getRootNode: () => document });
+      f.type("Milk", typed("Milk"));
+      f.answer("none", {
+        ...committed("Milk"),
+        notKept: { fields: ["note"], others: false },
+      });
+      expect(f.typed()).toBe("Milk");
+      f.deliver("theirs");
+      f.submit({ event: event("next"), changes: [] });
+      expect(f.typed()).toBe("Milk");
+      f.type("Mint", typed("Mint"));
+      f.answer("Mint", committed("Mint"));
+      f.answer("theirs");
+      expect(f.typed()).toBe("theirs");
+      expect(f.errors).toEqual([]);
+    });
+
     it("keeps the text when the server refuses or changes earlier letters", () => {
       const f = answers();
       for (const value of ["Milk", "Mik", "Mi", "Mint"]) {
@@ -1448,7 +1494,9 @@ describe("host", () => {
         reason: "refused",
       });
       f.scheduler.paint();
-      await expect(settled).rejects.toThrow("Row subscription refused");
+      await expect(settled).rejects.toThrow(
+        "This page does not exist, or you cannot open it.",
+      );
       await f.host.close();
     });
 
@@ -1811,6 +1859,31 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("starts the worker tick when the page and each group of parts arrive", async () => {
+      const f = fixture(undefined, { paired: true });
+      f.open();
+      f.stage([mountScreen, setHole(1, 0, "page")]);
+      f.transport.receive(first(f.transport.subscriptions()[0]!));
+      expect(f.text()).toBe("page");
+      f.open(2, "other", true);
+      f.open(3, "third", true);
+      const [, left, right] = f.transport.subscriptions();
+      f.transport.receive(first(left!, 2n));
+      expect(f.entries).toEqual(["deliver", "tick", "deliver"]);
+      f.transport.receive(first(right!, 3n));
+      expect(f.entries).toEqual([
+        "deliver",
+        "tick",
+        "deliver",
+        "deliver",
+        "tick",
+      ]);
+      f.scheduler.paint();
+      expect(f.entries).toHaveLength(5);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("collects a burst into one worker tick and holds later changes for the next frame", async () => {
       const f = fixture(undefined, { paired: true });
       f.show();
@@ -2139,6 +2212,35 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
+    it("restates the last recovered values after a pending view request", () => {
+      const f = fixture(undefined, { awaitingOutcome: () => true });
+      f.show();
+      f.submit({ event: event("one"), changes: [] });
+      f.submit({ event: event("two"), changes: [] });
+      const answer = (name: string, seq: bigint, value: number) => {
+        f.resumed.set(1, Uint8Array.of(value));
+        const delta = {
+          subId: 1,
+          positions: { space: seq + 9n },
+          delta: empty,
+        };
+        f.transport.receive(frame(seq, [committed(name)], [delta]));
+      };
+      answer("one", 2n, 1);
+      answer("two", 3n, 2);
+      const before = f.transport.subscriptions();
+      expect(before.length).toBe(2);
+      expect(before[1]!.sessionValues).toEqual(Uint8Array.of(1));
+      f.transport.receive(first(before[1]!, 4n));
+      const after = f.transport.subscriptions();
+      expect(after.length).toBe(3);
+      expect(after[2]!.sessionValues).toEqual(Uint8Array.of(2));
+      expect(after[2]!.provenance).toEqual(new Uint8Array(16).fill(1));
+      f.transport.receive(first(after[2]!, 5n));
+      expect(f.transport.subscriptions().length).toBe(3);
+      expect(f.errors).toEqual([]);
+    });
+
     it("brings the values of the tab when an ended view subscribes again", () => {
       const f = fixture();
       f.show();
@@ -2340,6 +2442,22 @@ describe("host", () => {
       expect(f.modes.at(-1)).toBe("live");
       f.transport.receive({ ...frame(4n, [], [delta]), identifiers });
       expect(f.modes.at(-1)).toBe("mountReuse");
+    });
+
+    it("resolves mounts for a page whose relay signed the session", () => {
+      for (const mountReuse of [undefined, true]) {
+        const f = fixture(undefined, { mountReuse });
+        f.show();
+        f.transport.receive({
+          ...frame(2n, [], [{
+            subId: 1,
+            positions: { space: 10n, user: 1n },
+            delta: empty,
+          }]),
+          identifiers: new Uint8Array([1, 0, 0, 0, 1, 0, 0, 0]),
+        });
+        expect(f.modes.at(-1)).toBe(mountReuse ? "mountReuse" : "live");
+      }
     });
 
     it("delivers an unsolicited First without a mount reuse tag", () => {
@@ -2572,6 +2690,43 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([pending, pending]);
     });
 
+    it("distinguishes a recovered receipt from a live answer in the same frame", () => {
+      const f = fixture();
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      f.submit({ event: event("A"), changes: [] });
+      f.submit({ event: event("B"), changes: [] }, 2);
+      f.transport.receive(frame(4n));
+      const [, , recoverA, recoverB] = f.transport.subscriptions();
+      f.transport.receive(first(recoverA!, 5n));
+      const outcomes = [committed("A"), committed("B")];
+      const updates = [1, 2].map((subId) => ({
+        subId,
+        positions: { space: 11n },
+        delta: empty,
+      }));
+      f.transport.receive(frame(6n, outcomes, updates));
+      f.transport.receive(first(recoverB!, 7n));
+      expect(f.errors).toEqual([]);
+      expect(f.deliveries.at(-1)).toEqual(frame(6n, outcomes, [updates[0]!]));
+      expect(f.recovered).toEqual([[false, true]]);
+      const message = encodeMessage(f.deliveries.at(-1)!);
+      const fragment = browserCoreCodec.encodeDelivery(
+        message,
+        9n,
+        "answer",
+        f.recovered[0],
+      );
+      const envelope = new FrameReader(fragment);
+      expect(envelope.u8()).toBe(0x65);
+      const body = new FrameReader(envelope.blob(), "payload");
+      envelope.end();
+      expect(body.u64()).toBe(9n);
+      expect(body.list(() => body.u8())).toEqual([0, 1]);
+      expect(body.rest()).toEqual(message.subarray(18));
+    });
+
     it("drops only the deltas superseded by a live `First` during sibling recovery", () => {
       const f = fixture(undefined, { maxQueuedDeliveryBytes: 1024 });
       f.show();
@@ -2615,6 +2770,7 @@ describe("host", () => {
         frame(6n, [receipt]),
         newer,
       ]);
+      expect(f.modes.slice(-2)).toEqual(["answer", "replay"]);
     });
 
     it("replays events when the final recovering subscription is unmounted", () => {
@@ -2934,6 +3090,31 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
+    for (const cause of ["sequence gap", "position reset"] as const) {
+      it(`sends an event with an unknown answer again only in the next session, and not after a ${cause} (T-CONN-19)`, async () => {
+        const f = fixture();
+        f.show();
+        const [unclear, later] = [event("unclear"), event("later")];
+        f.submit({ event: unclear, changes: [] });
+        f.submit({ event: later, changes: [] });
+        const { clientEventId } = unclear;
+        f.transport.receive(frame(2n, [{ kind: "unknown", clientEventId }]));
+        if (cause === "sequence gap") f.transport.receive(frame(4n));
+        else {
+          f.transport.listener!.connected(false);
+          f.transport.listener!.connected(true, "positionReset");
+        }
+        f.transport.receive(first(f.transport.subscriptions().at(-1)!, 5n));
+        expect(f.transport.events()).toEqual([unclear, later, later]);
+
+        f.transport.setConnected(false);
+        f.transport.setConnected(true);
+        f.transport.receive(first(f.transport.subscriptions().at(-1)!));
+        expect(f.transport.events().slice(3)).toEqual([unclear, later]);
+        await f.host.close();
+      });
+    }
+
     it("correlates subscribe catch-up deltas on reconnect and gap recovery", () => {
       const f = fixture();
       f.show();
@@ -3015,6 +3196,161 @@ describe("host", () => {
       expect(f.transport.events().slice(4)).toEqual([event("d")]);
     });
 
+    it("names a press that waits for the stored row of its item", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({
+        event: event("plant"),
+        changes: item("provisional", 2, "Tulip"),
+      });
+      expect(f.host.unentered).toEqual([]);
+      f.pressItem(2, { subId: 1, event: event("choose"), changes: [] });
+      f.submit({ event: event("water"), changes: [] });
+      const waiting = f.host.unentered;
+      expect(waiting.map(({ event }) => event.subId)).toEqual([1, 1]);
+      expect(waiting[0]?.view.instance).toBe(event("choose").instance);
+      await f.host.close();
+      expect(f.host.unentered).toEqual(waiting);
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual([id("plant")]);
+    });
+
+    it("names no press after its event was made", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({
+        event: event("plant"),
+        changes: item("provisional", 2, "Tulip"),
+      });
+      f.pressItem(2, { subId: 1, event: event("choose"), changes: [] });
+      f.transport.receive(frame(2n, [committed("plant")]));
+      expect(f.host.unentered).toEqual([]);
+      await f.host.close();
+      expect(f.host.unentered).toEqual([]);
+    });
+
+    it("waits for the stored row of a predicted item before entering its press", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({
+        event: event("plant"),
+        changes: item("provisional", 2, "Tulip"),
+      });
+      const flower = f.root.elements("li")[0];
+      const stored = Uint8Array.fromHex(newHash);
+      f.pressItem(2, {
+        subId: 1,
+        event: event("choose", [], "space", stored),
+        changes: [setHole(2, 0, "Chosen")],
+      });
+      f.submit({ event: event("water"), changes: [] });
+      expect(f.submissions).toEqual(["commit"]);
+      f.stage([{
+        kind: "Rekey",
+        list: rootList,
+        from: "provisional",
+        to: newHash,
+      }]);
+      f.entries.length = 0;
+      f.transport.receive(frame(2n, [committed("plant")]));
+      expect(f.entries).toEqual(["deliver", "tick", "submit", "submit"]);
+      expect(f.root.elements("li")[0]).toBe(flower);
+      expect(flower?.textContent).toBe("Chosen");
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual(["plant", "choose", "water"].map(id));
+      expect(f.transport.events()[1]?.owningRow).toEqual(stored);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("keeps a press on a confirmed item independent of a predicted insertion", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({ changes: item("stored", 2, "Tulip") });
+      f.submit({ event: event("plant"), changes: item("pending", 3, "Rose") });
+      f.pressItem(2, { subId: 1, event: event("choose"), changes: [] });
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual(["plant", "choose"].map(id));
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("waits when a filter first shows a predicted row on a later tick", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({ event: event("create"), changes: [] });
+      f.stage(item("pending", 3, "Tulip"));
+      f.transport.receive(frame(2n));
+      f.scheduler.paint();
+      f.pressItem(3, { subId: 1, event: event("choose"), changes: [] });
+      expect(f.submissions).toHaveLength(1);
+      f.stage([{
+        kind: "Rekey",
+        list: rootList,
+        from: "pending",
+        to: "stored",
+      }]);
+      f.transport.receive(frame(3n, [committed("create")]));
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual(["create", "choose"].map(id));
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    for (const space of ["space", "other"]) {
+      const shares = space === "space";
+      it(
+        shares
+          ? "waits for a row that another view of the instance predicted"
+          : "does not wait for events of an instance in another space",
+        async () => {
+          const f = fixture(undefined, { requiresStoredOwner: true });
+          f.show();
+          f.open(2, space);
+          f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+          f.scheduler.paint();
+          f.submit({ event: event("create", [], space), changes: [] }, 2);
+          f.stage(item("flower", 3, "Tulip"));
+          f.transport.receive(frame(3n));
+          f.scheduler.paint();
+          f.pressItem(3, { subId: 1, event: event("choose"), changes: [] });
+          expect(f.submissions).toHaveLength(shares ? 1 : 2);
+          f.transport.receive(frame(4n, [committed("create")]));
+          expect(f.submissions).toHaveLength(2);
+          expect(f.errors).toEqual([]);
+          await f.host.close();
+        },
+      );
+    }
+
+    it("waits across a remount of the same predicted row", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({
+        event: event("create"),
+        changes: item("pending", 2, "Tulip"),
+      });
+      f.submit({
+        changes: [
+          { kind: "ListRemove", list: rootList, key: "pending" },
+          ...item("pending", 3, "Tulip"),
+        ],
+      });
+      f.pressItem(3, { subId: 1, event: event("choose"), changes: [] });
+      expect(f.submissions).toHaveLength(2);
+      f.stage([{
+        kind: "Rekey",
+        list: rootList,
+        from: "pending",
+        to: "stored",
+      }]);
+      f.transport.receive(frame(2n, [committed("create")]));
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual(["create", "choose"].map(id));
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("rekeys a committed prediction in one paint and retains its DOM node and dependent edit", () => {
       const f = fixture();
       f.show();
@@ -3024,7 +3360,8 @@ describe("host", () => {
         changes: item("provisional", 2, "new"),
       });
       const node = f.root.elements("li")[0];
-      f.submit({
+      f.pressItem(2, {
+        subId: 1,
         event: event("edit", ["create"], "space", cause),
         changes: [setHole(2, 0, "edited")],
       });
@@ -3317,6 +3654,29 @@ describe("host", () => {
       expect(f.loading).toEqual([[1, true], [1, false], [1, true], [1, false]]);
     });
 
+    it("keeps the confirmed window without reporting a failed action", () => {
+      const refusals: unknown[][] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (...refusal) => refusals.push(refusal),
+      });
+      f.show();
+      f.host.window(1, { cursor: Uint8Array.of(7), count: 5 });
+      const request = f.transport.sent.at(-1)!;
+      if (request.kind !== "window") throw new Error("Expected a window");
+      f.transport.receive({
+        kind: "refusal",
+        seq: 2n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "refused",
+        code: "not-found",
+      });
+      f.scheduler.paint();
+      expect(f.text()).toBe("confirmed");
+      expect(f.notices).toEqual([]);
+      expect(refusals).toEqual([[1, "window", undefined, "not-found"]]);
+    });
+
     it("gives the embedder the limit that a refused view reached", () => {
       const refusals: unknown[][] = [];
       const f = fixture(undefined, {
@@ -3338,7 +3698,138 @@ describe("host", () => {
       } as const;
       f.transport.receive(refusal);
       f.scheduler.paint();
-      expect(refusals).toEqual([[1, "subscribe", refusal.bound]]);
+      expect(refusals).toEqual([[1, "subscribe", refusal.bound, "budget"]]);
+    });
+
+    it("draws a view refused at a limit again when the server asks for it", () => {
+      const refusals: unknown[][] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (...refusal) => refusals.push(refusal),
+      });
+      f.show();
+      const values = Uint8Array.of(1, 2, 3);
+      f.resumed.set(1, values);
+      const busy = {
+        kind: "refusal",
+        subId: 1,
+        reason: "busy",
+        retryAfterMs: 1_000,
+      } as const;
+      const opened = f.transport.subscriptions()[0]!.requestId;
+      f.transport.receive({ ...busy, seq: 2n, requestId: opened });
+      f.scheduler.paint();
+      expect(f.text()).toBe("confirmed");
+      f.scheduler.advance(1_000);
+      const refused = f.transport.subscriptions()[1]!;
+      f.stage([{ kind: "Unmount", instance: 1 }]);
+      f.transport.receive({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: refused.requestId,
+        reason: "refused",
+        code: "budget",
+        bound: { limit: "fuel", value: 16_777_216n },
+      });
+      f.scheduler.paint();
+      f.resumed.clear();
+      expect(refusals).toHaveLength(1);
+      expect(f.root.childNodes).toHaveLength(0);
+
+      // Only a message for the refused request asks for the view again.
+      f.transport.receive({ ...busy, seq: 4n, requestId: opened });
+      f.scheduler.advance(1_000);
+      expect(f.transport.subscriptions()).toHaveLength(2);
+      f.transport.receive({ ...busy, seq: 5n, requestId: refused.requestId });
+      f.scheduler.advance(999);
+      expect(f.transport.subscriptions()).toHaveLength(2);
+      f.scheduler.advance(1);
+      const again = f.transport.subscriptions()[2]!;
+      expect(again.positions).toBeUndefined();
+      expect(again.sessionValues).toEqual(values);
+      expect(again.provenance).toEqual(new Uint8Array(16).fill(1));
+      f.stage([mountScreen, setHole(1, 0, "smaller")]);
+      f.transport.receive(first(again, 6n));
+      f.scheduler.paint();
+      expect(f.text()).toBe("smaller");
+      f.transport.receive({ ...busy, seq: 7n, requestId: again.requestId });
+      f.scheduler.advance(1_000);
+      expect(f.transport.subscriptions()[3]!.sessionValues).toBeUndefined();
+      expect(refusals).toHaveLength(1);
+    });
+
+    it("keeps a part subscribed when its replacement reaches a limit", () => {
+      const refusals: number[] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (id) => refusals.push(id),
+      });
+      f.show(true);
+      const busy = (seq: bigint, requestId: number) => {
+        f.transport.receive({
+          kind: "refusal",
+          seq,
+          subId: 1,
+          requestId,
+          reason: "busy",
+          retryAfterMs: 10,
+        });
+        f.scheduler.advance(10);
+      };
+      busy(2n, f.transport.subscriptions()[0]!.requestId);
+      const replacement = f.transport.subscriptions()[1]!;
+      f.transport.receive({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: replacement.requestId,
+        reason: "refused",
+        code: "budget",
+        bound: { limit: "fuel", value: 16_777_216n },
+      });
+      f.scheduler.paint();
+      expect(f.root.childNodes).toHaveLength(0);
+      expect(f.targets).toEqual([{ kind: "subscription", subId: 1 }]);
+      expect(f.transport.sent.some((m) => m.kind === "unsubscribe")).toBe(
+        false,
+      );
+      busy(4n, replacement.requestId);
+      const again = f.transport.subscriptions()[2]!;
+      expect(again.positions).toBeUndefined();
+      f.stage([mountScreen, setHole(1, 0, "smaller")]);
+      f.transport.receive(first(again, 5n));
+      f.scheduler.paint();
+      expect(f.text()).toBe("smaller");
+      expect(refusals).toEqual([]);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("asks for no refused view that the embedder unmounted", () => {
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (subId) => f.host.unmount(subId),
+      });
+      f.open();
+      const request = f.transport.subscriptions()[0]!;
+      const reply = {
+        kind: "refusal",
+        subId: 1,
+        requestId: request.requestId,
+      } as const;
+      f.transport.receive({
+        ...reply,
+        seq: 1n,
+        reason: "refused",
+        code: "budget",
+        bound: { limit: "fuel", value: 16_777_216n },
+      });
+      f.transport.receive({
+        ...reply,
+        seq: 2n,
+        reason: "busy",
+        retryAfterMs: 1_000,
+      });
+      f.scheduler.advance(1_000);
+      expect(f.transport.subscriptions()).toHaveLength(1);
+      expect(f.transport.sent.at(-1)!.kind).toBe("unsubscribe");
     });
 
     it("opens a view whose window was busy again as soon as it reconnects", () => {
@@ -3612,6 +4103,98 @@ describe("host", () => {
       } finally {
         worker.close();
       }
+    });
+
+    it("waits until the gestures made behind a busy core are events", async () => {
+      const f = fixture();
+      f.show();
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      const delivery = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => delivery.promise);
+      f.transport.receive(frame(2n));
+      f.submit({ event: event("a"), changes: [] });
+      const entered = f.host.gesturesEntered();
+      f.submit({ event: event("b"), changes: [] });
+      expect(f.transport.events()).toEqual([]);
+      delivery.resolve(success());
+      await entered;
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual([id("a"), id("b")]);
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      await f.host.close();
+    });
+
+    it("does not wait for work of the core that no gesture made", async () => {
+      const f = fixture();
+      f.show();
+      const delivery = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => delivery.promise);
+      f.transport.receive(frame(2n));
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      expect(f.host.unentered).toEqual([]);
+      delivery.resolve(success());
+      await f.host.close();
+    });
+
+    it("names a gesture and does not wait for it while the core loads", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      const loaded = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => loaded.promise);
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+      f.submit({ event: event("a"), changes: [] });
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      expect(f.host.unentered).toHaveLength(1);
+      expect(f.transport.events()).toEqual([]);
+      const closed = f.host.close();
+      expect(f.host.unentered).toHaveLength(1);
+      loaded.resolve(success());
+      await closed;
+    });
+
+    it("waits for the gesture that the core is turning into an event", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("a"), changes: [] });
+      expect(f.submissions).toHaveLength(1);
+      const entered = f.host.gesturesEntered();
+      // The core can take as long as it needs.
+      f.scheduler.advance(60_000);
+      expect(f.transport.events()).toEqual([]);
+      expect(f.host.unentered).toHaveLength(1);
+      f.committedReply.resolve();
+      await entered;
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual([id("a")]);
+      expect(f.host.unentered).toEqual([]);
+      await f.host.close();
+    });
+
+    it("stops waiting for a gesture when it closes", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("a"), changes: [] });
+      const entered = f.host.gesturesEntered();
+      expect(entered).toBeInstanceOf(Promise);
+      const closed = f.host.close();
+      await entered;
+      expect(f.transport.events()).toEqual([]);
+      await closed;
+    });
+
+    it("stops waiting for a gesture when the core fails", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("a"), changes: [] });
+      const entered = f.host.gesturesEntered();
+      expect(entered).toBeInstanceOf(Promise);
+      const failure = new Error("Browser core worker failed");
+      f.committedReply.reject(failure);
+      await entered;
+      expect(f.errors).toEqual([failure]);
+      expect(f.transport.events()).toEqual([]);
+      expect(f.host.unentered).toHaveLength(1);
+      await f.host.close();
     });
 
     it("unsubscribes a caller-owned core after its in-flight delivery settles", async () => {
@@ -4400,6 +4983,7 @@ describe("host", () => {
         subId: 1,
         requestId: request.requestId,
         reason: "refused",
+        code: "not-found",
       });
       transport.receive({
         ...delta,
@@ -4413,6 +4997,7 @@ describe("host", () => {
       });
       scheduler.paint();
       expect(counts()).toEqual(["2", "1"]);
+      expect(notices).toEqual([]);
       host.submit({
         instance: 999,
         subId: 1,
@@ -4431,10 +5016,15 @@ describe("host", () => {
           clientEventId: event.clientEventId,
           kind: "refused",
           generation: 1n,
-          reason: { class: "policy" },
+          reason: { class: "session", case: "ended" },
         }]),
       );
       scheduler.paint();
+      expect(notices.at(-1)).toEqual({
+        kind: "Refused",
+        event: event.clientEventId,
+        reason: { class: "session", case: "ended" },
+      });
       expect(counts()).toEqual(["2", "1"]);
       expect(errors).toEqual([]);
       await host.close();

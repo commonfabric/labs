@@ -331,6 +331,21 @@ fn first(
     write.finish_message()
 }
 
+/// The packed changes of one event, including evidence kept only on the server.
+pub fn session_result_bytes(
+    result: &commonfabric_core_exec::client::SessionResult,
+) -> Option<usize> {
+    let mut edits = Writer::payload();
+    super::views::write_session(&mut edits, result, &Label::clone).ok()?;
+    if let Some(lists) = &result.changes.lists {
+        super::views::withheld_labels(&mut edits, lists).ok()?;
+    }
+    for (_, label) in &result.changes.kept {
+        binary(&mut edits, label).ok()?;
+    }
+    Some(edits.finish().len())
+}
+
 /// Encodes one sequenced release frame in the row-client protocol.
 pub fn encode_frame(
     delivery: &commonfabric_core_exec::client::release::CheckedFrame,
@@ -456,7 +471,9 @@ fn frame(
         positions(&mut write, delta.space_position, delta.user_position)?;
         let mut edits = Writer::payload();
         let projection = views.get(&delta.subscription);
-        let entries = delta.edits.len() + delta.session.len() + usize::from(projection.is_some());
+        let session = delta.session.iter().map(super::views::session_edits);
+        let entries =
+            delta.edits.len() + session.sum::<usize>() + usize::from(projection.is_some());
         if entries != 0 || delta.window.is_some() {
             count(&mut edits, entries)?;
         }
@@ -465,7 +482,6 @@ fn frame(
             super::views::write(&mut edits, projected, expose)?;
         }
         for result in &delta.session {
-            edits.byte(4)?;
             super::views::write_session(&mut edits, result, expose)?;
         }
         for edit in &delta.edits {
@@ -504,13 +520,11 @@ fn frame(
             return Err(Error::Arguments);
         }
         identifier(&mut write, &event.id)?;
-        use super::outcome::{
-            self, Disposition, Minted, Positions, Reason, ReasonClass, Response, Shown,
-        };
+        use super::outcome::{self, Disposition, Minted, Positions, Response, Shown};
         let response = if event.outcome == Outcome::Busy {
             Response::Busy { retry_after_ms: 0 }
         } else {
-            let disposition = match event.outcome {
+            let disposition = match &event.outcome {
                 Outcome::Committed => Disposition::Committed {
                     positions: Positions::default(),
                     result: Shown::Value(Value::Unit),
@@ -525,8 +539,8 @@ fn frame(
                         })
                         .collect(),
                 },
-                Outcome::Refused => Disposition::Refused {
-                    reason: Reason::new(ReasonClass::Policy),
+                Outcome::Refused(reason) => Disposition::Refused {
+                    reason: reason.clone(),
                 },
                 Outcome::Fault => Disposition::Fault,
                 Outcome::PlanChanged => Disposition::PlanChanged,
@@ -534,6 +548,7 @@ fn frame(
                 Outcome::Busy => unreachable!(),
             };
             Response::Settled(outcome::Outcome {
+                not_kept: vec![],
                 observation: None,
                 event: Some(event.id.clone()),
                 request: None,
@@ -788,13 +803,17 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_carries_the_session_values_of_an_event_among_the_edits() {
-        use commonfabric_core_exec::client::SessionResult;
-        use commonfabric_core_ir::plan::PlanHash;
+    fn a_frame_carries_what_an_event_left_in_its_tab_among_the_edits() {
+        use commonfabric_core_exec::client::{SessionResult, TabChanges};
+        use commonfabric_core_ir::plan::{PlanHash, RelationId};
         let result = SessionResult {
             event: vec![7; 24],
             plan: PlanHash([5; 32]),
-            values: vec![],
+            changes: TabChanges {
+                fields: Some(vec![]),
+                lists: Some(vec![(RelationId(4), Default::default())]),
+                ..Default::default()
+            },
         };
         let message = Frame {
             sequence: 1,
@@ -813,11 +832,22 @@ mod tests {
         };
         let bytes = frame(&message, &[], &Default::default(), &Clone::clone).unwrap();
         let mut edits = Writer::payload();
-        edits.u32(1).unwrap();
-        edits.byte(4).unwrap();
+        edits.u32(2).unwrap();
         super::super::views::write_session(&mut edits, &result, &Clone::clone).unwrap();
         let edits = edits.finish();
         assert!(bytes.windows(edits.len()).any(|part| part == edits));
+
+        // The browser joins the two edits before looking up the subscription.
+        // A new core lacks that subscription. A duplicate result fails earlier.
+        let mut core = crate::Core::default();
+        assert!(matches!(core.deliver_message(&bytes), Err(Error::Handle)));
+        let mut duplicate = message;
+        duplicate.deltas[0].session.push(result);
+        let bytes = frame(&duplicate, &[], &Default::default(), &Clone::clone).unwrap();
+        assert!(matches!(
+            core.deliver_message(&bytes),
+            Err(Error::Arguments)
+        ));
     }
 
     #[test]
@@ -865,5 +895,68 @@ mod tests {
             ]
         );
         assert_eq!(core.deliver(&bytes)[5], 1);
+    }
+
+    #[test]
+    fn an_answer_frame_requires_one_recovery_flag_per_outcome() {
+        use super::super::outcome::Response;
+
+        let answer = |tag, flags: &[u8]| {
+            let mut write = Writer::message(tag);
+            write.u64(1).unwrap();
+            blob_out(&mut write, flags).unwrap();
+            tables(&mut write, &[], &[], &[], &Label::clone).unwrap();
+            count(&mut write, 0).unwrap();
+            count(&mut write, 2).unwrap();
+            let busy = Response::Busy { retry_after_ms: 0 }.encode().unwrap();
+            for event in [1, 2] {
+                identifier(&mut write, &[event]).unwrap();
+                blob_out(&mut write, &busy).unwrap();
+            }
+            write.finish_message().unwrap()
+        };
+        for tag in [0x65, 0x75] {
+            let mut core = crate::Core::default();
+            for flags in [&[1][..], &[1, 0, 1], &[1, 2]] {
+                assert_eq!(core.deliver(&answer(tag, flags))[5], 1);
+            }
+            // Invalid frames leave the ordinal for the mixed answer.
+            assert_eq!(
+                core.deliver(&answer(tag, &[1, 0])),
+                b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0"
+            );
+        }
+    }
+
+    #[test]
+    fn t_conn_19_a_frame_with_an_unknown_kind_of_outcome_is_applied() {
+        let settle = |outcome| {
+            let message = Frame {
+                sequence: 1,
+                plans: vec![],
+                deltas: vec![],
+                settlements: vec![Settlement {
+                    id: vec![0xaa],
+                    outcome,
+                    allocations: vec![],
+                }],
+            };
+            frame(&message, &[], &Default::default(), &Label::clone).unwrap()
+        };
+        let deliver = |kind: u8| {
+            use super::super::outcome::Response;
+            let mut bytes = settle(Outcome::Busy);
+            let known = Response::Busy { retry_after_ms: 0 }.encode().unwrap();
+            let sized = [&(known.len() as u32).to_le_bytes(), &known[..]].concat();
+            let at = bytes.windows(sized.len()).position(|part| part == sized);
+            bytes[at.unwrap() + 4] = kind;
+            crate::Core::default().deliver(&bytes)
+        };
+        let applied = crate::Core::default().deliver(&settle(Outcome::Undisclosed));
+        for unknown in [7, 200, 255] {
+            assert_eq!(deliver(unknown), applied);
+        }
+        // A kind that this build knows has to be whole.
+        assert_ne!(deliver(0), applied);
     }
 }

@@ -10,15 +10,10 @@ use super::{
     PrincipalId, Redeemed, Redemption, Result, Role, SpaceId, State, Store, matches_digest,
 };
 
-/// Installs the invitation and redemption tables in the space schema.
-pub(crate) fn prepare(db: &Database) -> Result<()> {
-    db.batch(
-        "CREATE TABLE IF NOT EXISTS invitation_log(
-            position INTEGER PRIMARY KEY, event BLOB NOT NULL);
-         CREATE TABLE IF NOT EXISTS invitations(
+const INVITATIONS: &str = "CREATE TABLE IF NOT EXISTS invitations(
             id BLOB PRIMARY KEY CHECK(length(id)=16),
             space BLOB NOT NULL CHECK(length(space)=32),
-            role INTEGER NOT NULL CHECK(role IN (1,2)),
+            role INTEGER NOT NULL CHECK(role IN (1,2,3)),
             addressee BLOB, secret_digest BLOB,
             max_uses INTEGER NOT NULL CHECK(max_uses BETWEEN 1 AND 4294967295),
             uses_spent INTEGER NOT NULL DEFAULT 0 CHECK(uses_spent BETWEEN 0 AND max_uses),
@@ -28,9 +23,29 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
             created_at_position INTEGER NOT NULL, withdrawn_at_position INTEGER,
             CHECK((addressee IS NOT NULL AND length(addressee)=32 AND max_uses=1 AND secret_digest IS NULL)
                OR (addressee IS NULL AND secret_digest IS NOT NULL AND length(secret_digest)=32))
-         ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS invitations_by_issuer ON invitations(issuer)
-            WHERE withdrawn_at_position IS NULL;
+         ) WITHOUT ROWID;";
+
+/// Installs the invitation and redemption tables in the space schema.
+pub(crate) fn prepare(db: &Database) -> Result<()> {
+    db.batch(INVITATIONS)?;
+    // The replacement keeps its issuer index across the atomic rename.
+    if db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='invitations'
+           AND name='wide_invitations_by_issuer'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        db.batch(
+            "CREATE INDEX IF NOT EXISTS invitations_by_issuer ON invitations(issuer)
+            WHERE withdrawn_at_position IS NULL;",
+        )?;
+    }
+    db.batch(
+        "CREATE TABLE IF NOT EXISTS invitation_log(
+            position INTEGER PRIMARY KEY, event BLOB NOT NULL);
          CREATE TABLE IF NOT EXISTS redemptions(
             invitation_id BLOB NOT NULL, principal BLOB NOT NULL,
             position INTEGER NOT NULL UNIQUE, redeemed_at_ms INTEGER NOT NULL,
@@ -50,6 +65,58 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
             "ALTER TABLE invitations ADD COLUMN space_name TEXT;
                   ALTER TABLE invitations ADD COLUMN inviter_name TEXT;",
         )?;
+    }
+    Ok(())
+}
+
+/// Keeps the old table live until the complete replacement is durable.
+/// Another writer could have spent or withdrawn a link since a crash, so
+/// rebuild the copy from the live table on each attempt.
+pub(crate) fn widen_roles(store: &mut Store) -> Result<()> {
+    if !store
+        .db()
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE name='invitations' AND sql LIKE '%role IN (1,2)%'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        if exists(&store.db(), "wide_invitations")? {
+            while store.migration_batch(
+                "DELETE FROM wide_invitations WHERE id IN
+                      (SELECT id FROM wide_invitations LIMIT 512)",
+            )? != 0
+            {}
+        }
+        store.migration_batch(&INVITATIONS.replace("invitations", "wide_invitations"))?;
+        store.migration_batch(
+            "CREATE INDEX IF NOT EXISTS wide_invitations_by_issuer
+               ON wide_invitations(issuer) WHERE withdrawn_at_position IS NULL",
+        )?;
+        // Older spaces added the names after the position columns.
+        while store.migration_batch(
+            "INSERT INTO wide_invitations
+             SELECT id,space,role,addressee,secret_digest,max_uses,uses_spent,
+                    expires_at_ms,note,space_name,inviter_name,issuer,
+                    created_at_position,withdrawn_at_position
+             FROM invitations WHERE id > coalesce((SELECT max(id) FROM wide_invitations), X'')
+             ORDER BY id LIMIT 512",
+        )? != 0
+        {}
+        store.migration_batch(
+            "ALTER TABLE invitations RENAME TO narrow_invitations;
+               ALTER TABLE wide_invitations RENAME TO invitations;",
+        )?;
+    }
+    // Secure deletion writes every old page, too.
+    if exists(&store.db(), "narrow_invitations")? {
+        while store.migration_batch(
+            "DELETE FROM narrow_invitations WHERE id IN
+                   (SELECT id FROM narrow_invitations LIMIT 512)",
+        )? != 0
+        {}
+        store.migration_batch("DROP TABLE narrow_invitations")?;
     }
     Ok(())
 }
@@ -336,4 +403,32 @@ impl Event {
         }
         Ok(())
     }
+}
+
+#[test]
+fn a_parked_snapshot_decodes_both_roles_in_a_two_role_table() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    Store::open(&path)?.park()?;
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch("DROP TABLE invitations")?;
+    db.execute_batch(&INVITATIONS.replace("(1,2,3)", "(1,2)"))?;
+    for role in [Role::Reader, Role::Writer] {
+        db.execute(
+            "INSERT INTO invitations
+             (id,space,role,addressee,max_uses,expires_at_ms,note,space_name,issuer,created_at_position)
+             VALUES(?,zeroblob(32),?,zeroblob(32),1,101,'Join us','Garden',zeroblob(32),1)",
+            params![[role as u8; 16], role as u8],
+        )?;
+    }
+    drop(db);
+
+    let parked = crate::binding::ParkedRead::open(&path)?;
+    let snapshot = parked.snapshot();
+    for role in [Role::Reader, Role::Writer] {
+        let invitation = Invitation::load(&snapshot.db().read_only(), [role as u8; 16])?;
+        assert_eq!(invitation.role, role);
+        assert_eq!(invitation.space_name.as_deref(), Some("Garden"));
+    }
+    Ok(())
 }

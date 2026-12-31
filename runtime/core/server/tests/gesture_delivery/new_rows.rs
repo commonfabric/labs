@@ -75,6 +75,49 @@ async fn press_twice(scope: &str, add: &str, list: List) -> (Harness, Delivery) 
     (app, answer)
 }
 
+#[tokio::test]
+async fn the_directory_resolves_a_new_row_only_for_the_tab_that_added_it() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let plan = compile(&lines("PerSpace", &format!(r#"put("mine"); {CHOOSE}"#)));
+    let signers = [1, 1];
+    let dir = Harness::seed(&plan, &signers);
+    let count = Arc::new(AtomicUsize::new(0));
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        force_directory: Some(count.clone()),
+        ..Default::default()
+    };
+    let mut app = Harness::start_with_policy(dir, plan, &signers, Some(policy)).await;
+    let added = app.submit(0, click("Add"));
+    let pressed = app.submit(0, click("Strike"));
+    let dependencies = pressed.event.as_ref().unwrap().dependencies.clone();
+    assert_eq!(
+        dependencies,
+        [added.event.as_ref().unwrap().client_event_id.clone()]
+    );
+    assert!(matches!(
+        app.settle(added).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    let answer = app.settle(pressed).await;
+    assert!(
+        matches!(answer.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        answer.outcome
+    );
+    assert_eq!(texts(app.view(0), "p"), ["mine:struck"]);
+    let mut other = app.submit(1, click("Close"));
+    other.event.as_mut().unwrap().dependencies = dependencies;
+    let result = app.settle(other).await;
+    assert!(
+        matches!(result.outcome, Some(Outcome::Rejected { reason } | Outcome::Refused { reason }) if reason.class() == ReasonClass::Dependency)
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    app.shutdown().await;
+}
+
 /// The person is told that the press did not count, and it changed no row.
 fn refused(app: &Harness, answer: &Delivery, class: ReasonClass, name: &str) {
     let Some(Outcome::Refused { reason }) = &answer.outcome else {
@@ -368,9 +411,8 @@ async fn a_tab_holds_no_new_row_after_two_different_runs() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A list of the tab can hold a new row too. The server returns no values of a
-/// press that adds to such a list, so the tab has what its own run added. That
-/// must not become an entry for another row.
+/// A tab that knows only its own choice never transfers it to another row.
+/// A tab that receives the committed list has the server's choice (CLIENT-143).
 #[tokio::test]
 async fn an_entry_of_a_tabs_list_names_no_row_that_the_tab_did_not_choose() {
     let add = r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({ text });
@@ -392,20 +434,27 @@ async fn an_entry_of_a_tabs_list_names_no_row_that_the_tab_did_not_choose() {
         assert_eq!(source.matches(part).count(), 1);
         source = source.replace(part, with_list);
     }
-    for (list, lines) in [
-        (List::Kept, ["other marked", "mine"].as_slice()),
-        (List::Closed, &["mine"]),
-    ] {
-        let mut app = Harness::install(compile(&source), &[1, 2]).await;
-        let added = app.submit(1, click("Add"));
-        if list == List::Closed {
-            app.fire(0, click("Close")).await;
+    for older in [true, false] {
+        let closed: &[&str] = if older { &["mine"] } else { &["mine marked"] };
+        for (list, lines) in [
+            (List::Kept, ["other marked", "mine"].as_slice()),
+            (List::Closed, closed),
+        ] {
+            let mut app = Harness::install(compile(&source), &[1, 2]).await;
+            if older {
+                app.reopen_older().await;
+            }
+            let added = app.submit(1, click("Add"));
+            if list == List::Closed {
+                app.fire(0, click("Close")).await;
+            }
+            let answer = app.settle(added).await;
+            assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+            let strike = app.fire(1, click("Strike")).await;
+            assert!(matches!(strike.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(texts(app.view(0), "p"), lines, "{list:?} {older}");
+            app.shutdown().await;
         }
-        let answer = app.settle(added).await;
-        assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
-        app.fire(1, click("Strike")).await;
-        assert_eq!(texts(app.view(0), "p"), lines, "{list:?}");
-        app.shutdown().await;
     }
 }
 
@@ -954,5 +1003,114 @@ async fn a_missing_row_before_the_clock_read_still_sends_the_draft() {
         Some(Outcome::Committed { .. })
     ));
     assert_eq!(texts(app.view(0), "p"), ["markertyped"]);
+    app.shutdown().await;
+}
+
+const TASKS: &str = r#"
+import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+interface Line { title: string; done: boolean }
+interface State { lines: Default<Line[], []>; total: Default<number, 42> }
+const add = handler<void, State>((_, s) => {
+  s.lines.push({title:"milk", done:true});
+  s.lines.push({title:"rice", done:false});
+});
+const count = handler<void, State>((_, s) => {
+  s.total = 99;
+  s.total = s.lines.length;
+});
+const finish = handler<void, State>((_, s) => {
+  for (const line of s.lines.filter(l => l.title === "rice")) line.done = true;
+});
+const clear = handler<void, State>((_, s) => {
+  for (const line of s.lines.filter(l => l.done)) s.lines.remove(line);
+});
+export default pattern((s: PatternState<State>) => ({[UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={count(s)}>Count</button>
+  <button onClick={finish(s)}>Finish</button>
+  <button onClick={clear(s)}>Clear completed</button>
+  <b>{s.total}</b>
+  {s.lines.map(line => <p>{line.title}{line.done ? " done" : ""}</p>)}
+</main>}));"#;
+
+/// A second press sees the rows that the first press has left, before
+/// either answer. A seek sees the same complete list as a scan.
+#[tokio::test]
+async fn a_page_counts_and_edits_a_complete_list_before_the_answer() {
+    let mut app = Harness::install(compile(TASKS), &[1]).await;
+    let empty = app.submit(0, click("Count"));
+    assert_eq!(empty.predicted.one("b").text, "0");
+    app.settle(empty).await;
+    app.fire(0, click("Add")).await;
+    let clear = app.submit(0, click("Clear completed"));
+    assert_eq!(texts(&clear.predicted, "p"), ["rice"]);
+    let count = app.submit(0, click("Count"));
+    assert_eq!(count.predicted.one("b").text, "1");
+    app.settle(clear).await;
+    app.settle(count).await;
+    let finish = app.submit(0, click("Finish"));
+    assert_eq!(texts(&finish.predicted, "p"), ["rice done"]);
+    app.settle(finish).await;
+    app.reload(0).await;
+    assert_eq!(texts(app.view(0), "p"), ["rice done"]);
+    assert_eq!(app.view(0).one("b").text, "1");
+    app.shutdown().await;
+}
+
+/// The count must wait once a finished view replaces the rows. The write
+/// before the scan does not appear either.
+#[tokio::test]
+async fn a_page_stops_counting_when_the_list_outgrows_its_hold() {
+    let source = TASKS.replace(
+        r#"s.lines.push({title:"rice", done:false});"#,
+        r#"for (let i = 0; i < 50; i++) s.lines.push({title:"rice", done:false});"#,
+    );
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, click("Add")).await;
+    assert_eq!(texts(app.view(0), "p").len(), 51);
+    let count = app.submit(0, click("Count"));
+    assert!(count.event.is_some());
+    assert_eq!(count.predicted.one("b").text, "42");
+    app.settle(count).await;
+    assert_eq!(app.view(0).one("b").text, "51");
+    let finish = app.submit(0, click("Finish"));
+    assert_eq!(texts(&finish.predicted, "p")[1], "rice");
+    app.settle(finish).await;
+    assert_eq!(texts(app.view(0), "p")[1], "rice done");
+    app.shutdown().await;
+}
+
+/// A list can grow between the two executions. The server needs the draft
+/// from the press even though the page did not reach the read.
+#[tokio::test]
+async fn a_count_that_changes_before_the_commit_keeps_the_draft() {
+    let source = TASKS
+        .replace("type Default,", "type Default, type PerSession,")
+        .replace(
+            "interface State {",
+            "interface State { draft: PerSession<Default<number, 0>>;",
+        )
+        .replace(
+            "const count =",
+            "const typeDraft = handler<void, State>((_, s) => { s.draft = 7; }); const count =",
+        )
+        .replace(
+            "<main>",
+            "<main><button onClick={typeDraft(s)}>Type</button>",
+        )
+        .replace(
+            "s.total = s.lines.length;",
+            "if (s.lines.length > 0) s.total = s.draft;",
+        );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    app.fire(0, click("Type")).await;
+    let count = app.submit(0, click("Count"));
+    assert_eq!(count.predicted.one("b").text, "99");
+    app.fire(1, click("Add")).await;
+    assert!(matches!(
+        app.settle(count).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(app.view(0).one("b").text, "7");
     app.shutdown().await;
 }

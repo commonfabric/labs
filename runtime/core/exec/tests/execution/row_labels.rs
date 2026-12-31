@@ -217,7 +217,9 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         evaluator.repeated_calls = calls;
         let query = self.query();
         let mut counts = EvalCounters::default();
-        let output = evaluator.query(query, &[], &mut self.labels, fuel, &mut counts);
+        let output = evaluator
+            .as_view()
+            .query(query, &[], &mut self.labels, fuel, &mut counts);
         let rows = output.map(|output| {
             let rows = output.rows.into_iter();
             rows.map(|row| (row.id, row.record)).collect()

@@ -24,7 +24,7 @@ use harness_records::{
     IngestSource, Label, ModelView, ProviderEntry, ProviderSource, RunsIn, SessionId, Source,
     SourceRead, Span, ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
 };
-use registry::{Pin, Registry};
+use registry::{Invocation, Pin, Registry};
 use script::Scripts;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -230,6 +230,13 @@ fn labeled(mut outcome: ToolOutcome, labels: Vec<Option<Label>>) -> ToolOutcome 
     outcome
 }
 
+fn missing() -> ToolOutcome {
+    ToolOutcome::of(Disposition::Failed {
+        class: Class::not_found(),
+        correctable: true,
+    })
+}
+
 fn refused() -> ToolOutcome {
     ToolOutcome::of(Disposition::Refused {
         class: Class::authority(),
@@ -304,6 +311,9 @@ impl Skills {
             if let Some(acquired) = &acquired {
                 let (skills, unreadable) = acquired.skills();
                 for record in skills.values() {
+                    if record.invocation == Invocation::Explicit {
+                        continue;
+                    }
                     let summary = record.summary(acquired.guest.as_deref());
                     catalog["skills"].as_array_mut().unwrap().push(summary);
                     let digest = &record.files["SKILL.md"];
@@ -323,16 +333,27 @@ impl Skills {
             return refused();
         };
         // Only a registry's name for a skill holds a slash.
-        if call.tool.as_str() == "read_skill_resource"
-            && name.contains('/')
+        if name.contains('/')
             && let Some(acquired) = &acquired
-            && let Some(record) = acquired.skills().0.get(name)
         {
+            let (skills, unreadable) = acquired.skills();
+            let Some(record) = skills.get(name) else {
+                if unreadable {
+                    return ToolOutcome::of(Disposition::Failed {
+                        class: Class::fault(),
+                        correctable: false,
+                    });
+                }
+                return missing();
+            };
+            if call.tool.as_str() != "read_skill_resource" {
+                return refused();
+            }
+            if !record.invocation.accepts(name, &call.context.evidence) {
+                return missing();
+            }
             return match acquired.store.resource(record, path) {
-                Resource::Missing => ToolOutcome::of(Disposition::Failed {
-                    class: Class::not_found(),
-                    correctable: true,
-                }),
+                Resource::Missing => missing(),
                 Resource::Changed => ToolOutcome::of(Disposition::Refused {
                     class: Class::new("changed").unwrap(),
                 }),
@@ -348,8 +369,11 @@ impl Skills {
             };
         }
         let Some(skill) = registry.skills.get(name) else {
-            return refused();
+            return missing();
         };
+        if !skill.invocation.accepts(name, &call.context.evidence) {
+            return missing();
+        }
         let Some((bytes, changed)) = skill.resource(path) else {
             return refused();
         };

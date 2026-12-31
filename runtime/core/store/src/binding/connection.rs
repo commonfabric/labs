@@ -21,6 +21,17 @@ use rusqlite::{
 
 use super::{Result, probe};
 
+impl super::Snapshot<'_> {
+    /// Identifies a file-backed reader and its SQLite data version within
+    /// one open store. Pair this with the stable epoch to detect both
+    /// external commits and local transactions across read marks.
+    pub fn reader_version(&self) -> Option<(u64, i64)> {
+        let (_, _, reader) = self.combined?;
+        let (data, _) = self.db.label_version()?;
+        Some((reader, data))
+    }
+}
+
 /// Work independently observed on a binding connection since it was opened
 /// or its counters were taken.
 #[derive(Clone, Copy, Debug, Default)]
@@ -79,7 +90,7 @@ pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Database {
     reader_version: Cell<Option<(i64, u64)>>,
-    pub(crate) instance: Cell<Option<crate::instances::Instance>>,
+    pub(crate) instances: std::cell::RefCell<crate::instances::StoredInstances>,
     pub(super) saved_lock: std::cell::RefCell<Option<super::source::SavedLock>>,
     pub(super) declarations: std::cell::RefCell<Option<super::DeclarationCache>>,
     pub(crate) labels: std::cell::RefCell<crate::labels::LabelCache>,
@@ -180,7 +191,7 @@ impl Database {
         Ok(Self {
             changed_groups: Default::default(),
             reader_version: Default::default(),
-            instance: Default::default(),
+            instances: Default::default(),
             saved_lock: Default::default(),
             declarations: Default::default(),
             labels: Default::default(),
@@ -197,6 +208,11 @@ impl Database {
         })
     }
 
+    /// Whether the statement that is being prepared belongs to a [`ReadOnlyDb`].
+    pub(super) fn authorizing_read(&self) -> Arc<AtomicBool> {
+        self.authorizing_read.clone()
+    }
+
     /// Keeps only metadata from the same read-only connection at the
     /// same SQLite version. A shared memory pager can share its counters
     /// with the writer, so reuse there ends at the transaction boundary.
@@ -206,7 +222,7 @@ impl Database {
 
     pub(super) fn start_snapshot(&self, data: i64, epoch: u64) {
         self.reader_version.set(Some((data, epoch)));
-        self.instance.take();
+        self.instances.take();
     }
 
     /// A connection-local version that a label load can use again.

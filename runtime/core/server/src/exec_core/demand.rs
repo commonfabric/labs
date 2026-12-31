@@ -152,14 +152,10 @@ fn member_places(plan: &ExecutablePlan) -> impl Iterator<Item = bool> {
     })
 }
 
-/// Returns whether a page that mounts `plans` needs the server to compose its
-/// children, because one of them receives a stored collection. The browser
-/// composes a child from values in its parent's rows, and a collection is not
-/// one of them.
-///
-/// A projection has no values for the fields that a child keeps for itself, so
-/// a page with such a child stays with the browser.
-pub(crate) fn passes_collection<'a>(
+/// The server composes parts that receive a collection, a writable stored
+/// field or their own state. A projected value alone cannot supply the row
+/// that the handler writes.
+pub(crate) fn passes_storage<'a>(
     assets: &PlanAssets,
     plans: impl IntoIterator<Item = &'a ExecutablePlan>,
 ) -> bool {
@@ -175,14 +171,40 @@ pub(crate) fn passes_collection<'a>(
                     .bindings
                     .values()
                     .chain(bindings.values())
-                    .any(|binding| matches!(binding, Binding::Collection { .. }));
+                    .any(|binding| match binding {
+                        Binding::Collection { .. } => true,
+                        Binding::Input { input } => {
+                            let ty = plan.inputs[input].ty;
+                            let TypeDef::Reference {
+                                kind: RefKind::Writable { row_type, field },
+                            } = plan.types[ty.0 as usize]
+                            else {
+                                return false;
+                            };
+                            plan.relations.iter().any(|(&relation, def)| {
+                                let column = FieldUse { relation, field };
+                                def.row_type == row_type
+                                    && plan
+                                        .interface
+                                        .field_scopes
+                                        .get(&column)
+                                        .copied()
+                                        .unwrap_or(def.scope)
+                                        != Scope::PerSession
+                            })
+                        }
+                        _ => false,
+                    });
                 if let SubPlanTarget::Plan { hash } = site.target
                     && let Some(child) = assets.entries.get(&hash)
-                    && lookups::keeps_field(&child.installed.verified(), |id| {
-                        site.bindings.contains_key(id) || bindings.contains_key(id)
-                    })
                 {
-                    return false;
+                    let bound =
+                        |id: &InputId| site.bindings.contains_key(id) || bindings.contains_key(id);
+                    let child = child.installed.verified();
+                    if lookups::keeps_field(&child, bound) {
+                        return false;
+                    }
+                    passes |= part_state::keeps(assets, &child, bound);
                 }
             }
         }
@@ -295,8 +317,51 @@ pub(crate) fn needs_mounted_window(
                 TypeDef::Reference {
                     kind: RefKind::Verb { .. }
                 }
-            ) && client::projected::parent_verbs(parent, child.hash(), id).is_none()
+            ) && client::projected::parent_verbs(parent, child.hash(), id)
+                .is_none_or(|routes| reads_captured_list(parent, &routes))
         })
+}
+
+/// A repeated part that takes values from its row keeps the list on the
+/// server (`holds::inputs()`). Its verb needs a mounted window when it
+/// scans that list (CLIENT-50). A standalone button can take a value from
+/// the page and still predict a press on a list the page holds.
+fn reads_captured_list(plan: &ExecutablePlan, routes: &PlanTable<SiteId, HandlerId>) -> bool {
+    plan.templates.values().any(|template| {
+        client::projected::sites(&template.root)
+            .into_iter()
+            .any(|node| {
+                let TemplateNode::Application { sub_plan, bindings } = node else {
+                    return false;
+                };
+                let part = &plan.sub_plans[sub_plan];
+                let Some(handler) = routes.get(&part.site) else {
+                    return false;
+                };
+                if bindings
+                    .values()
+                    .chain(part.bindings.values())
+                    .all(|b| matches!(b, Binding::Verb { .. }))
+                {
+                    return false;
+                }
+                let handler = &plan.handlers[handler];
+                let reads = &handler.effects.reads.relations;
+                let view = template.view;
+                if !views::is_list_view(plan, view) {
+                    return false;
+                }
+                let inputs = dependencies(plan, [ViewInput::View { view }]);
+                if !reads
+                    .iter()
+                    .any(|&relation| inputs.contains(&ViewInput::Relation { relation }))
+                {
+                    return false;
+                }
+                let needs = commonfabric_core_compiler::needs::needs(plan, [handler.function]);
+                needs.whole_list || needs.lookup
+            })
+    })
 }
 
 impl Demand {
@@ -315,7 +380,7 @@ impl Demand {
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
         if self.join_responses {
             for (&id, rule) in &plan.rules {
-                if plan.reply(id).is_some() {
+                if plan.response_field(id).is_some() {
                     relations.insert(RelationId(id.0));
                     relations.extend(collections(
                         plan,
@@ -731,7 +796,6 @@ impl Demand {
         };
         // Only the server has the values and the plans of the instances that
         // references name, and can resolve a wish that the page leaves to a part.
-        // Only the browser has the fields that a part keeps.
         let parts = || drawn.iter().chain(&providers);
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];
@@ -779,7 +843,7 @@ impl Demand {
                 needs_mounted_window(assets, plan, &child)
                     || !child.interface.opened_handlers.is_empty()
             })
-            || passes_collection(
+            || passes_storage(
                 assets,
                 std::iter::once(plan).chain(
                     drawn

@@ -96,7 +96,7 @@ fn part_notice(child: &PendingUse, target: &ExecutablePlan) -> Option<String> {
     let part = child.target.rsplit(['#', '/']).next()?;
     let names = (!names.is_empty()).then(|| names.join(", "))?;
     Some(format!(
-        "A page that draws `{part}` cannot run a handler that uses {names} yet. Its control does nothing, or the page shows \"This item is not available.\" in place of `{part}`. Keep the field and its control in the page, or pass a handler of the page to `{part}` as a `Verb` and give that to the control.",
+        "A page that draws `{part}` cannot run a handler that uses {names} yet. Its control does nothing, or the page shows \"This page does not exist, or you cannot open it.\" in place of `{part}`. Keep the field and its control in the page, or pass a handler of the page to `{part}` as a `Verb` and give that to the control.",
     ))
 }
 
@@ -475,15 +475,8 @@ pub(crate) fn build(
                     )
                 }
                 lock::LockError::Ambiguous { section, missing, added } => format!(
-                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>{}",
-                    edit_names(&missing),
-                    edit_names(&added),
-                    if section == "exports" && missing.iter().all(|name| lock::is_contract(name)) {
-                        ". An `interface:` name stands for the fields that this pattern expects of \
-                         another one. A type has several of them if it contains another such type"
-                    } else {
-                        ""
-                    }
+                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
+                    edit_names(&missing), edit_names(&added)
                 ),
                 lock::LockError::Invalid(reason) => reason,
             };
@@ -846,7 +839,7 @@ pub(crate) fn build(
                 && target
                     .rules
                     .keys()
-                    .any(|&rule| target.reply(rule).is_some())
+                    .any(|&rule| target.response_field(rule).is_some())
             {
                 return Err(graph.error(
                     file,
@@ -908,16 +901,24 @@ pub(crate) fn build(
             });
         }
         let debug = flow::debug(&plan, &flows, &diagnostics);
+        let undeclared = view::undeclared_control(&plan);
         let (artifact, debug_frame, blank) = emit::with_debug(plan, debug, &imports, |verified| {
             blank_control(private_texts, verified)
         })
-        .map_err(|e| match e {
-            emit::EmitError::Invalid(PlanRejection::UndisclosedArgument(template, node))
+        .map_err(|e| match (e, undeclared) {
+            (emit::EmitError::Invalid(PlanRejection::UndisclosedArgument(template, node)), _)
                 if let Some(error) = undisclosed.remove(&(template, node)) =>
             {
                 error
             }
-            _ => error("PLAN-7", format!("invalid executable: {e:?}")),
+            (
+                emit::EmitError::Invalid(PlanRejection::InvalidEventBinding),
+                Some((site, message)),
+            ) => match undisclosed.remove(&site) {
+                Some(control) => Error { message, ..control },
+                None => error("LANG-122", message),
+            },
+            (e, _) => error("PLAN-7", format!("invalid executable: {e:?}")),
         })?;
         if let Some(blank) = blank {
             return Err(blank);
