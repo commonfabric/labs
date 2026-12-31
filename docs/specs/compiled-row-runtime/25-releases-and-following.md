@@ -552,6 +552,11 @@ with that plan (FOLLOW-38).
   mode: the record of the owner's `apply` was kept as well. Where a record
   names a plan that the server had compiled from the release before (LIFE-90),
   the server installs that plan first. It keeps such plans for this.
+  The server skips the binding check (XSPACE-37) for these releases. A reader
+  in the backup may still use an export that it gave up before the space
+  accepted the release. Each read still checks the fields it takes from
+  another instance (XSPACE-38). The next new release or save checks the
+  bindings again.
 - **FOLLOW-47.** An owner who finds a release harmful has these, in order
   of reach. A hold delays every release. The mode `review` installs none
   without an owner. `unfollow` stops every later one. To run earlier
@@ -858,7 +863,8 @@ claim that a follower is safe from a publisher it chose to follow.
   at each migration batch, and at the cutover recovers to one plan or the
   other, and the next occasion completes the upgrade once. After a restore
   from a backup taken two releases earlier, the space installs both again
-  in order under `review` with no new `apply`. An owner's `apply` and the
+  in order under `review` with no new `apply`, even when a reader in the
+  backup needs an export a release removes. An owner's `apply` and the
   follow's event for one release commit one upgrade (FOLLOW-45,
   FOLLOW-46, FOLLOW-48).
 - **T-FOLLOW-14. Going back.** After `unfollow`, a `save` of the modules

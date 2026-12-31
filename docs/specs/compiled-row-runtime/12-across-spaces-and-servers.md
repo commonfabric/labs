@@ -719,6 +719,8 @@ after the first ([VIEW-87](07-queries-views-and-rules.md)).
   branch from before the removal still shows that instance. An upgrade does
   not check the binding of a removed consumer. If the provider is removed,
   the consumer can drop the input. An input it keeps must keep its kind.
+  Reinstalling an accepted release after a restore skips this upgrade check
+  ([FOLLOW-46](25-releases-and-following.md)).
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
