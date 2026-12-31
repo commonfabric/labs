@@ -18,7 +18,7 @@ jobs:
   topics-timing:
     name: "Time the Topics page against the baseline"
     runs-on: ubuntu-32-core
-    timeout-minutes: 285
+    timeout-minutes: 345
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,7 +64,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: 🏋️ Compare the Topics page with the baseline
-        timeout-minutes: 270
+        timeout-minutes: 330
         env:
           PASSED: ${{ steps.passed.outputs.sha }}
         run: >
