@@ -2986,6 +2986,18 @@ impl Snapshot<'_> {
         active_plan(self.db, lineage)
     }
 
+    /// Returns the indexes of a table that a creation will install in this batch.
+    pub fn creation_indexes(
+        plan: &ExecutablePlan,
+        relation: commonfabric_core_ir::plan::RelationId,
+    ) -> Result<Vec<Index>> {
+        let schemas = Schema::derive(plan).map_err(Error::Format)?;
+        let schema = schemas
+            .get(&relation)
+            .ok_or(Error::Format("Missing creation table"))?;
+        Ok(schema.indexes.keys().map(|name| index_id(name)).collect())
+    }
+
     /// The physical indexes whose classes an event must supply.
     pub fn indexes(&self, key: RelationKey) -> Result<Vec<Index>> {
         Ok(self
