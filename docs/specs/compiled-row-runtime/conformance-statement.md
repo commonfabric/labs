@@ -93,6 +93,15 @@ authority for each restriction that would block the copy (§5.3.3).
 
 ## Runtime propagation (§18.6.4)
 
+- **Source-entry caveats (§3.1.8, §4.1, §10.1).** The row profile declares
+  a public source-entry reference and a kind. A labeled display accepts the
+  declared prompt kinds as data, with the label intact. The single-loop
+  harness admits those kinds as quoted inputs under §18.3. An ordinary
+  ceiling still requires the same clause. The profile implements no
+  screening, disclosure-based discharge, optional issuer or web-page
+  source. The picture-specific display rule of
+  [specs#170](https://github.com/commonfabric/specs/pull/170) remains pending.
+
 - **Relevance and exclusions.** The
   [store](../../../runtime/core/store/src/labels/mod.rs) resolves label classes
   for rows, fields, links, suppliers, requirements, existence and index

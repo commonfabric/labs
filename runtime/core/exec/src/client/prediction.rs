@@ -22,10 +22,59 @@ pub enum Target {
 
 /// What the page shows where a gesture took place.
 pub(super) struct Place<'a> {
+    pub template: TemplateId,
     pub row: Option<&'a OutputRow>,
 
     /// The row that a person dropped, from any part of the page (CLIENT-143).
     pub dropped: &'a PlanTable<Text, Datum>,
+}
+
+impl Evaluator<'_> {
+    /// Computes an argument from the row at the time of the gesture.
+    pub fn event_capture(
+        &self,
+        function: FunctionId,
+        template: TemplateId,
+        row: Option<&OutputRow>,
+        labels: &mut LabelDictionary,
+        observed: &mut Observations,
+    ) -> Result<Datum, Refusal> {
+        let plan = self.plan().executable();
+        let mut args = vec![];
+        if !plan.functions[function.0 as usize]
+            .body
+            .parameters
+            .is_empty()
+        {
+            let row = row.ok_or(Refusal::Missing)?;
+            let view = plan.templates[&template].view;
+            // Display columns can hold a released address or no address in
+            // place of the declared type. The verifier forbids reading them
+            // from a capture. Keep their labels and mark them unavailable in
+            // the argument only, so all other columns still get type checked.
+            let fields = row.fields()?;
+            let mut converted = None;
+            for (&id, value) in fields {
+                if matches!(*value.value, Value::Opaque(_) | Value::Undefined)
+                    && views::display_column(plan, view, id)
+                {
+                    let record = converted.get_or_insert_with(|| fields.clone());
+                    record.insert(
+                        id,
+                        Datum::new(Value::Reason(UnavailableReason::Error), value.label.clone()),
+                    );
+                }
+            }
+            args.push(match converted {
+                Some(record) => Datum::new(Value::Record(record), row.record.label.clone()),
+                None => row.record.clone(),
+            });
+        }
+        let run = self.capture_function(function, args, labels, BUDGET)?;
+        crate::cfc::event_admitted(&run, self.session.clearance(), labels)?;
+        observed.extend_reads(run.observations);
+        run.result.map_err(|_| Refusal::Refused)
+    }
 }
 
 /// Resolves one event record in binding order, preserving capture reads.
@@ -34,7 +83,11 @@ pub(super) fn arguments(
     browser: &BrowserSession,
     gesture: &Gesture,
     binding: &EventBinding,
-    Place { row, dropped }: Place,
+    Place {
+        row,
+        dropped,
+        template,
+    }: Place,
     evaluator: &Evaluator,
     labels: &mut LabelDictionary,
     observed: &mut Observations,
@@ -167,19 +220,7 @@ pub(super) fn arguments(
                 }
             }
             EventArgument::Compute { function } => {
-                let args = if evaluator.plan().executable().functions[function.0 as usize]
-                    .body
-                    .parameters
-                    .is_empty()
-                {
-                    Vec::new()
-                } else {
-                    vec![row.ok_or(Refusal::Missing)?.record.clone()]
-                };
-                let run = evaluator.capture_function(*function, args, labels, BUDGET)?;
-                crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
-                observed.extend_reads(run.observations);
-                run.result.map_err(|_| Refusal::Refused)?
+                evaluator.event_capture(*function, template, row, labels, observed)?
             }
         };
         // The verifier admits an optional expression for a sparse field.
@@ -772,17 +813,17 @@ pub(super) fn visible_edits(
 fn unconfirmed(change: &mut RowChange, labels: &mut LabelDictionary) -> Result<(), Refusal> {
     let strip = |value: &mut Datum, labels: &mut LabelDictionary| {
         visit_value(value, &mut |part| {
-            part.label = labels
-                .without_authorship(&part.label)
-                .map_err(|_| Refusal::Refused)?;
+            let inputs = labels.observed(&part.label).map_err(|_| Refusal::Refused)?;
+            part.label = labels.computed(&inputs);
             Ok(())
         })
     };
     match change {
         RowChange::Create(_, row) => {
-            row.existence = labels
-                .without_authorship(&row.existence)
+            let inputs = labels
+                .observed(&row.existence)
                 .map_err(|_| Refusal::Refused)?;
+            row.existence = labels.computed(&inputs);
             for value in row.fields.values_mut() {
                 strip(value, labels)?;
             }

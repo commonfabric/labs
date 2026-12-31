@@ -1261,6 +1261,48 @@ fn t_store_17_migrates_layouts_and_promotes_columns_atomically() {
 }
 
 #[test]
+fn projection_admission_for_an_empty_owner_costs_one_seek_at_any_width() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+    for id in 43..75 {
+        relation
+            .fields
+            .insert(FieldId(id), field(3, StorageClass::Packed));
+    }
+    store.install_plan(&plan).unwrap();
+    let mut other = row(1, GRANTED);
+    other.fields.insert(74, Value::Bytes(vec![1]));
+    other.field_labels.insert(74, WITHHELD);
+    store.write(|w| w.upsert(RELATION, &other)).unwrap();
+    let mut reader = store.reader().unwrap();
+    reader.read(|_| Ok(())).unwrap();
+    let mut measure = |owner, all| {
+        reader.take_work();
+        let admitted = reader
+            .read(|s| {
+                s.projection_admitted(
+                    RELATION,
+                    binding::RowScope::space(id(owner)),
+                    |_| all,
+                    |c| c != WITHHELD,
+                )
+            })
+            .unwrap();
+        (admitted, reader.take_work())
+    };
+    let (admitted, narrow) = measure(42, false);
+    assert!(admitted);
+    let (admitted, wide) = measure(42, true);
+    assert!(admitted);
+    assert_eq!(wide.read_steps, narrow.read_steps);
+    assert_eq!(wide.rows_read, narrow.rows_read);
+    assert!(measure(99, false).0);
+    assert!(!measure(99, true).0);
+}
+
+#[test]
 fn adding_a_field_keeps_projection_admission_covered() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space");

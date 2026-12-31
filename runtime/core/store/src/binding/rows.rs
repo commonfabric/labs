@@ -2276,22 +2276,39 @@ impl Snapshot<'_> {
         let mut checked = BTreeSet::new();
         for (column, predicate) in schema.projection_labels(reads) {
             let condition = predicate.map(|p| format!("AND {p}")).unwrap_or_default();
-            let sql = format!(
-                "SELECT {column} FROM {table} WHERE owner=? AND part=? {condition}
-                 AND {column}>? ORDER BY {column} LIMIT 1"
-            );
-            let mut previous = -1i64;
-            while let Some(class) = self
+            let source = self
                 .db
-                .query(&sql, params![owner.owner, owner.partition, previous], |r| {
-                    r.get::<_, u32>(0)
-                })?
-                .pop()
-            {
+                .projection_source(&table, format_args!("{table}_admit_{column}"));
+            let select =
+                format!("SELECT {column} FROM {source} WHERE owner=? AND part=? {condition}");
+            let order = format!("ORDER BY {column} LIMIT 1");
+            let mut found = self
+                .db
+                .query(
+                    &format!("{select} {order}"),
+                    params![owner.owner, owner.partition],
+                    |r| r.get::<_, u32>(0),
+                )?
+                .pop();
+            // Every row in this scope has an existence class. The other
+            // indexes cover subsets of those same rows.
+            if found.is_none() {
+                if column == "exist" {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let next = format!("{select} AND {column}>? {order}");
+            while let Some(class) = found {
                 if checked.insert(class) && !admits(class) {
                     return Ok(false);
                 }
-                previous = class.into();
+                found = self
+                    .db
+                    .query(&next, params![owner.owner, owner.partition, class], |r| {
+                        r.get::<_, u32>(0)
+                    })?
+                    .pop();
             }
         }
         Ok(true)

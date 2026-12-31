@@ -486,6 +486,7 @@ async fn check_rule_origins(deferred: bool, files: Files) {
     let binding = Binding {
         idempotent: false,
         response_role: None,
+        plan: None,
         response_label: Default::default(),
         instance: site.instance,
         handler: 9,

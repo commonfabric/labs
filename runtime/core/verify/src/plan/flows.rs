@@ -182,6 +182,11 @@ fn static_label(policy: &PolicyDef) -> Option<StaticLabel> {
         work += 1;
         let mut alternatives = Vec::new();
         for atom in &clause.alternatives {
+            if let Some((kind, source)) = atom.caveat() {
+                work += 1 + kind.len() + source.len();
+                alternatives.push(kernel::Atom::caveat(kind, source)?);
+                continue;
+            }
             let [AtomParameter::Principal { value }] = atom.parameters.as_slice() else {
                 return None;
             };

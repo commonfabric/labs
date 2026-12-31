@@ -2,7 +2,8 @@
 //! interfaces and outcomes. The server states that label for the space
 //! itself. The provider joins it to everything it reads there.
 //!
-//! The clause also holds the kernel's `SpaceReader` fact for the person. It
+//! A caveat keeps its own clause, even on a write back to this space.
+//! Each reader clause holds the kernel's `SpaceReader` fact for the person. It
 //! names a reader who is among the clause's alternatives already, so it admits
 //! nobody else. It tells what the space governs from a value whose own label
 //! names the same people. Only the first may be written back into the space
@@ -16,6 +17,9 @@ use super::*;
 /// the space governs. `person` reads the space.
 pub(super) fn governed(mut label: Label, space: Id, person: &MlDsa65Did) -> Label {
     for clause in &mut label.0.confidentiality {
+        if matches!(clause.as_slice(), [Atom::Caveat { .. }]) {
+            continue;
+        }
         clause.push(Atom::SpaceReader {
             space,
             principal: person.to_string(),
@@ -76,6 +80,9 @@ pub(super) fn reads(label: &Label) -> Result<Vec<MlDsa65Did>> {
         let user = match (person, clause.as_slice()) {
             (Some(person), _) if readers => person,
             (None, [Atom::User(person)]) => person,
+            // The delegation bounds people. The model's ceiling and the
+            // limits on the signed event still hold the source constraint.
+            (None, [Atom::Caveat { .. }]) => continue,
             _ => return Err("The ceiling is not an engine read bound".into()),
         };
         bound.push(user.parse()?);
@@ -311,6 +318,22 @@ mod tests {
         let opaque = Atom::Service("bakery".into());
         assert!(bound(vec![opaque, reader]).is_err());
         assert!(bound(vec![user("did:ada"), user("did:ben")]).is_err());
+    }
+
+    #[test]
+    fn a_caveat_is_never_a_choice_of_readers_or_removed_at_its_own_space() {
+        let person = key(1).did().clone();
+        let here = row(10, 3);
+        let mut source = Label::default();
+        source.0.confidentiality.push(vec![Atom::Caveat {
+            kind: commonfabric_core_kernel::PROMPT_RISK.into(),
+            source: [42; 32],
+        }]);
+        let label = governed(source.clone(), space_id(&here).unwrap(), &person);
+        assert_eq!(stated(&label), source.0.confidentiality);
+        assert_eq!(floor(&label, &here).unwrap(), source);
+        let ceiling = label.join(&people(&[person.as_ref()]));
+        assert_eq!(reads(&ceiling).unwrap(), [person]);
     }
 
     #[test]

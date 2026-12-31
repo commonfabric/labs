@@ -346,3 +346,26 @@ export const guards =
       owner.lacks(button("A10")),
     ];
   });
+
+export const suppliedBoard =
+  test("reset clears custom shots on a supplied board", (t) => {
+    const owner = t.owner("Ada");
+    const game = Battleship({
+      squares: [{
+        row: 0,
+        col: 0,
+        label: "A1",
+        first: "Carrier",
+        second: "",
+        shot1: "empty",
+        shot2: "unknown",
+      }],
+    });
+    return [
+      owner.sees(game.shots2, (shots) => shots[0][0] === "unknown"),
+      owner.sends(game.resetGame, {}),
+      owner.sees(game.shots2, (shots) => shots[0][0] === "empty"),
+      owner.sends(game.resetGame, {}),
+      owner.sees(game.shots2, (shots) => shots[0][0] === "empty"),
+    ];
+  });

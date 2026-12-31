@@ -1017,7 +1017,7 @@ pub(crate) fn singleton_inputs(
     Some((input, writable))
 }
 
-pub(super) fn session_inputs(
+pub(crate) fn session_inputs(
     plan: &ExecutablePlan,
     lock: &PlanLock,
     inputs: &mut BTreeMap<InputId, FieldUse>,
