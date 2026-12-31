@@ -368,8 +368,8 @@ tools. It is a mediator for what a process in the container read.
 - **TOOL-50.** Searching and acquiring are a provider entry of their own,
   labeled by origin and with a destination, and reading is another. A
   session that may no longer send anything to the registry can still read
-  what it acquired. A store holds content of one label, and a session whose
-  conversation is above that label adds nothing to it.
+  what it acquired. A store holds content of one label. The gate checks
+  a transfer to the registry, including any release under AGENT-30.
 
 ### The knowledge provider
 
@@ -550,7 +550,8 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   received, no event, no file of the sandbox, and no file of the export
   other than as a digest. The snapshot names the endpoint and its recipient.
 - **T-TOOL-11. A value and a site.** A private value passed by handle
-  reaches no site. A public value can be sent. The browser
+  reaches no site without an authorized release (AGENT-30). A public
+  value can be sent. The browser
   host receives operations on a page bound to a site and nothing else, and
   a browsing task runs as a child with records of its own (TOOL-35,
   TOOL-36). A search that the model service runs is absent from the
@@ -564,8 +565,8 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   from the sandbox's tools where it is present. A model that a person told
   to do so finds a skill on a registry the test runs, acquires it, reads it and
   runs its script in the sandbox. A listing that TOOL-48 refuses is refused
-  before the skill is downloaded. After a private read, a search and an
-  acquisition are refused, nothing reaches the registry, and the acquired
+  before the skill is downloaded. After a private read without a release,
+  a search and an acquisition are refused, nothing reaches the registry, and the acquired
   skill is still read. Its content is changed on disk and the next read is
   refused. A child reads what its parent acquired and another session does
   not.

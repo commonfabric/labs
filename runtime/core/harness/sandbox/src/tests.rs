@@ -198,55 +198,93 @@ async fn agent_18_a_call_canceled_before_the_driver_runs_returns_a_fault() {
 }
 
 #[tokio::test]
-async fn a_sandbox_never_receives_an_input_above_the_run_bound() {
+async fn a_network_call_reports_its_conversation_to_the_gate() {
     let (_root, sandbox) = opened().await;
     let mut context: harness_records::CallContext =
         serde_json::from_str(include_str!("../../records/examples/CallContext.read.json")).unwrap();
     context.conversation = std::mem::take(&mut context.ceiling);
-    let result = sandbox
-        .invoke(Call {
-            observations: None,
-            ifc: None,
-            context: &context,
-            tool: &ToolName::new("bash").unwrap(),
-            input: &json!({"command":"pwd"}),
-            references: &[],
-            canceled: &Canceled::new(),
-            files: &Unused,
-            progress: &Unused,
-        })
+    let inputs = sandbox
+        .call_inputs(
+            &ToolName::new("bash").unwrap(),
+            &json!({"command":"pwd"}),
+            &context,
+        )
         .await
         .unwrap();
-    assert!(matches!(
-        result.disposition,
-        harness_records::Disposition::Refused { .. }
-    ));
+    assert_eq!(inputs, Some(context.conversation));
 }
 
 #[test]
-fn a_mounted_label_must_fit_both_the_session_and_the_network_destination() {
+fn a_shell_reports_mounted_labels_to_the_network_gate() {
     let (root, mut profile) = fixture();
     let context: harness_records::CallContext =
         serde_json::from_str(include_str!("../../records/examples/CallContext.read.json")).unwrap();
     profile.mounts[0].label = Some(context.ceiling.clone());
     let mounts = Mounts::open(&profile, &root.path().join("work"), &[]).unwrap();
     let request = Request::new("bash", &json!({"command":"pwd"}), &context, &mounts).unwrap();
-    let public = Label::default();
     assert!(context.conversation.is_public());
-    assert!(!cfc::admits(
-        &request.label,
-        &context.ceiling,
-        Some(&public)
-    ));
-    assert!(!cfc::admits(
-        &request.label,
-        &public,
-        Some(&context.ceiling)
-    ));
-    assert!(cfc::admits(
-        &request.label,
-        &context.ceiling,
-        Some(&context.ceiling)
-    ));
-    assert!(cfc::admits(&request.label, &context.ceiling, None));
+    assert_eq!(request.label, context.ceiling);
+    let gate = harness_records::Leaving {
+        to: harness_records::Recipient::Everyone,
+        changes: true,
+    };
+    assert_eq!(
+        gate.may_leave(Some(&request.label), &[], None),
+        Err(commonfabric_core_kernel::Check::Readers)
+    );
+}
+
+#[test]
+fn a_transfer_from_a_file_uses_just_its_mount_while_a_terminal_sees_both() {
+    let (root, mut profile) = fixture();
+    let context: harness_records::CallContext =
+        serde_json::from_str(include_str!("../../records/examples/CallContext.read.json")).unwrap();
+    let other = root.path().canonicalize().unwrap().join("other");
+    fs::create_dir(&other).unwrap();
+    profile.mounts.push(Mount {
+        source: other.display().to_string(),
+        target: "/other".into(),
+        writable: false,
+        label: Some(context.ceiling.clone()),
+    });
+    let mounts = Mounts::open(&profile, &root.path().join("work"), &[]).unwrap();
+    for (tool, path, expected) in [
+        ("read_file", "/other/note", &context.ceiling),
+        ("view_image", "/other/image", &context.ceiling),
+        ("write_file", "/workspace/note", &context.conversation),
+    ] {
+        let input = json!({"path":path});
+        let request = Request::new(tool, &input, &context, &mounts).unwrap();
+        assert_eq!(&request.label, expected);
+        assert_eq!(request.args.last().unwrap(), path);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request.stdin).unwrap(),
+            input
+        );
+    }
+    assert!(
+        Request::new(
+            "edit_file",
+            &json!({"path":"/other/note"}),
+            &context,
+            &mounts
+        )
+        .is_none()
+    );
+    let named = json!({"terminal":"one","command":"pwd"});
+    let request = Request::new("bash", &named, &context, &mounts).unwrap();
+    assert_eq!(request.terminal.as_deref(), Some("one"));
+    assert_eq!(request.label, context.ceiling);
+    let invalid = json!({"terminal":"../two","command":"pwd"});
+    assert!(Request::new("bash", &invalid, &context, &mounts).is_none());
+}
+
+#[test]
+fn a_transfer_from_a_networked_shell_is_described_as_an_outside_change() {
+    use harness_records::ToolEffect;
+    for (network, expected) in [(false, ToolEffect::Change), (true, ToolEffect::External)] {
+        let tool = tools::describe(&ToolName::new("bash").unwrap(), network, true).unwrap();
+        assert_eq!(tool.descriptor.effect, expected);
+        assert!(tool.descriptor.input_schema["properties"]["terminal"].is_object());
+    }
 }

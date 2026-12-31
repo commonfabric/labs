@@ -1493,6 +1493,7 @@ pub(crate) fn captured_world(
     let mut world = World {
         prediction_lists: None,
         issue_instance: parent.issue_instance,
+        unread_states: parent.unread_states.clone(),
         issues: None,
         lent: Default::default(),
         requests: Some(std::rc::Rc::new(commonfabric_core_exec::requests::Unsent)),
@@ -1947,8 +1948,8 @@ impl Source for Windows<'_, '_, '_> {
             )
         });
         let checked = composed.and_then(|_| {
-            let classes = guard.classes.keys().copied();
-            read.roots.check_local(read.actor, read.labels, classes)
+            read.roots
+                .check_projection(read.actor, read.labels, &mut guard)
         });
         let expiry = guard.next_expiry(policy.time);
         let (mut world, mut labels) = guard.into_parts();
