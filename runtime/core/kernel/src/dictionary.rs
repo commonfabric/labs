@@ -254,17 +254,15 @@ impl LabelDictionary {
         let dictionary_id = NEXT_DICTIONARY_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("dictionary IDs exhausted");
+        Self::with_id(dictionary_id)
+    }
+
+    fn with_id(dictionary_id: u64) -> Self {
         let public = Arc::new(LabelClass(FactoredLabel::default()));
-        Self {
+        let mut dictionary = Self {
             dictionary_id,
             labels: vec![Arc::clone(&public)],
-            ids: DictionaryMap::from([(
-                public,
-                LabelId {
-                    dictionary_id,
-                    index: 0,
-                },
-            )]),
+            ids: DictionaryMap::new(),
             exchange_units: ExchangeUnits::new(),
             policies: Vec::new(),
             position: MemoPosition::default(),
@@ -276,7 +274,13 @@ impl LabelDictionary {
             access_time: None,
             access: DictionaryMap::new(),
             trace: None,
-        }
+        };
+        let id = LabelId {
+            dictionary_id,
+            index: 0,
+        };
+        dictionary.remember_class(public, id);
+        dictionary
     }
 
     /// Runs `compute` and records the labels that it uses. A browser records none: it
@@ -308,7 +312,7 @@ impl LabelDictionary {
                 met = met.join(&released);
             }
         }
-        self.intern(met)
+        self.intern_label(met)
     }
 
     /// Runs `prepare` without a record of the labels that it uses. A computation does
@@ -366,7 +370,13 @@ impl LabelDictionary {
         &mut self,
         label: impl TryInto<FactoredLabel, Error: Into<KernelFault>>,
     ) -> Result<TimedLabel, KernelFault> {
-        let label = label.try_into().map_err(Into::into)?;
+        match label.try_into() {
+            Ok(label) => self.intern_label(label),
+            Err(fault) => Err(fault.into()),
+        }
+    }
+
+    fn intern_label(&mut self, label: FactoredLabel) -> Result<TimedLabel, KernelFault> {
         if label == FactoredLabel::default() {
             return Ok(self.public());
         }
@@ -380,19 +390,57 @@ impl LabelDictionary {
     }
 
     fn intern_class(&mut self, mut class: LabelClass) -> Result<LabelId, KernelFault> {
-        if let Some(&id) = self.ids.get(&class) {
+        if let Some(id) = self.known_class(&class) {
             return Ok(id);
         }
-        let index = u32::try_from(self.labels.len()).map_err(|_| KernelFault::LabelIdsExhausted)?;
+        let Ok(index) = u32::try_from(self.labels.len()) else {
+            return Err(KernelFault::LabelIdsExhausted);
+        };
         let id = LabelId {
             dictionary_id: self.dictionary_id,
             index,
         };
         class.0.intern_exchange_units(&mut self.exchange_units);
         let class = Arc::new(class);
-        self.ids.insert(Arc::clone(&class), id);
+        self.remember_class(Arc::clone(&class), id);
         self.labels.push(class);
         Ok(id)
+    }
+
+    // Each function from here to `remember_access` makes one call to a map. The
+    // proofs about this dictionary assume of a map only that it returns what was
+    // last put under an equal key.
+
+    fn known_class(&self, class: &LabelClass) -> Option<LabelId> {
+        self.ids.get(class).copied()
+    }
+
+    fn remember_class(&mut self, class: Arc<LabelClass>, id: LabelId) {
+        self.ids.insert(class, id);
+    }
+
+    fn known_join(&self, key: (LabelId, LabelId)) -> Option<LabelId> {
+        self.joins.get(&key).copied()
+    }
+
+    fn remember_join(&mut self, key: (LabelId, LabelId), joined: LabelId) {
+        self.joins.insert(key, joined);
+    }
+
+    fn known_write(&self, key: (LabelId, LabelId)) -> Option<bool> {
+        self.writes.get(&key).copied()
+    }
+
+    fn remember_write(&mut self, key: (LabelId, LabelId), fits: bool) {
+        self.writes.insert(key, fits);
+    }
+
+    fn known_access(&self, key: &(LabelId, Arc<AccessRequirements>)) -> Option<bool> {
+        self.access.get(key).copied()
+    }
+
+    fn remember_access(&mut self, key: (LabelId, Arc<AccessRequirements>), allowed: bool) {
+        self.access.insert(key, allowed);
     }
 
     /// Looks up a local class or faults on an unknown or foreign identifier.
@@ -401,17 +449,20 @@ impl LabelDictionary {
         if id.dictionary_id != self.dictionary_id {
             return Err(KernelFault::UnknownLabel(id));
         }
-        self.labels
-            .get(id.index as usize)
-            .map(Arc::as_ref)
-            .ok_or(KernelFault::UnknownLabel(id))
+        match self.labels.get(id.index as usize) {
+            Some(class) => Ok(class),
+            None => Err(KernelFault::UnknownLabel(id)),
+        }
     }
 
     /// Resolves the immutable label, including any deadlines bound to this handle.
     #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn resolve<'a>(&'a self, label: &'a TimedLabel) -> Result<&'a FactoredLabel, KernelFault> {
         let class = self.get(label.class_id)?;
-        Ok(label.resolved.as_deref().unwrap_or(&class.0))
+        Ok(match &label.resolved {
+            Some(resolved) => resolved,
+            None => &class.0,
+        })
     }
 
     /// Returns who may read a class: its label without the integrity.
@@ -587,7 +638,7 @@ impl LabelDictionary {
             let mut integrity = ours.integrity().to_vec();
             integrity.retain(|atom| theirs.integrity().contains(atom));
             let joined = ours.join(theirs);
-            label = self.intern(FactoredLabel::new(
+            label = self.intern_label(FactoredLabel::new(
                 crate::Label {
                     confidentiality: joined.confidentiality().to_vec(),
                     integrity,
@@ -617,7 +668,7 @@ impl LabelDictionary {
             return Ok(computed.clone());
         }
         integrity.extend_from_slice(result.integrity());
-        self.intern(FactoredLabel::new(
+        self.intern_label(FactoredLabel::new(
             crate::Label {
                 confidentiality: result.confidentiality().to_vec(),
                 integrity,
@@ -681,7 +732,7 @@ impl LabelDictionary {
         let joined = self.join_ids(label, other)?;
         let integrity = self.resolve(&joined)?.integrity().to_vec();
         let original = self.resolve(label)?;
-        self.intern(FactoredLabel::new(
+        self.intern_label(FactoredLabel::new(
             crate::Label {
                 confidentiality: original.confidentiality().to_vec(),
                 integrity,
@@ -720,7 +771,7 @@ impl LabelDictionary {
         if observed && observation.has_module_policy() {
             integrity.retain(|atom| !matches!(atom, crate::IntegrityAtom::TransformedBy(_)));
         }
-        self.intern(FactoredLabel::new(
+        self.intern_label(FactoredLabel::new(
             crate::Label {
                 confidentiality: joined.confidentiality().to_vec(),
                 integrity,
@@ -805,24 +856,24 @@ impl LabelDictionary {
         place: Option<usize>,
     ) -> Result<TimedLabel, KernelFault> {
         if left.resolved.is_some() || right.resolved.is_some() {
-            return self.intern(self.resolve(left)?.join(self.resolve(right)?));
+            return self.intern_label(self.resolve(left)?.join(self.resolve(right)?));
         }
         if let Some(place) = place {
-            let joined = self.intern(self.resolve(left)?.join(self.resolve(right)?))?;
+            let joined = self.intern_label(self.resolve(left)?.join(self.resolve(right)?))?;
             self.first_joins.insert(place, joined.class_id.index);
             return Ok(joined);
         }
         let (a, b) = (left.class_id, right.class_id);
         let key = (a.min(b), a.max(b));
-        if let Some(&joined) = self.joins.get(&key) {
+        if let Some(joined) = self.known_join(key) {
             return Ok(TimedLabel {
                 class_id: joined,
                 resolved: None,
             });
         }
         let joined = self.resolve(left)?.join(self.resolve(right)?);
-        let joined = self.intern(joined)?;
-        self.joins.insert(key, joined.class_id);
+        let joined = self.intern_label(joined)?;
+        self.remember_join(key, joined.class_id);
         Ok(joined)
     }
 
@@ -846,9 +897,9 @@ impl LabelDictionary {
         let value = self.resolve(value)?;
         let inputs = inputs
             .iter()
-            .map(|input| self.resolve(input))
+            .map(|input| self.resolve(input).cloned())
             .collect::<Result<Vec<_>, _>>()?;
-        self.intern(value.transformed(&inputs, operation))
+        self.intern_label(value.transformed(inputs, operation))
     }
 
     /// Resolves intrinsic releases on the exact result before any further derivation.
@@ -860,7 +911,7 @@ impl LabelDictionary {
     ) -> Result<TimedLabel, KernelFault> {
         let stamped = self.stamp(value, inputs, operation)?;
         match self.resolve(&stamped)?.exchange(&self.policies, &[]) {
-            Ok(std::borrow::Cow::Owned(label)) => self.intern(label),
+            Ok(std::borrow::Cow::Owned(label)) => self.intern_label(label),
             _ => Ok(stamped),
         }
     }
@@ -898,11 +949,11 @@ impl LabelDictionary {
             return self.writer_fit(source, destination);
         }
         let key = (source.class_id, destination.class_id);
-        if let Some(&fits) = self.writes.get(&key) {
+        if let Some(fits) = self.known_write(key) {
             return Ok(fits);
         }
         let fits = self.writer_fit(source, destination)?;
-        self.writes.insert(key, fits);
+        self.remember_write(key, fits);
         Ok(fits)
     }
 
@@ -941,58 +992,73 @@ impl LabelDictionary {
     /// Checks access with the verified digest of the value being read.
     pub fn can_access_id_with_value_digest(
         &mut self,
-        clearance: &Clearance,
+        reader: &Clearance,
         label: &TimedLabel,
         value_digest: Option<&str>,
     ) -> Result<bool, KernelFault> {
         self.note(label);
-        let class = self.get(label.class_id)?;
-        self.check_clearance_position(clearance)?;
-        let resolved = label.resolved.as_deref().unwrap_or(&class.0);
+        let resolved = self.resolve(label)?;
+        self.check_clearance_position(reader)?;
         if label.class_id.index == 0 && label.resolved.is_none() {
             // The empty class has no confidentiality clauses. A destination
             // can still require integrity, including a value-bound proof.
-            return Ok(clearance.satisfies_integrity(resolved, value_digest));
+            return Ok(reader.satisfies_integrity(resolved, value_digest));
         }
         if resolved.has_module_policy() {
-            return Ok(clearance.allows_with_policies(resolved, &self.policies, value_digest));
+            return Ok(reader.allows_with_policies(resolved, &self.policies, value_digest));
         }
         // The same label ID can describe values with different digests.
-        if label.resolved.is_some() || clearance.uses_trust_closure() || value_digest.is_some() {
-            return Ok(clearance.allows_with_value_digest(
-                label.resolved.as_deref().unwrap_or(&class.0),
-                value_digest,
-            ));
+        if label.resolved.is_some() || reader.uses_trust_closure() || value_digest.is_some() {
+            return Ok(reader.allows_with_value_digest(resolved, value_digest));
         }
-        if self.access_time != Some(clearance.now) {
+        self.remembered_access(reader, label)
+    }
+
+    /// Answers for a label without deadlines or policies, by a reader without
+    /// derivations. Only the clock and the requirements still matter.
+    fn remembered_access(
+        &mut self,
+        reader: &Clearance,
+        label: &TimedLabel,
+    ) -> Result<bool, KernelFault> {
+        if self.access_time != Some(reader.now) {
             self.recent = [None, None];
             self.access.clear();
-            self.access_time = Some(clearance.now);
+            self.access_time = Some(reader.now);
         }
-        for (id, requirements, allowed) in self.recent.iter().flatten() {
-            if *id == label.class_id && Arc::ptr_eq(requirements, &clearance.requirements) {
-                return Ok(*allowed);
+        let recent = |entry: &Option<(LabelId, Arc<AccessRequirements>, bool)>| match entry {
+            Some((id, requirements, allowed))
+                if *id == label.class_id && Arc::ptr_eq(requirements, &reader.requirements) =>
+            {
+                Some(*allowed)
             }
+            _ => None,
+        };
+        if let Some(allowed) = recent(&self.recent[0]) {
+            return Ok(allowed);
         }
-        let key = (label.class_id, Arc::clone(&clearance.requirements));
-        let allowed = if let Some(&allowed) = self.access.get(&key) {
+        if let Some(allowed) = recent(&self.recent[1]) {
+            return Ok(allowed);
+        }
+        let key = (label.class_id, Arc::clone(&reader.requirements));
+        let allowed = if let Some(allowed) = self.known_access(&key) {
             allowed
         } else {
-            let allowed = clearance.allows(self.resolve(label)?);
-            self.access.insert(key, allowed);
+            let allowed = reader.allows(self.resolve(label)?);
+            self.remember_access(key, allowed);
             allowed
         };
         self.recent[1] = self.recent[0].take();
-        self.recent[0] = Some((label.class_id, Arc::clone(&clearance.requirements), allowed));
+        self.recent[0] = Some((label.class_id, Arc::clone(&reader.requirements), allowed));
         Ok(allowed)
     }
 
     /// Binds a clearance's requirements to the policy and grant snapshots.
-    fn check_clearance_position(&self, clearance: &Clearance) -> Result<(), KernelFault> {
-        if clearance.position != self.position {
+    fn check_clearance_position(&self, reader: &Clearance) -> Result<(), KernelFault> {
+        if reader.position != self.position {
             return Err(KernelFault::ClearancePositionMismatch {
                 current: self.position,
-                clearance: clearance.position,
+                clearance: reader.position,
             });
         }
         Ok(())

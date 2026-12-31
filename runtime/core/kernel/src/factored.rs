@@ -97,29 +97,31 @@ impl ExchangeUnit {
 
     fn has_deadlines(&self) -> bool {
         let parts = &self.parts;
-        [
-            &parts.default_ceiling,
-            &parts.lower_ceiling,
-            &parts.release_condition,
-        ]
-        .into_iter()
-        .any(|label| has_deadlines(&label.confidentiality))
+        has_deadlines(&parts.default_ceiling.confidentiality)
+            || has_deadlines(&parts.lower_ceiling.confidentiality)
+            || has_deadlines(&parts.release_condition.confidentiality)
     }
 
-    /// Enumerates the factor's logical clauses one at a time for writer-fit.
-    fn clauses(&self) -> impl Iterator<Item = Clause> + '_ {
-        self.parts
-            .default_ceiling
-            .confidentiality
-            .iter()
-            .flat_map(|default| {
-                self.parts
-                    .lower_ceiling
-                    .confidentiality
-                    .iter()
-                    .chain(&self.parts.release_condition.confidentiality)
-                    .map(move |released| concatenate(default, released))
-            })
+    /// Whether `destination` restricts readers at least as much as this factor.
+    /// The factor's logical clauses are each clause of the default ceiling with
+    /// each clause of the lower ceiling or the release condition.
+    fn fits(&self, destination: &FactoredLabel) -> bool {
+        let parts = &self.parts;
+        parts.default_ceiling.confidentiality.iter().all(|default| {
+            let entailed = |other: &Clause| destination.entails(&concatenate(default, other));
+            parts.lower_ceiling.confidentiality.iter().all(entailed)
+                && parts.release_condition.confidentiality.iter().all(entailed)
+        })
+    }
+
+    /// Whether one of the factor's logical clauses entails `weaker`.
+    fn entails(&self, weaker: &Clause) -> bool {
+        let parts = &self.parts;
+        parts.default_ceiling.confidentiality.iter().any(|default| {
+            let entails = |other: &Clause| clause_entails(&concatenate(default, other), weaker);
+            parts.lower_ceiling.confidentiality.iter().any(entails)
+                || parts.release_condition.confidentiality.iter().any(entails)
+        })
     }
 }
 
@@ -166,21 +168,28 @@ impl FactoredLabel {
         self.confidentiality().is_empty() && self.exchange_units().is_empty()
     }
 
-    /// The label's clauses and exchange units, each as a label with the same
-    /// integrity. Whoever may read all of them may read the label.
-    pub(crate) fn parts(&self) -> impl Iterator<Item = Self> + '_ {
-        let part = |confidentiality, exchange_units| Self {
+    /// Whether `test` holds for each clause and each exchange unit of the label,
+    /// as a label of its own with the same integrity. Whoever may read all of
+    /// them may read the label.
+    pub(crate) fn each_part(&self, test: impl Fn(&Self) -> bool) -> bool {
+        self.plain
+            .confidentiality
+            .iter()
+            .all(|clause| test(&self.part(vec![clause.clone()], Vec::new())))
+            && self
+                .exchange_units
+                .iter()
+                .all(|unit| test(&self.part(Vec::new(), vec![unit.clone()])))
+    }
+
+    fn part(&self, confidentiality: Confidentiality, exchange_units: Vec<ExchangeUnit>) -> Self {
+        Self {
             plain: Label {
                 confidentiality,
                 integrity: self.plain.integrity.clone(),
             },
             exchange_units,
-        };
-        let clauses = self.plain.confidentiality.iter();
-        let units = self.exchange_units.iter();
-        clauses
-            .map(move |clause| part(vec![clause.clone()], vec![]))
-            .chain(units.map(move |unit| part(vec![], vec![unit.clone()])))
+        }
     }
 
     /// Returns the label without the marks that a person entered the text, or
@@ -210,7 +219,7 @@ impl FactoredLabel {
 
     pub(crate) fn has_deadlines(&self) -> bool {
         has_deadlines(self.confidentiality())
-            || self.exchange_units.iter().any(ExchangeUnit::has_deadlines)
+            || self.exchange_units.iter().any(|unit| unit.has_deadlines())
     }
 
     /// Returns the canonical class with each absolute deadline replaced by a slot.
@@ -299,29 +308,32 @@ impl FactoredLabel {
         )))
     }
 
-    pub(crate) fn transformed(&self, inputs: &[&Self], operation: &crate::Operation) -> Self {
-        let labels = inputs
-            .iter()
-            .map(|input| {
-                let mut label = input.plain.clone();
-                if !input.exchange_units.is_empty() && label.confidentiality.is_empty() {
-                    // A factored restriction still counts as a confidential input.
-                    label.confidentiality.push(vec![]);
-                }
-                label
-            })
-            .collect::<Vec<_>>();
-        let mut plain = self.plain.clone();
+    /// The label of what `operation` made of `inputs` and stored in this place.
+    pub(crate) fn transformed(&self, inputs: Vec<Self>, operation: &crate::Operation) -> Self {
+        let mut labels = Vec::with_capacity(inputs.len());
+        let mut confidentiality = self.plain.confidentiality.clone();
         let mut units = self.exchange_units.clone();
         for input in inputs {
-            plain
-                .confidentiality
-                .extend(input.plain.confidentiality.iter().cloned());
-            units.extend(input.exchange_units.iter().cloned());
+            confidentiality.extend_from_slice(&input.plain.confidentiality);
+            units.extend_from_slice(&input.exchange_units);
+            labels.push(input.into_operand());
         }
-        plain.integrity =
-            crate::decisions::exchange::derive_transformed_label(&labels, operation).integrity;
+        let derived = crate::decisions::exchange::derive_transformed_label(&labels, operation);
+        let plain = Label {
+            confidentiality,
+            integrity: derived.integrity,
+        };
         Self::canonicalize(plain, units)
+    }
+
+    /// The plain label as the input of a transformation.
+    fn into_operand(self) -> Label {
+        let mut label = self.plain;
+        if !self.exchange_units.is_empty() && label.confidentiality.is_empty() {
+            // A factored restriction still counts as a confidential input.
+            label.confidentiality.push(Vec::new());
+        }
+        label
     }
 
     /// Tests whether the two confidentiality expressions flow in both directions.
@@ -335,20 +347,23 @@ impl FactoredLabel {
         }
         // Lift the pinned clause comparison to the logical CNF without
         // storing a distributed copy or changing how empty clauses compare.
-        self.clauses().all(|source| {
-            destination
-                .clauses()
-                .any(|target| clause_entails(&target, &source))
-        })
+        self.plain
+            .confidentiality
+            .iter()
+            .all(|source| destination.entails(source))
+            && self
+                .exchange_units
+                .iter()
+                .all(|unit| unit.fits(destination))
     }
 
-    fn clauses(&self) -> impl Iterator<Item = Cow<'_, Clause>> {
-        self.plain.confidentiality.iter().map(Cow::Borrowed).chain(
-            self.exchange_units
-                .iter()
-                .flat_map(ExchangeUnit::clauses)
-                .map(Cow::Owned),
-        )
+    /// Whether one of the label's logical clauses entails `weaker`.
+    fn entails(&self, weaker: &Clause) -> bool {
+        self.plain
+            .confidentiality
+            .iter()
+            .any(|clause| clause_entails(clause, weaker))
+            || self.exchange_units.iter().any(|unit| unit.entails(weaker))
     }
 }
 
@@ -388,8 +403,7 @@ pub(crate) fn needs_time(clauses: &[Clause]) -> bool {
 fn has_deadlines(clauses: &[Clause]) -> bool {
     clauses
         .iter()
-        .flatten()
-        .any(|atom| matches!(atom, Atom::Expires(_)))
+        .any(|clause| clause.iter().any(|atom| matches!(atom, Atom::Expires(_))))
 }
 
 // This shape is used only for identity. Every expiry has the same marker.
