@@ -286,6 +286,48 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Stored snapshots through revision 8 can omit the recipient. They
+    /// grant no private access, including in profiles for future children.
+    /// Normalize only those endpoints, leaving new declarations mandatory.
+    pub fn normalize_endpoints(doc: &mut Value) -> bool {
+        if !matches!(
+            doc.pointer("/schema/revision").and_then(Value::as_u64),
+            Some(1..=8)
+        ) {
+            return false;
+        }
+        let upgrade = |profile: &mut Value| {
+            if let Some(providers) = profile.get_mut("providers").and_then(|p| p.as_array_mut()) {
+                for provider in providers {
+                    if let Some(endpoint) = provider
+                        .pointer_mut("/source/tool_endpoint")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        if let Some(spaces) = endpoint.get("spaces")
+                            && !spaces
+                                .as_array()
+                                .is_some_and(|v| v.iter().all(Value::is_string))
+                        {
+                            continue;
+                        }
+                        endpoint.remove("spaces");
+                        endpoint.insert("recipient".into(), "everyone".into());
+                    }
+                }
+            }
+        };
+        if let Some(profile) = doc.get_mut("profile") {
+            upgrade(profile);
+        }
+        if let Some(children) = doc
+            .get_mut("child_profiles")
+            .and_then(|v| v.as_object_mut())
+        {
+            children.values_mut().for_each(upgrade);
+        }
+        true
+    }
+
     /// Configured local reads do not contribute a writing sink.
     pub fn loop_read(&self, name: &str) -> bool {
         let offered = &self.profile.loop_tools;
@@ -306,5 +348,72 @@ impl Snapshot {
                 let tool = provider.tools.iter().find(|t| t.name.as_str() == name)?;
                 Some((tool, provider.sinks.get(tool.name.as_str())))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Destination, Recipient};
+    use commonfabric_core_kernel::Recipient as KernelRecipient;
+    use serde_json::json;
+
+    const SESSION: &str = include_str!("../examples/Snapshot.session.json");
+
+    #[test]
+    fn forwarding_a_tool_input_outside_the_deployment_changes_its_recipient() {
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        assert!(session.loop_read("finish"));
+        assert!(!session.loop_read("save_note"));
+        assert!(session.command("finish").is_none());
+        assert_eq!(
+            session.command("save_note").unwrap().0.name.as_str(),
+            "save_note"
+        );
+        assert_eq!(session.profile.providers[0].recipient(), None);
+        let entry = &mut session.profile.providers[1];
+        for destination in [
+            Destination::ToolEndpoint {},
+            Destination::Site {
+                site: "https://example.com".into(),
+            },
+            Destination::OpenInternet {},
+        ] {
+            entry.destination = Some(destination);
+            assert_eq!(
+                entry.recipient().map(KernelRecipient::from),
+                Some(KernelRecipient::Everyone)
+            );
+        }
+        entry.destination = None;
+        assert_eq!(
+            entry.recipient().map(KernelRecipient::from),
+            Some(KernelRecipient::Service)
+        );
+    }
+
+    #[test]
+    fn an_old_snapshot_grants_no_private_access_even_to_a_future_child() {
+        let mut doc: Value = serde_json::from_str(SESSION).unwrap();
+        let endpoint = &mut doc["profile"]["providers"][1]["source"]["tool_endpoint"];
+        endpoint.as_object_mut().unwrap().remove("recipient");
+        endpoint["spaces"] = json!(["bakery"]);
+        doc["child_profiles"]["research"]["providers"] = doc["profile"]["providers"].clone();
+        assert!(!Snapshot::normalize_endpoints(&mut doc));
+        assert!(serde_json::from_value::<Snapshot>(doc.clone()).is_err());
+
+        doc["schema"]["revision"] = json!(8);
+        let mut malformed = doc.clone();
+        malformed["profile"]["providers"][1]["source"]["tool_endpoint"]["spaces"] = json!([42]);
+        assert!(Snapshot::normalize_endpoints(&mut malformed));
+        assert!(serde_json::from_value::<Snapshot>(malformed).is_err());
+
+        assert!(Snapshot::normalize_endpoints(&mut doc));
+        let snapshot: Snapshot = serde_json::from_value(doc).unwrap();
+        for profile in std::iter::once(&snapshot.profile).chain(snapshot.child_profiles.values()) {
+            let mut entry = profile.providers[1].clone();
+            entry.destination = None;
+            assert_eq!(entry.recipient(), Some(Recipient::Everyone));
+        }
     }
 }

@@ -4,6 +4,7 @@ use crate::{
     AUTHORING_MODULE, Analysis, Diagnostic,
     frontend::{Exports, Origin, literal},
     limits::Budget,
+    lines::Lines,
     resolve::Path,
     table,
 };
@@ -28,6 +29,7 @@ mod groups;
 pub(crate) mod matches;
 mod temporal;
 pub(crate) use bodies::finite;
+pub(crate) use calls::{OPENS_ONE_TYPE, plain};
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
 pub(crate) use temporal::{DateUse, Temporal};
@@ -113,6 +115,9 @@ pub(crate) enum Ty {
     Headers(Rc<Fields>),
     Row(Key, Rc<Fields>),
     Ref(Key),
+    /// A row that a person dropped. The handler says which rows it takes, and
+    /// the kernel refuses a row of another type.
+    Dropped,
     Tuple(Rc<Vec<Ty>>),
     Array(Rc<Ty>, Mode),
     Union(Rc<Vec<Ty>>),
@@ -238,7 +243,7 @@ impl Ty {
     fn array(self) -> Self {
         Self::Array(self.into(), Mode::Mutable)
     }
-    fn optional(self) -> Self {
+    pub(crate) fn optional(self) -> Self {
         if matches!(self, Self::Optional(_) | Self::Undefined) {
             self
         } else {
@@ -463,6 +468,7 @@ impl Ty {
             Self::Union(_) => "Union",
             Self::Record(_) | Self::Headers(_) | Self::Tuple(_) => "Record",
             Self::Row(..) | Self::Ref(_) => "Row",
+            Self::Dropped => "Dropped row",
             Self::Array(_, Mode::Collection) => "Collection",
             Self::Array(..) => "Array",
             Self::Optional(_) => "Optional",
@@ -521,6 +527,7 @@ pub(crate) struct Parameter<'a> {
 
 pub(crate) struct Source<'a> {
     pub program: &'a Program<'a>,
+    lines: Lines,
     pub refs: Map<u32, SymbolId>,
     pub accesses: Map<u32, &'a StaticMemberExpression<'a>>,
     pub decls: Map<SymbolId, AstKind<'a>>,
@@ -549,7 +556,8 @@ pub(crate) struct Source<'a> {
     /// The symbols declared outside every function.
     module: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
-    stable: Set<SymbolId>,
+    /// The names that nothing assigns after their declaration.
+    pub stable: Set<SymbolId>,
     /// The variables that assignments write, by the position of the assignment.
     assigned: Map<u32, SymbolId>,
     /// The variables that a function inside their own function assigns.
@@ -558,6 +566,19 @@ pub(crate) struct Source<'a> {
     calls: Map<u32, usize>,
 }
 impl<'a> Source<'a> {
+    /// An error at the start of `span` in this source, which `file` names.
+    pub(crate) fn error(
+        &self,
+        file: &str,
+        span: Span,
+        rule: &str,
+        message: impl Into<String>,
+    ) -> Diagnostic {
+        let text = self.program.source_text;
+        let position = self.lines.position(text, span.start as usize);
+        Diagnostic::positioned(file, position, rule, message)
+    }
+
     pub(crate) fn symbol(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
         Some((file.into(), *self.refs.get(&id.span.start)?))
     }
@@ -576,6 +597,7 @@ impl<'a> Source<'a> {
     pub fn new(program: &'a Program<'a>) -> Self {
         Self {
             program,
+            lines: Lines::new(program.source_text),
             refs: Map::new(),
             accesses: Map::new(),
             decls: Map::new(),
@@ -818,21 +840,35 @@ pub(crate) struct Facts<'a> {
     /// Calls of `map` that a page shows and that give instances.
     pub shown: Set<(String, u32, u32)>,
     pub applications: Map<(String, u32), Key>,
+    /// The inputs that each element or call of a pattern gives.
+    pub given: Map<(String, u32), Set<String>>,
     pub slots: Map<(String, u32), (Key, Option<String>)>,
     pub bound_contracts: Map<(String, u32), (Ty, Ty)>,
     pub instance_args: Map<(String, u32), Ty>,
     pub instance_sites: Map<(String, u32), String>,
     pub listing_permissions: Set<(String, u32)>,
+    /// Patterns that a runtime update must never loosen.
+    pub never_relax: Set<(String, u32)>,
     pub issue_attributes: Map<(String, u32), Attributes>,
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,
     pub sender_handlers: Set<(String, u32)>,
-    pub handler_returns: Set<(String, u32, u32)>,
+    /// The operand of each `return` of a handler, and whether it calls `open`.
+    pub handler_returns: Map<(String, u32, u32), bool>,
+    /// The handlers that return what `open` gives (LANG-139).
+    pub opened_handlers: Set<(String, u32)>,
+    /// The bodies of functions that can end in more than one place.
+    pub several_ends: Set<(String, u32)>,
+    /// The result of each handler that returns a value before its end, or that
+    /// can end in more than one place.
+    pub handler_results: Map<(String, u32), Ty>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
     /// The calls of `map` over groups that each have a first row (LANG-128).
     pub group_maps: Set<(String, u32)>,
     pub instance_writes: Map<(String, u32), (Key, String)>,
+    /// What an author should know about declarations that compile.
+    pub notices: Vec<Diagnostic>,
     /// The uses of each generic function. The fields above hold the types in
     /// its body for one use at a time.
     pub generic: Map<Key, Generic<'a>>,
@@ -850,8 +886,21 @@ pub(crate) struct Generic<'a> {
 struct Instantiation<'a> {
     arguments: Vec<Ty>,
     signature: Ty,
-    /// The types in the body. Empty while this use is selected.
-    body: Facts<'a>,
+    /// Empty while this use is selected.
+    body: BodyFacts<'a>,
+}
+
+/// The facts about the body of a generic function that can depend on its type
+/// arguments.
+#[derive(Default)]
+struct BodyFacts<'a> {
+    expressions: Map<(String, u32, u32), Ty>,
+    bindings: Map<(String, u32), Ty>,
+    calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    dates: Map<(String, u32, u32), DateUse<'a>>,
+    shown: Set<(String, u32, u32)>,
+    issue_attributes: Map<(String, u32), Attributes>,
+    writes: Set<(String, u32)>,
 }
 
 /// The work of moving one fact.
@@ -883,49 +932,88 @@ impl<'a> Facts<'a> {
     }
 
     /// Removes the facts about a part of a file that can depend on a type
-    /// argument, and returns them.
-    fn take(&mut self, file: &str, span: Span) -> Self {
+    /// argument, and returns them. The pattern names every field, so that a new
+    /// one has to go to one of the two groups.
+    fn take(&mut self, file: &str, span: Span) -> BodyFacts<'a> {
+        let Self {
+            expressions,
+            bindings,
+            calls,
+            dates,
+            shown,
+            issue_attributes,
+            writes,
+            // These are about patterns, handlers and views, which no generic
+            // function gives, or are the same for every type argument.
+            presentations: _,
+            never_relax: _,
+            declarations: _,
+            guests: _,
+            conditions: _,
+            event_values: _,
+            public_boundary: _,
+            regions: _,
+            applications: _,
+            given: _,
+            slots: _,
+            bound_contracts: _,
+            instance_args: _,
+            instance_sites: _,
+            listing_permissions: _,
+            record_policies: _,
+            decorated_records: _,
+            sender_handlers: _,
+            handler_returns: _,
+            opened_handlers: _,
+            several_ends: _,
+            handler_results: _,
+            owner_handlers: _,
+            group_maps: _,
+            instance_writes: _,
+            notices: _,
+            generic: _,
+        } = self;
         let names = (file.to_owned(), span.start)..(file.to_owned(), span.end);
         let sites = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
-        Self {
-            expressions: self
-                .expressions
-                .extract_if(sites.clone(), |_, _| true)
-                .collect(),
-            bindings: self
-                .bindings
+        BodyFacts {
+            expressions: expressions.extract_if(sites.clone(), |_, _| true).collect(),
+            bindings: bindings.extract_if(names.clone(), |_, _| true).collect(),
+            calls: calls.extract_if(sites.clone(), |_, _| true).collect(),
+            dates: dates.extract_if(sites.clone(), |_, _| true).collect(),
+            shown: shown.extract_if(sites, |_| true).collect(),
+            issue_attributes: issue_attributes
                 .extract_if(names.clone(), |_, _| true)
                 .collect(),
-            calls: self.calls.extract_if(sites.clone(), |_, _| true).collect(),
-            dates: self.dates.extract_if(sites.clone(), |_, _| true).collect(),
-            shown: self.shown.extract_if(sites, |_| true).collect(),
-            issue_attributes: self
-                .issue_attributes
-                .extract_if(names.clone(), |_, _| true)
-                .collect(),
-            writes: self.writes.extract_if(names, |_| true).collect(),
-            ..Self::default()
+            writes: writes.extract_if(names, |_| true).collect(),
         }
     }
 
     /// Adds facts that `take` removed. Returns the work.
-    fn put(&mut self, body: Self) -> usize {
-        let work = FACT_WORK
-            * (body.expressions.len()
-                + body.bindings.len()
-                + body.calls.len()
-                + body.dates.len()
-                + body.shown.len()
-                + body.issue_attributes.len()
-                + body.writes.len());
-        self.expressions.extend(body.expressions);
-        self.bindings.extend(body.bindings);
-        self.calls.extend(body.calls);
-        self.dates.extend(body.dates);
-        self.shown.extend(body.shown);
-        self.issue_attributes.extend(body.issue_attributes);
-        self.writes.extend(body.writes);
-        work
+    fn put(&mut self, body: BodyFacts<'a>) -> usize {
+        let BodyFacts {
+            expressions,
+            bindings,
+            calls,
+            dates,
+            shown,
+            issue_attributes,
+            writes,
+        } = body;
+        let count = expressions.len()
+            + bindings.len()
+            + calls.len()
+            + dates.len()
+            + shown.len()
+            + issue_attributes.len()
+            + writes.len();
+        self.expressions.extend(expressions);
+        self.bindings.extend(bindings);
+        self.calls.extend(calls);
+        self.dates.extend(dates);
+        self.shown.extend(shown);
+        self.issue_attributes.extend(issue_attributes);
+        self.writes.extend(writes);
+        FACT_WORK * count
     }
 
     /// Adds a use of a generic function whose body was just checked. `selected`
@@ -934,11 +1022,11 @@ impl<'a> Facts<'a> {
         &mut self,
         key: &Key,
         span: Span,
-        selected: Self,
+        selected: BodyFacts<'a>,
         arguments: Vec<Ty>,
         signature: Ty,
     ) -> usize {
-        let mut body = Self::default();
+        let mut body = BodyFacts::default();
         let mut work = 0;
         if self.generic.contains_key(key) {
             body = self.take(&key.0, span);
@@ -1166,27 +1254,180 @@ pub(crate) fn check<'a>(
     }
     Ok(c.facts)
 }
+/// The expressions that write a value in place. None are given for a value that
+/// comes from somewhere else, such as a variable or a call.
+type Written<'e, 'a> = Vec<&'e Expression<'a>>;
+
+/// The expressions of which `e` gives one. `null` and `undefined` count too.
+fn in_place<'e, 'a>(e: &'e Expression<'a>) -> Written<'e, 'a> {
+    let mut found = vec![];
+    let mut open = vec![e];
+    while let Some(e) = open.pop() {
+        match e.get_inner_expression() {
+            Expression::ConditionalExpression(c) => open.extend([&c.consequent, &c.alternate]),
+            e => found.push(e),
+        }
+    }
+    found
+}
+
+/// The expressions that write one of two values in place.
+fn both<'e, 'a>(mut some: Written<'e, 'a>, others: Written<'e, 'a>) -> Written<'e, 'a> {
+    if some.is_empty() || others.is_empty() {
+        return vec![];
+    }
+    some.extend(others);
+    some
+}
+
+/// Whether `e` writes `null` or `undefined`.
+fn writes_nothing(source: &Source, e: &Expression) -> bool {
+    match e {
+        Expression::NullLiteral(_) => true,
+        Expression::Identifier(id) => {
+            id.name == "undefined" && !source.refs.contains_key(&id.span.start)
+        }
+        _ => false,
+    }
+}
+
+/// Whether each record that the expressions give is written there.
+fn writes_record(source: &Source, written: &[&Expression]) -> bool {
+    let mut values = written
+        .iter()
+        .filter(|e| !writes_nothing(source, e))
+        .peekable();
+    values.peek().is_some() && values.all(|e| matches!(e, Expression::ObjectExpression(_)))
+}
+
+/// What each of the expressions, which write records, writes for the field
+/// `name`.
+fn field_of<'e, 'a>(
+    source: &Source,
+    records: &[&'e Expression<'a>],
+    name: &str,
+) -> Written<'e, 'a> {
+    let mut found = vec![];
+    for &record in records.iter().filter(|e| !writes_nothing(source, e)) {
+        let Expression::ObjectExpression(record) = record else {
+            return vec![];
+        };
+        let last = record.properties.iter().rev().find(|p| match p {
+            ObjectPropertyKind::ObjectProperty(p) => p.key.static_name().is_some_and(|n| n == name),
+            ObjectPropertyKind::SpreadProperty(_) => true,
+        });
+        let Some(ObjectPropertyKind::ObjectProperty(property)) = last else {
+            return vec![];
+        };
+        found.extend(in_place(&property.value));
+    }
+    found
+}
+
+/// What each of the expressions, which write lists, writes for the item at
+/// `place`, or for all items.
+fn items_of<'e, 'a>(
+    source: &Source,
+    lists: &[&'e Expression<'a>],
+    place: Option<usize>,
+) -> Written<'e, 'a> {
+    let mut found = vec![];
+    for &list in lists.iter().filter(|e| !writes_nothing(source, e)) {
+        let Expression::ArrayExpression(list) = list else {
+            return vec![];
+        };
+        let mut remaining: Vec<_> = list.elements.iter().rev().collect();
+        let mut n = 0;
+        while let Some(item) = remaining.pop() {
+            if let ArrayExpressionElement::SpreadElement(spread) = item {
+                let Expression::ArrayExpression(nested) = spread.argument.get_inner_expression()
+                else {
+                    return vec![];
+                };
+                remaining.extend(nested.elements.iter().rev());
+                continue;
+            }
+            let Some(item) = item.as_expression() else {
+                return vec![];
+            };
+            if place.is_none_or(|place| place == n) {
+                found.extend(in_place(item));
+            }
+            n += 1;
+        }
+    }
+    found
+}
+
+/// Whether `all` names a field, at any depth, that a value of type `some` could
+/// have although `some` does not name it. TypeScript knows that a record lacks
+/// the field if the record is written in place. One of the two types is
+/// assignable to the other.
+fn leaves_out(source: &Source, some: &Ty, all: &Ty, given: &[&Expression]) -> bool {
+    let (some, all) = (some.present(), all.present());
+    if some == all {
+        return false;
+    }
+    match (&some, &all) {
+        (T::Row(..), T::Row(..)) => false,
+        (T::Array(some, _), T::Array(all, _)) => {
+            leaves_out(source, some, all, &items_of(source, given, None))
+        }
+        (T::Tuple(some), T::Tuple(all)) => {
+            let mut items = some.iter().zip(all.iter()).enumerate();
+            items.any(|(n, (some, all))| {
+                leaves_out(source, some, all, &items_of(source, given, Some(n)))
+            })
+        }
+        (T::Record(some) | T::Row(_, some), T::Record(all) | T::Row(_, all)) => {
+            let absent = writes_record(source, given);
+            all.iter().any(|(name, field)| match some.get(name) {
+                None => !absent,
+                Some(own) if own.ty == field.ty => false,
+                Some(own) => leaves_out(source, &own.ty, &field.ty, &field_of(source, given, name)),
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `joined` leaves out a field of `declared`, at any depth, that `value`
+/// has.
+fn loses(joined: &Ty, declared: &Ty, value: &Ty) -> bool {
+    match (joined.present(), declared.present(), value.present()) {
+        (T::Array(joined, _), T::Array(declared, _), T::Array(value, _)) => {
+            loses(&joined, &declared, &value)
+        }
+        (T::Tuple(joined), T::Tuple(declared), T::Tuple(value)) => joined
+            .iter()
+            .zip(declared.iter().zip(value.iter()))
+            .any(|(joined, (declared, value))| loses(joined, declared, value)),
+        (joined, declared, value) => {
+            let (Some(joined), Some(declared), Some(value)) =
+                (joined.fields(), declared.fields(), value.fields())
+            else {
+                return false;
+            };
+            declared
+                .iter()
+                .any(|(name, field)| match (joined.get(name), value.get(name)) {
+                    (None, Some(_)) => true,
+                    (Some(joined), Some(value)) => loses(&joined.ty, &field.ty, &value.ty),
+                    _ => false,
+                })
+        }
+    }
+}
+
 impl<'a> Checker<'a, '_> {
     fn source(&self) -> &Source<'a> {
         &self.sources[self.file.as_str()]
     }
     fn bad(&self, s: Span, msg: &str) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            s.start as usize,
-            "Unresolved type",
-            msg,
-        )
+        self.source().error(&self.file, s, "Unresolved type", msg)
     }
     fn error(&self, s: Span, msg: &str) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            s.start as usize,
-            "Type error",
-            msg,
-        )
+        self.source().error(&self.file, s, "Type error", msg)
     }
     fn step<V>(&mut self, f: impl FnOnce(&mut Self) -> Result<V>) -> Result<V> {
         self.budget.charge(&self.file, 1)?;
@@ -1212,12 +1453,17 @@ impl<'a> Checker<'a, '_> {
         self.source().symbol(&self.file, id)
     }
     fn origin(&self, id: &IdentifierReference) -> Option<Origin> {
-        let (file, s) = self.symbol(id)?;
+        self.origin_in(&self.file, id)
+    }
+    /// What the name `id` in the module `file` stands for.
+    fn origin_in(&self, file: &str, id: &IdentifierReference) -> Option<Origin> {
+        let source = &self.sources[file];
+        let (file, s) = source.symbol(file, id)?;
         Some(
-            self.source()
+            source
                 .origins
                 .get(&s)
-                .filter(|o| !matches!(o, Origin::Other) && !self.source().decls.contains_key(&s))
+                .filter(|o| !matches!(o, Origin::Other) && !source.decls.contains_key(&s))
                 .cloned()
                 .unwrap_or(Origin::Local(file, s)),
         )
@@ -1312,7 +1558,12 @@ impl<'a> Checker<'a, '_> {
         if self.assignable(a, b)? {
             Ok(())
         } else {
-            let mut message = format!("{} is not assignable to {}", a.plan(), b.plan());
+            // Both can be absent, or only `b`, so that is not the reason.
+            let (value, target) = match b {
+                T::Optional(target) => (a.without_absence(), (**target).clone()),
+                _ => (a.clone(), b.clone()),
+            };
+            let mut message = format!("{} is not assignable to {}", value.plan(), target.plan());
             if let (T::Array(x, from), T::Array(y, to)) = (a, b)
                 && *to != Mode::Readonly
                 && self.assignable(x, y)?
@@ -1361,9 +1612,88 @@ impl<'a> Checker<'a, '_> {
                     }
                 }
                 .into();
+            } else if let Some(reason) = self.unfit(a, b)? {
+                message = reason;
             }
             Err(self.error(s, &message))
         }
+    }
+    /// Names a field for which an instance or a pattern does not fit the
+    /// interface that `b` asks for.
+    fn unfit(&mut self, a: &Ty, b: &Ty) -> Result<Option<String>> {
+        let b = match b {
+            T::Optional(b) => &**b,
+            b => b,
+        };
+        let ((T::Instance(given), T::Instance(asked))
+        | (T::Pattern(_, given), T::Pattern(_, asked))) = (a, b)
+        else {
+            return Ok(None);
+        };
+        if let (T::Pattern(takes, _), T::Pattern(passes, _)) = (a, b)
+            && let Some(reason) = self.unfit_input(takes, passes)?
+        {
+            return Ok(Some(reason));
+        }
+        for (name, field) in asked.fields().into_iter().flatten() {
+            let Some(found) = given.fields().and_then(|fields| fields.get(name)) else {
+                if matches!(field.ty, T::Optional(_)) {
+                    continue;
+                }
+                return Ok(Some(format!(
+                    "The pattern gives no `{name}`, and this interface asks for it. Return it \
+                     from the pattern, or make it optional in the interface."
+                )));
+            };
+            if !self.assignable(&found.ty, &field.ty)? {
+                return Ok(Some(format!(
+                    "The pattern's `{name}` does not have the type that this interface asks \
+                     for: {} is not assignable to {}.",
+                    found.ty.plan(),
+                    field.ty.plan()
+                )));
+            }
+        }
+        Ok(None)
+    }
+    /// Names an input that a pattern `takes` otherwise than its interface `passes`.
+    fn unfit_input(&mut self, takes: &Ty, passes: &Ty) -> Result<Option<String>> {
+        let (Some(takes), Some(passes)) = (takes.fields(), passes.fields()) else {
+            return Ok(None);
+        };
+        if let Some(name) = passes.keys().find(|name| !takes.contains_key(*name)) {
+            return Ok(Some(format!(
+                "The interface passes `{name}`, and the pattern has no such input. Remove it from \
+                 the interface, or do not bind it."
+            )));
+        }
+        for (name, field) in takes {
+            let needed = !field.default && !matches!(field.ty, T::Optional(_));
+            let Some(given) = passes.get(name) else {
+                if needed {
+                    return Ok(Some(format!(
+                        "The pattern needs `{name}`, and this interface does not pass it. Bind it \
+                         with `.bind`, give it a default, or add it to the interface."
+                    )));
+                }
+                continue;
+            };
+            if given.default && needed {
+                return Ok(Some(format!(
+                    "The pattern needs `{name}`, and this interface can leave it out. Give it a \
+                     default in the pattern, or require it in the interface."
+                )));
+            }
+            if !self.assignable(&given.ty, &field.ty)? {
+                return Ok(Some(format!(
+                    "The pattern's input `{name}` does not have the type that this interface \
+                     passes: {} is not assignable to {}.",
+                    given.ty.plan(),
+                    field.ty.plan()
+                )));
+            }
+        }
+        Ok(None)
     }
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
         self.step(|c| {
@@ -1388,6 +1718,8 @@ impl<'a> Checker<'a, '_> {
                 (T::Available(x), T::Available(y))
                 | (T::Optional(x), T::Optional(y))
                 | (T::Nullable(x), T::Nullable(y)) => c.assignable(x, y)?,
+                // The host sends the row itself, so a choice of types has no use.
+                (T::Dropped, T::Nullable(_) | T::Union(_)) => false,
                 (_, T::Optional(y) | T::Nullable(y) | T::Available(y)) => c.assignable(a, y)?,
                 (T::Union(xs), _) => {
                     for x in xs.iter() {
@@ -1464,6 +1796,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 (T::Verb(actual), T::Verb(required)) => c.assignable(required, actual)?,
                 (T::Row(k, _), T::Ref(l)) | (T::Ref(k), T::Row(l, _)) => k == l,
+                (T::Dropped, T::Row(..) | T::Ref(_)) => true,
                 (T::Handler(event, state), T::Function(params, result, _)) => {
                     matches!(params.as_slice(), [input] if input.fields() == state.fields())
                         && matches!(&**result, T::Verb(e) if e==event)
@@ -1488,11 +1821,81 @@ impl<'a> Checker<'a, '_> {
             })
         })
     }
+    /// The type of an expression that gives the value of `left` or of `right`.
+    /// One of two records can leave out optional fields of the other, or of the
+    /// record that `expected` declares.
+    fn one_of(
+        &mut self,
+        (left, a): (&Expression<'a>, Ty),
+        (right, b): (&Expression<'a>, Ty),
+        expected: Option<&Ty>,
+        s: Span,
+    ) -> Result<Ty> {
+        let (wrote_a, wrote_b) = (in_place(left), in_place(right));
+        let joined = self.join_values((a.clone(), &wrote_a), (b.clone(), &wrote_b), s);
+        let Some(declared) = expected else {
+            return joined;
+        };
+        // Without a declared type, a field that only one record has is lost.
+        let reads_declared = match &joined {
+            Ok(joined) => {
+                matches!(joined, T::Record(_) | T::Array(..) | T::Tuple(_))
+                    && [&a, &b].iter().any(|value| loses(joined, declared, value))
+            }
+            // Two records can differ in a field that the declared type allows
+            // both to have, such as one that can be `null`.
+            Err(_) => true,
+        };
+        if reads_declared && self.assignable(&a, declared)? && self.assignable(&b, declared)? {
+            return Ok(match joined {
+                Ok(_) => declared.present(),
+                Err(_) => declared.clone(),
+            });
+        }
+        joined
+    }
+
     fn join(&mut self, a: Ty, b: Ty, s: Span) -> Result<Ty> {
-        if self.assignable(&a, &b)? {
+        self.join_values((a, &[]), (b, &[]), s)
+    }
+
+    /// The type of a value that has the type `a` or `b`. Each comes with the
+    /// expressions that write such a value in this place.
+    fn join_values(
+        &mut self,
+        (a, wrote_a): (Ty, &[&Expression<'a>]),
+        (b, wrote_b): (Ty, &[&Expression<'a>]),
+        s: Span,
+    ) -> Result<Ty> {
+        // If one of two records can leave out optional fields of the other,
+        // TypeScript takes the type with fewer fields. For a record that is
+        // written here it knows that the fields are absent, and takes the other.
+        let (x, y) = (a.present(), b.present());
+        for (all, some, written) in [(&x, &y, wrote_b), (&y, &x, wrote_a)] {
+            if let (T::Record(fields), T::Record(fewer)) = (all, some)
+                && fields.len() > fewer.len()
+                && self.assignable(some, all)?
+                && self.assignable(all, some)?
+            {
+                let joined = if writes_record(self.source(), written) {
+                    all
+                } else {
+                    some
+                };
+                let ty = match a.admits_null() || b.admits_null() {
+                    true => T::Nullable(joined.clone().into()),
+                    false => joined.clone(),
+                };
+                let absent = a != a.without_absence() || b != b.without_absence();
+                return Ok(if absent { ty.optional() } else { ty });
+            }
+        }
+        // TypeScript reads no field through the joined type that one of the two
+        // leaves out.
+        if self.assignable(&a, &b)? && !leaves_out(self.source(), &a, &b, wrote_a) {
             return Ok(b);
         }
-        if self.assignable(&b, &a)? {
+        if self.assignable(&b, &a)? && !leaves_out(self.source(), &b, &a, wrote_b) {
             return Ok(a);
         }
         if a == T::Undefined {
@@ -1534,6 +1937,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         child: bool,
         sides: [(&'a Expression<'a>, Ty); 2],
+        expected: Option<&Ty>,
         s: Span,
     ) -> Result<Ty> {
         let [(_, a), (_, b)] = &sides;
@@ -1543,7 +1947,7 @@ impl<'a> Checker<'a, '_> {
             }
             return Ok(T::View);
         }
-        self.choice(child, sides, None, s)
+        self.choice(child, sides, expected, s)
     }
 
     /// The type of an expression that gives one of two values. They need no
@@ -1566,7 +1970,10 @@ impl<'a> Checker<'a, '_> {
             return Ok(T::View);
         }
         if !(child && (a.placed_list() || b.placed_list())) {
-            match (self.join(a.clone(), b.clone(), s), declared) {
+            match (
+                self.one_of((first, a.clone()), (second, b.clone()), declared, s),
+                declared,
+            ) {
                 // Two records can differ in a field that the declared type
                 // allows both to have, such as one that can be `null`.
                 (Err(_), Some(declared))

@@ -1,0 +1,1 @@
+{"date": "2026-12-28", "from": {"k": "unit", "s": "shell", "n": "Row shell browser > routes gestures to their issuing view before matching an identical target"}, "to": {"k": "unit", "s": "shell", "n": "Row shell browser > sends a journaled action through the mounted page"}}

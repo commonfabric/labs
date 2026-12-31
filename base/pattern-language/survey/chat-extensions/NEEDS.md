@@ -182,9 +182,9 @@ control flow, without an authorized release.
       and ingress. Reject substitutions, replay and adoption of a draft.
 - [ ] Commit a reviewed installation with its durable nonce. Compare Dan's
       access under both values of `release_by_gesture` on a published reaction.
-- [x] Resolve both latest-20 listing queries with private omission audits.
-      Exercise `skip_for_integrity` off and on, strict RestrictedPoll refusal,
-      the two due sorts without loading notes and the strict note sort.
+- [x] Resolve both latest-20 listing queries with private omission audits. Check
+      omission for missing evidence, strict RestrictedPoll refusal, the two due
+      sorts without loading notes and the strict note sort.
 - [x] Compare the latest 50 identities and summaries in interleaved windows of
       1,000 and 10,000 messages. Check stored order, Whisper visibility, the
       indexed top 50 for Ada and strict refusal for Cy. Record index maintenance

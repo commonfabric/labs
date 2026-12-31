@@ -11,9 +11,10 @@ use commonfabric_core_ir::{
 use commonfabric_core_store::{
     binding::{Snapshot, SourceFiles, Store, StoredSourceBundle},
     instances::Instance,
+    space::follow::Refusal as ReleaseRefusal,
 };
 use commonfabric_core_verify::VerifiedPlan;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const GENERATIONS: u32 = 7;
 const MAPS: u32 = 9;
@@ -27,7 +28,6 @@ pub struct Cutover<'a> {
     pub follow: Follow,
     pub ingress: Hash,
     pub number: u64,
-    pub evidence: Option<commonfabric_core_kernel::succession::Evidence>,
     pub migration: Option<binding::ReleaseMigration>,
     pub previous: Option<&'a commonfabric_core_verify::PlanSchema<'a>>,
     pub plan: &'a VerifiedPlan<'a>,
@@ -93,7 +93,12 @@ pub(super) fn installed_declaration(
 /// Returns the retained lock for an installed release, including releases
 /// whose followers declined the source bundle.
 pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
-    let Some(mut row) = generation(store, hash)?.filter(|row| row.position != 0) else {
+    store.read(|s| release_lock_in(s, hash))
+}
+
+fn release_lock_in(s: &Snapshot<'_>, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+    let row = projection::get_in(s, GENERATIONS, hash.0)?;
+    let Some(mut row) = row.filter(|row| row.position != 0) else {
         return Ok(None);
     };
     match row.fields.remove(&2) {
@@ -106,11 +111,16 @@ pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec
 /// release installed it. An open space answers faster
 /// ([`SpaceInstance::plan_lock`]).
 pub fn plan_lock(store: &Store, plan: PlanHash) -> binding::Result<Option<Vec<u8>>> {
-    stored_lock(store, plan, || {
-        let own = generation(store, plan)?.filter(|row| row.position != 0);
-        match own {
+    store.read(|s| plan_lock_in(s, plan))
+}
+
+/// The same as [`plan_lock`] for a caller that has a snapshot.
+pub fn plan_lock_in(s: &Snapshot<'_>, plan: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+    stored_lock(s, plan, || {
+        let own = projection::get_in(s, GENERATIONS, plan.0)?;
+        match own.filter(|row| row.position != 0) {
             Some(_) => Ok(Some(plan)),
-            None => Ok(releases(store)?.get(&plan).copied()),
+            None => Ok(releases(s)?.get(&plan).copied()),
         }
     })
 }
@@ -118,23 +128,23 @@ pub fn plan_lock(store: &Store, plan: PlanHash) -> binding::Result<Option<Vec<u8
 /// Reads the lock that came with the last save of `plan`, or else with its last
 /// release.
 fn stored_lock(
-    store: &Store,
+    s: &Snapshot<'_>,
     plan: PlanHash,
     last_release: impl FnOnce() -> binding::Result<Option<PlanHash>>,
 ) -> binding::Result<Option<Vec<u8>>> {
-    if let Some(lock) = store.source_lock(plan)? {
+    if let Some(lock) = s.source_lock(plan)? {
         return Ok(Some(lock));
     }
     match last_release()? {
-        Some(release) => release_lock(store, release),
+        Some(release) => release_lock_in(s, release),
         None => Ok(None),
     }
 }
 
 /// Finds, for each plan that a release brought, the plan of the last release that
 /// did. The rows hold whole programs, so a space reads all of them only once.
-fn releases(store: &Store) -> binding::Result<BTreeMap<PlanHash, PlanHash>> {
-    let mut rows: Vec<_> = projection::load(store, GENERATIONS)?
+fn releases(s: &Snapshot<'_>) -> binding::Result<BTreeMap<PlanHash, PlanHash>> {
+    let mut rows: Vec<_> = projection::load_in(s, GENERATIONS)?
         .into_values()
         .filter(|row| row.position != 0)
         .collect();
@@ -241,11 +251,14 @@ pub fn retain_imports(store: &mut Store, imports: Vec<(PlanHash, Vec<u8>)>) -> b
 
 impl SpaceInstance {
     /// Each call borrows the writer for one bounded migration turn.
+    /// Starts a new release or replays one from the installation journal.
     pub fn begin_release<'a>(
         &mut self,
         input: &'a commonfabric_core_verify::upgrade::UpgradeCheckInput<'a>,
+        restored: bool,
     ) -> crate::upgrade::Result<Option<crate::upgrade::follow::Migration<'a>>> {
-        crate::upgrade::follow::Migration::begin(&mut self.store, input)
+        let removed = |id| self.admin.removed_instance(id);
+        crate::upgrade::follow::Migration::begin(&mut self.store, &removed, input, restored)
     }
 
     pub fn migrate_release(
@@ -255,11 +268,22 @@ impl SpaceInstance {
         job.turn(&mut self.store)
     }
 
+    /// The refusal that this comparison or a later one gave to a release.
+    pub fn release_refusal(
+        &self,
+        id: Hash,
+        digest: Hash,
+    ) -> binding::Result<Option<ReleaseRefusal>> {
+        self.store
+            .release_refusal(id, digest, crate::upgrade::COMPARISON)
+    }
+
     pub fn refuse_release(&mut self, id: Hash, digest: Hash, stage: &Stage) -> binding::Result<()> {
         self.store.refuse_release(
             id,
             digest,
-            commonfabric_core_store::space::follow::Refusal {
+            crate::upgrade::COMPARISON,
+            ReleaseRefusal {
                 reason: stage.refusal.clone().ok_or(INVALID)?,
                 changes: stage.changes.clone(),
                 difference: stage.difference.clone(),
@@ -382,17 +406,14 @@ impl SpaceInstance {
     /// The lock of a plan that the space holds, or `None` if neither a save nor
     /// a release installed it.
     pub fn plan_lock(&self, plan: PlanHash) -> binding::Result<Option<Vec<u8>>> {
-        stored_lock(&self.store, plan, || self.last_release(plan))
-    }
-
-    /// Returns the plan of the last release that installed `plan`, as its own
-    /// or as one of the patterns that it brought.
-    fn last_release(&self, plan: PlanHash) -> binding::Result<Option<PlanHash>> {
-        if let Some(releases) = self.releases.get() {
-            return Ok(releases.get(&plan).copied());
-        }
-        let releases = releases(&self.store)?;
-        Ok(self.releases.get_or_init(|| releases).get(&plan).copied())
+        let release = |s: &Snapshot<'_>| {
+            if let Some(releases) = self.releases.get() {
+                return Ok(releases.get(&plan).copied());
+            }
+            let releases = releases(s)?;
+            Ok(self.releases.get_or_init(|| releases).get(&plan).copied())
+        };
+        self.store.read(|s| stored_lock(s, plan, || release(s)))
     }
 
     /// The source record of an installed plan. The record of a release names a
@@ -424,6 +445,18 @@ impl SpaceInstance {
             debug: None,
             files: Some(files),
         }))
+    }
+
+    /// The version of the compiler that is known to give the plan of `running`
+    /// from its source. This does not read the source.
+    pub fn compiler_version(&self, running: &Saved) -> binding::Result<Option<String>> {
+        let Some(bundle) = running.bundle_id else {
+            return Ok(None);
+        };
+        match release_compiler(&self.store, running.plan_hash, bundle)? {
+            Some(version) => Ok(Some(version)),
+            None => self.store.compiler_version(running.plan_hash, bundle),
+        }
     }
 
     /// Returns true if `running` is an installed release whose bundle was kept,
@@ -471,10 +504,12 @@ impl SpaceInstance {
     /// Returns an instance that a release of its lineage moves to the new plan.
     /// An instance that a handler created keeps the plan it has.
     fn anchor(&self, lineage: LineageId) -> binding::Result<Option<Id>> {
-        let moving = self.store.read(|s| s.moving_instances(lineage))?;
+        let moving = self
+            .store
+            .read(|s| s.moving_instances(lineage, &BTreeSet::new()))?;
         let mut views = self.admin.instances.values();
         let anchor = views.find(|i| {
-            i.lineage == lineage && i.owning_row.is_none() && moving.contains(&i.instance_id)
+            i.lineage == lineage && i.owning_row.is_none() && moving.contains_key(&i.instance_id)
         });
         Ok(anchor.map(|view| view.instance_id))
     }
@@ -553,13 +588,19 @@ impl SpaceInstance {
             None
         };
         let mut links = projection::load(&self.store, RELEASE_LINKS)?;
+        let removed = |id| self.removed_instance(id);
         // The final directory turn holds the writer through settlement.
         let prior = match (self.running(lineage), offer.previous) {
             (None, None) => [0; 32],
             (Some(saved), Some(previous))
                 if saved.plan_hash == previous.hash()
-                    && crate::upgrade::broken_binding(&self.store, previous, offer.plan)?
-                        .is_none() =>
+                    && (offer.restored_position.is_some()
+                        || crate::upgrade::broken_binding(
+                            &self.store,
+                            &removed,
+                            &crate::upgrade::Moves::installed(previous, offer.plan),
+                        )?
+                        .is_none()) =>
             {
                 saved.plan_hash.0
             }
@@ -601,7 +642,6 @@ impl SpaceInstance {
                     digest,
                     restored_position: offer.restored_position,
                     migration: offer.migration.as_ref(),
-                    evidence: offer.evidence,
                 },
             )?;
             if let Some(previous) = offer.previous
@@ -752,7 +792,7 @@ mod tests {
                 created_at_position: 1,
                 is_root: false,
             };
-            space.admin.instances.insert(instance_id, view);
+            std::sync::Arc::make_mut(&mut space.admin.instances).insert(instance_id, view);
         }
         assert_eq!(space.anchor(lineage).unwrap(), Some(app));
     }

@@ -632,6 +632,7 @@ fn t_data_17_22_pattern_references_round_trip_and_instances_share_only_the_bound
             message_id: None,
         }],
         MemoPosition::default(),
+        None,
     );
     assert_eq!(
         field_reference(&link(1), id(30), &classes, Some(&floor), &mut labels),

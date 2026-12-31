@@ -69,17 +69,19 @@ value, and a stored write containing it faults.
 Row operations use a run-local overlay. The batch records row changes,
 creations, removals, collection edits, instance requests, sent events, and
 effect requests. Every staged source contributes to the label of the atomic
-admission decision. The previous label of a replaced field contributes only for
-a collaborative text, and for a shared field whose readers name the acting
-person. Replacing a field requires admission confidentiality to fit the field's
-declared label joined with the relation's existence label. Under CFC §8.12.4.1,
-an overwrite is checked against the declared floor only, never against the
-previous value's integrity. So a replacement may drop the previous value's
-evidence if the field declares no floor. The stored replacement carries the
-attempted integrity alongside admission confidentiality. A fault discards the
-whole batch. `Run::apply_rows` advances an in-memory snapshot for a subsequent
-event. The host owns transaction delivery, including dispatch of staged sent
-events.
+admission decision. The label of a replaced collaborative text contributes too.
+A shared field whose readers name the acting person can hold another person's
+value. Its label contributes if the decision to write does not fit the row's
+readers (LABEL-131). A list limit naming that person also keeps the previous
+label when the field has no such declared readers. Replacing a field requires
+admission confidentiality to fit the field's declared label joined with the
+relation's existence label. Under CFC §8.12.4.1, an overwrite is checked against
+the declared floor only, never against the previous value's integrity. So a
+replacement may drop the previous value's evidence if the field declares no
+floor. The stored replacement carries the attempted integrity alongside
+admission confidentiality. A fault discards the whole batch. `Run::apply_rows`
+advances an in-memory snapshot for a subsequent event. The host owns transaction
+delivery, including dispatch of staged sent events.
 
 Direct queries recompute from the snapshot and the overlay. The reference
 evaluates scans, array bindings, reference lookups, point reads, filters, maps,

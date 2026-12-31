@@ -3,6 +3,7 @@ use super::*;
 use commonfabric_core_exec::{
     Reference,
     eval::{DerivationCounters, QueryOutput},
+    runtime::{Limit, RepeatedCalls},
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
@@ -31,7 +32,7 @@ impl Tasks {
     fn source(functions: &str, list: &str) -> String {
         format!(
             r#"
-import {{generateText, handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
+import {{generateText, handler, isUnavailable, once, pattern, principalOf, searchText, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
 type Kind = {{ type: "plain" }} | {{ type: "marked"; mark: string }};
 {functions}
 interface Task {{ text: string; rank: number; parent?: Task }}
@@ -49,7 +50,22 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Compiles `list` with functions that it can call.
     pub fn with_functions(functions: &str, list: &str) -> Self {
-        let compiled = compile_pattern(&Self::source(functions, list));
+        Self::of(&Self::source(functions, list))
+    }
+
+    /// Compiles `list` for tasks that also have a `state` of this type.
+    pub fn with_state(state: &str, list: &str) -> Self {
+        let source = Self::source("", list);
+        let field = format!("rank: number; state: {state};");
+        Self::of(&source.replace("rank: number;", &field))
+    }
+
+    /// Compiles a pattern `Work` with a collection `tasks`.
+    pub fn of(source: &str) -> Self {
+        Self::with_plan(*compile_pattern(source))
+    }
+
+    pub(super) fn with_plan(compiled: commonfabric_core_compiler::CompiledPlan) -> Self {
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         let labels = LabelDictionary::new();
         let mut world = World::default();
@@ -113,8 +129,33 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         self.world.rows.insert(key(id), row);
     }
 
+    /// Sets the state of the task `id`. Returns whether the plan holds a state by
+    /// its place in a set of fixed texts.
+    pub fn set_state(&mut self, id: u16, state: &str) -> bool {
+        let relation = self.relation();
+        let field = FieldId(self.lock.fields[&relation.0].active["state"]);
+        let ty = self.plan.relations[&relation].fields[&field].ty.ty;
+        let place = match &self.plan.types[ty.0 as usize] {
+            TypeDef::Enum { cases } => cases.iter().find(|(_, text)| **text == state.into()),
+            _ => None,
+        };
+        let value = place.map_or_else(
+            || Value::Text(state.into()),
+            |(&place, _)| Value::Enum(place),
+        );
+        let is_fixed = place.is_some();
+        let value = Datum::new(value, self.labels.public());
+        let row = RowKey {
+            relation,
+            id: row_id(id),
+        };
+        let row = self.world.rows.get_mut(&row).unwrap();
+        row.fields.insert(field, value);
+        is_fixed
+    }
+
     /// Makes it private that the task `id` exists.
-    fn hide(&mut self, id: u16) {
+    pub(super) fn hide(&mut self, id: u16) {
         let label = self.labels.intern(private()).unwrap();
         let mut rows = self.world.rows.keys().cloned();
         let key = rows.find(|key| key.id == row_id(id)).unwrap();
@@ -152,6 +193,40 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         (output.unwrap(), skipped.into_inner())
     }
 
+    /// Evaluates the list as a paint does. Each function call that is equal to
+    /// one in `calls` uses its result. Returns the list, or its limit, and the
+    /// fuel that its functions used.
+    #[allow(clippy::type_complexity)]
+    pub fn paint(
+        &mut self,
+        calls: Option<&RepeatedCalls>,
+        fuel: u64,
+    ) -> (Result<Vec<(Id, Datum)>, Option<(Limit, u64)>>, u64) {
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let mut evaluator = Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        evaluator.repeated_calls = calls;
+        let query = self.query();
+        let mut counts = EvalCounters::default();
+        let output = evaluator
+            .as_view()
+            .query(query, &[], &mut self.labels, fuel, &mut counts);
+        let rows = output.map(|output| {
+            let rows = output.rows.into_iter();
+            rows.map(|row| (row.id, row.record)).collect()
+        });
+        (rows.map_err(|_| counts.limit), counts.function_steps)
+    }
+
     /// Evaluates the list by the shortcuts, by plain interpretation, and by the
     /// reference interpreter, which have to agree.
     pub fn list(&mut self) -> Result<QueryOutput, Refusal> {
@@ -181,6 +256,14 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             (output.existence.clone(), rows.collect::<Vec<_>>())
         };
         assert_eq!(direct.as_ref().map(parts), plain.as_ref().map(parts));
+        evaluator.derivations = None;
+        let calls = RepeatedCalls::default();
+        evaluator.repeated_calls = Some(&calls);
+        for _ in 0..2 {
+            let repeated = run(&evaluator);
+            assert_eq!(direct.as_ref().map(parts), repeated.as_ref().map(parts));
+        }
+        evaluator.repeated_calls = None;
         let expected = oracle_query(&evaluator, query, &[], &mut self.labels).result;
         match (&direct, expected) {
             (Ok(output), Ok(expected)) => {
@@ -208,6 +291,16 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     /// Reads the list as a view does, where a failed row fails by itself. In a
     /// pattern with a user interface this is the list that it renders.
     pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
+        self.measured_view().0
+    }
+
+    /// Reads the view, and says how much fuel that used.
+    pub(super) fn measured_view(
+        &mut self,
+    ) -> (
+        commonfabric_core_exec::availability::Outcome<QueryOutput>,
+        u64,
+    ) {
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);
@@ -216,7 +309,8 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         let mut queries = self.plan.views.values().map(|view| view.query);
         let is_list = |query: &QueryId| self.plan.queries[query].parameters.is_empty();
         let query = queries.rfind(is_list).unwrap();
-        Evaluator::new(
+        let mut counts = EvalCounters::default();
+        let output = Evaluator::new(
             &verified,
             &self.world,
             &alice,
@@ -224,13 +318,8 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             &bindings,
             &authority,
         )
-        .available_query(
-            query,
-            &[],
-            &mut self.labels,
-            1_000_000,
-            &mut EvalCounters::default(),
-        )
+        .available_query(query, &[], &mut self.labels, 1_000_000, &mut counts);
+        (output, counts.fuel_used)
     }
 
     /// The value of the first column of a pattern without a list, with the label
@@ -667,6 +756,33 @@ fn a_fault_has_the_label_of_every_row_read() {
             }
         }
         assert_eq!(private, [true; 2]);
+    }
+}
+
+/// The texts of a computed row are parts of an array that the plan fills.
+#[test]
+fn a_search_over_computed_rows_reads_their_texts() {
+    for options in ["", ", weights: [2, 1]"] {
+        let functions = format!(
+            r#"
+function found(text: string, query: string): string {{
+  const rows = [{{ name: "blue", note: text }}, {{ name: "red", note: "hat" }}];
+  return searchText(rows, query, {{ fields: (r) => [r.name, r.note]{options} }}).map((hit) => hit.row.name).join(" ");
+}}"#
+        );
+        let list = r#"{ list: s.tasks.map((t) => ({ a: found(t.text, "scarf"), b: found(t.text, "hat") })) }"#;
+        let mut tasks = Tasks::with_functions(&functions, list);
+        tasks.insert(1, private(), "long scarf", None);
+        let output = tasks.list().unwrap();
+        let found = first_field(&output.rows[0].record);
+        let Value::Record(fields) = &*found.value else {
+            panic!("{found:?}");
+        };
+        let own = tasks.labels.intern(private()).unwrap();
+        let fields: Vec<_> = fields.values().collect();
+        assert_eq!(*fields[0].value, Value::Text("blue".into()));
+        assert_eq!(*fields[1].value, Value::Text("red".into()));
+        assert!(fields.iter().all(|field| field.label == own));
     }
 }
 

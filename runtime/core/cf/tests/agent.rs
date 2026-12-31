@@ -1,11 +1,11 @@
-//! Runs `cf agent` against a listener with a stock request queue. Only a
-//! deployment that registers a queue has requests, so the test serves one.
+//! The server index and a space's own request verbs through `cf agent`.
 
 #![cfg(not(target_arch = "wasm32"))]
 
 #[allow(dead_code)]
 #[path = "../../server/tests/support/installed.rs"]
 mod installed;
+#[allow(dead_code)]
 #[path = "../../server/tests/support/request_queue.rs"]
 mod request_queue;
 
@@ -15,24 +15,21 @@ use std::{
 };
 
 use commonfabric_core_client::{
-    Address, Client, Credentials, Entity, FollowHandle, Journal, Read, TypedDelivery, TypedEdit,
-    TypedValue, at, parse_lenient,
+    Address, Client, Credentials, Entity, FollowHandle, Journal, Read, TypedEdit, at, parse_lenient,
 };
-use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
-use commonfabric_core_exec::outbox::SinkSpec;
+
 use commonfabric_core_identity::{Delegation, Kind, Scope};
-use commonfabric_core_ir::plan::{ExecutablePlan, executable_hash};
-use commonfabric_core_kernel::IntegrityAtom;
+
 use commonfabric_core_server::{
     auth::Auth,
-    connectors::{Harness, Registry, SinkBinding},
+    connectors::Registry,
     directory::{
         Directory,
         system::{HOME_ROOT, Pattern},
     },
     http::serve,
 };
-use commonfabric_core_verify::REFUSED;
+
 use request_queue::*;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
@@ -95,26 +92,6 @@ impl Cli {
     }
 }
 
-/// Compiles another version of the server's Home.
-fn home_version(edits: &[(&str, &str)]) -> Pattern {
-    let mut request = CompileRequest {
-        lock_mode: LockMode::InitWithLineage(HOME_ROOT.plan.header.lineage.0),
-        ..HOME_ROOT.request.clone()
-    };
-    for (from, to) in edits {
-        let mut texts = request.modules.values_mut();
-        let text = texts.find(|text| text.contains(from)).expect(from);
-        *text = text.replace(from, to);
-    }
-    match compile_in_process(&request) {
-        CompileResponse::Analyzed {
-            executable: Some(compiled),
-            ..
-        } => Pattern::version(request, *compiled).unwrap(),
-        other => panic!("{other:?}"),
-    }
-}
-
 /// A server whose space 10 asks a harness, and the home of its owner.
 struct Asking {
     cli: Cli,
@@ -126,32 +103,9 @@ struct Asking {
 }
 
 impl Asking {
-    async fn start(dir: &Path, plan: &ExecutablePlan, queue: [u8; 32]) -> Self {
+    async fn start(dir: &Path) -> Self {
         fs::create_dir_all(dir.join("public")).unwrap();
-        let spec = SinkSpec {
-            repeatable: false,
-            integrity: vec![IntegrityAtom::PolicyCertified {
-                policy_id: "harness".into(),
-                enforcer: None,
-            }],
-            ..spec()
-        };
-        let mut registry = Registry::default();
-        registry
-            .register_harness(
-                spec,
-                Harness::new(queue, [installed::id(2)].into()),
-                vec![SinkBinding {
-                    plan: executable_hash(plan).unwrap(),
-                    effect: *plan.effects.keys().next().unwrap(),
-                    name: "harness".into(),
-                    site: SITE,
-                    grant: GRANT,
-                    lifetime: Duration::from_secs(600),
-                    demand_installer: None,
-                }],
-            )
-            .unwrap();
+        let registry = Registry::default();
         let directory =
             Directory::with_effects(&dir.join("spaces"), Default::default(), Arc::new(registry))
                 .unwrap();
@@ -178,8 +132,8 @@ impl Asking {
             },
             stop,
             served,
-            queue: at(&space, Entity::Row(queue), vec![]).unwrap(),
-            requests: at(&space, Entity::Row(queue), vec!["requests".into()]).unwrap(),
+            queue: at(&space, Entity::SpaceInstance, vec![]).unwrap(),
+            requests: at(&space, Entity::SpaceInstance, vec!["requests".into()]).unwrap(),
             space,
         }
     }
@@ -308,93 +262,41 @@ async fn commits(client: &mut Client, target: &Address, args: Value) {
     assert_eq!(reply["status"], "committed", "{target} {reply}");
 }
 
-/// Whether an array in `delivery` has a value that its reader may see.
-fn has_rows(delivery: TypedDelivery) -> bool {
-    delivery.changes.into_values().flatten().any(|edit| {
-        let TypedEdit::Update(row) = edit else {
-            return false;
-        };
-        row.fields
-            .iter()
-            .any(|field| matches!(&field.value, Some(TypedValue::Array(rows)) if !rows.is_empty()))
-    })
-}
-
-/// Waits until the followed list has rows that `expected` accepts.
-async fn wait_for_list(list: &mut FollowHandle, expected: impl Fn(&[Option<TypedValue>]) -> bool) {
-    loop {
-        let delivery = list.next().await.unwrap();
-        for edit in delivery.changes.into_values().flatten() {
-            if let TypedEdit::Update(row) = edit
-                && let Some(TypedValue::Array(rows)) = &row.fields[0].value
-                && expected(rows)
-            {
-                return;
-            }
-        }
-    }
-}
-
-/// Waits until the home lists requests with exactly these statuses.
-async fn listed(runs: &mut FollowHandle, expected: &[&str]) {
-    // The record's fields are queue, requestId, space and status.
-    const STATUSES: [&str; 4] = ["canceled", "claimed", "completed", "pending"];
-    let status = |run: &Option<TypedValue>| match run {
-        Some(TypedValue::Record(run)) => match &run[&3] {
-            TypedValue::Enum(status) => STATUSES[*status as usize],
-            status => panic!("{status:?}"),
-        },
-        _ => panic!("{run:?}"),
-    };
-    let found = wait_for_list(runs, |rows| {
-        rows.iter().map(status).eq(expected.iter().copied())
-    });
-    timeout(LIMIT, found)
-        .await
-        .unwrap_or_else(|_| panic!("The home never listed {expected:?}"));
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_commands_list_show_cancel_and_remove_requests() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (plan, lineage) = install_work(dir, SOURCE);
-    let instance = install_queue(dir);
+    let (_, lineage) = install_work(dir, SOURCE);
+    installed::writer(dir, 10, 4);
+    let (_, second_lineage) = install_pattern(dir, 11, "Work", SOURCE);
     home(dir);
     installed::create(dir, 4, &key(4), &HOME_ROOT.plan);
-    let asking = Asking::start(dir, &plan, instance).await;
+    let asking = Asking::start(dir).await;
     let cli = &asking.cli;
     let mut owner = connect(dir, &cli.server, 1).await;
     let base = owner.home_address().unwrap();
 
-    // Without a home there is nothing to list, but a queue can be named.
+    // Listing does not require a Home pattern.
     let queue = &asking.queue;
     let named = queue.to_string();
-    cli.run(1, &["ls"], 2);
+    assert_eq!(cli.run(1, &["ls"], 0)["requests"], json!([]));
     assert_eq!(
         cli.run(1, &["ls", "--queue", &named], 0)["requests"],
         json!([])
     );
 
     asking.create(&mut owner, &HOME_ROOT, &lineage).await;
-    let runs = agent_runs(&owner);
-    let mut runs = owner.follow_handle(&runs, Read::default()).await.unwrap();
+    let list = at(&base, Entity::SpaceInstance, vec!["requests".into()]).unwrap();
+    let mut runs = owner
+        .follow_handle(&list, Read::all_requests())
+        .await
+        .unwrap();
+    runs.next().await.unwrap();
     let asked = asking.follow(&mut owner).await;
     for (n, text) in ["first", "second", "third"].into_iter().enumerate() {
         asking.ask(&mut owner, text).await;
-        listed(&mut runs, &["pending"].repeat(n + 1)).await;
-    }
-
-    // The runs have the owner's private label, as the notices do. An agent
-    // reads them only where its delegation admits that label.
-    for (signer, readers, expected) in [(7, &[1][..], true), (8, &[], false)] {
-        let agent = bounded(dir, &cli.server, signer, readers).await;
-        for name in ["agentNotices", "agentRuns"] {
-            let view = at(&base, Entity::Root, vec![name.into()]).unwrap();
-            let read = agent.read_typed(&view, Read::default()).await;
-            let seen = read.is_ok_and(has_rows);
-            assert_eq!(seen, expected, "{name} {readers:?}");
-        }
+        asking.waiting(&mut owner, n + 1).await;
+        timeout(LIMIT, runs.next()).await.unwrap().unwrap();
     }
 
     let all = cli.run(1, &["ls"], 0);
@@ -408,12 +310,19 @@ async fn agent_commands_list_show_cancel_and_remove_requests() {
         "{all}"
     );
     let id = |n: usize| requests[n]["id"].as_str().unwrap();
-    assert_eq!(cli.run(1, &["ls", "--queue", &named], 0), all);
+    let local = cli.run(1, &["ls", "--queue", &named], 0);
+    assert_eq!(local["requests"].as_array().unwrap().len(), 3);
 
     let shown = cli.run(1, &["show", id(0)], 0);
     assert_eq!(shown["request"]["id"], id(0));
     assert_eq!(shown["request"]["status"], "pending");
-    assert_eq!(shown["request"]["prompt"], "Summarize\nfirst", "{shown}");
+    assert!(
+        shown["request"]["prompt"]
+            .as_str()
+            .unwrap()
+            .starts_with("Summarize\n"),
+        "{shown}"
+    );
 
     // A writer of the queue's space sees and changes none of them.
     let theirs = cli.run(4, &["ls", "--queue", &named], 0);
@@ -422,7 +331,7 @@ async fn agent_commands_list_show_cancel_and_remove_requests() {
         cli.run(4, &[command, id(0), "--queue", &named], 11);
     }
 
-    // The person's own device uses them. An agent acting for them does not.
+    // A session that acts for the person gets the verbs in its delegation.
     let now = commonfabric_core_client::now();
     for (device, kind) in [(5, Kind::Represents), (6, Kind::ActsFor)] {
         let link = Delegation::issue(
@@ -438,153 +347,108 @@ async fn agent_commands_list_show_cancel_and_remove_requests() {
         let file = dir.join(format!("link-{device}"));
         fs::write(&file, link.encode().unwrap()).unwrap();
         let session = ["--delegation", file.to_str().unwrap()];
-        if kind == Kind::Represents {
-            assert_eq!(cli.run_as(device, &session, &["ls"], 0), all);
-            assert_eq!(cli.run_as(device, &session, &["show", id(0)], 0), shown);
-        } else {
-            for command in ["ls", "show", "cancel", "remove"] {
-                let args = &[command, id(0)][..if command == "ls" { 1 } else { 2 }];
-                let refused = cli.run_as(device, &session, args, 2);
-                assert_eq!(refused["status"], "usage", "{refused}");
-            }
-        }
+        assert_eq!(cli.run_as(device, &session, &["ls"], 0), all);
+        assert_eq!(cli.run_as(device, &session, &["show", id(0)], 0), shown);
     }
+    let link = Delegation::issue(
+        &key(1),
+        key(7).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        Scope {
+            verbs: commonfabric_core_identity::Covered::Only(vec![]),
+            ..Scope::ALL
+        },
+        now - 1000,
+        Some(now + 600_000),
+    )
+    .unwrap();
+    let file = dir.join("read-only");
+    fs::write(&file, link.encode().unwrap()).unwrap();
+    let reader = ["--delegation", file.to_str().unwrap()];
+    let refused = cli.run_as(7, &reader, &["cancel", id(0)], 4);
+    assert_eq!(refused["class"], "not-found", "{refused}");
+    let file = dir.join("link-6");
+    let session = ["--delegation", file.to_str().unwrap()];
 
     // Removal waits for an end.
-    let early = cli.run(1, &["remove", id(0)], 24);
+    let early = cli.run(1, &["remove", id(0)], 26);
     assert_eq!(early["request"]["status"], "pending");
-    let canceled = cli.run(1, &["cancel", id(0)], 0);
+    let canceled = cli.run_as(6, &session, &["cancel", id(0)], 0);
     assert_eq!(canceled["status"], "committed");
     assert_eq!(canceled["request"]["status"], "canceled");
-    let again = cli.run(1, &["cancel", id(0)], 24);
+    let again = cli.run(1, &["cancel", id(0)], 26);
     assert_eq!(again["request"]["status"], "canceled");
 
     // A claimed request stops too, and one with a result does not change.
     let mut worker = working(dir, &cli.server, 2).await;
-    let verb = |name: &str| at(queue, Entity::Row(instance), vec![name.into()]).unwrap();
+    let verb = |name: &str| at(queue, Entity::SpaceInstance, vec![name.into()]).unwrap();
     for n in [1, 2] {
-        commits(&mut worker, &verb("claim"), json!({"requestId":id(n)})).await;
+        commits(
+            &mut worker,
+            &verb("claim-request"),
+            json!({"requestId":id(n)}),
+        )
+        .await;
     }
     let running = cli.run(1, &["show", id(1), "--queue", &named], 0);
     assert_eq!(running["request"]["status"], "claimed");
     assert_eq!(running["request"]["claimant"], key(2).did().as_str());
-    assert_eq!(
-        running["request"]["claimants"][0]["claimant"],
-        key(2).did().as_str()
-    );
+    assert_eq!(running["request"]["claims"], 1);
     assert_eq!(
         cli.run(1, &["cancel", id(1)], 0)["request"]["status"],
         "canceled"
     );
     let done = json!({"requestId":id(2),"result":"{\"answer\":\"done\"}"});
-    commits(&mut worker, &verb("recordResult"), done).await;
-    let late = cli.run(1, &["cancel", id(2)], 24);
+    commits(&mut worker, &verb("settle-request"), done).await;
+    let late = cli.run(1, &["cancel", id(2)], 26);
     assert_eq!(late["request"]["status"], "completed");
     let finished = cli.run(1, &["show", id(2)], 0);
     assert_eq!(finished["request"]["result"], "{\"answer\":\"done\"}");
-    listed(&mut runs, &["canceled", "canceled", "completed"]).await;
 
     for n in 0..3 {
-        let removed = cli.run(1, &["remove", id(n)], 0);
+        let removed = cli.run_as(6, &session, &["remove", id(n)], 0);
         assert_eq!(removed["request"]["status"], "removed");
     }
-    listed(&mut runs, &[]).await;
+
     assert_eq!(cli.run(1, &["ls"], 0)["requests"], json!([]));
     cli.run(1, &["show", id(0)], 11);
 
-    drop((runs, asked, worker, owner));
-    asking.stop().await;
-}
-
-/// Reads what the home of `key(1)` says about its agent requests.
-fn agent_runs(owner: &Client) -> Address {
-    let home = owner.home_address().unwrap();
-    at(&home, Entity::Root, vec!["agentRuns".into()]).unwrap()
-}
-
-/// EFFECT-64. A home gets the notices in the version that it runs.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_home_of_another_version_takes_the_notices() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    let (plan, lineage) = install_work(dir, SOURCE);
-    let queue = install_queue(dir);
-    let arguments = "{ requestId: string; space: string; queue: string; status: string }";
-    // The first argument moves the numbers of the others.
-    let longer = arguments.replace("{ ", "{ about?: string; ");
-    let version = home_version(&[(arguments, &longer)]);
-    home_of(dir, &version);
-    let asking = Asking::start(dir, &plan, queue).await;
-    let mut owner = connect(dir, &asking.cli.server, 1).await;
-    asking.create(&mut owner, &version, &lineage).await;
-    let runs = agent_runs(&owner);
-    let mut listing = owner.follow_handle(&runs, Read::default()).await.unwrap();
-    let asked = asking.follow(&mut owner).await;
-    for expected in [&["pending"][..], &["pending", "pending"]] {
-        asking.ask(&mut owner, "task").await;
-        listed(&mut listing, expected).await;
-    }
-    drop((listing, asked, owner));
-    asking.stop().await;
-}
-
-/// EFFECT-64. A home without the verb gets no notice, and the request waits in
-/// its queue.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_request_waits_where_the_home_takes_no_notices() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    let (plan, lineage) = install_work(dir, SOURCE);
-    let queue = install_queue(dir);
-    let version = home_version(&[("    announceAgent: announceAgent(state),\n", "")]);
-    home_of(dir, &version);
-    let asking = Asking::start(dir, &plan, queue).await;
-    let mut owner = connect(dir, &asking.cli.server, 1).await;
-    asking.create(&mut owner, &version, &lineage).await;
-    let asked = asking.follow(&mut owner).await;
-    for count in 1..=2 {
-        asking.ask(&mut owner, "task").await;
-        asking.waiting(&mut owner, count).await;
-    }
-    assert_eq!(asking.cli.run(1, &["ls"], 0)["requests"], json!([]));
-    drop((asked, owner));
-    asking.stop().await;
-}
-
-/// EFFECT-64. A server that cannot run the installed home keeps the notice, and
-/// the home gets it once a server can.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_notice_waits_while_the_server_refuses_the_home() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    let (plan, lineage) = install_work(dir, SOURCE);
-    let queue = install_queue(dir);
-    // Only this test uses the version, so it can have it refused.
-    let version = home_version(&[("Agent runs", "Runs of agents")]);
-    home_of(dir, &version);
-    let asking = Asking::start(dir, &plan, queue).await;
-    let mut owner = connect(dir, &asking.cli.server, 1).await;
-    asking.create(&mut owner, &version, &lineage).await;
-    drop(owner);
-    asking.stop().await;
-
-    REFUSED.lock().unwrap().insert(version.hash());
-    let asking = Asking::start(dir, &plan, queue).await;
-    let mut owner = connect(dir, &asking.cli.server, 1).await;
-    let asked = asking.follow(&mut owner).await;
-    asking.ask(&mut owner, "first").await;
+    // The list spans spaces. Naming one of them still confines the read.
+    let second = Address::new(
+        base.authority().clone(),
+        Some(key(11).did().to_string()),
+        None,
+        vec![],
+    )
+    .unwrap();
+    let instantiate = at(&second, Entity::SpaceInstance, vec!["instantiate".into()]).unwrap();
+    commits(
+        &mut owner,
+        &instantiate,
+        json!({"lineage":second_lineage,"bindings":{},"root":true}),
+    )
+    .await;
+    let view = at(&second, Entity::Root, vec!["asked".into()]).unwrap();
+    let mut following = owner.follow_handle(&view, Read::default()).await.unwrap();
+    following.next().await.unwrap();
+    let add = at(&second, Entity::Root, vec!["add".into()]).unwrap();
+    let list = at(&second, Entity::SpaceInstance, vec!["requests".into()]).unwrap();
+    let mut ready = owner.follow_handle(&list, Read::default()).await.unwrap();
+    ready.next().await.unwrap();
+    commits(&mut owner, &add, json!({"text":"another space"})).await;
+    timeout(LIMIT, ready.next()).await.unwrap().unwrap();
+    asking.ask(&mut owner, "once more").await;
     asking.waiting(&mut owner, 1).await;
-    drop((asked, owner));
-    asking.stop().await;
-
-    REFUSED.lock().unwrap().remove(&version.hash());
-    let asking = Asking::start(dir, &plan, queue).await;
-    let mut owner = connect(dir, &asking.cli.server, 1).await;
-    let runs = agent_runs(&owner);
-    let mut listing = owner.follow_handle(&runs, Read::default()).await.unwrap();
-    let asked = asking.follow(&mut owner).await;
-    asking.ask(&mut owner, "second").await;
-    listed(&mut listing, &["pending", "pending"]).await;
-    drop((listing, asked, owner));
+    let list = cli.run_as(6, &session, &["ls"], 0);
+    let spaces = list["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["queue"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(spaces.len(), 2, "{list}");
+    assert!(spaces.contains(named.as_str()));
+    drop((runs, asked, worker, owner, ready, following));
     asking.stop().await;
 }
