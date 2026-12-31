@@ -4,7 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
+    sync::Arc,
+};
 
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::{
@@ -13,22 +16,22 @@ use commonfabric_core_ir::{
     plan::{
         ExecutablePlan, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash, RefKind,
         SiteId, SubPlanTarget, TypeDef, TypeId, VectorSource, decode_executable, encode_executable,
-        executable_hash,
+        executable_hash, executable_lineage,
     },
 };
-use commonfabric_core_kernel::{Clearance, LabelDictionary, trusted::SessionCrypto};
+use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use commonfabric_core_store::space::writer_audit::{SaveApproval, WriterChanges};
 use commonfabric_core_store::{
     binding::{
         self, Error, Row, SourceFiles, SourceInstall, SourcePlan, Store, StoredSourceBundle, Writer,
     },
     events::{Admission, AdmittedEvent, EventTarget},
-    history::{self, Branch, BranchEvent, MergeReport, RecoveryReport, UndoReport},
+    history::{self, Branch, BranchEvent, HOST, MergeReport, RecoveryReport, UndoReport},
     instances::{Binding, Instance, Labeled, Source, mint_instance},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         RelationKey, Value,
-        outcome::{Disposition, ReasonClass, Unsupported},
+        outcome::{Disposition, Limit, ReasonClass, Unsupported},
     },
     sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
@@ -38,17 +41,23 @@ use commonfabric_core_verify::{
     PlanRejection, PlanSchema, VerifiedPlan,
     upgrade::{
         Change as SchemaEdit, ConsumerContract, LabelBasis, LockSnapshot, LockUpgradeInput,
-        RowWork, SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
+        RowWork, SchemaChange, UpgradeCheckInput, UpgradePlan, UpgradeRejection,
+        compare::{Difference, Linked, loosened},
+        verify_upgrade,
     },
     verify_plan,
 };
 
 use super::{
-    PrincipalId, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerbId, projection,
+    PrincipalId, Role, Session, SpaceInstance, SpaceVerbId, projection, recompile::RECOMPILES,
     transaction::Invocation,
 };
-use crate::upgrade::{Succession, can_upgrade_plan};
+use crate::upgrade::can_upgrade_plan;
 use commonfabric_core_store::space::AdminChange;
+
+mod created;
+use created::Created;
+pub use created::{CreatedPlans, CreatedRefusal, CreatedSources, HeldBack};
 
 type Hash = [u8; 32];
 const SAVE_HANDLER: u32 = 0;
@@ -68,7 +77,13 @@ impl std::fmt::Display for AdminError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(class) => f.write_str(class.name()),
-            Self::Save(refusal) => write!(f, "Save refused ({})", refusal.class().name()),
+            Self::Save(refusal) => {
+                let reason = match refusal {
+                    SaveRefusal::TooLarge => Limit::CommitPages.name(),
+                    _ => refusal.class().name(),
+                };
+                write!(f, "Save refused ({reason})")
+            }
             Self::Store(error) => error.fmt(f),
             Self::History(error) => error.fmt(f),
         }
@@ -122,6 +137,18 @@ pub struct SaveRequest<'a> {
     pub now_ms: i64,
 }
 
+/// What this compiler makes of the source that a space has installed (LIFE-96).
+#[derive(Clone, Copy)]
+pub struct Recompiled<'a> {
+    /// The hash of the installed version's bundle.
+    pub bundle: Hash,
+
+    pub plan: &'a VerifiedPlan<'a>,
+
+    /// The plans that it links, in any order.
+    pub imports: &'a [SourcePlan<'a>],
+}
+
 /// Verified compiler output in dependency order, with the root last.
 /// The host decodes the previous lock from the named bundle. A stale
 /// snapshot cannot stand in for the current lock at the writer.
@@ -132,9 +159,10 @@ pub struct CompiledSave<'a> {
     pub lock: &'a LockSnapshot<'a>,
     pub previous_lock: Option<(Option<Hash>, &'a LockSnapshot<'a>)>,
 
-    /// The hash of the installed version's bundle, and the plan that this
-    /// compiler makes of that bundle (LIFE-96).
-    pub recompiled: Option<(Hash, &'a VerifiedPlan<'a>)>,
+    pub recompiled: Option<Recompiled<'a>>,
+
+    /// What the comparison of the created patterns needs besides `plans`.
+    pub created: CreatedSources<'a>,
 
     /// Additional contracts supplied by the host. The writer derives local
     /// contracts directly from the durable bindings in its snapshot.
@@ -153,6 +181,21 @@ pub enum SaveRefusal {
     },
     Upgrade(UpgradeRejection),
     MigrationRequired,
+    /// Instances that the pattern created run `plan`. They cannot take the new
+    /// version of their own pattern.
+    Created {
+        plan: PlanHash,
+        reason: CreatedRefusal,
+    },
+
+    /// The compiler loosened this and the source did not. An owner, the source, or
+    /// both state that no runtime update may (LIFE-91).
+    HeldBack {
+        difference: Difference,
+        by_owner: bool,
+        by_source: bool,
+    },
+
     /// The installation did not fit in one commit (STORE-83).
     TooLarge,
 }
@@ -170,10 +213,9 @@ impl SaveRefusal {
 #[derive(Debug, Eq, PartialEq)]
 pub struct SaveCheck {
     pub diagnostics: Vec<String>,
-    pub changes: Vec<SchemaChange>,
 
-    /// The label changes among `changes` that the compiler made.
-    pub by_runtime: Vec<SchemaChange>,
+    /// Holds the changes alone where the comparison refuses the plan.
+    pub comparison: UpgradePlan,
 
     pub refusal: Option<SaveRefusal>,
 }
@@ -181,7 +223,8 @@ pub struct SaveCheck {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Saved {
     /// The effective owner on a save or apply, or the active lineage follow's issuer.
-    /// At position zero this is the founder placeholder for configured plans.
+    /// A server recompile names `HOST`. At position zero the founder stands
+    /// for configured plans.
     pub actor: PrincipalId,
     pub lineage: LineageId,
     pub plan_hash: PlanHash,
@@ -193,10 +236,16 @@ pub struct Saved {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum SaveResult {
-    Saved(Saved),
+    Saved {
+        saved: Saved,
+        /// Created instances have another version, or their tables another
+        /// layout, even if the installed pattern has the same plan as before.
+        moved: bool,
+        /// Empty where an earlier delivery made the save.
+        comparison: UpgradePlan,
+    },
     Checked(SaveCheck),
-    /// The changes, and those among them that the compiler made.
-    Rehearsed(Saved, Vec<SchemaChange>, Vec<SchemaChange>),
+    Rehearsed(Saved, UpgradePlan),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -206,7 +255,39 @@ pub struct LineageView {
     pub revision: u64,
     pub has_bundle: bool,
     pub bundle_id: Option<Hash>,
-    pub succession: Vec<Succession>,
+    pub succession: Vec<Replaced>,
+
+    /// An owner states that no runtime update may loosen it (LIFE-91).
+    pub never_relax: bool,
+}
+
+/// The replacement of one plan of a lineage by the next (LIFE-62).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Replaced {
+    pub predecessor: PlanHash,
+    pub successor: PlanHash,
+    pub same_bundle: bool,
+
+    /// Whether the server compiled the successor from the predecessor's bundle
+    /// (LIFE-90). Two releases with one bundle do not show that.
+    pub by_host: bool,
+}
+
+impl Replaced {
+    /// The link as the view of the lineages gives it: both hashes, and a byte
+    /// that is two for a plan that the server compiled, one for another plan
+    /// with the same bundle, and otherwise zero.
+    pub fn encode(&self) -> [u8; 65] {
+        let mut link = [0; 65];
+        link[..32].copy_from_slice(&self.predecessor.0);
+        link[32..64].copy_from_slice(&self.successor.0);
+        link[64] = if self.by_host {
+            2
+        } else {
+            self.same_bundle.into()
+        };
+        link
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -235,14 +316,34 @@ pub struct BranchView {
     pub recorded_effects_count: usize,
 }
 
+type PlanHistory = BTreeMap<LineageId, Vec<(u64, Option<Saved>)>>;
+type BindingHistory = BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>;
+
+/// The plans that the lineages of a space have had.
+#[derive(Clone)]
+pub struct Code(pub(super) Arc<PlanHistory>);
+
+impl PartialEq for Code {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+/// What the events of the space have installed and created. A copy for a read
+/// shares the maps that grow with the space. A change during the read copies the
+/// map that it touches once.
 #[derive(Default)]
 pub(super) struct Administration {
-    versions: BTreeMap<LineageId, Vec<(u64, Option<Saved>)>>,
+    pub(super) versions: Arc<PlanHistory>,
     receipts: HashMap<(PrincipalId, Hash), std::result::Result<Saved, SaveRefusal>>,
     creations: HashMap<(PrincipalId, Hash), (InstanceView, u64)>,
-    pub(super) instances: BTreeMap<Id, InstanceView>,
-    binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
-    removed: HashMap<Id, std::ops::Range<u64>>,
+    pub(super) instances: Arc<BTreeMap<Id, InstanceView>>,
+    binders: Arc<BindingHistory>,
+    removed: Arc<HashMap<Id, std::ops::Range<u64>>>,
+    // The lineages whose plans no runtime update may loosen, by an owner's
+    // statement. Removing an instance ends none, because anyone who made an
+    // instance can remove it.
+    never_relax: BTreeSet<LineageId>,
     root_made: bool,
     root: Option<Id>,
     branches: BTreeMap<u64, PrincipalId>,
@@ -270,6 +371,7 @@ pub(super) enum Change {
     Bind(Id, InputId),
     Remove(Id),
     Forget(LineageId),
+    RuntimeUpdates(LineageId, bool),
 }
 
 #[derive(Clone, Copy)]
@@ -281,6 +383,27 @@ struct Pending {
 }
 
 impl Administration {
+    pub(super) fn removed_instance(&self, id: Id) -> bool {
+        self.removed.contains_key(&id)
+    }
+
+    /// The state for a read. It lacks the receipts of saves and creations, which
+    /// only a repeated event looks up.
+    pub(super) fn reading_copy(&self) -> Self {
+        Self {
+            versions: self.versions.clone(),
+            receipts: Default::default(),
+            creations: Default::default(),
+            instances: self.instances.clone(),
+            binders: self.binders.clone(),
+            removed: self.removed.clone(),
+            never_relax: self.never_relax.clone(),
+            root_made: self.root_made,
+            root: self.root,
+            branches: self.branches.clone(),
+        }
+    }
+
     // Once the first managed update replaces the configured head, neither
     // source history nor the active plan identifies the old head reliably.
     // Keep its exact prefix with that update, including plan-only installs.
@@ -324,6 +447,21 @@ impl Administration {
 
     pub(super) fn current(&self, lineage: LineageId) -> Option<Saved> {
         self.versions.get(&lineage)?.last()?.1
+    }
+
+    /// Whether an editor who read `revision` knows the source that runs. What
+    /// the host has installed since then has the same source (LIFE-90).
+    fn holds_revision(&self, lineage: LineageId, revision: u64) -> bool {
+        self.newest_first(lineage)
+            .find(|saved| saved.actor != HOST || saved.revision <= revision)
+            .is_some_and(|saved| saved.revision == revision)
+    }
+
+    /// The versions of `lineage` since it was last installed, newest first.
+    pub(super) fn newest_first(&self, lineage: LineageId) -> impl Iterator<Item = Saved> + '_ {
+        let versions = self.versions.get(&lineage).into_iter().flatten();
+        // An entry without a version is a removal.
+        versions.rev().map_while(|(_, saved)| *saved)
     }
 
     pub(super) fn running(&self) -> impl Iterator<Item = Saved> + '_ {
@@ -394,7 +532,7 @@ impl Administration {
                     revision,
                     position: p.batch,
                 };
-                self.versions
+                Arc::make_mut(&mut self.versions)
                     .entry(lineage)
                     .or_default()
                     .push((p.batch, Some(saved)));
@@ -418,7 +556,7 @@ impl Administration {
                 if is_root {
                     self.root = Some(instance_id);
                 }
-                self.instances.insert(
+                Arc::make_mut(&mut self.instances).insert(
                     instance_id,
                     InstanceView {
                         instance_id,
@@ -436,7 +574,7 @@ impl Administration {
                 }
             }
             Change::Bind(id, input) => {
-                self.binders
+                Arc::make_mut(&mut self.binders)
                     .entry((id, input))
                     .or_default()
                     .push((p.batch, actor));
@@ -444,20 +582,26 @@ impl Administration {
             Change::Remove(id) => {
                 // On reopen, removals replay before configured genesis instances
                 // are adopted. Those instances have no creation record.
-                let created = self
-                    .instances
+                let created = Arc::make_mut(&mut self.instances)
                     .remove(&id)
                     .map_or(0, |i| i.created_at_position);
-                self.removed.insert(id, created..p.batch);
+                Arc::make_mut(&mut self.removed).insert(id, created..p.batch);
                 // Branches based before removal still need the binding history.
             }
             Change::Forget(lineage) => {
                 self.receipts
                     .retain(|_, result| !matches!(result, Ok(saved) if saved.lineage==lineage));
-                self.versions
+                Arc::make_mut(&mut self.versions)
                     .entry(lineage)
                     .or_default()
                     .push((p.batch, None));
+                self.never_relax.remove(&lineage);
+            }
+            Change::RuntimeUpdates(lineage, true) => {
+                self.never_relax.insert(lineage);
+            }
+            Change::RuntimeUpdates(lineage, false) => {
+                self.never_relax.remove(&lineage);
             }
         }
         Ok(())
@@ -645,17 +789,7 @@ impl Administration {
             if batch > head.batch {
                 continue;
             }
-            if batch >= floor
-                && !store.read(|s| {
-                    Ok(
-                        log::read_batch(s, head.generation, batch)?.is_some_and(|b| {
-                            b.events
-                                .iter()
-                                .any(|e| e.ingress == ingress && e.principal == actor.0)
-                        }),
-                    )
-                })?
-            {
+            if batch >= floor && store.read(|s| s.event_batch(ingress, actor))? != Some(batch) {
                 continue;
             }
             if let Some(prefix) = row.fields.get(&4) {
@@ -691,6 +825,17 @@ impl Administration {
                 recorded,
             ));
         }
+        for row in projection::load(store, projection::NEVER_RELAX)?.into_values() {
+            if row.position <= head.batch {
+                let pending = Pending {
+                    actor: founder,
+                    batch: row.position,
+                    change: Change::RuntimeUpdates(LineageId(*row.id.as_bytes()), true),
+                    ingress: 0,
+                };
+                changes.push((pending, None));
+            }
+        }
         changes.sort_by_key(|(p, _)| (p.batch, p.ingress));
         for (p, revision) in changes {
             self.apply_at(p, revision)?;
@@ -708,6 +853,7 @@ impl SpaceInstance {
         self.store.prepare_instances()?;
         // Adopt a store populated before its first administration turn.
         let mut held = BTreeMap::new();
+        let mut uninstalled = BTreeMap::<_, Vec<_>>::new();
         for (hash, lineage) in self.store.retained_lineages()? {
             if self.admin.versions.contains_key(&lineage) {
                 continue;
@@ -718,12 +864,19 @@ impl SpaceInstance {
             }
             let bundle = self.store.source_bundle_hash(hash)?;
             if active.is_none() && bundle.is_none() {
-                held.entry(lineage).or_insert(vec![(hash, None)]);
+                uninstalled.entry(lineage).or_default().push(hash);
                 continue;
             }
             let versions = configured_history(&self.store, lineage, active)?;
             if !versions.is_empty() {
                 held.insert(lineage, versions);
+            }
+        }
+        for (lineage, plans) in uninstalled {
+            if let Entry::Vacant(entry) = held.entry(lineage)
+                && let Some(hash) = self.store.first_decodable(&plans)?
+            {
+                entry.insert(vec![(hash, None)]);
             }
         }
         for (lineage, versions) in held {
@@ -756,7 +909,7 @@ impl SpaceInstance {
             Ok((s.root_instance()?, s.has_root_event()?, instances))
         })?;
         if let Some(root) = root {
-            if let Some(existing) = self.admin.instances.get_mut(&root.id) {
+            if let Some(existing) = Arc::make_mut(&mut self.admin.instances).get_mut(&root.id) {
                 existing.is_root = true;
                 self.admin.root_made = true;
                 self.admin.root = Some(root.id);
@@ -807,7 +960,7 @@ impl SpaceInstance {
     /// Whether an event removed this top-level instance. An instance that is
     /// neither live nor removed has a record that this space could not adopt.
     pub fn removed_instance(&self, id: Id) -> bool {
-        self.admin.removed.contains_key(&id)
+        self.admin.removed_instance(id)
     }
 
     /// Enumerates the top-level instances that events have removed.
@@ -1054,23 +1207,51 @@ impl SpaceInstance {
         Ok(())
     }
 
+    /// The index of the last installation of `plan` and its predecessors,
+    /// newest first (LIFE-62, LIFE-100). Saves and releases that a follow
+    /// installed share this order. Forgetting a lineage ends its history.
+    pub fn versions_before(
+        &self,
+        lineage: LineageId,
+        plan: PlanHash,
+    ) -> Option<(usize, impl Iterator<Item = PlanHash> + '_)> {
+        let versions = self.admin.versions.get(&lineage)?;
+        let index = versions
+            .iter()
+            .rposition(|(_, saved)| saved.is_some_and(|s| s.plan_hash == plan))?;
+        let earlier = versions[..index]
+            .iter()
+            .rev()
+            .map_while(|(_, saved)| saved.map(|s| s.plan_hash));
+        Some((index, earlier))
+    }
+
     /// Managed changes of executable in revision order for each lineage.
     /// Configured plans can supply a predecessor but carry no owner admission.
     /// Forgetting a lineage breaks the predecessor link.
     pub fn installations(&self, actor: PrincipalId) -> Result<Vec<(PlanHash, Saved)>> {
         self.owner(actor)?;
-        let mut updates = Vec::new();
-        for versions in self.admin.versions.values() {
-            for pair in versions.windows(2) {
-                if let [(_, Some(prior)), (_, Some(saved))] = pair
-                    && saved.position != 0
-                    && prior.plan_hash != saved.plan_hash
-                {
-                    updates.push((prior.plan_hash, *saved));
-                }
+        Ok(self.replacements().collect())
+    }
+
+    /// Each managed version that replaced another plan, after the hash of that
+    /// plan.
+    pub(super) fn replacements(&self) -> impl Iterator<Item = (PlanHash, Saved)> + '_ {
+        let pairs = self.admin.versions.values().flat_map(|v| v.windows(2));
+        pairs.filter_map(|pair| match pair {
+            [(_, Some(prior)), (_, Some(saved))]
+                if saved.position != 0 && prior.plan_hash != saved.plan_hash =>
+            {
+                Some((prior.plan_hash, *saved))
             }
-        }
-        Ok(updates)
+            _ => None,
+        })
+    }
+
+    /// An owner states this for the space, including every rehearsal (LIFE-91).
+    pub fn runtime_update_statements(&self, actor: PrincipalId) -> Result<&BTreeSet<LineageId>> {
+        self.require(actor, Role::Reader)?;
+        Ok(&self.admin.never_relax)
     }
 
     pub fn lineages(&self, actor: PrincipalId) -> Result<Vec<LineageView>> {
@@ -1086,11 +1267,13 @@ impl SpaceInstance {
                 for &(_, version) in versions {
                     if let (Some(old), Some(new)) = (last, version) {
                         if old.plan_hash != new.plan_hash {
-                            succession.push(Succession {
+                            let same_bundle =
+                                old.bundle_id.is_some() && old.bundle_id == new.bundle_id;
+                            succession.push(Replaced {
                                 predecessor: old.plan_hash,
                                 successor: new.plan_hash,
-                                same_bundle: old.bundle_id.is_some()
-                                    && old.bundle_id == new.bundle_id,
+                                same_bundle,
+                                by_host: same_bundle && new.actor == HOST,
                             });
                         }
                     } else {
@@ -1105,32 +1288,106 @@ impl SpaceInstance {
                     has_bundle: s.bundle_id.is_some(),
                     bundle_id: s.bundle_id,
                     succession,
+                    never_relax: self.admin.never_relax.contains(&lineage),
                 })
             })
             .collect())
     }
 
-    /// RULING-PENDING(LIFE-72). The owner can read an uninstantiated lineage.
-    pub fn can_read_lineage_source(&self, role: Role, lineage: LineageId) -> bool {
-        !self.fenced
-            && !self.deleted()
-            && role.is_owner()
-            && self
-                .admin
-                .current(lineage)
-                .is_some_and(|s| s.bundle_id.is_some())
+    /// Finds the revision that supplies a plan or one of its imports.
+    /// The session provides its effective role and the visibility of each
+    /// instance, including its existence label (LABEL-96).
+    /// An owner can read an unused lineage.
+    pub fn readable_revision(
+        &self,
+        role: Role,
+        plan: PlanHash,
+        mut visible: impl FnMut(Id) -> Option<PlanHash>,
+    ) -> binding::Result<Option<Saved>> {
+        if self.fenced || self.deleted() || !role.can_read() {
+            return Ok(None);
+        }
+        let head = self.admin.running().find(|s| s.plan_hash == plan);
+        let head = if let Some(saved) = head {
+            saved
+        } else {
+            let Some(bytes) = self.executable_bytes(plan)? else {
+                return Ok(None);
+            };
+            if content_hash(&bytes) != plan.0 {
+                return Err(INVALID);
+            }
+            let Some(saved) = self.admin.current(executable_lineage(&bytes)?) else {
+                return Ok(None);
+            };
+            saved
+        };
+        let versions = || self.admin.newest_first(head.lineage);
+        let mut instances = self
+            .admin
+            .instances
+            .values()
+            .filter(|i| i.lineage == head.lineage)
+            .filter_map(|i| visible(i.instance_id).map(|hash| (hash, i)));
+        if let Some(saved) = versions().find(|s| s.plan_hash == plan) {
+            let readable =
+                role.is_owner() && saved == head || instances.any(|(hash, _)| hash == plan);
+            return Ok(readable.then_some(saved));
+        }
+        // Several revisions may import the same declaration. Check visibility
+        // once per instance and return the newest readable installation.
+        let mut visible_plans = Vec::new();
+        for saved in versions() {
+            let imports = self.lineage_imports(saved)?;
+            let linked = if saved.position == 0 {
+                saved.bundle_id.is_some()
+                    && saved.bundle_id == self.store.source_bundle_hash(plan)?
+            } else {
+                imports.contains(&plan.0)
+            };
+            if !linked {
+                continue;
+            }
+            if role.is_owner() && saved == head {
+                return Ok(Some(saved));
+            }
+            for (hash, instance) in instances.by_ref() {
+                let position = self
+                    .store
+                    .read(|s| s.last_move(instance.instance_id))?
+                    .unwrap_or(instance.created_at_position);
+                visible_plans.push((hash, position));
+            }
+            for &(hash, position) in &visible_plans {
+                if hash == saved.plan_hash {
+                    return Ok(Some(saved));
+                }
+                // A created instance and its dependencies come from the
+                // installation that last moved it, or the one that created it.
+                if self.admin.version_at(saved.lineage, position) == Some(saved)
+                    && (imports.contains(&hash.0)
+                        || (saved.position == 0
+                            && self.store.source_bundle_hash(hash)? == saved.bundle_id))
+                {
+                    return Ok(Some(saved));
+                }
+            }
+        }
+        Ok(None)
     }
 
+    /// Reads the current bundle for an administrative operation on the lineage.
     pub fn source(
         &self,
         actor: PrincipalId,
         lineage: LineageId,
     ) -> Result<(Saved, StoredSourceBundle)> {
-        if !self.can_read_lineage_source(self.require_role(actor)?, lineage) {
-            return Err(ReasonClass::NotFound.into());
-        }
-        let saved = self.admin.current(lineage).ok_or(INVALID)?;
-        let bundle = saved.bundle_id.ok_or(INVALID)?;
+        let role = self.require_role(actor)?;
+        let saved = self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
+        let saved = self
+            .readable_revision(role, saved.plan_hash, |_| None)?
+            .ok_or(ReasonClass::NotFound)?;
+        let bundle = saved.bundle_id.ok_or(ReasonClass::NotFound)?;
         let source = self.saved_source(saved.plan_hash, bundle)?.ok_or(INVALID)?;
         Ok((saved, source))
     }
@@ -1164,16 +1421,17 @@ impl SpaceInstance {
         Ok(self.admin.instances.values().copied().collect())
     }
 
+    /// Lists the retained batches. Reads only the header of each, not its
+    /// inputs or changes.
     pub fn history(&self, actor: PrincipalId) -> Result<Vec<HistoryView>> {
         self.owner(actor)?;
         Ok(self.store.read(|s| {
             let head = s.image_positions()?;
             (log::history_floor(s)?.max(1)..=head.batch)
                 .map(|position| {
-                    let record = log::read_batch(s, head.generation, position)?.ok_or(INVALID)?;
                     Ok(HistoryView {
                         position,
-                        time_ms: record.header.coarse_time_ms,
+                        time_ms: log::batch_time(s, position)?,
                     })
                 })
                 .collect()
@@ -1200,6 +1458,25 @@ impl SpaceInstance {
             .collect()
     }
 
+    /// Reads a stored plan for a request that needs its declarations.
+    fn known_plan(&self, hash: PlanHash) -> Result<ExecutablePlan> {
+        self.plan(hash).map_err(undecodable)
+    }
+
+    pub fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
+        self.created_plans().plan(hash)
+    }
+
+    fn referenced_imports(
+        &self,
+        root: &ExecutablePlan,
+        candidates: &[SourcePlan<'_>],
+    ) -> binding::Result<Vec<(PlanHash, ExecutablePlan)>> {
+        self.created_plans().referenced_imports(root, candidates)
+    }
+}
+
+impl CreatedPlans<'_> {
     // A root-only rehearsal can reuse some dependencies from the candidate
     // and others from retained storage. Resolve each by its own identity.
     fn referenced_imports(
@@ -1238,13 +1515,11 @@ impl SpaceInstance {
         Ok(ordered)
     }
 
-    /// Reads a stored plan for a request that needs its declarations.
-    fn known_plan(&self, hash: PlanHash) -> Result<ExecutablePlan> {
-        self.plan(hash).map_err(undecodable)
-    }
-
-    pub fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
-        let bytes = self.executable_bytes(hash)?.ok_or(INVALID)?;
+    fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
+        let bytes = self
+            .store
+            .read(|s| super::following::executable_bytes(s, hash))?
+            .ok_or(INVALID)?;
         if content_hash(&bytes) != hash.0 {
             return Err(INVALID);
         }
@@ -1254,10 +1529,13 @@ impl SpaceInstance {
 
 // The verified session can expire while the host checks a large plan.
 // Recheck it under the writer after comparison, before reserving ingress.
-struct SaveAuthority<F> {
-    merger_provenance: Option<Provenance>,
-    merger: Option<PrincipalId>,
-    current: F,
+pub(super) struct SaveAuthority<F> {
+    /// The bundle that the server itself compiled again. No principal saves
+    /// then, so no role is checked, and a followed lineage stays followed.
+    pub host: Option<Hash>,
+    pub merger_provenance: Option<Provenance>,
+    pub merger: Option<PrincipalId>,
+    pub current: F,
 }
 
 impl SpaceInstance {
@@ -1336,6 +1614,7 @@ impl SpaceInstance {
             None,
             None,
             SaveAuthority {
+                host: None,
                 merger_provenance: None,
                 merger: None,
                 current: || true,
@@ -1376,6 +1655,7 @@ impl SpaceInstance {
             signer.map(Box::new),
             provenance,
             SaveAuthority {
+                host: None,
                 merger_provenance: None,
                 merger: None,
                 current,
@@ -1384,7 +1664,7 @@ impl SpaceInstance {
         )
     }
 
-    fn save_as<'a>(
+    pub(super) fn save_as<'a>(
         &mut self,
         actor: PrincipalId,
         request: SaveRequest<'_>,
@@ -1393,7 +1673,10 @@ impl SpaceInstance {
         authority: SaveAuthority<impl FnOnce() -> bool>,
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<SaveResult> {
-        self.owner(actor)?;
+        let host = authority.host;
+        if host.is_none() {
+            self.owner(actor)?;
+        }
         if !(16..=crate::client::MAX_IDENTIFIER_BYTES).contains(&request.client_event_id.len()) {
             return Err(ReasonClass::Invalid.into());
         }
@@ -1402,16 +1685,24 @@ impl SpaceInstance {
             .branch
             .map(|id| self.open_branch(actor, id))
             .transpose()?;
-        if !request.check {
+        if !request.check && host.is_none() {
             if let Some(branch) = &branch {
                 if let Some((index, event)) =
                     branch_save(branch.events(), actor, request.client_event_id)
                 {
-                    let (saved, _) = rehearsal(event, index).map_err(undecodable)?;
-                    return Ok(SaveResult::Saved(saved));
+                    let (saved, ..) = rehearsal(event, index).map_err(undecodable)?;
+                    return Ok(SaveResult::Saved {
+                        saved,
+                        moved: false,
+                        comparison: Default::default(),
+                    });
                 }
             } else if let Some(saved) = self.saved_receipt(actor, request.client_event_id)? {
-                return Ok(SaveResult::Saved(saved));
+                return Ok(SaveResult::Saved {
+                    saved,
+                    moved: false,
+                    comparison: Default::default(),
+                });
             }
         }
         let compiled = match compile() {
@@ -1419,8 +1710,7 @@ impl SpaceInstance {
             Err(diagnostics) => {
                 return Ok(SaveResult::Checked(SaveCheck {
                     diagnostics,
-                    changes: vec![],
-                    by_runtime: vec![],
+                    comparison: Default::default(),
                     refusal: Some(SaveRefusal::Compile),
                 }));
             }
@@ -1441,22 +1731,27 @@ impl SpaceInstance {
         let candidate = verify_plan(root.plan).map_err(|_| ReasonClass::Invalid)?;
         candidate.admit_new().map_err(|_| ReasonClass::Invalid)?;
         let lineage = candidate.header.lineage;
-        if !request.check && self.store.is_lineage_followed(lineage.0)? {
+        if !request.check && host.is_none() && self.store.is_lineage_followed(lineage.0)? {
             return Err(ReasonClass::Guard.into());
         }
         let plan_hash = candidate.hash();
         // Replay admits the signed save under the sender's current role
         // (LIFE-22, LIFE-23). The merging owner approves the exact successor.
-        if !can_upgrade_plan(
-            self.store.members(),
-            authority.merger.unwrap_or(actor),
-            self.space_id(),
-            lineage,
-            &candidate,
-        ) {
+        if host.is_none()
+            && !can_upgrade_plan(
+                self.store.members(),
+                authority.merger.unwrap_or(actor),
+                self.space_id(),
+                lineage,
+                &candidate,
+            )
+        {
             return Err(ReasonClass::Role(Role::Owner).into());
         }
         let source = compiled.files.record(compiled.compiler_version)?;
+        if host.is_some_and(|bundle| bundle != source.bundle_hash) {
+            return Err(ReasonClass::Invalid.into());
+        }
         let claim = request
             .expected_plan_hash
             .filter(|h| *h != plan_hash)
@@ -1563,7 +1858,10 @@ impl SpaceInstance {
         };
         let broken_binding = |plan: &VerifiedPlan<'_>| {
             if branch.is_none() {
-                return crate::upgrade::broken_binding(&self.store, verified, plan);
+                let gone = |id| self.removed_instance(id);
+                let moves = crate::upgrade::Moves::installed(verified, plan);
+                let broken = crate::upgrade::broken_binding(&self.store, &gone, &moves)?;
+                return Ok(broken.map(|broken| broken.reason));
             }
             crate::upgrade::broken_branch_binding(self, base, &removed, verified, plan, |peer| {
                 peers
@@ -1572,16 +1870,22 @@ impl SpaceInstance {
                     .or_else(|| Some((self.admin.version_at(peer, base)?.plan_hash, None)))
             })
         };
+        let update = match (compiled.recompiled, previous) {
+            (Some(update), Some(saved))
+                if host.is_none()
+                    && saved.bundle_id == Some(update.bundle)
+                    && !peers.contains_key(&lineage)
+                    && self.compiled_from_bundle(saved)? =>
+            {
+                Some((saved, update))
+            }
+            _ => None,
+        };
         // A label that only the compiler loosened is no refusal, where the
         // recompiled plan could itself be installed (LIFE-96, §8.15.12.1).
-        let labels = match (compiled.recompiled, previous) {
-            (Some((bundle, plan)), Some(saved))
-                if saved.bundle_id == Some(bundle)
-                    && !peers.contains_key(&lineage)
-                    && self.compiled_from_bundle(saved)?
-                    && broken_binding(plan)?.is_none() =>
-            {
-                LabelBasis::Recompiled(plan)
+        let labels = match update {
+            Some((_, update)) if broken_binding(update.plan)?.is_none() => {
+                LabelBasis::Recompiled(update.plan)
             }
             _ => LabelBasis::Installed,
         };
@@ -1600,24 +1904,51 @@ impl SpaceInstance {
                 input.labels = labels;
                 verify_upgrade(&input)
             });
-        let broken = if comparison.is_err() || prior.is_none() {
+        let broken = if comparison.is_err() || prior.is_none() || branch.is_none() {
+            // `created_upgrades` checks the bindings of the space itself.
             None
         } else {
             broken_binding(&candidate)?
         };
+        // A save on a branch leaves the created patterns to its merge.
+        let mut created = Ok(Created::default());
+        if comparison.is_ok()
+            && branch.is_none()
+            && let (Some(previous), Some(prior)) = (previous, &current)
+        {
+            let versions = crate::upgrade::Versions {
+                old: verified,
+                new: &candidate,
+            };
+            let candidates = imports
+                .iter()
+                .map(|item| verify_plan(item.plan).map_err(|_| INVALID))
+                .collect::<binding::Result<Vec<_>>>()?;
+            created = self.created_plans().created_upgrades(
+                &compiled,
+                &|id| self.removed_instance(id),
+                || {
+                    let imports = self.schema_imports(previous, prior)?;
+                    Ok(imports.into_iter().map(|(hash, _)| hash).collect())
+                },
+                versions,
+                labels,
+                &candidates,
+            )?;
+        }
         let comparison = broken.map_or(comparison, Err);
-        let (changes, by_runtime, mut refusal) = match comparison {
-            Ok(report) => (report.changes, report.by_runtime, None),
+        let (mut comparison, mut refusal) = match comparison {
+            Ok(report) => (report, None),
             Err(reason) => {
                 // The comparator stops before emitting a missing-default
                 // field. Include that declaration in the refused preview.
                 use commonfabric_core_verify::upgrade::Target;
-                let mut changes = vec![];
+                let mut report = UpgradePlan::default();
                 if let UpgradeRejection::MissingDefault(target @ Target::Field(relation, field)) =
                     reason
                 {
                     let slot = &candidate.relations[&relation].fields[&field];
-                    changes.push(SchemaChange {
+                    report.changes.push(SchemaChange {
                         target,
                         change: SchemaEdit::AddedField {
                             default: slot.default,
@@ -1625,11 +1956,40 @@ impl SpaceInstance {
                         },
                     });
                 }
-                (changes, vec![], Some(SaveRefusal::Upgrade(reason)))
+                (report, Some(SaveRefusal::Upgrade(reason)))
             }
         };
+        // A host installs the result of recompiling the stored source itself.
+        // A save can take back what that compile loosens (LIFE-91).
+        let runtime = if host.is_some() {
+            previous.map(|saved| (saved, root.plan, imports))
+        } else {
+            update.map(|(saved, update)| (saved, update.plan.executable(), update.imports))
+        };
+        if refusal.is_none()
+            && let Some((saved, next, linked)) = runtime
+        {
+            let mut held = self.held_back(saved, verified, next, linked)?;
+            if host.is_none() && !held.is_empty() {
+                let left = self.held_back(saved, verified, root.plan, imports)?;
+                held.retain(|difference| left.contains(difference));
+            }
+            if let Some(first) = held.first() {
+                let by_owner = self.admin.never_relax.contains(&lineage);
+                let by_source = !by_owner
+                    || self
+                        .loosened(saved, verified, (next, linked), false)?
+                        .contains(first);
+                refusal = Some(SaveRefusal::HeldBack {
+                    difference: first.1,
+                    by_owner,
+                    by_source,
+                });
+            }
+        }
         // A source installation can only apply changes that need no
         // per-row migration. Never bypass the migration engine's floors.
+        let changes = &comparison.changes;
         if changes
             .iter()
             .any(|c| c.row_work() != RowWork::NoRowRewrite)
@@ -1652,10 +2012,40 @@ impl SpaceInstance {
                 SaveRefusal::Upgrade(UpgradeRejection::IncompatibleTypeWithoutMigration(target))
             });
         }
+        let mut upgrades = Vec::new();
+        match created {
+            Ok(created) => {
+                upgrades = created.upgrades;
+                for target in created.open_to_reader {
+                    if !comparison.open_to_reader.contains(&target) {
+                        comparison.open_to_reader.push(target);
+                    }
+                }
+                // Two patterns that share a list report its changes twice.
+                for (all, more) in [
+                    (&mut comparison.changes, created.changes),
+                    (&mut comparison.by_runtime, created.by_runtime),
+                ] {
+                    let known = all.len();
+                    for change in more {
+                        if !all[..known].contains(&change) {
+                            all.push(change);
+                        }
+                    }
+                }
+            }
+            Err(reason) => {
+                comparison = UpgradePlan::default();
+                refusal.get_or_insert(reason);
+            }
+        }
         let present_revision = previous.map(|s| s.revision);
         let matches = match request.condition {
             SaveCondition::None => true,
             SaveCondition::Absent => previous.is_none(),
+            SaveCondition::Revision(expected) if branch.is_none() && host.is_none() => {
+                self.admin.holds_revision(lineage, expected)
+            }
             SaveCondition::Revision(expected) => present_revision == Some(expected),
         };
         if !matches {
@@ -1668,8 +2058,7 @@ impl SpaceInstance {
         if request.check {
             return Ok(SaveResult::Checked(SaveCheck {
                 diagnostics: compiled.diagnostics,
-                changes,
-                by_runtime,
+                comparison,
                 refusal: claim.or(refusal),
             }));
         }
@@ -1765,7 +2154,7 @@ impl SpaceInstance {
                 signer.map(|s| *s),
                 provenance,
             )?;
-            return Ok(SaveResult::Rehearsed(saved, changes, by_runtime));
+            return Ok(SaveResult::Rehearsed(saved, comparison));
         }
         let pending = Pending {
             actor,
@@ -1787,8 +2176,9 @@ impl SpaceInstance {
             } else {
                 provenance.clone()
             },
-            changes: crate::upgrade::record_writer_changes(&changes),
+            changes: crate::upgrade::record_writer_changes(&comparison.changes),
         };
+        let moved = !upgrades.is_empty();
         let receipt = Self::save_entry(
             &self.admin,
             pending,
@@ -1806,7 +2196,8 @@ impl SpaceInstance {
                 &source,
                 compiled.files,
                 Some(receipt),
-            )?;
+            )?
+            .with_created(upgrades);
             let report = sequencer.save_source_with_provenance(
                 install.with_signer(signer),
                 None,
@@ -1819,9 +2210,12 @@ impl SpaceInstance {
             }
         }
         self.admin.apply(pending)?;
-        Ok(SaveResult::Saved(
-            self.admin.current(lineage).ok_or(INVALID)?,
-        ))
+        let saved = self.admin.current(lineage).ok_or(INVALID)?;
+        Ok(SaveResult::Saved {
+            saved,
+            moved,
+            comparison,
+        })
     }
 }
 
@@ -2465,7 +2859,8 @@ impl SpaceInstance {
         })?;
         let accepted = matches!(outcome.disposition, Disposition::Committed { .. });
         if accepted {
-            self.admin.instances.get_mut(&id).unwrap().is_root = true;
+            let instances = Arc::make_mut(&mut self.admin.instances);
+            instances.get_mut(&id).unwrap().is_root = true;
             self.admin.root_made = true;
             self.admin.root = Some(id);
         }
@@ -2679,6 +3074,84 @@ impl SpaceInstance {
         })
     }
 
+    /// States that no runtime update may loosen the pattern of a lineage, or
+    /// withdraws what an owner stated before (LIFE-91). It leaves a statement in
+    /// the pattern's source as it is.
+    pub fn set_runtime_updates(
+        &mut self,
+        session: Session,
+        lineage: LineageId,
+        never_relax: bool,
+        now_ms: i64,
+    ) -> Result<()> {
+        let actor = session.principal;
+        self.owner(actor)?;
+        self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
+        let verb = SpaceVerbId::RuntimeUpdates;
+        let call = self.invocation(actor, verb, None, lineage.0, now_ms)?;
+        let pending = Pending {
+            actor: call.entry.principal(),
+            batch: self.next_batch()?,
+            ingress: call.entry.ingress(),
+            change: Change::RuntimeUpdates(lineage, never_relax),
+        };
+        let mut rows = projection::load(&self.store, projection::NEVER_RELAX)?;
+        rows.remove(&lineage.0);
+        if never_relax {
+            let row = projection::row(lineage.0, pending.batch, Value::Ref(lineage.0));
+            rows.insert(lineage.0, row);
+        }
+        call.commit(&mut self.store, |tx| {
+            projection::publish(tx.writer, projection::NEVER_RELAX, rows)?;
+            Ok(Value::Unit)
+        })?;
+        self.admin.apply(pending)?;
+        Ok(())
+    }
+
+    /// Whether an owner, or the source of `plan` or of a plan that it links,
+    /// states that no runtime update may loosen it (LIFE-91).
+    pub fn never_relaxes(&self, plan: &ExecutablePlan) -> binding::Result<bool> {
+        if plan.interface.never_relax || self.admin.never_relax.contains(&plan.header.lineage) {
+            return Ok(true);
+        }
+        let linked = self.referenced_imports(plan, &[])?;
+        Ok(linked.iter().any(|(_, plan)| plan.interface.never_relax))
+    }
+
+    /// Lists what `next` loosens of the version `saved` although its source or an
+    /// owner forbids that to a runtime update. Such an update waits for an owner
+    /// (LIFE-91). `imports` holds the plans that `next` links.
+    pub fn held_back(
+        &self,
+        saved: Saved,
+        installed: &ExecutablePlan,
+        next: &ExecutablePlan,
+        imports: &[SourcePlan<'_>],
+    ) -> Result<BTreeSet<(Option<PlanHash>, Difference)>> {
+        let stated = self.admin.never_relax.contains(&installed.header.lineage);
+        self.loosened(saved, installed, (next, imports), stated)
+    }
+
+    // The same, where `stated` says whether an owner forbids it.
+    fn loosened(
+        &self,
+        saved: Saved,
+        installed: &ExecutablePlan,
+        (next, imports): (&ExecutablePlan, &[SourcePlan<'_>]),
+        stated: bool,
+    ) -> Result<BTreeSet<(Option<PlanHash>, Difference)>> {
+        let linked = |all: Vec<_>| all.into_iter().collect::<BTreeMap<PlanHash, _>>();
+        let before = linked(self.schema_imports(saved, installed).map_err(undecodable)?);
+        let after = linked(
+            self.referenced_imports(next, imports)
+                .map_err(undecodable)?,
+        );
+        let [old, new] =
+            [(installed, &before), (next, &after)].map(|(root, plans)| Linked { root, plans });
+        Ok(loosened(old, new, stated))
+    }
+
     /// Drops the live lineage and source mapping, retaining the revision
     /// high-water mark so a future install cannot satisfy an old guard.
     pub fn forget(&mut self, session: Session, lineage: LineageId, now_ms: i64) -> Result<()> {
@@ -2709,10 +3182,16 @@ impl SpaceInstance {
         if let Some(row) = self.admin.configured_entry(lineage) {
             saves.insert(*row.id.as_bytes(), row);
         }
+        let mut recompiles = projection::load(&self.store, RECOMPILES)?;
+        recompiles.remove(&lineage.0);
+        let mut statements = projection::load(&self.store, projection::NEVER_RELAX)?;
+        statements.remove(&lineage.0);
         self.write_admin(call, Change::Forget(lineage), |writer| {
             if writer.has_publication(lineage.0)? {
                 return Err(Error::Format("Published lineage"));
             }
+            projection::publish(writer, RECOMPILES, recompiles)?;
+            projection::publish(writer, projection::NEVER_RELAX, statements)?;
             projection::publish(writer, projection::SAVES, saves)
         })
     }
@@ -3102,7 +3581,6 @@ impl SpaceInstance {
             ingress: self.admission(actor)?.ingress(),
             now_ms,
             plan_hash: [0; 32],
-            author: None,
         })
     }
 
@@ -3149,27 +3627,15 @@ impl SpaceInstance {
         )?)
     }
 
-    /// SPACE-25 binds the gesture to the exact little-endian batch number.
+    /// Restores data at the chosen batch without changing membership.
     pub fn recover(
         &mut self,
-        crypto: &dyn SessionCrypto,
         session: Session,
         target: u64,
-        evidence: Option<&ReviewEvidence>,
         now_ms: i64,
     ) -> Result<RecoveryReport> {
         let actor = session.principal;
         self.owner(actor)?;
-        let proof = self
-            .verify(
-                crypto,
-                session,
-                SpaceVerbId::Recover,
-                recovery_digest(target),
-                evidence,
-                now_ms,
-            )
-            .map_err(|r| r.class())?;
         let call = self.invocation(
             actor,
             SpaceVerbId::Recover,
@@ -3180,7 +3646,7 @@ impl SpaceInstance {
         Ok(history::recover_event(
             &mut self.store,
             target,
-            &call.event(Some(proof.into())),
+            &call.event(None),
             |report| recovery_result(report).into(),
         )?)
     }
@@ -3207,8 +3673,14 @@ pub fn undo_result(report: &UndoReport) -> Value {
             .iter()
             .map(|(l, reason)| {
                 let mut fields = BTreeMap::from([(1, location(l))]);
-                if let history::SkipReason::ModifiedSince { by_batch } = reason {
-                    fields.insert(2, Value::Bytes(by_batch.to_le_bytes().to_vec()));
+                match reason {
+                    history::SkipReason::ModifiedSince { by_batch } => {
+                        fields.insert(2, Value::Bytes(by_batch.to_le_bytes().to_vec()));
+                    }
+                    history::SkipReason::Policy => {
+                        fields.insert(3, Value::Bool(true));
+                    }
+                    history::SkipReason::LiveMismatch => {}
                 }
                 Some(Value::Record(fields))
             })
@@ -3224,7 +3696,7 @@ pub fn undo_result(report: &UndoReport) -> Value {
     )
 }
 
-/// Encodes the recovery counts and expired locations from the executor.
+/// The receipt records the requested point alongside the batch that restored it.
 pub fn recovery_result(report: &RecoveryReport) -> Value {
     Value::Record(
         [
@@ -3235,12 +3707,13 @@ pub fn recovery_result(report: &RecoveryReport) -> Value {
                 4,
                 Value::Array(report.expired.iter().map(|l| Some(location(l))).collect()),
             ),
+            (5, Value::Bytes(report.target.to_le_bytes().to_vec())),
         ]
         .into(),
     )
 }
 
-/// SPACE-25 event record with one bytes field. The fixed eight-byte
+/// LIFE-69 recovery record with one bytes field. The fixed eight-byte
 /// payload preserves the entire unsigned batch range in the ABI.
 pub fn recovery_digest(target: u64) -> Hash {
     let mut arguments = Vec::with_capacity(21);
@@ -3300,6 +3773,11 @@ impl ReplaySave<'_> {
         &self.bundle
     }
 
+    /// See [`SpaceInstance::created_locks`].
+    pub fn created_locks(&self, lineage: LineageId) -> binding::Result<BTreeMap<Hash, Vec<u8>>> {
+        self.space.created_locks(lineage)
+    }
+
     pub fn install<'a>(
         self,
         current: impl FnOnce() -> bool,
@@ -3312,6 +3790,7 @@ impl ReplaySave<'_> {
             self.signer,
             self.provenance,
             SaveAuthority {
+                host: None,
                 merger: Some(self.merger),
                 merger_provenance: self.merger_provenance,
                 current,
@@ -3332,7 +3811,9 @@ impl ReplaySave<'_> {
             },
         )?;
         match result {
-            SaveResult::Saved(saved) => Ok(EventOutcome::Accepted(saved.plan_hash.0.to_vec())),
+            SaveResult::Saved { saved, .. } => {
+                Ok(EventOutcome::Accepted(saved.plan_hash.0.to_vec()))
+            }
             _ => Err(AdminError::Save(SaveRefusal::Compile)),
         }
     }

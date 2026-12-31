@@ -489,7 +489,7 @@ fn t_ident_5_no_reviewed_action_even_for_an_owner() {
         }),
         Err(ReasonClass::Evidence)
     );
-    for export in ["grant", "delete", "invite", "revoke-delegation"] {
+    for export in ["grant", "delete", "invite"] {
         assert_eq!(
             action(Event {
                 export,

@@ -1,10 +1,44 @@
 /** File selection and download for a compiled view. */
 
-import { css, html } from "lit";
+import { css, html, nothing } from "lit";
 import { BaseElement } from "../../core/base-element.ts";
 
+/** The events that tell a listener outside what a person does in a field. */
+const FIELD_EVENTS = [
+  "beforeinput",
+  "change",
+  "compositionend",
+  "compositionstart",
+  "compositionupdate",
+  "copy",
+  "cut",
+  "dragover",
+  "drop",
+  "input",
+  "keydown",
+  "keypress",
+  "keyup",
+  "paste",
+  "submit",
+];
+
 /**
- * The host turns a local selection into one event with admitted files.
+ * Stops an event of the address field at the shadow root. Tab and Escape say
+ * nothing about the address, and a dialog around the picker needs them.
+ */
+function keepInside(event: Event) {
+  const { target } = event;
+  if (!(target instanceof Element) || !target.closest("form")) return;
+  const key = "key" in event ? event.key : undefined;
+  if (key !== "Tab" && key !== "Escape") event.stopPropagation();
+}
+
+/**
+ * The host turns a local selection into one event with admitted files. It
+ * does the same with a picture that a person adds by its web address. The
+ * address stays between the person and the host: it is in no attribute or
+ * event of this element, because the server requests what it names, and a
+ * pattern could otherwise put its data into that request.
  * A source binding switches this control to a download button.
  * @element cf-file
  * @attr name Suggested download name.
@@ -20,6 +54,18 @@ export class CFFile extends BaseElement {
   /** Local progress and any refusal messages from the host. */
   declare transfer?: { progress: string; errors: string[] };
 
+  /**
+   * Adds the picture at an address, and says whether it did. The field for the
+   * address shows only while the host has set this.
+   */
+  declare addPicture?: (address: string) => Promise<boolean>;
+
+  protected override createRenderRoot() {
+    const root = super.createRenderRoot();
+    for (const type of FIELD_EVENTS) root.addEventListener(type, keepInside);
+    return root;
+  }
+
   override render() {
     const url = this.downloadUrl;
     return html`
@@ -30,6 +76,7 @@ export class CFFile extends BaseElement {
             <input type="file" multiple ?disabled=${!!this.transfer
               ?.progress} @change=${this.#pick} />
           </label>
+          ${this.addPicture ? this.#addressForm() : nothing}
         `
         : html`
           <button type="button" ?disabled=${!url}
@@ -51,6 +98,32 @@ export class CFFile extends BaseElement {
     }
   }
 
+  #addressForm() {
+    const busy = !!this.transfer?.progress;
+    return html`
+      <details>
+        <summary>Add a picture from the web</summary>
+        <form @submit=${this.#add}>
+          <label>
+            Picture address
+            <input type="url" name="address" required maxlength="8192"
+              autocomplete="off" placeholder="https://" ?disabled=${busy} />
+          </label>
+          <button type="submit" ?disabled=${busy}>Add picture</button>
+        </form>
+      </details>
+    `;
+  }
+
+  async #add(event: Event) {
+    event.preventDefault();
+    const form = event.currentTarget as HTMLFormElement;
+    const input = form.querySelector("input")!;
+    const address = input.value.trim();
+    // A refused address stays, so that the person can correct it.
+    if (address && await this.addPicture?.(address)) input.value = "";
+  }
+
   #save() {
     if (!this.downloadUrl?.startsWith("blob:")) return;
     const link = this.ownerDocument.createElement("a");
@@ -63,6 +136,7 @@ export class CFFile extends BaseElement {
     name: { type: String },
     downloadUrl: { attribute: false },
     transfer: { attribute: false },
+    addPicture: { attribute: false },
   };
 
   static override styles = [
@@ -84,6 +158,23 @@ export class CFFile extends BaseElement {
       }
       input {
         max-width: 100%;
+      }
+      summary {
+        cursor: pointer;
+        padding-block: .4em;
+      }
+      form {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: .5rem;
+      }
+      input[type="url"] {
+        padding: .4em .6em;
+        border-radius: var(--cf-theme-border-radius, .5rem);
+        border: 1px solid currentColor;
+        color: inherit;
+        background: transparent;
       }
       button,
       input::file-selector-button {

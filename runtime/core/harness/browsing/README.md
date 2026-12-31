@@ -48,28 +48,10 @@ confidentiality for the description and for the kernel's external ingest receipt
 on each page result. A role below that label gets no page tool. The host
 enforces the binding and bounds effects as the configured mediator.
 
-Configure the facts the site may receive in the deployment's
-`destinations.sites`. For example, this entry admits the baker's label.
-
-```json
-{
-  "destinations": {
-    "sites": {
-      "https://bakery.example.org": {
-        "confidentiality": [[{ "user": "baker" }]],
-        "integrity": []
-      }
-    }
-  }
-}
-```
-
-The kernel checks the conversation joined with any held value against that label
-before transmission. A blind entry above the role's ceiling retires the page and
-withholds the outcome even if the operation failed. Use `browser_reset` for a
-fresh page. The `open-internet` destination requires a public label. The
-`tool-endpoint` destination is limited to offline `.test` pages. Each uses the
-corresponding configured destination label.
+The kernel checks a send to a site or the open internet as a send to everyone,
+including the conversation and any value passed by handle. A local passage
+selection contacts no site. The `tool-endpoint` destination is limited to
+offline `.test` pages.
 
 ## Host protocol
 

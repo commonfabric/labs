@@ -20,6 +20,19 @@ a verb's file in the same form. Nested fields show their positions as keys when
 the installed plan does not record their names, or when a description is too
 large to carry them. An event then uses those keys.
 
+After a lost connection, a restart of the server or an expired session, the next
+operation opens a new session. If the server ends or refuses the session for a
+reason that a new one does not repair, operations fail until you mount again:
+with `EACCES` when the identity, its delegation or its access no longer holds,
+and otherwise with `EIO`. The mount reads the delegation file when it starts, so
+mount again after you replace it. If a newer server gives a reason that the
+mount does not know and states a time to wait, operations fail with `EAGAIN`
+until that time has passed, and the next one opens a new session. A write
+without an outcome stays in the journal. A later mount recovers it if it uses
+the same server URL, identity, read bound, delegation and journal directory, and
+selects the space of the write. With a delegation, it has to select the same
+spaces.
+
 Use `--space` to select spaces, `--row-delegation` for a delegation file and
 `--row-journal` for the journal directory. Run
 `deno test -A --frozen runtime/fuse/` for the platform and projection tests.

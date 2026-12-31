@@ -610,13 +610,40 @@ test("a lane's step is bounded above what a lane is packed to finish inside", as
   );
 });
 
-test("Pull Request Comments follows the CI workflow by name", async () => {
-  const deno = await workflow("deno.yml");
-  const comment = await workflow("pull-request-comments.yml");
-  const name = deno.match(/^name: (.+)$/m);
-  assert(name, "workflow name not found");
+test("Pull Request Comments follows CI and the nightly comparisons by name", async () => {
+  const names = [];
+  for (
+    const file of [
+      "deno.yml",
+      "topics-timing.yml",
+      "server-timing.yml",
+      "pattern-timing.yml",
+      "apps-timing.yml",
+    ]
+  ) {
+    names.push((await parsedWorkflow(file)).name);
+  }
+  const comment = await parsedWorkflow("pull-request-comments.yml");
+  assertEquals(comment.on.workflow_run, {
+    workflows: names,
+    types: ["completed"],
+  });
+});
 
-  assertStringIncludes(comment, `    workflows: ["${name[1]}"]\n`);
+test("the slowdown comment follows only comparisons of main, and may write only to pull requests", async () => {
+  const job = (await parsedWorkflow("pull-request-comments.yml"))
+    .jobs["post-slowdown-comment"]!;
+  for (
+    const guard of [
+      `contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event) &&`,
+      "github.event.workflow_run.head_branch == 'main' &&",
+    ]
+  ) assertStringIncludes(job.if!, guard);
+  assertEquals(job.permissions, {
+    contents: "read",
+    actions: "read",
+    "pull-requests": "write",
+  });
 });
 
 // A workflow_run payload describes the run it names, not the run that
@@ -1922,6 +1949,21 @@ test("the check of a published deployment reports and stops no publication", asy
   assertStringIncludes(last.run!, "::error::");
 });
 
+test("the parts of the publication's browser tests run each test file once", async () => {
+  const { jobs } = await parsedWorkflow("compiled-row-publish.yml");
+  const { strategy, steps } = jobs.test;
+  assertEquals(strategy?.["fail-fast"], false);
+  const parts = strategy?.matrix?.include as { files: string }[];
+  assertEquals(parts.flatMap(({ files }) => files.split(/\s+/)).sort(), [
+    "runtime/shell/test/row-assets.test.ts",
+    "runtime/shell/test/row-entry.test.ts",
+    "runtime/shell/test/row-host-browser.test.ts",
+    "runtime/shell/test/row-shell-browser.test.ts",
+  ]);
+  const run = steps!.find((step) => step.run?.includes("deno test"))!.run!;
+  assertStringIncludes(run, "${{ matrix.files }}");
+});
+
 test("a merge lets the publication in progress finish", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");
   assertEquals(release.concurrency, {
@@ -1976,6 +2018,8 @@ for (
   const [name, id, script] of [
     ["Topics", "topics-timing", "bench-topics-guard"],
     ["server", "server-timing", "bench-server-guard"],
+    ["pattern", "pattern-timing", "bench-patterns-guard"],
+    ["apps", "apps-timing", "bench-apps-guard"],
   ]
 ) {
   test(`the ${name} comparison runs without a passing version, and skips its upload only without a finding`, async () => {
@@ -1987,11 +2031,17 @@ for (
     const look = job.steps!.find((step) => step.id === "slowdowns")!;
     assertEquals(look.if, "always()");
     assertStringIncludes(look.run!, '! -e "$RUNNER_TEMP/finding.json"');
-    const upload = namedStep(job, "📤 Upload the slowdowns for the Topic");
-    assertEquals(
-      upload.if,
-      "always() && steps.slowdowns.outputs.none != 'true'",
+    const upload = namedStep(job, "📤 Upload the slowdowns");
+    const summary = namedStep(
+      job,
+      "📊 Add the slowdowns and their cause to the summary",
     );
+    for (const step of [summary, upload]) {
+      assertEquals(
+        step.if,
+        "always() && steps.slowdowns.outputs.none != 'true'",
+      );
+    }
     assertEquals(upload.with?.name, "benchmark-finding");
     assertEquals(upload.with?.["if-no-files-found"], "error");
   });

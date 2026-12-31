@@ -24,11 +24,10 @@ use commonfabric_core_oplib::text::Text;
 use serde::{Deserialize, Serialize};
 
 /// Durable codes in increasing order of authority (SPACE-10).
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 #[repr(u8)]
 pub enum Role {
-    /// RULING-PENDING(SPACE-10). Admission as a sender requires `sender_role`.
     Sender = 0,
     Reader = 1,
     Writer = 2,
@@ -72,9 +71,7 @@ pub struct Upload {
     pub id: [u8; 32],
     pub received_at: u64,
     /// Whether a server downloaded the file from an address that a person or
-    /// their agent gave. A row leaves it out when it is false. No server sets
-    /// it yet: a server that reads it has to be published first, so that a
-    /// rollback finds one that can read such a row.
+    /// their agent gave. A row leaves it out when it is false.
     #[cfg_attr(
         any(feature = "server", test),
         serde(default, skip_serializing_if = "std::ops::Not::not")

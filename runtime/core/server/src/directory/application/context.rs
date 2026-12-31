@@ -60,7 +60,9 @@ fn is_contextual((relations, policies): Declared<'_>, relation: RelationId) -> b
     let p = &def.policies;
     let row = [p.declared_floor, p.existence, p.write_ceiling];
     let fields = def.fields.values().flat_map(|f| [f.floor, f.write_ceiling]);
-    p.authorized_writers.is_some()
+    p.authorship.is_some()
+        || p.represented_principal.is_some()
+        || p.authorized_writers.is_some()
         || (def.fields.values()).any(|f| f.ty.requires_integrity.is_some())
         || (row.into_iter().chain(fields).flatten())
             .any(|id| !policies.get(&id).is_some_and(is_checkable))

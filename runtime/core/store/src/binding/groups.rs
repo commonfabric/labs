@@ -64,6 +64,7 @@ impl Groups<'_> {
             return Ok(false);
         }
         for class in classes {
+            super::unwanted::check()?;
             let probe = Window {
                 index,
                 class,
@@ -90,6 +91,7 @@ impl Groups<'_> {
         range: Range<'_>,
         mut visit: impl FnMut(Entry) -> Result<bool>,
     ) -> Result<()> {
+        super::unwanted::check()?;
         let schema = snapshot.catalog.schema(self.relation)?;
         let table = schema.table(self.relation);
         let grouped = &index_name(self.grouped);

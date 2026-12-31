@@ -6,7 +6,8 @@
 //! journaled and confirmed once, then resent with the same event ID; a
 //! read or subscription is asked again. It never retries sooner than the
 //! deployment asked, and adds random jitter on top so that clients
-//! refused together do not return together.
+//! refused together do not return together. The same policy limits how
+//! long a write waits to connect again after its session ended.
 
 use std::{
     future::Future,
@@ -16,16 +17,27 @@ use std::{
 
 use crate::{Client, ClientError, Failure, Result};
 
-/// How a [`Client`] retries a request the deployment answers `busy`.
+/// A client's own wait before it connects again: the first, and the longest
+/// that it grows to (CONN-27).
+const CONNECT_WAIT_MS: u32 = 250;
+const MAX_CONNECT_WAIT_MS: u32 = 10_000;
+
+/// The longest random time that a client adds before it connects again.
+const MAX_CONNECT_JITTER: Duration = Duration::from_secs(60);
+
+/// How a [`Client`] retries a request the deployment answers `busy`, and how
+/// long a write goes on waiting for a server that ended its session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BusyRetry {
-    /// How long one operation may spend waiting out `busy` replies, in
-    /// all. A retry that would end later is not made: the operation
-    /// returns its last `busy` reply.
+    /// How long one operation may spend waiting out `busy` replies, and
+    /// waiting to connect again, in all. A wait that would end later is not
+    /// made: the operation returns its last `busy` reply, or the reason why
+    /// its session ended.
     pub max_wait: Duration,
     /// The shortest wait, even when the deployment asks for less.
     pub min_delay: Duration,
-    /// The longest single wait, even when the deployment asks for more.
+    /// The longest single wait for a `busy` reply, even when the deployment
+    /// asks for more. A wait to connect again is never shorter than asked.
     pub max_delay: Duration,
     /// Random jitter added to each wait, as at most this percentage of
     /// it (capped at 100), never taking it past `max_delay`.
@@ -94,6 +106,29 @@ impl BusyRetry {
         let wait = base.saturating_add(jitter).min(ceiling);
         (elapsed < self.max_wait && elapsed.saturating_add(wait) <= self.max_wait).then_some(wait)
     }
+
+    /// How long to wait before attempt `attempt` (0-indexed) to connect again,
+    /// when the server asked for `retry_after_ms`; `None` to stop. Waits at
+    /// least as long as asked, and at least the client's own wait, which
+    /// doubles with each attempt. `elapsed` and `roll` are as in
+    /// [`delay_for_attempt`](Self::delay_for_attempt).
+    fn delay_to_connect(
+        &self,
+        retry_after_ms: u32,
+        attempt: u32,
+        elapsed: Duration,
+        roll: u64,
+    ) -> Option<Duration> {
+        let own = CONNECT_WAIT_MS
+            .saturating_mul(1 << attempt.min(30))
+            .min(MAX_CONNECT_WAIT_MS);
+        let base = retry_after_ms.max(own);
+        let policy = Self {
+            max_delay: Duration::from_millis(base.into()) + MAX_CONNECT_JITTER,
+            ..*self
+        };
+        policy.delay_for_attempt(base, 0, elapsed, roll)
+    }
 }
 
 /// What kind of operation a [`BusyNotice`] is about.
@@ -155,6 +190,21 @@ impl Outage {
         let roll = crate::random::<8>().map_or(0, u64::from_le_bytes);
         self.policy?
             .delay_for_attempt(retry_after_ms, self.attempt, self.start.elapsed(), roll)
+    }
+
+    /// How long to wait before attempt `attempt` to connect again, if this
+    /// operation is to go on at all.
+    pub(crate) fn plan_connection(&self, retry_after_ms: u32, attempt: u32) -> Option<Duration> {
+        let roll = crate::random::<8>().map_or(0, u64::from_le_bytes);
+        self.policy?
+            .delay_to_connect(retry_after_ms, attempt, self.start.elapsed(), roll)
+    }
+
+    /// How long this operation may still go on waiting.
+    pub(crate) fn left(&self) -> Duration {
+        self.policy.map_or(Duration::ZERO, |policy| {
+            policy.max_wait.saturating_sub(self.start.elapsed())
+        })
     }
 
     /// Reports the wait to the client's observer, then waits.
@@ -358,6 +408,40 @@ mod tests {
                 assert_eq!(p.delay(asked, Duration::ZERO, 0), None);
             }
         }
+    }
+
+    #[test]
+    fn a_wait_to_connect_is_as_long_as_asked_and_grows_to_ten_seconds() {
+        let p = policy(0);
+        let wait = |asked, attempt| p.delay_to_connect(asked, attempt, Duration::ZERO, 0);
+        assert_eq!(wait(0, 0), Some(250 * MS));
+        assert_eq!(wait(1_000, 0), Some(1_000 * MS));
+        assert_eq!(wait(1_000, 3), Some(2_000 * MS));
+        assert_eq!(wait(0, u32::MAX), Some(10_000 * MS));
+        // Longer than the longest wait for a `busy` reply.
+        assert_eq!(wait(20_000, 0), Some(20_000 * MS));
+        // The wait is not shortened to fit the budget.
+        assert_eq!(wait(30_000, 0), Some(30_000 * MS));
+        assert_eq!(wait(30_001, 0), None);
+        assert_eq!(p.delay_to_connect(1_000, 0, 29_001 * MS, 0), None);
+        assert_eq!(
+            BusyRetry::none().delay_to_connect(0, 0, Duration::ZERO, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn clients_that_wait_to_connect_spread_out_by_a_minute_at_most() {
+        let p = BusyRetry {
+            max_wait: Duration::MAX,
+            ..policy(100)
+        };
+        let latest = |asked: u32| {
+            let base = u64::from(asked) * 1_000_000;
+            p.delay_to_connect(asked, 0, Duration::ZERO, base)
+        };
+        assert_eq!(latest(1_000), Some(2_000 * MS));
+        assert_eq!(latest(600_000), Some(660_000 * MS));
     }
 
     #[test]

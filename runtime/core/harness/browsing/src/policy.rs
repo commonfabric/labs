@@ -141,15 +141,10 @@ impl Policy {
         if self.site.ends_with(".test") {
             return Ok(None);
         }
-        harness_web::public_address(&self.site["https://".len()..], 443)
+        commonfabric_core_fetch::public_address(&self.site["https://".len()..], 443)
             .await
             .map(Some)
             .ok_or(())
-    }
-
-    pub fn permits(&self, label: &Label) -> bool {
-        !matches!(self.destination, Destination::OpenInternet {})
-            || within_ceiling(&label.0, &Label::default().0)
     }
 }
 

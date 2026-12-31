@@ -6,8 +6,8 @@ use super::{
     instance_bindings::{instance, pattern, text},
     refused_plans::{App, Desk, PAGE},
     undone_rows::{
-        OTHER, answered, counted, gets, granted, press_on_branch, refused, save_after, save_on,
-        shows, verb_of,
+        OTHER, answered, counted, gets, granted, press_on_branch, save_after, save_on, shows,
+        verb_of,
     },
     *,
 };
@@ -311,21 +311,14 @@ async fn a_branch_shows_a_reserved_text_only_to_its_reader() {
                 if count == 2 {
                     break;
                 }
-                if !reads && source.contains(evidence) {
-                    // The new row leaves out a field that only the owner of the
-                    // instance may write.
-                    for line in [None, Some(branch)] {
-                        let n = desk.next();
-                        let event = unit_event(&mut desk.owner, at, "add", n).await;
-                        let reply = match line {
-                            Some(branch) => answered(&mut desk, &event, branch).await,
-                            None => invoke(&mut desk.owner, event).await,
-                        };
-                        assert_eq!(refused(&reply), ReasonClass::Policy, "{line:?}");
-                    }
-                    break;
-                }
                 press_on_branch(&mut desk, at, "add", branch).await;
+            }
+            if !reads {
+                // Appending a row leaves the owner-only field at its default.
+                // The same append on the main line also keeps the text private.
+                desk.add(&app).await;
+                shows(&mut desk, at, "count", None, 2).await;
+                assert!(!gets(&mut desk, at, "text", None, "for one person").await);
             }
         }
     }

@@ -76,12 +76,7 @@ impl Image {
             } else {
                 None
             };
-            let mut succession = vec![];
-            for s in v.succession {
-                succession.extend(s.predecessor.0);
-                succession.extend(s.successor.0);
-                succession.push(s.same_bundle.into());
-            }
+            let succession = v.succession.iter().flat_map(|s| s.encode()).collect();
             versions.push(Version {
                 lineage: v.lineage.0,
                 hash: v.plan_hash.0,

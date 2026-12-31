@@ -1,11 +1,8 @@
 //! A typed pair in a committed replacement permits a lookup against
 //! the predecessor. The ordinary live checks still decide each use.
 
-use crate::{
-    connectors::{Registry, SinkBinding},
-    lifecycle::chain::Verified,
-};
-use commonfabric_core_exec::{outbox::SinkSpec, space_instance::SpaceInstance};
+use crate::lifecycle::chain::Verified;
+use commonfabric_core_exec::space_instance::SpaceInstance;
 use commonfabric_core_identity::releases::{Action, ReplacementMap, SignedStatement, Statement};
 use commonfabric_core_ir::plan::*;
 
@@ -46,8 +43,14 @@ pub(in crate::directory) fn permits(
 ) -> bool {
     let allows = |plan: &ExecutablePlan, id| {
         plan.interface.verbs.get(&id).is_some_and(|v| {
-            String::from_utf16(&v.name.current.to_utf16())
-                .is_ok_and(|name| session.permits(plan.header.lineage.0, &name))
+            String::from_utf16(&v.name.current.to_utf16()).is_ok_and(|name| {
+                session.permits_role(
+                    plan.header.lineage.0,
+                    &name,
+                    crate::describe::verb_role(plan, v.handler)
+                        .unwrap_or(commonfabric_core_exec::roles::Role::Reader),
+                )
+            })
         })
     };
     allows(plan, verb)
@@ -58,27 +61,4 @@ pub(in crate::directory) fn permits(
                     .iter()
                     .any(|&(from, to)| to == verb.0 && allows(&old, VerbId(from)))
             })
-}
-
-pub(in crate::directory) fn sink<'a>(
-    core: &SpaceInstance,
-    registry: &'a Registry,
-    plan: &ExecutablePlan,
-    effect: EffectId,
-) -> Option<(&'a SinkSpec, &'a SinkBinding)> {
-    let (hash, old, map) = mapped(core, plan.header.lineage)?;
-    let mut result = None;
-    for (from, to) in map.sinks {
-        if to != effect.0 {
-            continue;
-        }
-        let id = EffectId(from);
-        if let Some(binding) = registry.binding(hash, id, &old.effects.get(&id)?.sink) {
-            if result.is_some() {
-                return None;
-            }
-            result = Some(binding)
-        }
-    }
-    result
 }

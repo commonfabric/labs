@@ -9,7 +9,7 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_server::{
     directory::Child,
-    exec_core::composition::{Declaration, Lock, ReferenceSite, State},
+    exec_core::composition::{Declaration, Lock, ReferenceSite, SpaceAccess, State},
 };
 use commonfabric_core_store::labels::LabelStore;
 use std::rc::Rc;
@@ -44,6 +44,21 @@ impl Children {
         let plan = self.imports[child.provider].verified();
         let mut rules = plan.rules.values();
         rules.any(|rule| matches!(rule.principal, RulePrincipal::Writer { .. }))
+    }
+
+    /// Gives a new instance the labels that the store keeps with its values.
+    pub(super) fn labeled(
+        child: Created,
+        pending: &Child,
+        labels: &mut LabelDictionary,
+        store: &Store,
+    ) -> Result<Created> {
+        let classes = LabelStore::open(store).map_err(debug)?;
+        let state = pending.labeled(child.state, &classes, labels);
+        Ok(Created {
+            state: state.map_err(debug)?,
+            ..child
+        })
     }
 
     pub(super) fn insert(&mut self, child: Created) {
@@ -145,7 +160,7 @@ impl Instance<'_> {
         if self.children.committed.is_empty() {
             return Ok(());
         }
-        let role = policy.viewer_role.ok_or("missing role")?;
+        let access = SpaceAccess::new(policy.viewer_role, false).ok_or("missing role")?;
         let parent = self.declaration(self.children.imports.len())?;
         let mut edges = vec![];
         for (key, row) in &snap.world.rows {
@@ -173,7 +188,7 @@ impl Instance<'_> {
                 selected: None,
                 handle: child.state.id,
                 interface,
-                role,
+                access,
                 audience: labels.public(),
                 path: Default::default(),
             };

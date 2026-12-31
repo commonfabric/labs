@@ -27,11 +27,12 @@ impl Machine<'_, '_, '_> {
             let key = self.query_function(key, vec![row.record.clone()], calls)?;
             let id = self.query_key_id(site, &key, DeriveKey::Group)?;
             self.reserve_query_values(1, 128)?;
-            let position = *positions.entry(id).or_insert_with(|| {
-                let position = groups.len();
+            let position = *positions.entry(id).or_insert(groups.len());
+            if position == groups.len() {
                 groups.push((id, key, Vec::new()));
-                position
-            });
+            } else {
+                self.equal_key(&mut groups[position].1, &key)?;
+            }
             groups
                 .get_mut(position)
                 .ok_or(RunFault::InvalidPlan)?
@@ -61,7 +62,7 @@ impl Machine<'_, '_, '_> {
                 members.sort_by_key(|row| row.id);
             }
             self.reserve_query_values(aggregates.len() + 1, 64)?;
-            let mut fields = BTreeMap::from([(key_field.0, key)]);
+            let mut fields = BTreeMap::from([(key_field.0, self.with_branch(key)?)]);
             for (field, aggregate) in aggregates {
                 let ty = columns.get(field).ok_or(RunFault::InvalidPlan)?.ty;
                 let rows = if aggregate.kind == AggregateKind::Collect {
@@ -145,19 +146,31 @@ impl Machine<'_, '_, '_> {
                         best = number;
                     }
                 }
-                numeric::number(best)
+                let result = numeric::number(best);
+                let mut sources = values.iter().filter(|item| *item.value == result);
+                if let Some(source) = sources.next() {
+                    let mut selected = source.clone();
+                    for other in sources {
+                        self.equal_key(&mut selected, other)?;
+                    }
+                    return self.with_branch(selected);
+                }
+                result
             }
             AggregateKind::Min | AggregateKind::Max => {
-                let (mut best, rest) = values.split_first().ok_or(RunFault::InvalidPlan)?;
+                let (first, rest) = values.split_first().ok_or(RunFault::InvalidPlan)?;
+                let mut best = first.clone();
                 for value in rest {
                     let order = self.compare_query_values(&best.value, &value.value)?;
                     if (aggregate.kind == AggregateKind::Min && order.is_gt())
                         || (aggregate.kind == AggregateKind::Max && order.is_lt())
                     {
-                        best = value;
+                        best = value.clone();
+                    } else if order.is_eq() {
+                        self.equal_key(&mut best, value)?;
                     }
                 }
-                return self.with_branch(best.clone());
+                return self.with_branch(best);
             }
             AggregateKind::Sum | AggregateKind::Average => {
                 self.aggregate_sum(ty, &values, aggregate.kind == AggregateKind::Average)?
