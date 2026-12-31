@@ -345,6 +345,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let binding = outbox::Binding {
         idempotent: true,
         response_role: None,
+        plan: None,
         response_label: Label::default(),
         instance: *id.as_bytes(),
         handler: 0,
