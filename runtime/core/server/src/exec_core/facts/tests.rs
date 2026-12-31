@@ -9,8 +9,10 @@ fn page_of(body: &str) -> Page {
     let source = r#"
 import {type Default, type BlobRef, handler, type InstanceRef, members, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
 interface Item { title: string; done: Default<boolean, false>; counter?: InstanceRef<{ value: number }>; }
+interface Note { text: string }
 interface State {
   items: Default<Item[], []>;
+  notes: Default<Note[], []>;
   address: Default<string, "">;
   draft: PerSession<Default<string, "">>;
 }
@@ -23,6 +25,7 @@ const copy = handler<{ item: Item }, State>(({ item }, s) => {
 const clear = handler<void, State>((_, s) => {
   for (const item of s.items.filter((item) => item.done)) s.items.remove(item);
 });
+const forget = handler<void, State>((_, s) => { for (const note of s.notes) s.notes.remove(note); });
 const name = handler<{ title: string }, State>(({ title }, s) => {
   if (!s.items.some((item) => item.title === title)) s.address = title;
 });
@@ -107,6 +110,30 @@ fn a_link_finishes_the_page_but_only_its_own_view_needs_that() {
         linked.map(|view| view.needs.clone()).collect::<Vec<_>>(),
         [BTreeSet::from([Need::Destination])]
     );
+}
+
+/// Each value or control here needs the server for its own view. A list
+/// beside it goes to the browser as rows.
+#[test]
+fn a_view_that_needs_the_server_keeps_no_other_view_there() {
+    for beside in [
+        "<a href={s.address}>Open</a>",
+        "<cf-input value={s.address} />",
+        "{s.notes.map((note) => <a href={note.text}>Open</a>)}",
+    ] {
+        let page = page_of(&format!(
+            "{beside}{{s.notes.map((note) => <p>{{note.text}}</p>)}}\
+             <button onClick={{forget(s)}}>Forget</button>"
+        ));
+        let (local, finished): (Vec<_>, Vec<_>) = page.views.values().partition(|view| view.local);
+        assert!(local.iter().any(|view| view.reads_rows), "{beside}");
+        assert!(
+            local.iter().all(|view| view.follows_from_rows()),
+            "{beside}"
+        );
+        assert!(!finished.is_empty(), "{beside}");
+        assert_ne!(page.controls[0].local, Shown::None, "{beside}");
+    }
 }
 
 #[test]

@@ -84,7 +84,7 @@ mod native {
         let (mut reasons, mut alone, mut needs) = (Counts::new(), Counts::new(), Counts::new());
         let (mut lists, mut bounds) = (Counts::new(), Counts::new());
         let (mut steps, mut shown, mut tabs) = (Counts::new(), Counts::new(), Counts::new());
-        let mut held = Counts::new();
+        let (mut held, mut local, mut views) = (Counts::new(), Counts::new(), Counts::new());
         for dir in dirs {
             let Some(page) = read(Path::new(&dir)).map_err(|e| format!("{dir}: {e}"))? else {
                 without_page.push(dir);
@@ -106,6 +106,9 @@ mod native {
                     *alone.entry("Joined".into()).or_default() += 1;
                 }
             }
+            for view in page.views.values() {
+                add(&mut views, view.local);
+            }
             for need in page.views.values().flat_map(|view| &view.needs) {
                 add(&mut needs, need);
             }
@@ -120,6 +123,7 @@ mod native {
             for control in &page.controls {
                 add(&mut steps, control.step);
                 add(&mut shown, (control.step, control.shown));
+                add(&mut local, (control.step, control.local));
                 if !matches!(control.shown, Shown::Unread | Shown::Unknown) {
                     add(&mut held, &control.held_by);
                 }
@@ -134,11 +138,13 @@ mod native {
             "withoutPage": without_page,
             "finishedAsRoot": reasons,
             "onlyReasonAsRoot": alone,
+            "viewsInTheBrowserToday": views,
             "viewsWithNeed": needs,
             "listsThatFollowFromRows": lists,
             "listsByBound": bounds,
             "controlsByStep": steps,
             "controlsByStepAndResult": shown,
+            "controlsByStepAndResultToday": local,
             "controlsByWhatHoldsTheirResultBack": held,
             "controlsOfThisTabByStepAndResult": tabs,
         }))

@@ -2850,7 +2850,8 @@ interface State"#)
     let args = event_arguments(&event.arguments, &LabelDictionary::new().public()).unwrap();
     assert!(matches!(&*args.value, Value::Record(fields)
         if matches!(&*fields[&0].value, Value::Reference(Reference::Row(_)))));
-    assert_eq!(rows(&result.submission.predicted), ["A:0", "A:0"]);
+    // The list is beside the frame, so the browser computes it.
+    assert_eq!(rows(&result.submission.predicted), ["A:0", "A:1"]);
     assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(rows(app.view(0)), ["A:0", "A:1"]);
     app.reload(1).await;

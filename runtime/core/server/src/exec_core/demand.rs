@@ -107,15 +107,15 @@ pub(super) fn checked_destinations(plan: &ExecutablePlan) -> bool {
     plan.templates
         .values()
         .flat_map(|t| t.holes.values())
-        .any(|h| {
-            matches!(
-                h.sink,
-                SinkClass::InsideLink
-                    | SinkClass::OutsideLink
-                    | SinkClass::Title
-                    | SinkClass::BlobSource
-            )
-        })
+        .any(|h| checked_destination(&h.sink))
+}
+
+/// Whether the server decides where a value of this sink may lead.
+pub(super) fn checked_destination(sink: &SinkClass) -> bool {
+    matches!(
+        sink,
+        SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title | SinkClass::BlobSource
+    )
 }
 
 /// Returns whether `plan` shows an instance that a row of its own names. Such an
@@ -402,6 +402,13 @@ impl Demand {
             .chain(editors.map(|editor| editor.field.relation))
     }
 
+    /// Whether the page edits a field of `relation` for this person, and gets
+    /// only that field of the row.
+    pub fn edits(&self, relation: RelationId) -> bool {
+        let mut editors = self.projected_editors.values();
+        editors.any(|editor| editor.field.relation == relation)
+    }
+
     /// Hydrate response rows for the server-side join, keeping them out of
     /// the relations released to the browser.
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
@@ -510,7 +517,8 @@ impl Demand {
         // Few pages have a row that a view shows in full, so this waits for one.
         let mut admission = None;
         let mut rows = BTreeMap::new();
-        for &relation in &self.prediction {
+        let held: BTreeSet<_> = self.holds.relations().collect();
+        for &relation in self.prediction.difference(&held) {
             let Some(source) = root.relation(key(plan, relation)) else {
                 continue;
             };
