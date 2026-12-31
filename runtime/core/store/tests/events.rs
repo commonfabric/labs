@@ -273,6 +273,83 @@ fn t_data_2_retries_match_only_the_same_principal_and_full_target() {
 }
 
 #[test]
+fn a_declined_press_cannot_release_its_retry_or_settle_a_predecessor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut events = open(&dir.path().join("space.sqlite"), 2);
+    events.reserve_ingress_block().unwrap();
+    let reader = events.store().reader().unwrap();
+    let settled = |person| {
+        reader
+            .predecessor_settled(person, TARGET, b"press")
+            .unwrap()
+    };
+    let press = |events: &mut EventAdmission<'_>| submit(events, PRINCIPAL, TARGET, Some(b"press"));
+    let first = new_action(press(&mut events));
+    events.release(&first);
+    let retry = new_action(press(&mut events));
+    assert_ne!(first.ingress(), retry.ingress());
+    events.release(&first);
+    events.clear_completed_retries();
+    assert!(
+        matches!(press(&mut events), Admission::InFlight { ingress } if ingress == retry.ingress())
+    );
+    assert!(!settled(PRINCIPAL));
+
+    let evidence = b"review";
+    let queued = retry.queue([4; 32], vec![], Some(evidence.to_vec()), 1234, [5; 32]);
+    assert_eq!(retry.queued_len(&[], Some(evidence)), queued.byte_len());
+    assert_eq!(queued.admitted_at_seconds(), 1);
+    commit(
+        &mut events,
+        1,
+        &[EventOutcome {
+            event: &retry,
+            outcome: b"committed",
+        }],
+    );
+    events.clear_completed_retries();
+    assert!(settled(PRINCIPAL));
+    assert!(!settled(PrincipalId([9; 32])));
+    expect_redelivery(press(&mut events), retry.ingress(), b"committed");
+}
+
+#[test]
+fn the_rule_and_the_next_press_use_different_ids_after_a_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(&dir.path().join("space.sqlite"), 1).into_store();
+    let config = config(3);
+    let mut reservations =
+        IngressReservations::open(&mut store, config.block_size, 0, |_| Ok(())).unwrap();
+    let block = reservations.take_block(&mut store).unwrap();
+    let mut admission = ReadAdmission::open(&store, config, block).unwrap();
+    let press = |a: &mut ReadAdmission, key: &[u8]| {
+        a.admit(PRINCIPAL, TARGET, Some(key.to_vec()), 1000, 1000)
+            .unwrap()
+            .unwrap()
+    };
+    let first = new_action(press(&mut admission, b"press"));
+    admission.clear_completed_retries();
+    assert!(
+        matches!(press(&mut admission, b"press"), Admission::InFlight { ingress } if ingress == first.ingress())
+    );
+    admission.release(&first);
+    let retry = new_action(press(&mut admission, b"press"));
+    assert_eq!(retry.ingress(), first.ingress() + 1);
+    assert_eq!(admission.remaining_ingress(), 1);
+
+    let mut next = ReadAdmission::open(&store, config, admission.take_ingress()).unwrap();
+    assert!(admission.reserve_internal(PRINCIPAL, TARGET).is_none());
+    let rule = next.reserve_internal(PRINCIPAL, TARGET).unwrap();
+    assert_eq!(rule.ingress(), retry.ingress() + 1);
+    assert!(next.needs_ingress());
+    next.supply_ingress(reservations.take_block(&mut store).unwrap());
+    assert_eq!(
+        new_action(press(&mut next, b"other")).ingress(),
+        rule.ingress() + 1
+    );
+}
+
+#[test]
 fn identical_unkeyed_events_are_separate_actions_across_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
@@ -703,6 +780,36 @@ fn internal_events_survive_reopen_in_unsigned_ingress_order_and_complete_once() 
         outcomes,
         [(2, b"outcome".to_vec()), (2, b"outcome".to_vec())]
     );
+}
+
+#[test]
+fn an_event_names_the_batch_of_its_outcome_to_its_own_principal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let boundary = i64::MAX as u64;
+    let mut events = open_with_memory_journal(store, 4, boundary).unwrap();
+    let event = events.reserve_internal(PRINCIPAL, TARGET).unwrap();
+    let ingress = event.ingress();
+    assert!(ingress > boundary);
+    let batch = |events: &EventAdmission<'_>, ingress, principal| {
+        let mut reader = events.store().reader().unwrap();
+        reader.read(|s| s.event_batch(ingress, principal)).unwrap()
+    };
+    assert_eq!(batch(&events, ingress, PRINCIPAL), None);
+
+    events
+        .write_batch(1, &[], |writer| enqueue_internal(writer, &event, Some(1)))
+        .unwrap();
+    assert_eq!(batch(&events, ingress, PRINCIPAL), None, "no outcome yet");
+
+    events
+        .write_batch(2, &[], |writer| {
+            complete_internal(writer, ingress, 2, b"outcome")
+        })
+        .unwrap();
+    assert_eq!(batch(&events, ingress, PRINCIPAL), Some(2));
+    assert_eq!(batch(&events, ingress, PrincipalId([4; 32])), None);
+    assert_eq!(batch(&events, ingress + 1, PRINCIPAL), None);
 }
 
 #[test]

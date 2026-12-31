@@ -1,11 +1,11 @@
 //! The events that a rule's trigger query sends, and their identity. Issue
 //! identity excludes the payload, time, delivery and label class.
-use crate::{Datum, Refusal, Value, eval::order::Key};
+use crate::{Datum, eval::order::Key};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, IdentityKey, SpaceIdentity, mint},
     plan::{PlanTable, RuleId, SiteId},
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod reads;
@@ -14,19 +14,22 @@ mod rows;
 #[cfg(not(target_arch = "wasm32"))]
 mod trigger;
 #[cfg(not(target_arch = "wasm32"))]
-pub use reads::{Reads, markers, reads};
+pub use reads::{Reads, markers, reads, reads_instance};
 #[cfg(not(target_arch = "wasm32"))]
-pub use rows::RowSteps;
+pub use rows::{PendingRows, RowSteps, Turn};
 #[cfg(not(target_arch = "wasm32"))]
 pub use trigger::{Event, Failure, Sent, trigger};
 
 /// Each marker key selects one owning row and one event argument.
 type Events = PlanTable<Id, (Option<Id>, Datum)>;
 
+/// What the evaluation of a trigger query collects.
 #[derive(Clone)]
 pub struct Candidates {
     pub rule: RuleId,
     pub events: Rc<RefCell<Events>>,
+    /// The responses that the query looked up, whether or not they are stored.
+    pub responses: Rc<RefCell<BTreeSet<Id>>>,
 }
 
 impl Candidates {
@@ -34,18 +37,19 @@ impl Candidates {
         Self {
             rule,
             events: Default::default(),
+            responses: Default::default(),
         }
     }
 }
 
-pub fn marker(
+pub(crate) fn marker(
     space: &SpaceIdentity,
     instance: Id,
     site: SiteId,
     owner: Option<Id>,
     user: Option<&[u8]>,
-    key: &Value,
-) -> Result<Id, Refusal> {
+    key: &Key<'_>,
+) -> Id {
     let source = mint(
         space,
         &Cause::Derived {
@@ -66,7 +70,7 @@ pub fn marker(
             },
         },
     );
-    Ok(Key::new(key)?.with(|key| {
+    key.with(|key| {
         mint(
             space,
             &Cause::Derived {
@@ -74,5 +78,5 @@ pub fn marker(
                 from: Derivation::SubKey { input, key },
             },
         )
-    }))
+    })
 }

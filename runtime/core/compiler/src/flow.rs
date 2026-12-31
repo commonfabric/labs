@@ -343,6 +343,12 @@ pub(crate) fn whole(
     Ok(value)
 }
 
+/// Whether a declared policy lets everyone read.
+pub(crate) fn is_public(policy: &PolicyDef) -> bool {
+    lower_bound(policy, true)
+        .is_some_and(|label| kernel::can_write(&label, &kernel::Label::default()))
+}
+
 /// A property of a component that takes public data only.
 pub(crate) struct PublicProperty {
     pub name: String,
@@ -543,6 +549,11 @@ fn verdict(
         kernel::FlowVerdict::NotStatic => Decision::DecidedAtRunTime,
         kernel::FlowVerdict::Refused => Decision::Refused,
     };
+    // An output is no write. It carries the label of what it shows, so without
+    // declared readers of its own, the kernel decides where somebody reads it.
+    if decision == Decision::Refused && !sink.write && sink.ceiling.is_empty() {
+        decision = Decision::DecidedAtRunTime;
+    }
     // A join can include a read from an arm that never reaches the
     // assignment. Ask the kernel again with the emitted policies on a
     // reaching path. The full traces and executable claims stay intact.
@@ -805,6 +816,9 @@ pub(crate) fn derive(
                 Operation::InstanceCreate { sub_plan, .. }
                 | Operation::InstanceCreateRef { sub_plan, .. } => {
                     effects.creates_instances.insert(*sub_plan);
+                }
+                Operation::Space { action, .. } => {
+                    effects.sends.insert(EventTarget::Space { action: *action });
                 }
                 Operation::SendMember {
                     interface, verb, ..

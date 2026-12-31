@@ -7,9 +7,9 @@ use std::{fs, path::PathBuf};
 
 use commonfabric_core_exec::space_instance::{
     Busy, ChangeCause, Genesis, InvitationPreview, InvitationSettings, InvitationState, Invite,
-    PrincipalId, QueueLimits, Redeemed, Review, ReviewError, ReviewEvidence, ReviewSurface,
+    PrincipalId, QueueLimits, Redeemed, Review, ReviewError, ReviewSurface,
     Role::*,
-    RowViewer, SPACE_VERBS, SPACE_VIEWS, SenderQueueQuota, Session, SpaceInstance,
+    RowViewer, SPACE_VERBS, SPACE_VIEWS, SenderQueueQuota, Session, SignedReview, SpaceInstance,
     SpaceMessageKind,
     SpaceVerb::{self, Grant, Redeem, Revoke, Withdraw},
     SpaceVerbId,
@@ -153,7 +153,7 @@ fn session(principal: PrincipalId) -> Session {
     }
 }
 
-fn review(s: &mut SpaceInstance, actor: PrincipalId, verb: SpaceVerb<'_>) -> ReviewEvidence {
+fn review(s: &mut SpaceInstance, actor: PrincipalId, verb: SpaceVerb<'_>) -> SignedReview {
     let space_id = s.space_id();
     let nonce = s
         .reviews()
@@ -168,7 +168,7 @@ fn review(s: &mut SpaceInstance, actor: PrincipalId, verb: SpaceVerb<'_>) -> Rev
         gesture_time_ms: 2,
         surface: ReviewSurface::Terminal,
     };
-    ReviewEvidence {
+    SignedReview {
         review,
         key: vec![],
         signature: content_hash(
@@ -239,7 +239,6 @@ fn t_share_1_owner_views_and_reviewed_terms() {
         invitation_by_secret: false,
         ..SETTINGS
     });
-    refused(reviewed(&mut s, A, 1, SpaceVerb::Invite(OPEN)), Guard);
     issue(&mut s, NAMED);
     s.set_invitation_settings(SETTINGS);
     for (i, args) in [
@@ -379,7 +378,7 @@ fn t_share_1_owner_views_and_reviewed_terms() {
     refused(
         s.invoke(&Crypto, session(C), &[6; 16], verb, Some(&proof), 10)
             .unwrap(),
-        NotFound,
+        ReasonClass::Role(Owner),
     );
     park(s);
     let mut s = dir.open();
@@ -827,7 +826,7 @@ fn t_share_6_issuer_demotion_withdraws_only_its_invitations_at_the_same_position
 }
 
 #[test]
-fn t_share_7_delegation_cannot_issue_preview_or_redeem_even_on_retries() {
+fn t_share_7_a_delegate_can_redeem_leave_and_withdraw_but_cannot_issue() {
     let dir = Fixture::new();
     let mut s = dir.create(SPACE, true);
     let delegated = |actor| Session {
@@ -852,9 +851,18 @@ fn t_share_7_delegation_cannot_issue_preview_or_redeem_even_on_retries() {
                 .is_err()
         );
     }
-    misses(&mut s, delegated(B), NAMED, 20);
-    s.redeem(session(B), &[95; 16], NAMED.id, None, 20).unwrap();
-    misses(&mut s, delegated(B), NAMED, 20);
+    assert!(s.preview(delegated(B), NAMED.id, None, 20).is_none());
+    s.redeem(delegated(B), &[95; 16], NAMED.id, None, 20)
+        .unwrap();
+    assert_eq!(s.role(B), Some(Writer));
+    committed(
+        &s.invoke(&Crypto, delegated(B), &[96; 16], SpaceVerb::Leave, None, 21)
+            .unwrap(),
+    );
+    assert_eq!(s.role(B), None);
+    issue(&mut s, OPEN);
+    s.withdraw(delegated(A), &[97; 16], OPEN.id).unwrap();
+    misses(&mut s, session(C), OPEN, 21);
 }
 
 #[test]
@@ -865,7 +873,6 @@ fn t_share_8_recovery_and_pre_issue_backup_keep_the_whole_redemption() {
         ingress,
         now_ms: 20,
         plan_hash: [0; 32],
-        author: None,
     };
     let mut store = dir.create(SPACE, true).into_store().unwrap();
     recover(&mut store, 0, input(100)).unwrap();
@@ -910,6 +917,7 @@ fn clearance(user: &str) -> Clearance {
         &make_principal(10, &[Atom::User(user.into())]),
         &[],
         MemoPosition::default(),
+        None,
     )
 }
 
@@ -933,23 +941,19 @@ fn label(names: &[&str]) -> FactoredLabel {
 fn t_share_9_senders_see_only_their_own_outcomes_and_explicitly_named_rows() {
     let dir = Fixture::new();
     let mut s = dir.create(A.0, false);
-    refused(reviewed(&mut s, A, 1, Grant(Everyone, Sender)), Guard);
+    committed(&reviewed(&mut s, A, 1, Grant(Everyone, Sender)));
     refused(reviewed(&mut s, A, 2, SpaceVerb::Invite(NAMED)), Guard);
-    assert!(!admit_sender_verb(Sender, Some(Sender), false));
+    assert!(admit_sender_verb(Sender, Some(Sender)));
     park(s);
-    let mut s = dir.open();
-    committed(&reviewed(&mut s, A, 3, Grant(Everyone, Sender)));
+    let s = dir.open();
+    assert_eq!(s.role(B), Some(Sender));
     for (actor, name, other) in [(B, "b", C), (C, "c", B)] {
         assert_eq!(s.role(actor), Some(Sender));
         assert!(s.admits_verb(actor, Some(Sender)));
         for declaration in [None, Some(Reader), Some(Writer), Some(Owner)] {
             assert!(!s.admits_verb(actor, declaration));
         }
-        assert!(!admits_message(
-            s.role(actor),
-            SpaceMessageKind::Subscribe,
-            true
-        ));
+        assert!(!admits_message(s.role(actor), SpaceMessageKind::Subscribe));
         assert!(may_read_outcome(actor, actor));
         assert!(!may_read_outcome(actor, other));
         let access = clearance(name);
@@ -999,15 +1003,22 @@ fn t_share_9_senders_see_only_their_own_outcomes_and_explicitly_named_rows() {
             visible(std::slice::from_ref(&own)),
             visible(&[own.clone(), hidden])
         );
-        assert_eq!(
-            s.check_sender_commit(actor, Some(Sender), [&own], |owner, row| owner == A
-                && clearance("a").allows(row)),
-            Ok(())
-        );
+        assert_eq!(s.check_sender_commit(actor, Some(Sender)), Ok(()));
     }
     assert!(s.admits_verb(A, None));
-    assert!(!admit_sender_verb(Reader, None, true));
-    assert!(admit_sender_verb(Writer, None, true));
+    assert!(admit_sender_verb(Reader, None));
+    assert!(admit_sender_verb(Writer, None));
+}
+
+#[test]
+fn a_write_needs_the_role_for_its_scope_or_the_declared_role() {
+    use commonfabric_core_exec::space_instance::needed_role;
+    use commonfabric_core_ir::plan::Scope::{PerSession, PerSpace, PerUser};
+    for declared in [None, Some(Owner), Some(Sender)] {
+        assert_eq!(needed_role(PerSession, declared), None);
+        assert_eq!(needed_role(PerUser, declared), declared.or(Some(Reader)));
+        assert_eq!(needed_role(PerSpace, declared), declared.or(Some(Writer)));
+    }
 }
 
 #[test]
@@ -1019,41 +1030,23 @@ fn t_share_13_demoted_owner_is_refused_at_commit() {
     committed(&reviewed(&mut s, A, 2, Grant(Principal(C), Writer)));
     assert!(!s.admits_verb(C, Some(Owner)));
     assert_eq!(
-        s.check_sender_commit(C, Some(Owner), [], |_, _| true),
-        Err(Policy)
+        s.check_sender_commit(C, Some(Owner)),
+        Err(ReasonClass::Role(Owner))
     );
 }
 
 #[test]
-fn t_share_10_every_write_needs_a_current_owner_at_commit() {
+fn a_sender_can_commit_only_a_verb_that_admits_senders() {
     let dir = Fixture::new();
-    let mut s = dir.create(SPACE, true);
-    committed(&reviewed(&mut s, A, 1, Grant(Everyone, Sender)));
-    committed(&reviewed(&mut s, A, 2, Grant(Principal(C), Owner)));
-    let a = label(&["a"]);
-    let c = label(&["c"]);
-    let private = label(&["b"]);
-    let readable = |owner, row: &FactoredLabel| match owner {
-        A => clearance("a").allows(row),
-        C => clearance("c").allows(row),
-        _ => panic!("Expected a current owner"),
-    };
-    assert_eq!(
-        s.check_sender_commit(B, Some(Sender), [&a, &c], readable),
-        Ok(())
-    );
-    assert_eq!(
-        s.check_sender_commit(B, Some(Sender), [&a, &private], readable),
-        Err(Policy)
-    );
-    assert_eq!(s.check_sender_commit(B, None, [&a], readable), Err(Policy));
-    assert!(s.admits_verb(B, Some(Sender)));
-    committed(&reviewed(&mut s, A, 3, Grant(Principal(C), Reader)));
-    assert_eq!(
-        s.check_sender_commit(B, Some(Sender), [&c], readable),
-        Err(Policy)
-    );
-    assert_eq!(s.check_sender_commit(A, None, [&private], readable), Ok(()));
+    let mut s = dir.create(SPACE, false);
+    committed(&reviewed(&mut s, A, 1, Grant(Principal(B), Sender)));
+    assert_eq!(s.check_sender_commit(B, Some(Sender)), Ok(()));
+    for declared in [None, Some(Owner)] {
+        assert_eq!(s.check_sender_commit(B, declared), Err(NotFound));
+    }
+    assert_eq!(s.check_sender_commit(A, None), Ok(()));
+    committed(&reviewed(&mut s, A, 2, Revoke(Principal(B))));
+    assert_eq!(s.check_sender_commit(B, Some(Sender)), Err(NotFound));
 }
 
 #[test]

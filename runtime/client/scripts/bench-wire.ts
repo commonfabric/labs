@@ -255,7 +255,13 @@ export async function wire(
         await event("", "board.ts#setQuery", detail(heading));
         const added = await write("add", "file", topicRows(heading));
         const topic = demo.topicCount + 1;
-        checkTopic(added.frame, list(1), added.id, { 0: topic, 2: heading });
+        const found = (comments: number) =>
+          `#${topic} ${heading} · ${comments} comments`;
+        checkTopic(added.frame, list(1), added.id, {
+          0: "#" + topic,
+          1: topic,
+          2: found(0),
+        });
         await select(topic);
         const comment = await write(
           "comment",
@@ -266,7 +272,7 @@ export async function wire(
           comment.frame,
           list(1),
           added.id,
-          { 4: 1 },
+          { 2: found(1) },
           "update",
         );
         checkTopic(comment.frame, list(9), comment.id, { 1: title });

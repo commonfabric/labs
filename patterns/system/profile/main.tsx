@@ -4,8 +4,7 @@
 /**
  * A profile shows a principal's name, picture, and external identities in
  * a space of its own. The space's owners grant `everyone` the `reader` role
- * to make it public and revoke that entry to make it private, through the
- * shell's member controls or the command line.
+ * to make it public and revoke that entry to make it private.
  */
 
 import {
@@ -22,6 +21,7 @@ import {
   principalOf,
   type RepresentsCurrentUser,
   type RequiresOwner,
+  space,
   UI,
 } from "@commonfabric/pattern-language";
 
@@ -208,11 +208,13 @@ const editDraft = handler<
   state.draft = detail.value;
 });
 
-/** Callback for the space visibility control (`CLIENT-93`). */
-const visibilityChanged = handler<
-  RequiresOwner<{ subject: string; role: string }>,
-  Records
->(() => {});
+const publish = handler<RequiresOwner<void>, Records>(() => {
+  space().give("everyone", "reader");
+});
+
+const restrict = handler<RequiresOwner<void>, Records>(() => {
+  space().take("everyone");
+});
 
 /**
  * Shows only identities published by the principal the profile names.
@@ -221,6 +223,13 @@ const visibilityChanged = handler<
  */
 export const Profile = pattern(
   (state: PatternState<ProfileState>, { viewer }) => {
+    const share = {
+      act: "give",
+      subject: "everyone",
+      role: "reader",
+      space: "here",
+    } as const;
+    const hide = { act: "take", subject: "everyone", space: "here" } as const;
     const me = viewer;
     const record = current(state.records);
     const verifiedIdentities = state
@@ -254,7 +263,6 @@ export const Profile = pattern(
       verifiedIdentities,
       publishVerifiedIdentity: publishVerifiedIdentity(state),
       revokeVerifiedIdentity: revokeVerifiedIdentity(state),
-      visibilityChanged: visibilityChanged(state),
       [UI]: (
         <section>
           {record === undefined
@@ -294,28 +302,37 @@ export const Profile = pattern(
               <cf-file oncf-files={setPicture(state)} />
               <div>
                 {members().some((m) =>
-                    m.subject === undefined &&
+                    m.subject === undefined && m.group === undefined &&
                     (m.role === "reader" || m.role === "writer")
                   )
                   ? (
                     <div>
                       <span>Public profile</span>{" "}
-                      <cf-space-act
-                        act="revoke"
-                        subject="everyone"
-                        verb="visibilityChanged"
-                      />
+                      <button
+                        type="button"
+                        data-ui-pattern="Profile"
+                        data-ui-event-integrity="Profile"
+                        data-ui-action="Restrict"
+                        discloses={[hide]}
+                        onClick={restrict(state)}
+                      >
+                        <cf-access value={hide} />
+                      </button>
                     </div>
                   )
                   : (
                     <div>
                       <span>Private profile</span>{" "}
-                      <cf-space-act
-                        act="grant"
-                        subject="everyone"
-                        role="reader"
-                        verb="visibilityChanged"
-                      />
+                      <button
+                        type="button"
+                        data-ui-pattern="Profile"
+                        data-ui-event-integrity="Profile"
+                        data-ui-action="Publish"
+                        discloses={[share]}
+                        onClick={publish(state)}
+                      >
+                        <cf-access value={share} />
+                      </button>
                     </div>
                   )}
               </div>

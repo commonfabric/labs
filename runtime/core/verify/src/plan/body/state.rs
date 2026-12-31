@@ -100,7 +100,9 @@ impl InstructionCheck<'_, '_, '_> {
                     matches!(rel.source, RelationSource::Stored),
                     InvalidRelationShape,
                 )?;
-                self.typed(*record, rel.row_type)?;
+                // The record can leave out fields that have a default.
+                let value = self.slot(*record).ok_or(UndefinedValue(*record))?;
+                require(value.ty == rel.row_type, OperandType)?;
                 self.result(&TypeDef::Reference {
                     kind: RefKind::RowRef {
                         row_type: rel.row_type,
@@ -646,6 +648,26 @@ impl InstructionCheck<'_, '_, '_> {
                 )?;
                 0
             }
+            Operation::Space { action, subject } => {
+                self.handler_only()?;
+                if let Some(id) = subject {
+                    require(
+                        !matches!(action, SpaceAction::Leave | SpaceAction::Delete),
+                        InvalidBinding,
+                    )?;
+                    self.operand(*id, &TypeDef::Principal)?;
+                } else {
+                    require(*action != SpaceAction::GiveOwner, InvalidBinding)?;
+                }
+                self.exact_result(None)?;
+                require(
+                    effects
+                        .sends
+                        .contains(&EventTarget::Space { action: *action }),
+                    UndeclaredSend,
+                )?;
+                0
+            }
             Operation::SendMember {
                 member,
                 interface,
@@ -975,7 +997,7 @@ impl InstructionCheck<'_, '_, '_> {
                         let relation = self.schema().first_rows(fields, remote, row)?;
                         require(filled.insert(relation), InvalidBinding)?;
                     } else {
-                        self.schema().import_type(ty, remote, expected.ty)?;
+                        self.schema().export_type(ty, remote, expected.ty)?;
                     }
                 }
             }

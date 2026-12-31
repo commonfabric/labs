@@ -21,6 +21,7 @@ fn with_input(
     body: impl FnOnce(&mut ExecutablePlan) -> Vec<Instruction>,
 ) -> ExecutablePlan {
     let mut plan = fixture();
+    confirm_click(&mut plan);
     let def = define(&mut plan);
     let ty = def.ty;
     plan.policies.insert(
@@ -196,7 +197,12 @@ impl Case {
         let mut world = world(&labels);
         world.integrity.insert(
             FLOOR,
-            Clearance::new(&make_principal(0, &[]), &[review], MemoPosition::default()),
+            Clearance::new(
+                &make_principal(0, &[]),
+                &[review],
+                MemoPosition::default(),
+                None,
+            ),
         );
         let reviewed = labels
             .intern(Label {

@@ -102,9 +102,12 @@ pub(super) fn outcome(
         Some("withheld") => view.text.push(Span::Text(
             "The action was taken. Its result is unavailable.".into(),
         )),
-        Some("undisclosed") => view
-            .text
-            .push(Span::Text("The action was received.".into())),
+        // The text is the same whether the event was applied or refused (CALL-16).
+        Some("undisclosed") => view.text.push(Span::Text(
+            "The action was received. Its outcome is not shown to you, because it depends on \
+             data outside your access. Do not send it again."
+                .into(),
+        )),
         Some("refused" | "rejected") => {
             let class = Class::new(raw["class"].as_str().ok_or("Missing refusal class")?)?;
             out.disposition = if raw["status"] == "rejected" && !save {
@@ -122,8 +125,8 @@ pub(super) fn outcome(
             }
             .cloned();
         }
-        Some("fault") => out = failed(Class::fault(), false, bound),
-        Some("plan-changed") => out = failed(Class::plan_changed(), false, bound),
+        Some("fault") => out = failed(Class::fault(), false, &label),
+        Some("plan-changed") => out = failed(Class::plan_changed(), false, &label),
         _ => return Err("Unrecognized server outcome".into()),
     }
     view.field_referents = out.view.take().unwrap_or_default().field_referents;
@@ -233,6 +236,8 @@ impl Engine {
             return Err(client::usage("Unknown tool").into());
         }
         let mut proposal = None;
+        let read = self.with_references(call.context.conversation.clone(), call.references);
+        let limits = &readers::stated(&read);
         self.client.submit_through(None)?;
         if entry.is_some() {
             // The call was sent before. A second time, it goes as it went.
@@ -311,7 +316,13 @@ impl Engine {
             self.aim_at(call, name, id).await?;
             Some(
                 self.client
-                    .call_pinned(&export(&base, verb)?, args, id, self.catalog.space_plan)
+                    .call_pinned(
+                        &export(&base, verb)?,
+                        args,
+                        id,
+                        self.catalog.space_plan,
+                        limits,
+                    )
                     .await,
             )
         } else {
@@ -392,14 +403,14 @@ impl Engine {
                 self.aim(call, &inbox).await?;
                 Some(
                     self.client
-                        .call_pinned(&export(&inbox, "propose")?, offer, id, plan)
+                        .call_pinned(&export(&inbox, "propose")?, offer, id, plan, limits)
                         .await,
                 )
             } else {
                 self.aim(call, &address).await?;
                 Some(
                     self.client
-                        .call_pinned(&export(&address, &e.name)?, args, id, plan)
+                        .call_pinned(&export(&address, &e.name)?, args, id, plan, limits)
                         .await,
                 )
             }

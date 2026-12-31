@@ -5,7 +5,9 @@ import {
   type DeviceIdentity,
   didFromDigest,
   lookupSettled,
+  refusalMessage,
   spaceDigest,
+  unknownOutcomeMessage,
 } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
@@ -16,20 +18,33 @@ import {
   invitationKey,
   invitationParameters,
   inviteArguments,
+  type Outcome,
   type ResultValue,
   type ReviewedVerb,
   type RowEdit,
+  type SaveResult,
   spaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
 
-import { pagedRows } from "../../../client/src/driver/mod.ts";
+import { pagedRows, refusedView } from "../../../client/src/driver/mod.ts";
 import { action, element } from "./controls.ts";
 import type { PersonalDirectory } from "./directory.ts";
 import { invitationClaims } from "./join-link.ts";
 import { membershipSubject, singleton } from "./membership.ts";
 
 const roles = ["sender", "reader", "writer", "owner"];
+
+type Fields = Extract<RowEdit, { kind: "update" }>["fields"];
+
+/** Compares two members by role, with owners first. */
+function byRole(a: Fields, b: Fields) {
+  const rank = (fields: Fields) => {
+    const role = fields.get(2)?.value;
+    return role?.kind === "enum" ? role.value : -1;
+  };
+  return rank(b) - rank(a);
+}
 
 /** Decodes an optional UTF-8 claim exactly as the issuer supplied it. */
 function invitationName(value?: ResultValue) {
@@ -51,7 +66,8 @@ export async function previewInvitation(
     route,
     invitationParameters(Uint8Array.fromHex(id), secret),
   );
-  if (first.kind !== "first") throw new Error("Invitation unavailable");
+  if (first.kind === "refusal") throw refusedView(first);
+  if (first.kind !== "first") throw new Error("Missing invitation preview");
   const ids = new FrameReader(first.identifiers, "payload");
   if (ids.u32() !== first.subId) throw new Error("Wrong preview");
   const instance = ids.bytes(32).toHex();
@@ -117,10 +133,56 @@ export async function previewInvitation(
 }
 
 /** Refuses to update the display until the server acknowledges the change. */
-export function committed(outcome: EventOutcome) {
-  if (outcome.kind !== "committed") {
-    throw new Error("Space action " + outcome.kind);
+export function committed(outcome: EventOutcome | Outcome) {
+  if (outcome.kind === "committed") return;
+  if ("reason" in outcome) throw new Error(refusalMessage(outcome.reason));
+  if (outcome.kind === "undisclosed") {
+    throw new Error(
+      "The server did not disclose whether the action took effect.",
+    );
   }
+  if (outcome.kind === "unknown") throw new Error(unknownOutcomeMessage);
+  if (outcome.kind === "fault") {
+    throw new Error("Something went wrong on this server.");
+  }
+  throw new Error(
+    refusalMessage({
+      class: outcome.kind === "busy"
+        ? "unavailable"
+        : outcome.kind === "plan-changed"
+        ? "guard"
+        : "not-found",
+    }),
+  );
+}
+
+/** Requires a successful installation before changing the displayed pattern. */
+export function installed(result: SaveResult) {
+  switch (result.kind) {
+    case "accepted":
+      return committed(result.outcome);
+    case "fault":
+      throw new Error("Something went wrong on this server.");
+    case "rejected":
+      throw new Error("The pattern could not be compiled.");
+    case "mismatch":
+      throw new Error(
+        "The compiled pattern differs from the expected version.",
+      );
+    case "refused":
+      throw new Error("The server declined this pattern update.");
+    case "busy":
+      throw new Error(refusalMessage({ class: "unavailable" }));
+  }
+}
+
+/** Reports the creation reply, which has no further detail for a refusal. */
+export function creationError(kind: "busy" | "refused") {
+  return new Error(
+    kind === "busy"
+      ? refusalMessage({ class: "unavailable" })
+      : "The server declined to create this space.",
+  );
 }
 
 /** Reads every page in view order for a membership review. */
@@ -265,7 +327,11 @@ export async function membersPanel(
     panel.append(element("p", "Only owners can manage membership."));
     return;
   }
-  async function listing(view: number) {
+  /** Reads one page. Sorts it only if it is the whole list. */
+  async function listing(
+    view: number,
+    order?: (a: Fields, b: Fields) => number,
+  ) {
     const rows = await driver.read(view, {
       instance,
       window: { count: 1024, cursor: new Uint8Array() },
@@ -273,18 +339,24 @@ export async function membersPanel(
     if (rows.hasMore) {
       panel.append(element("p", "Showing the first 1,024 entries."));
     }
-    return rows.edits.filter((r) => r.kind === "update").map((r) => r.fields);
+    const fields = rows.edits.filter((r) => r.kind === "update")
+      .map((r) => r.fields);
+    return order && !rows.hasMore ? fields.toSorted(order) : fields;
   }
 
   const membershipReview = (name: string, next?: string) =>
     reviewMembership(driver, description, instance, name, next);
 
-  for (const fields of await listing(3)) {
+  for (const fields of await listing(3, byRole)) {
     const subject = fields.get(1)?.value, role = fields.get(2)?.value;
     if (subject?.kind !== "bytes" || role?.kind !== "enum") {
       throw new Error("Invalid member");
     }
     const name = membershipSubject(subject.value);
+    if (name === undefined) {
+      panel.append(element("p", "Group"));
+      continue;
+    }
     const label = name === "everyone" ? "Everyone" : name;
     const line = element("p");
     line.className = "member";

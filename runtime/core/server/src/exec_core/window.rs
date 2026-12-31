@@ -27,6 +27,7 @@ use commonfabric_core_ir::plan::{
     TemplateNode, ViewId, ViewInput,
 };
 use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_store::events::PrincipalId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -40,7 +41,12 @@ type Evaluation = (
 
 pub(crate) struct Window {
     pub lease: super::WindowLease,
-    revision: u64,
+    /// The last change to a relation of the plan, in any instance, that was
+    /// compared with the page.
+    revision: std::cell::Cell<u64>,
+    /// The instances whose rows the page shows, and the last change to them.
+    /// `None` stands for all instances.
+    shown: Option<(BTreeSet<[u8; 32]>, u64)>,
     pub plan: Arc<PlanAsset>,
     pub session_independent: bool,
     pub delivery: Option<Delivery>,
@@ -84,7 +90,8 @@ impl ExecSpaceCore {
         lease.reattach(self);
         Some(Window {
             lease,
-            revision: 0,
+            revision: Default::default(),
+            shown: None,
             slot: ViewId(request.view),
             session_independent: cursor::session_independent(&plan),
             plan,
@@ -94,6 +101,14 @@ impl ExecSpaceCore {
             range: None,
         })
     }
+}
+
+/// How the rows of a page's relations have changed.
+pub(crate) enum Change {
+    None,
+    /// Only rows that the page does not have changed.
+    Elsewhere,
+    Shown,
 }
 
 impl Window {
@@ -109,8 +124,37 @@ impl Window {
             .unwrap_or_default()
     }
 
-    pub(crate) fn changed(&self, engine: &ExecSpaceCore) -> bool {
-        self.revision != self.revision(engine)
+    /// The last change to the rows that `person` can have in `instances`.
+    fn revision_in(
+        &self,
+        engine: &ExecSpaceCore,
+        instances: &BTreeSet<[u8; 32]>,
+        person: PrincipalId,
+    ) -> u64 {
+        let relations = self.plan.relations.iter().flat_map(|(&id, relation)| {
+            let key = super::key(&self.plan, id);
+            instances.iter().map(move |&instance| {
+                let owner =
+                    crate::directory::application::owner(instance, person.0, relation.scope);
+                engine.bindings.revisions.of(key, owner)
+            })
+        });
+        relations.max().unwrap_or_default()
+    }
+
+    /// What has changed since the page was computed, or since the last call.
+    pub(crate) fn change(&self, engine: &ExecSpaceCore, person: PrincipalId) -> Change {
+        let revision = self.revision(engine);
+        if self.revision.get() == revision {
+            return Change::None;
+        }
+        match &self.shown {
+            Some((instances, last)) if *last == self.revision_in(engine, instances, person) => {
+                self.revision.set(revision);
+                Change::Elsewhere
+            }
+            _ => Change::Shown,
+        }
     }
 
     pub(crate) fn observe(
@@ -118,9 +162,15 @@ impl Window {
         engine: &ExecSpaceCore,
         pins: &super::WindowTargets,
         targets: BTreeSet<super::Target>,
+        instances: Option<BTreeSet<[u8; 32]>>,
+        person: PrincipalId,
     ) {
         self.lease.update(engine, pins, targets);
-        self.revision = self.revision(engine);
+        self.revision.set(self.revision(engine));
+        self.shown = instances.map(|instances| {
+            let last = self.revision_in(engine, &instances, person);
+            (instances, last)
+        });
     }
     pub(crate) fn sources(
         &mut self,
@@ -151,6 +201,7 @@ impl Window {
         plan: &ExecutablePlan,
         names: Option<cursor::Named>,
         compute: impl Fn(Option<cursor::Named>) -> Evaluation,
+        comparable: impl Fn(&BTreeSet<[u8; 32]>) -> bool,
     ) -> Evaluation {
         let narrowed = names.is_some();
         let search = names.as_ref().is_some_and(|n| n.searching());
@@ -170,7 +221,8 @@ impl Window {
             && result
                 .1
                 .is_some_and(|(error, visible)| visible && error.bound.is_some());
-        if narrowed && (check_loads() || disclose) {
+        let compare = || check_loads() && comparable(&result.2);
+        if narrowed && (compare() || disclose) {
             let full = compute(None);
             if check_loads() {
                 // A full scan can exhaust the evaluator budget even
@@ -178,6 +230,7 @@ impl Window {
                 // index operations for comparison only. Disclosure
                 // depends on the visibility of the full scan.
                 let checked = if let Some(reference) = reference
+                    && compare()
                     && full.1.is_some_and(|(error, _)| {
                         matches!(
                             error.bound,
@@ -191,6 +244,14 @@ impl Window {
                 } else {
                     None
                 };
+                // An interrupted scan can have gaps. The caller discards
+                // both evaluations when the reader leaves.
+                if commonfabric_core_store::binding::is_unwanted() {
+                    return result;
+                }
+                if !compare() {
+                    return if disclose { full } else { result };
+                }
                 let checked = checked.as_ref().unwrap_or(&full);
                 assert_eq!(
                     result.1.map(|f| f.0),
@@ -292,7 +353,7 @@ impl Window {
                 plans: vec![],
             };
             let checked = release
-                .first_views(&first, &[], &classes, false, image)
+                .first_views(&first, &[], &classes, None, image)
                 .ok()?;
             let ServerMessage::First(f) = ServerMessage::decode(
                 &commonfabric_core_abi::encode_first_for(&checked, &|label| {
@@ -454,7 +515,7 @@ pub(crate) fn view_image(
                 (id, views::window_id(plan, window)?),
                 views::Output::default(),
             );
-            return Ok(vec![]);
+            return Ok(Ok(vec![]));
         }
         let (output, packed) = project_view(
             eval,
@@ -475,7 +536,7 @@ pub(crate) fn view_image(
             .transpose()?
             .unwrap_or_default();
         image.insert((id, slot), packed);
-        Ok(output.rows)
+        Ok(output.map(|output| output.rows))
     });
     match walked {
         Ok(_) => Ok(image),
@@ -551,6 +612,29 @@ pub(crate) fn mounts_instances(plan: &ExecutablePlan) -> bool {
     })
 }
 
+/// A view can read an export, ask whether an instance has a view or use a
+/// role or membership there. An input that holds an instance at any depth
+/// can also supply exports through the plan lock.
+/// Other mounted plans can read instances in turn.
+pub(crate) fn addresses_only(plan: &ExecutablePlan) -> bool {
+    !plan.interface.requires.is_empty()
+        && plan.rules.is_empty()
+        && !plan
+            .inputs
+            .values()
+            .any(|slot| plan.holds_instance(slot.ty, None))
+        && plan.interface.member_inputs.is_empty()
+        && !plan.reads_membership()
+        && !plan.reads_through_references(plan.views.keys().copied(), |_| false)
+        && plan.templates.values().all(|template| {
+            template
+                .root
+                .sites()
+                .into_iter()
+                .all(|site| !matches!(site, TemplateNode::Application { .. }))
+        })
+}
+
 impl DeliveryKind {
     /// Chooses how to deliver a view. `mounts_instances` says whether the page
     /// or one of its parts can mount an instance that the page names.
@@ -563,6 +647,7 @@ impl DeliveryKind {
     ) -> Self {
         use commonfabric_core_ir::plan::SinkClass;
         let view = ViewId(request.view);
+        let shared_editors = plan.shared_editors().next().is_some();
         // A provider can export its entry template as a member output.
         // An engine connection mounting that template needs the browser
         // contract, including child plans and subsequent provider changes.
@@ -577,7 +662,7 @@ impl DeliveryKind {
                 && cursor::mounted(plan, view, false)
                     .is_some_and(|(mounted, _)| mounted.iter().any(|&id| needs_responses(plan, id)))
         {
-            return if plan.interface.text_editors.is_empty() {
+            return if !shared_editors {
                 Self::Demand
             } else {
                 Self::Session
@@ -585,14 +670,14 @@ impl DeliveryKind {
         }
         // An entry template can bind several independent lists to the
         // viewer's controls. Keep session and provider state on its usual
-        // route, and require an index window for every collection it reads.
-        // An index window cannot resolve what a part looks up.
+        // route, and require a window or an equality range for every list
+        // it reads. An index cannot resolve what a part looks up.
         let single = plan.relations.len() == 1;
         if part_lookups.is_empty()
             && (single
                 || root
                     && plan.rules.is_empty()
-                    && plan.interface.text_editors.is_empty()
+                    && !shared_editors
                     && plan.interface.reviewed_writers.is_empty()
                     && cursor::session_independent(plan))
             && plan
@@ -611,10 +696,10 @@ impl DeliveryKind {
             && named.window_relations().next().is_some()
             && (single || !inputs.provider && named.independent_windows())
         {
-            // A configured root gets the public singleton rows used for
-            // prediction from its queue. Directory instances keep their
-            // windowed projection under the same delivery contract.
-            if !single && inputs.predicts {
+            // The queue restores each viewer's fields and labels on a
+            // configured root and supplies singleton rows for prediction.
+            // Directory instances restore those fields after selection.
+            if !plan.interface.field_scopes.is_empty() || !single && !inputs.predicted.is_empty() {
                 return Self::Directory;
             }
             return Self::Indexed;
@@ -635,9 +720,7 @@ impl DeliveryKind {
                     .any(|query| query.name.current.index_key() == b"[UI]")
             });
         let instance = part_lookups.iter().any(|lookup| lookup.instance);
-        if (member_view || instance || plan.reads_member_exports())
-            && plan.interface.text_editors.is_empty()
-        {
+        if (member_view || instance || plan.reads_member_exports()) && !shared_editors {
             Self::Directory
         } else {
             Self::Session
@@ -647,7 +730,8 @@ impl DeliveryKind {
 
 /// Run one verified template slot. A cursor can supply either a materialized
 /// page in the world or a direct index access. Both use the same parameter
-/// binding, authored window, and packing rules as resident projections.
+/// binding, authored window, and packing rules as resident projections. A list
+/// that fails has a reason instead of rows, and any other failure ends the page.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_view(
     eval: &Evaluator,
@@ -663,7 +747,10 @@ pub(super) fn project_view(
     children: bool,
     missing: commonfabric_core_exec::Refusal,
 ) -> Result<
-    (commonfabric_core_exec::eval::QueryOutput, views::Output),
+    (
+        commonfabric_core_exec::availability::Outcome<commonfabric_core_exec::eval::QueryOutput>,
+        views::Output,
+    ),
     commonfabric_core_exec::Refusal,
 > {
     let plan = eval.plan();
@@ -678,14 +765,27 @@ pub(super) fn project_view(
     } else {
         &[]
     };
-    let mut output = if access.is_none() && projected_only {
-        eval.read_display(id, display, args, labels, 16_777_216, counters)?
+    let output = if access.is_none() && projected_only {
+        eval.read_display(id, display, args, labels, 16_777_216, counters)
     } else {
-        eval.read_view(id, args, access, labels, 16_777_216, counters)?
+        eval.read_view(id, args, access, labels, 16_777_216, counters)
     };
-    if let Some(w) = nested {
-        output = eval.template_window(query, w, args, &output, labels, 16_777_216, counters)?;
+    let mut output = if let Some(w) = nested {
+        let output = output.and_then(|rows| {
+            eval.template_window(query, w, args, &rows, labels, 16_777_216, counters)
+        });
+        let readers = [eval.session.clearance(), display];
+        match counters.listed(output, readers, labels)? {
+            Ok(output) => output,
+            Err(failure) => {
+                let packed = views::Output::failed(&failure, labels)?;
+                return Ok((Err(failure), packed));
+            }
+        }
     } else {
+        output?
+    };
+    if nested.is_none() {
         if let Some(after) = request.window.after {
             let at = output
                 .rows
@@ -703,7 +803,7 @@ pub(super) fn project_view(
     } else {
         views::pack(eval, display, id, &output, labels)?
     };
-    Ok((output, packed))
+    Ok((Ok(output), packed))
 }
 
 // At most four windows retain up to one MiB each of decoded rows and
@@ -838,7 +938,21 @@ impl super::Worlds {
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
-        let eval = Evaluator::new(&verified, &world, &caller, &identity, &bindings, &authority);
+        let mut eval = Evaluator::new(&verified, &world, &caller, &identity, &bindings, &authority);
+        // Such a page has no members, so its lists need no other plans.
+        let (assets, lists);
+        if let Some(views) = super::demand::input_views(plan, request.view) {
+            assets = super::PlanAssets::default();
+            lists = super::Provider::arrays(
+                &eval,
+                &assets,
+                super::Id::from_bytes(policy.instance),
+                &mut labels,
+                views.iter().map(|id| &plan.views[id]),
+            )
+            .ok()?;
+            eval.query_bindings = Some(&lists);
+        }
         let image = match view_image(plan, &request, &eval, &display, &mut labels, project, None) {
             Ok(image) => image,
             Err(error) => return Some(Err((error, error.visible(&world, &display, &mut labels)))),

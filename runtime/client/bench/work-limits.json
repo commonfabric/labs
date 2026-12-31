@@ -1,0 +1,290 @@
+{
+  "topics, 100 topics: open after a restart": {
+    "rowsRead": 2643,
+    "rowsDecoded": 1501,
+    "steps": 71919,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 70004
+  },
+  "topics, 100 topics: open": {
+    "rowsRead": 70,
+    "rowsDecoded": 0,
+    "steps": 5753,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 70004
+  },
+  "topics, 100 topics: open a topic": {
+    "rowsRead": 123,
+    "rowsDecoded": 0,
+    "steps": 6272,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 2,
+    "bytes": 837258
+  },
+  "topics, 100 topics: comment": {
+    "rowsRead": 207,
+    "rowsDecoded": 2,
+    "steps": 12121,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 3,
+    "bytes": 8648
+  },
+  "topics, 100 topics: file a topic": {
+    "rowsRead": 198,
+    "rowsDecoded": 1,
+    "steps": 12021,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 3,
+    "bytes": 8575
+  },
+  "topics, 100 topics: search": {
+    "rowsRead": 97,
+    "rowsDecoded": 12,
+    "steps": 6416,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 2,
+    "bytes": 13501
+  },
+  "topics, 500 topics: open after a restart": {
+    "rowsRead": 6812,
+    "rowsDecoded": 4062,
+    "steps": 173976,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 69824
+  },
+  "topics, 500 topics: open": {
+    "rowsRead": 70,
+    "rowsDecoded": 0,
+    "steps": 5753,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 69824
+  },
+  "topics, 500 topics: open a topic": {
+    "rowsRead": 123,
+    "rowsDecoded": 0,
+    "steps": 6272,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 2,
+    "bytes": 1323520
+  },
+  "topics, 500 topics: comment": {
+    "rowsRead": 207,
+    "rowsDecoded": 2,
+    "steps": 12121,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 3,
+    "bytes": 8648
+  },
+  "topics, 500 topics: file a topic": {
+    "rowsRead": 198,
+    "rowsDecoded": 1,
+    "steps": 12021,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 3,
+    "bytes": 8575
+  },
+  "topics, 500 topics: search": {
+    "rowsRead": 173,
+    "rowsDecoded": 50,
+    "steps": 8582,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 2,
+    "bytes": 28359
+  },
+  "fabrichat, 100 messages: open after a restart": {
+    "rowsRead": 272,
+    "rowsDecoded": 206,
+    "steps": 9427,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 243102
+  },
+  "fabrichat, 100 messages: open": {
+    "rowsRead": 16,
+    "rowsDecoded": 0,
+    "steps": 564,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 242260
+  },
+  "fabrichat, 100 messages: send a message": {
+    "rowsRead": 143,
+    "rowsDecoded": 0,
+    "steps": 14702,
+    "transactions": 5,
+    "syncs": 6,
+    "messages": 3,
+    "bytes": 18289
+  },
+  "fabrichat, 1000 messages: open after a restart": {
+    "rowsRead": 2074,
+    "rowsDecoded": 2006,
+    "steps": 77913,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 243222
+  },
+  "fabrichat, 1000 messages: open": {
+    "rowsRead": 16,
+    "rowsDecoded": 0,
+    "steps": 564,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 242380
+  },
+  "fabrichat, 1000 messages: send a message": {
+    "rowsRead": 143,
+    "rowsDecoded": 0,
+    "steps": 14702,
+    "transactions": 5,
+    "syncs": 6,
+    "messages": 3,
+    "bytes": 18289
+  },
+  "lunch-poll, 14 votes: open after a restart": {
+    "rowsRead": 79,
+    "rowsDecoded": 31,
+    "steps": 5072,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 74240
+  },
+  "lunch-poll, 14 votes: open": {
+    "rowsRead": 14,
+    "rowsDecoded": 0,
+    "steps": 301,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 74290
+  },
+  "lunch-poll, 14 votes: vote": {
+    "rowsRead": 12,
+    "rowsDecoded": 0,
+    "steps": 307,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 3,
+    "bytes": 8261
+  },
+  "lunch-poll, 140 votes: open after a restart": {
+    "rowsRead": 214,
+    "rowsDecoded": 166,
+    "steps": 8852,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 76627
+  },
+  "lunch-poll, 140 votes: open": {
+    "rowsRead": 14,
+    "rowsDecoded": 0,
+    "steps": 301,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 76563
+  },
+  "lunch-poll, 140 votes: vote": {
+    "rowsRead": 12,
+    "rowsDecoded": 0,
+    "steps": 307,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 3,
+    "bytes": 8267
+  },
+  "home, 10 spaces: open after a restart": {
+    "rowsRead": 113,
+    "rowsDecoded": 21,
+    "steps": 10807,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 126593
+  },
+  "home, 10 spaces: open": {
+    "rowsRead": 9,
+    "rowsDecoded": 0,
+    "steps": 207,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 126593
+  },
+  "home, 10 spaces: rename a space": {
+    "rowsRead": 57,
+    "rowsDecoded": 1,
+    "steps": 555,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 3,
+    "bytes": 7851
+  },
+  "home, 10 spaces: search": {
+    "rowsRead": 10,
+    "rowsDecoded": 0,
+    "steps": 260,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 2,
+    "bytes": 6853
+  },
+  "home, 100 spaces: open after a restart": {
+    "rowsRead": 293,
+    "rowsDecoded": 201,
+    "steps": 16207,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 157103
+  },
+  "home, 100 spaces: open": {
+    "rowsRead": 9,
+    "rowsDecoded": 0,
+    "steps": 207,
+    "transactions": 0,
+    "syncs": 0,
+    "messages": 2,
+    "bytes": 157103
+  },
+  "home, 100 spaces: rename a space": {
+    "rowsRead": 57,
+    "rowsDecoded": 1,
+    "steps": 555,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 3,
+    "bytes": 7851
+  },
+  "home, 100 spaces: search": {
+    "rowsRead": 10,
+    "rowsDecoded": 0,
+    "steps": 260,
+    "transactions": 1,
+    "syncs": 1,
+    "messages": 2,
+    "bytes": 9573
+  }
+}

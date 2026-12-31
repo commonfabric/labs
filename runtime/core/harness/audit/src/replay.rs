@@ -174,7 +174,7 @@ impl Records {
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                matches!(event.schema.revision, 3..=7)
+                matches!(event.schema.revision, 3..=9)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)
@@ -361,7 +361,7 @@ impl Records {
                     }
                 }
                 EventBody::Decision(d) => {
-                    self.decision(d)?;
+                    self.decision(d, event.schema.revision)?;
                     if let Subject::ModelRequest(id) = &d.subject {
                         require(
                             d.check == Check::Destination
@@ -435,7 +435,7 @@ impl Records {
                     if let Some(returned) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) {
                         resources.extend(returned.resources.iter().map(|r| (&record.call, r)));
                     }
-                    sources.add(out);
+                    sources.add(out, event.labels.as_ref().and_then(|l| l.event.as_ref()));
                     disclosed.insert(&record.call);
                     decisions.clear();
                     if let Some(child) = children.get(&record.call)
@@ -509,7 +509,7 @@ impl Records {
                     "AUD-1: report posture",
                 )?;
                 require(
-                    report.schema == Stamp::current()
+                    matches!(report.schema.revision, 2 | 3)
                         && active == Some((&report.turn, &report.run))
                         && report.session == event.session
                         && report.started <= report.ended
@@ -704,7 +704,7 @@ impl Records {
         Ok(known && declared && fits)
     }
 
-    fn decision(&self, d: &Decision) -> Result<()> {
+    fn decision(&self, d: &Decision, revision: u32) -> Result<()> {
         let mode = self.snapshot.profile.enforcement;
         let basis = d.raw.as_ref().ok_or("AH-CFC-16: missing decision basis")?;
         require(
@@ -715,9 +715,17 @@ impl Records {
             d.check == Check::Gate || d.reason.is_none() && d.warning.is_none(),
             "AUD-2: reason of another check",
         )?;
+        require(
+            (d.check == Check::Destination && revision >= 8) == basis.recipient.is_some()
+                && (self.snapshot.schema.revision <= 8 || revision >= 8),
+            "AGENT-56: inconsistent recipient",
+        )?;
         let roles: &[LabelRole] = match d.check {
             Check::Gate => &[LabelRole::Conversation],
-            Check::Destination => &[LabelRole::Conversation, LabelRole::Destination],
+            Check::Destination if revision <= 7 => {
+                &[LabelRole::Conversation, LabelRole::Destination]
+            }
+            Check::Destination => &[LabelRole::Conversation],
             Check::Ceiling => &[LabelRole::Value, LabelRole::Ceiling],
         };
         for (i, label) in basis.labels.iter().enumerate() {
@@ -757,13 +765,21 @@ impl Records {
             Check::Destination => {
                 let sent = compared(d, LabelRole::Conversation)
                     .ok_or("AGENT-56: missing outgoing label")?;
-                compared(d, LabelRole::Destination).is_some_and(|dest| within(sent, dest))
+                match basis.recipient {
+                    Some(to) => kernel::Recipient::from(to).may_send(&sent.0),
+                    None => {
+                        compared(d, LabelRole::Destination).is_some_and(|dest| within(sent, dest))
+                    }
+                }
             }
             Check::Ceiling => {
                 let ceiling = compared(d, LabelRole::Ceiling).ok_or("AUD-21: missing ceiling")?;
                 if matches!(
                     d.subject,
-                    Subject::Call(_) | Subject::Prompt | Subject::PromptPart(_)
+                    Subject::Call(_)
+                        | Subject::OutcomePart { .. }
+                        | Subject::Prompt
+                        | Subject::PromptPart(_)
                 ) {
                     require(
                         ceiling == &self.snapshot.profile.ceiling,
@@ -777,7 +793,9 @@ impl Records {
             Verdict::Allowed
         } else if !enforcing(mode) {
             Verdict::Gap
-        } else if d.check == Check::Ceiling && matches!(d.subject, Subject::Call(_)) {
+        } else if d.check == Check::Ceiling
+            && matches!(d.subject, Subject::Call(_) | Subject::OutcomePart { .. })
+        {
             Verdict::Withheld
         } else {
             Verdict::Refused
@@ -786,5 +804,301 @@ impl Records {
             d.verdict == expected && d.class.is_none() == allowed,
             "AUD-21: verdict disagrees with basis",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An exported read with a visible reference and a private field. The
+    /// original view travels separately, as it does after a large read.
+    fn read() -> (Records, Vec<Decision>) {
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../records/examples/Snapshot.session.json"))
+                .unwrap();
+        snapshot.profile.ceiling = Label::default();
+        snapshot.profile.enforcement = EnforcementMode::EnforceExplicit;
+        let mut event: Event =
+            serde_json::from_str(include_str!("../../records/examples/Event.parts.json")).unwrap();
+        event.position = 0;
+        event.labels.as_mut().unwrap().event = Some(Label::default());
+        let EventBody::ToolCallOutcome(call) = &mut event.body else {
+            unreachable!()
+        };
+        let id = call.record.call.clone();
+        let mut result: ToolOutcome = serde_json::from_str(include_str!(
+            "../../records/examples/ToolOutcome.parts.json"
+        ))
+        .unwrap();
+        let private = result.labels[1].clone();
+        let public = Label::default();
+        let visible = Referent {
+            identity: "of:order".into(),
+            kind: "cell".into(),
+            shape: "an order".into(),
+            space: None,
+            label: Some(public.clone()),
+        };
+        result.referents = vec![visible.clone()];
+        result.view.as_mut().unwrap().text = vec![Span::Referent(0)];
+        let at = &result.parts[1].at;
+        let part = HeldValue {
+            label: private.clone(),
+            label_assumed: false,
+            content: Content::Inline(at.content(&result)),
+        };
+        let view = result.view.take().unwrap();
+        let shown = Handle::from("h_order");
+        let held = Handle::from("h_note");
+        let handles = HandleTable {
+            schema: Stamp::current(),
+            session: event.session.clone(),
+            entries: vec![
+                HandleEntry {
+                    handle: shown.clone(),
+                    referent: visible,
+                    source: HandleSource::Outcome(id.clone()),
+                    held: None,
+                },
+                HandleEntry {
+                    handle: held.clone(),
+                    referent: Referent {
+                        identity: HeldValue::part_identity(&id, 1),
+                        kind: HELD_KIND.into(),
+                        space: None,
+                        label: Some(private.clone()),
+                        shape: "a withheld part".into(),
+                    },
+                    source: HandleSource::Outcome(id.clone()),
+                    held: Some(part),
+                },
+            ],
+        };
+        let check = |subject, label: Label, verdict| Decision {
+            check: Check::Ceiling,
+            subject,
+            verdict,
+            class: (verdict == Verdict::Withheld).then(|| Class::new("ceiling").unwrap()),
+            reason: None,
+            warning: None,
+            raw: Some(DecisionBasis {
+                labels: vec![
+                    ComparedLabel {
+                        role: LabelRole::Value,
+                        label,
+                    },
+                    ComparedLabel {
+                        role: LabelRole::Ceiling,
+                        label: public.clone(),
+                    },
+                ],
+                ..Default::default()
+            }),
+        };
+        let decisions = vec![
+            check(Subject::Call(id.clone()), public.clone(), Verdict::Allowed),
+            check(
+                Subject::OutcomePart {
+                    call: id.clone(),
+                    index: 1,
+                },
+                private,
+                Verdict::Withheld,
+            ),
+            check(
+                Subject::OutcomePart { call: id, index: 0 },
+                public.clone(),
+                Verdict::Allowed,
+            ),
+        ];
+        call.record.decisions = decisions
+            .iter()
+            .cloned()
+            .map(|mut d| {
+                d.raw = None;
+                d
+            })
+            .collect();
+        call.record.provider = None;
+        call.record.outcome.view = Some(ShownView {
+            text: shown.as_str().into(),
+            fields: Some(json!({"note":{"withheld":held}})),
+            cut: None,
+            attachments: vec![],
+        });
+        call.raw = Some(ToolCallRaw {
+            input: Content::Inline(json!({})),
+            outcome: Some(result),
+            label: Some(public),
+            part_view: Some(Content::Inline(json!(view))),
+        });
+        (
+            Records {
+                snapshot,
+                events: vec![event],
+                handles,
+                grant: None,
+                outputs: Default::default(),
+                passages: Default::default(),
+            },
+            decisions,
+        )
+    }
+
+    fn replay_read(records: &Records, decisions: &[Decision]) -> Result<()> {
+        let event = &records.events[0];
+        let EventBody::ToolCallOutcome(call) = &event.body else {
+            unreachable!()
+        };
+        for d in decisions {
+            records.decision(d, event.schema.revision)?;
+        }
+        let input = Content::Inline(json!({}));
+        assert!(records.described_call(call, event, &input, 0, true)?);
+        records.outcome(
+            call,
+            event,
+            &decisions.iter().collect::<Vec<_>>(),
+            &Label::default(),
+            &input,
+            &BTreeSet::new(),
+        )?;
+        records.handles(None, &BTreeSet::new())
+    }
+
+    #[test]
+    fn the_part_check_and_the_value_behind_its_handle_must_agree() {
+        let (mut records, checks) = read();
+        replay_read(&records, &checks).unwrap();
+        let mut changed = checks.clone();
+        changed[1].verdict = Verdict::Allowed;
+        assert_eq!(
+            replay_read(&records, &changed),
+            Err("AUD-21: verdict disagrees with basis")
+        );
+        let mut changed = checks.clone();
+        changed[1].raw.as_mut().unwrap().labels[1].label =
+            changed[1].raw.as_ref().unwrap().labels[0].label.clone();
+        assert_eq!(
+            replay_read(&records, &changed),
+            Err("AGENT-26: substituted ceiling")
+        );
+        records.handles.entries[1].held.as_mut().unwrap().content =
+            Content::Inline(json!("another note"));
+        assert_eq!(
+            replay_read(&records, &checks),
+            Err("AGENT-27: substituted held part")
+        );
+        records.handles.entries.pop();
+        assert_eq!(
+            replay_read(&records, &checks),
+            Err("AGENT-27: missing part handle")
+        );
+    }
+
+    #[test]
+    fn a_synthetic_refusal_cannot_have_a_part_view_or_part_decisions() {
+        let (mut records, checks) = read();
+        let EventBody::ToolCallOutcome(out) = &mut records.events[0].body else {
+            unreachable!()
+        };
+        let raw = out.raw.as_mut().unwrap();
+        raw.outcome = None;
+        raw.label = None;
+        raw.part_view = None;
+        records.events[0].labels.as_mut().unwrap().event = None;
+        assert_eq!(
+            replay_read(&records, &checks),
+            Err("AGENT-27: part without a result")
+        );
+    }
+
+    #[test]
+    fn replay_matches_a_visible_reference_to_its_handle_and_projection() {
+        let (mut records, checks) = read();
+        let EventBody::ToolCallOutcome(out) = &mut records.events[0].body else {
+            unreachable!()
+        };
+        out.record.outcome.view.as_mut().unwrap().text = "of:order".into();
+        assert_eq!(
+            replay_read(&records, &checks),
+            Err("AGENT-32: private identifier in a model view")
+        );
+        records
+            .handles
+            .entries
+            .push(records.handles.entries[0].clone());
+        assert_eq!(
+            records.handles(None, &BTreeSet::new()),
+            Err("AUD-5: duplicate handle")
+        );
+    }
+
+    #[test]
+    fn replay_distinguishes_recipient_decisions_from_earlier_label_comparisons() {
+        let mut records = Records {
+            passages: Default::default(),
+            grant: None,
+            snapshot: serde_json::from_str(include_str!(
+                "../../records/examples/Snapshot.session.json"
+            ))
+            .unwrap(),
+            events: vec![],
+            handles: serde_json::from_str(include_str!(
+                "../../records/examples/HandleTable.session.json"
+            ))
+            .unwrap(),
+            outputs: Default::default(),
+        };
+        let private = Label(kernel::Label {
+            confidentiality: vec![vec![kernel::Atom::User("reader".into())]],
+            ..Default::default()
+        });
+        let mut decision = Decision {
+            check: Check::Destination,
+            subject: Subject::Call("order".into()),
+            reason: None,
+            warning: None,
+            verdict: Verdict::Allowed,
+            class: None,
+            raw: Some(DecisionBasis {
+                recipient: Some(Recipient::Deployment),
+                labels: vec![ComparedLabel {
+                    role: LabelRole::Conversation,
+                    label: private.clone(),
+                }],
+                ..Default::default()
+            }),
+        };
+        records.decision(&decision, 8).unwrap();
+        decision.raw.as_mut().unwrap().recipient = Some(Recipient::Everyone);
+        assert_eq!(
+            records.decision(&decision, 8),
+            Err("AUD-21: verdict disagrees with basis")
+        );
+        decision.verdict = Verdict::Refused;
+        decision.class = Some(Class::new("destination").unwrap());
+        records.decision(&decision, 8).unwrap();
+
+        decision.raw.as_mut().unwrap().recipient = None;
+        decision.raw.as_mut().unwrap().labels.push(ComparedLabel {
+            role: LabelRole::Destination,
+            label: Label::default(),
+        });
+        for revision in [7, 8, 9] {
+            assert_eq!(
+                records.decision(&decision, revision),
+                Err("AGENT-56: inconsistent recipient")
+            );
+        }
+        records.snapshot.schema.revision = 8;
+        records.decision(&decision, 7).unwrap();
+        decision.raw.as_mut().unwrap().labels[1].label = private;
+        assert_eq!(
+            records.decision(&decision, 7),
+            Err("AUD-21: verdict disagrees with basis")
+        );
     }
 }

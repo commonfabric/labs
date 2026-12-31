@@ -267,8 +267,64 @@ pub(super) fn wish(f: &Field) -> Option<WishSpec> {
     })
 }
 
+/// Another instance offers the list that a wish finds. Its records are values,
+/// also in a pattern that stores rows of the same `interface`. What a field of
+/// that `interface` says about its storage is for those rows: a value that is
+/// offered brings its own label.
+fn offered_list(f: &Field) -> std::result::Result<Field, String> {
+    let mut field = f.clone();
+    let list = match &f.ty {
+        Ty::Optional(t) => t.as_ref(),
+        t => t,
+    };
+    if wish(f).is_some()
+        && matches!(list, Ty::Array(element, _) if !matches!(**element, Ty::Instance(_)))
+    {
+        let requires = |f: &Field| {
+            f.attributes
+                .iter()
+                .any(|(name, _)| name == "RequiresIntegrity")
+        };
+        let mut required = false;
+        field.ty = crate::types::plain(&f.ty, &mut |f| {
+            required |= requires(f);
+            f.attributes.clear();
+        });
+        // Each field of an offered record has a label of its own. A check of
+        // the record would not see them.
+        if required || requires(f) && list.item().is_some_and(|item| item.fields().is_some()) {
+            return Err("a wished list of records cannot require integrity".into());
+        }
+    }
+    Ok(field)
+}
+
+/// Whether the input wishes for a list of records.
+fn wishes_records(f: &Field) -> bool {
+    let list = match &f.ty {
+        Ty::Optional(t) => t.as_ref(),
+        t => t,
+    };
+    wish(f).is_some()
+        && matches!(list, Ty::Array(element, _)
+            if !matches!(**element, Ty::Instance(_)) && element.fields().is_some())
+}
+
 fn attribute_present(f: &Field) -> bool {
     f.attributes.iter().any(|(name, _)| name == "Presence")
+}
+
+/// The interface whose stored row an input refers to. A wish, a presence value
+/// and an input that allows `null` hold the record itself.
+pub(super) fn referenced_row(f: &Field) -> Option<&Key> {
+    let ty = match &f.ty {
+        Ty::Optional(t) => t.as_ref(),
+        t => t,
+    };
+    match ty {
+        Ty::Row(key, _) if wish(f).is_none() && !attribute_present(f) => Some(key),
+        _ => None,
+    }
 }
 
 // An optional writable input still binds its backing column. Only the
@@ -284,7 +340,7 @@ fn writable_input(ty: &Ty) -> Option<&Ty> {
     }
 }
 
-fn scope(f: &Field) -> std::result::Result<Scope, String> {
+pub(super) fn scope(f: &Field) -> std::result::Result<Scope, String> {
     let mut scope = None;
     for (n, _) in &f.attributes {
         let s = match n.as_str() {
@@ -306,11 +362,29 @@ fn scope(f: &Field) -> std::result::Result<Scope, String> {
     Ok(scope.unwrap_or(Scope::PerSpace))
 }
 
+/// Adds the interfaces of all records in the type of a value.
+fn named_records(ty: &Ty, found: &mut Set<Key>) {
+    match ty {
+        Ty::Row(key, fields) => {
+            if found.insert(key.clone()) {
+                fields.values().for_each(|f| named_records(&f.ty, found));
+            }
+        }
+        Ty::Record(fields) => fields.values().for_each(|f| named_records(&f.ty, found)),
+        Ty::Array(t, _) | Ty::Optional(t) | Ty::Nullable(t) => named_records(t, found),
+        Ty::Tuple(ts) | Ty::Union(ts) => ts.iter().for_each(|t| named_records(t, found)),
+        _ => {}
+    }
+}
+
+/// Lists the rows that the pattern `root` stores or takes from its callers.
+/// `given` names the inputs that some caller in the program gives.
 pub(super) fn inventory(
     owners: &Owners,
     root: &str,
     state: &Fields,
     d: &mut Declarations,
+    given: &Set<String>,
     needs_owner: bool,
 ) -> std::result::Result<Vec<Row>, String> {
     let mut rows = Map::new();
@@ -353,6 +427,7 @@ pub(super) fn inventory(
             }
         }
         if let Ty::Array(element, _) = &f.ty
+            && wish(f).is_none()
             && !matches!(element.as_ref(), Ty::Instance(_))
             && let Some(fields) = element.fields()
         {
@@ -440,7 +515,7 @@ pub(super) fn inventory(
                     key: None,
                 })
                 .fields
-                .insert(name.clone(), f.clone());
+                .insert(name.clone(), offered_list(f)?);
         }
     }
     // The host seeds a singleton for each bound relation. A provider with
@@ -478,19 +553,13 @@ pub(super) fn inventory(
     // identity. References to them share a single durable type.
     let standalone = state
         .values()
-        .filter(|field| wish(field).is_none() && !attribute_present(field))
-        .filter_map(|field| {
-            let ty = match &field.ty {
-                Ty::Optional(t) => t.as_ref(),
-                t => t,
-            };
-            if let Ty::Row(key, _) = ty {
-                Some(key.clone())
-            } else {
-                None
-            }
-        })
+        .filter_map(referenced_row)
+        .cloned()
         .collect::<Set<_>>();
+    let mut taken = Set::new();
+    for (_, field) in state.iter().filter(|(name, _)| given.contains(*name)) {
+        named_records(&field.ty, &mut taken);
+    }
 
     let mut pending = rows
         .keys()
@@ -516,7 +585,12 @@ pub(super) fn inventory(
                 nested.push(owner);
                 continue;
             }
-            if !standalone.contains(key) {
+            // An input that a caller gives takes the caller's value, and that
+            // is a record where no caller has rows of this type. An input that
+            // no caller gives, as in the installed pattern, has a row here.
+            // An interface has one form in a pattern, so a record of it inside
+            // another given input counts too.
+            if !standalone.contains(key) || taken.contains(key) {
                 continue;
             }
             known.insert(key.clone());
@@ -696,6 +770,17 @@ impl Field {
     }
 }
 
+/// Whether the field requires a claim that belongs to one value, such as its
+/// author. Only a certificate passes from several values to a computed one.
+pub(super) fn requires_own_claim(field: &Field) -> bool {
+    let claims = match attribute(field, "RequiresIntegrity") {
+        Some(Ty::Tuple(claims)) => claims.as_slice(),
+        Some(claim) => std::slice::from_ref(claim),
+        None => &[],
+    };
+    claims.iter().any(|claim| certification(claim).is_none())
+}
+
 /// String IDs and the structured PolicyCertified form denote the same witness.
 fn certification(item: &Ty) -> Option<AtomParameter> {
     let policy = match item {
@@ -866,8 +951,9 @@ impl Lower<'_, '_> {
         path: &str,
         f: &Field,
         base: Option<PolicyId>,
+        lent: bool,
     ) -> Result<Option<PolicyId>> {
-        let mut id = self.writer(path, f, base)?;
+        let mut id = self.writer(path, f, base, lent)?;
         for role in ["ownerPrincipal", "uiContract", "AddIntegrity"] {
             let paired = role == "uiContract" && attribute(f, "pairedContract").is_some();
             let Some(value) = attribute(f, if paired { "pairedContract" } else { role }) else {
@@ -912,12 +998,79 @@ impl Lower<'_, '_> {
         Ok(id)
     }
 
+    /// Records the fields among `columns` in which a press gives a command, if
+    /// `f` declares this. A stored field has one label (LABEL-90), so only a
+    /// field that is a text can keep the claim about it.
+    fn declare_commands(
+        &mut self,
+        path: &str,
+        f: &Field,
+        columns: impl IntoIterator<Item = (FieldUse, TypeId)>,
+    ) -> Result<()> {
+        let writers = match attribute(f, "WriteAuthorizedBy") {
+            Some(Ty::Tuple(items)) => items.as_slice(),
+            Some(writer) => std::slice::from_ref(writer),
+            None => return Ok(()),
+        };
+        let mut controls = Vec::new();
+        for writer in writers {
+            let (key, contract) = match writer {
+                Ty::Writer(key) => (
+                    key,
+                    attribute(f, "pairedContract").or(attribute(f, "uiContract")),
+                ),
+                Ty::ReviewedWriter(key, contract) => (key, Some(contract.as_ref())),
+                _ => continue,
+            };
+            let Some(contract) = contract.filter(|contract| contract.gives_command()) else {
+                continue;
+            };
+            let action = write_condition("uiContract", contract);
+            if let Some(contract) = action.and_then(|action| action.ui_contract())
+                && let Some(handler) = self.writer_handler(key)
+            {
+                controls.push(CommandControl::new(handler, &contract));
+            }
+        }
+        if controls.is_empty() {
+            return Ok(());
+        }
+        let columns: Set<_> = columns
+            .into_iter()
+            .filter(|&(_, ty)| self.plan.is_text(ty))
+            .map(|(column, _)| column)
+            .collect();
+        if columns.is_empty() {
+            return Err(policy_error(&format!(
+                "`CommandByAction` on {path} needs a text, or a list whose rows have a text field"
+            )));
+        }
+        for control in controls {
+            let declared = self.plan.interface.commands.entry(control).or_default();
+            declared.extend(columns.iter().cloned());
+        }
+        Ok(())
+    }
+
+    fn writer_handler(&self, key: &Key) -> Option<HandlerId> {
+        let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
+            return None;
+        };
+        let handler = self.handlers.get(&(key.0.clone(), call.span.start));
+        handler.copied()
+    }
+
     /// Resolves each writer by lexical binding into one clause of alternatives.
+    ///
+    /// The rows of another pattern can name a handler that this plan does not have. A
+    /// card gets such rows, and a part gets the record of its page. This plan leaves that
+    /// handler out. A clause without alternatives admits none of its handlers.
     fn writer(
         &mut self,
         path: &str,
         f: &Field,
         base: Option<PolicyId>,
+        lent: bool,
     ) -> Result<Option<PolicyId>> {
         let Some(t) = attribute(f, "WriteAuthorizedBy") else {
             return Ok(None);
@@ -937,10 +1090,11 @@ impl Lower<'_, '_> {
             let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
                 return Err(fail());
             };
-            let handler = self
-                .handlers
-                .get(&(key.0.clone(), call.span.start))
-                .ok_or_else(fail)?;
+            let handler = match self.handlers.get(&(key.0.clone(), call.span.start)) {
+                Some(handler) => *handler,
+                None if lent => continue,
+                None => return Err(fail()),
+            };
             let mut parameters = vec![AtomParameter::Int {
                 value: i64::from(handler.0),
             }];
@@ -948,7 +1102,7 @@ impl Lower<'_, '_> {
                 let action = write_condition("uiContract", contract)
                     .ok_or_else(|| policy_error(&format!("invalid UI contract on {path}")))?;
                 parameters.extend(action.parameters);
-                self.plan.interface.reviewed_writers.insert(*handler);
+                self.plan.interface.reviewed_writers.insert(handler);
                 atom_kind::REVIEWED_HANDLER
             } else {
                 atom_kind::HANDLER
@@ -1112,6 +1266,16 @@ impl Lower<'_, '_> {
         Ok((self.ty(TypeDef::Row { fields }), names))
     }
 
+    /// The type of a list that an expression makes. For a list of instances,
+    /// [`Self::scalar`] gives the type of a stored list of members.
+    pub(super) fn made(&mut self, t: &Ty) -> Result<TypeId> {
+        let Ty::Array(item, _) = t else {
+            return self.scalar(t);
+        };
+        let element = self.made(item)?;
+        Ok(self.ty(TypeDef::Array { element }))
+    }
+
     pub(super) fn scalar(&mut self, t: &Ty) -> Result<TypeId> {
         t.check_collection_key(|id| self.row_types.contains_key(id))
             .map_err(|msg| Error::error("", "PLAN-14", msg))?;
@@ -1191,18 +1355,29 @@ impl Lower<'_, '_> {
                 }
             }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Record(_))) => {
-                let mut cases = Map::new();
-                for (i, item) in items.iter().enumerate() {
-                    cases.insert(i as u32, self.scalar(item)?);
+                let mut cases = Vec::new();
+                for item in items.iter() {
+                    // The functions of `dates.ts` use the plain types.
+                    cases.push((item.undated(), self.scalar(item)?));
                 }
-                let definition = TypeDef::Union { cases };
-                // The functions of `dates.ts` use the plain types.
-                let items: Vec<_> = items.iter().map(Ty::undated).collect();
                 for (id, variants) in &self.variants {
-                    if *variants == items {
+                    if variants.len() == cases.len()
+                        && cases.iter().all(|(item, _)| variants.contains(item))
+                    {
                         return Ok(*id);
                     }
                 }
+                // The type of a call's result can list the cases of the handler's
+                // result in another order. Both have to number them alike.
+                let items: Vec<_> = cases.iter().map(|(item, _)| item.clone()).collect();
+                if let Some(order) = self.variants.values().find_map(|v| same_tags(&items, v)) {
+                    let mut order = order.into_iter();
+                    cases.sort_by_cached_key(|_| order.next());
+                }
+                let (items, types): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+                let definition = TypeDef::Union {
+                    cases: (0..).zip(types).collect(),
+                };
                 let id = TypeId(self.plan.types.len() as u32);
                 self.plan.types.push(definition);
                 self.variants.insert(id, items);
@@ -1404,6 +1579,8 @@ impl Lower<'_, '_> {
         });
         for row in rows {
             let relation = RelationId(self.lock.relations.active[&row.path]);
+            let within = row.path.strip_prefix(root);
+            let lent = within.is_none_or(|rest| !rest.starts_with(['.', '/']));
             let mut fields = Map::new();
             let mut policies = RelationPolicies::default();
             for (name, f) in &row.fields {
@@ -1429,7 +1606,10 @@ impl Lower<'_, '_> {
                 // DATA-43 and VIEW-77 keep Members in the interface relation.
                 // A singleton that also holds ordinary fields has no stored
                 // scalar in the member collection's slot.
+                // A wish finds its list elsewhere, so a row that is older than the
+                // input needs no value for it.
                 let optional = matches!(f.ty, Ty::Optional(_))
+                    || row.collection.is_none() && wishes_records(f)
                     || (row.collection.is_none()
                         && matches!(&f.ty, Ty::Array(element, _) if matches!(&**element,Ty::Instance(_))));
                 let storage = if attribute_present(f) {
@@ -1469,8 +1649,14 @@ impl Lower<'_, '_> {
                     None
                 };
                 let write_ceiling = self
-                    .write_conditions(&path, policy.as_ref().unwrap_or(f), write_ceiling.or(floor))?
+                    .write_conditions(
+                        &path,
+                        policy.as_ref().unwrap_or(f),
+                        write_ceiling.or(floor),
+                        lent,
+                    )?
                     .or(write_ceiling);
+                self.declare_commands(&path, f, [(FieldUse { relation, field }, ty)])?;
                 let floor = self.claims(&path, f, floor);
                 let requirement = self.requirement(&path, f)?;
                 fields.insert(
@@ -1513,7 +1699,11 @@ impl Lower<'_, '_> {
                     .unwrap_or(row.floor);
                 policies.declared_floor = self.policy(&path, &f, "Confidential")?;
                 policies.existence = policies.declared_floor;
-                policies.authorized_writers = self.write_conditions(&row.path, &f, None)?;
+                policies.authorized_writers = self.write_conditions(&row.path, &f, None, lent)?;
+                let columns = fields.iter();
+                let columns =
+                    columns.map(|(&field, def)| (FieldUse { relation, field }, def.ty.ty));
+                self.declare_commands(&row.path, &f, columns)?;
                 policies.write_ceiling = self
                     .policy(&row.path, &f, "MaxConfidentiality")?
                     .or(policies.declared_floor);
@@ -1573,13 +1763,7 @@ impl Lower<'_, '_> {
                             .collection_defaults
                             .insert(relation, CollectionDefault { input, rows });
                     }
-                    let (ty, kind, default) = if wish(&f).is_some() {
-                        (
-                            self.ty(TypeDef::Array { element: row_type }),
-                            InputKind::Value,
-                            None,
-                        )
-                    } else if let Some(Ty::Tuple(_)) = default {
+                    let (ty, kind, default) = if let Some(Ty::Tuple(_)) = default {
                         let element = self.ty(TypeDef::Reference {
                             kind: RefKind::RowRef { row_type },
                         });
@@ -1609,8 +1793,8 @@ impl Lower<'_, '_> {
                     self.plan.inputs.insert(
                         input,
                         InputDef {
-                            wish: wish(&f),
-                            scope: wish(&f).map(|_| row.scope),
+                            wish: None,
+                            scope: None,
                             ty,
                             kind,
                             default,
@@ -1664,6 +1848,11 @@ impl Lower<'_, '_> {
                         TypeDef::Reference {
                             kind: RefKind::Members { .. },
                         } => def.ty.ty,
+                        _ if wishes_records(&row.fields[name])
+                            && !matches!(row.fields[name].ty, Ty::Optional(_)) =>
+                        {
+                            def.ty.ty
+                        }
                         _ => self.read_type(&def.ty),
                     };
                     // The entry reads a stored handle through its owning
@@ -1878,6 +2067,29 @@ impl Lower<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Finds the place of each record in `variants`, if both lists name the same
+/// records with the same tags.
+fn same_tags(items: &[Ty], variants: &[Ty]) -> Option<Vec<usize>> {
+    if items.len() != variants.len() {
+        return None;
+    }
+    items.first()?.fields()?.keys().find_map(|key| {
+        let place = |item: &Ty| {
+            let fields = item.fields()?;
+            let Ty::Literal(tag) = &fields.get(key)?.ty else {
+                return None;
+            };
+            Ty::tagged_case(items, key, tag)?;
+            let place = Ty::tagged_case(variants, key, tag)?;
+            fields
+                .keys()
+                .eq(variants[place].fields()?.keys())
+                .then_some(place)
+        };
+        items.iter().map(place).collect()
+    })
 }
 
 #[cfg(test)]

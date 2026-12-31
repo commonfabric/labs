@@ -12,7 +12,7 @@ use commonfabric_core_store::{
     LabelClassId,
     labels::{LabelStore, Shapes},
 };
-use std::{cell::RefCell, collections::HashMap};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap};
 
 /// The label class and time are part of the key, so only the host can form it.
 pub trait Host {
@@ -22,8 +22,14 @@ pub trait Host {
         &self,
         rule: RuleId,
         request: &Request,
-        labels: &LabelDictionary,
+        labels: &mut LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str>;
+
+    /// Identifies a second place to look for a stored answer. An absent
+    /// request always uses the key of the current service.
+    fn previous_sink(&self, _rule: RuleId) -> Option<[u8; 32]> {
+        None
+    }
 
     /// Reports a request that has no stored response in `world`. An error is
     /// the text that the pattern reads instead of a pending state.
@@ -32,7 +38,7 @@ pub trait Host {
         asked: Asked,
         world: &World,
         labels: &LabelDictionary,
-    ) -> Result<(), &'static str>;
+    ) -> Result<(), Cow<'static, str>>;
 
     /// Reports a stored response that is `pending` or failed.
     fn unsettled(&self, asked: Asked, pending: bool);
@@ -46,13 +52,13 @@ impl Host for Unsent {
         &self,
         _: RuleId,
         _: &Request,
-        _: &LabelDictionary,
+        _: &mut LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str> {
-        Err("MissingPayer")
+        Err("Unsupported")
     }
 
-    fn absent(&self, _: Asked, _: &World, _: &LabelDictionary) -> Result<(), &'static str> {
-        Err("MissingPayer")
+    fn absent(&self, _: Asked, _: &World, _: &LabelDictionary) -> Result<(), Cow<'static, str>> {
+        Err("Unsupported".into())
     }
 
     fn unsettled(&self, _: Asked, _: bool) {}
@@ -98,6 +104,8 @@ pub struct Asked {
     pub rule: RuleId,
     pub key: DerivedRequestKey,
     pub response: Id,
+    /// The fuel the rule needs to store this request.
+    pub fuel: u64,
     /// The caller arguments of the rule's query.
     pub rows: Vec<RowKey>,
     /// The stored row whose projection asked.

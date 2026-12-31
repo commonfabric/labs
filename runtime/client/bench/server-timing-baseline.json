@@ -1,4 +1,8 @@
 {
-  "commit": "7e5b07e8f815d6f490a6ee4b0ad3257734f4d016",
-  "limitPercent": 10
+  "commit": "ef123b192307a9ce3295193075941a756ad9766d",
+  "limitPercent": 10,
+  "actionLimitPercent": {
+    "compute the activity list from loaded rows, 10000 topics": 20,
+    "join topics, comments and mentions, 2000 of each": 15
+  }
 }

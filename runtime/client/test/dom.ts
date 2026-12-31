@@ -329,6 +329,11 @@ class TestElement extends TestNode implements DomElement {
     );
   }
 
+  /** Supports a selector that is one tag name. */
+  querySelectorAll(tag: string): TestElement[] {
+    return this.descendants(tag);
+  }
+
   elements(tag?: string): TestElement[] {
     return this.childNodes.filter((node): node is TestElement =>
       node instanceof TestElement &&

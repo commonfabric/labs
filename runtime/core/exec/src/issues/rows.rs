@@ -1,6 +1,77 @@
 //! Which rules take the rows of a list one at a time.
-use super::reads::{computes, markers, reachable};
-use commonfabric_core_ir::plan::*;
+use super::reads::{computes, markers, shared_nodes};
+use commonfabric_core_ir::{identity::Id, plan::*};
+use std::collections::BTreeSet;
+
+/// The rows of a list that one evaluation takes, from the default of the whole
+/// list to none.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Turn {
+    /// `None` stands for every row.
+    pub rows: Option<PendingRows>,
+    /// The last row that each circle took. The first circle has the rows whose
+    /// existence every reader of the list may know, and the second the others.
+    pub after: [Option<Id>; 2],
+}
+
+impl Turn {
+    /// Whether no row is left.
+    pub fn is_over(&self) -> bool {
+        self.rows.as_ref().is_some_and(PendingRows::is_empty)
+    }
+}
+
+/// A change names the rows to classify. A continuation keeps the remaining
+/// rows in the two circles so it can seek directly to each next row.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PendingRows {
+    pub(crate) changed: BTreeSet<Id>,
+    pub(crate) circles: [BTreeSet<Id>; 2],
+}
+
+impl PendingRows {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.circles.iter().all(BTreeSet::is_empty)
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.changed
+            .iter()
+            .chain(self.circles.iter().flatten())
+            .copied()
+    }
+
+    pub fn remove(&mut self, row: &Id) {
+        self.changed.remove(row);
+        for circle in &mut self.circles {
+            circle.remove(row);
+        }
+    }
+
+    pub fn change(&mut self, rows: BTreeSet<Id>) {
+        for row in rows {
+            self.remove(&row);
+            self.changed.insert(row);
+        }
+    }
+
+    pub fn merge(&mut self, left: Self) {
+        if self.is_empty() {
+            *self = left;
+        } else {
+            self.change(left.ids().collect());
+        }
+    }
+}
+
+impl From<BTreeSet<Id>> for PendingRows {
+    fn from(changed: BTreeSet<Id>) -> Self {
+        Self {
+            changed,
+            ..Self::default()
+        }
+    }
+}
 
 /// The steps of a trigger query that take each row of a relation on its own.
 pub struct RowSteps {
@@ -8,12 +79,15 @@ pub struct RowSteps {
     /// The filters after the scan, in order, and then the step that makes the
     /// call.
     pub(crate) nodes: Vec<NodeId>,
+    /// The steps that give the lists which these read, in order. They run once,
+    /// before the rows.
+    pub(crate) shared: BTreeSet<NodeId>,
 }
 
 impl RowSteps {
     /// Returns `None` where the event of one row can depend on another row:
-    /// a step looks at several rows, a callback reads a list or anything else
-    /// than single rows, or two rows can send under the same key.
+    /// a step combines rows, a callback reads a list in a way that depends on
+    /// its row, or two rows can send under the same key.
     pub fn new(plan: &ExecutablePlan, rule: RuleId) -> Option<Self> {
         let query = plan.queries.get(&plan.rules.get(&rule)?.query)?;
         let end = query.output.node.0 as usize;
@@ -22,7 +96,8 @@ impl RowSteps {
         let (Some(sender), None) = (senders.next(), senders.next()) else {
             return None;
         };
-        let mut calls = (0..=end).filter(|at| step(query, *at).is_some_and(|s| s.1 == sender));
+        let step = |at| step(plan, query, at);
+        let mut calls = (0..=end).filter(|at| step(*at).is_some_and(|s| s.1 == sender));
         let (Some(mut at), None) = (calls.next(), calls.next()) else {
             return None;
         };
@@ -35,7 +110,7 @@ impl RowSteps {
         }
         let mut nodes = Vec::new();
         loop {
-            let (from, function, filters) = step(query, at)?;
+            let (from, function, filters) = step(at)?;
             if !(filters || nodes.is_empty()) || !reads_single_rows(plan, function)? {
                 return None;
             }
@@ -43,7 +118,11 @@ impl RowSteps {
             at = from.0 as usize;
             if let Operator::Scan { relation } = query.nodes.get(at)?.operator {
                 nodes.reverse();
-                return Some(Self { relation, nodes });
+                return Some(Self {
+                    relation,
+                    nodes,
+                    shared: shared_nodes(query),
+                });
             }
         }
     }
@@ -51,7 +130,7 @@ impl RowSteps {
 
 /// The input and the function of a step that works on one row at a time, and
 /// whether the step returns the rows it was given.
-fn step(query: &QueryDef, at: usize) -> Option<(NodeId, FunctionId, bool)> {
+fn step(plan: &ExecutablePlan, query: &QueryDef, at: usize) -> Option<(NodeId, FunctionId, bool)> {
     match &query.nodes.get(at)?.operator {
         Operator::Filter { from, predicate } => Some((from.node, *predicate, true)),
         Operator::Map {
@@ -67,15 +146,38 @@ fn step(query: &QueryDef, at: usize) -> Option<(NodeId, FunctionId, bool)> {
             filter,
             first: false,
             ..
-        } if sources.is_empty() && arguments.iter().all(single) => {
+        } if reads_lengths_only(plan, *function, sources.len()) && arguments.iter().all(single) => {
             Some((from.node, *function, *filter))
         }
         _ => None,
     }
 }
 
-/// Whether `argument` is one value that is read before the rows. The label of
-/// what it reads is part of every event.
+/// Whether `function` reads nothing but the lengths of its first `lists`
+/// parameters. Other work with a list costs more in a longer one, and each row
+/// would repeat it. Work that all rows share is in a function of its own.
+fn reads_lengths_only(plan: &ExecutablePlan, function: FunctionId, lists: usize) -> bool {
+    if lists == 0 {
+        return true;
+    }
+    let Some(function) = plan.functions.get(function.0 as usize) else {
+        return false;
+    };
+    let mut body = function.body.clone();
+    // Reading a length is one step, however long the list is. A length that is
+    // read in a nested block counts as other work.
+    for step in &mut body.instructions {
+        if let Operation::ArrayLen { array } = step.operation
+            && (array.0 as usize) < lists
+        {
+            step.operation = Operation::OptionalNone;
+        }
+    }
+    (body.used_values().iter()).all(|value| value.0 as usize >= lists)
+}
+
+/// Whether `argument` is one value that is computed before the rows, also from
+/// whole lists. The label of what it reads is part of every event.
 fn single(argument: &QueryArgument) -> bool {
     use QueryArgument::*;
     matches!(
@@ -85,6 +187,7 @@ fn single(argument: &QueryArgument) -> bool {
             | Constant { .. }
             | Compute { .. }
             | ComputeWithParameter { .. }
+            | Shared { .. }
     )
 }
 
@@ -111,7 +214,7 @@ fn reads_single_rows(plan: &ExecutablePlan, function: FunctionId) -> Option<bool
                 if sources.is_empty()
         )
     };
-    for id in reachable(plan, [function])? {
+    for id in plan.reachable([function])? {
         let function = plan.functions.get(id.0 as usize)?;
         for query in &function.effects.reads.queries {
             if sources(plan.queries.get(query)?) {

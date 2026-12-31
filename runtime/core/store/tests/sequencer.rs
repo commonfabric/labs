@@ -10,7 +10,7 @@ use commonfabric_core_ir::plan::{
     OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId, RelationSource, RowKind,
     Scope, SearchIndexId, StorageClass, TypeDef, TypeId, executable_hash,
 };
-use commonfabric_core_store::schema::outcome::ReasonClass;
+use commonfabric_core_store::schema::outcome::{ReasonClass, Unsupported};
 use commonfabric_core_store::{
     binding::{
         Error, ReferenceLabels, Result, Row, RowLabels, SenderLimits, Store, WAL_BATCH_FRAMES,
@@ -18,16 +18,16 @@ use commonfabric_core_store::{
     events::PrincipalId,
     instances::Labeled,
     log::{
-        BatchRecord, BlobKind, EventOutcome, LoggedArgument, PlaneRecord, PriorFieldValue,
-        PriorRowState, RebuiltState, RefusalReason, RemoteBasisEntry, last_time, read_batch,
-        rebuild_at_batch,
+        BatchRecord, BlobKind, EventOutcome, LaterRights, LoggedArgument, LoggedOrigin,
+        LoggedProvenance, PlaneRecord, PriorFieldValue, PriorRowState, RebuiltState, RefusalReason,
+        RemoteBasisEntry, last_time, read_batch, rebuild_at_batch,
     },
     schema::{BlobRef, Index, RelationKey, Value},
     sequencer::{
         BatchLimits, BatchOptions, BatchReport, BatchView, ChangeWindow, DeriveHook, DerivedBatch,
         DerivedRows, EventOverlay, IndexedChange, OutboxEntry, OverlayView, OwnedWrite,
         QueuedEvent, RowWrites, RuleFiring, Sequencer, SequencerState, SpacePositions,
-        read_changes,
+        read_change_range, read_changes,
     },
     space::Genesis,
 };
@@ -150,9 +150,14 @@ fn plan() -> ExecutablePlan {
     }
 }
 
+/// A store in which a reader has named each index, so that every write has an
+/// entry for each.
 fn installed(path: &Path) -> Store {
     let mut store = Store::open(path).unwrap();
     store.install_plan(&plan()).unwrap();
+    for index in [ORDERED, INVERSE] {
+        store.name_index(RELATION, index).unwrap();
+    }
     // Drain any passive checkpoint scheduled by plan DDL so tests measuring
     // writer syncs do not race an asynchronous WAL reset.
     store.park().unwrap();
@@ -206,6 +211,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: -5,
         random_seed: [4; 32],
+        provenance: None,
     }
 }
 
@@ -243,6 +249,25 @@ fn record(store: &Store, generation: u64, batch: u64) -> BatchRecord {
         .read(|snapshot| read_batch(snapshot, generation, batch))
         .unwrap()
         .unwrap()
+}
+
+#[test]
+fn a_personal_column_of_a_transient_row_publishes_only_the_removal() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("source"));
+    let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+        vec![event(1)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let mut overlay = put(row(1, 0, 10));
+            overlay.personal_columns.push(((RELATION, id(1)), 7));
+            overlay.deletes.push((RELATION, id(1)));
+            Ok(overlay)
+        },
+        BatchOptions::default(),
+    )?;
+    assert!(report.changed.is_empty());
+    assert!(report.removed.contains(&id(1)));
+    Ok(())
 }
 
 #[test]
@@ -418,6 +443,7 @@ fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
     let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
     let invocation = |disposition, applied| EventOutcome::Invocation {
         receipt: Box::new(Outcome {
+            not_kept: vec![],
             observation: None,
             event: Some(vec![1]),
             request: Some(7),
@@ -482,6 +508,48 @@ fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
             Ok(())
         })
         .unwrap();
+}
+
+/// A replay compares the bytes of an entry, so it must not leave a part out
+/// that events do not have at present.
+#[test]
+fn a_replay_keeps_what_a_session_stated_with_an_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("source"));
+    let mut stated = event(1);
+    stated.provenance = Some(Box::new(LoggedProvenance {
+        trigger: LoggedOrigin {
+            expires: Some(5),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let mut refuse = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+        let outcome = EventOutcome::Refused(RefusalReason::Fault);
+        Ok(EventOverlay::new(outcome))
+    };
+    let events = vec![stated.clone(), event(2)];
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(events, &mut refuse, BatchOptions::default())
+        .unwrap();
+    let mut copy = installed(&dir.path().join("replay"));
+    let replayed = store.read(|snapshot| {
+        Sequencer::open(&mut copy, BatchLimits::default())?.replay_batch(
+            snapshot,
+            0,
+            1,
+            &mut |_, _, _| panic!("Refused handler ran"),
+            BatchOptions::default(),
+        )
+    });
+    replayed.unwrap();
+    let events = |store: &Store| {
+        let batch = store.read(|snapshot| read_batch(snapshot, 0, 1));
+        batch.unwrap().unwrap().events
+    };
+    assert_eq!(events(&copy)[0].provenance, stated.provenance);
+    assert_eq!(events(&copy), events(&store));
 }
 
 fn mixed(event: &QueuedEvent, view: &mut OverlayView<'_>) -> Result<EventOverlay> {
@@ -770,12 +838,12 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
         });
         overlay
     };
-    let record = |space| Value::Record(BTreeMap::from([(1, file(space))]));
+    let nested = |space| Value::Record(BTreeMap::from([(1, file(space))]));
     let mut overlays = [
         holds(1, 8, file(SPACE)),
         holds(2, 8, file([9; 32])),
-        holds(3, 9, record(SPACE)),
-        holds(4, 9, record([9; 32])),
+        holds(3, 9, nested(SPACE)),
+        holds(4, 9, nested([9; 32])),
         owned(SPACE),
         owned([9; 32]),
         put(row(5, 0, 1)),
@@ -786,7 +854,9 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
         &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlays.next().unwrap()),
         BatchOptions::default(),
     )?;
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
+        Unsupported::File,
+    )));
     let stored = EventOutcome::Accepted(vec![1]);
     assert_eq!(
         report.outcomes,
@@ -796,12 +866,23 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
             (3, stored.clone()),
             (4, refused.clone()),
             (5, stored.clone()),
-            (6, refused),
+            (6, refused.clone()),
             (7, stored),
         ]
     );
     drop(store);
-    let current = rows(&Store::open(&path)?);
+    let store = Store::open(&path)?;
+    // The log and the table of events state a class that earlier servers read.
+    let policy = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+    assert_eq!(record(&store, 0, 1).events[1].outcome, policy);
+    let kept: Vec<u8> = Connection::open(&path)?.query_row(
+        "SELECT outcome FROM events WHERE ingress=2",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(kept, policy.encode()?);
+    assert_eq!(kept, refused.encode()?);
+    let current = rows(&store);
     assert_eq!(
         current[&RELATION].keys().copied().collect::<Vec<_>>(),
         [id(1), id(3), id(5)]
@@ -867,7 +948,8 @@ fn refuses_unfit_rows(plan: &ExecutablePlan, limits: Option<SenderLimits>) -> Re
         },
         BatchOptions::default(),
     )?;
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unavailable));
+    let class = ReasonClass::Unsupported(Unsupported::Tables);
+    let refused = EventOutcome::Refused(RefusalReason::class(class));
     let outcomes = (1..=8).map(|n| match n {
         1 | 8 => (n, EventOutcome::Accepted(vec![1])),
         _ => (n, refused.clone()),
@@ -1114,9 +1196,11 @@ fn backward_rebuild_recovers_every_snapshot_and_retains_shared_large_values() {
     let db = Connection::open(&path).unwrap();
     assert_eq!(count(&db, "blobs"), 2);
     let refs: u64 = db
-        .query_row("SELECT refs FROM blobs WHERE hash = ?", [hash], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT refs % (1 << 60) FROM blobs WHERE hash = ?",
+            [hash],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(refs, 2);
     let changes: Vec<(u32, i32)> = db.prepare(
@@ -1218,7 +1302,11 @@ fn incomplete_wire_record_is_retained_as_one_opaque_argument() {
     let db = Connection::open(&path).unwrap();
     assert_eq!(count(&db, "blobs"), 1);
     let bytes: Vec<u8> = db
-        .query_row("SELECT bytes FROM blobs WHERE refs = 1", [], |r| r.get(0))
+        .query_row(
+            "SELECT bytes FROM blobs WHERE refs % (1 << 60) = 1",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(bytes, input.arguments[0].value);
 }
@@ -1252,7 +1340,7 @@ fn logged_text_uses_the_row_byte_threshold() {
     assert_eq!(count(&db, "blobs"), 1);
     let refs: usize = db
         .query_row(
-            "SELECT refs FROM blobs WHERE length(bytes) = 513",
+            "SELECT refs % (1 << 60) FROM blobs WHERE length(bytes) = 513",
             [],
             |r| r.get(0),
         )
@@ -1302,13 +1390,17 @@ fn t_store_29_argument_bytes_written_once() {
         let db = Connection::open(&path).unwrap();
         assert_eq!(count(&db, "blobs"), 1);
         let stored = db
-            .query_row("SELECT hash, length(bytes), refs FROM blobs", [], |r| {
-                Ok((
-                    r.get::<_, [u8; 32]>(0)?,
-                    r.get::<_, usize>(1)?,
-                    r.get::<_, usize>(2)?,
-                ))
-            })
+            .query_row(
+                "SELECT hash, length(bytes), refs % (1 << 60) FROM blobs",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, [u8; 32]>(0)?,
+                        r.get::<_, usize>(1)?,
+                        r.get::<_, usize>(2)?,
+                    ))
+                },
+            )
             .unwrap();
         assert_eq!(stored, (hash, MIB, refs));
     };
@@ -1480,7 +1572,7 @@ fn large_packed_prior_values_are_retained_by_hash_after_update_and_delete() {
                     );
                 }
                 let retained: (u64, Vec<u8>) = db.query_row(
-                    "SELECT refs, bytes FROM blobs WHERE hash = ?",
+                    "SELECT refs % (1 << 60), bytes FROM blobs WHERE hash = ?",
                     [hash],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
@@ -1557,6 +1649,122 @@ fn render_rewinds_the_first_retained_change_without_reopening_trimmed_batches() 
     })
 }
 
+/// A read goes on at its position while commits change rows that it has read.
+/// What decides who may see such a row is in the log, and the rest is not told.
+#[test]
+fn later_rights_name_each_new_label_of_a_row_that_was_there() -> Result<()> {
+    use commonfabric_core_store::log::trim_batch_log;
+
+    type Change = fn(&mut Row);
+    let labels = |classes: &[u32]| LaterRights {
+        classes: classes.iter().copied().collect(),
+        ..Default::default()
+    };
+    let moved = || LaterRights {
+        moved: true,
+        ..Default::default()
+    };
+    let cases: [(&str, Change, LaterRights); 14] = [
+        (
+            "a value",
+            |r| {
+                r.fields.insert(1, Value::Int(7));
+            },
+            labels(&[]),
+        ),
+        ("declared", |r| r.labels.declared = 20, labels(&[20])),
+        ("derived", |r| r.labels.derived = 21, labels(&[21])),
+        ("existence", |r| r.labels.existence = 22, labels(&[22])),
+        ("link", |r| r.labels.link = 23, labels(&[23])),
+        ("integrity", |r| r.labels.integrity = 24, moved()),
+        (
+            "a field",
+            |r| r.field_labels = [(1, 25)].into(),
+            labels(&[25]),
+        ),
+        (
+            "another field",
+            |r| {
+                r.fields.insert(2, Value::Bytes(vec![1]));
+                r.field_labels.insert(2, 26);
+            },
+            labels(&[26]),
+        ),
+        ("no field", |r| r.field_labels.clear(), moved()),
+        (
+            "an index",
+            |r| {
+                r.visibility.insert(ORDERED, 27);
+            },
+            labels(&[27]),
+        ),
+        (
+            "a reference",
+            |r| r.reference_labels.get_mut(&3).unwrap().link = 28,
+            labels(&[28]),
+        ),
+        (
+            "a supplier",
+            |r| r.reference_labels.get_mut(&3).unwrap().supplier = 29,
+            LaterRights {
+                moved: true,
+                ..labels(&[6])
+            },
+        ),
+        ("an owner", |r| r.owner = id(501), moved()),
+        (
+            "a time limit",
+            |r| r.expiry = Some(commonfabric_core_store::TimestampSecs(9)),
+            moved(),
+        ),
+    ];
+    for (name, change, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = installed(&dir.path().join("later"));
+        let mut seq = Sequencer::open(&mut store, BatchLimits::default())?;
+        let mut commit = |ingress, row: Option<Row>| {
+            seq.submit(
+                vec![event(ingress)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                    Ok(row.clone().map_or_else(accepted, put))
+                },
+                BatchOptions::default(),
+            )
+        };
+        assert_eq!(commit(1, Some(row(1, 0, 1)))?.accepted, 1, "{name}");
+        let mut changed = row(1, 0, 2);
+        change(&mut changed);
+        let owner = changed.owner;
+        assert_eq!(commit(2, Some(changed))?.accepted, 1, "{name}");
+        // A row that was not there cannot have been read.
+        let mut new = row(2, 0, 1);
+        new.labels.declared = 30;
+        new.owner = id(502);
+        assert_eq!(commit(3, Some(new))?.accepted, 1, "{name}");
+        store.read(|snapshot| {
+            let mut later = LaterRights::new(1);
+            assert!(later.extend(snapshot, 0)?, "{name}");
+            let expected = LaterRights {
+                through: 3,
+                owners: [id(500), owner, id(502)].into(),
+                ..expected
+            };
+            assert_eq!(later, expected, "{name}");
+            assert!(later.extend(snapshot, 0)?, "{name}");
+            assert_eq!(later, expected, "{name}");
+            assert!(!LaterRights::new(4).extend(snapshot, 0)?, "{name}");
+            Ok(())
+        })?;
+        while trim_batch_log(&mut store, 3)? < 3 {}
+        store.read(|snapshot| {
+            assert!(!LaterRights::new(1).extend(snapshot, 0)?, "{name}");
+            assert!(LaterRights::new(2).extend(snapshot, 0)?, "{name}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn position_reads_reject_a_stale_generation_after_restore() {
     let dir = tempfile::tempdir().unwrap();
@@ -1618,7 +1826,9 @@ fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
     // The bytes match their hash, and this build does not know their form.
     let mut bytes = encode_executable(&original)?;
     bytes.push(0);
-    let both = [(hash, lineage), (PlanHash(content_hash(&bytes)), lineage)];
+    let undecodable = PlanHash(content_hash(&bytes));
+    let mut both = [(hash, lineage), (undecodable, lineage)];
+    both.sort();
     let other = LineageId([9; 32]);
     for names_its_lineage in [true, false] {
         if !names_its_lineage {
@@ -1630,6 +1840,11 @@ fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
         )?;
         let store = Store::open(&path)?;
         assert_eq!(store.retained_lineages()?, both);
+        for plans in [[hash, undecodable], [undecodable, hash]] {
+            assert_eq!(store.first_decodable(&plans)?, Some(hash));
+        }
+        let none = store.first_decodable(&[undecodable])?;
+        assert_eq!(none, Some(undecodable));
         let declared = store.retained_declarations()?;
         assert!(!declared.complete(lineage));
         assert_eq!(declared.complete(other), names_its_lineage);
@@ -1700,7 +1915,7 @@ fn installation_and_replay_refuse_conflicting_retained_bytes() -> Result<()> {
     ));
     drop(destination);
     let mut destination = Store::open(&path)?;
-    assert!(destination.retained_lineages().is_err());
+    assert!(destination.retained_plans().is_err());
     assert_eq!(destination.read(|s| s.plan_bytes(hash))?, Some(conflict));
     assert!(rows(&destination)[&RELATION].is_empty());
     assert!(
@@ -2075,6 +2290,68 @@ fn a_store_notes_the_rows_that_change_without_a_batch() -> Result<()> {
     store.park()?;
     let reopened = Store::open(&path)?.unlogged_row_writes();
     assert!(![opened, written, deleted].contains(&reopened));
+    Ok(())
+}
+
+#[test]
+fn a_batch_checks_its_prior_rows_once_and_detects_an_intervening_write() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prior-rows");
+    let mut store = installed(&path);
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default())?;
+    let replace = |value| {
+        let mut overlay = accepted();
+        overlay.upserts = (1..=100).map(|n| (RELATION, row(n, 0, value))).collect();
+        overlay
+    };
+    let submit = |seq: &mut Sequencer<'_>, n, value| {
+        seq.submit(
+            vec![event(n)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(replace(value)),
+            BatchOptions::default(),
+        )
+    };
+    submit(&mut seq, 1, 10)?;
+    seq.store().take_work();
+    let report = submit(&mut seq, 2, 20)?;
+    let work = seq.store().take_work();
+    assert_eq!(report.physical_row_writes, 100);
+    assert!(work.rows_read <= 110, "{work:?}");
+    assert!(work.read_steps <= 5400, "{work:?}");
+    assert_eq!(
+        record(seq.store(), seq.durable().generation, 2)
+            .prior_rows
+            .len(),
+        100
+    );
+
+    // A separate connection can change rows without moving the log head.
+    let other = Connection::open(&path)?;
+    let table = relation_table(&other);
+    let result = seq.submit(
+        vec![event(3)],
+        &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+            assert_eq!(view.get(RELATION, &id(1))?.unwrap().labels.existence, 2);
+            assert_eq!(
+                other.execute(&format!("UPDATE {table} SET exist = exist + 1"), [])?,
+                100
+            );
+            Ok(replace(30))
+        },
+        BatchOptions::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Format("Durable row changed outside the sequencer"))
+    ));
+    assert_eq!(seq.durable().batch, 2);
+    let kept = rows(seq.store());
+    assert_eq!(kept[&RELATION].len(), 100);
+    assert!(
+        kept[&RELATION]
+            .values()
+            .all(|r| r.labels.existence == 3 && r.fields[&1] == Value::Int(20))
+    );
     Ok(())
 }
 
@@ -2552,6 +2829,149 @@ fn bounds_and_duplicate_ingress_reject_the_whole_submission_before_running() {
     assert_eq!(record(&store, 0, 1).events[1].ingress, u64::MAX);
 }
 
+/// Each write has one entry, under the owner of the row. The keys of another
+/// index are recorded only from the time when a reader names it.
+#[test]
+fn a_write_has_one_change_entry_until_a_reader_names_another_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("one entry");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let submit = |store: &mut Store, number, overlay: EventOverlay| {
+        let mut sequencer = Sequencer::open(store, BatchLimits::default()).unwrap();
+        let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.clone());
+        let report = sequencer
+            .submit(vec![event(number)], &mut run, BatchOptions::default())
+            .unwrap();
+        report.change_index_writes
+    };
+    let changes = |store: &Store, after| {
+        store.reader().unwrap().read(|snapshot| {
+            let window = ChangeWindow {
+                index: ORDERED,
+                partition: 0,
+                visibility: 8,
+                lower: &[],
+                upper: &[],
+                after,
+            };
+            let changes = read_change_range(snapshot, RELATION, window)?;
+            Ok(changes.len())
+        })
+    };
+    assert_eq!(submit(&mut store, 1, put(row(1, 0, 1))), 1);
+    assert_eq!(submit(&mut store, 2, put(row(1, 0, 2))), 1);
+    // No position is recent enough for an index that nobody records.
+    let refused = changes(&store, 2);
+    assert!(matches!(
+        refused,
+        Err(Error::BelowChangeFloor {
+            floor: u64::MAX,
+            ..
+        })
+    ));
+
+    let unknown = store.name_index(RELATION, Index::Declared(99));
+    assert!(matches!(
+        unknown,
+        Err(Error::Format("Unknown change index"))
+    ));
+    for _ in 0..2 {
+        store.name_index(RELATION, ORDERED).unwrap();
+    }
+    assert_eq!(submit(&mut store, 3, put(row(2, 0, 3))), 2);
+    let refused = changes(&store, 1);
+    assert!(matches!(
+        refused,
+        Err(Error::BelowChangeFloor { floor: 2, .. })
+    ));
+    assert_eq!(changes(&store, 2).unwrap(), 1);
+
+    // The name outlives the process.
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(submit(&mut store, 4, put(row(3, 0, 4))), 2);
+    assert_eq!(changes(&store, 2).unwrap(), 2);
+
+    // Another definition gives other keys, which nobody has named. The rows go
+    // first, because their label class has no shape in this store.
+    let mut empty = accepted();
+    empty.deletes = (1..=3).map(|n| (RELATION, id(n))).collect();
+    submit(&mut store, 5, empty);
+    let mut later = plan();
+    let relation = later.relations.get_mut(&RELATION.relation).unwrap();
+    let ordered = relation.indexes.get_mut(&SearchIndexId(17));
+    let Some(IndexDef::Ordered { keys }) = ordered else {
+        panic!("another index")
+    };
+    keys[0].direction = match keys[0].direction {
+        Direction::Ascending => Direction::Descending,
+        Direction::Descending => Direction::Ascending,
+    };
+    store.install_plan(&later).unwrap();
+    assert!(matches!(
+        changes(&store, 5),
+        Err(Error::BelowChangeFloor {
+            floor: u64::MAX,
+            ..
+        })
+    ));
+}
+
+/// The entries under an owner name every row of that owner which changed, also
+/// a row that is gone, that went to another owner or that is in another class.
+#[test]
+fn the_changed_rows_of_an_owner_include_those_that_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("owners")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    let owned = |number, owner, class| {
+        let mut row = row(number, 0, 1);
+        row.owner = id(owner);
+        row.visibility.insert(Index::Owner, class);
+        row
+    };
+    let mut deletion = accepted();
+    deletion.deletes.push((RELATION, id(1)));
+    let steps = [
+        put(owned(1, 500, 0)),
+        put(owned(2, 500, 7)),
+        put(owned(3, 501, 0)),
+        put(owned(2, 501, 7)),
+        deletion,
+    ];
+    for (number, overlay) in (1..).zip(steps) {
+        let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.clone());
+        sequencer
+            .submit(vec![event(number)], &mut run, BatchOptions::default())
+            .unwrap();
+    }
+    // Each class can take fewer steps than the SQLite progress interval.
+    let mut reader = sequencer.store().reader().unwrap();
+    let stopped = reader.read(|snapshot| {
+        commonfabric_core_store::binding::read_unless(
+            || true,
+            || snapshot.changed_rows(RELATION, &id(500), 0),
+        )
+    });
+    assert!(matches!(
+        stopped,
+        Err(Error::Sqlite(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+    ));
+    let changed = |owner, after| -> Vec<_> {
+        let mut reader = sequencer.store().reader().unwrap();
+        let changed = reader.read(|s| s.changed_rows(RELATION, &id(owner), after));
+        changed.unwrap().into_iter().collect()
+    };
+    assert_eq!(changed(500, 0), [id(1), id(2)]);
+    assert_eq!(changed(500, 3), [id(1), id(2)]);
+    assert_eq!(changed(500, 4), [id(1)]);
+    assert_eq!(changed(501, 0), [id(2), id(3)]);
+    assert_eq!(changed(501, 3), [id(2)]);
+    assert_eq!(changed(500, 5), [[0; 32]; 0]);
+}
+
 #[test]
 fn change_index_seeks_shared_prefixes_with_bounded_small_field_writes() {
     let dir = tempfile::tempdir().unwrap();
@@ -2577,6 +2997,7 @@ fn change_index_seeks_shared_prefixes_with_bounded_small_field_writes() {
     );
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan).unwrap();
+    store.name_index(RELATION, Index::Declared(24)).unwrap();
     let large_key = |number: u64| {
         let size = match number {
             2 => 16 * 1024,
@@ -2897,6 +3318,7 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
         },
     );
     store.install_plan(&plan).unwrap();
+    store.name_index(RELATION, Index::Declared(17)).unwrap();
     use commonfabric_core_ir::identity::{Cause, SiteId, mint};
     let cause = Cause::Created {
         ingress: 1,
@@ -2959,7 +3381,7 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
         .unwrap();
     drop(legacy);
     let mut store = Store::open(&path).unwrap();
-    assert!(store.space_identity().unwrap().verifies(&cause, &identity));
+    assert_eq!(mint(&store.space_identity().unwrap(), &cause), identity);
     let migrated = record(&store, 0, 2);
     assert_eq!(migrated.header.partition_positions[&7], 2);
     assert_eq!(migrated, deletion);
@@ -3021,9 +3443,33 @@ fn save_source_fixture(
     signer: Option<Box<commonfabric_core_identity::PublicKey>>,
     provenance: Option<commonfabric_core_store::space::Provenance>,
 ) -> (Store, Result<BatchReport>) {
+    let saver = PrincipalId(SPACE_PRINCIPAL);
+    save_source_as(saver, store, declarations, text, signer, provenance)
+}
+
+fn save_source_as(
+    saver: PrincipalId,
+    store: Store,
+    declarations: &[(&ExecutablePlan, &str)],
+    text: &str,
+    signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    provenance: Option<commonfabric_core_store::space::Provenance>,
+) -> (Store, Result<BatchReport>) {
+    save_with_created(saver, store, declarations, vec![], text, signer, provenance)
+}
+
+fn save_with_created(
+    saver: PrincipalId,
+    store: Store,
+    declarations: &[(&ExecutablePlan, &str)],
+    created: Vec<commonfabric_core_store::binding::CreatedUpgrade>,
+    text: &str,
+    signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    provenance: Option<commonfabric_core_store::space::Provenance>,
+) -> (Store, Result<BatchReport>) {
     use commonfabric_core_store::{
         binding::{SourceFiles, SourceInstall, SourcePlan},
-        events::{Admission, EventAdmission, EventTarget, PrincipalId},
+        events::{Admission, EventAdmission, EventTarget},
     };
     let mut queue = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
     let target = EventTarget {
@@ -3031,10 +3477,7 @@ fn save_source_fixture(
         handler: 0,
         owning_row: None,
     };
-    let Admission::New(entry) = queue
-        .admit(PrincipalId(SPACE_PRINCIPAL), target, None, 10, 10)
-        .unwrap()
-    else {
+    let Admission::New(entry) = queue.admit(saver, target, None, 10, 10).unwrap() else {
         panic!()
     };
     let mut store = queue.into_store();
@@ -3054,7 +3497,9 @@ fn save_source_fixture(
         })
         .collect::<Vec<_>>();
     let record = files.record("build-17").unwrap();
-    let install = SourceInstall::new(entry, 10, &plans, &record, &files).unwrap();
+    let install = SourceInstall::new(entry, 10, &plans, &record, &files)
+        .unwrap()
+        .with_created(created);
     let result = sequencer.save_source_with_provenance(
         install.with_signer(signer.map(|key| {
             Box::new(commonfabric_core_store::signers::SignedBy {
@@ -3069,6 +3514,184 @@ fn save_source_fixture(
         provenance,
     );
     (store, result)
+}
+
+/// A card that the installed pattern created leaves its plan at a save. The
+/// store tells which one it was for as long as it has the log of that save.
+#[test]
+fn a_save_moves_created_instances_and_keeps_their_earlier_plan() -> Result<()> {
+    use commonfabric_core_store::{binding::CreatedUpgrade, instances::Instance};
+
+    let only = |relation: RelationId| {
+        let mut plan = plan();
+        plan.relations.retain(|&id, _| id == relation);
+        plan
+    };
+    let with_field = |number: u32, ty: u32| {
+        let mut plan = only(RELATION.relation);
+        let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+        let mut field = relation.fields[&FieldId(2)].clone();
+        field.ty.ty = TypeId(ty);
+        relation.fields.insert(FieldId(number), field);
+        let fields = relation.fields.iter();
+        plan.types[4] = TypeDef::Row {
+            fields: fields.map(|(&id, field)| (id, field.ty.clone())).collect(),
+        };
+        plan
+    };
+    let (root, first) = (only(DERIVED.relation), only(RELATION.relation));
+    let (next, retyped) = (with_field(8, 1), with_field(2, 0));
+    let hash = |plan| executable_hash(plan).unwrap();
+    let card = Id::from_bytes([7; 32]);
+    let dir = tempfile::tempdir()?;
+    let seed = |name: &str, card_has_rows: bool| -> Result<Store> {
+        let mut store = Store::open(dir.path().join(name))?;
+        assert!(!store.read(|s| s.tracks_instances())?);
+        store.prepare_instances()?;
+        assert!(store.read(|s| s.tracks_instances())?);
+        store.install_plan(&root)?;
+        store.write(|w| {
+            w.install_child(&first)?;
+            let instance = Instance {
+                id: card,
+                plan: w.retain_executable(&first)?,
+                owner: None,
+                lineage: LINEAGE,
+            };
+            w.create_linked(instance, &BTreeMap::new())
+        })?;
+        if card_has_rows {
+            let mut line = row(1, 0, 1);
+            line.labels = Default::default();
+            line.field_labels.clear();
+            line.fields = [(1, Value::Int(1)), (2, Value::Bytes(vec![1]))].into();
+            line.reference_labels.clear();
+            line.visibility = [(Index::Owner, 0), (ORDERED, 0), (INVERSE, 0)].into();
+            store.write(|w| w.upsert(RELATION, &line))?;
+        }
+        Ok(store)
+    };
+
+    let store = seed("live", true)?;
+    let list = vec![RELATION.relation];
+    for (plan, unfit, fits) in [
+        (&root, vec![], true),
+        (&first, vec![], true),
+        (&next, list.clone(), true),
+        (&retyped, list.clone(), false),
+    ] {
+        assert_eq!(store.unfit_tables(plan)?, unfit);
+        assert_eq!(store.layout_fits(plan)?, fits);
+        assert_eq!(store.changed_release_layouts(plan)?, unfit);
+    }
+    // Without rows, the table can take the other type.
+    let empty = seed("empty", false)?;
+    assert_eq!(empty.unfit_tables(&retyped)?, list);
+    assert!(empty.layout_fits(&retyped)?);
+
+    let plans = [(&next, "Card"), (&root, "Entry")];
+    let moves = |plan| {
+        let from = vec![hash(&first)];
+        vec![CreatedUpgrade { plan, from }]
+    };
+    // The last plan is the installed pattern.
+    let (_, refused) = save_with_created(
+        PrincipalId(SPACE_PRINCIPAL),
+        empty,
+        &plans,
+        moves(1),
+        "wrong",
+        None,
+        None,
+    );
+    assert!(matches!(
+        refused,
+        Err(Error::Format("Unknown created pattern"))
+    ));
+
+    assert_eq!(
+        store.read(|s| s.created_plans(LINEAGE))?,
+        [hash(&first)].into()
+    );
+    let (store, saved) = save_with_created(
+        PrincipalId(SPACE_PRINCIPAL),
+        store,
+        &plans,
+        moves(0),
+        "moved",
+        None,
+        None,
+    );
+    let at = saved?.durable;
+    let mut replica = seed("replica", true)?;
+    store.read(|log| {
+        Sequencer::open(&mut replica, BatchLimits::default())?.replay_source_batch(
+            log,
+            at.generation,
+            at.batch,
+        )?;
+        Ok(())
+    })?;
+    for store in [&store, &replica] {
+        let plans = store.read(|s| s.created_plans(LINEAGE))?;
+        assert_eq!(plans, [hash(&next)].into());
+        assert_eq!(store.read(|s| s.last_move(card))?, Some(at.batch));
+        for (base, plan) in [(at.batch - 1, Some(hash(&first))), (at.batch, None)] {
+            assert_eq!(store.read(|s| s.plan_before_move(card, base))?, plan);
+        }
+        // The table has each field of both versions.
+        assert!(store.unfit_tables(&first)?.is_empty());
+        assert!(store.unfit_tables(&next)?.is_empty());
+        let line = store.read(|s| s.get(RELATION, &id(1)))?.unwrap();
+        assert_eq!(line.fields[&2], Value::Bytes(vec![1]));
+    }
+
+    let (mut store, later) = save_source_fixture(store, &plans, "later", None, None);
+    let later = later?.durable.batch;
+    for _ in 0..later {
+        commonfabric_core_store::log::trim_batch_log(&mut store, later)?;
+    }
+    let earlier = store.read(|s| s.plan_before_move(card, at.batch - 1))?;
+    assert_eq!(earlier, None);
+    assert_eq!(store.read(|s| s.last_move(card))?, Some(at.batch));
+    Ok(())
+}
+
+#[test]
+fn only_the_host_saves_a_lineage_that_the_space_follows() {
+    use commonfabric_core_store::{
+        history::HOST,
+        space::follow::{Mode, Origin, Settings, Target},
+    };
+    let owner = PrincipalId(SPACE_PRINCIPAL);
+    let root = plan();
+    let mut store = Store::open_in_memory().unwrap();
+    let origin = Origin {
+        owner,
+        position: 1,
+        recorded_at_ms: 1,
+        delegate: None,
+    };
+    let target = Target {
+        lineage: root.header.lineage.0,
+        source_space: [8; 32],
+        publisher: PrincipalId([9; 32]),
+    };
+    let settings = Settings {
+        mode: Mode::Auto,
+        hold_ms: 0,
+        keeps_source: true,
+    };
+    store
+        .write(|w| w.record_follow(origin, target, settings))
+        .unwrap();
+    let plans = [(&root, "Entry")];
+    let (store, saved) = save_source_as(owner, store, &plans, "one", None, None);
+    let refused = Error::Format("Cannot save a followed lineage").to_string();
+    assert_eq!(saved.unwrap_err().to_string(), refused);
+    let (store, saved) = save_source_as(HOST, store, &plans, "one", None, None);
+    saved.unwrap();
+    assert!(store.is_lineage_followed(root.header.lineage.0).unwrap());
 }
 
 #[test]
@@ -3262,6 +3885,7 @@ fn a_save_drops_the_deadlines_of_a_redefined_index_and_keeps_those_of_fields() {
         );
         let mut store = Store::open(&path).unwrap();
         store.install_plan(&before).unwrap();
+        store.name_index(RELATION, ORDERED).unwrap();
         let timed = FactoredLabel::try_from(Label {
             confidentiality: vec![vec![Atom::Expires(10)]],
             ..Default::default()
@@ -3302,6 +3926,12 @@ fn a_save_drops_the_deadlines_of_a_redefined_index_and_keeps_those_of_fields() {
         let (mut store, result) =
             save_source_fixture(store, &[(&root, "Entry")], "another index", None, None);
         assert_eq!(result.unwrap().accepted, 1);
+        let floor = store
+            .read(|s| {
+                commonfabric_core_store::sequencer::index_change_floor(s, RELATION, ORDERED, 0)
+            })
+            .unwrap();
+        assert_eq!(floor, u64::MAX, "{rows} rows");
         for n in [0, rows - 1] {
             let item = store.read(|s| s.get(RELATION, &id(n))).unwrap().unwrap();
             assert_eq!(item.field_labels, [(1, class)].into());

@@ -305,7 +305,9 @@ For the harness, follow the
 and the [compiled runtime conformance statement](../specs/compiled-row-runtime/conformance-statement.md).
 The loop checks observations in `runtime/core/harness/loop/src/labels.rs`.
 The browsing and web providers live in `runtime/core/harness/browsing/` and
-`runtime/core/harness/web/`. Check changes to those boundaries against
+`runtime/core/harness/web/`. The web provider and the server's download of a
+picture share the request in `runtime/core/fetch/`, which decides which
+addresses it may reach. Check changes to those boundaries against
 §13.13.19 and §13.14 respectively, including the label of each result
 released to the model. Changes to prompt authority also require §14.2.2.
 
@@ -323,14 +325,13 @@ for later use (BD34 and BD35). Check the read in `browsing/src/host.rs`, the
 selection in `browsing/src/passage.rs` and replay in `audit/src/passages.rs`.
 An address or its digest must never enter the observation atom.
 
-Two refusals implement
-[specs#132](https://github.com/commonfabric/specs/pull/132) ahead of its
-ruling. Under `runtime/core/harness/`, `loop/src/session.rs` checks the
-recorded prompt declaration on restore, including a run with no declaration.
-`cf-harness/src/service.rs` checks each new turn and in-flight message before
-a retry can return a stored turn. Each site carries the `SPEC-PENDING` marker.
-Both rules can only refuse an operation. The prompt label, observations and
-held inputs still go through the write gate in `loop/src/calls.rs`.
+Under [§14.2.2](https://github.com/commonfabric/specs/pull/132), the prompt
+declaration is fixed for the run, including a run that starts without one.
+Under `runtime/core/harness/`, `loop/src/session.rs` checks the recorded
+declaration on restore. `cf-harness/src/service.rs` checks each new turn and
+in-flight message before a retry can return a stored turn. The prompt label,
+observations and held inputs still go through the write gate in
+`loop/src/calls.rs`.
 
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by
