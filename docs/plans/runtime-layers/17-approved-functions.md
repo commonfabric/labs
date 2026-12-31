@@ -4,11 +4,13 @@ A pattern keeps values that no person may read, and names a function whose
 results may be shown: a total of votes, a summary of private notes, "three of
 you are free on Tuesday". CFC §5.3.5 states what such an approval covers. The
 engine has most of the parts and does not connect them, so no approved function
-releases anything from stored data. This plan connects them. It carries out
-statement 5 of the guide for its second form, a rule in the value's own label,
-and adds no rule of its own.
+releases anything from stored data. This plan says what is missing. It concerns
+statement 5 of the guide in its second form, a rule in the value's own label.
+Two questions are the owner's to answer first, and nothing is built before
+that.
 
-**Proposed. Nothing here is decided by the owner beyond the rulings it cites.**
+**Proposed. The owner has decided only the rulings cited below. The two
+questions under "Specification" come before any code.**
 
 **Decided by the owner**
 
@@ -49,14 +51,17 @@ policy alone and a rule that releases the results of one export.
 | The claim and its release on an exact result | `kernel/src/dictionary.rs` (`stamp`, `transformed`) | Built |
 | An approved function that reads only its arguments | `exec/src/runtime/machine.rs` (`nested_call`) | Built. A caller that read the argument from the store has put that read into the control label, which the result takes again |
 | An approved handler that records what it read and stamps what it writes | `machine.rs` (`handler_inputs`), `machine/state.rs` (`stamp_field`) | Built |
-| Telling an approved handler's own reads from its context | `machine/state.rs` (`use_label`) | **Missing.** Every read is tested against the sender's access and joins the one control label of the run |
+| The claim of an approved handler covers only its own reads | `machine/state.rs` (`use_label`, and the order of `join_write` and `stamp_field` at commit) | **Wrong, and unreachable today.** `handler_inputs` also records the reads of `check_event`, of the sender's role and of existence, and the claim is put on a label that already holds the control label. `nested_call` has the right order |
+| Telling an approved handler's own reads from its context | `use_label`; `observe` in `exec/src/eval/query.rs` for a scan | **Missing.** Every read is tested against the sender's access where it is made, and joins the one control label of the run |
+| Admitting the event | `exec/src/cfc/mod.rs` (`event_admitted`), `runtime/invocation.rs` | The event commits only if the sender may read the work label, which holds every read |
+| The reference engine | `reference/src/plan_exec/` | It has no approval at all: no claim, no record of reads |
 | A source of approvals | `server/`, `cf/` | **Missing**, and stated so in LANG-27 and `compiler/README.md` |
 
 So the engine treats every read as context. §8.9.2 allows that for a runtime
 that cannot tell the groups apart, and it is why the rule never applies. For an
 approved handler the engine can tell them apart: the handler is the operation,
-what its run reads from the store is its own, and the event, the sender's role
-and the instance are its context.
+what its own body reads from the store is its own, and the event, the sender's
+role, the instance and whatever decided that it runs are its context.
 
 `tasks/spec-snapshot.json` pins specs `4ecdc674`, which is older than §5.3.5.
 
@@ -72,57 +77,68 @@ export const vote = handler<{ entry: string }, Poll>(({ entry }, s) => {
 });
 ```
 
-- **Own reads.** While an approved entry handler runs, the label that a stored
-  read contributes to the control label, and that is tested against the
-  sender's access, is the label as the handler's claim releases it:
-  `transformed(label, [label], operation)`. A clause that no rule of its policy
-  releases for this operation stays, and the read is refused as today.
-- **Context.** The checks of the event, the sender's role, the existence of the
-  instance and the place of each write are computed as today, from the stored
-  labels. No claim is applied to them.
-- **Work.** The work label of the run takes the stored label of every read, as
-  today. So the sender of such an event is told `Undisclosed` (LABEL-33,
-  LABEL-34) although the page then shows the new total. The question below
-  decides whether that stays.
+The run of an approved entry handler keeps two control labels in place of one,
+as `FlowPath` of §8.9.2 does.
+
+- **Own reads** are the stored reads that the body of the handler makes, by
+  every path that reads (LABEL-72), and the payload. They are not tested
+  against the sender's access where they are made.
+- **Context** is everything else: the checks of the event, the sender's role,
+  the existence of the instance, the place of each write, and a read that
+  decided whether the handler runs. A read of the context is tested as today.
+- **At each write**, the label is built in the order of `ownLabel`: the value's
+  label, then the own reads, then the claim and the rules of the policy, then
+  the context, to which no claim applies. A clause of an own read that no rule
+  releases stays on the value, and the write is refused if the field's readers
+  may not read it. One claim covers all own reads together, so a rule that asks
+  for evidence about every input is not satisfied by one of them.
+- **Only the handler's own body** is the operation, because the measurement
+  covers only that. A read, a write, a send or a call made by a function that
+  it calls belongs to the context until the measurement covers that function.
+- **The outcome** follows the first question below: whether the event commits
+  when the sender may not read what the handler read, and what the sender is
+  told.
 - **Callers.** A handler that is not approved, and a view, gain nothing. A value
   that they choose through a private read keeps that read's clause and loses the
   claim, as `passed_on` does today (§5.3.5, rule 2).
-- **Both engines** decide alike. Check first whether `reference/` applies an
-  approval at all; this plan has not.
+- **Both engines** decide alike, so the reference engine gains the claim too.
 
 ## Changes
 
+None of these starts before the owner has answered both questions. The sizes
+are rough: change 2 touches the central state of the executor.
+
 | Change | Needs | Size | Stored data | Tests | Open pages |
 | --- | --- | --- | --- | --- | --- |
-| 1. State the rule | the pin at or after specs `1ff59ebb` | +80 | nothing | `check-cfc-correspondence` | nothing |
-| 2. An approved handler's own reads | 1 | +250 −20 | nothing | `exec/tests/execution.rs`, the reference engine's pairs | nothing |
+| 1. The specification says what an approval covers of a run | both answers, as a pull request in `commonfabric/specs` | specs | nothing | Lean | nothing |
+| 2. Two control labels for an approved handler | 1, and the pin at or after it | +700 −100, both engines | nothing | `exec/tests/execution.rs`, the reference engine's pairs | nothing |
 | 3. `cf test` approves what a test names | 2 | +200 | nothing | `cf/tests/pattern_test.rs`, one example under `patterns/examples/` | nothing |
 
-1. **State the rule.** `docs/specs/compiled-row-runtime/08-labels-and-policy.md`
-   gains one requirement: for an approved entry handler, its stored reads are
-   own reads and everything else is context, with §5.3.5 and §8.9.2 in the
-   correspondence table. The sentence there that evidence of an approved
-   operation "covers what the operation read" cites it. Roll the pin if nobody
-   has. No code. _A person notices:_ nothing.
-2. **An approved handler's own reads.** `use_label` takes the released label
-   for the control label and the access test when `handler_inputs` is set and
-   the read is made by the run of the entry handler. The work label is
-   unchanged. The decision is the kernel's `transformed`; the executor adds
-   none (LABEL-67). _Tests:_ the poll of §5.3.5 as a plan. With the approval the
-   handler stores the summary in a public field; without it, or with an approval
-   for another plan hash, the event is refused as today. A field with a second
-   clause that no rule releases is still refused. A second, unapproved handler
-   that picks a summary through Bob's vote stores a private value (the case
-   already at "The endorsement covers the operation and not the caller's
-   choice"). The counterexamples of `CarryExamples.lean` as kernel samples.
-   _A person notices:_ nothing, since no server approves a function.
+1. **The specification says what an approval covers of a run.** The two
+   answers, with prose, pseudocode and Lean, as
+   `docs/development/cfc-spec-correspondence.md` asks for a semantic gap. Then
+   LABEL-33 and LABEL-34 in
+   `docs/specs/compiled-row-runtime/08-labels-and-policy.md` say what the sender
+   of such an event is told. _A person notices:_ nothing.
+2. **Two control labels for an approved handler**, as under "Target", and the
+   order of claim and context at commit corrected. _Tests:_ the poll of §5.3.5
+   as a plan. With the approval the handler stores the summary in a public
+   field; without it, or with an approval for another plan hash, the event is
+   refused as today. Each of these keeps its clause: a field with a second
+   clause that no rule releases, a private role, a private instance, a
+   reference from a private list, a read made by a called function. A rule that
+   asks for evidence about every input, with evidence on one of two. A failed
+   assertion over the votes, for what the sender is told. A second, unapproved
+   handler that picks a summary through Bob's vote stores a private value. The
+   counterexamples of `CarryExamples.lean` as kernel samples. _A person
+   notices:_ nothing, since no server approves a function.
 3. **`cf test` approves what a test names.** A test states which exports of the
    pattern it treats as approved, and the runner passes their measurements to
    `endorse_operations`. A test that names none behaves as today. The notice of
    LANG-27 keeps its text for servers. _Tests:_ a poll whose members add votes
    that they cannot read back, and whose total everybody sees; the same test
-   without the approval fails with `Undisclosed`. _A person notices:_ an author
-   can write and test such a pattern.
+   without the approval fails. _A person notices:_ an author can write and test
+   such a pattern.
 
 ## Later
 
@@ -135,10 +151,6 @@ export const vote = handler<{ entry: string }, Poll>(({ entry }, s) => {
   needs the engine to know that a read is made only to be an argument.
 - **Large inputs.** A read of more than `MAX_ELEMENTS` rows fails the event,
   and the failure depends on a private count.
-- **Evidence about the inputs.** The rule can require who wrote each input
-  (`inputWitness`). With one claim for each read, as in change 2, check that a
-  rule which asks for evidence on all inputs is not satisfied by one of them.
-
 ## Stored data and running clients
 
 Nothing changes in stored rows or on the wire. A value that an approved handler
@@ -146,40 +158,49 @@ wrote carries its claim already.
 
 ## Cost
 
-One more interned label for each stored read of an approved handler, and none
-for any other run.
+A second control label in the run of an approved handler, and one claim for
+each of its writes. No other run changes.
 
 ## Risks
 
 | Risk | How a reviewer notices |
 | --- | --- |
-| A read that belongs to the context is taken as an own read | The tests of change 2 with a private role, a private instance and a reference from a private list: each keeps its clause |
+| A read that belongs to the context is taken as an own read | The tests of change 2 with a private role, a private instance, a reference from a private list and a called function: each keeps its clause |
+| A sender chooses payloads and reads the votes from which of them fail | The test of change 2 with a failed assertion, under whichever answer the first question gets |
 | An approved handler shows more than its author meant, by a fault, a branch or a count | This is what the approval says (§5.3.5, guidance to authors). `docs/common/` says so where it documents the rule, with the poll as the example |
 | A member votes many times, or the total before and after one vote gives the vote away | The same: the function is approved for every input. The example limits a member to one row and says what the total reveals |
 | The measurement, the plan hash and the policy digest are SHA-256 | Below the baseline of CNSA 2.0, and unchanged by this plan. It is a gap to close with the hashes of the plan format, not here |
 
 ## Specification
 
-Changes 1 and 2 are a conforming implementation of §5.3.5 and §8.9.2: they
-make the engine tell apart two groups that the specification defines, where it
-now uses the fallback for both. No CFC text changes.
+§5.3.5 and §8.9.2 state the two groups and the order in which a claim and the
+context join a result. They do not state the two things below, so change 1 is a
+semantic gap and goes through `commonfabric/specs` first.
 
-**Question for CFC.** A member presses "Vote" on a poll whose votes nobody may
-read, and the approved handler fails, for example on a division by zero.
+**Question for CFC: the outcome.** A member presses "Vote" on a poll whose votes
+nobody may read.
 
-1. The member sees "Something went wrong", as for any other press. Then an
-   approval also covers whether and how the operation ended, and how much work
-   it did.
-2. The member sees nothing either way, as today, because the outcome depends on
-   votes that they may not read. Then every such pattern needs a public field
-   that says the press was counted.
+1. The press is carried out, and the member sees "Something went wrong" if the
+   handler fails, as for any other press. Then an approval also covers whether
+   and how the operation ended and how much work it did, and a member who
+   chooses what they send can learn about the votes from which presses fail.
+2. The press is carried out, and the member is told nothing either way. Then
+   every such pattern needs a public field that says the vote was counted, and
+   the engine has to commit an event whose outcome its sender may not learn,
+   which it does not do today.
 
-§5.3.5 names what the operation read and its result, and not its outcome. This
-plan builds outcome 2, which changes no requirement.
+§5.3.5 names what the operation read and its result, and not its outcome. The
+plan assumes 2.
 
-**Question for CFC.** The poll of §5.3.5 labels its notes `[Policy(P)]` and
-nothing else, so no person may read them, and the app still calls `summarize`
-on them. This plan reads that as: a run for a person may make an own read that
-the person may not read, if the claim of the approved operation releases it. If
-the owner reads it otherwise, a person sees a total only of the votes that they
-could read anyway, and change 2 is not worth making.
+**Question for CFC: who may start it.** Statement 5 says that a release lifts
+only the limits that this person may lift, and that nothing a handler computes
+changes the audience. The poll of §5.3.5 labels its notes `[Policy(P)]` and
+nothing else, so no person may read them, and the app still calls `summarize`.
+
+1. Any member who may send the event gets the total, also of votes that they
+   may not read. The rule in the votes' own label is what lifts the limit, and
+   the member only starts the function.
+2. A member gets a total only of what they could read anyway. Then a poll with
+   secret votes cannot be written, and this plan is dropped.
+
+The plan assumes 1.

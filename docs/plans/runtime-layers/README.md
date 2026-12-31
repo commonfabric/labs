@@ -83,7 +83,6 @@ only a part of the change needs it.
 | --- | --- | --- | --- | --- |
 | 1.5 | A withheld field withholds itself |  | specs#161 (in part) | An argument of a click loses its limits until 3.5, as today |
 | 2.1 | The atom `Space` |  |  |  |
-| 17.1, 17.2 | An approved handler's own reads ([plan 17](17-approved-functions.md), proposed) |  | §5.3.5 and §8.9.2 as specs#179 states them | Nobody notices until something approves a function. 17.3 lets `cf test` do so |
 
 ### Step 2
 
@@ -238,8 +237,8 @@ it follows. Nobody has decided these. The plans assume the first answer.
 | Something is computed from a certified text of a stored row | The result is not certified, because the existence of the row has no certificate | Existence adds readers only, and the result stays certified if all its values are | 4 |
 | Deleting a row that has a field for a trusted action (`TrustedActionWrite`) | It needs the press that the field declares, as today, and the compiler says so (13.2) | Deleting is an ordinary write | 13 |
 | The browser session of an agent (`runtime/agent-browsing/`) has rules of its own for labels and consent, from a design that the owner accepted on 2026-12-21, before the guide | They stay until 8.7 and 8.8 have landed | They go with 8.7, and the kernel and standing instructions decide | 8 |
-| A press runs an approved function on values that the person may not read, and it fails | The person is not told, as today | An approval also covers how the function ended, and the person sees "Something went wrong" | 17 |
-| A run for a person makes a read that the person may not read, and the claim of the approved function releases it | The read is allowed (the poll of §5.3.5 needs it) | It is refused, and plan 17 is dropped | 17 |
+| A press runs an approved function on values that the person may not read, and it fails | The press is carried out and the person is not told how it ended | An approval also covers how the function ended, and the person sees "Something went wrong" | 17 |
+| A run for a person makes a read that the person may not read, and the claim of the approved function releases it | The read is allowed: the rule in the value's label lifts the limit, and the person only starts the function | It is refused, a poll with secret votes cannot be written, and plan 17 is dropped | 17 |
 | A link shows in a private page which of many it is | Following it may tell the site | The page asks first | 14 |
 
 ## Check these when building
