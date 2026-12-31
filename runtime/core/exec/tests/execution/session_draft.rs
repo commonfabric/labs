@@ -982,19 +982,23 @@ fn a_press_waits_only_for_a_value_that_it_reads() {
         let earlier = press(&mut core, first, 2.).event.unwrap();
         let next = press(&mut core, 0, 3.);
         let what = (first, filled, set);
-        let awaited = if waits {
-            vec![earlier.id.clone()]
-        } else {
-            vec![]
-        };
-        assert_eq!(next.awaits, awaited, "{what:?}");
         assert_eq!(next.event.is_none(), waits, "{what:?}");
-        if waits {
+        assert_eq!(next.wait.is_some(), waits, "{what:?}");
+        if let Some(wait) = next.wait {
+            assert_eq!(wait.earlier, [earlier.id.clone()], "{what:?}");
             core.frame(settled(2, earlier.id, Outcome::Committed))
                 .unwrap();
             core.tick(4.).unwrap();
-            let again = press(&mut core, 0, 5.);
-            assert!(again.awaits.is_empty() && again.event.is_some(), "{what:?}");
+            let gesture = Gesture {
+                binding: 0,
+                ..click(instance)
+            };
+            let mode = GestureMode::Commit {
+                behind: 0,
+                waited: wait.number,
+            };
+            let again = core.gesture_with(gesture, 5., mode, Ok).unwrap();
+            assert!(again.wait.is_none() && again.event.is_some(), "{what:?}");
         }
     }
 }
@@ -1005,100 +1009,104 @@ fn a_press_waits_only_for_a_value_that_it_reads() {
 #[test]
 fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
     let source = r#"
-    import { type Default, handler, type InstanceRef, pattern, type PatternState,
-        type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
-    interface Page {
-        saved: Default<string, "">;
-        draft: PerSession<Default<string, "old">>;
-        board?: InstanceRef<{ add: Verb<{ text: string }> }>;
-    }
+    import { handler, type InstanceRef, pattern, type PatternState, UI, type Verb }
+        from "@commonfabric/pattern-language";
+    interface Page { board?: InstanceRef<{ post: Verb<void> }> }
     const send = handler<void, Page>((_, s) => {
-        if (s.draft === "old") throw new Error("Nothing to send");
         const board = s.board;
-        if (board) board.add({ text: s.draft });
-    });
-    const fill = handler<void, Page>((_, s) => { s.draft = s.saved; });
-    const edit = handler<{ detail: { value: string } }, Page>(({ detail }, s) => {
-        s.draft = detail.value;
+        if (board) board.post();
     });
     export const ListView = pattern((s: PatternState<Page>) => ({
-        [UI]: <div>
-            <cf-input value={s.draft} oncf-input={edit(s)} />
-            <button onClick={send(s)}>Send</button>
-            <button onClick={fill(s)}>Fill</button>
-        </div>,
+        [UI]: <button onClick={send(s)}>Send</button>,
     }));
     "#;
-    let plan = decode_executable(&compile_pattern(source).plan_bytes).unwrap();
+    let board = r#"
+    import { type Default, handler, pattern, type PatternState, type PerSession, UI }
+        from "@commonfabric/pattern-language";
+    interface Board {
+        sent: Default<string, "">;
+        draft: PerSession<Default<string, "">>;
+    }
+    const post = handler<void, Board>((_, s) => { s.sent = s.draft; s.draft = "left"; });
+    const edit = handler<{ detail: { value: string } }, Board>(({ detail }, s) => {
+        s.draft = detail.value;
+    });
+    export const ListView = pattern((s: PatternState<Board>) => ({
+        post: post(s),
+        [UI]: <cf-input value={s.draft} oncf-input={edit(s)} />,
+    }));
+    "#;
+    let (mut board, compiled) = draft(board, |_| {});
+    board.sequence = 2;
+    board.subscription.id = 2;
+    board.subscription.instance = vec![8; 32];
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let labels = LabelDictionary::new();
-    let press = |core: &mut BrowserCore, instance, binding, time| {
-        let gesture = Gesture {
-            binding,
-            ..click(instance)
-        };
-        core.submit(gesture, time).unwrap()
+    let open = |known: bool| {
+        let (mut core, page) = mount_draft(source, |_| {});
+        core.first(board.clone()).unwrap();
+        let mounted = core.tick(1.).unwrap().changes;
+        let editor = mounted.iter().find_map(|change| match change {
+            Change::Mount { instance, .. } => Some(*instance),
+            _ => None,
+        });
+        core.send_called_values(true);
+        core.name_unanswered_events(known);
+        core.submit(typed(editor.unwrap(), "typed"), 2.).unwrap();
+        (core, page, editor.unwrap())
     };
-    let draft = |event: &Event| {
-        let mut fields = event.session_values.fields.values();
+    let stated = |event: &Event| {
+        let mut fields = event.spare_values.fields.values();
         fields.find_map(|value| match &*value.value {
             Value::Text(text) => Some(String::from_utf16(&text.to_utf16()).unwrap()),
             _ => None,
         })
     };
-    let open = |known: bool| {
-        let (mut core, instance) = mount_draft(source, |_| {});
-        core.send_called_values(true);
-        core.name_unanswered_events(known);
-        core.submit(typed(instance, "typed"), 2.).unwrap();
-        (core, instance)
-    };
 
     // A server of an earlier version gets no such event.
-    let (mut core, instance) = open(false);
-    let first = press(&mut core, instance, 2, 3.).event.unwrap();
-    assert_eq!(press(&mut core, instance, 1, 4.).awaits, [first.id]);
+    let (mut core, page, _) = open(false);
+    let first = core.submit(click(page), 3.).unwrap().event.unwrap();
+    let next = core.submit(click(page), 4.).unwrap();
+    assert_eq!(next.wait.unwrap().earlier, [first.id]);
 
     // Text that the person typed after the first press is the newer value.
-    let (mut core, instance) = open(true);
-    press(&mut core, instance, 2, 3.).event.unwrap();
-    core.submit(typed(instance, "newer"), 4.).unwrap();
-    let next = press(&mut core, instance, 1, 5.).event.unwrap();
+    let (mut core, page, editor) = open(true);
+    core.submit(click(page), 3.).unwrap().event.unwrap();
+    core.submit(typed(editor, "newer"), 4.).unwrap();
+    let next = core.submit(click(page), 5.).unwrap().event.unwrap();
     assert!(next.session_values.after.is_empty());
-    assert_eq!(draft(&next).as_deref(), Some("newer"));
+    assert_eq!(stated(&next).as_deref(), Some("newer"));
 
     let not_run = |id: &[u8]| {
         let reason = Reason::new(ReasonClass::Dependency);
         settled(0, id.to_vec(), Outcome::NotRun(reason))
     };
-    for (saved, asked_first) in [
-        (Some("left"), false),
-        (Some("left"), true),
-        (None, false),
-        (None, true),
-    ] {
+    for (saved, asked_first) in [(true, false), (true, true), (false, false), (false, true)] {
         let what = (saved, asked_first);
-        let (mut core, instance) = open(true);
-        let first = press(&mut core, instance, 2, 3.).event.unwrap();
-        let next = press(&mut core, instance, 1, 4.);
-        assert!(next.awaits.is_empty(), "{what:?}");
+        let (mut core, page, _) = open(true);
+        let first = core.submit(click(page), 3.).unwrap().event.unwrap();
+        let next = core.submit(click(page), 4.).unwrap();
+        assert!(next.wait.is_none(), "{what:?}");
         assert!(!next.independent_of.contains(&first.id), "{what:?}");
         let next = next.event.unwrap();
         let [named] = &next.session_values.after[..] else {
             panic!("{:?}", next.session_values.after);
         };
         assert_eq!(named.event, first.id, "{what:?}");
+        assert!(named.lists.is_empty(), "{what:?}");
         let (key, field) = named.fields.first().unwrap();
         assert_eq!(named.fields.len(), 1, "{what:?}");
 
         let answer = |sequence| {
-            let outcome = match saved {
-                Some(_) => Outcome::Committed,
-                None => Outcome::Refused(Reason::new(ReasonClass::Handler)),
+            let outcome = if saved {
+                Outcome::Committed
+            } else {
+                Outcome::Refused(Reason::new(ReasonClass::Handler))
             };
             let mut frame = settled(sequence, first.id.clone(), outcome);
-            if let Some(text) = saved {
+            if saved {
                 let ty = &plan.relations[&key.relation].fields[field].ty;
-                let text = Datum::new(Value::Text(text.into()), labels.public());
+                let text = Datum::new(Value::Text("left".into()), labels.public());
                 let slot = FieldUse {
                     relation: key.relation,
                     field: *field,
@@ -1106,8 +1114,8 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
                 let value = views::Field::pack(&plan, ty, &text, &labels).unwrap();
                 let result = SessionResult {
                     event: first.id.clone(),
-                    called: None,
-                    plan: first.plan,
+                    called: Some([8; 32]),
+                    plan: board.subscription.plan,
                     changes: TabChanges {
                         fields: Some(vec![(slot, value)]),
                         ..Default::default()
@@ -1122,9 +1130,9 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
             ..not_run(&next.id)
         };
         let frames = if asked_first {
-            [asked(2), answer(3)]
+            [asked(3), answer(4)]
         } else {
-            [answer(2), asked(3)]
+            [answer(3), asked(4)]
         };
         let mut again = vec![];
         for (time, frame) in frames.into_iter().enumerate() {
@@ -1141,11 +1149,12 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
         };
         assert_eq!(again.id, next.id, "{what:?}");
         assert!(again.session_values.after.is_empty(), "{what:?}");
-        assert_eq!(draft(again).as_deref(), saved.or(Some("typed")), "{what:?}");
+        let draft = if saved { "left" } else { "typed" };
+        assert_eq!(stated(again).as_deref(), Some(draft), "{what:?}");
 
         // The event names no other one now, so a second refusal is final.
         core.frame(Frame {
-            sequence: 4,
+            sequence: 5,
             ..not_run(&next.id)
         })
         .unwrap();
@@ -1155,6 +1164,50 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
         );
         assert!(refused, "{what:?}");
     }
+}
+
+/// The browser does not know what a called verb uses. A press after one that calls
+/// it and still waits therefore keeps its place (CLIENT-141).
+#[test]
+fn a_press_stays_behind_a_waiting_press_that_calls_an_instance() {
+    let source = r#"
+    import { type Default, handler, type InstanceRef, pattern, type PatternState,
+        type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
+    interface Page {
+        count: Default<number, 0>;
+        draft: PerSession<Default<string, "">>;
+        board?: InstanceRef<{ add: Verb<{ text: string }> }>;
+    }
+    const send = handler<void, Page>((_, s) => {
+        const board = s.board;
+        if (board) board.add({ text: s.draft });
+    });
+    const count = handler<void, Pick<Page, "count">>((_, s) => { s.count = s.count + 1; });
+    const set = handler<void, Page>((_, s) => { s.draft = "set"; });
+    export const ListView = pattern((s: PatternState<Page>) => ({
+        set: set(s),
+        [UI]: <div>
+            <button onClick={send(s)}>Send</button>
+            <button onClick={count(s)}>Count</button>
+        </div>,
+    }));
+    "#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    core.send_called_values(true);
+    let press = |core: &mut BrowserCore, binding, time| {
+        let gesture = Gesture {
+            binding,
+            ..click(instance)
+        };
+        core.submit(gesture, time).unwrap()
+    };
+    let first = press(&mut core, 0, 2.).event.unwrap();
+    // Nothing waits yet, so this one goes out behind the first.
+    assert!(press(&mut core, 1, 3.).event.is_some());
+    let held = press(&mut core, 0, 4.).wait.unwrap();
+    assert_eq!(held.earlier, [first.id]);
+    let later = press(&mut core, 1, 5.).wait.unwrap();
+    assert_eq!(later.earlier, [held.id]);
 }
 
 /// The result for the event's own instance has what its handler changed and what a
@@ -1661,6 +1714,48 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
         let cause = labels.resolve(label).unwrap();
         assert_eq!(kept.1.confidentiality, cause.confidentiality());
         assert_eq!((kept.0.relation, kept.0.field), (REL, KEY));
+    }
+}
+
+/// CLIENT-53: the server keeps a pattern reference without its bound inputs, so a
+/// later call finds the field unavailable. It must not find the value before.
+#[test]
+fn a_called_verb_that_sets_a_pattern_reference_replaces_the_kept_value() {
+    use commonfabric_core_exec::{
+        client::called_writes,
+        runtime::{Change, Staged},
+    };
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let labels = LabelDictionary::new();
+    let instance = [9; 32];
+    let write = |value| Staged {
+        bound_verbs: Default::default(),
+        text: None,
+        change: Change::Set(
+            session_key(instance, REL, 0),
+            KEY,
+            Datum::new(value, labels.public()),
+        ),
+        destination: Destination::Field(REL, KEY),
+        site: InstructionSite {
+            function: FunctionId(0),
+            block_path: vec![],
+            instruction: 0,
+        },
+        label: labels.public(),
+    };
+    let pattern = commonfabric_core_exec::Reference::Pattern {
+        use_id: SubPlanUseId(1),
+        bindings: Default::default(),
+    };
+    let changes = [write(Value::Int(3)), write(Value::Reference(pattern))];
+    for (count, reason) in [(1, None), (2, Some(UnavailableReason::Refused))] {
+        let kept = called_writes(&plan, &changes[..count], instance, 0, &labels).unwrap();
+        let [kept] = kept.values().collect::<Vec<_>>()[..] else {
+            panic!("one field");
+        };
+        assert_eq!((kept.reason, kept.value.is_none()), (reason, count == 2));
     }
 }
 

@@ -131,30 +131,42 @@ impl OverlayView<'_> {
         self.base.snapshot
     }
 
-    /// Resolves an unambiguous client event within this principal and instance,
-    /// including decisions already made in the current turn.
+    /// Resolves an unambiguous client event of this principal, including
+    /// decisions already made in the current turn. An event can build on one of
+    /// another instance whose tab values it takes along. Clients choose the
+    /// identifiers, so an event of the same `instance` comes first.
     pub fn predecessor(
         &self,
         principal: &[u8; 32],
         instance: &[u8; 32],
         id: &[u8],
     ) -> Result<Option<crate::log::EventOutcome>> {
-        let mut pending = self.predecessors.iter().filter(|(event, retry)| {
-            &event.principal == principal
-                && event.target.starts_with(instance)
-                && retry.as_deref() == Some(id)
-        });
-        let durable = self.base.snapshot.db().query(
-            "SELECT outcome FROM events WHERE principal = ?1 AND retry_key = ?2
-                AND substr(target,1,32) = ?3 LIMIT 2",
-            rusqlite::params![principal, id, instance],
-            |r| r.get::<_, Vec<u8>>(0),
-        )?;
-        match (pending.next(), pending.next(), durable.as_slice()) {
-            (Some((event, _)), None, []) => Ok(Some(event.outcome.clone())),
-            (None, None, [bytes]) => Ok(Some(crate::log::EventOutcome::decode(bytes)?)),
-            _ => Ok(None),
+        let pending = self
+            .predecessors
+            .iter()
+            .filter(|(event, retry)| &event.principal == principal && retry.as_deref() == Some(id));
+        let (mut own, mut others) = (vec![], vec![]);
+        for (event, _) in pending {
+            let found = if event.target.starts_with(instance) {
+                &mut own
+            } else {
+                &mut others
+            };
+            found.push(event.outcome.clone());
         }
+        let durable = self.base.snapshot.db().query(
+            "SELECT outcome, substr(target,1,32) = ?3 AS own FROM events
+                WHERE principal = ?1 AND retry_key = ?2 AND outcome IS NOT NULL
+                ORDER BY own DESC LIMIT 2",
+            rusqlite::params![principal, id, instance],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?)),
+        )?;
+        for (bytes, same) in durable {
+            let found = if same { &mut own } else { &mut others };
+            found.push(crate::log::EventOutcome::decode(&bytes)?);
+        }
+        let mut found = if own.is_empty() { others } else { own };
+        Ok(found.pop().filter(|_| found.is_empty()))
     }
 
     /// Checks a pre-batch observation and rejects preceding batch mutations.

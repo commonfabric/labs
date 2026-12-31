@@ -40,13 +40,12 @@ pub struct TabValues {
 }
 
 /// An earlier event of the tab that can still change values which this one
-/// states. It names each such field and list. A value that the tab has set
-/// itself since then is not among them.
+/// states. It names each such field and list of the instances that this one calls.
+/// A value that the tab has set itself since then is not among them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Unanswered {
     pub event: Vec<u8>,
     pub fields: PlanSet<(RowKey, FieldId)>,
-    /// Lists of the instances whose verbs this event can call.
     pub lists: PlanSet<([u8; 32], RelationId)>,
 }
 
@@ -92,10 +91,27 @@ impl TabValues {
         (!read.fields.is_empty()).then_some(read)
     }
 
-    /// Puts in the values that an earlier event left, as a browser states them
-    /// that has its answer `results`. `sender` is the instance of that event, and
-    /// `own` the one of these values. `plans` has the plans of the results.
-    /// Returns the values of the event's own instance as the tab holds them.
+    /// Whether `edits` of an event of `instance` add, remove or move rows of a
+    /// list that this states. An empty list has no row that could tell.
+    pub(super) fn lists_changed(&self, instance: &[u8], edits: &[Staged]) -> bool {
+        let lists = <[u8; 32]>::try_from(instance);
+        let lists = lists.ok().and_then(|id| self.called.get(&id));
+        lists.is_some_and(|lists| {
+            edits.iter().any(|entry| match &entry.change {
+                RowChange::Create(row, _)
+                | RowChange::Remove(row)
+                | RowChange::MoveAfter(row, _) => {
+                    lists.get(&row.relation).is_some_and(Option::is_some)
+                }
+                _ => false,
+            })
+        })
+    }
+
+    /// Puts in the values that an earlier event left in the instances that this one
+    /// calls, as a browser states them that has its answer `results`. `sender` is the
+    /// instance of that event, and `own` the one of these values. `plans` has the
+    /// plans of the results.
     ///
     /// Fails if the result does not say what the browser would state. The values
     /// can then be a mix of old and new ones.
@@ -104,17 +120,16 @@ impl TabValues {
         &mut self,
         named: &Unanswered,
         results: &[SessionResult],
-        sender: [u8; 32],
-        (own, partition): ([u8; 32], u32),
+        (sender, own): ([u8; 32], [u8; 32]),
+        partition: u32,
         plans: &PlanTable<PlanHash, &ExecutablePlan>,
         labels: &mut LabelDictionary,
-    ) -> Result<SessionFields, Refusal> {
-        let mut held = SessionFields::new();
+    ) -> Result<(), Refusal> {
         for result in results {
             let changes = &result.changes;
             let instance = result.called.unwrap_or(sender);
-            if result.called == Some(own) {
-                self.given.extend(changes.given.iter().cloned());
+            if instance == own {
+                continue;
             }
             let at = |slot: &FieldUse| {
                 let row = session_key(instance, slot.relation, partition);
@@ -134,12 +149,9 @@ impl TabValues {
             let plan = *plans.get(&result.plan).ok_or(Refusal::Missing)?;
             // The browser keeps a value of its own run that the result withholds.
             // It has made no run of a verb.
-            if instance != own {
-                let lacking =
-                    Datum::new(Value::Reason(UnavailableReason::Refused), labels.public());
-                self.fields
-                    .extend(kept.into_iter().map(|at| (at, lacking.clone())));
-            }
+            let lacking = Datum::new(Value::Reason(UnavailableReason::Refused), labels.public());
+            self.fields
+                .extend(kept.into_iter().map(|at| (at, lacking.clone())));
             let left = result.restore(
                 plan,
                 (instance, partition),
@@ -156,15 +168,8 @@ impl TabValues {
                     continue;
                 }
                 let mut stated = value.clone();
-                if instance == own {
-                    // A browser states only public values for its own handler.
-                    if value.has_failure() || !crate::cfc::is_public(value, labels) {
-                        return Err(Refusal::Refused);
-                    }
-                    held.insert(at.clone(), value.clone());
-                }
                 if value.has_failure() {
-                    stated = Datum::new(Value::Reason(UnavailableReason::Refused), labels.public());
+                    stated = lacking.clone();
                 } else {
                     let ty = &plan.relations[&row.relation].fields[field].ty;
                     field_payload(plan, ty, &mut stated, labels)?;
@@ -182,25 +187,16 @@ impl TabValues {
                 };
             }
         }
-        Ok(held)
+        Ok(())
     }
 
     /// Leaves out the values that `named` can have changed, after `answer` failed.
-    /// A field and a list of another instance stay named.
-    pub(super) fn forget(
-        &mut self,
-        named: &Unanswered,
-        (own, partition): ([u8; 32], u32),
-        labels: &LabelDictionary,
-    ) {
+    /// Their fields and lists stay named.
+    pub(super) fn forget(&mut self, named: &Unanswered, labels: &LabelDictionary) {
         let lacking = Value::Reason(UnavailableReason::Refused);
         let lacking = Datum::new(lacking, labels.public());
         for at in &named.fields {
-            if at.0 == session_key(own, at.0.relation, partition) {
-                self.fields.remove(at);
-            } else {
-                self.fields.insert(at.clone(), lacking.clone());
-            }
+            self.fields.insert(at.clone(), lacking.clone());
         }
         for &(instance, relation) in &named.lists {
             let lists = self.called.entry(instance).or_default();

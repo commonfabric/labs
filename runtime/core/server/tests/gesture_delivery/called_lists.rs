@@ -5,7 +5,7 @@ use super::*;
 
 /// The note and the poll each have lines in the tab. `TAKE` is the body of a verb
 /// that both offer, and `SEND` the one of the page's handler, which gets the
-/// `item` beside the button.
+/// `item` beside the button. `SAVE` is what a button of theirs changes in the tab.
 const PAGE: &str = r#"
 import { type Default, handler, type InstanceRef, type Members, pattern, type PatternState, type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
 interface Line { text: string }
@@ -17,13 +17,14 @@ interface Pin {
 interface Card { title: string; take: Verb<void> }
 const write = handler<void, Pin>((_, s) => { s.lines.push({ text: "draft" }); });
 const take = handler<void, Pin>((_, s) => { TAKE });
+const save = handler<void, Pin>((_, s) => { s.sent = 10; SAVE });
 export const Note = pattern((s: PatternState<Pin>) => ({
   title: "Note", take: take(s),
-  [UI]: <div><b>{s.sent}</b><i>{s.lines.length}</i><code>{s.mark}</code><button onClick={write(s)}>Write</button></div>,
+  [UI]: <div><b>{s.sent}</b><i>{s.lines.length}</i><code>{s.mark}</code><button onClick={write(s)}>Write</button><button onClick={save(s)}>Save</button></div>,
 }));
 export const Poll = pattern((s: PatternState<Pin>) => ({
   title: "Poll", take: take(s),
-  [UI]: <div><b>{s.sent}</b><i>{s.lines.length}</i><code>{s.mark}</code><button onClick={write(s)}>Write</button></div>,
+  [UI]: <div><b>{s.sent}</b><i>{s.lines.length}</i><code>{s.mark}</code><button onClick={write(s)}>Write</button><button onClick={save(s)}>Save</button></div>,
 }));
 const Adapter = pattern((s: PatternState<{ item: InstanceRef<Card> }>) => ({ [UI]: <div>{s.item}</div> }));
 export const Gallery = pattern((_: PatternState<{}>) => {
@@ -52,7 +53,12 @@ const EMPTY: &str =
 /// Two tabs of a person and one of another. The first engine serves the page.
 /// `instance_bindings` has the same for the directory.
 async fn page(take: &str, send: &str) -> Harness {
+    page_with(take, send, "").await
+}
+
+async fn page_with(take: &str, send: &str, save: &str) -> Harness {
     let page = PAGE.replace("TAKE", take).replace("SEND", send);
+    let page = page.replace("SAVE", save);
     Harness::members(compile(&page), &[1, 2, 1], None).await
 }
 
@@ -201,18 +207,26 @@ async fn a_press_goes_out_before_the_answer_to_a_call_that_changes_what_it_reads
 }
 
 /// The page has added a line itself since. Only with the answer does it know the
-/// list, so the press waits.
+/// list, so the press waits. It then goes out with the list as it was at the press.
 #[tokio::test]
 async fn a_press_waits_if_the_tab_changed_the_list_after_the_call() {
     let mut app = page(EMPTY, "item.take();").await;
     write(&mut app, 0, 0).await;
     let first = app.submit(0, click("Note"));
     app.submit(0, click("Write").nth(0));
-    assert!(app.submit(0, click("Note")).waits_for(&first));
+    // The poll has its own lines.
+    let other = app.submit(0, click("Poll"));
+    assert!(other.event.is_some());
+    let again = app.submit(0, click("Note"));
+    assert!(again.waits_for(&first));
+    app.submit(0, click("Write").nth(0));
     committed(&app.settle(first).await);
-    assert_eq!(shown(&app, 0)[0], ["1", "1", "none"]);
+    committed(&app.settle(other).await);
+    // The line that the tab got since then is not in the call.
+    committed(&app.settle(again).await);
+    assert_eq!(shown(&app, 0)[0], ["2", "1", "none"]);
     committed(&app.fire(0, click("Note")).await);
-    assert_eq!(shown(&app, 0)[0], ["2", "0", "none"]);
+    assert_eq!(shown(&app, 0)[0], ["3", "0", "none"]);
     app.shutdown().await;
 }
 
@@ -307,6 +321,30 @@ async fn a_press_gets_nothing_from_the_event_of_another_session() {
     );
     assert_eq!(shown(&app, 0)[0][0], "1");
     app.shutdown().await;
+}
+
+/// CLIENT-44: a press can take along values that a button of the member has just
+/// changed. It then depends on that press, also if only the rows of a list differ.
+#[tokio::test]
+async fn a_press_depends_on_a_press_of_the_member_that_it_calls() {
+    let take = "s.sent = s.sent + s.lines.length + (s.mark === \"saved\" ? 5 : 0);";
+    let empty = "for (const line of s.lines) s.lines.remove(line);";
+    for (save, stored) in [("s.mark = \"saved\";", "16"), (empty, "10")] {
+        let mut app = page_with(take, "item.take();", save).await;
+        write(&mut app, 0, 0).await;
+        let first = app.submit(0, click("Save").nth(0));
+        let second = app.submit(0, click("Note"));
+        let sent = |press: &gesture::Submission| press.event.clone().unwrap();
+        assert_eq!(
+            sent(&second).dependencies,
+            [sent(&first).client_event_id],
+            "{save}"
+        );
+        committed(&app.settle(first).await);
+        committed(&app.settle(second).await);
+        assert_eq!(shown(&app, 0)[0][0], stored, "{save}");
+        app.shutdown().await;
+    }
 }
 
 /// The verb writes only what everyone shares, so the next press does not wait.

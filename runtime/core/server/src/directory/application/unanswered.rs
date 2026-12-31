@@ -60,14 +60,12 @@ impl Live {
         if values.after.is_empty() {
             return Ok(Named::Complete);
         }
-        let (Some(plan), Ok(own), Some(target)) = (
-            message.plan,
+        let (Ok(own), Some(target)) = (
             <[u8; 32]>::try_from(message.instance.as_slice()),
             message.outcome_target(),
         ) else {
             return Ok(Named::Complete);
         };
-        let plan = PlanHash(plan);
         let actor = peer.session.principal;
         let named = std::mem::take(&mut values.after);
         let mut statement = message.statement.clone();
@@ -111,7 +109,7 @@ impl Live {
                 return Ok(Named::Lacks);
             };
             let results = kept.for_session(&peer.verified).results;
-            let Some(assets) = self.plans_of(peer, &results, at.instance, (own, plan)) else {
+            let Some(assets) = self.plans_of(peer, &results, at.instance) else {
                 return Ok(Named::Lacks);
             };
             let plans = assets.iter();
@@ -119,13 +117,12 @@ impl Live {
             let plans: Vec<_> = plans.collect();
             let plans = plans.iter().map(|(hash, plan)| (*hash, plan.executable()));
             let partition = crate::exec_core::partition(actor);
-            let of_own = (own, partition);
             if values
                 .answer(
                     named,
                     &results,
-                    at.instance,
-                    of_own,
+                    (at.instance, own),
+                    partition,
                     &plans.collect(),
                     &mut labels,
                 )
@@ -172,20 +169,18 @@ impl Live {
         )
     }
 
-    /// The plans of the results, or nothing if one is not the plan that the
-    /// values of the event belong to.
+    /// The plans of the results, or nothing if one is no longer the plan of its
+    /// instance.
     fn plans_of(
         &self,
         peer: &Peer,
         results: &[SessionResult],
         sender: [u8; 32],
-        (own, plan): ([u8; 32], PlanHash),
     ) -> Option<BTreeMap<PlanHash, Arc<PlanAsset>>> {
         let plans = results.iter().map(|result| {
             let instance = result.called.unwrap_or(sender);
             let current = self.instance_plan(peer, instance, None)?;
-            let of_event = instance != own || result.plan == plan;
-            (current.hash == result.plan && of_event).then_some((current.hash, current.plan))
+            (current.hash == result.plan).then_some((current.hash, current.plan))
         });
         plans.collect()
     }

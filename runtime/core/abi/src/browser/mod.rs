@@ -42,6 +42,13 @@ impl Core {
         reply(guest_write(bytes))
     }
 
+    /// Sends each press at once, as the page of an older build does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn never_waits(&mut self) {
+        self.browser.never_waits = true;
+    }
+
     /// Applies a server message using the row-client CRAB envelope.
     pub fn deliver(&mut self, bytes: &[u8]) -> Vec<u8> {
         let result = self.deliver_message(bytes);
@@ -89,11 +96,12 @@ impl Core {
                 payload: named_values(&mut read)?,
             };
             let behind = read.u32()?;
+            let waited = read.u32()?;
             read.finish()?;
             let mode = if preview {
                 GestureMode::Preview
             } else {
-                GestureMode::Commit { behind }
+                GestureMode::Commit { behind, waited }
             };
             let mut output = self
                 .browser
@@ -101,19 +109,8 @@ impl Core {
                     encode_reply(|| {
                         let mut output = Writer::success();
                         render::commands(&mut output, &result.render, &result.children)?;
-                        let awaits = !result.awaits.is_empty();
-                        output.byte(if awaits {
-                            2
-                        } else {
-                            u8::from(result.event.is_some())
-                        })?;
-                        if awaits {
-                            output.len(result.awaits.len())?;
-                            for id in &result.awaits {
-                                blob_out(&mut output, id)?;
-                            }
-                        }
                         if let Some(event) = result.event {
+                            output.byte(1)?;
                             output.u32(event.subscription)?;
                             blob_out(&mut output, &event_message(&event)?)?;
                             output.len(result.independent_of.len())?;
@@ -121,6 +118,18 @@ impl Core {
                                 blob_out(&mut output, id)?;
                             }
                             output.byte(u8::from(!event.session_values.after.is_empty()))?;
+                        } else if let Some(wait) = result.wait {
+                            output.byte(2)?;
+                            output.u32(wait.subscription)?;
+                            output.u32(wait.number)?;
+                            blob_out(&mut output, &wait.id)?;
+                            output.byte(u8::from(wait.repeats))?;
+                            count(&mut output, wait.earlier.len())?;
+                            for id in &wait.earlier {
+                                blob_out(&mut output, id)?;
+                            }
+                        } else {
+                            output.byte(0)?;
                         }
                         Ok(output)
                     })

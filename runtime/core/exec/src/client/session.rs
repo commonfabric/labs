@@ -282,13 +282,18 @@ pub fn called_writes(
 ) -> Result<PlanTable<FieldUse, views::Field>, Refusal> {
     let mut fields = PlanTable::new();
     for (slot, value) in written(plan, changes, instance, partition) {
-        if whole_form(value) {
-            let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
-            let value = views::Field::pack(plan, ty, value, labels)?;
-            fields.insert(slot, value);
-        } else {
-            fields.remove(&slot);
+        let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+        let mut packed = views::Field::pack(plan, ty, value, labels)?;
+        if !whole_form(value) {
+            // A later call must not read what the field held before.
+            packed = views::Field {
+                wrapped: false,
+                reason: Some(UnavailableReason::Refused),
+                value: None,
+                ..packed
+            };
         }
+        fields.insert(slot, packed);
     }
     Ok(fields)
 }
@@ -558,19 +563,6 @@ pub(super) struct Calls {
 }
 
 impl Calls {
-    /// The calls of a handler that can call any instance.
-    pub fn unknown() -> Self {
-        Self {
-            instances: vec![],
-            known: false,
-        }
-    }
-
-    /// Notes that the event can also call other instances.
-    pub fn forget(&mut self) {
-        self.known = false;
-    }
-
     /// Whether the event can call this instance.
     fn reach(&self, instance: &[u8]) -> bool {
         !self.known || self.instances.iter().any(|called| called == instance)
@@ -583,7 +575,10 @@ impl BrowserCore {
     /// after one that read stored values, or if a called instance can pass the
     /// call on.
     pub(super) fn calls(&self, policy: &BrowserPolicy, run: Option<Run>) -> Calls {
-        let mut calls = Calls::unknown();
+        let mut calls = Calls {
+            instances: vec![],
+            known: false,
+        };
         let Some(run) = run.filter(|run| run.result.is_ok()) else {
             return calls;
         };
@@ -610,20 +605,23 @@ impl BrowserCore {
     }
 
     /// The pending events that can still change values of the tab which an event
-    /// of `page` reads. Only the server runs the verbs that they call, so this
+    /// from `press` reads. Only the server runs the verbs that they call, so this
     /// browser has the new values once it has the answer. `own` is the handler of
     /// the event if it belongs to the page's instance. The browser has no value of
     /// an instance whose plan it lacks. The event then states none.
     pub(super) fn needs(
         &self,
-        page: &BrowserSubscription,
+        press: &waiting::Waiting,
         policy: &BrowserPolicy,
         own: Option<HandlerId>,
         calls: Option<&Calls>,
     ) -> Needs {
         let mut found = Needs::default();
-        let space = &page.space;
-        let earlier = || self.pending.iter().filter(|event| event.space == *space);
+        let space = &press.space;
+        let earlier = || {
+            let events = self.pending.iter();
+            events.filter(|event| event.space == *space && event.ordinal < u64::from(press.number))
+        };
         if !earlier().any(|event| event.calls.is_some() || !event.known) {
             return found;
         }
@@ -658,7 +656,7 @@ impl BrowserCore {
             };
             let plan = plan.verified();
             let called = calls.is_some_and(|calls| calls.reach(instance));
-            let of_page = *instance == *page.instance;
+            let of_page = *instance == *press.instance;
             let reads = Reads {
                 verbs: called,
                 own: own
@@ -689,7 +687,10 @@ impl BrowserCore {
                 for changed in by_verbs.into_iter().chain(&by_handler) {
                     for slot in &changed.fields {
                         let row = session_key(at, slot.relation, policy.partition);
-                        if !self.set_since(event, space, instance, &row, slot.field) {
+                        if !self.set_since(event, press, instance, (&row, slot.field)) {
+                            // This browser runs the handler of the press itself,
+                            // with the values of the press's own instance.
+                            wait |= of_page;
                             open.fields.insert((row, slot.field));
                         }
                     }
@@ -697,7 +698,7 @@ impl BrowserCore {
                         // The browser gives the rows of its own runs names that
                         // the server does not know, and a step belongs to the
                         // rows that the event before it left.
-                        wait |= of_page || self.list_changed_since(event, space, instance, list);
+                        wait |= of_page || self.list_changed_since(event, press, instance, list);
                         open.lists.insert((at, list));
                     }
                 }
@@ -719,32 +720,49 @@ impl BrowserCore {
         found
     }
 
+    /// What the tab itself changed in an instance between `event`, inclusive, and
+    /// `press`. Each entry has the number of the gesture and whether this browser
+    /// knows the values.
+    fn edits_since<'a>(
+        &'a self,
+        event: &'a Pending,
+        press: &'a waiting::Waiting,
+        instance: &'a [u8],
+    ) -> impl Iterator<Item = (u64, bool, &'a [Staged])> {
+        let waited = !press.earlier.is_empty();
+        let local = if waited {
+            &press.tab
+        } else {
+            &self.session_local
+        };
+        let local = (local.iter())
+            .filter(move |at| at.space == press.space && at.instance == instance)
+            .map(|at| (at.ordinal, true, &at.edits[..]));
+        let later = (self.pending.iter())
+            .filter(move |at| at.space == press.space && at.instance == instance)
+            .map(|at| (at.ordinal, at.known, &at.edits[..]));
+        local
+            .chain(later)
+            .filter(move |(ordinal, ..)| (event.ordinal..u64::from(press.number)).contains(ordinal))
+    }
+
     /// Whether the tab has set a field itself after `event`, to a value that it
     /// knows.
     fn set_since(
         &self,
         event: &Pending,
-        space: &[u8],
+        press: &waiting::Waiting,
         instance: &[u8],
-        row: &RowKey,
-        field: FieldId,
+        (row, field): (&RowKey, FieldId),
     ) -> bool {
-        let sets = |edits: &[Staged]| {
-            edits.iter().any(|edit| {
-                matches!(&edit.change, RowChange::Set(key, of, _) if key == row && *of == field)
-            })
-        };
-        self.session_local.iter().any(|local| {
-            local.ordinal > event.ordinal
-                && local.space == space
-                && local.instance == instance
-                && sets(&local.edits)
-        }) || self.pending.iter().any(|later| {
-            later.ordinal > event.ordinal
-                && later.known
-                && later.space == space
-                && later.instance == instance
-                && sets(&later.edits)
+        let mut edits = self.edits_since(event, press, instance);
+        edits.any(|(ordinal, known, edits)| {
+            known
+                && ordinal > event.ordinal
+                && edits.iter().any(|edit| {
+                    matches!(&edit.change, RowChange::Set(key, of, _)
+                        if key == row && *of == field)
+                })
         })
     }
 
@@ -752,28 +770,18 @@ impl BrowserCore {
     fn list_changed_since(
         &self,
         event: &Pending,
-        space: &[u8],
+        press: &waiting::Waiting,
         instance: &[u8],
         relation: RelationId,
     ) -> bool {
-        let changes = |edits: &[Staged]| {
+        let mut edits = self.edits_since(event, press, instance);
+        edits.any(|(.., edits)| {
             edits.iter().any(|edit| {
                 matches!(&edit.change, RowChange::Set(key, ..)
                     | RowChange::Create(key, _)
                     | RowChange::MoveAfter(key, _)
                     | RowChange::Remove(key) if key.relation == relation)
             })
-        };
-        self.session_local.iter().any(|local| {
-            local.ordinal >= event.ordinal
-                && local.space == space
-                && local.instance == instance
-                && changes(&local.edits)
-        }) || self.pending.iter().any(|later| {
-            later.ordinal >= event.ordinal
-                && later.space == space
-                && later.instance == instance
-                && changes(&later.edits)
         })
     }
 
@@ -852,7 +860,7 @@ impl BrowserCore {
                 let change = RowChange::Set(key, slot.field, value);
                 edits.push(restored(&self.labels.public(), destination, change));
             }
-            self.finalize(SessionOverlay {
+            let overlay = SessionOverlay {
                 ordinal: unshown.ordinal,
                 space: unshown.space,
                 instance: instance.to_vec(),
@@ -862,20 +870,27 @@ impl BrowserCore {
                 returned: true,
                 typed: false,
                 uncertain: Default::default(),
-            });
+            };
+            for press in &mut self.waiting {
+                press.follow(&overlay);
+            }
+            self.finalize(overlay);
         }
     }
 
     /// What this tab has changed in other instances and one of their verbs can
     /// read. The server runs the verbs that a handler calls, and the event names
     /// these fields and lists (CLIENT-53). A field or list has its value if the
-    /// server may have it and the event can call the instance.
+    /// server may have it and the event can call the instance. A `press` that has
+    /// waited has the values from the time when the person made it.
     pub(super) fn called_values(
         &mut self,
         space: &[u8],
         policy: &BrowserPolicy,
         calls: &Calls,
+        press: Option<&waiting::Waiting>,
     ) -> Result<TabValues, Refusal> {
+        let waited = press.filter(|press| !press.earlier.is_empty());
         let sends = |instance: &[u8; 32]| calls.reach(instance);
         // An instance can have a new version of its pattern since the tab got a value.
         let latest = |instance: &[u8; 32], hash: PlanHash| {
@@ -919,7 +934,7 @@ impl BrowserCore {
                     }
                 }
             };
-        for state in &self.session_local {
+        for state in waited.map_or(&self.session_local, |press| &press.tab) {
             let (space, instance) = (&state.space, &state.instance);
             collect(
                 state.ordinal,
@@ -930,7 +945,8 @@ impl BrowserCore {
                 state.returned,
             );
         }
-        for event in &self.pending {
+        let before = waited.map_or(u64::MAX, |press| u64::from(press.number));
+        for event in self.pending.iter().filter(|event| event.ordinal < before) {
             let (space, instance) = (&event.space, &event.instance);
             collect(
                 event.ordinal,
@@ -1082,17 +1098,6 @@ pub(super) struct Needs {
     pub waits: Vec<Vec<u8>>,
     /// The press can go out and name these, in their order.
     pub named: Vec<Unanswered>,
-}
-
-impl Needs {
-    /// Whether an answer can change a field of the event's own instance.
-    pub fn opens(&self, instance: &[u8], partition: u32) -> bool {
-        let Ok(own) = <[u8; 32]>::try_from(instance) else {
-            return false;
-        };
-        let mut fields = self.named.iter().flat_map(|named| &named.fields);
-        fields.any(|(row, _)| *row == session_key(own, row.relation, partition))
-    }
 }
 
 /// What an event reads of the tab in one instance.

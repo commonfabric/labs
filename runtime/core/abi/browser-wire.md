@@ -164,8 +164,9 @@ canonical envelopes.
   its success payload is empty.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, a list
-  of named payload fields, and a u32 with the number of Baseline commands that
-  the page applied after the person made the gesture. The number counts all
+  of named payload fields, a u32 with the number of Baseline commands that the
+  page applied after the person made the gesture, and a u32 with the number of
+  the press that has waited, or zero. The first of these numbers counts all
   views. The core finds out which of them concern the view of the gesture. It
   keeps what the page showed of each view before the last new baseline, so it
   refuses a gesture that two new baselines of its own view overtook. Each entry
@@ -173,10 +174,16 @@ canonical envelopes.
   8 below. Handles use tags 10, 21, and 22. The core resolves each reference
   against the mounted row or one of its reference fields. Missing or ill-typed
   arguments refuse only that gesture. The reply is a render batch followed by an
-  optional u32 subscription number and a blob containing the complete CRAB
-  `event` message. After the blob follows a list with the identifiers of the
-  pending events that this one can run before
-  ([CLIENT-139](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
+  outcome byte. Outcome 0 has no payload. After 1 come a u32 subscription number
+  and a blob containing the complete CRAB `event` message, then the list of
+  identifiers of pending events that this event can run before (CLIENT-139).
+  After 2 come a u32 subscription number, the u32 number of the press, a blob
+  with the identifier that its event would have, a byte that is 1 if the press
+  repeats an earlier one, and a list of blobs with the identifiers of the
+  presses that it waits for (CLIENT-141). When each of these has ended, the host
+  submits the same gesture again with the number of the press. The optional
+  publications extension can follow any of the three outcomes.
+
   The instance identifier names the durable event target. Tagged field 1 carries
   the 32-byte hash of the plan that supplied the binding. The field may occur
   only once. Tagged field 12 holds a
@@ -207,10 +214,7 @@ canonical envelopes.
   relation. After the list of the events that the new one can run before comes a
   byte that is 1 if the event names earlier ones, else 0. An expected refusal
   succeeds with a Refused, a Threw, or an Outdated command and no outbound
-  event. In place of the byte 1 that announces an outbound event, the byte 2
-  comes before a list of the identifiers of pending events. The gesture needs
-  their answers first (CLIENT-53) and has changed nothing. The host enters it
-  again after them.
+  event.
 - `submit` with a u64 of `0xfffffffffffffffd` in place of the time, followed by
   a list of instance references, asks where the painted templates belong. The
   reply is a list with one optional entry for each: the u32 subscription, the

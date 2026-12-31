@@ -1057,6 +1057,7 @@ impl render::Snapshot for Library<'_> {
         let mut visible = None;
         let mut failed = PlanSet::new();
         let replay = Replay {
+            through: u64::MAX,
             request: self.subscription,
             local: self.state,
             plan: &verified,

@@ -224,7 +224,7 @@ impl Answers {
             .sum::<Option<usize>>()?;
         // The key and the entry take memory too, also for an event that left
         // nothing.
-        let bytes = bytes + size_of::<Entry>();
+        let bytes = bytes + kept.event.len() + size_of::<Entry>();
         if bytes > SESSION_BYTES {
             return None;
         }
@@ -361,6 +361,22 @@ mod tests {
         answers.keep(asked(1, 4), kept(SESSION_BYTES));
         assert!(answers.find(&asked(1, 4)).is_none());
         assert!(answers.find(&asked(1, 3)).is_some());
+    }
+
+    #[test]
+    fn a_kept_event_counts_toward_the_limit_of_its_session() {
+        let answers = Answers::default();
+        let with_event = |bytes| Kept {
+            event: vec![0; bytes],
+            ..kept(8)
+        };
+        answers.keep(asked(1, 1), with_event(SESSION_BYTES));
+        assert!(answers.find(&asked(1, 1)).is_none());
+        for event in 2..=4 {
+            answers.keep(asked(1, event), with_event(SESSION_BYTES / 2 - 1024));
+        }
+        assert!(answers.find(&asked(1, 2)).is_none());
+        assert!(answers.find(&asked(1, 4)).is_some());
     }
 
     #[test]

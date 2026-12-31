@@ -797,6 +797,10 @@ the only source of confirmed state.
   something this handler read, including rows they created. Those are the
   event's dependencies, and they are sent with it. An event does not depend
   on a pending event it read nothing from.
+  An event that carries session-scope values of another instance (CLIENT-53)
+  depends on the pending events that changed those values, or the rows of a list
+  that it states. They can be events of that other instance. The server accepts
+  such a dependency if the event came from the same session.
 - **CLIENT-139.** An event can run before an earlier one of the same space if
   neither handler can change what the other reads or changes. The core decides
   this from what the plan states of the two handlers, which its verifier has
@@ -923,11 +927,65 @@ the only source of confirmed state.
   supplies no evidence of authorship to `principalOf`, even where the
   handler copied a value from a confirmed row.
 
+### A press that needs the answer to an earlier one
+
+An event without an outcome can change a session-scope field in a way that the
+page does not show yet. A press that used the value on the page would then use
+an old one: a second press on "File" would file the same topic twice.
+
+- **CLIENT-141.** A press waits in the core and makes no event yet if an earlier
+  event of the page for the same instance has no outcome, and one of these holds
+  for a session-scope field that the earlier handler can write:
+  - The page computed an argument of the press, or the value that the control
+    shows and sends, from the field. The core follows the value back through
+    the query of the view, its functions and the rows of its lists. A field that
+    only decides which rows a list shows does not count for a control in one of
+    these rows, because the person saw the row. Where the core cannot follow the
+    value, it takes every session-scope field that the view reads.
+  - The handler of the press reads the field, and the client does not know what
+    the earlier handler did to it. It knows if its own run of the handler ended
+    without a refusal and read neither the clock nor anything the space stores.
+    The handler must also be unable to create instances, draw random numbers or
+    use the session key (CLIENT-144).
+
+  A press that calls a verb can also wait for an earlier event that has changed
+  what the verb reads, in the cases that CLIENT-53 lists. This applies to
+  reviewed controls and to handlers that typing calls too.
+
+  An edit between the two presses that gives the field a value ends the
+  dependency, because the event before the edit no longer decides the value. A
+  press on a reviewed control follows CLIENT-65 and not this rule. Typing never
+  waits.
+  - _Order._ A later press waits for one that waits if it would wait for its
+    event, if it can write a session-scope field which that one uses, or if one
+    handler can change a stored value that the other one uses. If one of the two
+    calls a verb of another instance, the client does not know what the verb
+    uses. The later press then waits, whichever instance of the space it is for.
+    All other presses go out at once.
+  - _The answer._ When every earlier press has its outcome, or has ended without
+    an event, and the page shows the result, the host makes the gesture again.
+    The core computes the arguments again from the row that the page shows now.
+    It compares those that depend on such a field, and the value that the
+    control shows. If they are unchanged, the event goes out with the arguments
+    that the person saw and with the session-scope fields as they were at the
+    press, changed only by the outcomes of earlier presses. The same holds for
+    the session-scope fields and lists of the instances that it calls. If one of
+    the arguments
+    changed, if the control is gone, or if recovery could not restore a value
+    that the press needs (CLIENT-144), nothing is sent, and the page says that
+    it changed.
+  - _A repeated press._ A press on the same control with the same arguments as
+    the one that it waits for ends without a message if it is not sent. It also
+    ends if the earlier one was refused.
+  - The event has the number of the gesture, so a press that waits keeps its
+    identifier. A press that waits ends with its view, and with the page.
+
 ### The sign on a pressed control
 
 The host marks the control of a gesture that has no answer 150 ms after the
 person made it. That includes a gesture that waits in the page, for the answer
-to typed text (CLIENT-65) or behind another gesture, and has no event yet. The
+to typed text (CLIENT-65), for the answer to an earlier press (CLIENT-141), or
+behind another gesture, and has no event yet. The
 control pulses, or fades under the reduced motion preference, and gets
 `aria-busy`. A form's gesture marks the button or the field that submitted it.
 The control gets no mark if the core's reply to the gesture contained a change
@@ -1217,11 +1275,10 @@ server's durable store (DATA-24).
     does not happen. This is the case after a reload and when the view was
     closed.
 
-  A gesture waits in the browser for the answer, and the later gestures of the
-  page wait behind it in their order, in these cases:
+  A new gesture waits in the core for the answer, as CLIENT-141 says, in these
+  cases:
   - The server does not offer `unanswered-events`.
-  - The open list belongs to the instance of the event, or to an instance whose
-    own handler can change it in the earlier event.
+  - The open field or list belongs to the instance of the new event.
   - The tab itself has changed the open list in the earlier event or after it.
     Only with the answer does the browser know which rows the list then has.
   - The earlier event ran with another version of the pattern.
@@ -2572,6 +2629,7 @@ presence.
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
 | A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-134 | T-CLIENT-39 | |
 | One instance in a list is removed or refused, or one sub-pattern of a page cannot run, and the whole page stops arriving | CLIENT-41 | T-CLIENT-40, T-CLIENT-42 | |
+| A second press before the answer to the first one saves the same text twice, or acts on a choice that the first one has replaced | CLIENT-141 | T-CLIENT-43 | |
 | A color or a path computed from row data loads another resource, or shows a value to someone who may not read it | CLIENT-137, CLIENT-62 | T-CLIENT-41 | |
 
 ## Tests
@@ -3094,6 +3152,12 @@ run in a native application in place of a browser.
   Another person sees what the sub-pattern shows of the other fields. One that
   reads the field loses only its place. The row that this person gets stays the
   same for a new value of the field.
+- **T-CLIENT-43. Two presses before one answer.** A person presses a button that
+  saves the text of a field and empties it, twice, while the answers are held.
+  One row is stored, with one message to the server and no notice. With another
+  text typed between the presses, both are stored. A press that uses what the
+  press before it chose acts on the new choice. A press that uses no field of
+  the tab goes out at once.
 
 ## Interfaces to other modules
 

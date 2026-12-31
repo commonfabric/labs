@@ -692,7 +692,7 @@ function publications(render: RenderBatch, tail: Bytes): RenderBatch {
 
 /** Encodes and decodes the browser core's v1 payloads for RowClientHost. */
 export const browserCoreCodec: HostCoreCodec = {
-  encodeGesture(event: RenderEvent, behind = 0): Bytes {
+  encodeGesture(event: RenderEvent, behind = 0, waited = 0): Bytes {
     const write = new FrameWriter();
     writeInstance(write, event.instance);
     write.u32(event.bindingIndex);
@@ -700,6 +700,7 @@ export const browserCoreCodec: HostCoreCodec = {
     gestures(write, event.handles, writeHandle);
     gestures(write, event.payload ?? {}, writeValue);
     write.u32(behind);
+    write.u32(waited);
     return write.finish();
   },
 
@@ -735,14 +736,20 @@ export const browserCoreCodec: HostCoreCodec = {
   decodeSubmit(payload: Bytes): SubmitResult {
     const read = new FrameReader(payload, "payload");
     const render = batch(read);
-    const kind = read.u8();
-    if (kind === 0) return publications(render, read.rest());
-    if (kind === 2) {
-      const awaits = read.list(() => read.identifier());
-      return { ...publications(render, read.rest()), awaits };
-    }
-    if (kind !== 1) throw new TypeError("Unknown submission");
+    const outcome = read.u8();
+    if (outcome === 0) return publications(render, read.rest());
+    if (outcome > 2) throw new TypeError("Invalid gesture outcome");
     const subId = read.u32();
+    if (outcome === 2) {
+      const wait = {
+        subId,
+        number: read.u32(),
+        id: read.identifier(),
+        repeats: read.bool(),
+        earlier: read.list(() => read.identifier()),
+      };
+      return { ...publications(render, read.rest()), wait };
+    }
     const event = decodeClientMessage(read.blob());
     if (event.kind !== "event") throw new TypeError("Expected core event");
     const independentOf = read.list(() => read.identifier());

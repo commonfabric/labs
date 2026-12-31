@@ -472,11 +472,7 @@ pub(crate) fn take_called(
     let called = client::TabValues {
         fields,
         called: std::mem::take(&mut values.called),
-        // Only a call asks which fields a verb wrote.
-        given: std::mem::take(&mut values.given)
-            .into_iter()
-            .filter(|_| calls)
-            .collect(),
+        given: std::mem::take(&mut values.given),
         ..Default::default()
     };
     (calls || called == client::TabValues::default()).then_some(called)
@@ -1181,18 +1177,29 @@ mod visibility_tests {
     #[test]
     fn a_returned_session_value_names_its_rows_and_hides_no_other_row() {
         let (chosen, stored) = ([5; 32], [6; 32]);
-        // The result of a called instance names it before the plan.
-        for (tag, names) in [(4, &[[3; 32]][..]), (6, &[[2; 32], [3; 32]])] {
+        for tag in [4, 6] {
             // One value without a label or a reference table, for one event.
             let mut result = 1u32.to_le_bytes().to_vec();
             result.push(8);
-            result.extend(names.concat());
+            result.extend([3; 32]);
             for word in [1u32, 2, 4] {
                 result.extend(word.to_le_bytes());
             }
             result.extend([0, 1, 6]);
             result.extend(chosen);
             result.extend([0; 8]);
+            if tag == 6 {
+                // The result of a called instance names it, and the fields that
+                // its verbs wrote.
+                let mut called = vec![2; 32];
+                called.push(4);
+                called.extend((result.len() as u32).to_le_bytes());
+                called.extend(result);
+                for word in [1u32, 2, 4] {
+                    called.extend(word.to_le_bytes());
+                }
+                result = called;
+            }
             // A stored row without fields follows in the same delta.
             let mut delta = 2u32.to_le_bytes().to_vec();
             delta.push(tag);

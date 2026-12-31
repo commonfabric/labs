@@ -1920,8 +1920,20 @@ impl Source for Windows<'_, '_, '_> {
                 None,
             )
             .ok()?;
-        read.host
-            .compose_inputs(
+        // No browser holds the session fields of an instance drawn here. One can
+        // name the instance that an input leads to. This projection never goes
+        // back to the cache, which other sessions read.
+        let projection = &mut *guard;
+        let shown = read.host.show_fields(
+            read.actor.id,
+            &verified,
+            &policy,
+            None,
+            &mut projection.world,
+            &mut projection.dictionary,
+        );
+        let composed = shown.and_then(|()| {
+            read.host.compose_inputs(
                 &mut guard,
                 read.actor,
                 read.session,
@@ -1933,26 +1945,18 @@ impl Source for Windows<'_, '_, '_> {
                 None,
                 &trail.restart(*id.as_bytes()),
             )
-            .ok()?;
-        read.roots
-            .check_local(read.actor, read.labels, guard.classes.keys().copied())
-            .ok()?;
+        });
+        let checked = composed.and_then(|_| {
+            let classes = guard.classes.keys().copied();
+            read.roots.check_local(read.actor, read.labels, classes)
+        });
+        let expiry = guard.next_expiry(policy.time);
+        let (mut world, mut labels) = guard.into_parts();
+        checked.ok()?;
         self.demand
             .expiry
             .include(ProviderExpiry::plan(&verified, policy.time));
-        self.demand.expiry.include(guard.next_expiry(policy.time));
-        let (mut world, mut labels) = guard.into_parts();
-        // No browser holds the session fields of an instance drawn here.
-        read.host
-            .show_fields(
-                read.actor.id,
-                &verified,
-                &policy,
-                None,
-                &mut world,
-                &mut labels,
-            )
-            .ok()?;
+        self.demand.expiry.include(expiry);
         let (session, display) = policy.session(read.session, 0, &labels).ok()?;
         let homes = read.roots.attach(read.actor, &verified, &mut world);
         homes.track(

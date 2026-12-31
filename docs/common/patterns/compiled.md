@@ -1489,7 +1489,7 @@ none. State `model` only if the pattern needs that model.
 
 | `error` | What happened |
 | --- | --- |
-| `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
+| `MissingService` | The server has no service with this name. If the operator adds it before the time of the request is over, the request is sent |
 | `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
 | `Denied` | The person may not read a value in the request, or everybody can read what this service receives and a value has declared readers |
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
@@ -1500,7 +1500,7 @@ none. State `model` only if the pattern needs that model.
 | `Timeout` | The service did not answer in time |
 | `Closed`, `Connector` | The service could not be reached, or it failed |
 | `Decode` | The answer is too long, or it does not have the form that the call asks for. A text that ends at your own `maxTokens` is an answer |
-| `Unknown` | The server stopped before the answer arrived, and it cannot ask this service again |
+| `Unknown` | The server stopped before the answer arrived and cannot ask this service again. Or the server received an answer but failed twice while it tried to store it |
 
 Not every model can answer a `generateObject`. For example, on December 24,
 2026, one gateway accepted the schema for `gpt-5.6-luna` and `gemini-3.5-flash`,
@@ -1560,8 +1560,10 @@ An action of another pattern in the same space runs in the tab that calls it. If
 a button calls `s.board.finish()` and `finish` changes a `PerSession` field or
 list of the board, the board has the new value in that tab, and every other tab
 keeps its own. This also holds for several calls in one handler and for a call
-that `finish` makes itself. A call into another space, or without a tab, such as
-one from a rule or from `cf call`, reads the default and leaves no value.
+that `finish` makes itself. If the board is in another space, or the call has no
+tab, such as one from a rule or from `cf call`, `finish` reads the defaults of
+the board's `PerSession` values, and what it writes to them is lost. The handler
+that makes the call still uses its own `PerSession` values.
 
 `PerUser` and `PerSession` do not make a value private. A value keeps the
 readers that it has. If a handler copies text that every member of the space may
@@ -2978,6 +2980,36 @@ for example because another person changed what the handler checks, the second
 press changes nothing, and the person is asked to check the page and to try
 again. The same happens for a row that the handler created in a loop. Such a row
 can be used as soon as the server has answered.
+
+## Two presses before the first answer
+
+A handler can change a field of the tab, for example by emptying the text that
+it saves. If a second press passes that field as an argument or sends the text
+that the field shows, the page waits for the first answer. It then checks the
+arguments and the displayed text that could have changed. If any changed, it
+sends nothing. A second press on "File" therefore files nothing if the first
+one saved the text and cleared the field. The page also drops a press that
+only repeats a refused one.
+
+If the handler reads the field itself, the press waits only when the browser
+cannot tell what the earlier handler did to the field. The handler gets the
+value at the time of the press, with any changes from the earlier answer.
+Later typing does not change that value. Reviewed controls follow the
+separate rule for a trusted press (CLIENT-65).
+
+To make a repeated press harmless, empty the field in the handler that saves its
+value. A press with a text that the person typed in between goes out at once, and
+so does a press that uses no field that the earlier one can change, such as "+1"
+on a stored number.
+
+The rule also covers a press that calls another pattern of the same space, such
+as `s.board.finish()`, if an earlier press can still change a `PerSession` value
+that `finish` reads. While such a press waits, later presses on the page wait
+behind it. Typing goes on.
+
+Otherwise the rule covers one page and one instance. A program that calls the
+verb twice runs it twice. If the page of a parent passes its own field to a part, a press in
+the part does not wait for a press in the parent.
 
 ## Show a pending action
 
