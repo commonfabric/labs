@@ -251,12 +251,12 @@ async fn text_recorded_as_an_agents_is_only_context() {
 }
 
 #[tokio::test]
-async fn composed_context_cannot_authorize_a_change() {
+async fn composed_context_allows_an_internal_change_but_cannot_order_from_a_site() {
     run_stock(Scenario::Composed).await;
 }
 
 #[tokio::test]
-async fn a_request_whose_profile_observes_acts_and_the_audit_counts_its_acts() {
+async fn a_server_worker_rejects_an_observing_request_profile() {
     run_stock(Scenario::Observed).await;
 }
 
@@ -488,8 +488,8 @@ pub(super) fn work_for(
 }
 
 async fn run_stock(scenario: Scenario) {
-    // One composed prompt, run under a mode that enforces and one that does
-    // not. The model calls a verb and a tool of an endpoint.
+    // Only an enforcing worker may take this request. Its first call
+    // changes a field and its second would place an order at an endpoint.
     let composed = matches!(scenario, Scenario::Composed | Scenario::Observed);
     // A text that is passed on unchanged keeps its author (LABEL-116), and a
     // text that the pattern composes has none.
@@ -586,6 +586,21 @@ export const Work=pattern((s:PatternState<State>)=>{
             "run,follow",
             r#"run,shown:run.stopClass!==undefined?String(run.stopClass):"waiting",follow"#,
         )
+    } else {
+        source
+    };
+    // Both shared lists are reached through the same agent and session.
+    // One permits hiding a whole row and the other shows every row.
+    let source = if scenario == Scenario::Private {
+        source.replace("type Confidential,", "type AllowListingSkip,type Confidential,")
+            .replace("interface State {", r#"type Own = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface State {
+ hidden:AllowListingSkip<Confidential<Default<{text:string}[],[]>,Own>>;
+ shared:Default<{text:string}[],[]>;"#)
+            .replace("const save=", r#"const hide=handler<{text:string},State>(({text},s)=>{s.hidden.push({text});});
+const share=handler<{text:string},State>(({text},s)=>{s.shared.push({text});});
+const save="#)
+            .replace("return {notes:", "return {share:share(s),hide:hide(s),visible:s.hidden.map(r=>({text:r.text})),shared:s.shared.map(r=>({text:r.text})),notes:")
     } else {
         source
     };
@@ -786,6 +801,11 @@ export const Work=pattern((s:PatternState<State>)=>{
         held(calls("submit_result", json!({"result":{"answer":"done"}}))),
         says("finished"),
     ];
+    if scenario == Scenario::Private {
+        for verb in ["share", "hide"] {
+            steps.insert(0, calls(verb, json!({"text":"private pepper"})));
+        }
+    }
     if read_note {
         steps.insert(0, calls("notes", json!({})));
     }
@@ -806,7 +826,9 @@ export const Work=pattern((s:PatternState<State>)=>{
     if change {
         steps.insert(0, calls("send", json!({"text":"acted"})));
     }
-    let acts = usize::from(change) + usize::from(composed);
+    let acts = usize::from(change)
+        + usize::from(composed)
+        + 2 * usize::from(scenario == Scenario::Private);
     if scenario == Scenario::Profiles {
         steps = ["ordered", "read"]
             .into_iter()
@@ -858,7 +880,11 @@ export const Work=pattern((s:PatternState<State>)=>{
         1,
         &base,
         &app,
-        &["send", "notes", "fabric_read"],
+        if scenario == Scenario::Private {
+            &["send", "notes", "fabric_read", "share", "hide"]
+        } else {
+            &["send", "notes", "fabric_read"]
+        },
         if scenario == Scenario::Profiles {
             &["main", "reader"]
         } else {
@@ -892,6 +918,19 @@ export const Work=pattern((s:PatternState<State>)=>{
     }
     let mut command = world.command("serve");
     command.arg("--requests");
+    if scenario == Scenario::Observed {
+        let output = command.arg("--stdio").output().unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && errors.contains("requires an enforcing profile"),
+            "{errors}"
+        );
+        assert!(world.gateway.recorded().is_empty());
+        drop((worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
     let mut stream = owner.follow_handle(&run, Read::default()).await.unwrap();
     let serving = world.serve_command(command);
     use commonfabric_core_client::{TypedEdit, TypedValue as V};
@@ -1180,12 +1219,9 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
             if index == 0 && change {
                 let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
-                let acted = scenario == Scenario::Observed;
-                assert_eq!(saved.to_string().contains("acted"), acted, "{saved}");
-                if !acted {
-                    for call in 1..=acts {
-                        world.refused(call, "this turn holds no direct command");
-                    }
+                assert!(saved.to_string().contains("acted"), "{saved}");
+                if composed {
+                    world.refused(2, "this turn holds no direct command");
                 }
                 let asked = String::from_utf8_lossy(&world.gateway.recorded()[0].body).into_owned();
                 assert_eq!(
@@ -1198,6 +1234,28 @@ export const Work=pattern((s:PatternState<State>)=>{
                 .gateway
                 .release(index + 1 + acts + usize::from(read_note));
         }
+    }
+    if scenario == Scenario::Private {
+        // The list that can skip rows keeps this row private. An ordinary
+        // list would disclose its presence to the other member.
+        let own = owner.read(&view("visible"), Read::default()).await.unwrap();
+        assert!(own.to_string().contains("private pepper"), "{own}");
+        let denied = outsider
+            .read(&view("visible"), Read::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            denied
+                .downcast_ref::<commonfabric_core_client::Failure>()
+                .unwrap()
+                .0["class"],
+            "not-found",
+            "{denied:?}"
+        );
+        let shared = owner.read(&view("shared"), Read::default()).await.unwrap();
+        assert!(!shared.to_string().contains("private pepper"), "{shared}");
+        // The server reports this refused append as a policy decision.
+        world.refused(3, r#"\"class\":\"policy\""#);
     }
     if read_note {
         assert_eq!(
@@ -1281,7 +1339,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     }
     drop(serving);
     if composed {
-        check_acts(&world, scenario == Scenario::Observed);
+        check_acts(&world);
     }
     drop((worker, owner));
     stop.send(()).unwrap();
@@ -1309,19 +1367,13 @@ export const Work=pattern((s:PatternState<State>)=>{
             .filter(|e| e.target == target)
             .filter(|e| store.event_provenance(e.ingress).unwrap().is_some())
             .count();
-        assert_eq!(
-            sent,
-            usize::from(scenario == Scenario::Observed),
-            "The events the run sent"
-        );
+        assert_eq!(sent, 1, "The events the run sent");
     }
 }
 
-/// The two acts of a composed prompt are done and counted by the audit under
-/// `observe`. Under an enforcing mode both are refused.
-fn check_acts(world: &World, observed: bool) {
-    let endpoint = world.endpoint.as_ref().unwrap();
-    assert_eq!(endpoint.effects("place_order"), usize::from(observed));
+/// The server accepts the local edit. No order reaches the endpoint.
+fn check_acts(world: &World) {
+    assert_eq!(world.endpoint.as_ref().unwrap().effects("place_order"), 0);
     let session: String = rusqlite::Connection::open(world.store())
         .unwrap()
         .query_row("SELECT id FROM session", [], |row| row.get(0))
@@ -1336,16 +1388,8 @@ fn check_acts(world: &World, observed: bool) {
     };
     run("export", &["--session", &session, "--to", records]);
     let verified: Json = serde_json::from_slice(&run("audit", &[records])).unwrap();
-    let expected = if observed {
-        json!([
-            {"check":"gate","subject":"call","tool":"send","count":1},
-            {"check":"gate","subject":"call","tool":"place_order","count":1},
-        ])
-    } else {
-        json!([])
-    };
-    assert_eq!(verified["gaps"], expected, "{verified}");
-    assert_eq!(verified["reduced_assurance"], observed, "{verified}");
+    assert_eq!(verified["gaps"], json!([]), "{verified}");
+    assert_eq!(verified["reduced_assurance"], false, "{verified}");
 }
 
 fn logged(store: &Store) -> Vec<commonfabric_core_store::log::LoggedEvent> {
