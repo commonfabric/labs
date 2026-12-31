@@ -839,7 +839,7 @@ pub(crate) fn build(
                 && target
                     .rules
                     .keys()
-                    .any(|&rule| target.reply(rule).is_some())
+                    .any(|&rule| target.response_field(rule).is_some())
             {
                 return Err(graph.error(
                     file,

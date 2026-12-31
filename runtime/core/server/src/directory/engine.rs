@@ -1336,6 +1336,7 @@ pub(super) fn invocation(
     (directory_only
         || admits_reader
         || directory_mounted
+        || live.embedding_keys_enabled(&installed.plan)
         || references
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()

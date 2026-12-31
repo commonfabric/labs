@@ -380,7 +380,7 @@ impl Demand {
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
         if self.join_responses {
             for (&id, rule) in &plan.rules {
-                if plan.reply(id).is_some() {
+                if plan.response_field(id).is_some() {
                     relations.insert(RelationId(id.0));
                     relations.extend(collections(
                         plan,

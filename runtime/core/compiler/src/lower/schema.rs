@@ -1682,7 +1682,17 @@ impl Lower<'_, '_> {
                 self.plan.types[id.0 as usize] = definition;
                 id
             } else {
-                self.ty(definition)
+                let id = self.ty(definition);
+                // A stored row parameter names a relation, including in a
+                // search key. Keep anonymous lists with equal fields distinct
+                // just as the slots reserved for named rows above do.
+                if self.plan.relations.values().any(|r| r.row_type == id) {
+                    let distinct = TypeId(self.plan.types.len() as u32);
+                    self.plan.types.push(self.plan.types[id.0 as usize].clone());
+                    distinct
+                } else {
+                    id
+                }
             };
             let allow_skip = row
                 .collection
