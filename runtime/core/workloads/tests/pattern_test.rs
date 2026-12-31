@@ -1484,6 +1484,34 @@ fn list_test(source: &str, tests: &str) -> commonfabric_core_workloads::pattern_
 }
 
 #[test]
+fn a_pressed_button_composes_its_arguments_from_displayed_text() {
+    let source = r#"import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+type State={name:string, saved:string};
+const save=handler<{first:string,last:string},State>((e,s)=>{s.saved+=e.first+e.last;});
+export const Page=pattern((s:PatternState<State>)=>({
+    saved:s.saved,
+    [UI]:<div>
+        <button onClick={()=>save(s)({first:"["+s.name,last:s.name+"]"})}>Save</button>
+        <span>{s.name}</span>
+    </div>
+}));"#;
+    let test = r#"import {button,test} from "@commonfabric/pattern-language/test";
+import {Page} from "./main.tsx";
+export const capture=test("keeps both sides of a join",t=>{
+    const ada=t.owner("Ada");
+    const page=Page({name:"Room", saved:""});
+    return [
+        ada.presses(button("Save",page)),
+        ada.sees(page.saved,"[RoomRoom]"),
+        ada.presses(button("Save",page), {at:[0.25,0.75]}),
+        ada.sees(page.saved,"[RoomRoom][RoomRoom]"),
+    ];
+});"#;
+    let report = list_test(source, test);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_nested_export_preserves_the_selected_row_handle() {
     let main = r#"import {type Default, handler, pattern, type PatternState, type PerSpace} from "@commonfabric/pattern-language";
 interface Item { title:string }

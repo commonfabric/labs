@@ -3726,6 +3726,27 @@ fn svg_follows_data() {
 }
 
 #[test]
+fn only_pending_controls_and_outputs_take_a_display_scope() {
+    let view = |content: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type PatternState}} from '@commonfabric/pattern-language';
+        export const App=pattern((s:PatternState<{{n:number}}>)=>({{[UI]:<div>{content}</div>}}));"#,
+        ))
+    };
+    for tag in ["button", "cf-textarea", "span"] {
+        accepted(&view(&format!(r#"<{tag} data-pending-scope="item"/>"#)));
+    }
+    let error = refused(&view(r#"<div data-pending-scope="item"/>"#), "Type error");
+    assert!(
+        error
+            .message
+            .contains("invalid attribute data-pending-scope")
+    );
+    let error = refused(&view("<span data-pending-scope={s.n}/>"), "Type error");
+    assert!(error.message.contains("is not assignable"));
+}
+
+#[test]
 fn native_elements_take_language_and_accessibility_attributes() {
     let view = |content: &str| {
         request(&format!(
@@ -8977,6 +8998,77 @@ fn t_lang_25_and_t_client_25_principal_labels_and_controls() {
         };
         assert!(ds[0].message.contains("cf-principal"), "{ds:?}");
     }
+}
+
+#[test]
+fn a_fixed_caveat_prevents_a_flow_to_an_uncaveated_field_at_compile_time() {
+    let source = SECRET.replace("atom/User';subject:'alice'", "atom/Caveat';kind:'prompt-injection-risk-unscreened';source:'cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a'");
+    refused(&request(&source), "D18");
+}
+
+#[test]
+fn a_connector_and_a_standing_share_declare_the_same_caveat() {
+    use commonfabric_core_ir::plan::atom_kind;
+    let source = r#"
+    import {pattern, handler, type PatternState, type PerSpace, type PerUser,
+        type CurrentPrincipal, type Confidential, type WriteAuthorizedBy,
+        type AuthoredForCurrentUser, type Default} from '@commonfabric/pattern-language';
+    type Risk = {type:"https://commonfabric.org/cfc/atom/Caveat";kind:"prompt-injection-risk-unscreened";source:"cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"};
+    type Owner = {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal};
+    type Text = Default<string, "">;
+    type State = {
+        mail: PerUser<Confidential<Text, readonly [Owner, Risk]>>;
+        sheet: PerSpace<Confidential<AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof publish>>, readonly [Risk]>>;
+    };
+    const publish = handler<{text:string},State>(({text},s)=>{s.sheet=text;});
+    export const App = pattern((s:PatternState<State>)=>({
+        publish:publish(s), mail:s.mail, summary:"Subject: " + s.sheet
+    }));
+    "#;
+    let (compiled, plan) = accepted(&request(source));
+    let canonical = source.replace(
+        "prompt-injection-risk-unscreened",
+        commonfabric_core_kernel::PROMPT_RISK,
+    );
+    let mut with_uri = request(&canonical);
+    with_uri.lock = Some(compiled.updated_lock.clone());
+    with_uri.lock_mode = LockMode::Check;
+    assert_eq!(accepted(&with_uri).0.plan_hash, compiled.plan_hash);
+    let other = source.replace("cfrow1:2a", "cfrow1:2b");
+    assert_ne!(accepted(&request(&other)).0.plan_hash, compiled.plan_hash);
+    let mut owner = false;
+    let mut delegated = false;
+    for policy in plan.policies.values() {
+        let clauses = &policy.confidentiality.clauses;
+        if clauses.iter().any(|c| {
+            c.alternatives
+                .iter()
+                .any(|a| a.caveat() == Some((commonfabric_core_kernel::PROMPT_RISK, [42; 32])))
+        }) {
+            owner |= clauses
+                .iter()
+                .any(|c| c.alternatives.iter().any(|a| a.kind == atom_kind::USER));
+            delegated |= policy
+                .authorship
+                .as_ref()
+                .is_some_and(|a| a.kind == atom_kind::AUTHORED_FOR);
+        }
+    }
+    assert!(owner && delegated);
+    let mixed = source
+        .replace(
+            "type CurrentPrincipal,",
+            "type AnyOf, type CurrentPrincipal,",
+        )
+        .replace(
+            "readonly [Owner, Risk]",
+            "readonly [AnyOf<readonly [Owner, Risk]>]",
+        );
+    refused(&request(&mixed), "PLAN-50");
+    refused(
+        &request(&source.replace("prompt-injection-risk-unscreened", "")),
+        "PLAN-50",
+    );
 }
 
 #[test]

@@ -11,6 +11,7 @@ import type {
   PerSpace,
   PerUser,
   Principal,
+  RepresentsCurrentUser,
   UserRole,
   Wish,
 } from "@commonfabric/pattern-language";
@@ -44,11 +45,6 @@ export type WorkersOrMe = readonly [
   AnyOf<readonly [UserRole<"bakers">, UserRole<"repairers">, Me]>,
 ];
 
-// An `author` below is always the sender of the event that wrote the row, and no
-// event can name another one. The rows of the invented example have none. The
-// type `RepresentsCurrentUser` says the same, but the server refuses to store it
-// in a field that may be left out.
-
 /** What every pin in the picture of the room holds. A record type, because a
  * helper cannot take the rows of two collections as one row type. */
 export type Pin = {
@@ -60,7 +56,7 @@ export type Pin = {
   /** The name in the author's profile when they wrote it. */
   by: string;
   /** Who wrote it. Nobody signed in wrote the pins of the invented example. */
-  author?: Principal;
+  author?: RepresentsCurrentUser<Principal>;
   at: number;
   /** How often someone checked it and found it true. */
   confirmations: number;
@@ -88,7 +84,7 @@ export type Note = {
   /** The name in this person's profile at that time. */
   who: string;
   /** Who did it, or nobody for a line of the invented example. */
-  author?: Principal;
+  author?: RepresentsCurrentUser<Principal>;
   /** For example "is not sure". */
   did: string;
   words: string;
@@ -127,7 +123,7 @@ export interface Handover {
   /** The name in the author's profile at that time. */
   by: string;
   /** Who wrote it, or nobody for a line of the invented example. */
-  author?: Principal;
+  author?: RepresentsCurrentUser<Principal>;
   at: number;
 }
 

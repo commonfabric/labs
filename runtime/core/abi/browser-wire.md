@@ -370,6 +370,16 @@ transport carries unchanged.
   pending, 1 syncing, 2 refused, 3 error, 4 obsolete). After each state come the
   list of labels and the list of row references. A field with a reason has
   exactly one label, which is the label of the reason.
+- With `compact-views`, view edit tag 6 carries an ordinary update (tag 2)
+  without the row identifier. The immediately preceding edit in the same window
+  must be a placement (tag 1) of that row. A field with one label and no
+  references can use presence 2, the same state and value as presence 1, and the
+  single label index with its definition on first use. Presence 3 (text) and 4
+  (wrapped text) carry a UTF-8 blob and the same single label. All three omit
+  the two list counts. Each text is encoded independently and the limit still
+  counts UTF-16 code units. Unpaired surrogates travel as UTF-16. These forms
+  apply to checked view edits, including mounted windows. Stored rows and the
+  edits of a tab use their own encodings.
 - A frame delta is a list of row edits. Tag 0 carries a row. Tag 1 carries a u32
   relation and a row identity to remove. Tag 2 carries a support row. A tag 0
   update preserves an existing row's support status. Tag 3 carries the edits of

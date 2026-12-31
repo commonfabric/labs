@@ -1007,6 +1007,8 @@ impl<'a> Evaluator<'a> {
                     Refusal::Refused
                 });
             }
+            // An omitted optional input denotes absence and supplies no evidence (§8.10.3.1).
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
             if def.default.is_none() && self.world.left_out.contains_key(&id) {
                 return Ok(Datum::new(Value::Undefined, labels.public()));
             }

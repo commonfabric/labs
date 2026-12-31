@@ -25,6 +25,7 @@ pub mod atom_kind {
     pub const REVIEWED_HANDLER: u32 = 12;
     /// A principal wrote it, or a delegate did for them.
     pub const AUTHORED_FOR: u32 = 13;
+    pub const CAVEAT: u32 = 14;
     pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
 }
 
@@ -136,6 +137,21 @@ impl PolicyDef {
 }
 
 impl PolicyAtom {
+    /// The concept URI and the reference of its source entry.
+    pub fn caveat(&self) -> Option<(&str, [u8; 32])> {
+        if self.kind != atom_kind::CAVEAT || !self.guards.is_empty() || !self.evidence.is_empty() {
+            return None;
+        }
+        let [
+            AtomParameter::Text { value },
+            AtomParameter::Digest { bytes },
+        ] = self.parameters.as_slice()
+        else {
+            return None;
+        };
+        Some((std::str::from_utf8(value.index_key()).ok()?, *bytes))
+    }
+
     /// Whether evidence that meets this requirement also meets `required`.
     /// Requiring that a principal wrote a value is
     /// stricter than also accepting what a delegate wrote for them.

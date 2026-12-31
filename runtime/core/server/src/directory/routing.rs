@@ -7294,8 +7294,14 @@ impl Live {
                 });
                 subscriber.refresh_presence(self.core.space_id(), &peer);
                 batch.replies.extend(outcome.into_iter().flatten());
-                if super::application::combine_deliveries(&mut batch, delivery, rows, &mut policies)
-                    .is_none()
+                if super::application::combine_deliveries(
+                    peer.verified.views,
+                    &mut batch,
+                    delivery,
+                    rows,
+                    &mut policies,
+                )
+                .is_none()
                 {
                     peer.closed.cancel();
                     return false;
@@ -13043,6 +13049,56 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             ServerMessage::decode(&output.try_recv()?.0)?,
             ServerMessage::First(_)
         ));
+        Ok(())
+    }
+
+    /// The lock names the column of a session field that a part keeps. A lock
+    /// that cannot be read is an error, unlike a plan without one.
+    #[test]
+    fn an_unreadable_lock_of_parts_differs_from_none() -> HostResult<()> {
+        use super::super::application::bindings::part_sessions;
+        let source = r#"
+import {pattern, handler, UI, type PatternState, type Default, type PerSession} from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+const Form = pattern((s: PatternState<{own: PerSession<Default<string, "Kept">>}>)=>({[UI]: <i>{s.own}</i>}));
+export default pattern((s: PatternState<State>)=>({save:save(s), [UI]: <main>{s.title}<Form/></main>}));
+"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, owner, _output) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(root.path(), policy)?;
+        let (id, _) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, _, _, hash) = install_setter(live, &owner, source)?;
+        let parts_with_columns = || {
+            let installed = live.instance_plan(&owner, instance, None).unwrap();
+            let store = live.core.store();
+            let assets = live.application.assets(store, installed.hash)?;
+            let sessions = part_sessions(&installed, &assets, store)?;
+            let parts = sessions.values().filter(|fields| !fields.is_empty());
+            HostResult::Ok(parts.count())
+        };
+        assert_eq!(parts_with_columns()?, 1);
+
+        let path = super::super::sharded_path(&root.path().join("data"), id);
+        let db = rusqlite::Connection::open(path.join("space.sqlite"))?;
+        let change = |set: &str| {
+            let sql = format!("UPDATE plans SET {set} WHERE hash = ?");
+            db.execute(&sql, [hash])
+        };
+        assert_eq!(change("bundle_hash = zeroblob(32)")?, 1);
+        let error = parts_with_columns().unwrap_err().to_string();
+        assert_eq!(error, "Missing or corrupt source blob");
+        assert_eq!(change("has_files = 0")?, 1);
+        assert_eq!(parts_with_columns()?, 0);
         Ok(())
     }
 
