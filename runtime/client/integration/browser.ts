@@ -81,25 +81,22 @@ export async function bindFixture(
 /**
  * Requires one attribution in `scope`: the byline that the label gives, and
  * the nickname that the author chose. The author sees "You". Anyone else sees
- * a name for the author's principal.
+ * the author's principal.
  */
 export async function checkAuthor(
   scope: Locator,
   label: string,
   nickname: string,
-  own: boolean,
+  author: { identity: string },
+  viewer: { identity: string },
 ) {
   const byline = scope.getByRole("note", { name: label, exact: true });
   // The component draws the name in its shadow root.
   const drawn = byline.locator("bdi").filter({ hasText: /\S/ });
   await drawn.waitFor();
-  const name = await drawn.innerText();
-  if (own) expect(name).toBe("You");
-  else {
-    expect(["You", "Your agent", "Unknown author", "Multiple authors"])
-      .not.toContain(name);
-    expect(name).not.toBe(nickname);
-  }
+  expect(await drawn.innerText()).toBe(
+    viewer.identity === author.identity ? "You" : author.identity,
+  );
   await scope.getByText("Nickname: " + nickname, { exact: true }).first()
     .waitFor();
 }

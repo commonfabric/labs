@@ -356,7 +356,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
         const article = page.locator("article");
         await article.getByText("Which seeds should we bring?", exact)
           .waitFor();
-        await checkAuthor(article, "Filed by", "Alice", viewer === alice);
+        await checkAuthor(article, "Filed by", "Alice", alice, viewer);
       };
       for (const viewer of viewers) await read(viewer);
       await bob.input("Display name").fill("Bob");
@@ -365,7 +365,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       const reply = async (viewer: Viewer) => {
         const comments = viewer.page.locator("article ol li");
         await comments.getByText("I can bring basil.", exact).waitFor();
-        await checkAuthor(comments, "Comment posted by", "Bob", viewer === bob);
+        await checkAuthor(comments, "Comment posted by", "Bob", bob, viewer);
       };
       for (const viewer of viewers) await reply(viewer);
       await alice.reload();
@@ -446,7 +446,8 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           }).first(),
           `${what} retracted by`,
           "Alice",
-          false,
+          alice,
+          bob,
         );
       await retracted("Link");
       await alice.click("Retract comment");

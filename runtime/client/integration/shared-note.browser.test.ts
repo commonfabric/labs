@@ -429,7 +429,8 @@ describe("shared-note", { ignore: unitOnly }, () => {
           thread,
           "Comment posted by",
           "Alice",
-          viewer === alice,
+          alice,
+          viewer,
         );
         expect(await viewer.button("Delete").count()).toBe(
           viewer === alice ? 1 : 0,
@@ -449,7 +450,7 @@ describe("shared-note", { ignore: unitOnly }, () => {
       async function checkReply(viewer: Viewer) {
         const thread = viewer.page.locator("article");
         await thread.getByText(reply, exact).waitFor();
-        await checkAuthor(thread, "Reply posted by", "Bob", viewer === bob);
+        await checkAuthor(thread, "Reply posted by", "Bob", bob, viewer);
       }
 
       for (const viewer of viewers) await checkReply(viewer);
