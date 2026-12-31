@@ -609,8 +609,9 @@ comparisons, because their times vary too much between runs.
 `deno task bench-topics-guard --web-page` runs it locally. Both comparisons have the
 same baseline commit and limits file.
 
-One version takes about 37 minutes, because each run also times the test page. The
-workflow therefore gives the search 120 minutes, enough for three versions, so that
+One version takes about 37 minutes, because `bench-row-demos --shell` times the web
+page after the test page, whose values this comparison leaves out. The workflow
+therefore gives the search 120 minutes, enough for three versions, so that
 the two that confirm a commit still fit into the workflow's time limit. A slowdown
 of both pages is searched for in the other workflow, which has time for more
 versions.

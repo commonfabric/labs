@@ -30,7 +30,8 @@ const usage =
 Compares this checkout with the commit in topics-timing-baseline.json. Each
 version is built and run once untimed, then runs twice, in mirrored order. Its
 lowest time and its lowest byte count are compared.
---web-page compares the page of the web shell in place of the test page.
+--web-page compares the page of the web shell in place of the test page, which
+the benchmark still runs first.
 --limit is the slowdown, in percent, that fails the run. --bytes-limit is the
 growth in socket bytes that does, for every action. With --report-only either
 one is printed and the run passes.
