@@ -703,11 +703,13 @@ impl Machine<'_, '_, '_> {
             } => {
                 if *op == LibraryOpId::UNAVAILABLE
                     && let [value] = arguments.as_slice()
-                    && let Value::Reason(reason) = *self.datum(frame.slot(*value)?)?.value
+                    && let slot = frame.slot(*value)?
+                    && let Value::Reason(reason) = *self.peek(slot)?.value
                 {
                     if self.environment.partial {
                         return Err(Failure::unavailable(reason));
                     }
+                    self.datum(slot)?;
                     self.branch_on()?;
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));

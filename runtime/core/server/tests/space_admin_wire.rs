@@ -7391,6 +7391,8 @@ mod given_records;
 mod instance_bindings;
 #[path = "support/interface_changes.rs"]
 mod interface_changes;
+#[path = "support/left_out_inputs.rs"]
+mod left_out_inputs;
 #[path = "support/linked_notes.rs"]
 mod linked_notes;
 #[path = "support/list_orders.rs"]

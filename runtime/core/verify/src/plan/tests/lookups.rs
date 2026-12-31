@@ -211,7 +211,14 @@ fn a_compound_key_preserves_predicate_order_and_checks_the_visibility_of_extra_c
     project(&mut plan, absent, vec![], true);
     let read = row_lookup(&plan, QUERY).unwrap();
     assert!(declared_lookup(&plan, QUERY).is_none());
-    assert_eq!(read.declares_read(&plan, QUERY), Some(false));
+    for (scope, expected) in [
+        (Scope::PerSession, None),
+        (Scope::PerUser, Some(false)),
+        (Scope::PerSpace, Some(false)),
+    ] {
+        plan.relations.get_mut(&RELATION).unwrap().scope = scope;
+        assert_eq!(read.declares_read(&plan, QUERY), expected);
+    }
     assert_eq!(read.filter.unconditional, 3);
     assert_eq!(read.filter.tests[1].value, Operand::Flag(false));
     assert_eq!(read.filter.tests[2].value, Operand::Absent);

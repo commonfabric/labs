@@ -813,6 +813,7 @@ impl Windows {
                     ChildKey::Application {
                         instance: root.instance.clone(),
                         site: site.site,
+                        named: matches!(site.target, SubPlanTarget::Plan { .. }),
                         owner: matches!(site.mode, SubPlanMode::PerRow { .. }).then_some(m.row),
                         target: SubPlanTarget::Plan { hash: m.plan },
                     }

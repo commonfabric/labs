@@ -823,7 +823,7 @@ impl Read<'_, '_> {
             }
         ) || !e.world.references.is_empty()
             || read.grouped.is_some()
-            || def.scope != Scope::PerSpace
+            || !mount.supports(def.scope)
             || plan.queries[&id].row_set_mode != RowSetMode::Strict
             || plan.interface.listing_reads.contains_key(&id)
             || source.relation().lineage != plan.header.lineage
@@ -2691,8 +2691,8 @@ impl Read<'_, '_> {
         let ParameterSource::Input { input } = declaration.source else {
             return Ok(None);
         };
-        // The default is the part's own choice for a value that nobody passed. It
-        // needs no evidence, and its label gives none (§8.10.3.1).
+        // An input the page leaves out reads as the part's own default or
+        // as absent. Neither needs evidence or gives any (§8.10.3.1).
         // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
         if self.evaluator.world.left_out.contains_key(&input) {
             return Ok(None);
