@@ -209,7 +209,16 @@ impl IntegrityAtom {
     /// Whether the claim names who wrote exactly this value. Such a claim
     /// belongs to one value: a computed or replaced value does not inherit it.
     pub fn is_authorship(&self) -> bool {
-        matches!(self, Self::AuthoredBy { .. } | Self::AuthoredFor { .. })
+        self.author().is_some()
+    }
+
+    /// The person who wrote the value or for whom a delegate wrote it.
+    pub fn author(&self) -> Option<&str> {
+        match self {
+            Self::AuthoredBy { sender, .. } => Some(sender),
+            Self::AuthoredFor { principal, .. } => Some(principal),
+            _ => None,
+        }
     }
 
     /// Whether the claim says who wrote or entered a text. An operation that
@@ -569,6 +578,43 @@ mod tests {
         // A value computed from the text is not what the delegate wrote.
         let evidence = [written_for("alice")];
         assert!(join_integrity(&evidence, &evidence).is_empty());
+    }
+
+    #[test]
+    fn a_stored_label_can_drop_authorship_but_cannot_change_the_writer() {
+        let direct = IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: None,
+        };
+        let delegated = IntegrityAtom::AuthoredFor {
+            principal: "alice".into(),
+            delegate: "agent".into(),
+        };
+        let policy = IntegrityAtom::PolicyCertified {
+            policy_id: "approved".into(),
+            enforcer: None,
+        };
+        assert_eq!(policy.author(), None);
+        assert!(!policy.is_of_one_value());
+        for claim in [&direct, &delegated] {
+            assert_eq!(claim.author(), Some("alice"));
+            assert!(claim.is_of_one_value());
+        }
+        let original = Label {
+            integrity: vec![delegated, policy.clone()],
+            ..Default::default()
+        };
+        let remaining = Label {
+            integrity: vec![policy],
+            ..Default::default()
+        };
+        let changed = Label {
+            integrity: vec![direct],
+            ..Default::default()
+        };
+        assert!(decisions::can_update_store_label(&original, &remaining));
+        assert!(!decisions::can_update_store_label(&original, &changed));
+        assert!(!decisions::can_update_store_label(&remaining, &original));
     }
 
     #[test]
