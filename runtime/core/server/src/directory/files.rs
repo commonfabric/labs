@@ -396,6 +396,16 @@ impl Shared {
         Some(Err(()))
     }
 
+    /// Opens a page or one of its file sources for a peer who can read it.
+    fn file_space<'a>(&self, turn: &'a mut Turn, peer: &Peer) -> HostResult<Option<&'a Live>> {
+        self.wake_as(&mut turn.slot, turn.id, peer, None)?;
+        Ok(turn
+            .slot
+            .live
+            .as_deref()
+            .filter(|live| may_read(live, peer)))
+    }
+
     /// Evaluates the value at `at` for the peer and reads the file it holds,
     /// which can belong to another space (EFFECT-59). `sources` are the turns
     /// that the caller holds besides `turn`.
@@ -409,11 +419,10 @@ impl Shared {
         #[cfg(any(test, debug_assertions))]
         let _turn = super::remote::Active::enter();
         let id = turn.id;
-        if self.wake_as(&mut turn.slot, id, peer, None).is_err() {
-            return Fetched::Unavailable;
-        }
-        let Some(live) = turn.slot.live.as_deref() else {
-            return Fetched::Refused;
+        let live = match self.file_space(turn, peer) {
+            Ok(Some(live)) => live,
+            Ok(None) => return Fetched::Refused,
+            Err(_) => return Fetched::Unavailable,
         };
         let _isolated = Isolated::new(&live.notes, &[]);
         live.notes.sources.replace(sources);
@@ -421,9 +430,6 @@ impl Shared {
     }
 
     fn fetch_from(&self, live: &Live, id: SpaceId, peer: &Peer, at: &Location) -> Fetched {
-        if !may_read(live, peer) {
-            return Fetched::Refused;
-        }
         // The evaluation and the read below use one turn of the file's space,
         // so no change of a role, a label or a row there can come between.
         let notes = &live.notes;
@@ -449,17 +455,14 @@ impl Shared {
                     }
                 },
             };
-            if turn.slot.wake(self, space).is_err() {
-                missing.insert(space);
-                continue;
-            }
-            if turn
-                .slot
-                .live
-                .as_ref()
-                .is_some_and(|live| may_read(live, peer))
-            {
-                readable.insert(space);
+            match self.file_space(turn, peer) {
+                Ok(Some(_)) => {
+                    readable.insert(space);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    missing.insert(space);
+                }
             }
         }
         if !missing.is_empty() {

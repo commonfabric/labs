@@ -36,7 +36,7 @@ impl Open {
                 5 if options.once && (m.instance.is_empty() || m.instance == root) => {
                     invitation(&m.parameters, preview(&m.parameters).map(|(id, _)| id))
                 }
-                16 if m.instance == root => Self::Releases,
+                16 if options.page.is_none() && m.instance == root => Self::Releases,
                 _ => Self::Nothing,
             },
             Some(Request::View(ClientMessage::Event(m), _))
@@ -134,6 +134,7 @@ mod tests {
     use std::sync::Arc;
 
     use commonfabric_core_abi::{
+        administration::Options,
         outcome_query::OutcomeQuery,
         resolve::Resolve,
         source::SourceMessage,
@@ -494,6 +495,32 @@ mod tests {
         assert_eq!(refused()?, ["releases", "address of releases"]);
         db.execute("UPDATE publications SET members_only=0", [])?;
         assert_eq!(refused()?, [""; 0]);
+
+        directory.shared.dispatch(
+            Some(directory.shared.turn(id).await?),
+            Admission::default(),
+            &guest,
+            subscribe(id, &instance, 16, vec![]),
+            Options {
+                branch: Some(1),
+                ..Default::default()
+            },
+            Default::default(),
+        )?;
+        assert!(!is_open(directory, id).await?);
+
+        let mut page = subscribe(id, &instance, 16, vec![]);
+        let Request::View(_, options) = &mut page else {
+            unreachable!()
+        };
+        options.page = Some(Default::default());
+        let mut turn = directory.shared.turn(id).await?;
+        assert!(
+            !directory
+                .shared
+                .wake_as(&mut turn.slot, id, &guest, Some(&page))?
+        );
+        assert!(turn.slot.live.is_none());
         Ok(())
     }
 

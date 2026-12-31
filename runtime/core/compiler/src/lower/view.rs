@@ -68,6 +68,12 @@ struct ControlEvents<'a> {
     tag: Span,
 }
 
+/// The part of a capture that the binding computes from the projected row.
+enum Deferred {
+    Present(TypeId),
+    Concat { literal: ConstantId, prefix: bool },
+}
+
 struct Projection {
     item: bool,
     view: ViewId,
@@ -85,7 +91,7 @@ struct Projection {
     forwarded_columns: Map<ValueId, (ValueId, FieldId)>,
     editors: PlanMap<HoleId, InputId>,
     private_texts: Vec<(HoleId, PrivateText)>,
-    deferred: Map<FieldId, TypeId>,
+    deferred: Map<FieldId, Deferred>,
     /// Properties that take public data only, with their names and places.
     public: Vec<(FieldId, String, Error)>,
     /// The columns of all properties that a private value makes the server refuse.
@@ -130,6 +136,40 @@ impl Projection {
         let field = FieldId(self.values.len() as u32);
         self.values.push((field, v));
         field
+    }
+
+    /// A displayed string and a literal can travel separately until a press
+    /// needs their concatenation. This keeps a complete address out of the
+    /// projection when a link to that address has no release.
+    fn joined_text(&self, frame: &Frame, field: FieldId) -> Option<(ValueId, Deferred)> {
+        let value = &self.values[field.0 as usize].1;
+        let Operation::Library { op, arguments, .. } = frame.definition(value.id)? else {
+            return None;
+        };
+        let &[left, right] = arguments.as_slice() else {
+            return None;
+        };
+        if op.0 != Op::StringConcat as u32 {
+            return None;
+        }
+        for (fixed, text, prefix) in [(left, right, true), (right, left, false)] {
+            if let Some(Operation::Constant { constant }) = frame.definition(fixed)
+                && frame.types[text.0 as usize] == value.ty
+                && self.holes.values().any(|hole| {
+                    matches!(hole.sink, SinkClass::Text | SinkClass::Title)
+                        && self.values[hole.field.0 as usize].1.id == text
+                })
+            {
+                return Some((
+                    text,
+                    Deferred::Concat {
+                        literal: *constant,
+                        prefix,
+                    },
+                ));
+            }
+        }
+        None
     }
 
     /// Marks the next column as a property whose value leaves the page.
@@ -865,6 +905,18 @@ impl<'a> Lower<'a, '_> {
                             node, discloses, ..
                         } = &mut event.target
                         else {
+                            // Only native controls evaluate a capture on press. A
+                            // guest needs a column and a review signs the original.
+                            for argument in event.arguments.values() {
+                                if let EventArgument::Column { field } = argument
+                                    && let Some(frame) = frame
+                                    && let Some((text, capture)) = p.joined_text(frame, *field)
+                                {
+                                    // Keep the capture's own column and read checks.
+                                    p.values[field.0 as usize].1.id = text;
+                                    p.deferred.insert(*field, capture);
+                                }
+                            }
                             continue;
                         };
                         for value in &p.disclosures[*node as usize] {
@@ -1509,7 +1561,7 @@ impl<'a> Lower<'a, '_> {
                         | TypeDef::Record { .. }
                         | TypeDef::Union { .. }
                 ) {
-                    p.deferred.insert(*field, v.ty);
+                    p.deferred.insert(*field, Deferred::Present(v.ty));
                     let ty = self.optional(v.ty);
                     *v = self.cast_value(&mut inner, v.clone(), ty, test.span())?;
                 }

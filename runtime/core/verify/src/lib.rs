@@ -48,6 +48,10 @@ pub fn reader_parameters(atom: &commonfabric_core_ir::plan::PolicyAtom) -> bool 
                 },
             ],
         ) => true,
+        (atom_kind::CAVEAT, _) => atom.caveat().is_some_and(|(name, source)| {
+            use commonfabric_core_kernel::Atom;
+            matches!(Atom::caveat(name, source), Some(Atom::Caveat { kind, .. }) if kind == name)
+        }),
         (atom_kind::EXPIRES, [P::Time { ticks }]) => *ticks >= 0,
         (atom_kind::TTL, [P::Int { value }]) => *value >= 0,
         (atom_kind::MODULE_POLICY, _) => atom.module_reference().is_some(),

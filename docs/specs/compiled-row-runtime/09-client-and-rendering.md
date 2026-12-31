@@ -690,8 +690,12 @@ is rows, as [Data model](05-data-model.md) defines. On the screen it is one
 instance of the sub-pattern's template per item.
 
 - **CLIENT-37.** A mounted item is identified by the site that applies the
-  sub-pattern and the identity of its row. Its state is read from the state
-  relation by that identity and is never kept in the element.
+  sub-pattern and the identity of its row (DATA-41). Where a value chooses
+  the pattern, the identity also includes that pattern (DATA-77). Its state
+  is read from the state relation by that identity and is never kept in the
+  element. When the server draws a chosen pattern, it keeps that part's
+  session fields on the connection. A press that changes them goes to the
+  server, which uses the fields it read for this mount.
 - **CLIENT-38.** State follows the row through a reorder, through leaving and
   entering the window, and through a remount.
 - **CLIENT-39.** An event from an item names the verb and the owning row. Two
@@ -940,7 +944,10 @@ An ordinary template can supply [pending display
 values](../../common/patterns/compiled.md#show-a-pending-action) for a
 submission that needs the server. The host selects only the strings already
 supplied by the template and its checked holes. The scope is the mounted
-pattern, excluding nested pattern slots. A preview can replace ordinary text
+pattern, excluding nested pattern slots. A literal `data-pending-scope="item"`
+on a control and output narrows the match to the same innermost list item.
+A scope that is computed, unknown or lacks its item matches nothing.
+A preview can replace ordinary text
 and the declared pressed states. It cannot affect a trusted surface, event
 arguments, editor contents, or the state used to run a subsequent handler.
 After any required confirmation the host may show the preview as soon as it

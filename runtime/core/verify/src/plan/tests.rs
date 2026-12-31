@@ -7491,6 +7491,59 @@ fn reviewed_write_conditions_require_complete_mandatory_bindings() {
 }
 
 #[test]
+fn a_static_caveat_requires_a_canonical_kind_and_its_own_clause() {
+    let caveat = |kind: &str| PolicyAtom {
+        kind: atom_kind::CAVEAT,
+        parameters: vec![
+            AtomParameter::Text { value: kind.into() },
+            AtomParameter::Digest { bytes: [42; 32] },
+        ],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let reader = |kind, name: &str| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Principal { value: name.into() }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let set = |p: &mut ExecutablePlan, clause: PolicyClause| {
+        let readers = PolicyClause {
+            alternatives: [
+                reader(atom_kind::DISPLAYABLE_TO_USER, "Ada"),
+                reader(atom_kind::SERVICE, "agent"),
+            ]
+            .into(),
+        };
+        p.policies.get_mut(&POLICY).unwrap().confidentiality.clauses = [clause, readers].into();
+    };
+    let mut plan = fixture();
+    let risk = caveat(commonfabric_core_kernel::PROMPT_RISK);
+    set(
+        &mut plan,
+        PolicyClause {
+            alternatives: [risk.clone()].into(),
+        },
+    );
+    mutation(&plan, InvalidPolicy, |p| {
+        set(
+            p,
+            PolicyClause {
+                alternatives: [caveat("prompt-injection-risk-unscreened")].into(),
+            },
+        )
+    });
+    mutation(&plan, InvalidPolicy, |p| {
+        set(
+            p,
+            PolicyClause {
+                alternatives: [risk, reader(atom_kind::USER, "Ada")].into(),
+            },
+        )
+    });
+}
+
+#[test]
 fn only_registered_reader_parameters_can_select_a_policy() {
     let reader = PolicyAtom {
         kind: atom_kind::USER,

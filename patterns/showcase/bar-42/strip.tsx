@@ -105,6 +105,8 @@ export const Strip = pattern((s: PatternState<Boxes>) => ({
             s.owns,
             digit(s.planned, b.number) > 0,
           )}
+          data-pending-group="bar"
+          data-pending-text={`Bar ${b.number}`}
           onClick={() => s.go({ bar: b.number })}
           style={box(
             digit(s.heat, b.number),
@@ -117,6 +119,11 @@ export const Strip = pattern((s: PatternState<Boxes>) => ({
           {b.number}
         </button>
       ))}
+      {s.mode === 0 && (
+        <span data-pending-output="bar" style="flex-basis:100%">
+          {s.chosen === 0 ? "Choose a bar" : `Bar ${s.chosen}`}
+        </span>
+      )}
       {s.mode === 1 && s.bars.map((b) => (
         <button
           type="button"
