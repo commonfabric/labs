@@ -246,7 +246,6 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 13.4 A total over the rows that each person can read | CFC §8.17.1 is ruled |
 | Plan 13: an atom for a role in an instance | A new baker has to read old reviews |
 | Plan 14: the map background as a service | A pattern in use shows a map that not everyone may read |
-| 15.4 Citations of module 08 | It never blocks code |
 
 If there is too little time, 4.4, 4.5, 8.8 and 15.6 can wait longest. No
 refusal and no leak depends on them.
