@@ -6,6 +6,20 @@ use crate::events::{EventTarget, PrincipalId};
 /// How many batches of a chain the search for its presses reads.
 const CHAIN_BATCHES: u32 = 1_000;
 
+impl super::Writer<'_> {
+    /// Stores the limits of an internal scan in the transaction that queues it.
+    /// The completion trigger removes them with the pending event.
+    pub fn keep_scan(&self, ingress: u64, scan: &[u8]) -> Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO deferred_issue_scans VALUES(?,?)",
+                rusqlite::params![ingress, scan],
+            )?;
+            Ok(())
+        })
+    }
+}
+
 impl Store {
     /// A rule firing changes the pending event's batch when it settles. Preserve
     /// its source before that update, then bind the retries to the outbox request
@@ -21,7 +35,8 @@ impl Store {
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
                 'issue_sources','issue_source','consume_issue_source',
-                'request_causes'))=16
+                'request_causes','scan_limits','finish_limited_scan',
+                'cause_limits','cause_person'))=20
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
@@ -107,8 +122,29 @@ impl Store {
             .pop())
     }
 
+    /// The limits, and their name, of the event which asked for this scan.
+    pub fn scan_limits(&self, ingress: u64) -> Result<Option<([u8; 32], Vec<u8>)>> {
+        let limits = "SELECT name,limits FROM scan_limits WHERE ingress=?";
+        let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+        Ok(self.db.query(limits, [ingress], row)?.pop())
+    }
+
+    /// The limits that [`Self::request_causes`] calls `name`.
+    pub fn cause_limits(&self, name: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        let limits = "SELECT limits FROM cause_limits WHERE name=?";
+        Ok(self.db.query(limits, [name], |r| r.get(0))?.pop())
+    }
+
+    /// The requests that [`Self::request_causes`] knows.
+    pub fn awaited_requests(&self) -> Result<std::collections::BTreeSet<[u8; 32]>> {
+        let requests = "SELECT DISTINCT request FROM request_causes";
+        let requests = self.db.query(requests, [], |r| r.get(0))?;
+        Ok(requests.into_iter().collect())
+    }
+
     /// The people whose chains wait for the answer to a request, in the order in
-    /// which they came to it. `request` is the identifier of the stored response,
+    /// which they came to it. A person whose session had limits is named by these
+    /// limits. `request` is the identifier of the stored response,
     /// or the random seed of the event of a call that made the request.
     pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<PrincipalId>> {
         self.db.query(
@@ -320,6 +356,13 @@ const ORIGINS: &str = "
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS issue_source ON issue_sources(source);
       CREATE TABLE IF NOT EXISTS request_causes(request BLOB, person BLOB, PRIMARY KEY(request, person));
+      CREATE INDEX IF NOT EXISTS cause_person ON request_causes(person);
+      CREATE TABLE IF NOT EXISTS scan_limits(
+        ingress INTEGER PRIMARY KEY, name BLOB NOT NULL, limits BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS cause_limits(name BLOB PRIMARY KEY, limits BLOB NOT NULL) WITHOUT ROWID;
+      CREATE TRIGGER IF NOT EXISTS finish_limited_scan AFTER UPDATE OF outcome ON events
+      WHEN OLD.outcome IS NULL AND NEW.outcome IS NOT NULL AND OLD.retry_key IS NULL
+      BEGIN DELETE FROM scan_limits WHERE ingress=NEW.ingress; END;
       CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN
@@ -381,6 +424,67 @@ mod tests {
         })?;
         assert!(store.chain_presses(10)?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn a_scan_keeps_its_limits_until_its_outcome_is_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("space");
+        let mut store = Store::open(&file).unwrap();
+        store.install_origins().unwrap();
+        store
+            .transact(|db, _| {
+                for ingress in [1u8, 2] {
+                    let row = params![ingress, [1u8; 32], [ingress; 68]];
+                    db.execute("INSERT INTO events VALUES(?,?,?,NULL,10,NULL)", row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let name = [7; 32];
+        let limits = vec![1, 2, 3];
+        store
+            .write(|writer| {
+                writer.record_scan_limits(1, &name, &limits)?;
+                writer.record_scan_limits(2, &name, &limits)
+            })
+            .unwrap();
+        store.park().unwrap();
+        let mut store = Store::open(file).unwrap();
+        assert_eq!(store.scan_limits(1).unwrap(), Some((name, limits.clone())));
+        store
+            .transact(|db, _| db.execute("UPDATE events SET outcome=x'00' WHERE ingress=1", []))
+            .unwrap();
+        assert_eq!(store.scan_limits(1).unwrap(), None);
+        assert_eq!(store.scan_limits(2).unwrap(), Some((name, limits)));
+    }
+
+    #[test]
+    fn a_request_with_two_waiters_counts_once_and_keeps_their_limits_distinct() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_origins().unwrap();
+        let request = [8u8; 32];
+        assert!(store.awaited_requests().unwrap().is_empty());
+        store
+            .transact(|db, _| {
+                for id in [1u8, 2] {
+                    let name = [id; 32];
+                    db.execute("INSERT INTO cause_limits VALUES(?,?)", params![name, [id]])?;
+                    db.execute(
+                        "INSERT INTO request_causes VALUES(?,?)",
+                        params![request, name],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.awaited_requests().unwrap(), [request].into());
+        let names = store.request_causes(&request).unwrap();
+        assert_eq!(names.len(), 2);
+        for (name, id) in names.iter().zip([1, 2]) {
+            assert_eq!(store.cause_limits(&name.0).unwrap(), Some(vec![id]));
+        }
+        assert_eq!(store.cause_limits(&[3; 32]).unwrap(), None);
     }
 
     /// Batch 10 has a press and another event. Its rules commit batch 11, whose

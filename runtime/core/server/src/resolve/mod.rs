@@ -47,6 +47,7 @@ pub(crate) struct PathReader<'a> {
     /// The DID that stands for the reader in a policy.
     name: String,
     admits: Admits<'a>,
+    grant: Option<(String, Admits<'a>)>,
     /// The plans that the server keeps for the space.
     plans: Option<&'a SpacePlans>,
     /// The step from each wrapper that a path has left through its input.
@@ -58,9 +59,16 @@ impl<'a> PathReader<'a> {
         Self {
             name,
             admits,
+            grant: None,
             plans: None,
             steps: Default::default(),
         }
+    }
+
+    /// A session with its own access can also read for another person.
+    pub(crate) fn with_grant(mut self, name: String, admits: Admits<'a>) -> Self {
+        self.grant = Some((name, admits));
+        self
     }
 
     /// Uses the plans that are already checked instead of decoding them.
@@ -80,24 +88,33 @@ impl<'a> PathReader<'a> {
         class: LabelClassId,
         labels: &LabelStore,
     ) -> Option<(Label, bool)> {
-        let mut declared = Label::default();
-        for policy in policies {
-            let audience = crate::exec_core::audience(policy, &self.name, roles).ok()?;
-            declared.confidentiality.extend(audience.confidentiality);
-        }
-        let admits =
-            |label: &Label| label.confidentiality.is_empty() || (self.admits)(label, labels);
         // A label that cannot leave its store does not go with the values.
         let stored = crate::exec_core::portable_class(labels, class).ok();
-        let joined = stored.map(|mut label| {
-            let clauses = declared.confidentiality.iter().cloned();
-            label.confidentiality.extend(clauses);
-            label
-        });
-        match joined.filter(&admits) {
-            Some(label) => Some((label, true)),
-            None => admits(&declared).then_some((declared, false)),
+        let mut hidden = None;
+        let own = std::iter::once((&self.name, &self.admits));
+        let grant = self.grant.as_ref().map(|(name, admits)| (name, admits));
+        // Bind CurrentPrincipal and check the whole input for the same reader.
+        // A reference hidden from the session may still be visible to its grant.
+        for (name, admits) in own.chain(grant) {
+            let mut declared = Label::default();
+            for policy in policies {
+                let audience = crate::exec_core::audience(policy, name, roles).ok()?;
+                declared.confidentiality.extend(audience.confidentiality);
+            }
+            let allows = |label: &Label| label.confidentiality.is_empty() || admits(label, labels);
+            if let Some(mut label) = stored.clone() {
+                label
+                    .confidentiality
+                    .extend(declared.confidentiality.iter().cloned());
+                if allows(&label) {
+                    return Some((label, true));
+                }
+            }
+            if hidden.is_none() && allows(&declared) {
+                hidden = Some((declared, false));
+            }
         }
+        hidden
     }
 }
 

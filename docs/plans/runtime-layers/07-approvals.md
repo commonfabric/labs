@@ -47,7 +47,7 @@ it is embedded. Plan 12, change 1 repairs this.
 | `server/src/directory/application/event.rs`: `system_admits`, `proposes`; `event/calls.rs`: `receive_call` | proposals | hash, the `delegate` argument | the label names the agent (1); delete (3, 4) |
 | `event.rs` (three places), `directory/engine.rs`: `supplied.contains` | proposals | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
 | `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | proposals | hash | delete (4) |
-| `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home, profile, proposals | lineage, `Home.owner`, `Home.profileRoot` | default roots as data (6) |
+| `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home and Profile | signed source, lineage and named inputs | default roots as data (6, landed) |
 | `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` (6) |
 | `runtime/shell/src/row/directory.ts`, `entry.ts`; `addProfile` in `connection.ts`; `cf/src/retire.rs` | Home | about 15 names of verbs and outputs | plan 10, change 4 |
 | The space instance; the root of a new space | a reserved lineage; a lineage that somebody chose | lineage | nothing: the first is infrastructure without an author, the second is data |
@@ -163,11 +163,11 @@ it cannot be reached. The other questions work.
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
 | 1. Home takes questions | plan 11, change 3 | +500, −80 | `asks.test.tsx` checks privacy, dismissal, withdrawal, and a second session where the owner sees "You" and `why` as text. `runtime/core/exec/src/client/mod.rs` checks "Your agent", "You", and "Ben's agent" on confirmed values. `runtime/core/compiler/tests/lowering.rs` rejects a card built without `done`. `runtime/core/server/tests/support/instance_bindings.rs` checks that Home keeps a question pending when a call carries a reference whose `done` is unavailable (XSPACE-37). | nothing yet |
-| 2. The harness asks | 1; plan 3, change 4 (the declared release); plan 2, change 2; plan 13, change 1 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person sees no card before the press, neither in the list nor in a count, and reads the order after it. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
+| 2. The harness asks | 1; stored readers on the card (LABEL-130); plan 3, change 4 (the declared release); plan 2, change 2 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person sees no card before the press, neither in the list nor in a count, and reads the order after it. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
 | 3. Remove the proposals pattern | 2 | +60, −2,300 | Remove those of T-EFFECT-18 and `an_earlier_release_of_the_proposals_keeps_their_rules`. Add one with a pattern under another name that takes questions | The JSON is gone |
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |
 | 5. An approval in a dialog is evidence | nothing | +40, −5 | `exec/tests/dialogs_agents.rs` checks the signer, call, replay and limits. A field that asks for the person's own words refuses model text after approval. | nothing |
-| 6. Default roots are data | last, after everything else in this plan | +250, −400 | A deployment with a different Home, whose owner input has another name | nothing |
+| 6. Default roots are data | landed | +250, −400 | A deployment with a different Home, whose owner input has another name | nothing |
 | 7. A name beside a text comes from the label | 1 | +200, −120 | The tests of the four patterns: Ben types "Ada" as a name, and everybody sees that Ben wrote the text; an identity that Ada typed in reads "entered by Ada" | "Ben", where a page now says what Ben typed |
 
 1. **Home takes questions.** Add `asks.tsx`, the entries with the link, and
@@ -195,7 +195,7 @@ it cannot be reached. The other questions work.
    call's row. The model stays its source. The verified approval goes to
    `stage` as evidence of its own, bound to that row. Its limits apply to
    the call.
-6. **Default roots are data.** The signed description lists, for each purpose
+6. **Default roots are data.** Landed. The signed description lists, for each purpose
    ("home", "profile"), a source, a lineage and the inputs to bind, each to a
    constant or to "the creator" (`principal_input` in the lock marks inputs that
    hold a person). One function in the server creates the root, and

@@ -121,6 +121,7 @@ function personalSpace(
   {
     exists = false,
     applied = false,
+    defaults = false,
     createDelayMs = 0,
     delay = () => undefined,
     refuseSession = false,
@@ -129,6 +130,7 @@ function personalSpace(
 
     /** Setup stopped after applying the first release. */
     applied?: boolean;
+    defaults?: boolean;
 
     /** How long the server takes to answer the first creation. */
     createDelayMs?: number;
@@ -425,6 +427,12 @@ function personalSpace(
             return Promise.resolve({
               socket: socket as unknown as WebSocket,
               homeRoot,
+              defaultRoots: defaults
+                ? {
+                  home: { space: person.did, publisher: server.did },
+                  profile: { space: server.did, publisher: server.did },
+                }
+                : undefined,
             });
           },
           refresh: () => Promise.resolve(),
@@ -502,6 +510,27 @@ describe("registerHome()", () => {
     );
     expect(new Set(home.events.map((e) => e.id)).size).toBe(4);
   });
+
+  for (const applied of [false, true]) {
+    it(`asks the server to bind the declared Home on ${applied ? "resume" : "install"}`, async () => {
+      using time = new FakeTime();
+      const home = personalSpace({ applied, defaults: true });
+      await elapse(time, home.register());
+      expect(home.count("source")).toBe(0);
+      expect(home.events.map((e) => e.handler)).toEqual([
+        ...(applied ? [] : [25, 27, 25]),
+        spaceVerbs.instantiate,
+      ]);
+      expect(home.events.at(-1)?.args).toEqual(
+        new Map<number, ResultValue>([
+          [1, bytes(homeRoot)],
+          [2, { kind: "record", fields: new Map() }],
+          [3, { kind: "bool", value: true }],
+          [5, { kind: "enum", value: 0 }],
+        ]),
+      );
+    });
+  }
 
   it("lets the server install later releases after the setup", async () => {
     using time = new FakeTime();

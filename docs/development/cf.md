@@ -56,17 +56,20 @@ export CF_KEY_FILE="$HOME/.cf/dev.key"
 cf home setup patterns/system/home/main.tsx --lock home.lock
 ```
 
-`home setup [ENTRY] [--lock FILE]` compiles locally to identify the root,
-creates the personal space, saves the source and installs the root with its
-owner binding and initial state. It installs the bundled proposals pattern as
+`home setup [ENTRY] [--lock FILE]` creates the personal space and installs
+its root. Without an entry, setup follows the Home publication from the
+signed deployment description. The server binds the creator and constants
+by name in the installed lock. When the deployment gives only lineages,
+the CLI uses its bundled source and supplies explicit bindings. For a
+custom entry, setup compiles locally, saves the source and installs the
+root with its owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows pending agent
 proposals and asks for a signed decision on the selected proposal.
 A home can have one collection of instances (`Members`) in each state that its
 space shares. Setup refuses an entry with a second one in the same state, or
 with one per person or session, and names the field before it makes the space.
-`cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
-source bundled with the CLI.
+`cf home create` is an alias for `cf home setup`.
 
 When the signed deployment advertises system patterns, setup with the bundled
 Home source and lineage follows its Home and Proposals releases automatically.
@@ -411,8 +414,9 @@ cf read "$app/count"
   scans or searches a collection. A `PLAN-104` notice says which values and
   grants a guest receives. A `stored-rows` notice names a field or list that
   now has `CurrentPrincipal` among its readers. On a read, that is the person
-  who reads, so the rule alone closes neither the rows that are already stored
-  nor a new row. A replay can return the recorded installation
+  who reads. A new write also stores the readers bound to the writer
+  (LABEL-130). Changing the declaration leaves earlier rows with their
+  stored labels. A replay can return the recorded installation
   without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown

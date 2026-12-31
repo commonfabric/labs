@@ -30,9 +30,26 @@ export const stars = test("a star marks one entry", (t) => {
   return [
     ann.sends(list.add, { label: "Loaves", counter }),
     ann.sends(list.add, { label: "Rolls", counter }),
+    ann.sees(button("Star Rolls", list).all["data-pending-text"], ["★"]),
     ann.presses(button("Star Rolls", list)),
+    ann.sees(button("Unstar Rolls", list).all["data-pending-text"], ["☆"]),
     ann.lacks(button("Unstar Loaves", list)),
     ann.presses(button("Unstar Rolls", list)),
     ann.lacks(button("Unstar Rolls", list)),
   ];
 });
+
+export const matchingLabels =
+  test("equal entries have separate star previews", (t) => {
+    const ann = t.owner("Ann");
+    const counter = Counter({ value: 3 });
+    const list = CounterList({});
+    return [
+      ann.sends(list.add, { label: "Rolls", counter }),
+      ann.sends(list.add, { label: "Rolls", counter }),
+      ann.sees(button("Star Rolls", list).all["data-pending-group"], [
+        "row 0",
+        "row 1",
+      ]),
+    ];
+  });

@@ -427,6 +427,7 @@ pub(crate) fn redeem(
             crate::members::Cause::Redemption(id),
             None,
             Some(event),
+            None,
         )?;
         Ok(Redeemed { role, root })
     })

@@ -176,3 +176,24 @@ export function agentRuns(runs: Run[]) {
       : "pending",
   }));
 }
+
+/** The suggestion list that a resources instance offers to consumers. */
+export interface Resources {
+  /** Availability and freshness of the current list. */
+  suggestionsStatus: "missing" | "unavailable" | "stale" | "fresh";
+
+  /** Cards in the provider's rank order. */
+  suggestions?: {
+    /** Stable identity of the suggestion. */
+    id: string;
+
+    /** Revision to which the card belongs. */
+    card_revision: string;
+
+    /** Headline for the card. */
+    title: string;
+
+    /** Text of the suggestion. */
+    body: string;
+  }[];
+}
