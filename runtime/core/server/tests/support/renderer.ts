@@ -53,6 +53,24 @@ function elements(parent: typeof root): (typeof root)[] {
   return parent.elements().flatMap((child) => [child, ...elements(child)]);
 }
 
+/** Text of an element without that of the elements inside it. */
+function ownText(element: (typeof root)): string {
+  return element.childNodes.filter((node) => node.kind === "text")
+    .map((node) => node.textContent).join("");
+}
+
+/** What the renderer gave a component besides its attributes. */
+function properties(element: (typeof root)): Record<string, unknown> {
+  const plain = document.createElement(element.localName);
+  return Object.fromEntries(
+    Object.entries(element).filter(([name, value]) =>
+      typeof value !== "function" && !(name in plain) &&
+      (typeof value !== "object" || value === null || Array.isArray(value) ||
+        Object.getPrototypeOf(value) === Object.prototype)
+    ),
+  );
+}
+
 /** Sends a snapshot for assertions and the optional CRAB event for the socket. */
 function paint(batch: SubmitResult) {
   for (const { key, definition, constants } of batch.templates ?? []) {
@@ -87,6 +105,9 @@ function paint(batch: SubmitResult) {
       value: element.value,
       events: [...element.listeners.keys()],
       cell: Reflect.get(element, "cell"),
+      own: ownText(element),
+      properties: properties(element),
+      checked: element.checked,
     })),
   };
   write(new TextEncoder().encode(JSON.stringify(view)));
@@ -95,8 +116,12 @@ function paint(batch: SubmitResult) {
 
 /** Only a mounted listener can produce the instance, binding index and handles. */
 function dispatch(bytes: Uint8Array) {
-  const { index, event, detail } = JSON.parse(new TextDecoder().decode(bytes));
+  const { index, event, detail, value } = JSON.parse(
+    new TextDecoder().decode(bytes),
+  );
   const target = elements(root)[index];
+  if (typeof value === "boolean") target.checked = value;
+  else if (value !== undefined) target.value = value;
   review = undefined;
   target.dispatch(new CustomEvent(event, { detail, cancelable: true }));
   if (events.length !== 1) throw new Error("Expected one bound gesture");

@@ -27,12 +27,15 @@ mod children;
 mod controls;
 mod effects;
 mod execution;
+mod fixture;
 mod gesture;
 mod parts;
 mod presence;
 mod rules;
 mod setup;
 mod value;
+
+pub use fixture::{Fixture, create_spaces};
 
 const START: i64 = 1_700_000_000_000;
 /// The budget of a query. A handler has the server's, `HANDLER_BASE_FUEL`.
@@ -171,7 +174,12 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
                     .map_err(debug)?;
                 let path = temp.as_ref().map(|dir| dir.path().join("space.sqlite"));
                 let key = content_hash(&[seed.to_le_bytes(), (i as u64).to_le_bytes()].concat());
-                let mut runner = setup::open(plan, test, key, path.as_deref())?;
+                let mut runner = setup::open(
+                    plan,
+                    test,
+                    key,
+                    setup::Origin::seeded(&key, path.as_deref()),
+                )?;
                 if let Some(dir) = temp {
                     let _ = dir.keep();
                     result.store = path;
