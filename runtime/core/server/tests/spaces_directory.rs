@@ -62,13 +62,13 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
     let server = Server::configured(temp.path(), 99, SessionConfig::default()).await;
     let start = now() / 1000 * 1000;
     let month = 30 * 86_400_000u64;
-    let link = |issuer, kind, start, lifetime| {
+    let scoped = |issuer, kind, scope, start, lifetime| {
         Delegation::issue(
             &key(issuer),
             key(2).did().clone(),
             Some(key(99).did().clone()),
             kind,
-            Scope::ALL,
+            scope,
             start,
             Some(start + lifetime),
         )
@@ -76,7 +76,17 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         .encode()
         .unwrap()
     };
-    let grant = link(1, Kind::Represents, start, month);
+    let link = |issuer, kind, start, lifetime| scoped(issuer, kind, Scope::ALL, start, lifetime);
+    // The scope that the browser shell gives a device.
+    let device = Scope {
+        further: false,
+        ..Scope::ALL
+    };
+    let grant = scoped(1, Kind::Represents, device.clone(), start, month);
+    let reader = Scope {
+        role: commonfabric_core_identity::Role::Reader,
+        ..device
+    };
     let enroll = |chain, home| {
         open_enrolled(
             server.addr,
@@ -105,6 +115,10 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         ),
         (link(1, Kind::ActsFor, start, 60_000), genesis(1, 1, start)),
         (
+            scoped(1, Kind::Represents, reader, start, month),
+            genesis(1, 1, start),
+        ),
+        (
             link(1, Kind::Represents, start, month + 1000),
             genesis(1, 1, start),
         ),
@@ -121,8 +135,11 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         server.open(2, vec![grant.clone()]).await.1,
         Control::Refused { .. }
     ));
-    for time in [start, start + 1] {
-        let (_, reply, _) = enroll(grant.clone(), genesis(1, 1, time)).await;
+    for (chain, time) in [
+        (grant.clone(), start),
+        (link(1, Kind::Represents, start, month), start + 1),
+    ] {
+        let (_, reply, _) = enroll(chain, genesis(1, 1, time)).await;
         assert!(matches!(reply, Control::Welcome { .. }));
     }
     assert!(matches!(
@@ -676,6 +693,9 @@ async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
         br#""Deleted""#,
     )
     .unwrap();
+    // A stop interrupted the removal of a third space.
+    let moved = root.join("data").join(format!(".tmp-{}", hex(&id(12))));
+    fs::create_dir(&moved).unwrap();
     remove_catalog(&root);
     fs::write(root.join("catalog.sqlite"), [b'x'; 4096]).unwrap();
     for _ in 0..2 {
@@ -684,6 +704,7 @@ async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
         };
         assert!(refusal.to_string().contains("catalog.sqlite"), "{refusal}");
         assert!(data.iter().all(|d| d.join("space.sqlite").is_file()));
+        assert!(moved.exists());
     }
 
     // The registrations give the catalog again, and with it the deletion that
@@ -693,6 +714,7 @@ async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
         drop(Directory::open(&root, policy()).unwrap());
         assert!(data[0].join("space.sqlite").is_file());
         assert!(!data[1].exists());
+        assert!(!moved.exists());
     }
 }
 
@@ -1168,7 +1190,7 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
         .copied()
         .chain(core::following::VIEWS.iter().map(|v| v.1))
         .chain(core::following::VERBS.iter().map(|v| v.0))
-        .chain([core::requests::VIEW.1])
+        .chain([core::requests::VIEW.1, core::RUNTIME_UPDATE_STATEMENTS.1])
         .chain(core::requests::VERBS.iter().map(|v| v.0))
         .chain(core::SPACE_VERBS.iter().map(|(name, _)| *name))
         .filter(|name| {
@@ -1233,7 +1255,7 @@ async fn t_space_12_only_the_authenticated_signing_device_can_confirm_a_review()
         if kind == Kind::ActsFor {
             assert!(matches!(control, Control::Welcome { .. }));
             // Every surface requests the same challenge before the gesture.
-            for handler in [1, 2, 4, 5, 6] {
+            for handler in [1, 2, 4, 5] {
                 let verb = reviewed_verb(handler).unwrap();
                 let denied = exchange(&mut device, review(target.0, verb)).await;
                 assert!(matches!(
@@ -1331,16 +1353,12 @@ async fn reject_mismatched_evidence(surface: ReviewSurface) {
     let mut other = server.connect(2).await;
     let mut cases = vec![];
     let mut n = 10;
-    for handler in [1, 2, 4, 5, 6] {
+    for handler in [1, 2, 4, 5] {
         let verb = reviewed_verb(handler).unwrap();
         let args = match verb {
             SpaceVerbId::Grant => grant().arguments(),
             SpaceVerbId::Revoke => SpaceVerb::Revoke(person(2)).arguments(),
             SpaceVerbId::Delete => SpaceVerb::Delete(target.0).arguments(),
-            SpaceVerbId::Recover => commonfabric_core_abi::space::arguments(
-                &[(1, call::Value::Bytes(0u64.to_le_bytes().to_vec()))].into(),
-            )
-            .unwrap(),
             SpaceVerbId::Invite => commonfabric_core_abi::space::invitation_arguments(
                 SpaceVerb::Invite(core::Invite {
                     id: [8; 16],
@@ -1396,7 +1414,7 @@ async fn reject_mismatched_evidence(surface: ReviewSurface) {
         )
         .unwrap();
         let mut space = core::SpaceInstance::open(store, true).unwrap();
-        for handler in [1, 2, 4, 5, 6] {
+        for handler in [1, 2, 4, 5] {
             let verb = reviewed_verb(handler).unwrap();
             let expired = space
                 .reviews()

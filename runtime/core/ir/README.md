@@ -171,10 +171,12 @@ the public verb interface.
 For each exported verb, look up its `handler` in `InterfaceDef::sender_handlers`
 (PLAN-51, SHARE-22). Membership admits the `sender` role. A handler in
 `owner_handlers` (tag `0xf8`, SHARE-23) requires an owner. The sets are
-disjoint. Other handlers require `writer`. The interface encodes a nonempty set
-of handler IDs after tag `0xfd`, following any `0xfe` work-site tables. An empty
-set takes no bytes. The verifier checks that each handler exists, and a bound
-consumer depends on the role requirement of each verb it uses.
+disjoint. Other handlers admit readers. Each write then needs the role for its
+scope, so a shared write by such a handler requires a writer. The interface
+encodes a nonempty set of handler IDs after tag `0xfd`, following any `0xfe`
+work-site tables. An empty set takes no bytes. The verifier checks that each
+handler exists, and a bound consumer depends on the role requirement of each
+verb it uses.
 
 `opened_handlers` (tag `0xf6`) identifies handlers whose result requests
 navigation. The verifier requires an inside link result. Membership leaves the
@@ -203,7 +205,9 @@ which the host reads independently of the template root.
 ## Row identities
 
 The [identity codec and test vectors](vectors/identity/README.md) describe the
-`cfrow1:` format and its one HMAC-SHA-256 minting entry point. The plan hash
+`cfrow1:` format and its two HMAC-SHA-256 minting entry points. `mint_in_event`
+is for what a handler creates while it runs, and `mint` is for every identity
+that the runtime computes again later from the same cause. The plan hash
 identifies executable plan content. A minted row identity identifies a cause
 within one space.
 

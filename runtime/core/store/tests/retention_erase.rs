@@ -217,6 +217,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: ingress as i64 * 10,
         random_seed: [8; 32],
+        provenance: None,
     }
 }
 
@@ -394,6 +395,7 @@ fn t_store_15_partition_cursors_survive_interrupted_cleanup_and_shared_keys() {
     let path = dir.path().join("partitions.sqlite");
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan()).unwrap();
+    store.name_index(NOTES, Index::Declared(3)).unwrap();
     let mut note = Note::new(1, "garden", b"shared", &[1., 2.]);
     note.payload.truncate(1024);
     {
@@ -506,7 +508,7 @@ fn t_store_15_partition_cursors_survive_interrupted_cleanup_and_shared_keys() {
     for (query, expected) in [
         ("SELECT count(*) FROM change_index", 24),
         ("SELECT refs FROM change_index_blobs", 12),
-        ("SELECT refs FROM blobs", 25),
+        ("SELECT refs % (1 << 60) FROM blobs", 25),
         ("SELECT count(*) FROM events", 3),
         ("SELECT count(*) FROM events WHERE ingress = 2", 1),
     ] {
@@ -693,6 +695,7 @@ fn t_store_15_a_steady_stream_of_large_replacements_keeps_the_file_bounded() {
     let path = dir.path().join("steady.sqlite");
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan()).unwrap();
+    store.name_index(NOTES, Index::Declared(3)).unwrap();
     let mut state = SequencerState::open(&mut store, BatchLimits::default()).unwrap();
     let mut note = Note::new(1, "steady", b"changing-payload", &[1., 2.]);
     for batch in 1..=32 {

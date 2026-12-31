@@ -1,7 +1,11 @@
 //! Applies the LIFE-7 evaluator and label checks to the directory store's
 //! private tables. A migration never receives a session or issuer evidence.
 
-use super::super::{function::Runner, labels::Classes, *};
+use super::super::{
+    function::Runner,
+    labels::{Classes, project},
+    *,
+};
 use commonfabric_core_store::binding::ReleaseMigration;
 
 /// A release may change the physical column layout even when its types
@@ -13,17 +17,18 @@ pub struct Migration<'a> {
 }
 
 impl<'a> Migration<'a> {
-    /// A `restored` release was accepted before the restore. The instances that
-    /// it reads and that read it are those of an older backup, and they are not
-    /// checked again (FOLLOW-46).
+    /// Checks a new release against bindings of instances still in the space.
+    /// A restored release already passed that check with the bindings in
+    /// effect when the space accepted it (FOLLOW-46).
     pub fn begin(
         store: &mut Store,
+        removed: &dyn Fn(Id) -> bool,
         input: &'a UpgradeCheckInput<'a>,
         restored: bool,
     ) -> Result<Option<Self>> {
         let report = verify_upgrade(input).map_err(Error::Rejected)?;
         if !restored {
-            require_bindings(store, input)?;
+            require_bindings(store, removed, input)?;
         }
         if input.current.hash() == input.candidate.hash() {
             return Ok(None);
@@ -127,7 +132,7 @@ fn transform(
     indexes: &[Index],
 ) -> Result<Row> {
     for (&id, row) in &mut sources {
-        classes.project_for_migration(input.current, id, row)?;
+        project(input.current, id, row)?;
     }
     runner.migrate(input, dest, &sources, classes, indexes)
 }

@@ -3,7 +3,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { rowPath } from "../../src/address/mod.ts";
-import { avatarSource, linkPath } from "../../src/bindings/controls.ts";
+import { linkPath } from "../../src/bindings/controls.ts";
 import { componentBindings } from "../../src/bindings/mod.ts";
 import { didFromDigest } from "@commonfabric/identity/peer";
 import { makeWriter } from "../../src/render/sinks.ts";
@@ -18,9 +18,10 @@ const base = "cf://shop.example/" + did;
 const page = new URL(rowPath(base + "/~root", false, "shop.example"), origin);
 
 describe("controls", () => {
-  it("applies and resets clipboard text, profile records and instance handles", () => {
+  it("applies and resets authors, clipboard text, profile records and instance handles", () => {
     const { root, renderer } = fixture({ components: componentBindings });
     const properties = [
+      ["cf-author", "value", "value", "Your agent", ""],
       ["cf-copy-button", "text", "text", "one", ""],
       ["cf-profile-badge", "profile", "profile", { name: "Ada" }, undefined],
       ["cf-profile-badge", "$profile", "profile", "Grace", undefined],
@@ -91,25 +92,6 @@ describe("controls", () => {
         )
           .write({ name: "invalid" }),
       ).toBe(false);
-    }
-  });
-
-  it("accepts HTTPS and local images and refuses active or ambiguous sources", () => {
-    expect(avatarSource("/faces/one.png")).toBe("/faces/one.png");
-    expect(avatarSource(origin + "/face")).toBe(origin + "/face");
-    for (
-      const src of [
-        "",
-        "data:image/svg+xml,<svg/>",
-        "javascript:bad",
-        "https://user@shop.example/image",
-        "https:///shop.example",
-        "//other.example",
-        "/\\bad",
-        "/bad\ninput",
-      ]
-    ) {
-      expect(avatarSource(src)).toBeUndefined();
     }
   });
 

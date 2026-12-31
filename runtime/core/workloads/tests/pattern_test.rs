@@ -515,9 +515,8 @@ export const select = test("reads the selected board", t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// Ada wrote the note in one instance, and another one reads it: from a list of
-/// texts, as a single value, and as one that a condition chose which only Ada may
-/// read. A text that the first instance changed is nobody's.
+/// Ben links Ada's board. His choice of a note keeps her authorship, and
+/// changing the text computes a value that neither person wrote.
 #[test]
 fn a_text_that_another_instance_shows_keeps_its_author() {
     let board = r#"import {handler, pattern, type AuthoredByCurrentUser, type Default, type PatternState, type PerUser, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
@@ -535,8 +534,10 @@ export const Board = pattern((s: PatternState<State>) => ({
 type Board = InstanceRef<{ texts: string[]; latest: string; chosen: string; changed: string }>;
 type State = { boards: Default<{ board: Board }[], []> };
 const link = handler<{ board: Board }, State>(({ board }, s) => { s.boards.push({ board }); });
-export const App = pattern((s: PatternState<State>) => ({
+export const App = pattern((s: PatternState<State>, ctx) => ({
   link: link(s),
+  own: s.boards.map(({ board }) => principalOf(board.chosen, "authored-by") === ctx.viewer),
+  text: s.boards.map(({ board }) => board.chosen),
   listed: s.boards.map(({ board }) => principalOf(board.texts.at(0), "authored-by") !== undefined),
   latest: s.boards.map(({ board }) => principalOf(board.latest, "authored-by") !== undefined),
   chosen: s.boards.map(({ board }) => principalOf(board.chosen, "authored-by") !== undefined),
@@ -546,12 +547,15 @@ export const App = pattern((s: PatternState<State>) => ({
 import {App} from "./app.ts";
 import {Board} from "./board.ts";
 export const kept = test("keeps the author of a text of another instance", t => {
-  const ada = t.owner("Ada");
+  const ada = t.owner("Ada"), ben = t.writer("Ben");
   const board = Board({});
   const app = App({});
   return [
     ada.sends(board.add, { text: "note" }),
-    ada.sends(app.link, { board }),
+    ben.sends(app.link, { board }),
+    ben.sees(app.text, ["note"]),
+    ben.sees(app.own, [false]),
+    ada.sees(app.own, [true]),
     ada.sees(app.latest, [true]),
     ada.sees(app.changed, [false]),
     ada.sees(app.listed, [true]),
@@ -741,15 +745,15 @@ ada.sends(main.open,{{text:"Late"}}){steps}"#
     ] {
         let report = run(
             looped,
-            r#".refused("policy"),ada.sees(main.lines,[]),ada.sees(main.shared,0)"#,
+            r#".refused("unsupported"),ada.sees(main.lines,[]),ada.sees(main.shared,0)"#,
         );
         assert!(report.contains("PASS"), "{looped}: {report}");
     }
 }
 
-// A server refuses the same creation.
+// A server makes the same instance. Nobody reads its text yet.
 #[test]
-fn a_creation_that_names_no_reader_is_refused() {
+fn a_creation_can_name_a_list_without_readers() {
     let main = r#"import {handler, pattern, UI, type Confidential, type Default, type InstanceRef, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
 type Letter = { readers: Principal[]; text: Confidential<string, readonly [UserRole<"readers">]> };
 type Card = { title: string };
@@ -766,10 +770,10 @@ export const letters = test("letters", t => {
   const ada = t.owner("Ada");
   const app = App({});
   return [
-    ada.sends(app.write, { alone: true }).refused("invalid"),
-    ada.sees(app.titles, []),
-    ada.sends(app.write, { alone: false }),
+    ada.sends(app.write, { alone: true }),
     ada.sees(app.titles, ["Letter"]),
+    ada.sends(app.write, { alone: false }),
+    ada.sees(app.titles, ["Letter", "Letter"]),
   ];
 });"#;
     let report = list_test(main, tests);
@@ -808,10 +812,46 @@ fn a_function_in_a_handler_creates_an_instance() {
         r#"ada.sends(main.open,{text:"Good"}),ada.sends(main.open,{text:"Fair"}),
 ada.sees(main.lines,["Rye 1: Good 3 -","Oat 1: Fair 3 -"])"#,
     );
+    // The function can return before it creates.
+    let found = r#"const make=(name:string):Ref|null=>{if(name==="")return null;for(const visit of s.visits){if(visit.note!==name)continue;const bakery:Ref=Bakery({name:"Rye",reviews:[{text}]});return bakery;}return null;};const bakery=make(text);if(bakery)s.bakeries.push({bakery});"#;
+    run(
+        found.into(),
+        r#"ada.sends(main.visit,{note:"Good"}),ada.sends(main.open,{text:"Fair"}),
+ada.sees(main.lines,[]),ada.sends(main.open,{text:"Good"}),ada.sees(main.lines,["Rye 1: Good 3 -"])"#,
+    );
     // One event can create only one instance.
     run(
         format!(r#"{push}add("Rye");add("Oat");"#),
-        r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+        r#"ada.sends(main.open,{text:"Good"}).refused("unsupported"),ada.sees(main.lines,[])"#,
+    );
+}
+
+#[test]
+fn a_handler_creates_an_instance_in_the_place_that_an_event_reaches() {
+    let create = r#"const bakery:Ref=Bakery({name:"Rye",reviews:[{text}]});
+    s.bakeries.push({bakery});"#;
+    let run = |body: &str, steps: &str| {
+        let edit = |main: String| {
+            assert!(main.contains(create));
+            main.replace(create, body)
+        };
+        let report = bakery_test(edit, r#"name:"Rye",reviews:[{text}]"#, steps);
+        assert!(report.contains("PASS"), "{body}: {report}");
+    };
+    run(
+        &format!(
+            r#"if(text==="Good"){{{create}}}else{{const other:Ref=Bakery({{name:"Oat"}});s.bakeries.push({{bakery:other}});}}"#
+        ),
+        r#"ada.sends(main.open,{text:"Fair"}),ada.sends(main.open,{text:"Good"}),
+ada.sees(main.lines,["Oat 0: ","Rye 1: Good 3 -"])"#,
+    );
+    // The event that reaches both creations changes nothing.
+    run(
+        &format!(
+            r#"{create}if(text==="Good"){{const other:Ref=Bakery({{name:"Oat"}});s.bakeries.push({{bakery:other}});}}"#
+        ),
+        r#"ada.sends(main.open,{text:"Good"}).refused("unsupported"),ada.sees(main.lines,[]),
+ada.sends(main.open,{text:"Fair"}),ada.sees(main.lines,["Rye 1: Fair 3 -"])"#,
     );
 }
 
@@ -958,12 +998,13 @@ fn private_values_refuse_the_first_rows() {
 }
 
 #[test]
-fn nested_instance_arguments_check_the_contract_even_when_the_handler_ignores_them() {
+fn a_handler_takes_an_instance_that_gives_less_than_it_declares() {
     let book = r#"import {handler, pattern, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
 type Card = { title:string };
 type State = {count:Default<number,0>};
 const append = handler<{items:{piece:InstanceRef<Card>}[]}, State>((_,s)=>{s.count++;});
-export const Book = pattern((s:PatternState<State>)=>({append:append(s),count:s.count}));"#;
+const read = handler<{piece:InstanceRef<Card>}, State>(({piece},s)=>{if(piece.title==="A")s.count+=10;});
+export const Book = pattern((s:PatternState<State>)=>({append:append(s),read:read(s),count:s.count}));"#;
     let test = r#"import {test} from "@commonfabric/pattern-language/test";
 import {Book} from "./book.tsx";
 import {Note} from "./note.tsx";
@@ -972,9 +1013,12 @@ export const nested = test("nested providers", t=>{
     const note = Note({title:"A"});
     const book = Book({});
     return [
-        ada.sends(book.append, {items:[{piece:note},{piece:book}]}).refused("not-found"),
-        ada.sends(book.append, {items:[{piece:note}]}),
-        ada.sees(book.count, 1)
+        ada.sends(book.append, {items:[{piece:note},{piece:book}]}),
+        ada.sees(book.count, 1),
+        ada.sends(book.read, {piece:note}),
+        ada.sees(book.count, 11),
+        ada.sends(book.read, {piece:book}).refused("handler"),
+        ada.sees(book.count, 11)
     ];
 });"#;
     let plan = compile_test_bundle(&CompileRequest {
@@ -1151,6 +1195,47 @@ export const loops = test("loops", t => {
 }
 
 #[test]
+fn a_handler_reads_a_mail_message_and_stores_its_parts() {
+    let main = r##"import {decode, type Default, handler, parseMail, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Letter { from: string; subject: string; text: string; sent?: Temporal.Instant; file?: Uint8Array; name: string }
+type State = { letters: Default<Letter[], []>; problems: Default<string, ""> };
+const receive = handler<{ raw: string }, State>(({ raw }, s) => {
+  const mail = parseMail(new TextEncoder().encode(raw));
+  const file = mail.attachments[0];
+  const sent = decode<Temporal.Instant>(mail.date ?? "");
+  s.letters.push({
+    from: mail.from[0]?.address ?? "",
+    subject: mail.subject ?? "",
+    text: mail.text ?? "",
+    sent: sent.status === "fulfilled" ? sent.value : undefined,
+    file: file?.content,
+    name: file?.filename ?? "",
+  });
+  s.problems = mail.problems.join(" ");
+});
+export const App = pattern((s: PatternState<State>) => ({
+  shown: s.letters.map((l) => `${l.from}|${l.subject}|${l.text}|${l.sent?.epochMilliseconds ?? 0}|${l.name}|${l.file?.length ?? 0}`).join(";"),
+  problems: s.problems,
+  receive: receive(s),
+}));"##;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const reads = test("reads", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.receive, { raw: "From: Ann <ann@example.com>\nSubject: =?utf-8?Q?Gr=C3=BC=C3=9Fe?=\nDate: 1 Jan 1970 00:00:01 +0000\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nHello\n--b\nContent-Type: application/pdf; name=a.pdf\nContent-Transfer-Encoding: base64\n\nJVBERg==\n--b--\n" }),
+    ada.sees(app.shown, "ann@example.com|Gr\u00fc\u00dfe|Hello|1000|a.pdf|4"),
+    ada.sees(app.problems, ""),
+    ada.sends(app.receive, { raw: "Subject\n\n" }),
+    ada.sees(app.problems, "A line among the headers is not a header."),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_view_calls_a_generic_function_with_several_type_arguments() {
     let main = r##"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 type State = { items: Default<{ name: string | null; count: number }[], []> };
@@ -1254,6 +1339,43 @@ export const posts = test("posts", t => {
   ];
 });"##;
     let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Trimming keeps the writer's name. Typing the same text changes the byline.
+#[test]
+fn a_page_checks_who_typed_the_trimmed_text_it_shows() {
+    let main = r#"import {handler, pattern, UI, type AuthoredByCurrentUser,
+  type Default, type PatternState, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+type State = {
+  body: AuthoredByCurrentUser<WriteAuthorizedBy<Default<string, "">, typeof write>>;
+};
+const write = handler<{value:string}, State>(({value}, s) => { s.body = value.trim(); });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <input aria-label="Note" onInput={write(s)}/>
+    <cf-author role="note" aria-label="Writer" $value={s.body}/>
+    <span role="note" aria-label="Body">{s.body}</span>
+  </div>,
+}));"#;
+    let test = r#"import {control, field, test} from "@commonfabric/pattern-language/test";
+import Note from "./main.tsx";
+export const claim = test("who typed the note", t => {
+  const ada = t.owner("Ada"), ben = t.writer("Ben");
+  const page = Note({});
+  return [
+    ada.sees(control("note", "Writer").textContent, "Unknown author"),
+    ada.fills(field("Note"), "  plum  "),
+    ben.sees(control("note", "Body").textContent, "plum"),
+    ada.sees(control("note", "Writer").textContent, "You"),
+    ben.sees(control("note", "Writer").textContent, name => name !== "You" && name !== "Unknown author"),
+    ben.fills(field("Note"), "plum"),
+    ada.sees(control("note", "Body").textContent, "plum"),
+    ben.sees(control("note", "Writer").textContent, "You"),
+    ada.sees(control("note", "Writer").textContent, name => name !== "You" && name !== "Unknown author"),
+  ];
+});"#;
+    let report = list_test(main, test);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
@@ -1436,6 +1558,100 @@ export const joined = test("joined", t => {
 });"#;
     let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_press_at_a_place_differs_from_one_with_the_keyboard() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI} from "@commonfabric/pattern-language";
+type State = {
+  log: Default<string, "">; pins: Default<number, 0>; folds: Default<number, 0>;
+  kept: TrustedActionWrite<Default<string, "">, typeof keep, "Keep", "Map">;
+};
+const pin = handler<{ x?: number; y?: number }, Pick<State, "log">>((e, s) => {
+  s.log = e.x === undefined ? "no place" : `${e.x} ${e.y ?? 0}`;
+});
+const down = handler<{ fractionX?: number }, Pick<State, "pins">>((e, s) => { s.pins = e.fractionX ?? 0; });
+const fold = handler<void, Pick<State, "folds">>((_, s) => { s.folds = s.folds + 1; });
+const keep = handler<{ fractionX?: number; fractionY?: number }, Pick<State, "kept" | "log">>((e, s) => {
+  s.kept = e.fractionX === undefined ? "no place" : `${e.fractionX} ${e.fractionY ?? 0}`;
+});
+export default pattern((s: PatternState<State>) => {
+  const put = pin(s);
+  const save = keep(s);
+  return {
+    log: s.log,
+    pins: s.pins,
+    folds: s.folds,
+    kept: s.kept,
+    [UI]: <main>
+      <button aria-label="Map" onPointerDown={down(s)}
+        onClick={(e) => put({ x: e.fractionX, y: e.fractionY })} />
+      <cf-collapsible oncf-toggle={fold(s)}>
+        <button slot="trigger" aria-label="Fold" onPointerDown={down(s)}
+          onClick={(e) => put({ x: e.fractionX, y: e.fractionY })} />
+      </cf-collapsible>
+      <section data-ui-pattern="Map" data-ui-event-integrity="Map">
+        <button data-ui-action="Keep" discloses={[s.log]} onPointerDown={down(s)}
+          onClick={save}>Keep</button>
+        <p>{s.log}</p>
+      </section>
+    </main>,
+  };
+});"#;
+    let tests = r#"import {button, test} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const places = test("places", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Map"), { at: [0.25, 0.75] }),
+    ada.sees(page.log, "0.25 0.75"),
+    ada.sees(page.pins, 0.25),
+    ada.presses(button("Map")),
+    ada.sees(page.log, "no place"),
+    ada.sees(page.pins, 0.25),
+  ];
+});
+export const trigger = test("a trigger", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Fold"), { at: [0.5, 0.125] }),
+    ada.sees(page.log, "0.5 0.125"),
+    ada.sees(page.pins, 0.5),
+    ada.sees(page.folds, 1),
+  ];
+});
+export const reviewed = test("a reviewed button", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Keep"), { at: [0.5, 0.25] }),
+    ada.sees(page.kept, "0.5 0.25"),
+    ada.sees(page.pins, 0.5),
+    ada.presses(button("Keep")),
+    ada.sees(page.kept, "no place"),
+    ada.sees(page.pins, 0.5),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+
+    // A component sends no place, so the step does not pass without one.
+    let native = r#"<button data-ui-action="Keep" discloses={[s.log]} onPointerDown={down(s)}
+          onClick={save}>Keep</button>"#;
+    let component = r#"<cf-button data-ui-action="Keep" discloses={[s.log]}
+          onClick={() => save({})}>Keep</cf-button>"#;
+    // A chip draws its remove button itself.
+    let chip = r#"<cf-chip label="Keep" removable oncf-remove={fold(s)} />"#;
+    let chip = format!("{native}{chip}");
+    let removed = tests.replace(r#"button("Keep")"#, r#"button("Remove Keep")"#);
+    assert!(main.contains(native));
+    for (element, tests) in [(component, tests), (chip.as_str(), removed.as_str())] {
+        let report = list_test(&main.replace(native, element), tests);
+        let message = "`at` needs a native element";
+        assert!(report.to_string().contains(message), "{report}");
+    }
 }
 
 #[test]
@@ -2460,8 +2676,7 @@ fn a_listing_leaves_out_the_rows_a_member_may_not_see() {
 type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
 interface Review { text: string; stars: number }
 interface State { reviews: AllowListingSkip<Confidential<Default<Review[], []>, Own>> }
-type Added = { text: Confidential<string, Own>; stars: Confidential<number, Own> };
-const add = handler<Added, State>(({text, stars}, s) => { s.reviews.push({text, stars}); });
+const add = handler<Review, State>(({text, stars}, s) => { s.reviews.push({text, stars}); });
 export default pattern((s: PatternState<State>) => {
   const all = s.reviews;
   return {
@@ -2521,6 +2736,186 @@ export const own = test("own", t => {
             "{source}: {report}"
         );
     }
+}
+
+/// Runs steps of Ada, who installs the pattern, and Ben over a note that only
+/// the person who stored it may read. `written` counts the writes for everybody.
+fn note_test(arguments: &str, steps: &str) -> Report {
+    let main = r#"import {type Confidential, type CurrentPrincipal, type Default,
+  handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Line { text: string }
+interface State {
+  note: Confidential<Default<string, "">, Own>;
+  lines: Confidential<Default<Line[], []>, Own>;
+  written: Default<number, 0>;
+}
+const write = handler<Line, State>(({text}, s) => { s.note = text; s.written = s.written + 1; });
+const add = handler<Line, State>(({text}, s) => { s.lines.push({text}); s.written = s.written + 1; });
+const count = handler<void, State>((_, s) => { s.written = s.written + 1; });
+export default pattern((s: PatternState<State>) => ({
+  write: write(s), add: add(s), count: count(s), note: s.note, written: s.written,
+  lines: s.lines.map(line => ({text: line.text})),
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const own = test("own", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = App(ARGUMENTS);
+  return [STEPS];
+});"#;
+    let tests = tests
+        .replace("ARGUMENTS", arguments)
+        .replace("STEPS", steps);
+    list_test(main, &tests)
+}
+
+#[test]
+fn a_private_field_belongs_to_the_person_who_wrote_it_last() {
+    let report = note_test(
+        "{}",
+        r#"ben.sees(app.note, ""),
+        ada.sends(app.write, {text: "One"}),
+        ada.sends(app.write, {text: "Two"}),
+        ben.sends(app.count, undefined),
+        ada.sees(app.note, "Two"),
+        ben.sees(app.written, 3),
+        ben.sends(app.write, {text: "Three"}),
+        ben.sees(app.note, "Three"),
+        ada.sees(app.written, 4)"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Each step before the last one passes. The last one asks for a value that
+/// another person stored.
+#[test]
+fn a_member_does_not_read_what_another_one_stored_in_a_private_place() {
+    for (arguments, steps) in [
+        (
+            "{}",
+            r#"ada.sends(app.write, {text: "One"}), ada.sees(app.note, "One"),
+            ben.sees(app.note, "One")"#,
+        ),
+        (
+            "{}",
+            r#"ada.sends(app.write, {text: "One"}), ben.sends(app.write, {text: "Two"}),
+            ben.sees(app.note, "Two"), ada.sees(app.note, "Two")"#,
+        ),
+        (
+            "{}",
+            r#"ada.sends(app.add, {text: "One"}), ada.sees(app.lines, [{text: "One"}]),
+            ben.sees(app.lines, [{text: "One"}])"#,
+        ),
+        // Ada gave the first values when she installed the pattern.
+        (
+            r#"{note: "One"}"#,
+            r#"ada.sees(app.note, "One"), ben.sees(app.note, "One")"#,
+        ),
+        (
+            r#"{lines: [{text: "One"}]}"#,
+            r#"ada.sees(app.lines, [{text: "One"}]), ben.sees(app.lines, [{text: "One"}])"#,
+        ),
+    ] {
+        let report = note_test(arguments, steps);
+        assert_eq!(report.kind, ResultKind::TestFailed, "{steps}: {report}");
+        let failure = report.tests[0].failure.as_ref().unwrap();
+        assert!(steps.ends_with(&failure.step), "{steps}: {report}");
+    }
+}
+
+/// A missing role input has its declared default. The supplied note and the
+/// reference both belong to Ada, who installed them.
+#[test]
+fn an_installer_can_give_a_private_reference_and_a_note_with_a_default_roster() {
+    let board = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+export const Board = pattern((s: PatternState<{revision: number}>) => ({revision: s.revision}));"#;
+    let main = r#"import {pattern, type AnyOf, type Confidential, type CurrentPrincipal,
+  type Default, type InstanceRef, type PatternState, type Principal,
+  type UserRole} from "@commonfabric/pattern-language";
+type Me = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+type Readers = readonly [AnyOf<readonly [Me, UserRole<"staff">]>];
+interface State {
+  board: Confidential<InstanceRef<{revision: number}>, readonly [Me]>;
+  staff: Default<Principal[], []>;
+  note: Confidential<string, Readers>;
+}
+export const App = pattern((s: PatternState<State>) => ({
+  note: s.note,
+  revision: s.board.revision,
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+import {Board} from "./board.ts";
+export const own = test("installer", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const board = Board({revision: 7});
+  const app = App({board, note: "One"});
+  return [ada.sees(app.note, "One"), ada.sees(app.revision, 7), STEP];
+});"#;
+    for step in [r#"ben.sees(app.note, "One")"#, "ben.sees(app.revision, 7)"] {
+        let plan = compile_test_bundle(&CompileRequest {
+            entry: "main.test.tsx".into(),
+            modules: [
+                ("main.test.tsx".into(), tests.replace("STEP", step)),
+                ("main.tsx".into(), main.into()),
+                ("board.ts".into(), board.into()),
+            ]
+            .into(),
+            lock: None,
+            lock_mode: LockMode::Init,
+            edits: Default::default(),
+            limits: Default::default(),
+        })
+        .unwrap();
+        let report = run_test_plan(&plan, 42, None);
+        assert_eq!(report.kind, ResultKind::TestFailed, "{report}");
+        assert_eq!(
+            report.tests[0].failure.as_ref().unwrap().step,
+            step,
+            "{report}"
+        );
+    }
+}
+
+/// The last step asks for a value that Ada's event gave the note.
+#[test]
+fn a_created_instance_keeps_private_what_it_got() {
+    let main = r#"import {type Confidential, type CurrentPrincipal, type Default, handler,
+  type InstanceRef, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Card { title: string; wish: string }
+export const Note = pattern((s: PatternState<{title: string; wish: Confidential<string, Own>}>) => ({
+  title: s.title, wish: s.wish, [UI]: <p>{s.title}</p>,
+}));
+interface State { cards: Default<{ card: InstanceRef<Card> }[], []> }
+const make = handler<void, State>((_, s) => {
+  const card: InstanceRef<Card> = Note({title: "New", wish: "Rye"});
+  s.cards.push({card});
+});
+export default pattern((s: PatternState<State>) => ({
+  make: make(s), titles: s.cards.map(row => row.card.title),
+  wishes: s.cards.map(row => row.card.wish),
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const own = test("own", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ada.sends(app.make, undefined),
+    ada.sees(app.wishes, ["Rye"]),
+    ben.sees(app.titles, ["New"]),
+    ben.sees(app.wishes, ["Rye"]),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::TestFailed, "{report}");
+    let failure = report.tests[0].failure.as_ref().unwrap();
+    assert_eq!(failure.step, r#"ben.sees(app.wishes, ["Rye"])"#, "{report}");
 }
 
 /// Two rules in sequence: a posted review is summarized by an agent run, and
@@ -2743,6 +3138,54 @@ const finish = handler<{ name: string }, State>(({ name }, s) => { s.done.push({
     ada.sees(app.sent, [{ pending: false }])"#,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_call_reads_what_a_handler_returned_from_a_branch() {
+    let report = rule_test(
+        r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
+  s.copies.push({ name });
+  if (name === "fig") return;
+  for (const row of s.items) { if (row.name === "plum" && name === "plum") return "a " + row.name; }
+  s.done.push({ name });
+  return "no " + name;
+});"#,
+        r#"const copyItem = copy(s);
+  return { addItem, copyItem, copies: s.copies, done: s.done, sent: s.items.map(item => once<string>(copyItem, { name: item.name })) };"#,
+        r#"ada.sends(app.addItem, { name: "fig" }),
+    ada.sends(app.addItem, { name: "plum" }),
+    ada.sends(app.addItem, { name: "pear" }),
+    ada.sees(app.copies, [{ name: "fig" }, { name: "plum" }, { name: "pear" }]),
+    ada.sees(app.done, [{ name: "pear" }]),
+    ada.sees(app.sent, [{ pending: false }, { pending: false, result: "a plum" }, { pending: false, result: "no pear" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The type that a call names can list the same cases in another order.
+#[test]
+fn a_call_reads_which_record_a_handler_returned() {
+    let (size, name) = (
+        r#"{ kind: "size"; size: number }"#,
+        r#"{ kind: "name"; name: string }"#,
+    );
+    for [first, second] in [[size, name], [name, size]] {
+        let body = format!(
+            "const copyItem = copy(s);
+  return {{ addItem, copyItem, sent: s.items.map(item => once<{first} | {second}>(copyItem, {{ name: item.name }})) }};"
+        );
+        let report = rule_test(
+            r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
+  if (name === "fig") return { kind: "size", size: 3 } as const;
+  return { kind: "name", name } as const;
+});"#,
+            &body,
+            r#"ada.sends(app.addItem, { name: "fig" }),
+    ada.sends(app.addItem, { name: "plum" }),
+    ada.sees(app.sent, [{ pending: false, result: { kind: "size", size: 3 } }, { pending: false, result: { kind: "name", name: "plum" } }])"#,
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{first}: {report}");
+    }
 }
 
 #[test]
@@ -3018,7 +3461,7 @@ export const rules = test("rules", t => {
   return [
     ada.sends(app.makeCard, { title: "One" }),
     ada.sends(app.add, { name: "Two" }),
-    ada.sees(app.sent, [{ error: "policy" }]),
+    ada.sees(app.sent, [{ error: "unsupported" }]),
     ada.sees(app.titles, ["One"]),
   ];
 });"#;
@@ -3234,7 +3677,28 @@ export const items = test("items", t => {
 fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     let body =
         r#"return { addItem, runs: s.items.map(item => agent<string>({ prompt: item.name })) };"#;
-    for reply in [r#"{ error: "Timeout" }"#, r#"{ ok: "not JSON" }"#] {
+    for (reply, error, class) in [
+        (r#"{ error: "Timeout" }"#, "Agent request failed", "gateway"),
+        (r#"{ error: "Closed" }"#, "Agent request failed", "gateway"),
+        (
+            r#"{ error: "Connector" }"#,
+            "Agent request failed",
+            "gateway",
+        ),
+        (r#"{ ok: "" }"#, "Agent request failed", "other"),
+        (r#"{ ok: "7" }"#, "Agent request failed", "other"),
+        (r#"{ ok: "No agent ran." }"#, "No agent ran.", "other"),
+        (
+            r#"{ ok: "!limit\nRequest limit." }"#,
+            r#"!limit\nRequest limit."#,
+            "other",
+        ),
+        (
+            r#"{ ok: "!unknown\nReason." }"#,
+            r#"!unknown\nReason."#,
+            "other",
+        ),
+    ] {
         let report = rule_test(
             "",
             body,
@@ -3245,7 +3709,7 @@ fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     mock("harness", {reply}),
     ada.sees(app.runs, [{{ pending: true, error: undefined }}]),
     wait(1),
-    ada.sees(app.runs, [{{ pending: false, error: "Agent request failed" }}])"#
+    ada.sees(app.runs, [{{ pending: false, error: "{error}", stopClass: "{class}" }}])"#
             ),
         );
         assert_eq!(report.kind, ResultKind::Passed, "{report}");
@@ -3351,6 +3815,36 @@ fn removing_a_row_cancels_its_request() {
     mock("model", { ok: "taste" }),
     wait(1),
     ada.sees(app.reviews, [{ text: "sweet", topic: "taste" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Removing a review as a reader releases its demand without replacing the
+/// writer who requested the other review.
+#[test]
+fn a_reader_can_release_a_rules_demand() {
+    let source = REVIEW_TOPICS
+        .replace("type Default,", "type AdmitsSender, type Default,")
+        .replace(
+            "handler<{ text: string },",
+            "handler<AdmitsSender<{ text: string }>,",
+        );
+    let report = list_test(
+        &source,
+        r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Reviews from "./main.tsx";
+export const topics = test("topics", t => {
+  const ada = t.owner("Ada");
+  const lin = t.reader("Lin");
+  const app = Reviews({});
+  return [
+    ada.sends(app.add, { texts: ["cheap", "sweet"] }),
+    lin.sends(app.remove, { text: "cheap" }),
+    mock("model", { ok: "taste" }),
+    wait(1),
+    ada.sees(app.reviews, [{ text: "sweet", topic: "taste" }]),
+  ];
+});"#,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
@@ -3900,6 +4394,74 @@ export const endless = test("endless", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// A round costs 67 units, so the server's budget of 1,000,000 is enough for
+/// 14,924 rounds.
+#[test]
+fn a_handler_has_the_budget_that_the_server_gives_it() {
+    let app = r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { total: Default<number, 0> };
+const count = handler<{ rounds: number }, State>(({ rounds }, s) => {
+  let n = 0;
+  for (let i = 0; i < rounds; i++) n = n + 1;
+  s.total = n;
+});
+export default pattern((s: PatternState<State>) => ({ count: count(s), total: s.total }));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const budget = test("budget", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.count, { rounds: 14_800 }),
+    ada.sees(app.total, 14_800),
+    ada.sends(app.count, { rounds: 15_100 }).refused("budget"),
+    ada.sees(app.total, 14_800),
+  ];
+});"#;
+    let report = list_test(app, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_stored_row_cannot_refer_to_a_row_of_a_tab() {
+    let app = r#"import {handler, pattern, type Default, type PatternState, type PerSession} from "@commonfabric/pattern-language";
+interface Draft { title: string }
+interface State {
+  drafts: PerSession<Default<Draft[], []>>;
+  saved: Default<{ draft: Draft }[], []>;
+  picked: PerSession<Default<{ draft: Draft }[], []>>;
+}
+const save = handler<{ title: string }, State>(({ title }, s) => {
+  s.drafts.push({ title });
+  const draft = s.drafts.at(-1);
+  if (draft === undefined) throw new Error("There is no draft.");
+  s.saved.push({ draft });
+});
+const pick = handler<{ title: string }, State>(({ title }, s) => {
+  s.drafts.push({ title });
+  const draft = s.drafts.at(-1);
+  if (draft === undefined) throw new Error("There is no draft.");
+  s.picked.push({ draft });
+});
+export default pattern((s: PatternState<State>) => ({
+  save: save(s), pick: pick(s), saved: s.saved.length, picked: s.picked.length,
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const rows = test("rows", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.save, { title: "Bread" }).refused("invalid"),
+    ada.sees(app.saved, 0),
+    ada.sends(app.pick, { title: "Bread" }),
+    ada.sees(app.picked, 1),
+  ];
+});"#;
+    let report = list_test(app, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 #[test]
 fn an_endless_loop_in_a_function_of_a_view_refuses_the_query_of_that_view() {
     let app = r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
@@ -3961,4 +4523,60 @@ export const pages = test("converts each page once", t => {
 });"##;
     let report = list_test(source, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// A page stores lines, and its cards give lines of the page or of their own. Each
+/// field is there in both cases. Only a line of the page can change through the page.
+#[test]
+fn a_page_reads_and_changes_the_lines_that_a_card_returns() {
+    let source = r#"import {handler, pattern, UI, type Default, type InstanceRef, type JSX, type PatternState} from "@commonfabric/pattern-language";
+interface Line { text: string; rank: number; note?: string }
+interface Named { name: string }
+interface Shown { texts: Line[] }
+type CardInput = { lines: Line[] };
+export const Card = pattern<CardInput, { texts: Line[]; named: Named[]; [UI]: JSX.Element }>((s: PatternState<CardInput>) => ({
+  texts: TEXTS, named: s.lines.map(l => ({ name: l.text })), [UI]: <p>card</p>,
+}));
+type Page = { lines: Line[]; cards: Default<{ piece: InstanceRef<Shown> }[], []> };
+const fill = handler<{}, Page>((_, s) => { for (const text of ["a", "b"]) s.lines.push({ text, rank: 2 }); });
+const make = handler<{}, Page>((_, s) => { const piece: InstanceRef<Shown> = Card({ lines: GIVEN }); s.cards.push({ piece }); });
+const up = handler<{}, Page>((_, s) => { for (const c of s.cards) for (const line of c.piece.texts) line.rank = line.rank + 10; });
+export default pattern((s: PatternState<Page>) => ({
+  fill: fill(s), make: make(s), up: up(s),
+  ranks: s.lines.map(l => ({ text: l.text, rank: l.rank })),
+  shown: s.cards.map(c => ({ rows: c.piece.texts.map(t => ({ text: t.text, rank: t.rank, note: t.note ?? "none" })) })),
+  [UI]: <main>page</main>,
+}));"#;
+    let tests = |steps: &str| {
+        format!(
+            r#"import {{test}} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const returned = test("reads the lines of a card", t => {{
+  const ada = t.owner("Ada");
+  const page = Page({{ lines: [] }});
+  return [ada.sends(page.fill, {{}}), ada.sends(page.make, {{}}), {steps}];
+}});"#
+        )
+    };
+    let shared = r#"
+        ada.sees(page.shown, [{ rows: [{ text: "a", rank: 2, note: "none" }, { text: "b", rank: 2, note: "none" }] }]),
+        ada.sends(page.up, {}),
+        ada.sees(page.ranks, [{ text: "a", rank: 12 }, { text: "b", rank: 12 }]),
+        ada.sees(page.shown, [{ rows: [{ text: "a", rank: 12, note: "none" }, { text: "b", rank: 12, note: "none" }] }])"#;
+    let own = r#"ada.sees(page.shown, [{ rows: [{ text: "own", rank: 5, note: "n" }] }])"#;
+    for texts in [
+        "s.lines",
+        "s.lines.toSorted((a, b) => b.rank - a.rank)",
+        "s.lines.filter(l => l.rank > 1)",
+        "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 3)",
+    ] {
+        for (given, steps) in [
+            ("s.lines", shared),
+            ("[{ text: \"own\", rank: 5, note: \"n\" }]", own),
+        ] {
+            let source = source.replace("TEXTS", texts).replace("GIVEN", given);
+            let report = list_test(&source, &tests(steps));
+            assert_eq!(report.kind, ResultKind::Passed, "{given} {texts}: {report}");
+        }
+    }
 }

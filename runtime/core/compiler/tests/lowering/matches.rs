@@ -133,8 +133,7 @@ fn what_a_match_shows_about_a_private_text_stays_private() {
             .replace("HELPER\n", "")
             .replace("Confidential<number, Team>", "Confidential<string, Team>")
             .replace("LIST", &format!("s.items.map(i => i.n + ({read}))"));
-        let d = refused(&request(&source), "D18");
-        assert!(d.message.contains("reads secret"), "{read} {d:?}");
+        private_output(&request(&source), "secret");
         accepted(&request(
             &source.replace("Confidential<string, Team>", "string"),
         ));

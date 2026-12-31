@@ -92,11 +92,13 @@ history joined to its new name.
 ### Running what a pull request leaves out
 
 A pull request's continuous-integration run does not run every test. It runs
-the test files the change edits and a fixed budget of others chosen by their
-history (`DISCRETIONARY_SECONDS`), as [test selection](test-selection.md)
-describes. A test that imports a changed module can therefore go unrun until
-the default branch runs everything. Before opening a pull request, run those
-tests rather than tests the pull request will run anyway:
+the test files the change edits, the tests that the topology declares it to
+reach, such as the integration tests of most Rust crates, and a fixed budget of
+others chosen by their history (`DISCRETIONARY_SECONDS`), as
+[test selection](test-selection.md) describes. A test that imports a changed
+module can therefore go unrun until the default branch runs everything. Before
+opening a pull request, run those tests rather than tests the pull request will
+run anyway:
 
 ```bash
 deno task test-gap --dry-run   # what would run, and what it is projected to cost
@@ -118,7 +120,8 @@ machine lacks something for, with the commands that run the Rust ones. The last
 line says how many units and tests neither the pull request nor the run covers,
 except those that a stopped run did not get to: a warning reports that. Read
 both before you write that every test the change reaches has passed, and say so
-only of the ways of reaching that the section below names. [Running locally what
+only of the ways of reaching that the section below names. A run that could
+start none of the tests exits with 3, not with 0. [Running locally what
 a pull request leaves
 out](test-selection.md#running-locally-what-a-pull-request-leaves-out) has the
 detail. A `ci:` label on the pull request makes continuous integration itself

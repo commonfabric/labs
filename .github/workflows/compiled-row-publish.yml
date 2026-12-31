@@ -88,6 +88,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/publication"
           cp runtime/core/target/release/cf "$RUNNER_TEMP/publication/cf"
+          # The names of the functions in the stack of a stopped browser core.
+          # Without them the binary is still published.
+          cp runtime/core/target/browser/commonfabric_core_wasm.wasm.names \
+            "$RUNNER_TEMP/publication/" ||
+            echo "::warning::No names for the functions of the browser module"
           cd "$RUNNER_TEMP/publication"
           shasum -a 256 cf > SHA256SUMS
           cat SHA256SUMS
@@ -142,6 +147,20 @@ jobs:
   test:
     needs: build
     if: *release
+    # The two parts run at the same time, so that neither comes near the bound
+    # on the step that runs it. Both run to their ends, and `publish` needs both.
+    name: test (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: shell
+            files: runtime/shell/test/row-shell-browser.test.ts
+          - part: host, assets and entry
+            files: >-
+              runtime/shell/test/row-host-browser.test.ts
+              runtime/shell/test/row-assets.test.ts
+              runtime/shell/test/row-entry.test.ts
     # The lanes' runner, so the WebKit this checks is the one they test.
     runs-on: ubuntu-latest
     timeout-minutes: *job-timeout
@@ -210,10 +229,7 @@ jobs:
         timeout-minutes: *work-timeout
         run: |
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
-            runtime/shell/test/row-shell-browser.test.ts \
-            runtime/shell/test/row-host-browser.test.ts \
-            runtime/shell/test/row-assets.test.ts \
-            runtime/shell/test/row-entry.test.ts
+            ${{ matrix.files }}
 
   # Watershed starts the new cf on data that the published one wrote. This job
   # reports whether the new cf can go on with such data. It does not stop a

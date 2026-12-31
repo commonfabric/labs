@@ -208,6 +208,7 @@ impl Opened {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         });
         Message::Binary(event.encode().unwrap().into())
     }
@@ -390,7 +391,7 @@ async fn a_waiting_event_is_refused_when_its_session_loses_its_authority() -> Ho
     let refused = page.author.answer(31).await;
     assert!(
         matches!(&refused.outcomes[0].kind, Outcome::Refused { reason }
-            if reason.class() == ReasonClass::Policy),
+            if reason.class() == ReasonClass::ENDED),
         "{refused:?}"
     );
     assert_eq!(page.author.closing().await, Closing::Authority);

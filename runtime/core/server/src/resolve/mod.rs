@@ -5,6 +5,7 @@ mod session;
 pub use session::SessionIds;
 pub(crate) use session::{
     MountIdentity, RoutedSession, RoutedSessions, checked_event_arguments, valid_principals,
+    valid_tab_values,
 };
 
 use crate::{
@@ -22,7 +23,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel, Label, make_principal};
+use commonfabric_core_kernel::{Atom, Clearance, FactoredLabel, Label, ReadLimit, make_principal};
 use commonfabric_core_store::{
     LabelClassId,
     binding::{Row, Store},
@@ -46,6 +47,7 @@ pub(crate) struct PathReader<'a> {
     /// The DID that stands for the reader in a policy.
     name: String,
     admits: Admits<'a>,
+    grant: Option<(String, Admits<'a>)>,
     /// The plans that the server keeps for the space.
     plans: Option<&'a SpacePlans>,
     /// The step from each wrapper that a path has left through its input.
@@ -57,9 +59,16 @@ impl<'a> PathReader<'a> {
         Self {
             name,
             admits,
+            grant: None,
             plans: None,
             steps: Default::default(),
         }
+    }
+
+    /// A session with its own access can also read for another person.
+    pub(crate) fn with_grant(mut self, name: String, admits: Admits<'a>) -> Self {
+        self.grant = Some((name, admits));
+        self
     }
 
     /// Uses the plans that are already checked instead of decoding them.
@@ -79,24 +88,33 @@ impl<'a> PathReader<'a> {
         class: LabelClassId,
         labels: &LabelStore,
     ) -> Option<(Label, bool)> {
-        let mut declared = Label::default();
-        for policy in policies {
-            let audience = crate::exec_core::audience(policy, &self.name, roles).ok()?;
-            declared.confidentiality.extend(audience.confidentiality);
-        }
-        let admits =
-            |label: &Label| label.confidentiality.is_empty() || (self.admits)(label, labels);
         // A label that cannot leave its store does not go with the values.
         let stored = crate::exec_core::portable_class(labels, class).ok();
-        let joined = stored.map(|mut label| {
-            let clauses = declared.confidentiality.iter().cloned();
-            label.confidentiality.extend(clauses);
-            label
-        });
-        match joined.filter(&admits) {
-            Some(label) => Some((label, true)),
-            None => admits(&declared).then_some((declared, false)),
+        let mut hidden = None;
+        let own = std::iter::once((&self.name, &self.admits));
+        let grant = self.grant.as_ref().map(|(name, admits)| (name, admits));
+        // Bind CurrentPrincipal and check the whole input for the same reader.
+        // A reference hidden from the session may still be visible to its grant.
+        for (name, admits) in own.chain(grant) {
+            let mut declared = Label::default();
+            for policy in policies {
+                let audience = crate::exec_core::audience(policy, name, roles).ok()?;
+                declared.confidentiality.extend(audience.confidentiality);
+            }
+            let allows = |label: &Label| label.confidentiality.is_empty() || admits(label, labels);
+            if let Some(mut label) = stored.clone() {
+                label
+                    .confidentiality
+                    .extend(declared.confidentiality.iter().cloned());
+                if allows(&label) {
+                    return Some((label, true));
+                }
+            }
+            if hidden.is_none() && allows(&declared) {
+                hidden = Some((declared, false));
+            }
         }
+        hidden
     }
 }
 
@@ -126,6 +144,8 @@ pub(crate) struct Passed<T> {
     /// The wrapper whose input the reader may not read, if the path ends there.
     /// Only `Live::member_owner` states it.
     pub hidden: Option<T>,
+    /// The wrappers that the path goes through.
+    pub path: std::collections::BTreeSet<Identifier>,
 }
 
 impl<'a> ExportPath<'a> {
@@ -151,6 +171,7 @@ impl<'a> ExportPath<'a> {
             owner,
             label: self.label,
             hidden: None,
+            path: self.seen,
         }
     }
 
@@ -236,7 +257,7 @@ impl PathReader<'_> {
             return Ok(None);
         };
         let class = edge.map_or(0, |(_, class, _)| class);
-        let label = self.delegate_label(store, hash, plan, input, &bindings, class)?;
+        let label = self.delegate_label(store, (id, hash), plan, input, &bindings, class)?;
         Ok(label.map(|(label, follows)| {
             let next = edge.filter(|(.., known)| *known && follows);
             (label, next.map(|(instance, ..)| instance), follows)
@@ -246,7 +267,7 @@ impl PathReader<'_> {
     fn delegate_label(
         &self,
         store: &Store,
-        hash: PlanHash,
+        (id, hash): (Identifier, PlanHash),
         plan: &ExecutablePlan,
         input: InputId,
         bindings: &BTreeMap<InputId, Binding>,
@@ -256,9 +277,10 @@ impl PathReader<'_> {
             directory::application::{input_columns, inputs},
             exec_core::install::installed_lock,
         };
-        // Only a plan with policies needs its lock, which tells the column.
-        let policies = if plan.policies.is_empty() {
-            vec![]
+        // Use the same lock for the protected column and the lists that name its
+        // readers. A save and a release can have different locks for one plan.
+        let (policies, lock) = if plan.policies.is_empty() {
+            (vec![], None)
         } else {
             let Some(lock) = installed_lock(store, hash)? else {
                 return Ok(None);
@@ -268,12 +290,13 @@ impl PathReader<'_> {
             let Some(policies) = inputs::policies(plan, column) else {
                 return Ok(None);
             };
-            policies
+            (policies, Some(lock))
         };
         if class == 0 && policies.is_empty() {
             return Ok(Some((Label::default(), true)));
         }
         let mut labels = LabelStore::open(store)?;
+        let executable = plan;
         let roles = store.read(|s| {
             let plan = |hash| {
                 let bytes = s.plan_bytes(hash)?;
@@ -282,9 +305,13 @@ impl PathReader<'_> {
                     None => declared(hash, &bytes),
                 }))
             };
-            inputs::policy_roles(s, &mut labels, &policies, bindings, plan)
+            let id = Id::from_bytes(id);
+            let lenders = inputs::lenders(executable, bindings);
+            let present =
+                inputs::Present::stored(s, executable, lock.as_ref(), id, bindings, &lenders)?;
+            inputs::policy_roles(s, &mut labels, &policies, bindings, &present, plan, |_| {})
         })?;
-        Ok(roles.and_then(|roles| self.input_label(&policies, &roles, class, &labels)))
+        Ok(self.input_label(&policies, &inputs::people(roles), class, &labels))
     }
 }
 
@@ -324,6 +351,19 @@ impl Resolver<'_> {
         Some(self.verified.map_or(role, |a| role.min(a.cap())))
     }
 
+    /// The bound on the address and its owner belongs to the person as
+    /// whom this resolver reads (IDENT-17, IDENT-24).
+    pub(crate) fn read_limit(&self) -> Option<ReadLimit> {
+        let verified = self.verified?;
+        if self.actor == verified.access_principal() {
+            verified.limit(self.space, self.roles)
+        } else {
+            verified
+                .reading_as(self.actor, self.space, self.roles)
+                .limit
+        }
+    }
+
     /// The role under which the session is sent what an address names. A bound
     /// below the space's readers leaves none (IDENT-17).
     pub(crate) fn access(&self, store: &Store) -> Option<Role> {
@@ -341,7 +381,7 @@ impl Resolver<'_> {
         admitted.then_some(role)
     }
 
-    /// RULING-PENDING(ADDR-15) All absent and unreadable designations have
+    /// All absent and unreadable designations have
     /// one wire result. Storage failure asks the caller to retry.
     pub fn resolve(&self, store: &Store, text: &str) -> Resolved {
         let Ok(address) = parse_strict(text) else {
@@ -507,7 +547,6 @@ impl Resolver<'_> {
             Box::new(|label, labels| {
                 FactoredLabel::try_from(label.clone())
                     .is_ok_and(|shape| self.clearance(labels).allows(&shape))
-                    && self.verified.is_none_or(|v| v.admits_label(label))
             }),
         )
     }
@@ -518,6 +557,7 @@ impl Resolver<'_> {
             &make_principal(crate::lifecycle::now() / 1000, &facts),
             &[],
             labels.position(),
+            self.read_limit().as_ref(),
         )
     }
 
@@ -551,14 +591,7 @@ impl Resolver<'_> {
             return Ok(false);
         };
         let shape = labels.dictionary().resolve(label)?;
-        Ok(shape.exchange_units().is_empty()
-            && self.clearance(&labels).allows(shape)
-            && self.verified.is_none_or(|authority| {
-                authority.admits_label(&Label {
-                    confidentiality: shape.confidentiality().to_vec(),
-                    integrity: shape.integrity().to_vec(),
-                })
-            }))
+        Ok(shape.exchange_units().is_empty() && self.clearance(&labels).allows(shape))
     }
 
     pub(crate) fn active_owner(&self, store: &Store, owner: Identifier) -> HostResult<bool> {

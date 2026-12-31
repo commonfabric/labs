@@ -164,7 +164,7 @@ impl BrowserBindings {
                         );
                     }
                 }
-                index_classes(&mut row, def, labels)?;
+                index_classes(&mut row, def, labels, |shape| labels.find_class(shape))?;
                 if per_user && spec.is_none() {
                     unwritten.insert((k, id));
                 }
@@ -330,16 +330,31 @@ pub(crate) fn missing_singletons(
         if held(key(plan, relation), &id)? {
             continue;
         }
-        let owner = user.map_or(policy.instance, |p| p.0);
-        let mut row = empty(id, owner, user.map_or(0, partition), &[]);
-        defaults(plan, def, labels, &mut row, user)?;
-        bind(relation, def, bound, &mut row);
+        let row = default_singleton(plan, policy, relation, id, user, labels, bound)?;
         rows.push(ConfirmedRow {
             relation,
             row: row.into(),
         });
     }
     Ok(rows)
+}
+
+/// The predecessor of the first durable write to defaulted state.
+pub(crate) fn default_singleton(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    relation: RelationId,
+    id: [u8; 32],
+    user: Option<PrincipalId>,
+    labels: &LabelStore,
+    bound: &Bound,
+) -> HostResult<Row> {
+    let def = &plan.relations[&relation];
+    let owner = user.map_or(policy.instance, |p| p.0);
+    let mut row = empty(id, owner, user.map_or(0, partition), &[]);
+    defaults(plan, def, labels, &mut row, user)?;
+    bind(relation, def, bound, &mut row);
+    Ok(row)
 }
 
 // The writer can attest that a new user partition has no selected

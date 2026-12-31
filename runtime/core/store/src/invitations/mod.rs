@@ -29,6 +29,7 @@ pub use crate::schema::admin::InvitationId;
 pub enum InvitationRole {
     Reader,
     Writer,
+    Owner,
 }
 
 impl TryFrom<Role> for InvitationRole {
@@ -38,7 +39,8 @@ impl TryFrom<Role> for InvitationRole {
         match role {
             Role::Reader => Ok(Self::Reader),
             Role::Writer => Ok(Self::Writer),
-            Role::Sender | Role::Owner => Err(Error::Format("Invalid invitation role")),
+            Role::Owner => Ok(Self::Owner),
+            Role::Sender => Err(Error::Format("Invalid invitation role")),
         }
     }
 }
@@ -48,11 +50,12 @@ impl From<InvitationRole> for Role {
         match role {
             InvitationRole::Reader => Role::Reader,
             InvitationRole::Writer => Role::Writer,
+            InvitationRole::Owner => Role::Owner,
         }
     }
 }
 
-/// Deployment bounds. Open invitations require explicit opt-in.
+/// Deployment bounds for issuing invitations.
 #[derive(Clone, Copy, Default)]
 pub struct Settings {
     pub invitation_by_secret: bool,
@@ -241,7 +244,6 @@ pub(crate) fn issue(
     settings: Settings,
     now_ms: i64,
 ) -> Result<()> {
-    // RULING-PENDING(SHARE-3)
     let role = InvitationRole::try_from(params.role)?;
     let reviewed = Review {
         role: params.role,
@@ -265,10 +267,9 @@ pub(crate) fn issue(
     {
         return Err(Error::Format("Invalid invitation"));
     }
-    // RULING-PENDING(SHARE-4)
     let secret_digest = match (params.addressee, secret) {
         (Some(_), None) if params.max_uses == 1 => None,
-        (None, Some(bytes)) if settings.invitation_by_secret => Some(bytes),
+        (None, Some(bytes)) => Some(bytes),
         _ => return Err(Error::Format("Invalid invitation terms")),
     };
     let event = Event::Issue {
@@ -376,13 +377,12 @@ pub fn redeem_invitation(
     store: &mut Store,
     space_id: SpaceId,
     actor: PrincipalId,
-    acts_for: bool,
     id: InvitationId,
     secret: Option<&[u8]>,
     now_ms: i64,
 ) -> std::result::Result<Redeemed, RedeemFailure> {
     // RULING-PENDING(SHARE-9)
-    if acts_for || store.members().entries(actor).ok().flatten().is_none() {
+    if store.members().entries(actor).ok().flatten().is_none() {
         return Err(RedeemFailure::UniformNotFound);
     }
     let presented = secret.and_then(|s| PresentedDigest::new(space_id, id, s));
@@ -429,6 +429,7 @@ pub(crate) fn redeem(
             crate::members::Cause::Redemption(id),
             None,
             Some(event),
+            None,
         )?;
         Ok(Redeemed { role, root })
     })

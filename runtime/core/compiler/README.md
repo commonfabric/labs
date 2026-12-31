@@ -225,9 +225,13 @@ A native `input`, `textarea` or `select` supplies the event's `type` on its own
 `onInput` or `onChange`. A literal checkbox or radio input supplies `checked`.
 Other literal input types, inputs with no type, textareas and selects supply
 `value`. A dynamic input type guarantees only the event's `type`. Native
-`onPointerMove` supplies `x` and `y`. Other native events, including clicks and
-form submissions, supply no fields. A component supplies only the fields of its
-own declared gesture. The
+`onClick`, `onPointerDown`, `onPointerUp` and `onPointerMove` supply `fractionX`
+and `fractionY`, the place in the element. An activation with the keyboard has
+no place, so a handler takes them in optional fields. Other native events,
+including form submissions, supply no fields. `oncf-drop` of a `cf-drop-zone`
+supplies the dropped row as `sourceCell`, which only a field for a row takes,
+and the place in the zone. A component supplies only the fields of its own
+declared gesture. The
 [host's event contract](../../client/README.md#event-arguments) also applies to
 optional handler fields and named event interfaces. Requesting a rendered
 property, an echoed value or an undeclared field is a compile error.
@@ -253,9 +257,9 @@ and `repeat`, but not its own `name`, and a collapsible sends `open`. A panel
 group's `cf-resize` carries an array of sizes, which an event cannot, so no
 handler binds it.
 
-The component table accepts `cf-empty-state`, `cf-link-preview`,
-`cf-message-input` and `cf-image-input`. Each takes its values as properties. A
-property takes public data only, unless `viewer_property` in the
+The component table accepts `cf-empty-state`, `cf-message-input` and
+`cf-image-input`. Each takes its values as properties. A property takes public
+data only, unless `viewer_property` in the
 [verifier](../verify/src/plan/viewer.rs) lists it as one that stays in the
 viewer's page. The compiler refuses a `Confidential` value for any other
 property, even where the page shows it only under a condition or for some rows.
@@ -270,17 +274,15 @@ compiler leaves a case to the server when it cannot be sure, such as:
 - a part of a record or list that the pattern makes from public and private
   values, and a result of a pattern called with both.
 
-A preview URL must also pass the HTTP or HTTPS destination check. Component
-registration does not add a browser control implementation or extend the event
-payload types the verifier accepts.
+Component registration does not add a browser control implementation or extend
+the event payload types the verifier accepts.
 
-The CFC components accept public bindings. `cf-cfc-label` observes `$value`.
-`cf-cfc-authorship` takes `$value`, one of `author` or `$author` and an optional
-`requiredTextIntegrity` claim. A claim requests a check. Only the runtime
-supplies integrity evidence. `cf-cfc-render-boundary` takes a static
-`maxConfidentiality={[]}` and allows static markup and public text holes.
-`cf-custody-answer` accepts `$terms`, `$policy` and `$output`. These bindings
-confer no authority to release a value or publish an answer.
+`cf-cfc-label` observes a public `$value`. `cf-author` displays who wrote a
+bound `$value` from its integrity label. Only the runtime supplies this
+information. `cf-cfc-render-boundary` takes a static `maxConfidentiality={[]}`
+and allows static markup and public text holes. `cf-custody-answer` accepts
+`$terms`, `$policy` and `$output`. These bindings confer no authority to release
+a value or publish an answer.
 
 ## Files in a compiled view
 
@@ -312,8 +314,8 @@ from `@commonfabric/pattern-language/test`. A named control selects an
 accessible role and name. An empty name also matches a tag, including
 components.
 
-- `ada.sees(control("cf-link-preview", "").count, 2)` counts matching nodes.
-- `ada.sees(control("cf-link-preview", "").all.url, urls)` checks the entire
+- `ada.sees(control("cf-badge", "").count, 2)` counts matching nodes.
+- `ada.sees(control("cf-badge", "").all.textContent, names)` checks the entire
   sequence in the delivered view's order.
 - `ada.sees(button("Done").style.backgroundColor, "blue")` reads the inline
   declaration. A single read requires exactly one visible match. Use
@@ -354,9 +356,9 @@ It declares a native `test` with two additional step forms.
   reviewed handler on the singleton row. The handler contract must match the
   action, trusted surface and required event integrity.
 
-For a principal claim, `.authorshipState` compares the delivered value's
-authorship evidence with the author. With `verifyTextIntegrity`, the test runner
-also checks the structured claim and descendant text bindings.
+On `cf-author`, `.textContent` gives the byline for the viewer. It comes from
+the integrity label of the bound value. Check the displayed text separately on
+the control that shows it.
 
 ## Linked patterns
 

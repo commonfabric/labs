@@ -19,7 +19,7 @@ import {
   FrameWriter,
   type StructuralType,
 } from "./mod.ts";
-import { projectionEdits } from "./rows.ts";
+import { projectionEdits, reviewMounts } from "./rows.ts";
 
 function roundTrip(hex: string) {
   const bytes = Uint8Array.fromHex(hex);
@@ -72,6 +72,40 @@ describe("describe", () => {
     ).toThrow();
     const shadowed = { ...message, exports: [local] };
     expect(decodeDescription(encodeDescription(shadowed))).toEqual(shadowed);
+  });
+
+  it("reads what a verb opens, which can be missing", () => {
+    const packet = decodeDescription(
+      Uint8Array.fromHex(vectors.reads.delivery.interface),
+    );
+    if (packet.kind !== "described") throw new TypeError("Expected interface");
+    const { id, name, effects, requirements, work } = packet.exports[0]!;
+    const verb = (element: StructuralType) => ({
+      ...packet,
+      exports: [{
+        ...{ id, name, effects, requirements, work, parameters: [] },
+        kind: "verb" as const,
+        event: { kind: "record" as const, fields: [] },
+        result: { kind: "opened" as const, element },
+        needsPerson: false,
+        callable: "meets" as const,
+      }],
+    });
+    const optional = (element: StructuralType): StructuralType => ({
+      kind: "optional",
+      element,
+    });
+    const row = { kind: "reference", rowType: 1 } as const;
+    const instance = { kind: "instance", interfaceId: 2 } as const;
+    for (const element of [row, instance, optional(row), optional(instance)]) {
+      const message = verb(element);
+      expect(decodeDescription(encodeDescription(message))).toEqual(message);
+    }
+    const text = { kind: "scalar", name: "string" } as const;
+    for (const element of [text, optional(text), optional(optional(row))]) {
+      expect(() => decodeDescription(encodeDescription(verb(element))))
+        .toThrow("Invalid opened result");
+    }
   });
 
   it("keeps the server's mark on a system pattern", () => {
@@ -255,15 +289,36 @@ describe("row deliveries from the signed socket", () => {
     identifiers.u32(0xffff_ffff);
     identifiers.u32(1);
     identifiers.bytes(frame.identifiers);
-    // Browser policy bytes are opaque to the row client.
+    // Subscription 2 has a browser policy with no mounted patterns.
     identifiers.u32(1);
     identifiers.u32(2);
+    identifiers.bytes(new Uint8Array(3 * 8 + 4)); // Positions, time and partition.
+    identifiers.blob(new Uint8Array());
+    identifiers.u32(0); // Bindings.
+    identifiers.u32(0); // Floors.
+    identifiers.u32(0); // Inputs.
     const browser = { ...frame.deltas[0], subId: 2, delta: Uint8Array.of(42) };
     const mixed = {
       ...frame,
       identifiers: identifiers.finish(),
       deltas: [browser, ...frame.deltas],
     };
+    expect(reviewMounts(mixed)).toEqual(new Map([[2, []]]));
+    // The driver keeps both row bindings when it sends the browser its delta.
+    const split = new FrameWriter("payload");
+    split.u32(0xffff_ffff);
+    split.u32(2);
+    split.u32(3);
+    split.bytes(frame.identifiers.subarray(4));
+    split.bytes(mixed.identifiers.subarray(8));
+    expect(
+      reviewMounts({
+        ...mixed,
+        identifiers: split.finish(),
+        deltas: [browser],
+      }),
+    )
+      .toEqual(new Map([[2, []]]));
     expect(decodeRows(mixed, 1, description)).toEqual(
       decodeRows(frame, 1, description),
     );
@@ -283,6 +338,7 @@ describe("row deliveries from the signed socket", () => {
       identifiers: mixed.identifiers.slice(0, 8 + frame.identifiers.length - 1),
     };
     expect(() => decodeRows(truncated, 1, description)).toThrow();
+    expect(() => reviewMounts(truncated)).toThrow();
     const reordered = { ...mixed, deltas: [...mixed.deltas].reverse() };
     expect(() => decodeRows(reordered, 1, description)).toThrow(
       "Invalid subscription order",
@@ -304,8 +360,8 @@ describe("row deliveries from the signed socket", () => {
 
   it("keeps the labels of a review beside the values of a tab", () => {
     const w = new FrameWriter("payload");
-    // The label of one window, then what an event left in its tab.
-    w.u32(2);
+    // The label of one window, then values and list changes in the tab.
+    w.u32(3);
     w.u8(3);
     for (const word of [1, 7, 0, 1]) w.u32(word);
     w.u8(3);
@@ -313,6 +369,8 @@ describe("row deliveries from the signed socket", () => {
     w.blob(Uint8Array.of(5));
     w.u8(4);
     w.blob(Uint8Array.of(1, 2, 3));
+    w.u8(5);
+    w.blob(Uint8Array.of(6, 7));
     const bytes = w.finish();
     for (const mode of ["review", "row"] as const) {
       expect(projectionEdits(bytes, true, mode)).toEqual([{
@@ -325,13 +383,17 @@ describe("row deliveries from the signed socket", () => {
 
   it("reads a delta that brings only what an event left in the tab", () => {
     const { description, frame } = exportedFrame();
-    const w = new FrameWriter("payload");
-    w.u32(1);
-    w.u8(4);
-    w.blob(Uint8Array.of(1, 2, 3));
-    const deltas = [{ ...frame.deltas[0], delta: w.finish() }];
-    expect(decodeRows({ ...frame, deltas }, 1, description).edits)
-      .toEqual([]);
+    for (const tag of [4, 5]) {
+      const w = new FrameWriter("payload");
+      w.u32(1);
+      w.u8(tag);
+      w.blob(Uint8Array.of(1, 2, 3));
+      const delta = w.finish();
+      const deltas = [{ ...frame.deltas[0], delta }];
+      expect(decodeRows({ ...frame, deltas }, 1, description).edits)
+        .toEqual([]);
+      expect(projectionEdits(delta, true, "review")).toEqual([]);
+    }
   });
 
   it("reads why a list of a page has no rows, which a row client never gets", () => {
