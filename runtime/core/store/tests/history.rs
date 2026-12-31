@@ -709,6 +709,121 @@ fn a_value_for_the_current_person_keeps_the_label_that_it_has() {
     ));
 }
 
+fn for_readers() -> ExecutablePlan {
+    let mut version = plan();
+    let input_id = plan::InputId(1);
+    version.types.push(TypeDef::Principal);
+    version.types.push(TypeDef::Array { element: TypeId(3) });
+    let relation = version.relations.get_mut(&R.relation).unwrap();
+    relation.fields.get_mut(&FieldId(1)).unwrap().write_ceiling = Some(P.1);
+    version.inputs.insert(
+        input_id,
+        plan::InputDef {
+            ty: TypeId(4),
+            kind: plan::InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        },
+    );
+    let readers = PolicyAtom {
+        kind: atom_kind::USER,
+        parameters: vec![AtomParameter::Input { input: input_id }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let mut private = declaration(&["editor"], None);
+    let mut clause = private.confidentiality.clauses.pop_first().unwrap();
+    clause.alternatives.insert(readers);
+    private.confidentiality.clauses.insert(clause);
+    version.policies.insert(P.1, private);
+    version
+}
+
+/// A change can replace both a value and the people of its input.
+#[test]
+fn an_undo_keeps_the_recorded_people_of_an_input() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+
+    let version = for_readers();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&version).unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut write = |n, people: &[&str]| {
+        let class = labels
+            .write(&mut store, |tx| {
+                tx.intern_class(Label {
+                    confidentiality: vec![people.iter().map(|s| Atom::User((*s).into())).collect()],
+                    integrity: vec![],
+                })
+            })
+            .unwrap();
+        let mut value = row(1, n);
+        value.field_labels.insert(1, class);
+        submit(&mut store, n as u64, writes(vec![value], &[]));
+        class
+    };
+    let first = write(1, &["editor", "anna", "ben"]);
+    write(2, &["editor", "charlie"]);
+
+    let report = undo(&mut store, 2, input(3)).unwrap();
+    assert!(report.skipped.is_empty());
+    let restored = get(&store, 1).unwrap();
+    assert_eq!(restored.fields[&1], Value::Int(1));
+    assert_eq!(restored.field_labels[&1], first);
+    let labels = LabelStore::open(&store).unwrap();
+    let shape = labels.class_shape(first).unwrap();
+    for person in ["anna", "ben", "editor", "charlie", "other"] {
+        let user = Atom::User(person.into());
+        let clearance = Clearance::new(&make_principal(10, &[user]), &[], Default::default(), None);
+        assert_eq!(
+            clearance.allows(shape),
+            matches!(person, "anna" | "ben" | "editor")
+        );
+    }
+    submit(&mut store, 4, writes(vec![], &[1]));
+    undo(&mut store, 4, input(5)).unwrap();
+    assert_eq!(get(&store, 1).unwrap().field_labels[&1], first);
+}
+
+/// A write ceiling alone leaves no record of the input's people. The
+/// earlier value can carry a different restriction with the same shape.
+#[test]
+fn an_undo_cannot_infer_an_input_of_a_ceiling_from_the_value() {
+    let mut version = for_readers();
+    let relation = version.relations.get_mut(&R.relation).unwrap();
+    relation.fields.get_mut(&FieldId(1)).unwrap().floor = None;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&version).unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let mut value = row(1, 1);
+    let class = LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User("editor".into()), Atom::User("anna".into())]],
+                integrity: vec![],
+            })
+        })
+        .unwrap();
+    value.field_labels.insert(1, class);
+    submit(&mut store, 1, writes(vec![value], &[]));
+    submit(&mut store, 2, writes(vec![], &[1]));
+    assert!(matches!(
+        undo(&mut store, 2, input(3)),
+        Err(Error::PolicyUnavailable(P))
+    ));
+    assert!(get(&store, 1).is_none());
+}
+
 /// A projection of the branch withholds the value, as one of the main line.
 #[test]
 fn a_branch_reads_a_row_with_a_value_declared_for_somebody_else() {
