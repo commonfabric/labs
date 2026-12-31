@@ -2140,15 +2140,6 @@ fn the_label_of_a_replaced_value_does_not_decide_a_write() {
     let write = handler(&mut plan, body.finish(ret(1)), &[]);
     let inputs = vec![fixture.link(), fixture.public(Value::Int(17))];
 
-    let mut secret = fixture.world.clone();
-    let previous = secret
-        .rows
-        .get_mut(&fixture.row)
-        .unwrap()
-        .fields
-        .get_mut(&FIELD);
-    previous.unwrap().label = fixture.secret.clone();
-
     let mut views = Vec::new();
     for previous in [fixture.secret.clone(), certified] {
         let mut world = fixture.world.clone();
@@ -2167,13 +2158,66 @@ fn the_label_of_a_replaced_value_does_not_decide_a_write() {
     }
     assert_eq!(views[0], views[1]);
     assert_ne!(views[0].outcome, Visible::Refused);
+}
 
-    // An edit of a collaborative text tells something of the text before it.
-    let relation = plan.relations.get_mut(&RELATION).unwrap();
-    relation.fields.get_mut(&FIELD).unwrap().storage = StorageClass::CollaborativeText;
-    let run = fixture.run_in(&plan, write, inputs, 128, &secret, false);
-    assert!(run.result.is_ok());
-    assert_eq!(fixture.view(&run).outcome, Visible::Refused);
+#[test]
+fn only_the_collaborative_text_edit_observes_the_previous_string() {
+    let mut fixture = Fixture::new();
+    fixture.reader = fixture.viewer.clone();
+    fixture
+        .world
+        .field_labels
+        .insert((RELATION, FIELD), fixture.secret.clone());
+    fixture
+        .world
+        .destinations
+        .get_mut(&Destination::Field(RELATION, FIELD))
+        .unwrap()
+        .ceiling = fixture.secret.clone();
+    let old = fixture.hidden(Value::Text(text("previous")));
+    fixture
+        .world
+        .rows
+        .get_mut(&fixture.row)
+        .unwrap()
+        .fields
+        .insert(FIELD, old);
+
+    for (storage, refused) in [
+        (StorageClass::Packed, false),
+        (StorageClass::CollaborativeText, true),
+    ] {
+        let mut plan = plan();
+        let field = FieldType {
+            ty: TEXT,
+            optional: false,
+            requires_integrity: None,
+        };
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            panic!()
+        };
+        fields.insert(FIELD, field.clone());
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let column = relation.fields.get_mut(&FIELD).unwrap();
+        column.ty = field;
+        column.storage = storage;
+
+        let mut body = Body::new(&[OTHER, TEXT]);
+        body.add(
+            Operation::RowSet {
+                row: v(0),
+                field: FIELD,
+                value: v(1),
+            },
+            None,
+        );
+        let edit = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
+        let next = fixture.public(Value::Text(text("replacement")));
+        let run = fixture.run(&plan, edit, vec![fixture.link(), next], 256);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(run.changes.len(), 1);
+        assert_eq!(fixture.view(&run).outcome == Visible::Refused, refused);
+    }
 }
 
 /// Creates a witness and the clearance that requires it.

@@ -2645,6 +2645,9 @@ export const Page = pattern((s: PatternState<State>) => ({
     let mut ben = server.connect(2).await;
     for (verb, nonce, list) in [
         ("keepDeclared", 11, "inDeclared"),
+        // The list limit resolves to Ben here. Ana still sees her note,
+        // whether Ben tries to replace it with his own or with a constant.
+        ("keepLimited", 15, "inLimited"),
         ("wipeLimited", 12, "inLimited"),
     ] {
         let event = unit_event(&mut ben, app, verb, nonce).await;

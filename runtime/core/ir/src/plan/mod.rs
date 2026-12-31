@@ -957,12 +957,12 @@ impl ExecutablePlan {
     /// Whether a write can depend on the value that it replaces.
     ///
     /// An edit of a collaborative text tells something of the text before it.
-    /// If the declared readers of a shared field or of its rows name the acting
-    /// person, also as a limit for a list, the value can belong to somebody else,
-    /// so `replaces_unseen()` can require a check of the decision. Every other
-    /// write names its readers by itself: whoever may read the replaced value may
-    /// read what the field declares. A limit or a requirement of the field alone
-    /// declares no readers.
+    /// A shared declaration can bind its readers to the person who stored
+    /// the value. When `replaces_unseen` holds, admission checks whether
+    /// the decision to write fits the readers of the row (LABEL-131).
+    /// A list's write ceiling also bounds membership (LABEL-80). If it names
+    /// the acting person, the bound at this write can differ from the one
+    /// at the previous write. A field's own ceiling does not bound membership.
     pub fn observes_replaced(&self, relation: RelationId, field: FieldId) -> bool {
         let definition = self.relations.get(&relation);
         let written = definition.and_then(|d| Some((d, d.fields.get(&field)?)));
@@ -975,7 +975,7 @@ impl ExecutablePlan {
             .get(&FieldUse { relation, field });
         let shared = definition.scope == Scope::PerSpace
             && scope.is_none_or(|scope| *scope == Scope::PerSpace);
-        let declared = [
+        let bounds = [
             definition.policies.existence,
             definition.policies.declared_floor,
             definition.policies.write_ceiling,
@@ -983,7 +983,7 @@ impl ExecutablePlan {
         ];
         column.storage == StorageClass::CollaborativeText
             || shared
-                && declared.into_iter().flatten().any(|id| {
+                && bounds.into_iter().flatten().any(|id| {
                     let policy = self.policies.get(&id);
                     policy.is_none_or(|policy| policy.confidentiality.names_actor())
                 })
