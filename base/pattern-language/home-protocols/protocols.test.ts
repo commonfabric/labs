@@ -38,7 +38,15 @@ async function build(dir: string) {
     Deno.env.get("CARGO_TARGET_DIR") ?? join(core, "target"),
   );
   const lib = join(target, "debug");
-  const crates = ["compiler", "exec", "ir", "kernel", "store", "verify"];
+  const crates = [
+    "compiler",
+    "exec",
+    "identity",
+    "ir",
+    "kernel",
+    "store",
+    "verify",
+  ];
   async function run(cmd: string, args: string[]) {
     const result = await new Deno.Command(cmd, { cwd: core, args }).output();
     if (!result.success) {
@@ -448,8 +456,10 @@ fn session(principal: PrincipalId) -> Session {
 // Deterministic test signatures bind the review to the exact terms.
 struct Reviews;
 impl SessionCrypto for Reviews {
-    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
-        signature == content_hash(&[key.as_slice(), bytes].concat())
+    fn verify_principal(
+        &self, key: &[u8; 32], public_key: &[u8], bytes: &[u8], signature: &[u8],
+    ) -> bool {
+        public_key == key && signature == content_hash(&[public_key, bytes].concat())
     }
     fn decode(&self, _: &str) -> Option<Evidence> {
         unreachable!()
@@ -471,15 +481,16 @@ fn reviewed(space: &mut SpaceInstance, actor: PrincipalId, event: &[u8], verb: S
         gesture_time_ms: 2,
         surface: ReviewSurface::Terminal,
     };
-    let signature =
-        content_hash(&[actor.0.to_vec(), space_review_signing_bytes(&review)].concat()).to_vec();
+    let key = actor.0.to_vec();
+    let bytes = commonfabric_core_identity::cose::to_be_signed(&space_review_signing_bytes(&review));
+    let signature = content_hash(&[key.as_slice(), &bytes].concat()).to_vec();
     let outcome = space
         .invoke(
             &Reviews,
             session(actor),
             event,
             verb,
-            Some(&ReviewEvidence { review, signature }),
+            Some(&SignedReview { review, key, signature }),
             10,
         )
         .unwrap();
@@ -639,14 +650,7 @@ impl<'a> Pattern<'a> {
         }
         let changes =
             eval.handler(handler, args, event.ingress(), &mut self.labels, 1_000_000).unwrap();
-        let owner = self.viewer("owner");
-        home.check_sender_commit(
-            actor,
-            Some(role),
-            changes.iter().map(|c| self.labels.resolve(&c.label).unwrap()),
-            |principal, label| principal == OWNER && owner.clearance().allows(label),
-        )
-        .unwrap();
+        home.check_sender_commit(actor, Some(role)).unwrap();
         let receipt = EventOutcome { event: &event, outcome: b"committed" };
         events.write_batch(event.ingress(), &[receipt], |_| Ok(())).unwrap();
         events.clear_completed_retries();
@@ -717,7 +721,7 @@ impl<'a> Pattern<'a> {
     }
 
     fn first(&mut self, space: &SpaceInstance, instance: [u8; 32], view: &str) -> Vec<Delta> {
-        assert!(admits_message(space.role(OWNER), SpaceMessageKind::Subscribe, true));
+        assert!(admits_message(space.role(OWNER), SpaceMessageKind::Subscribe));
         let verified = verify_plan(self.plan).unwrap();
         let session = self.viewer("owner");
         let identity = SpaceIdentity::new(&space.space_id());
@@ -759,7 +763,7 @@ fn main() {
     let mut home = create("home.sqlite", OWNER.0, OWNER, lineage);
     reviewed(&mut home, OWNER, &[9; 32], SpaceVerb::Grant(Subject::Everyone, Role::Sender));
     assert!(!home.admits_verb(ISSUER, Some(Role::Owner)));
-    assert!(!admits_message(home.role(ISSUER), SpaceMessageKind::Subscribe, true));
+    assert!(!admits_message(home.role(ISSUER), SpaceMessageKind::Subscribe));
     let mut store = create("target.sqlite", TARGET, ISSUER, lineage).into_store().unwrap();
     store.prepare_instances().unwrap();
     store

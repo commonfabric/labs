@@ -1,9 +1,10 @@
 /** The render and gesture data that crosses the browser core ABI. */
 
 import type { PresentMessage } from "../protocol/presence.ts";
-import type { Bytes, EventMessage } from "../protocol/mod.ts";
+import type { Bytes, EventMessage, PatternStep } from "../protocol/mod.ts";
 import type {
   Change,
+  InstanceRef,
   RenderEvent,
   TemplateDef,
   TemplateKey,
@@ -42,8 +43,33 @@ export type SubmitResult =
   & RenderBatch
   & (
     | { readonly event?: undefined }
-    | { readonly event: EventMessage; readonly subId: number }
+    | {
+      readonly event: EventMessage;
+      readonly subId: number;
+
+      /** The pending events that this one can run before (CLIENT-139). */
+      readonly independentOf?: readonly string[];
+    }
   );
+
+/** What a painted template belongs to. A press on it has the same address. */
+export interface PaintedPlace {
+  /** The subscription that shows the template. */
+  readonly subId: number;
+  readonly space: string;
+
+  /** Empty if the subscription names no instance. */
+  readonly instance: string;
+
+  /** The nested patterns of the instance around it, from the outside. */
+  readonly path: readonly PatternStep[];
+  readonly planHash: string;
+  readonly view: number;
+  readonly template: number;
+
+  /** The row that the template shows. */
+  readonly row?: string;
+}
 
 /**
  * The browser core's representation of gestures and render batches. Reply
@@ -61,6 +87,12 @@ export interface HostCoreCodec {
    */
   encodeGesture(event: RenderEvent, behind?: number): Bytes;
 
+  /** Asks for the place of each painted template, for the editors in them. */
+  encodeLocate(painted: readonly InstanceRef[]): Bytes;
+
+  /** Decodes a place for each template that is still painted. */
+  decodeLocate(payload: Bytes): readonly (PaintedPlace | undefined)[];
+
   /** Decodes a gesture's immediate changes and optional durable event. */
   decodeSubmit(payload: Bytes): SubmitResult;
 
@@ -74,7 +106,15 @@ export interface HostCoreCodec {
   encodeDelivery(
     bytes: Bytes,
     ordinal: bigint,
-    mode: "live" | "mountReuse" | "replacement" | "replay" | "windowRefusal",
+    mode:
+      | "live"
+      | "answer"
+      | "answerWithMounts"
+      | "mountReuse"
+      | "replacement"
+      | "replay"
+      | "windowRefusal",
+    recovered?: readonly boolean[],
   ): Bytes;
 
   /**

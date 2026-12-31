@@ -970,6 +970,7 @@ fn decision(
         class: (verdict != Verdict::Allowed).then_some(class),
         verdict,
         raw: Some(DecisionBasis {
+            recipient: None,
             labels,
             evidence: Vec::new(),
         }),

@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use commonfabric_core_ir::{
     identity::{Cause, Id, SiteId, SpaceIdentity, mint},
     partition::Partition,
-    plan::{FieldId, InputId, InputKind, LineageId, ParameterId, PlanHash, QueryId, RelationId},
+    plan::{
+        FieldId, InputId, InputKind, LineageId, ParameterId, PlanHash, QueryId, RelationId, ViewId,
+    },
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
@@ -224,6 +226,36 @@ impl Creation<'_> {
             },
         )
     }
+}
+
+/// Two paths to the same inner application name different state.
+pub fn part_site(parent: Option<SiteId>, site: SiteId) -> SiteId {
+    let Some(parent) = parent else { return site };
+    let mut path = b"CF/part/site/1".to_vec();
+    path.extend(parent.0);
+    path.extend(site.0);
+    SiteId(commonfabric_core_ir::bundle::content_hash(&path))
+}
+
+/// A choice belongs to the declaration, even when two references use
+/// different bindings or a save changes its plan hash. Each declaration's
+/// view has its own number in the lineage's lock (DATA-77).
+pub fn chosen_site(site: SiteId, lineage: LineageId, view: ViewId) -> SiteId {
+    let mut path = b"CF/part/choice/1".to_vec();
+    path.extend(site.0);
+    path.extend(lineage.0);
+    path.extend(view.0.to_be_bytes());
+    SiteId(commonfabric_core_ir::bundle::content_hash(&path))
+}
+
+/// The stable column of a sparse state relation. A save looks for the
+/// same key that the writer used, including after a change to the markup.
+pub fn state_column(site: SiteId, relation: RelationId, field: FieldId) -> SiteId {
+    let mut bytes = b"CF/part/column/1".to_vec();
+    bytes.extend(site.0);
+    bytes.extend(relation.0.to_be_bytes());
+    bytes.extend(field.0.to_be_bytes());
+    SiteId(commonfabric_core_ir::bundle::content_hash(&bytes))
 }
 
 /// Shared state declaration for one per-row application.

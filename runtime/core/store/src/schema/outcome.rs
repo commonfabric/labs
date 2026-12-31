@@ -129,9 +129,9 @@ pub enum Unsupported {
     /// A new instance from a rule or a response, or more than one in an event
     /// (change 4a of plan 5).
     Instance = 6,
-    /// A new instance of a pattern whose tables the space holds in an earlier
-    /// layout, or a row that does not fit its table. No plan changes the
-    /// tables.
+    /// A new instance whose plan has a field that the space's table lacks or
+    /// stores with another type, or a row that does not fit its table. No plan
+    /// changes this.
     Tables = 7,
     /// A request to a service that this server does not offer (change 2a of plan
     /// 6).
@@ -324,10 +324,12 @@ pub enum Limit {
     Hops = 6,
     CallDepth = 7,
     ValueDepth = 8,
+    /// Paid requests of a space in a day (EFFECT-87).
+    DailyCalls = 9,
 }
 
 impl Limit {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::EventBytes,
         Self::Fuel,
         Self::CommitPages,
@@ -337,6 +339,7 @@ impl Limit {
         Self::Hops,
         Self::CallDepth,
         Self::ValueDepth,
+        Self::DailyCalls,
     ];
 
     /// The static identifier used by text presentation surfaces.
@@ -351,6 +354,7 @@ impl Limit {
             Self::Hops => "hops",
             Self::CallDepth => "call-depth",
             Self::ValueDepth => "value-depth",
+            Self::DailyCalls => "daily-calls",
         }
     }
 }
@@ -459,13 +463,84 @@ pub enum Disposition {
     Undisclosed,
 }
 
-/// A single session dictionary entry. Durable receipts retain the shape
-/// with identifier zero until the delivery check assigns a session ID.
+/// A single session dictionary entry. The log uses the same two fields
+/// before the session assigns its own ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub struct ObservationLabel {
     pub id: u32,
     pub label: commonfabric_core_kernel::Label,
+}
+
+impl ObservationLabel {
+    // A durable entry has ID zero for a single label. For a split label
+    // the low bits count the disposition clauses at the front of the
+    // kernel join. The full label still protects the result on rollback.
+    // Session entries start at 0x8000_0000 and never use this range.
+    const SPLIT: u32 = 0x4000_0000;
+
+    /// The disposition and result carry only their common hereditary
+    /// evidence. The result also carries every limit of the disposition.
+    pub fn with_result(&mut self, result: &commonfabric_core_kernel::Label) {
+        let mut joined = commonfabric_core_kernel::join_labels(&self.label, result);
+        // The kernel join starts with the disposition. Keep that prefix
+        // intact and omit repeated limits so a retry gets the same entry.
+        let prefix = &self.label.confidentiality;
+        let mut index = 0;
+        joined.confidentiality.retain(|clause| {
+            index += 1;
+            index <= prefix.len() || !prefix.contains(clause)
+        });
+        if joined.confidentiality.len() > prefix.len()
+            && let Ok(count) = u32::try_from(prefix.len())
+            && count < Self::SPLIT
+        {
+            self.id = Self::SPLIT | count;
+        }
+        self.label = joined;
+    }
+
+    /// Restricts a stored observation to the disposition (CALL-15). An
+    /// unrecognized boundary leaves all the limits in place.
+    pub fn disposition_label(&self) -> Option<commonfabric_core_kernel::Label> {
+        let count = self.id.checked_sub(Self::SPLIT)?;
+        if count >= Self::SPLIT {
+            return None;
+        }
+        Some(commonfabric_core_kernel::Label {
+            confidentiality: self.label.confidentiality.get(..count as usize)?.to_vec(),
+            integrity: self.label.integrity.clone(),
+        })
+    }
+
+    /// A late refusal delivers no part of the provisional result.
+    pub fn discard_result(&mut self) {
+        if let Some(label) = self.disposition_label() {
+            self.label = label;
+            self.id = 0;
+        }
+    }
+}
+
+/// The most names that one reply gives for the fields whose value it lost.
+pub const MAX_LOST_NAMES: usize = 8;
+/// The most UTF-8 bytes in one of them.
+pub const MAX_LOST_NAME_BYTES: usize = 128;
+
+/// A value that a commit did not keep (CALL-31).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NotKept {
+    /// The place that the event wrote, under the plan of its instance. A
+    /// server has it until it knows whether the receiver may have the name,
+    /// and a reply says nothing of it.
+    Field {
+        plan: [u8; 32],
+        relation: u32,
+        field: u32,
+        row: [u8; 32],
+    },
+    Named(String),
+    Unnamed,
 }
 
 /// System installations have no client retry key. Request IDs are transport
@@ -477,10 +552,86 @@ pub struct Outcome {
     pub request: Option<u32>,
     pub generation: u64,
     pub disposition: Disposition,
-    /// The visible committed value or the visible refusal detail (CALL-28).
+    /// The values that the event wrote and the commit dropped, because the
+    /// installed version has no field for them (LIFE-15). The log does not keep
+    /// this. Its outcomes are read by position, and a new part would make them
+    /// unreadable for a server of the release before.
+    #[cfg_attr(feature = "server", serde(skip))]
+    pub not_kept: Vec<NotKept>,
+    /// The disposition and any value or refusal detail shown with it (CALL-28).
     #[cfg_attr(
         feature = "server",
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub observation: Option<Box<ObservationLabel>>,
+}
+
+impl Outcome {
+    /// Tells the receiver only that the event has an outcome (CALL-16).
+    pub fn withhold(&mut self) {
+        self.disposition = Disposition::Undisclosed;
+        self.not_kept.clear();
+        self.observation = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_names_only_the_cases_the_reader_knows() {
+        assert_eq!(
+            SessionReason::ALL.map(|reason| ReasonClass::Session(reason).case()),
+            ["ended", "scope"].map(Some)
+        );
+        assert_eq!(
+            Unsupported::ALL.map(|act| ReasonClass::Unsupported(act).case()),
+            [
+                "branch",
+                "call",
+                "argument",
+                "tab-value",
+                "file",
+                "linked",
+                "instance",
+                "tables",
+                "service",
+                "agent-queue",
+                "proposal"
+            ]
+            .map(Some)
+        );
+        assert_eq!(ReasonClass::Session(SessionReason::Other).case(), None);
+        assert_eq!(ReasonClass::Unsupported(Unsupported::Other).case(), None);
+    }
+
+    #[test]
+    fn a_refusal_without_detail_keeps_its_wire_code_and_display_name() {
+        use ReasonClass::*;
+        for (code, (class, name)) in [
+            (Invalid, "invalid"),
+            (NotFound, "not-found"),
+            (Expired, "expired"),
+            (Dependency, "dependency"),
+            (Handler, "handler"),
+            (Policy, "policy"),
+            (Guard, "guard"),
+            (Evidence, "evidence"),
+            (Budget, "budget"),
+            (Unavailable, "unavailable"),
+            (StaleRender, "stale-render"),
+            (Role(super::Role::Reader), "role"),
+            (Session(SessionReason::Ended), "session"),
+            (Unsupported(super::Unsupported::Call), "unsupported"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reason = Reason::new(class);
+            assert_eq!(reason.class().code() as usize, code);
+            assert_eq!(reason.class().name(), name);
+            assert!(reason.detail().is_none());
+        }
+    }
 }

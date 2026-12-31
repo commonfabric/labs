@@ -752,7 +752,6 @@ mod tests {
         let mut entry = json!({
             "adapter": "openai-compatible", "format": "responses",
             "address": "https://gateway.example", "stream": false,
-            "service": { "confidentiality": [], "integrity": [] },
             "credential": { "kind": "api-key", "variable": "MODEL_KEY" },
             "models": { "example-large": { "compaction": true }, "example-small": {} },
             "bounds": { "retry_delay_ms": 7 },

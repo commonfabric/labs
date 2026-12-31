@@ -197,11 +197,14 @@ impl<'a> Schema<'a> {
             text += word.len();
         }
         self.charge_scan(text.saturating_mul(contracts.len() + gestures.len()))?;
-        Ok(contracts.contains(contract)
-            || gestures.iter().any(|&id| {
-                self.policy(id)
-                    .is_ok_and(|policy| policy.contract.as_ref() == Some(contract))
-            }))
+        Ok(
+            (contracts.is_empty() && gestures.is_empty() && self.plan.reviews_membership(handler))
+                || contracts.contains(contract)
+                || gestures.iter().any(|&id| {
+                    self.policy(id)
+                        .is_ok_and(|policy| policy.contract.as_ref() == Some(contract))
+                }),
+        )
     }
 
     /// Collects the fields of one session that a handler reads. Each event that

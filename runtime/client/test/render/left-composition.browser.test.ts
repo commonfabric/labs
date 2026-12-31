@@ -73,8 +73,8 @@ describe("a composition that a person leaves", { ignore: unitOnly }, () => {
         // The value waits for the end of the composition.
         await show(page, first, "rice");
         await field(page, second).focus();
-        await dispatch(page, first, "compositionend");
         await page.keyboard.type("Milk");
+        await dispatch(page, first, "compositionend");
         await page.getByRole("button").focus();
 
         const reports = await sent(page);
@@ -95,25 +95,15 @@ describe("a composition that a person leaves", { ignore: unitOnly }, () => {
 
     it(`sends the text of ${name} after a visit to another window`, () =>
       withFields(async (page) => {
-        const ime = await page.context().newCDPSession(page);
-        await ime.send("Emulation.setFocusEmulationEnabled", {
-          enabled: false,
-        });
+        // A window switch blurs the field while it remains active in its
+        // document or shadow root. Headless Chrome keeps its windows focused.
         await field(page, first).focus();
-        await ime.send("Input.imeSetComposition", {
-          text: "ka",
-          selectionStart: 2,
-          selectionEnd: 2,
-        });
-        const left = page.evaluate(() =>
-          new Promise((resolve) =>
-            addEventListener("blur", resolve, { once: true })
-          ).then(() => {})
-        );
-        const other = await page.context().newPage();
-        await other.bringToFront();
-        await left;
-        await page.bringToFront();
+        await dispatch(page, first, "compositionstart");
+        await page.keyboard.type("ka");
+        await dispatch(page, first, "blur");
+        expect((await sent(page))[first]).toBeUndefined();
+        await show(page, first, "rice");
+        expect(await field(page, first).inputValue()).toBe("ka");
         await field(page, second).focus();
         expect((await sent(page))[first]).toEqual(["ka"]);
       }));

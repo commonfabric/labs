@@ -120,7 +120,8 @@ machine lacks something for, with the commands that run the Rust ones. The last
 line says how many units and tests neither the pull request nor the run covers,
 except those that a stopped run did not get to: a warning reports that. Read
 both before you write that every test the change reaches has passed, and say so
-only of the ways of reaching that the section below names. [Running locally what
+only of the ways of reaching that the section below names. A run that could
+start none of the tests exits with 3, not with 0. [Running locally what
 a pull request leaves
 out](test-selection.md#running-locally-what-a-pull-request-leaves-out) has the
 detail. A `ci:` label on the pull request makes continuous integration itself

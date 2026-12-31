@@ -93,8 +93,14 @@ fn typed(
             typed(item, *shape, input, label).map(datum)
         })?),
         (Shape::Record(shapes), Data::Record(parts)) => {
-            let parts = parts.into_iter().zip(shapes).enumerate();
-            Value::Record(crate::table(try_map(parts, |(id, ((_, part), shape))| {
+            // A mail numbers its fields and leaves out an absent one. The parts of
+            // a match are all there, and only their order gives their numbers.
+            let parts = parts.into_iter().enumerate().map(|(place, (name, part))| {
+                let name = String::from_utf16_lossy(&name);
+                (name.parse().unwrap_or(place), part)
+            });
+            Value::Record(crate::table(try_map(parts, |(id, part)| {
+                let shape = shapes.get(id).ok_or(RunFault::InvalidValue)?;
                 let part = match (shape, input) {
                     (Shape::Input, Some(input)) => {
                         let mut part = datum(Value::Undefined);

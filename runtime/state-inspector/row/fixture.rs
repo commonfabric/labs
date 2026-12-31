@@ -4,8 +4,8 @@
 #[path = "../../core/tests/browser/fixture.rs"]
 mod fixture;
 use commonfabric_core_exec::space_instance::{
-    Genesis, InvitationSettings, Invite, PrincipalId, Review, ReviewEvidence, ReviewSurface, Role,
-    Session, SpaceInstance, SpaceVerb, space_review_signing_bytes,
+    Genesis, InvitationSettings, Invite, PrincipalId, Review, ReviewSurface, Role, Session,
+    SignedReview, SpaceInstance, SpaceVerb, space_review_signing_bytes,
 };
 use commonfabric_core_ir::{bundle::content_hash, plan::executable_hash};
 use commonfabric_core_kernel::{
@@ -45,6 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::env::args().nth(1).unwrap();
     match std::env::args().nth(2).as_deref() {
         Some("--follow") => return follow_fixture::create(&file, None),
+        Some("--recompiled") => return follow_fixture::recompiled(&file, false),
+        Some("--edited-bundle") => return follow_fixture::recompiled(&file, true),
         Some("--standalone-import") => {
             use commonfabric_core_verify::{InstalledPlan, with_plan_imports};
             let child = fixture::fixture();
@@ -217,7 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A review's signature covers the `Sig_structure` of its signing bytes.
     let covered =
         commonfabric_core_identity::cose::to_be_signed(&space_review_signing_bytes(&review));
-    let evidence = ReviewEvidence {
+    let evidence = SignedReview {
         review,
         key: vec![],
         signature: content_hash(&[owner.0.to_vec(), covered].concat()).to_vec(),
@@ -262,6 +264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         evidence: None,
         admitted_at_ms: 100,
         random_seed: [3; 32],
+        provenance: None,
     };
     branch.record(
         &mut store,
@@ -340,8 +343,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rusqlite::params![lineage.0, link.row, rmp_serde::to_vec(&link)?],
     )?;
     let binding = outbox::Binding {
-        grant: [5; 32],
         idempotent: true,
+        response_role: None,
         response_label: Label::default(),
         instance: *id.as_bytes(),
         handler: 0,

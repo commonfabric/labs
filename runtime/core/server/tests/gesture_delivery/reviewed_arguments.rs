@@ -104,11 +104,15 @@ impl Press {
 
     /// Signs the press for the page on which the person made it, and returns
     /// the server's answer.
-    async fn arrive(mut self, app: &mut Harness) -> Outcome {
+    async fn arrive(self, app: &mut Harness) -> Outcome {
+        self.sign(app, json!({})).await
+    }
+
+    async fn sign(mut self, app: &mut Harness, inputs: serde_json::Value) -> Outcome {
         let id = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).unwrap();
         let event = self.submission.event.as_mut().expect("an event");
         let instance = id(&event.instance);
-        let owning_row = id(event.owning_row.as_deref().expect("the pressed row"));
+        let owning_row = event.owning_row.as_deref().map(id).unwrap_or(instance);
         let template_hash = self.review["templateHash"].as_str().unwrap();
         let node = self.review["node"].as_u64().unwrap();
         let request = Review {
@@ -146,7 +150,7 @@ impl Press {
             "owning_row": hex(&owning_row),
             "positions": positions,
             "disclosed_digest": hex(&content_hash(&serde_json::to_vec(&disclosed).unwrap())),
-            "user_inputs": {},
+            "user_inputs": inputs,
             "nonce": hex(&nonce),
             "gesture_time": now.as_millis() as u64,
         })
@@ -204,6 +208,59 @@ async fn sends(app: &mut Harness, press: Press, text: &str) {
 }
 
 #[tokio::test]
+async fn a_reviewed_press_sends_exactly_the_place_the_person_signed() {
+    use commonfabric_core_store::schema::Value;
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI} from "@commonfabric/pattern-language";
+type State = { sent: TrustedActionWrite<Default<string, "">, typeof send, "Send", "Card"> };
+const send = handler<{ fractionX?: number }, State>((e, s) => {
+  s.sent = e.fractionX === undefined ? "keyboard" : `at ${e.fractionX}`;
+});
+export default pattern((s: PatternState<State>) => ({
+  sent: s.sent,
+  [UI]: <main>
+    <button data-ui-pattern="Card" data-ui-event-integrity="Card" data-ui-action="Send"
+      onClick={send(s)}>Send</button>
+    <b>{s.sent}</b>
+  </main>
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let press = Press::new(&mut app);
+    sends(&mut app, press, "keyboard").await;
+    let pointed = |app: &mut Harness, fraction: f64| {
+        let mut press = Press::new(app);
+        let fields = [(0, Value::Number(fraction.to_bits()))].into();
+        press.submission.event.as_mut().unwrap().arguments =
+            commonfabric_core_abi::space::arguments(&fields).unwrap();
+        press
+    };
+    let signed = json!({"fractionX":"0.25"});
+    for (pointer, inputs) in [
+        (None, signed.clone()),
+        (Some(0.25), json!({})),
+        (Some(0.25), json!({"fractionX":"0.5"})),
+        (Some(-0.0), json!({"fractionX":"0"})),
+        (Some(1.25), json!({"fractionX":"1.25"})),
+    ] {
+        let press = if let Some(value) = pointer {
+            pointed(&mut app, value)
+        } else {
+            Press::new(&mut app)
+        };
+        let outcome = press.sign(&mut app, inputs).await;
+        let Outcome::Refused { reason } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(reason.class(), ReasonClass::Evidence);
+        assert_eq!(sent(&app), "keyboard");
+    }
+    let outcome = pointed(&mut app, 0.25).sign(&mut app, signed).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    assert_eq!(sent(&app), "at 0.25");
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_press_is_refused_if_a_value_that_it_sends_has_changed() {
     let mut app = orders().await;
     for (button, text) in [
@@ -258,4 +315,66 @@ async fn a_press_sends_an_optional_value_that_is_missing_or_present() {
     let press = Press::new(&mut app);
     sends(&mut app, press, "Tea one 1.5 true large ribbon").await;
     app.shutdown().await;
+}
+
+/// `Send` sends the code of an order, and its handler looks for a tag with this name.
+const TAGS: &str = r#"
+import {
+  type Confidential, type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI,
+} from "@commonfabric/pattern-language";
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "SENDER" }];
+interface Order { name: string; code: CODE }
+interface Tag { name: COLUMN }
+interface State {
+  orders: Default<Order[], []>;
+  tags: Default<Tag[], []>;
+  sent: TrustedActionWrite<Default<string, "">, typeof send, "Send", "Orders">;
+}
+const add = handler<void, Pick<State, "orders" | "tags">>((_, s) => {
+  s.orders.push({ name: "Tea", code: "one" });
+  s.tags.push({ name: "one" });
+});
+const send = handler<{ code: string }, State>(({ code }, s) => {
+  s.sent = s.tags.find((tag) => tag.name === code) === undefined ? "none" : "found";
+});
+export default pattern((s: PatternState<State>) => {
+  const post = send(s);
+  return { sent: s.sent, [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    {s.orders.map((order) => <div>
+      <p>{order.name}</p>
+      <button data-ui-pattern="Orders" data-ui-event-integrity="Orders" data-ui-action="Send"
+        discloses={[order.name]} onClick={() => post({ code: order.code })}>Send</button>
+    </div>)}
+    <b>{s.sent}</b>
+  </main> };
+});"#;
+
+/// LABEL-117: a value beside `null` lies in a union and keeps its own label there. A
+/// lookup by a private value does not tell everybody whether it found a row.
+#[tokio::test]
+async fn a_press_with_a_private_value_tells_nobody_whether_a_row_has_it() {
+    for column in ["string", "string | null"] {
+        for (code, expected) in [("string", "found"), ("Confidential<string, Own>", "")] {
+            let sender = key(SENDER as u8 + 1).did().to_string();
+            let source = TAGS.replace("SENDER", &sender);
+            let source = source.replace("CODE", code).replace("COLUMN", column);
+            let mut app = Harness::install(compile(&source), &[1]).await;
+            let added = app.fire(SENDER, click("Add")).await.outcome;
+            assert!(
+                matches!(added, Some(Outcome::Committed { .. })),
+                "{added:?}"
+            );
+            let press = Press::new(&mut app);
+            let outcome = press.arrive(&mut app).await;
+            let committed = matches!(outcome, Outcome::Committed { .. });
+            let sent = &app.view(SENDER).one("b").text;
+            assert_eq!(
+                (committed, sent.as_str()),
+                (!expected.is_empty(), expected),
+                "{code} in {column}: {outcome:?}"
+            );
+            app.shutdown().await;
+        }
+    }
 }

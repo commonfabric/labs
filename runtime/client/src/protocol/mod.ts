@@ -16,9 +16,12 @@ export {
   encodeMessage,
   encodeOutcomeQuery,
   encodeSettled,
+  eventProvenance,
   outcomeQuery,
   outcomeTarget,
   SETTLED,
+  withDelivery,
+  withoutDelivery,
 } from "./codec.ts";
 export type {
   ClientMessage,
@@ -56,11 +59,12 @@ export type {
   ViewWindow,
   WindowMessage,
 } from "./messages.ts";
-export { viewRefusalMessage } from "./limits.ts";
+export { viewRefusalMessage, withheldViewMessage } from "./limits.ts";
 export type {
   Bound,
   Disposition,
   Minted,
+  NotKept,
   ObservationLabel,
   Outcome,
   Reason,
@@ -92,6 +96,7 @@ export {
   decodeControl,
   encodeControl,
   type EndSession,
+  invitesBack,
   type Open,
   openKeys,
   type Welcome,
@@ -154,9 +159,17 @@ export {
 export {
   decodeTextEdit,
   type EditorAddress,
+  type EditorDeliveries,
   type EditorDelivery,
+  type EditorEnd,
+  type EditorOccurrence,
+  editorOccurrence,
   type EditorRequest,
+  type EditorUpdate,
   encodeTextEdit,
+  maxEditors,
+  maxPath,
+  type PatternStep,
   type Peer,
   type Presence,
   type Replacement,
