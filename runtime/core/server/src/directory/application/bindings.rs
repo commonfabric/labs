@@ -75,9 +75,9 @@ impl Ui {
         }
     }
 
-    pub(super) fn supplied(&self, store: &Store, actor: PrincipalId) -> Option<u32> {
+    pub(super) fn supplied(&self, classes: &LabelStore, actor: PrincipalId) -> Option<u32> {
         let label = FactoredLabel::try_from(event::authored(actor)).ok()?;
-        LabelStore::open(store).ok()?.find_class(&label)
+        classes.find_class(&label)
     }
 
     pub(super) fn configured(&self) -> bool {
