@@ -1948,6 +1948,67 @@ export default Page;"#
     assert!(stored.iter().all(|value| *value == stored[0]));
 }
 
+/// The type of a `Writable` field contains `undefined` itself. A page keeps a pattern
+/// there as in any other field: a press on something else in its row leaves it, and
+/// one that reads it is refused. One that can only replace it is not.
+#[tokio::test]
+async fn a_page_keeps_a_pattern_in_a_writable_field() {
+    const SOURCE: &str = r#"
+import {handler,isUnavailable,pattern,UI,type Default,type JSX,type PatternRef,type PatternState,type PerUser,type Writable} from "@commonfabric/pattern-language";
+type Kind = PatternRef<{},{[UI]:JSX.Element}>;
+type State = {mine:PerUser<Default<number,0>>;pool:Default<{kind:Kind}[],[]>;own:PerUser<Writable<Kind|undefined>>};
+const Rule = pattern((s:PatternState<{text:Default<string,"a rule">}>)=>({[UI]:<i>{s.text}</i>}));
+const fill = handler<void,State>((_,s)=>{ s.pool.push({kind:Rule.bind({})}); });
+const keep = handler<void,State>((_,s)=>{ const p = s.pool[0]; if (p!==undefined) s.own.set(p.kind); });
+const add = handler<void,State>((_,s)=>{ s.mine = s.mine+1; });
+const read = handler<void,State>((_,s)=>{ if (s.own.get()!==undefined) s.mine = 100; });
+const copy = handler<void,State>((_,s)=>{ s.own.set(s.own.get()); });
+const maybe = handler<void,State>((_,s)=>{ s.mine = s.mine+1; if (s.mine<0) s.own.set(undefined); });
+export const Page = pattern((s:PatternState<State>)=>({
+    fill:fill(s), keep:keep(s),
+    [UI]:<main>
+        <p>{`${s.mine} added`}</p>
+        <p>{isUnavailable(s.own.get()) ? "withheld" : s.own.get()===undefined ? "absent" : "present"}</p>
+        <button onClick={add(s)}>add</button><button onClick={read(s)}>read</button>
+        <button onClick={copy(s)}>copy</button><button onClick={maybe(s)}>maybe</button>
+    </main>
+}));
+export default Page;"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", SOURCE)];
+    let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
+    let app = root_instance(&mut owner, space, &lock, 4).await;
+    for (n, verb) in [(11, "fill"), (12, "keep")] {
+        assert_eq!(send(&mut owner, app, verb, n, vec![]).await, None, "{verb}");
+    }
+    let (mut tab, first) = Tab::open(&server, "the page", app, &lock).await;
+    let shown = |page: &[u8]| ["withheld", "absent", "present"].map(|text| times(page, text));
+    assert_eq!(shown(&first), [1, 0, 0]);
+    let presses = [
+        ("add", true),
+        ("read", false),
+        ("copy", false),
+        ("maybe", true),
+    ];
+    for (n, (button, runs)) in presses.into_iter().enumerate() {
+        let outcome = tab
+            .press(&mut owner, app, &lock, button, 40 + n as u8)
+            .await;
+        assert_eq!(
+            matches!(outcome, Outcome::Committed { .. }),
+            runs,
+            "{button}"
+        );
+    }
+    let (_, page) = Tab::open(&server, "the page", app, &lock).await;
+    assert_eq!((times(&page, "2 added"), shown(&page)), (1, [1, 0, 0]));
+    server.stop().await;
+    let stored = references(dir.path(), space, app, &lock);
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert_eq!(stored[0], stored[1]);
+}
+
 /// An optional pattern that a page leaves out of a part, or that is empty, is absent
 /// there. A part that gets a pattern which the page cannot resolve is not drawn, as
 /// with any other input that failed. The browser composes the parts of the first

@@ -136,9 +136,17 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         let names = &self.lock.fields[&relation.0].active;
         let public = self.labels.public();
         let datum = |value| Datum::new(value, public.clone());
+        // The type of a `Writable` field is optional itself.
+        let ty = self.plan.relations[&relation].fields[&FieldId(names[field])]
+            .ty
+            .ty;
+        let mut kind = Value::Reason(UnavailableReason::Error);
+        if matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. }) {
+            kind = Value::Some(datum(kind));
+        }
         let fields = [
             ("rank", Value::Number(Number::new(id.into()))),
-            (field, Value::Reason(UnavailableReason::Error)),
+            (field, kind),
         ];
         let row = Row {
             existence: public.clone(),

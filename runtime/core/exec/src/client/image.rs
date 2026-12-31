@@ -938,15 +938,25 @@ pub fn decode_field(
 }
 
 /// Whether a field holds a pattern reference that `decode` could not resolve. A
-/// field of another type has other rules for a reason in place of its value.
+/// field of another type has other rules for a reason in place of its value. The
+/// type of a `Writable<T | undefined>` is optional itself. Each other optional field
+/// has a flag for that. A pattern inside any other value is never stored.
 pub fn unresolved(plan: &ExecutablePlan, column: &FieldUse, value: &Datum) -> bool {
-    let ty = &plan.relations[&column.relation].fields[&column.field].ty;
-    matches!(
-        plan.types[ty.ty.0 as usize],
+    let mut ty = plan.relations[&column.relation].fields[&column.field].ty.ty;
+    let mut value = value;
+    while let TypeDef::Optional { value: inner } = plan.types[ty.0 as usize] {
+        ty = inner;
+        if let Value::Some(present) = &*value.value {
+            value = present;
+        }
+    }
+    let pattern = matches!(
+        plan.types[ty.0 as usize],
         TypeDef::Reference {
             kind: RefKind::PatternRef { .. }
         }
-    ) && value.failed()
+    );
+    pattern && value.failed()
 }
 
 pub(super) fn decode(
