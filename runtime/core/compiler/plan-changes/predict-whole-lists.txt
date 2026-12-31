@@ -1,0 +1,1 @@
+A handler can scan a shared list or find a row by a field when the page holds the whole list. Personal lists wait for the server.

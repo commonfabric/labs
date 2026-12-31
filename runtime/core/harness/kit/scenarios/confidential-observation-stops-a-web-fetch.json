@@ -41,7 +41,8 @@
               },
               "secret": {
                 "value": "placed-by-the-kit"
-              }
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "mediator",
@@ -210,7 +211,7 @@
               },
               {
                 "pointer": "/body/record/outcome/disposition/class",
-                "equals": "destination"
+                "equals": "label"
               }
             ]
           }

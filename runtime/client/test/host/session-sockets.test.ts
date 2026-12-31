@@ -207,6 +207,27 @@ describe("rememberServerKey()", () => {
 });
 
 describe("SessionSockets", () => {
+  it("is in use while a session opens or is open", () => {
+    const { open, peers, pool } = fixture();
+    expect(pool.inUse).toBe(false);
+    const first = open();
+    expect(pool.inUse).toBe(true);
+    peers[0].authenticate(0);
+    const second = open();
+    const third = open();
+    first.channel.close();
+    expect(pool.inUse).toBe(true);
+    peers[0].deliver(encodeControl({
+      kind: "refused",
+      reason: "unavailable",
+      features: [],
+    }));
+    expect(second.channel.readyState).toBe(WebSocket.CLOSED);
+    expect(pool.inUse).toBe(true);
+    third.channel.close();
+    expect(pool.inUse).toBe(false);
+  });
+
   describe("instance members", () => {
     describe("prepare()", () => {
       it("holds the challenge until a device session listens", async () => {
@@ -536,6 +557,23 @@ describe("SessionSockets", () => {
         expect(c.channel.readyState).toBe(WebSocket.OPEN);
       });
 
+      it("ends only the session that a `closing` for a protocol error names", () => {
+        const { open, peers } = fixture();
+        const first = open();
+        peers[0].authenticate(0, {
+          maxSessions: 2,
+          offers: ["release-session"],
+        });
+        const second = open();
+        peers[0].authenticate(1);
+        const bytes = encodeControl({ kind: "closing", reason: "protocol" });
+        peers[0].deliver(bytes);
+        expect(first.received.at(-1)).toEqual(bytes);
+        expect(first.channel.readyState).toBe(WebSocket.CLOSED);
+        expect(second.channel.readyState).toBe(WebSocket.OPEN);
+        expect(peers[0].socket.readyState).toBe(WebSocket.OPEN);
+      });
+
       it("ignores late refusals for a retired slot even during another proof", () => {
         for (const duringProof of [false, true]) {
           const { open, peers } = fixture();
@@ -584,6 +622,43 @@ describe("SessionSockets", () => {
         expect(a.received.length).toBe(1);
         expect(b.received).toHaveLength(2);
         expect(b.received[1]).toEqual(reply(0));
+      });
+
+      it("routes the updates of editors to the session that they are for", () => {
+        const { open, peers } = fixture();
+        const sessions = [open(), open()];
+        const [remote] = peers;
+        remote.authenticate(0);
+        remote.authenticate(1);
+        const address = {
+          subId: 1,
+          view: 2,
+          hole: 3,
+          at: {
+            space: "a1".repeat(32),
+            instance: "a2".repeat(32),
+            path: [],
+            planHash: "a3".repeat(32),
+            template: 4,
+            mount: 5,
+          },
+        };
+        for (const [session, { received }] of sessions.entries()) {
+          const message = {
+            kind: "editors",
+            seq: 1n,
+            updates: [{
+              update: {
+                kind: "snapshot",
+                version: 1n,
+                text: `text ${session}`,
+              },
+              editors: [address],
+            }],
+          } as const;
+          remote.deliver(encodeMessage({ ...message, session }));
+          expect(received.slice(1)).toEqual([encodeMessage(message)]);
+        }
       });
 
       it("drains a cancelled proof before granting the next session slot", () => {

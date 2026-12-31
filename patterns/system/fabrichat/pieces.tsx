@@ -13,10 +13,17 @@ import {
   type Verb,
 } from "@commonfabric/pattern-language";
 
+import { Note } from "./note.tsx";
+
 /** Each provider defines the effect of pinning its preview. */
 export interface Attachment {
   title: string;
   toggle: Verb<void>;
+}
+
+/** A note created in the room exports its committed change count. */
+export interface RoomNote extends Attachment {
+  pinChanges: number;
 }
 
 interface Pin {
@@ -26,24 +33,6 @@ interface Pin {
 const toggle = handler<void, Pin>((_, s) => {
   s.pinned = !s.pinned;
 });
-
-interface NoteInput extends Pin {
-  title: Default<string, "Field notes">;
-}
-
-/** Labels a note independently of its Markdown content. */
-export const Note = pattern((s: PatternState<NoteInput>) => ({
-  title: s.title,
-  toggle: toggle(s),
-  [UI]: (
-    <strong
-      title={s.title}
-      style="display:inline-block;padding:3px 7px;border-radius:7px;font-size:12px;margin-right:5px;color:#215468;background-color:#dbf2f5"
-    >
-      {s.pinned ? "Note · Pinned" : "Note"}
-    </strong>
-  ),
-}));
 
 interface PollInput extends Pin {
   question: Default<string, "Best day?">;

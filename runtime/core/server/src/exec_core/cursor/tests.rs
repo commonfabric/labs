@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::exec_core::{empty, fixture::*};
-use commonfabric_core_kernel::{Atom, make_principal};
+use commonfabric_core_kernel::{Atom, ReadLimit, make_principal};
 use commonfabric_core_store::{
     binding::{Reader, Store},
     log::EventOutcome,
@@ -15,7 +15,7 @@ fn lock() -> String {
 }
 
 fn verb(plan: &ExecutablePlan) -> Option<Named> {
-    handler(plan, HANDLER, Default::default())
+    handler(plan, HANDLER, Default::default(), false)
 }
 
 #[test]
@@ -125,20 +125,9 @@ fn an_import_preserves_the_consumers_declared_read_set() {
     );
 }
 
-#[test]
-fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
+/// A plan whose rows refer to an instance.
+fn referring_plan() -> ExecutablePlan {
     let mut plan = importing_plan();
-    let read = |plan: &ExecutablePlan, configured| {
-        scanned(
-            plan,
-            Some(lock().as_bytes()),
-            Default::default(),
-            configured,
-            true,
-        )
-        .unwrap()
-    };
-    assert!(!read(&plan, false).contains(&REL));
     let value = TypeId(plan.types.len() as u32);
     plan.types.push(TypeDef::Reference {
         kind: RefKind::Instance {
@@ -155,8 +144,38 @@ fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
         .unwrap()
         .ty
         .ty = optional;
+    plan
+}
+
+#[test]
+fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
+    let read = |plan: &ExecutablePlan, configured: bool| {
+        loaded(
+            plan,
+            Some(lock().as_bytes()),
+            Named::rows(Default::default()),
+            configured.then_some(&[][..]),
+        )
+        .unwrap()
+        .scanned
+    };
+    assert!(!read(&importing_plan(), false).contains(&REL));
+    let plan = referring_plan();
     assert!(read(&plan, false).contains(&REL));
     assert!(!read(&plan, true).contains(&REL));
+}
+
+#[test]
+fn a_handler_needs_rows_with_instances_only_for_its_argument() {
+    let plan = referring_plan();
+    let scans = |names| {
+        let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
+        load.scan(REL, false)
+    };
+    let event = |unresolved| handler(&plan, HANDLER, Default::default(), unresolved).unwrap();
+    assert!(!scans(event(false)));
+    assert!(scans(event(true)));
+    assert!(scans(Named::rows(Default::default())));
 }
 
 #[test]
@@ -224,20 +243,42 @@ fn a_missing_effect_query_prevents_a_selective_load() {
 fn an_unresolved_row_reference_prevents_a_selective_load() {
     let mut plan = fixture();
     plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = REF;
-    assert!(verb(&plan).unwrap().relations.contains(&REL));
+    assert!(verb(&plan).unwrap().references.contains(&REL));
     plan.relations.clear();
     assert!(verb(&plan).is_none());
 }
 
 #[test]
 fn a_missing_lock_cannot_identify_the_singletons() {
-    assert!(scanned(&fixture(), None, Default::default(), false, true).is_none());
+    assert!(
+        scanned(
+            &fixture(),
+            None,
+            Default::default(),
+            Default::default(),
+            false,
+            true,
+            &Default::default()
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn an_invalid_lock_cannot_identify_the_singletons() {
     for bad in [&b"{}"[..], &[255]] {
-        assert!(scanned(&fixture(), Some(bad), Default::default(), false, true).is_none());
+        assert!(
+            scanned(
+                &fixture(),
+                Some(bad),
+                Default::default(),
+                Default::default(),
+                false,
+                true,
+                &Default::default()
+            )
+            .is_none()
+        );
     }
 }
 
@@ -278,7 +319,18 @@ fn interface(source: CollectionSource) {
         interface: InterfaceId(0),
         fields: Default::default(),
     };
-    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false, true).is_none());
+    assert!(
+        scanned(
+            &plan,
+            Some(lock().as_bytes()),
+            [REL].into(),
+            Default::default(),
+            false,
+            true,
+            &Default::default()
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -311,12 +363,174 @@ fn a_borrowed_collection_always_loads_its_rows() {
 }
 
 #[test]
-fn an_argument_target_overrides_an_append() {
-    let plan = fixture();
-    let names = handler(&plan, HANDLER, [REL].into()).unwrap();
+fn a_handler_can_read_a_selection_supplied_by_the_tab() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern, handler, type PatternState, type PerSession, type Default} from "@commonfabric/pattern-language";
+interface Item {title: string}
+interface State {items: Default<Item[], []>; selected?: PerSession<Item>; said: Default<string, "">}
+const tell = handler<void, State>((_, s) => {s.said = s.selected?.title ?? "none";});
+export const Feed = pattern((s: PatternState<State>) => ({tell: tell(s), said: s.said}));
+"#,
+    );
+    let items = RelationId(lock.relations.active["entry#Feed.items"]);
+    let tell = HandlerId(lock.handlers.active["entry#tell"]);
+    let named = handler(&plan, tell, Default::default(), false).unwrap();
+    let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), named, None).unwrap();
+    assert!(load.scan(items, false));
+}
+
+#[test]
+fn a_mark_needs_only_its_row_unless_it_also_counts_the_list() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface Item {marks: number}
+interface State {items: Default<Item[], []>}
+const mark = handler<{item: Item}, State>(({item}, s) => {
+    if (s.items.includes(item)) item.marks += 1;
+});
+const count = handler<{item: Item}, State>(({item}, s) => {
+    if (s.items.includes(item)) item.marks = s.items.length;
+});
+export const Feed = pattern((s: PatternState<State>) => ({mark: mark(s), count: count(s)}));
+"#,
+    );
+    let items = RelationId(lock.relations.active["entry#Feed.items"]);
+    for (name, point) in [("entry#mark", true), ("entry#count", false)] {
+        let id = HandlerId(lock.handlers.active[name]);
+        use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+        let mut message = crate::protocol::EventMessage {
+            client_event_id: vec![9; 32],
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            plan: None,
+            handler: id.0,
+            created_at_ms: 0.0,
+            owning_row: Some(vec![7; 32]),
+            arguments: encode_arguments(&[(0, Argument::Row(items.0, [7; 32]))].into()).unwrap(),
+            session_values: vec![],
+            dependencies: vec![],
+            evidence: None,
+            statement: vec![],
+        };
+        let json = lock.to_json().unwrap();
+        let target = |message: &crate::protocol::EventMessage| {
+            event_row(&plan, id, message, Some(json.as_bytes()))
+        };
+        assert_eq!(target(&message), point.then_some((items, [7; 32])));
+        message.owning_row = Some(vec![8; 32]);
+        assert_eq!(target(&message), None);
+        message.owning_row = Some(vec![7; 32]);
+        message.dependencies.push(vec![3; 32]);
+        assert_eq!(target(&message), None);
+    }
+}
+
+#[test]
+fn an_argument_target_is_read_beside_an_append() {
+    let mut plan = fixture();
+    plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = REF;
+    let names = handler(&plan, HANDLER, [[7; 32]].into(), false).unwrap();
     let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
-    assert!(load.scan(REL, false));
-    assert!(load.appends.is_empty());
+    assert!(!load.scan(REL, false));
+    assert!(load.appends.contains(&REL));
+    assert!(load.referenced.contains(&REL));
+    assert_eq!(load.arguments, [[7; 32]].into());
+}
+
+#[test]
+fn an_already_loaded_note_still_brings_in_the_item_it_references() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface Item {title: string}
+interface Note {about: Item}
+interface State {items: Default<Item[], []>; notes: Default<Note[], []>; selected?: Note}
+export const Feed = pattern((s: PatternState<State>) => ({title: s.selected?.about.title}));
+"#,
+    );
+    let items = RelationId(lock.relations.active["entry#Feed.items"]);
+    let notes = RelationId(lock.relations.active["entry#Feed.notes"]);
+    let names = Named::rows(Default::default());
+    let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), names, None).unwrap();
+    let selected = *load.singletons.first().unwrap();
+    let referring = |relation: RelationId, field: &str, id, target| {
+        let mut row = empty([id; 32], [1; 32], 0, &[]);
+        row.fields.insert(
+            lock.fields[&relation.0].active[field],
+            Value::Ref([target; 32]),
+        );
+        ConfirmedRow {
+            relation,
+            row: row.into(),
+        }
+    };
+    for (present, target) in [(true, 3), (true, 2), (false, 2)] {
+        // IDs are local to a relation. A note and an item can have the
+        // same ID, whether the note was in the window or arrives here.
+        let mut rows = vec![referring(selected, "selected", 1, 2)];
+        if present {
+            rows.push(referring(notes, "about", 2, target));
+        }
+        let complete = load
+            .include_references(
+                &mut rows,
+                |_| Ok(Vec::new()),
+                |relation, id| {
+                    if relation == notes && *id == [2; 32] {
+                        assert!(!present);
+                        return Ok(Some(referring(notes, "about", 2, target).row));
+                    }
+                    Ok((relation == items && *id == [target; 32])
+                        .then(|| empty(*id, [1; 32], 0, &[]).into()))
+                },
+            )
+            .unwrap();
+        assert!(complete);
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .any(|r| r.relation == notes && r.row.id == [2; 32])
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.relation == items && r.row.id == [target; 32])
+        );
+    }
+}
+
+#[test]
+fn a_reference_cycle_ends_and_a_long_chain_asks_for_a_scan() {
+    use crate::exec_core::demand::SUPPORT_LOOKUPS;
+
+    let mut plan = fixture();
+    plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = REF;
+    let id = |n: usize| {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        bytes
+    };
+    let names = handler(&plan, HANDLER, [id(0)].into(), false).unwrap();
+    let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
+    for length in [2, SUPPORT_LOOKUPS + 1] {
+        let mut reads = 0;
+        let complete = load
+            .include_references(
+                &mut vec![],
+                |_| Ok(Vec::new()),
+                |_, key| {
+                    assert_eq!(key, &id(reads));
+                    reads += 1;
+                    let mut row = empty(*key, [1; 32], 0, &[]);
+                    row.fields.insert(0, Value::Ref(id(reads % length)));
+                    Ok(Some(row.into()))
+                },
+            )
+            .unwrap();
+        assert_eq!(complete, length <= SUPPORT_LOOKUPS);
+        assert_eq!(reads, length.min(SUPPORT_LOOKUPS));
+    }
 }
 
 fn window() -> SortedWindow {
@@ -325,7 +539,9 @@ fn window() -> SortedWindow {
         relation: REL,
         index: Index::Declared(1),
         rows: Some(1),
-        equality: None,
+        tests: vec![],
+        unconditional: 0,
+        conditional: false,
         sorted: true,
     }
 }
@@ -340,7 +556,11 @@ fn a_mixed_template_needs_a_bounded_order_for_each_collection() {
         windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
+        references: Default::default(),
+        arguments: Default::default(),
         evaluates: true,
+        composes: true,
+        text_edits: true,
     };
     assert!(!named.independent_windows());
     let mut page = window();
@@ -361,7 +581,11 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
+        references: Default::default(),
+        arguments: Default::default(),
         evaluates: true,
+        composes: true,
+        text_edits: true,
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
     lock.relations.active.insert("root/PerSpace".into(), REL.0);
@@ -416,7 +640,7 @@ fn seek(number: f64, private: bool, skipped: u8) -> Option<Vec<Row>> {
             Ok(())
         })
         .unwrap();
-    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position(), None);
     store
         .read(|s| {
             let viewer = Viewer {
@@ -424,8 +648,6 @@ fn seek(number: f64, private: bool, skipped: u8) -> Option<Vec<Row>> {
                 clearance: &clearance,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             window_rows(s, &viewer, key, &window(), 42, &[1; 32], &[])
         })
@@ -451,22 +673,17 @@ fn foreign_rows_do_not_exhaust_the_window() {
 
 #[test]
 fn an_offline_execution_loads_the_complete_projection() {
-    assert!(direct(None::<()>, Some(()), false, false).is_none());
+    assert!(direct(None::<()>, Some(()), false).is_none());
 }
 
 #[test]
 fn an_event_without_a_session_has_no_direct_projection() {
-    assert!(direct(Some(()), None::<()>, false, false).is_none());
+    assert!(direct(Some(()), None::<()>, false).is_none());
 }
 
 #[test]
 fn a_branch_needs_the_branch_projection() {
-    assert!(direct(Some(()), Some(()), true, false).is_none());
-}
-
-#[test]
-fn a_queue_request_reads_the_selected_request_row() {
-    assert!(direct(Some(()), Some(()), false, true).is_none());
+    assert!(direct(Some(()), Some(()), true).is_none());
 }
 
 #[test]
@@ -491,12 +708,12 @@ fn one_inadmissible_class_requires_all_rows() {
 
 #[test]
 fn a_direct_local_verb_is_bounded() {
-    assert!(direct(Some(()), Some(()), false, false).is_some() && bounded(false, || true));
+    assert!(direct(Some(()), Some(()), false).is_some() && bounded(false, || true));
 }
 
 #[test]
 fn an_unresolved_class_requires_all_rows() {
-    assert!(!admits_class(1, None, |_| true));
+    assert!(!portable_class(1, None));
 }
 
 #[test]
@@ -504,7 +721,7 @@ fn an_exchange_needs_the_per_row_check() {
     use commonfabric_core_kernel::{ExchangeUnit, FactoredLabel};
     let unit = ExchangeUnit::new(vec![vec![Atom::User("reader".into())]], vec![], vec![]).unwrap();
     let label = FactoredLabel::new(Label::default(), vec![unit]).unwrap();
-    assert!(!admits_class(1, Some(&label), |_| true));
+    assert!(!portable_class(1, Some(&label)));
 }
 
 #[test]
@@ -518,13 +735,8 @@ fn a_nonpublic_class_zero_requires_all_rows() {
         vec![],
     )
     .unwrap();
-    assert!(admits_class(1, Some(&label), |_| true));
-    assert!(!admits_class(0, Some(&label), |_| true));
-}
-
-#[test]
-fn a_peer_who_cannot_admit_a_label_needs_the_complete_load() {
-    assert!(!admits_class(1, Some(&Default::default()), |_| false));
+    assert!(portable_class(1, Some(&label)));
+    assert!(!portable_class(0, Some(&label)));
 }
 
 #[test]
@@ -534,7 +746,7 @@ fn a_missing_view_has_no_relation_summary() {
 
 #[test]
 fn a_missing_handler_has_no_effect_summary() {
-    assert!(handler(&fixture(), HandlerId(42), Default::default()).is_none());
+    assert!(handler(&fixture(), HandlerId(42), Default::default(), false).is_none());
 }
 
 #[test]
@@ -544,8 +756,10 @@ fn a_missing_relation_has_no_source_summary() {
             &fixture(),
             Some(lock().as_bytes()),
             [RelationId(42)].into(),
+            Default::default(),
             false,
-            true
+            true,
+            &Default::default(),
         )
         .is_none()
     );
@@ -627,6 +841,7 @@ fn commit(store: &mut Store, key: RelationKey, id: [u8; 32], row: Option<Row>) {
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut write = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
@@ -653,7 +868,8 @@ fn reader_page(
 ) -> Option<Vec<Row>> {
     let window = SortedWindow {
         rows: Some(count),
-        equality: Some((KEY, Bound::Value(Value::number(1.)))),
+        tests: vec![(KEY, Bound::Value(Value::number(1.)))],
+        unconditional: 1,
         ..window()
     };
     reader
@@ -686,14 +902,12 @@ fn t_view_26_expiry_in_the_current_second_and_ties_in_input_order() {
             Ok(())
         })
         .unwrap();
-    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position(), None);
     let viewer = Viewer {
         store: &labels,
         clearance: &clearance,
         has_read_grant: false,
         grant: None,
-        admits: &|_| true,
-        delegated: &|_| false,
     };
     let found = page(&store, key, &viewer, 3).unwrap();
     assert_eq!(found.iter().map(|r| r.id[7]).collect::<Vec<_>>(), [4, 3, 2]);
@@ -717,37 +931,36 @@ fn t_view_26_clearance_and_read_bound_both_apply_to_each_index_class() {
             w.upsert(key, &secret)
         })
         .unwrap();
-    let public = Clearance::new(&make_principal(42, &[]), &[], labels.position());
-    let reader = Clearance::new(
-        &make_principal(42, &[Atom::User("reader".into())]),
-        &[],
-        labels.position(),
-    );
+    let nobody = ReadLimit::default();
+    let clearance = |facts: &[Atom], limit| {
+        Clearance::new(&make_principal(42, facts), &[], labels.position(), limit)
+    };
+    let person = [Atom::User("reader".into())];
+    let [public, reader] = [clearance(&[], None), clearance(&person, None)];
+    let limited = clearance(&person, Some(&nobody));
     let mut viewer = Viewer {
         store: &labels,
         clearance: &public,
         has_read_grant: false,
         grant: None,
-        admits: &|_| true,
-        delegated: &|_| false,
     };
     let mut connection = store.reader().unwrap();
     connection.take_work();
     assert!(reader_page(&mut connection, key, &viewer, 2).is_none());
     assert_eq!(connection.take_work().rows_decoded, 0);
     viewer.has_read_grant = true;
-    viewer.grant = Some(reader.clone());
+    viewer.grant = Some(&limited);
     assert!(viewer.admits_projection_class(0));
     assert!(!viewer.admits_projection_class(1));
     assert!(page(&store, key, &viewer, 2).is_none());
-    viewer.delegated = &|_| true;
+    viewer.grant = Some(&reader);
     assert!(viewer.admits_projection_class(1));
     assert_eq!(page(&store, key, &viewer, 2).unwrap().len(), 2);
-    viewer.clearance = &reader;
-    viewer.admits = &|label| label.confidentiality.is_empty();
+    viewer.grant = None;
+    viewer.clearance = &limited;
     assert!(!viewer.admits_projection_class(1));
     assert!(page(&store, key, &viewer, 2).is_none());
-    viewer.admits = &|_| true;
+    viewer.clearance = &reader;
     assert_eq!(page(&store, key, &viewer, 2).unwrap().len(), 2);
 }
 
@@ -798,14 +1011,13 @@ fn check_work(store: Store, sizes: &[u64]) {
                 &make_principal(42, &[Atom::User(actor.into())]),
                 &[],
                 labels.position(),
+                None,
             );
             let viewer = Viewer {
                 store: &labels,
                 clearance: &clearance,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             reader.take_work();
             let found = reader_page(reader, key, &viewer, 50).unwrap();
@@ -883,14 +1095,13 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
         &make_principal(42, &[Atom::User("reader".into())]),
         &[],
         labels.position(),
+        None,
     );
     let viewer = Viewer {
         store: &labels,
         clearance: &reader,
         has_read_grant: false,
         grant: None,
-        admits: &|_| true,
-        delegated: &|_| false,
     };
     let mut connection = store.reader().unwrap();
     connection.take_work();
@@ -938,6 +1149,108 @@ fn compile(source: &str) -> (ExecutablePlan, PlanLock) {
     let (plan, _) =
         commonfabric_core_ir::plan::decode_hashed_executable(&compiled.plan_bytes).unwrap();
     (plan, compiled.updated_lock)
+}
+
+/// The two fields together select one row per hundred, including both
+/// representations of zero. A write moves one more row into that range.
+#[test]
+fn a_compound_filter_decodes_only_its_matches() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+type Item = {room:number,open:boolean};
+export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>}>)=>({
+    positive:s.items.filter(r=>r.room===0&&r.open),
+    negative:s.items.filter(r=>r.room===-0&&r.open),
+    nan:s.items.filter(r=>r.room===NaN&&r.open),
+}));"#,
+    );
+    let relation = RelationId(lock.relations.active["entry#Feed.items"]);
+    let fields = &lock.fields[&relation.0].active;
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan).unwrap();
+    let mut classes = LabelStore::open(&store).unwrap();
+    classes
+        .write(&mut store, |tx| tx.intern_class(Label::default()))
+        .unwrap();
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], classes.position(), None);
+    let viewer = Viewer {
+        store: &classes,
+        clearance: &clearance,
+        has_read_grant: false,
+        grant: None,
+    };
+    let indexes = store.indexes(key).unwrap();
+    let owner = [1; 32];
+    let row = |n: u64, opened| {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&n.to_be_bytes());
+        let mut row = empty(id, owner, 0, &indexes);
+        row.occurrence = Some(n.to_be_bytes().to_vec());
+        let room = if !n.is_multiple_of(10) {
+            1.
+        } else if n.is_multiple_of(200) {
+            -0.
+        } else {
+            0.
+        };
+        row.fields.insert(fields["room"], Value::number(room));
+        row.fields.insert(fields["open"], Value::Bool(opened));
+        row
+    };
+    let mut start = 0;
+    for size in [100u64, 10_000] {
+        for first in (start..size).step_by(256) {
+            store
+                .write(|w| {
+                    for n in first..size.min(first + 256) {
+                        w.upsert(key, &row(n, n % 100 < 10))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        start = size;
+        for opened in [false, true] {
+            store.write(|w| w.upsert(key, &row(10, opened))).unwrap();
+            let (all, scan) = store.read_counted(|s| s.scan_relation(key)).unwrap();
+            let matches = all.iter().filter(|r| {
+                matches!(r.fields[&fields["room"]], Value::Number(bits) if f64::from_bits(bits) == 0.)
+                    && r.fields[&fields["open"]] == Value::Bool(true)
+            }).map(|r| r.id).collect::<BTreeSet<_>>();
+            assert_eq!(scan.rows_decoded, size);
+            assert_eq!(matches.len() as u64, size / 100 + u64::from(opened));
+            for name in ["positive", "negative", "nan"] {
+                let root = ViewId(lock.views.active[&format!("entry#Feed.{name}")]);
+                let named = view(&plan, root, &[], None, &projected_windows(&plan)).unwrap();
+                let window = &named.windows[&relation];
+                let prefix = prefix(&plan, window, &Default::default(), &[], &viewer);
+                if name == "nan" {
+                    assert!(prefix.is_none());
+                    continue;
+                }
+                let prefix = prefix.unwrap();
+                let (rows, seek) = store
+                    .read_counted(|s| window_rows(s, &viewer, key, window, 0, &owner, &prefix))
+                    .unwrap();
+                let rows = rows
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(rows, matches);
+                assert_eq!(seek.rows_decoded, matches.len() as u64);
+                eprintln!(
+                    "{size} {name} opened={opened} decoded {} -> {}",
+                    scan.rows_decoded, seek.rows_decoded
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1007,6 +1320,194 @@ export const Feed = pattern((s: PatternState<State>) => {{
         let loaded = named.windows.get(&items).and_then(|window| window.rows);
         assert_eq!(loaded, rows, "{value}");
     }
+}
+
+#[test]
+fn a_window_whose_rows_are_mapped_first_loads_only_them() {
+    for (maps, rows) in [
+        (".map(i => ({rank: i.rank, n: 0}))", Some(3)),
+        (
+            ".map(i => ({rank: i.rank * 2, n: 1})).map(i => ({rank: i.rank, n: i.n + 1}))",
+            Some(3),
+        ),
+        (".map(i => ({rank: i.rank, n: s.items.length}))", None),
+        (
+            ".map(i => ({rank: i.rank, n: s.items.filter(j => j.rank > i.rank).length}))",
+            None,
+        ),
+    ] {
+        let (plan, lock) = compile(&format!(
+            r#"
+import {{pattern, UI, type PatternState, type Default}} from "@commonfabric/pattern-language";
+interface State {{ items: Default<{{rank: number}}[], []> }}
+export const Feed = pattern((s: PatternState<State>) => ({{
+  [UI]: <main>{{s.items.toSorted((a,b) => b.rank-a.rank).slice(0,3)
+    {maps}.map(i => <p>{{i.rank}} {{i.n}}</p>)}}</main>
+}}));"#
+        ));
+        let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+        let items = RelationId(lock.relations.active["entry#Feed.items"]);
+        let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+        let loaded = named.windows.get(&items).and_then(|window| window.rows);
+        assert_eq!(loaded, rows, "{maps}");
+    }
+}
+
+#[test]
+fn a_map_with_a_captured_input_between_maps_keeps_the_full_scan() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface State {items: Default<{at: number; title: string}[], []>; suffix: Default<string, "!">}
+export const Feed = pattern((s: PatternState<State>) => ({
+  [UI]: <main>{s.items.toSorted((a,b) => b.at-a.at).slice(0,3)
+    .map(i => i.title).map(title => title+s.suffix).map(title => <p>{title}</p>)}</main>
+}));
+"#,
+    );
+    let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+    let items = RelationId(lock.relations.active["entry#Feed.items"]);
+    let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+    assert!(!named.windows.contains_key(&items));
+    assert!(plan.interface.index_reads.is_empty());
+}
+
+#[test]
+fn a_window_and_a_selected_title_load_only_the_window_and_the_chosen_row() {
+    let optional = "PerUser<Item | undefined>";
+    for (selection, expression, extra, scan) in [
+        (optional, "s.selected?.title", "", false),
+        (
+            "Item",
+            r#"isUnavailable(s.selected.title) ? "missing" : s.selected.title"#,
+            "",
+            false,
+        ),
+        (
+            optional,
+            "s.selected?.title",
+            "<b>{s.items.length}</b>",
+            true,
+        ),
+    ] {
+        let (plan, lock) = compile(&format!(
+            r#"
+import {{pattern, UI, isUnavailable, type PatternState, type PerUser, type Default}} from "@commonfabric/pattern-language";
+interface Item {{title: string; at: number}}
+interface State {{items: Default<Item[], []>; selected: {selection}}}
+export const Feed = pattern((s: PatternState<State>) => ({{
+  [UI]: <main><i>{{{expression}}}</i>{extra}
+    {{s.items.toSorted((a,b) => b.at-a.at).slice(0,20).map(i => <p>{{i.title}}</p>)}}
+  </main>
+}}));"#
+        ));
+        let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+        let items = RelationId(lock.relations.active["entry#Feed.items"]);
+        let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+        assert_eq!(named.independent_windows(), !scan, "{expression}");
+        let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), named, None).unwrap();
+        assert_eq!(load.scan(items, false), scan, "{expression}");
+        assert_eq!(load.referenced.contains(&items), !scan, "{expression}");
+        if !scan {
+            assert_eq!(load.windows[&items].rows, Some(20));
+            assert_eq!(load.scanned, load.singletons);
+            if selection == optional {
+                check_selected_row(&plan, &lock, items, &load);
+            }
+        }
+    }
+}
+
+/// Counts the work of following the selection separately from reading the
+/// twenty rows of the window. The titles together exceed 32 MiB.
+fn check_selected_row(plan: &ExecutablePlan, lock: &PlanLock, items: RelationId, load: &Loaded) {
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(plan).unwrap();
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: items,
+    };
+    let indexes = store.indexes(key).unwrap();
+    let fields = &lock.fields[&items.0].active;
+    let id = |n: u64| {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&n.to_be_bytes());
+        bytes
+    };
+    let title = |n: u64| Value::text(&format!("{n:017000}").as_str().into());
+    for start in (0..2000).step_by(100) {
+        store
+            .write(|w| {
+                for n in start..start + 100 {
+                    let mut row = empty(id(n), [1; 32], 0, &indexes);
+                    row.occurrence = Some(n.to_be_bytes().to_vec());
+                    row.fields.insert(fields["at"], Value::number(n as f64));
+                    row.fields.insert(fields["title"], title(n));
+                    w.upsert(key, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let selected = *load.singletons.first().unwrap();
+    let mut input = empty([3; 32], [2; 32], 2, &[]);
+    input.fields.insert(
+        lock.fields[&selected.0].active["selected"],
+        Value::Ref(id(7)),
+    );
+    let mut rows = vec![ConfirmedRow {
+        relation: selected,
+        row: input.clone().into(),
+    }];
+    let follow = |store: &Store, rows: &mut Vec<ConfirmedRow>| {
+        let (complete, work) = store
+            .read_counted(|s| {
+                load.include_references(
+                    rows,
+                    |_| Ok(Vec::new()),
+                    |relation, id| {
+                        assert_eq!(relation, items);
+                        Ok(s.get(key, id)?.map(Into::into))
+                    },
+                )
+            })
+            .unwrap();
+        assert!(complete);
+        work.rows_decoded
+    };
+    // Start with a fresh page whose selection lies inside the top twenty.
+    input.fields.insert(
+        lock.fields[&selected.0].active["selected"],
+        Value::Ref(id(1997)),
+    );
+    let mut page = vec![ConfirmedRow {
+        relation: selected,
+        row: input.into(),
+    }];
+    store
+        .read(|s| {
+            for n in (1980..2000).rev() {
+                page.push(ConfirmedRow {
+                    relation: items,
+                    row: s.get(key, &id(n))?.unwrap().into(),
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(follow(&store, &mut page), 0);
+    assert_eq!(page.len(), 21);
+
+    assert_eq!(follow(&store, &mut rows), 1);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].row.fields[&fields["title"]], title(7));
+    // A target already present in the page needs no second read.
+    assert_eq!(follow(&store, &mut rows), 0);
+    assert_eq!(rows.len(), 2);
+    assert!(store.write(|w| w.delete(key, &id(7))).unwrap());
+    rows.truncate(1);
+    assert_eq!(follow(&store, &mut rows), 0);
+    assert_eq!(rows.len(), 1);
 }
 
 /// The lock names a presence relation by its storage, and not by the scope
@@ -1487,14 +1988,12 @@ fn windows_and_projection_admission_are_bounded_by_the_request() {
     let (mut store, key, labels) =
         install_ordered(Store::open(data.path().join("siblings.sqlite")).unwrap());
     let indexes = store.indexes(key).unwrap();
-    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position(), None);
     let viewer = Viewer {
         store: &labels,
         clearance: &clearance,
-        has_read_grant: false,
+        has_read_grant: true,
         grant: None,
-        admits: &|label| label.confidentiality.is_empty(),
-        delegated: &|_| false,
     };
     assert!(!viewer.admits_projection_class(1));
     let mut def = fixture().relations[&REL].clone();
@@ -1565,4 +2064,25 @@ fn windows_and_projection_admission_are_bounded_by_the_request() {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn a_control_refresh_keeps_the_public_page_at_the_current_head() {
+    let mut report = commonfabric_core_store::sequencer::BatchReport::default();
+    let mut page = Some(SharedPage {
+        key: RelationKey {
+            lineage: fixture().header.lineage,
+            relation: REL,
+        },
+        index: Index::Declared(0),
+        count: 2,
+        generation: report.durable.generation,
+        batch: report.durable.batch,
+        rows: vec![],
+    });
+    SharedPage::advance(&mut page, &report);
+    assert!(page.is_some());
+    report.durable.batch += 2;
+    SharedPage::advance(&mut page, &report);
+    assert!(page.is_none());
 }

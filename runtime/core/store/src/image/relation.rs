@@ -387,6 +387,15 @@ impl RelationImage {
         self.by_id.iter().map(|(_, slot)| *slot)
     }
 
+    /// Returns the physical count for the owner tracked by this image.
+    /// Expired and hidden rows still contribute to the scan bound.
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub fn collection_len(&self, owner: &RowId) -> Option<usize> {
+        self.touch();
+        let (tracked, count) = self.header.collection?;
+        (tracked == *owner).then_some(count)
+    }
+
     /// Reads the live header without allocating field or index maps.
     #[inline]
     pub fn row_header(&self, slot: Slot) -> Option<Row> {

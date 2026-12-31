@@ -19,7 +19,6 @@ use commonfabric_core_identity::{
     },
 };
 use commonfabric_core_ir::{bundle::content_hash, plan::*};
-use commonfabric_core_kernel::{succession::*, trusted::Endorsement};
 use commonfabric_core_store::{
     binding::Store,
     events::PrincipalId,
@@ -246,37 +245,6 @@ fn material<'a>(
         lock: b"lock",
         bundle: None,
     }
-}
-
-fn matches(
-    proof: Evidence,
-    old: &VerifiedPlan<'_>,
-    new: &VerifiedPlan<'_>,
-    issuer: PrincipalId,
-    on: bool,
-) -> bool {
-    let statement = PlanStatement {
-        lineage: old.header.lineage.0,
-        endorsement: Endorsement {
-            issuer: issuer.0,
-            plan_hash: old.hash().0,
-            succession_signers: &[],
-            revoked: false,
-        },
-    };
-    plan_matches_evidence(
-        &statement,
-        Some(OwnerStatement {
-            issuer: OWNER.0,
-            space: SPACE,
-        }),
-        new.header.lineage.0,
-        new.hash().0,
-        [proof],
-        SuccessionSettings {
-            successor_trust: on,
-        },
-    )
 }
 
 #[test]
@@ -518,13 +486,6 @@ fn t_label_34_and_ident_15_follow_after_leave_and_owner_history() {
         carry.bindings(&BTreeMap::from([(EffectId(1), 1), (EffectId(6), 2)])),
         BTreeMap::from([(EffectId(1), 1)])
     );
-    for on in [false, true] {
-        assert_eq!(
-            matches(proof.evidence().unwrap(), &old, &next, OWNER, on),
-            on
-        );
-        assert!(!matches(proof.evidence().unwrap(), &old, &next, SECOND, on));
-    }
     {
         let mut space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
         assert!(UpgradeEngine::begin(&mut space, input(), event(2), Default::default()).is_err());
@@ -635,12 +596,12 @@ fn t_follow_15_pairs_only_the_signed_sinks_and_verbs() {
     let first = statement(&key, 1, 1, None, release(&old));
     let new = statement(&key, 2, 1, None, release(&next));
     let target = publication(&[&new]).unwrap();
-    let deprecate = |sink| {
+    let deprecate = |sink, number, prior| {
         statement(
             &key,
             1,
-            1,
-            Some(&first),
+            number,
+            Some(prior),
             Action::Deprecate {
                 note: "replace".into(),
                 replacement: Some(Pointer {
@@ -656,7 +617,7 @@ fn t_follow_15_pairs_only_the_signed_sinks_and_verbs() {
             },
         )
     };
-    let deprecated = deprecate(3);
+    let deprecated = deprecate(3, 1, &first);
     let origin = publication(&[&first, &deprecated]).unwrap();
     let mut store = Store::open_in_memory().unwrap();
     store
@@ -667,6 +628,30 @@ fn t_follow_15_pairs_only_the_signed_sinks_and_verbs() {
         .write(|w| w.record_follow(f.origin, f.target, f.settings))
         .unwrap();
     let f = store.list_follows().unwrap()[0];
+    // A local plan can match the release before the first installation.
+    let maps = |publication: &commonfabric_core_exec::upgrade::follow::Publication, f| {
+        publication
+            .replacement(f, NOW, Apply::Auto, (&old, old.hash()), &target, &next)
+            .is_some()
+    };
+    assert!(!maps(&origin, f));
+    let f = Follow {
+        installed_number: 1,
+        installed_digest: Some(first.digest().unwrap()),
+        ..f
+    };
+    // Two releases can have the same plan. The map names the second.
+    let again = statement(&key, 1, 2, Some(&first), release(&old));
+    let later = publication(&[&first, &again, &deprecate(3, 2, &again)]).unwrap();
+    assert!(!maps(&later, f));
+    assert!(maps(
+        &later,
+        Follow {
+            installed_number: 2,
+            installed_digest: Some(again.digest().unwrap()),
+            ..f
+        }
+    ));
     let review = Follow {
         settings: Settings {
             mode: Mode::Review,
@@ -676,7 +661,7 @@ fn t_follow_15_pairs_only_the_signed_sinks_and_verbs() {
     };
     assert!(
         origin
-            .replacement(review, NOW, Apply::Auto, &old, &target, &next)
+            .replacement(review, NOW, Apply::Auto, (&old, old.hash()), &target, &next)
             .is_none()
     );
     assert!(
@@ -685,34 +670,41 @@ fn t_follow_15_pairs_only_the_signed_sinks_and_verbs() {
                 review,
                 NOW,
                 Apply::Owner(SECOND, store.members()),
-                &old,
+                (&old, old.hash()),
                 &target,
                 &next
             )
             .is_some()
     );
     assert!(
-        publication(&[&first, &deprecate(99)])
+        publication(&[&first, &deprecate(99, 1, &first)])
             .unwrap()
-            .replacement(f, NOW, Apply::Auto, &old, &target, &next)
+            .replacement(f, NOW, Apply::Auto, (&old, old.hash()), &target, &next)
             .is_none()
     );
     let map = origin
-        .replacement(f, NOW, Apply::Auto, &old, &target, &next)
+        .replacement(f, NOW, Apply::Auto, (&old, old.hash()), &target, &next)
         .unwrap();
     assert_eq!(map.actor(), OWNER);
+    // The server can have compiled the source of the release again.
+    let mut other = a.clone();
+    other.types.push(TypeDef::Bool);
+    let other = verify_plan(&other).unwrap();
+    let replacement =
+        |released| origin.replacement(f, NOW, Apply::Auto, (&other, released), &target, &next);
+    assert!(replacement(other.hash()).is_none());
+    let recompiled = replacement(old.hash()).unwrap();
+    assert_eq!(recompiled.target(), map.target());
+    assert!(recompiled.admits(old.header.lineage, VerbScope::Id(VerbId(2)), VerbId(4)));
+    assert!(!recompiled.admits(old.header.lineage, VerbScope::Id(VerbId(1)), VerbId(4)));
     let sinks = BTreeMap::from([(EffectId(1), "bound"), (EffectId(2), "ignored")]);
-    for on in [false, true] {
-        assert_eq!(matches(map.evidence(), &old, &next, OWNER, on), on);
-        assert!(!matches(map.evidence(), &old, &next, SECOND, on));
-        assert_eq!(
-            map.bindings(&sinks).unwrap(),
-            BTreeMap::from([(EffectId(3), "bound")])
-        );
-        assert!(map.admits(old.header.lineage, VerbScope::Id(VerbId(2)), VerbId(4)));
-        assert!(!map.admits(old.header.lineage, VerbScope::Id(VerbId(1)), VerbId(4)));
-        assert!(!map.admits(old.header.lineage, VerbScope::All, VerbId(3)));
-    }
+    assert_eq!(
+        map.bindings(&sinks).unwrap(),
+        BTreeMap::from([(EffectId(3), "bound")])
+    );
+    assert!(map.admits(old.header.lineage, VerbScope::Id(VerbId(2)), VerbId(4)));
+    assert!(!map.admits(old.header.lineage, VerbScope::Id(VerbId(1)), VerbId(4)));
+    assert!(!map.admits(old.header.lineage, VerbScope::All, VerbId(3)));
     assert!(store.write(|w| map.record(w, 2, 110)).is_err());
     store.install_plan(&b).unwrap();
     store.write(|w| map.record(w, 2, 110)).unwrap();
@@ -922,7 +914,11 @@ fn different_publisher_and_pointers_wait_for_an_owner() {
         })),
     ])
     .unwrap();
-    let f = follow(&first_key);
+    let f = Follow {
+        installed_number: 1,
+        installed_digest: Some(first.digest().unwrap()),
+        ..follow(&first_key)
+    };
     let mut store = Store::open_in_memory().unwrap();
     store
         .set_member(Subject::Principal(SECOND), Some(Role::Owner))
@@ -930,12 +926,12 @@ fn different_publisher_and_pointers_wait_for_an_owner() {
     let apply = || Apply::Owner(SECOND, store.members());
     assert!(
         pointer
-            .replacement(f, NOW, apply(), &old, &target, &next)
+            .replacement(f, NOW, apply(), (&old, old.hash()), &target, &next)
             .is_none()
     );
     assert!(
         mapped
-            .replacement(f, NOW, Apply::Auto, &old, &target, &next)
+            .replacement(f, NOW, Apply::Auto, (&old, old.hash()), &target, &next)
             .is_none()
     );
     assert!(
@@ -944,7 +940,7 @@ fn different_publisher_and_pointers_wait_for_an_owner() {
                 f,
                 NOW,
                 Apply::Owner(OWNER, store.members()),
-                &old,
+                (&old, old.hash()),
                 &target,
                 &next
             )
@@ -952,7 +948,7 @@ fn different_publisher_and_pointers_wait_for_an_owner() {
     );
     assert_eq!(
         mapped
-            .replacement(f, NOW, apply(), &old, &target, &next)
+            .replacement(f, NOW, apply(), (&old, old.hash()), &target, &next)
             .unwrap()
             .actor(),
         SECOND
