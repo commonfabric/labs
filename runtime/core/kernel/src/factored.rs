@@ -394,10 +394,10 @@ pub fn validate_clauses(clauses: &[Clause]) -> Result<(), KernelFault> {
 }
 
 pub(crate) fn needs_time(clauses: &[Clause]) -> bool {
-    clauses
-        .iter()
-        .flatten()
-        .any(|atom| matches!(atom, Atom::Expires(_) | Atom::Ttl(_)))
+    clauses.iter().any(|clause| {
+        let mut atoms = clause.iter();
+        atoms.any(|atom| matches!(atom, Atom::Expires(_) | Atom::Ttl(_)))
+    })
 }
 
 fn has_deadlines(clauses: &[Clause]) -> bool {

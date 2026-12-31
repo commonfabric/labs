@@ -248,6 +248,48 @@ impl Default for LabelDictionary {
     }
 }
 
+/// The subjects that the claims seen so far name.
+enum Subject {
+    None,
+    One(String),
+    Several,
+}
+
+impl PrincipalClaim {
+    /// The subject that `atom` names, if it answers this question.
+    fn subject(self, atom: &crate::IntegrityAtom) -> Option<&String> {
+        use crate::IntegrityAtom;
+        match (self, atom) {
+            // Direct authorship also answers the weaker question.
+            (
+                PrincipalClaim::AuthoredBy | PrincipalClaim::AuthoredFor,
+                IntegrityAtom::AuthoredBy { sender, .. },
+            ) => Some(sender),
+            (PrincipalClaim::AuthoredFor, IntegrityAtom::AuthoredFor { principal, .. }) => {
+                Some(principal)
+            }
+            (PrincipalClaim::Represents, IntegrityAtom::RepresentsPrincipal { subject }) => {
+                Some(subject)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Adds the subjects that the claims of one label name.
+fn named_in(label: &FactoredLabel, claim: PrincipalClaim, mut found: Subject) -> Subject {
+    for atom in label.integrity() {
+        if let Some(name) = claim.subject(atom) {
+            found = match found {
+                Subject::None => Subject::One(name.clone()),
+                Subject::One(previous) if previous == *name => Subject::One(previous),
+                _ => Subject::Several,
+            };
+        }
+    }
+    found
+}
+
 impl LabelDictionary {
     /// Starts a dictionary with the empty label already interned.
     pub fn new() -> Self {
@@ -495,40 +537,19 @@ impl LabelDictionary {
         observation: &TimedLabel,
         claim: PrincipalClaim,
     ) -> Result<(Option<String>, TimedLabel), KernelFault> {
-        use crate::IntegrityAtom;
-        let mut subject: Option<String> = None;
-        let mut ambiguous = false;
+        let mut found = Subject::None;
         let mut result = self.public();
         for field in fields {
             result = self.join_ids(&result, field)?;
-            if !self.can_access_id(clearance, field)? {
-                continue;
-            }
-            for atom in self.resolve(field)?.integrity() {
-                let name = match (claim, atom) {
-                    // Direct authorship also answers the weaker question.
-                    (
-                        PrincipalClaim::AuthoredBy | PrincipalClaim::AuthoredFor,
-                        IntegrityAtom::AuthoredBy { sender, .. },
-                    ) => sender,
-                    (PrincipalClaim::AuthoredFor, IntegrityAtom::AuthoredFor { principal, .. }) => {
-                        principal
-                    }
-                    (
-                        PrincipalClaim::Represents,
-                        IntegrityAtom::RepresentsPrincipal { subject },
-                    ) => subject,
-                    _ => continue,
-                };
-                if let Some(previous) = &subject {
-                    ambiguous |= previous != name;
-                } else {
-                    subject = Some(name.clone());
-                }
+            if self.can_access_id(clearance, field)? {
+                found = named_in(self.resolve(field)?, claim, found);
             }
         }
         let label = self.join_ids(&result, observation)?;
-        Ok((subject.filter(|_| !ambiguous), label))
+        match found {
+            Subject::One(name) => Ok((Some(name), label)),
+            Subject::None | Subject::Several => Ok((None, label)),
+        }
     }
 
     /// Adds an input to what a result depends on.

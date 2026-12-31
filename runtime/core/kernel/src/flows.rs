@@ -1,5 +1,7 @@
 //! Classification of declared writes over the pinned confidentiality decision.
 
+use std::borrow::Borrow;
+
 use crate::factored::needs_time;
 use crate::{FactoredLabel, Label, can_write, join_labels};
 
@@ -46,24 +48,31 @@ pub fn check_flows(
         .map(|(source, destination)| {
             let source = resolve(policies, source)?;
             let destination = resolve(policies, destination)?;
-            Ok(match (source, destination) {
-                (Some(source), Some(destination)) => {
-                    if can_write(&source, &destination) {
-                        FlowVerdict::Allowed
-                    } else {
-                        FlowVerdict::Refused
-                    }
-                }
-                _ => FlowVerdict::NotStatic,
-            })
+            Ok(verdict(source.as_deref(), destination.as_deref()))
         })
         .collect()
 }
 
-fn resolve(
-    policies: &[DeclaredPolicy<'_>],
+/// Judges one write whose source and destination join these labels. `None`
+/// marks a side that has no static label.
+fn verdict(source: Option<&[&Label]>, destination: Option<&[&Label]>) -> FlowVerdict {
+    match (source, destination) {
+        (Some(source), Some(destination)) => {
+            if can_write(&join(source), &join(destination)) {
+                FlowVerdict::Allowed
+            } else {
+                FlowVerdict::Refused
+            }
+        }
+        _ => FlowVerdict::NotStatic,
+    }
+}
+
+/// Collects the static labels that an expression joins.
+fn resolve<'a>(
+    policies: &[DeclaredPolicy<'a>],
     expression: &LabelExpr<'_>,
-) -> Result<Option<Label>, UnknownPolicy> {
+) -> Result<Option<Vec<&'a Label>>, UnknownPolicy> {
     let mut pending = vec![expression];
     let mut labels = Vec::new();
     let mut dynamic = false;
@@ -71,15 +80,7 @@ fn resolve(
         match expr {
             LabelExpr::Declared(id) => {
                 let policy = policies.get(*id as usize).ok_or(UnknownPolicy(*id))?;
-                let declared = match policy {
-                    DeclaredPolicy::ConfidentialityOnly(label) => {
-                        (!needs_time(&label.confidentiality)).then_some(*label)
-                    }
-                    DeclaredPolicy::FactoredConfidentialityOnly(label) => label.static_label(),
-                    DeclaredPolicy::Runtime => None,
-                }
-                .filter(|label| label.integrity.is_empty());
-                match declared {
+                match declared(*policy) {
                     Some(label) if !dynamic => labels.push(label),
                     None => dynamic = true,
                     Some(_) => {}
@@ -93,18 +94,31 @@ fn resolve(
             | LabelExpr::Dynamic => dynamic = true,
         }
     }
-    Ok((!dynamic).then(|| join(&labels)))
+    Ok((!dynamic).then_some(labels))
 }
 
-fn join(labels: &[&Label]) -> Label {
-    match labels {
-        [] => Label::default(),
-        [label] => (*label).clone(),
-        many => {
-            let (left, right) = many.split_at(many.len() / 2);
-            join_labels(&join(left), &join(right))
+/// The label that a policy states on its own. Time, evidence and context
+/// leave the decision to commit.
+fn declared<'a>(policy: DeclaredPolicy<'a>) -> Option<&'a Label> {
+    let label = match policy {
+        DeclaredPolicy::ConfidentialityOnly(label) => {
+            (!needs_time(&label.confidentiality)).then_some(label)
         }
+        DeclaredPolicy::FactoredConfidentialityOnly(label) => label.static_label(),
+        DeclaredPolicy::Runtime => None,
+    };
+    label.filter(|label| label.integrity.is_empty())
+}
+
+fn join<T: Borrow<Label>>(labels: &[T]) -> Label {
+    if labels.len() < 2 {
+        return match labels.first() {
+            Some(label) => label.borrow().clone(),
+            None => Label::default(),
+        };
     }
+    let (left, right) = labels.split_at(labels.len() / 2);
+    join_labels(&join(left), &join(right))
 }
 
 #[cfg(test)]
