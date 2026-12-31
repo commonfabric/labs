@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { exists } from "@std/fs/exists";
 import { fromFileUrl } from "@std/path";
 import { openCapabilities } from "@commonfabric/ci/capabilities";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -7,6 +8,13 @@ import { CAPABILITIES } from "./ci-capabilities.ts";
 
 /** The root of this checkout, wherever the tests run from. */
 const ROOT = fromFileUrl(new URL("../", import.meta.url)).replace(/\/$/, "");
+
+/** The toolchain that `directory`'s own file pins, where it holds one. */
+async function channelOf(directory: string): Promise<string | undefined> {
+  const file = `${directory}/rust-toolchain.toml`;
+  if (!await exists(file)) return undefined;
+  return /^channel = "(.+)"$/m.exec(await Deno.readTextFile(file))?.[1];
+}
 
 describe("ci capabilities", () => {
   it("declares only capabilities that are built on declared ones", () => {
@@ -112,6 +120,29 @@ describe("ci capabilities", () => {
       }));
       expect(opened.env).not.toHaveProperty("CARGO_PROFILE_DEV_DEBUG");
       expect(opened.env).not.toHaveProperty("CARGO_INCREMENTAL");
+    });
+
+    it("asks for coverage tools only where a workspace pins its toolchain", async () => {
+      const { context, ran, where } = machine(false);
+      await CAPABILITIES.get("cargo")!.open(context);
+      const asked = where.filter((_, i) => ran[i]!.includes("llvm-tools"));
+      expect(asked).toContain(`${ROOT}/runtime/core`);
+      for (const directory of asked) {
+        expect(await channelOf(directory!)).toBeDefined();
+      }
+    });
+
+    it("finds one toolchain pinned by every workspace", async () => {
+      const pinned = await channelOf(`${ROOT}/runtime/core`);
+      expect(pinned).toBeDefined();
+      for (
+        const workspace of [
+          "base/ci/test/cargo/fixture",
+          "runtime/client/integration/native",
+        ]
+      ) {
+        expect(await channelOf(`${ROOT}/${workspace}`)).toBe(pinned);
+      }
     });
 
     it("fetches nothing in a dry run", async () => {
