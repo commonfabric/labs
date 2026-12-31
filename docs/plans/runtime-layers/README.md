@@ -56,7 +56,7 @@ These give people the most:
 | --- | --- | --- |
 | 1.5 | The shopping list opens, and one private price reads "Not shown to you" | nothing |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2; specs#157, specs#158 |
-| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.4 |
+| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 3.4 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.2, 8.2 |
 
 ## The order
@@ -86,11 +86,9 @@ only a part of the change needs it.
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 1.7 | Undo rows whose labels name people from an input |  |  | A branch event still cannot create an instance, send to another instance or store a new pattern reference |
 | 1.1c | Keep the delegation lifetime cap on retry | Every rollback build reads `delegation-lifetime-ms` |  | A retry returns `budget` without the cap |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
 | 2.2 | Data of a space carries the clause | 2.1 |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
-| 2.5b | A replaced value does not limit the other writes |  | A | A handler that writes a private `Text` again and a shared field stays refused |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
 | 8.2 (part 2) | Pages for every session | Deploy the `cf` and harness that sign `Authority::Export` |  |  |
 | 13.2 | One text for each refusal |  |  | Its first text lands with 3.4, because it names `ReleasedByAction`. The check for a wished collection goes only after 1.6 |
@@ -121,7 +119,7 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 2.4 | Values leave with the clause | 2.3a | A | Open pages reload. Until 3.6, a copy of a private note that a call made closes when its person leaves the space that it came from. Until 3.8, a stored value that a handler passes to another space reads "Not shown to you" there for whoever is not in both |
-| 2.5 | A write keeps the label of its value | 2.3a, 2.5b, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
+| 2.5 | A write keeps the label of its value | 2.3a, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.4, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | branch `claude/child-session-state-66b773` |  | A tab open before reloads |
 | 5.4c | Calls on a branch | nothing |  | A rehearsal still refuses a press that calls another instance |
@@ -132,7 +130,6 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 13.3 | One word leaves rows out | 1.6 | A, E |  |
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
 | 7.2 | The harness asks | 3.4, 2.2 | specs#158 | Delegations that name `propose` need `ask` and `withdraw` |
-| 8.7 | One gate in the harness |  | specs#166 | Its last test changes with 2.5, with 8.9 and again with 6.6 |
 | 11.8 | Revisions have a label | 2.1, 8.2 | D | A save that would close a pattern for somebody who can open it is refused with `label` until 11.9 |
 | 14.4 | A private map draws no background | 14.3 | specs#172 | No pattern in the repository uses `cf-map` |
 
@@ -174,8 +171,8 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 7.4 | Remove the rest of the recognition | 7.3 | specs#158 |  |
 | 11.6b | Remove `Surface` and the endorsements | 7.3 | specs#158 |  |
 | 8.4 | A browser that belongs to an agent | 8.2, 3.5, [labs#10917](https://github.com/commonfabric/labs/pull/10917) |  |  |
-| 8.8 | Standing instructions | 8.7, 7.2 | specs#169 |  |
-| 8.10 | `agent()` checks that the words ask for the act | 8.7, 8.9, 7.2 | F | Measure how often it asks without need |
+| 8.8 | Standing instructions | 7.2 | specs#169 |  |
+| 8.10 | `agent()` checks that the words ask for the act | 8.9, 7.2 | F | Measure how often it asks without need |
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |
 | 11.10 | Publishing and following, and a release beside an invitation | 11.9 | D, B |  |
 | 10.4 | The sidebar shows Home | 9.2 | B | Deploy it when no Home records an unfinished join or leave |
@@ -232,7 +229,7 @@ it follows. Nobody has decided these. The plans assume the first answer.
 | The order of an own write and a call to another space | The own write commits first. A refusal over there does not take it back | They wait for each other | 9 |
 | Something is computed from a certified text of a stored row | The result is not certified, because the existence of the row has no certificate | Existence adds readers only, and the result stays certified if all its values are | 4 |
 | Deleting a row that has a field for a trusted action (`TrustedActionWrite`) | It needs the press that the field declares, as today, and the compiler says so (13.2) | Deleting is an ordinary write | 13 |
-| The browser session of an agent (`runtime/agent-browsing/`) has rules of its own for labels and consent, from a design that the owner accepted on 2026-12-21, before the guide | They stay until 8.7 and 8.8 have landed | They go with 8.7, and the kernel and standing instructions decide | 8 |
+| The browser session of an agent (`runtime/agent-browsing/`) has rules of its own for labels and consent, from a design that the owner accepted on 2026-12-21, before the guide | They stay until 8.8 has landed | The kernel and standing instructions decide | 8 |
 | A link shows in a private page which of many it is | Following it may tell the site | The page asks first | 14 |
 
 ## Check these when building

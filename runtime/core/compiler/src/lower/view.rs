@@ -333,9 +333,9 @@ impl<'a> Lower<'a, '_> {
             || self.plan.field_actions(id).next().is_some()
     }
 
-    /// Reports whether a function, or one that it calls, uses an operation
-    /// that the browser build leaves out.
-    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+    /// Reports whether a function, or one that it calls, uses a library
+    /// operation that `test` accepts.
+    fn uses(&self, function: FunctionId, test: impl Fn(LibraryOpId) -> bool) -> bool {
         let mut pending = vec![function];
         let mut seen = Set::new();
         let mut found = false;
@@ -344,11 +344,17 @@ impl<'a> Lower<'a, '_> {
                 let function = &self.plan.functions[id.0 as usize];
                 pending.extend(&function.calls);
                 function.body.operations(&mut |op| {
-                    found |= matches!(op, Operation::Library { op, .. } if Op::server_only(op.0));
+                    found |= matches!(op, Operation::Library { op, .. } if test(*op));
                 });
             }
         }
         found
+    }
+
+    /// Reports whether a function, or one that it calls, uses an operation
+    /// that the browser build leaves out.
+    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+        self.uses(function, |op| Op::server_only(op.0))
     }
 
     /// Reports whether a handler changes state of the session. Only the
@@ -392,6 +398,7 @@ impl<'a> Lower<'a, '_> {
                 self.plan.inputs[id].wish.is_some()
                     || self.plan.inputs[id].requires_integrity.is_some()
             })
+            || self.uses(h.function, |op| op.member_parts().is_some())
         {
             return Prediction::ConfirmedOnly;
         }
@@ -3361,6 +3368,7 @@ impl<'a> Lower<'a, '_> {
             site.instruction -= if mapped { 1 } else { 2 };
             self.sinks.push(Sink {
                 write: false,
+                observes_replaced: false,
                 direct: None,
                 destination: Trace::new(),
                 site,

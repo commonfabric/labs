@@ -412,6 +412,12 @@ fn inputs(
     for input in demand::dependencies(plan, [ViewInput::View { view: id }]) {
         let relation = match input {
             ViewInput::View { view } => {
+                // The inputs of a view omit the states of its calls. A
+                // browser that gets only these inputs would show a finished
+                // call as pending.
+                if demand.calls.contains_key(&view) {
+                    return None;
+                }
                 // A later installation can replace the index while this
                 // instance keeps its plan. Both paths must send the same
                 // window, including its labels.

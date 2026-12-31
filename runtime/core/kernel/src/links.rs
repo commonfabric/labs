@@ -56,7 +56,7 @@ fn opens_a_program(url: &str) -> bool {
 }
 
 /// Each limit offers `person` as one of its readers.
-fn may_lift(label: &Label, person: &str) -> bool {
+pub(crate) fn may_lift(label: &Label, person: &str) -> bool {
     label.confidentiality.iter().all(|clause| {
         clause
             .iter()

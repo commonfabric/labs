@@ -2,6 +2,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Reference,
+    availability::Outcome,
     eval::{DerivationCounters, QueryOutput},
     runtime::{Limit, RepeatedCalls},
 };
@@ -316,17 +317,13 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Reads the list as a view does, where a failed row fails by itself. In a
     /// pattern with a user interface this is the list that it renders.
-    pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
+    pub(super) fn view(&mut self) -> Outcome<QueryOutput> {
         self.measured_view().0
     }
 
-    /// Reads the view, and says how much fuel that used.
-    pub(super) fn measured_view(
-        &mut self,
-    ) -> (
-        commonfabric_core_exec::availability::Outcome<QueryOutput>,
-        u64,
-    ) {
+    /// As `view`, with what the evaluation cost.
+    pub(super) fn measured_view(&mut self) -> (Outcome<QueryOutput>, EvalCounters) {
+        let mut counts = EvalCounters::default();
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);
@@ -335,7 +332,6 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         let mut queries = self.plan.views.values().map(|view| view.query);
         let is_list = |query: &QueryId| self.plan.queries[query].parameters.is_empty();
         let query = queries.rfind(is_list).unwrap();
-        let mut counts = EvalCounters::default();
         let output = Evaluator::new(
             &verified,
             &self.world,
@@ -345,6 +341,12 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             &authority,
         )
         .available_query(query, &[], &mut self.labels, 1_000_000, &mut counts);
+        (output, counts)
+    }
+
+    /// Reads the view and reports its fuel use.
+    pub(super) fn fuel_view(&mut self) -> (Outcome<QueryOutput>, u64) {
+        let (output, counts) = self.measured_view();
         (output, counts.fuel_used)
     }
 

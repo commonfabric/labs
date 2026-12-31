@@ -1624,6 +1624,14 @@ enum HeldRetry {
     Waits(u64),
 }
 
+/// How long a delivery of effects waits after it failed `failures` times in a
+/// row, unless the space is used earlier: five seconds, and twice as long after
+/// each further failure, to at most five minutes.
+fn redelivery(failures: u32) -> std::time::Duration {
+    let doubled = 5 << failures.saturating_sub(1).min(6);
+    std::time::Duration::from_secs(doubled).min(std::time::Duration::from_secs(300))
+}
+
 pub(crate) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
     use commonfabric_core_store::binding::Error;
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
@@ -4659,7 +4667,9 @@ impl Shared {
             });
             return;
         }
-        turn.slot.delivering = Some(Arc::default());
+        let id = turn.id;
+        let signal = Arc::<tokio::sync::Notify>::default();
+        turn.slot.delivering = Some(signal.clone());
         let (abort, registration) = futures_util::future::AbortHandle::new_pair();
         turn.slot.delivery = Some(abort);
         let shared = self.clone();
@@ -4669,18 +4679,47 @@ impl Shared {
                 _ = shared.stop.cancelled() => return,
                 permit = shared.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
             };
-            if let Err(error) = shared.drain(turn, permit).await
-                && !shared.stop.is_cancelled()
-            {
-                crate::auth::log_error("Directory effect delivery failed", error);
+            let error = match shared.drain(turn, permit).await {
+                Ok(()) => {
+                    shared.failed_deliveries.lock().unwrap().remove(&id);
+                    return;
+                }
+                Err(error) => error,
+            };
+            if shared.stop.is_cancelled() {
+                return;
             }
+            crate::auth::log_error("Directory effect delivery failed", error);
+            // A failure that fenced the space has aborted this task. After any
+            // other, an engine panic for one, the space stays in use and has
+            // work left.
+            let Some(mut turn) = shared.turn_once_admitted(id).await else {
+                shared.failed_deliveries.lock().unwrap().remove(&id);
+                return;
+            };
+            let slot = &mut turn.slot;
+            // Without a caller the slot was dropped, and a new one can have a
+            // delivery of its own.
+            let ours = |owner| Arc::ptr_eq(owner, &signal);
+            if slot.fenced() || !slot.delivering.as_ref().is_none_or(ours) {
+                return;
+            }
+            slot.delivering = None;
+            slot.delivery = None;
+            let failures = {
+                let mut failed = shared.failed_deliveries.lock().unwrap();
+                let failures = failed.entry(id).or_default();
+                *failures = failures.saturating_add(1);
+                *failures
+            };
+            let delay = redelivery(failures).as_millis() as i64;
+            shared.schedule_worker(id, Some(crate::lifecycle::now() as i64 + delay));
         };
         self.tasks
             .spawn(futures_util::future::Abortable::new(delivery, registration));
     }
 
-    // Refresh and delivery acquire the space turns before the worker.
-    // A sleeping connector owns neither resource.
+    // A sleeping connector owns neither the turn nor the worker.
     async fn wait_delivery(
         &self,
         id: SpaceId,
@@ -4694,6 +4733,11 @@ impl Shared {
             _ = signal.notified() => (),
             _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => (),
         }
+        self.delivery_turn(id).await
+    }
+
+    // Refresh and delivery acquire the space turns before the worker.
+    async fn delivery_turn(&self, id: SpaceId) -> HostResult<(Turn, OwnedSemaphorePermit)> {
         tokio::select! {
             _ = self.stop.cancelled() => Err("Directory stopped".into()),
             pair = async {
@@ -4704,6 +4748,8 @@ impl Shared {
         }
     }
 
+    /// Sends requests and stores responses until nothing is left to do.
+    /// After an error the delivery still owns the space's work.
     async fn drain(
         self: &Arc<Self>,
         mut turn: Turn,
@@ -4732,7 +4778,16 @@ impl Shared {
                     turn.slot.delivering = None;
                     return Ok(Break(()));
                 }
-                turn.slot.wake(&shared, id)?;
+                if let Err(error) = turn.slot.wake(&shared, id) {
+                    if retryable_wake(&*error) {
+                        return Err(error);
+                    }
+                    // Only the next use of the space tries to open it again.
+                    crate::auth::log_error("Directory effect delivery failed", error);
+                    turn.slot.delivering = None;
+                    turn.slot.delivery = None;
+                    return Ok(Break(()));
+                }
                 if let Some(live) = turn.slot.live.as_ref() {
                     shared.deliver_calls(id, &live.application.calls.routes);
                 }
@@ -7863,6 +7918,12 @@ pub(super) mod tests {
     use commonfabric_core_ir::agent::AgentFailure;
     use commonfabric_core_store::daily::{DailyCalls, daily_calls};
     use commonfabric_core_store::{binding::Store, members::Subject};
+
+    #[test]
+    fn a_delivery_that_keeps_failing_waits_longer_each_time() {
+        let waits = [1, 2, 3, 6, 7, 40].map(|failures| redelivery(failures).as_secs());
+        assert_eq!(waits, [5, 10, 20, 160, 300, 300]);
+    }
 
     #[tokio::test]
     async fn overlapping_rounds_leave_their_shared_spaces_free() -> HostResult<()> {
@@ -18183,7 +18244,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         Ok(())
     }
 
-    fn fork_form(
+    pub(in crate::directory) fn fork_form(
         live: &mut Live,
         actor: Session,
         request: commonfabric_core_compiler::CompileRequest,
@@ -22586,7 +22647,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// The rows that each verb of `verbs` loads in a list of 20 and of 200 other
     /// rows. The verbs `fill` and `add` push the others and the last row. Each of
     /// `verbs` then writes the text beside it. The list has a field `field`.
-    async fn rows_of_lookups<const N: usize>(
+    async fn rows_of_verbs<const N: usize>(
         code: &str,
         field: &str,
         verbs: [(&str, &str); N],
@@ -22641,7 +22702,7 @@ export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),b
             ("byTitle", "title open"),
             ("byStart", "start open"),
         ];
-        let [small, large] = rows_of_lookups(code, "closed", verbs).await?;
+        let [small, large] = rows_of_verbs(code, "closed", verbs).await?;
         if !crate::exec_core::cursor::check_loads() {
             assert_eq!(small[..3], large[..3]);
             assert!(small[..3].iter().all(|&rows| rows < 20), "{small:?}");
@@ -22683,10 +22744,224 @@ export const Visits=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),r
             ("move", "moved"),
             ("again", "work late 3 c house"),
         ];
-        let [small, large] = rows_of_lookups(code, "tags", verbs).await?;
+        let [small, large] = rows_of_verbs(code, "tags", verbs).await?;
         if !crate::exec_core::cursor::check_loads() {
             assert_eq!(small, large);
             assert!(small.iter().all(|&rows| rows < 20), "{small:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_event_that_creates_or_calls_an_instance_loads_only_what_it_reads() -> HostResult<()>
+    {
+        let code = r#"
+import {pattern,handler,UI,type InstanceRef,type PatternState,type Default,type PerSpace,type Verb} from "@commonfabric/pattern-language";
+const like=handler<{},{likes:Default<number,0>}>((_,s)=>{s.likes=s.likes+1;});
+const Card=pattern((s:PatternState<{label:string; likes:Default<number,0>}>)=>({like:like(s),label:s.label,likes:s.likes,[UI]:<b>{s.likes}</b>}));
+type CardRef=InstanceRef<{label:string; likes:number; like:Verb<{}>}>;
+interface State {
+    names:Default<{name:string}[],[]>; cards:Default<{title:string; card:CardRef}[],[]>;
+    label:PerSpace<Default<string,"a label">>; seen:PerSpace<Default<string,"">>;
+}
+const fill=handler<void,State>((_,s)=>{s.names.push({name:"copy"});});
+const add=handler<void,State>((_,s)=>{s.names.push({name:"one"});});
+const create=handler<void,State>((_,s)=>{const card:CardRef=Card({label:s.label}); s.cards.push({title:"A card",card}); s.seen="created";});
+const named=handler<void,State>((_,s)=>{
+    const found=s.names.find((n)=>n.name==="one");
+    if (found) {const card:CardRef=Card({label:found.name}); s.cards.push({title:found.name,card}); s.seen=`created ${found.name}`;}
+});
+const call=handler<void,State>((_,s)=>{
+    const found=s.cards.find((c)=>c.title==="one");
+    if (found) found.card.like({});
+});
+const count=handler<void,State>((_,s)=>{s.seen=s.cards.map((c)=>`${c.title} ${c.card.label} ${c.card.likes}`).join(", ");});
+export const Cards=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),create:create(s),named:named(s),call:call(s),count:count(s)}));"#;
+        let verbs = [
+            ("create", "created"),
+            ("named", "created one"),
+            // A call has no other effect.
+            ("call", "created one"),
+            ("count", "A card a label 0, one one 1"),
+        ];
+        let [small, large] = rows_of_verbs(code, "name", verbs).await?;
+        if !crate::exec_core::cursor::check_loads() {
+            assert_eq!(small, large);
+            assert!(small.iter().all(|&rows| rows < 20), "{small:?}");
+        }
+        Ok(())
+    }
+
+    const CARDS_WITH_PRIVATE_TEXT: &str = r#"
+import {pattern,handler,UI,type InstanceRef,type PatternState,type Default,type PerSpace,type Verb,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Mine=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type Text=Confidential<string,Mine>;
+type Said=PerSpace<Confidential<Default<string,"">,Mine>>;
+const say=handler<{text:string},{text:Text; said:Said}>(({text},s)=>{s.said=text;});
+const Card=pattern((s:PatternState<{text:Text; said:Said}>)=>({say:say(s),text:s.text,said:s.said,[UI]:<b>{s.said}</b>}));
+type CardRef=InstanceRef<{text:string; said:string; say:Verb<{text:string}>}>;
+interface State {
+    names:Default<{name:string}[],[]>; cards:Default<{title:string; card:CardRef}[],[]>;
+    seen:Said;
+}
+const fill=handler<void,State>((_,s)=>{s.names.push({name:"copy"});});
+const add=handler<void,State>((_,s)=>{s.names.push({name:"one"});});
+const create=handler<void,State>((_,s)=>{
+    const card:CardRef=Card({text:s.names.find((n)=>n.name==="one")?.name??"none"});
+    s.cards.push({title:"found",card}); s.seen="created";
+});
+const text=handler<void,State>((_,s)=>{s.seen=`text ${s.cards.find((c)=>c.title==="found")?.card.text??"none"}`;});
+const tell=handler<void,State>((_,s)=>{
+    const found=s.cards.find((c)=>c.title==="found");
+    if (found) found.card.say({text:s.names.find((n)=>n.name==="one")?.name??"none"});
+});
+const said=handler<void,State>((_,s)=>{s.seen=`said ${s.cards.find((c)=>c.title==="found")?.card.said??"none"}`;});
+const all=handler<void,State>((_,s)=>{
+    const card:CardRef=Card({text:s.names.filter((n)=>n.name!=="copy").map((n)=>n.name).join(" ")});
+    s.cards.push({title:"all",card}); s.seen="created all";
+});
+const allText=handler<void,State>((_,s)=>{s.seen=`all ${s.cards.find((c)=>c.title==="all")?.card.text??"none"}`;});
+export const Cards=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),create:create(s),text:text(s),tell:tell(s),said:said(s),all:all(s),allText:allText(s)}));"#;
+
+    /// The card stores the name with the readers of its text. Reading a name
+    /// by key needs one row, while joining all the names needs the whole list.
+    #[tokio::test]
+    async fn a_card_gets_its_private_text_from_a_lookup_or_a_scan() -> HostResult<()> {
+        let verbs = [
+            ("create", "created"),
+            ("text", "text one"),
+            // A call has no other effect.
+            ("tell", "text one"),
+            ("said", "said one"),
+            // This argument comes from a filter that reads every row.
+            ("all", "created all"),
+            ("allText", "all one"),
+        ];
+        let [small, large] = rows_of_verbs(CARDS_WITH_PRIVATE_TEXT, "name", verbs).await?;
+        if !crate::exec_core::cursor::check_loads() {
+            assert_eq!(small[..4], large[..4]);
+            assert!(small[..4].iter().all(|&rows| rows < 20), "{small:?}");
+            assert!(large[4] >= 200, "{large:?}");
+        }
+        Ok(())
+    }
+
+    /// A call keeps the name's readers. The card can store it in a private
+    /// field. Neither a shared field nor a public creation can reveal it.
+    #[tokio::test]
+    async fn a_private_name_stays_private_in_a_creation_and_a_call() -> HostResult<()> {
+        let code = CARDS_WITH_PRIVATE_TEXT
+            .replace(
+                "names:Default<{name:string}[],[]>",
+                "names:Confidential<Default<{name:string}[],[]>,Mine>",
+            )
+            .replace(
+                "const create=",
+                r#"const seed=handler<void,State>((_,s)=>{
+    const card:CardRef=Card({text:"start"});
+    s.cards.push({title:"found",card}); s.seen="seeded";
+});
+const create="#,
+            )
+            .replace("create:create(s)", "seed:seed(s),create:create(s)");
+        let verbs = [("seed", "seeded"), ("tell", "seeded"), ("said", "said one")];
+        rows_of_verbs(&code, "name", verbs).await?;
+
+        let code = code.replace("said:Said", r#"said:PerSpace<Default<string,"">>"#);
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, first, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &first, &code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.submit(shared, &mut turn, 1, &first, "fill")?;
+        space.copies(shared, &mut turn, space.relation("name"), 0..200, true)?;
+        space.submit(shared, &mut turn, 2, &first, "add")?;
+        space.submit(shared, &mut turn, 3, &first, "seed")?;
+        for (n, verb) in (4..).zip(["create", "tell", "all"]) {
+            let refusal = space.refusal(shared, &mut turn, (n, &first), verb, None)?;
+            assert_eq!(
+                refusal,
+                Some(crate::protocol::ReasonClass::Policy),
+                "{verb}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_call_to_an_instance_finds_a_row_in_the_list_of_that_instance() -> HostResult<()> {
+        let code = r#"
+import {pattern,handler,UI,type InstanceRef,type PatternState,type Default,type PerSpace,type Verb} from "@commonfabric/pattern-language";
+type Rows={rows:Default<{n:number; hits:number}[],[]>; sum:Default<number,0>};
+const grow=handler<{},Rows>((_,s)=>{for (const n of [0,1,2,3,4,5,6,7,8,9]) s.rows.push({n,hits:0});});
+const hit=handler<{n:number},Rows>(({n},s)=>{
+    const row=s.rows.find((r)=>r.n===n);
+    if (row) {row.hits=row.hits+1; s.sum=s.sum+n;}
+});
+const Book=pattern((s:PatternState<Rows>)=>({grow:grow(s),hit:hit(s),sum:s.sum,[UI]:<b>{s.sum}</b>}));
+type BookRef=InstanceRef<{sum:number; grow:Verb<{}>; hit:Verb<{n:number}>}>;
+interface State {names:Default<{name:string}[],[]>; books:Default<{title:string; book:BookRef}[],[]>; seen:PerSpace<Default<string,"">>}
+const fill=handler<void,State>((_,s)=>{s.names.push({name:"copy"});});
+const add=handler<void,State>((_,s)=>{const book:BookRef=Book({}); s.books.push({title:"book",book}); s.seen="added";});
+const growBook=handler<void,State>((_,s)=>{const found=s.books.find((b)=>b.title==="book"); if (found) found.book.grow({});});
+const hitBook=handler<void,State>((_,s)=>{const found=s.books.find((b)=>b.title==="book"); if (found) found.book.hit({n:7});});
+const sum=handler<void,State>((_,s)=>{s.seen=`sum ${s.books.find((b)=>b.title==="book")?.book.sum??0}`;});
+export const Books=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),grow:growBook(s),hit:hitBook(s),sum:sum(s)}));"#;
+        let verbs = [("grow", "added"), ("hit", "added"), ("sum", "sum 7")];
+        let [small, large] = rows_of_verbs(code, "name", verbs).await?;
+        if !crate::exec_core::cursor::check_loads() {
+            assert_eq!(small, large);
+        }
+        Ok(())
+    }
+
+    /// Whether a private value is in the list is private as well, so a handler
+    /// may not write the answer into a shared text. A lookup that does not load
+    /// the other rows is refused like a pass over all of them.
+    #[tokio::test]
+    async fn a_lookup_by_a_private_nullable_field_answers_privately_like_a_scan() -> HostResult<()>
+    {
+        let code = r#"
+import {pattern,handler,type PatternState,type Default,type PerSpace,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Mine=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface Issue {title:string; closed:Confidential<string|null,Mine>}
+interface State {issues:Default<Issue[],[]>; seen:PerSpace<Default<string,"">>}
+const fill=handler<void,State>((_,s)=>{s.issues.push({title:"copy",closed:"2026-01-02"});});
+const add=handler<void,State>((_,s)=>{s.issues.push({title:"open",closed:null});});
+const find=handler<void,State>((_,s)=>{s.seen=s.issues.find((i)=>i.closed===null)?"found null":"no null";});
+const scan=handler<void,State>((_,s)=>{let open="no null"; for (const i of s.issues) if (i.closed===null) open="scanned null"; s.seen=open;});
+const miss=handler<void,State>((_,s)=>{s.seen=s.issues.find((i)=>i.closed==="never")?"found":"none";});
+const scanMiss=handler<void,State>((_,s)=>{let open="scanned none"; for (const i of s.issues) if (i.closed==="never") open="found"; s.seen=open;});
+export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),find:find(s),scan:scan(s),miss:miss(s),scanMiss:scanMiss(s)}));"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.submit(shared, &mut turn, 1, &first, "fill")?;
+        space.copies(shared, &mut turn, space.relation("closed"), 0..20, true)?;
+        space.submit(shared, &mut turn, 2, &first, "add")?;
+        for (n, verb) in (3..).zip(["find", "scan", "miss", "scanMiss"]) {
+            let refusal = space.refusal(shared, &mut turn, (n, &first), verb, None)?;
+            assert_eq!(
+                refusal,
+                Some(crate::protocol::ReasonClass::Policy),
+                "{verb}"
+            );
         }
         Ok(())
     }

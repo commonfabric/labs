@@ -969,16 +969,6 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
             .unwrap()
             .value
     };
-    let delta = |session| ConfirmedDelta {
-        session,
-        window: None,
-        subscription: 1,
-        space_position: 2,
-        user_position: None,
-        request_id: None,
-        policy: None,
-        edits: vec![],
-    };
     let labels = LabelDictionary::new();
     let text = |text: &str| Datum::new(Value::Text(text.into()), labels.public());
 
@@ -993,16 +983,9 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
             field: *field,
         };
         let left = views::Field::pack(&plan, ty, &text("Saved"), &labels).unwrap();
-        let result = SessionResult {
-            event: event.id.clone(),
-            plan: event.plan,
-            changes: TabChanges {
-                fields: Some(vec![(slot, left)]),
-                ..Default::default()
-            },
-        };
+        let change = session_change(2, &event, slot, left);
         let mut frame = settled(2, event.id, Outcome::Committed);
-        frame.deltas.push(delta(vec![result]));
+        frame.deltas.push(change);
 
         if typed_before_the_outcome {
             core.submit(typed(instance, "Eggs"), 4.).unwrap();
@@ -1017,7 +1000,7 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
                 sequence: 3,
                 plans: vec![],
                 settlements: vec![],
-                deltas: vec![delta(vec![])],
+                deltas: vec![session_delta(2, vec![])],
             })
             .unwrap();
             core.tick(8.).unwrap();
@@ -1032,6 +1015,39 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
         assert_eq!(core.resume_session(), [(id, fields)]);
         let next = press(&mut core, instance, 9.);
         assert_eq!(sent(next), text("Eggs").value);
+    }
+}
+
+/// A reply that leaves one value in the tab of the press.
+pub(super) fn session_change(
+    sequence: u64,
+    event: &Event,
+    slot: FieldUse,
+    left: views::Field,
+) -> ConfirmedDelta {
+    session_delta(
+        sequence,
+        vec![SessionResult {
+            event: event.id.clone(),
+            plan: event.plan,
+            changes: TabChanges {
+                fields: Some(vec![(slot, left)]),
+                ..Default::default()
+            },
+        }],
+    )
+}
+
+fn session_delta(sequence: u64, session: Vec<SessionResult>) -> ConfirmedDelta {
+    ConfirmedDelta {
+        session,
+        window: None,
+        subscription: 1,
+        space_position: sequence,
+        user_position: None,
+        request_id: None,
+        policy: None,
+        edits: vec![],
     }
 }
 
@@ -1113,19 +1129,20 @@ fn a_run_tells_what_the_session_sent_from_what_the_space_stores() {
 }
 
 /// Types into a page whose saved plan passes an unused counter to the handler,
-/// as plans of earlier compilers do. The compiler keeps the counter only for an
-/// integrity requirement, which this takes out of the plan again.
+/// as plans of earlier compilers do. The source reads the counter. The edited
+/// plan has a constant in place of the read, and the counter stays an input.
 fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
     let source = r#"
     import {
       type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState,
-      type PerSession, type PerUser, type RequiresIntegrity, UI,
+      type PerSession, type PerUser, UI,
     } from "@commonfabric/pattern-language";
     type List = {
         draft: PerSession<Default<string, "">>;
         minted: TYPE;
     };
     const edit = handler<{ detail: { value: string } }, List>(({ detail }, s) => {
+        const next = s.minted + 1;
         s.draft = detail.value;
     });
     export const ListView = pattern((s: PatternState<List>) => ({
@@ -1134,26 +1151,28 @@ fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
     "#
     .replace("TYPE", ty);
     let (mut core, instance) = mount_draft(&source, |plan| {
-        let handler = plan.handlers.values().next().unwrap();
+        let handler = plan.handlers.values_mut().next().unwrap();
         assert_eq!(handler.state.len(), 2);
-        for input in plan.inputs.values_mut() {
-            input.requires_integrity = None;
-        }
-        for relation in plan.relations.values_mut() {
-            for column in relation.fields.values_mut() {
-                column.ty.requires_integrity = None;
+        let function = &mut plan.functions[handler.function.0 as usize];
+        let mut counter = None;
+        let instructions = &mut function.body.instructions;
+        let one = instructions.iter().find_map(|i| match &i.operation {
+            Operation::Constant { constant } => Some(*constant),
+            _ => None,
+        });
+        for instruction in instructions {
+            if let Operation::FieldGet { reference } = instruction.operation {
+                assert_eq!(counter.replace(reference), None);
+                let constant = one.unwrap();
+                instruction.operation = Operation::Constant { constant };
             }
         }
-        for ty in &mut plan.types {
-            if let TypeDef::Row { fields } = ty {
-                for field in fields.values_mut() {
-                    field.requires_integrity = None;
-                }
-            }
-        }
-        for policy in plan.policies.values_mut() {
-            policy.integrity = IntegrityExpr::None;
-        }
+        let counter = counter.expect("the source reads the counter");
+        assert!(handler.state.contains_key(&ParameterId(counter.0)));
+        let body = format!("{:?}", function.body);
+        assert!(!body.contains(&format!("{counter:?}")), "{body}");
+        handler.effects.reads.through_parameters.clear();
+        function.effects.reads.through_parameters.clear();
         for template in plan.templates.values_mut() {
             if let TemplateNode::Component { events, .. } | TemplateNode::Element { events, .. } =
                 &mut template.root
@@ -1172,13 +1191,10 @@ fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
 
 #[test]
 fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_public_default() {
-    assert_local_typing(
-        submit_with_kept_counter(r#"PerUser<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>>"#)
-            .unwrap(),
-    );
+    assert_local_typing(submit_with_kept_counter("PerUser<Default<number, 0>>").unwrap());
     for ty in [
-        r#"PerUser<RequiresIntegrity<number, ["Reviewed"]>>"#,
-        r#"PerUser<Confidential<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>, readonly [{
+        "PerUser<number>",
+        r#"PerUser<Confidential<Default<number, 0>, readonly [{
           type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
         }]>>"#,
     ] {

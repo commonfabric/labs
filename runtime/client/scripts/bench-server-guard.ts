@@ -29,7 +29,7 @@ import {
 const usage =
   `deno task bench-server-guard [--baseline COMMIT] [--limit PERCENT]
   [--output FILE] [--report-only] [--finding FILE] [--passed COMMIT]
-  [--search-minutes 150]
+  [--search-minutes 190]
 
 Compares this checkout with the commit in server-timing-baseline.json. Each
 version's programs are built once. Both versions run each program at the same
@@ -41,7 +41,8 @@ Otherwise a failed comparison is repeated once. With --finding, the operations
 that fail again are written to FILE, with the commits that can hold the cause.
 The search builds and times versions between the baseline and this checkout,
 first the one that --passed names, and starts none that would exceed
---search-minutes.`;
+--search-minutes. A single commit that is left is timed once more, with the
+version before it. These two have time of their own.`;
 
 /** An operation of the `gate-a` program, and what a report calls it. */
 interface Operation {

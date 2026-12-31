@@ -31,7 +31,10 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Value, client,
     eval::{Evaluator, EventOrigin, event_fields},
-    outbox::{OutboxCheck, OutboxRequest, OutboxResponse, Recipient, ResponseEvent, page_request},
+    outbox::{
+        OutboxCheck, OutboxRequest, OutboxResponse, Recipient, ResponseEvent, derived::LostAnswer,
+        page_request,
+    },
     roles::{self, SpaceRoles},
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{
@@ -3439,6 +3442,7 @@ impl Execution<'_> {
             }
             .ok_or(ReasonClass::NotFound)?
         };
+        let narrowed = projection.narrowed;
         if let Some(rows) = prefix {
             // Only the projection knows which stored fields supply the inputs.
             let edited = rows.keys().map(|(key, _)| key.relation);
@@ -3835,7 +3839,7 @@ impl Execution<'_> {
                     });
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
-                    let target = self.foreign_instance(&external, id);
+                    let target = self.foreign_instance(&external, id)?;
                     if let Some(target) = target
                         && let Some(directory) = self.application.directory.upgrade()
                         && directory.elsewhere(target.space)
@@ -3895,7 +3899,7 @@ impl Execution<'_> {
                     }
                     // While the other space is closed, a handler can store a
                     // reference that this space has already, or not use it.
-                    let stored = !wished && self.foreign_instance(&BTreeMap::new(), id).is_some();
+                    let stored = !wished && self.foreign_instance(&BTreeMap::new(), id)?.is_some();
                     if projected.is_none()
                         && stored
                         && live.withhold(
@@ -3968,7 +3972,7 @@ impl Execution<'_> {
                 }
             }
         }
-        self.admit_calls(plan, handler, &mut world, &mut labels);
+        self.admit_calls(plan, handler, &mut world, &mut labels)?;
         // Only these events write to a list of another instance so far.
         let lends = installed.branch.is_none()
             && matches!(input, Input::Verb(..) | Input::Call(_) | Input::Response(_));
@@ -4401,9 +4405,21 @@ impl Execution<'_> {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
+        // The labels of a call into another space can depend on every row.
+        let calls_another_space = || -> Result<bool, ReasonClass> {
+            for entry in &run.changes {
+                if let Change::SendMember(target, ..) = &entry.change
+                    && let Some(id) = target.instance()
+                    && self.outgoing_target(&external, id)?.is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
         // Dense renumbering needs the omitted prefix. Retry before preparing
         // any effects, with fresh allocation counters and the same ingress.
-        if !full && !world.append_fits(&run.changes) {
+        if !full && (!world.append_fits(&run.changes) || narrowed && calls_another_space()?) {
             return self.prepare(
                 input,
                 installed,
@@ -6231,6 +6247,44 @@ impl Response {
     }
 }
 
+/// One try to take in an answer. A panic closes the space, which finds the same
+/// answer first when it reopens.
+struct Attempt {
+    directory: std::sync::Arc<crate::directory::create::Shared>,
+    request: [u8; 32],
+}
+
+impl Attempt {
+    /// After so many panics an error takes the place of the answer. If the
+    /// error makes the server panic too, only that is stored, and neither the
+    /// handler nor a rule runs.
+    const LIMIT: u32 = 2;
+
+    /// How often the server panicked while it took in the answer.
+    fn panics(&self) -> u32 {
+        let interrupted = self.interrupted();
+        interrupted.get(&self.request).copied().unwrap_or(0)
+    }
+
+    /// Ends the try once the answer is stored.
+    fn finish(self) {
+        self.interrupted().remove(&self.request);
+    }
+
+    fn interrupted(&self) -> std::sync::MutexGuard<'_, BTreeMap<[u8; 32], u32>> {
+        let interrupted = self.directory.interrupted_answers.lock();
+        interrupted.unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            *self.interrupted().entry(self.request).or_default() += 1;
+        }
+    }
+}
+
 /// What work that was admitted earlier finds on its instance.
 enum Delayed {
     Ready(Box<InstancePlan>),
@@ -6725,11 +6779,23 @@ impl Live {
     ) -> HostResult<Self> {
         self = self.sync_external(settings)?;
         self.application.response_writer = None;
+        let directory = self.application.directory.upgrade();
+        let directory = directory.ok_or("Directory stopped")?;
         let start = std::time::Instant::now();
         for (index, mut reply) in replies.into_iter().enumerate() {
             if index > 0 && start.elapsed() >= settings.response_share() {
                 self.application.pending = true;
                 break;
+            }
+            let attempt = Attempt {
+                directory: directory.clone(),
+                request: reply.request.request_id,
+            };
+            let given_up = attempt.panics() >= Attempt::LIMIT;
+            let spent = attempt.panics() > Attempt::LIMIT;
+            #[cfg(test)]
+            if !given_up && let Some(hook) = &settings.before_answer {
+                hook(attempt.request);
             }
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
@@ -6748,6 +6814,23 @@ impl Live {
             if lost {
                 installed = reply.lose(&self)?.ready();
             }
+            let answered = matches!(reply.result.response, OutboxResponse::Ok(_));
+            if given_up {
+                note(
+                    "Gave up an answer to a stored request, because the server failed twice \
+                     while it took it in"
+                        .into(),
+                );
+                if answered {
+                    reply.result.response = OutboxResponse::Unknown;
+                    reply.queued.arguments = vec![reply.result.argument()?];
+                }
+            }
+            let instead = if given_up {
+                Some(LostAnswer::Unknown)
+            } else {
+                lost.then_some(LostAnswer::Expired)
+            };
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
                 && let Some(site) = super::demand::answered_by(
@@ -6763,19 +6846,21 @@ impl Live {
             {
                 self = self.with_ingress()?;
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
-                let staged = self.stage_issues(
-                    &reply.queued,
-                    person,
-                    reply.target.instance,
-                    installed,
-                    &mut overlay,
-                )?;
+                let staged = !spent
+                    && self.stage_issues(
+                        &reply.queued,
+                        person,
+                        reply.target.instance,
+                        installed,
+                        &mut overlay,
+                    )?;
                 let scans = std::mem::take(&mut self.application.sequencing.scan_limits);
                 let store = self.core.into_store()?;
                 restore::record_scan_limits(store.path(), &scans)?;
                 let mut outbox = super::demand::outbox(store)?;
                 let report =
-                    site.receive(&mut outbox, reply.queued, &overlay.rule_firings, lost)?;
+                    site.receive(&mut outbox, reply.queued, &overlay.rule_firings, instead)?;
+                attempt.finish();
                 let store = Self::install_batch(
                     &mut self.engine,
                     &mut self.application,
@@ -6802,6 +6887,7 @@ impl Live {
                 Some(installed) if reply.target.owning_row.is_some() => {
                     reply.finish_agent(&self, installed, lost)
                 }
+                Some(_) if spent => Err(ReasonClass::Handler),
                 Some(installed) => {
                     let mut execution = self.execution();
                     execution.began = Some(person.0);
@@ -6826,7 +6912,7 @@ impl Live {
             });
             self = self.with_ingress()?;
             let mut staged = false;
-            if let Some(plan) = &installed {
+            if !spent && let Some(plan) = &installed {
                 staged = self.stage_issues(
                     &reply.queued,
                     person,
@@ -6865,6 +6951,7 @@ impl Live {
                 prepared,
                 None,
             )?;
+            attempt.finish();
             self.application.pending |= !report.outbox.is_empty();
             let store =
                 Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;

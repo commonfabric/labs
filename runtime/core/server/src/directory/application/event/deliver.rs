@@ -394,9 +394,7 @@ impl Execution<'_> {
             creation = Some((owner, child, sent.staged));
         }
         // `outgoing` sends a call to another space if the event does nothing else.
-        if let Some(to) = self.foreign_instance(calls.known, id)
-            && to.space != live.core.space_id()
-        {
+        if self.outgoing_target(calls.known, id)?.is_some() {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         }
         let contract_verb = sender
@@ -536,7 +534,7 @@ impl Execution<'_> {
             )?;
         }
         self.show_argument(calls, (live, peer), part, handler, &mut argument, labels)?;
-        self.admit_calls(plan, handler, &mut part.world, labels);
+        self.admit_calls(plan, handler, &mut part.world, labels)?;
         part.lenders.extend(self.lend(
             actor,
             (plan, handler),
@@ -774,7 +772,7 @@ impl Execution<'_> {
         let trail = Trail::outside();
         let mut protected = BTreeMap::new();
         for (id, interface) in edges {
-            let target = self.foreign_instance(calls.known, id);
+            let target = self.foreign_instance(calls.known, id)?;
             let mut audience = labels.public();
             let shown = live.project_handle(
                 peer,
