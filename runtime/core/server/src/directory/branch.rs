@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// The owner identifies the instance and, for per-user rows, the principal.
-pub(super) type Candidate = ([u8; 32], u32, [u8; 32]);
+type Candidate = ([u8; 32], u32, [u8; 32]);
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub(super) struct Version {
@@ -148,9 +148,11 @@ impl Image {
                         }
                         let keys: Vec<Candidate> =
                             crate::persistence::decode(&arg.value).map_err(|_| INVALID)?;
-                        image.edits.supersede(&keys);
                         image.candidates.extend(keys);
                     }
+                    // The candidate list carries owners for enumeration. Only the
+                    // journal also names every removal and the exact lineage.
+                    image.edits.supersede(&event.written);
                     image.position += 1;
                 }
             }

@@ -1626,17 +1626,11 @@ impl Live {
                                         label: 0,
                                     });
                                 }
-                                let written = overlay
+                                let candidates = overlay
                                     .upserts
                                     .iter()
-                                    .map(|(key, row)| (row.owner, key.relation.0, row.id));
-                                // A removed row has no owner. Its key still tells
-                                // the directory that the store has the last write.
-                                let removed = overlay
-                                    .deletes
-                                    .iter()
-                                    .map(|(key, id)| ([0; 32], key.relation.0, *id));
-                                let candidates = written.chain(removed).collect::<Vec<_>>();
+                                    .map(|(key, row)| (row.owner, key.relation.0, row.id))
+                                    .collect::<Vec<_>>();
                                 queued.arguments.push(LoggedArgument {
                                     value: crate::persistence::encode(&candidates)?,
                                     label: 0,

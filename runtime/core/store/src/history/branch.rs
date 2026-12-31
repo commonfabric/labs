@@ -36,6 +36,8 @@ use super::{
 pub struct BranchEvent {
     pub logged: LoggedEvent,
     pub provenance: Option<Provenance>,
+    /// Keys of the store overlay changes, including removals.
+    pub written: Vec<(RelationKey, RowId)>,
 }
 
 impl std::ops::Deref for BranchEvent {
@@ -291,6 +293,7 @@ impl Branch {
             match entry {
                 Ok(Entry::Event {
                     mut event,
+                    changes,
                     external,
                     provenance,
                     ..
@@ -303,6 +306,7 @@ impl Branch {
                     }
                     events.push(BranchEvent {
                         logged: *event,
+                        written: changes.into_iter().map(|c| (c.relation, c.id)).collect(),
                         provenance,
                     });
                 }
@@ -380,6 +384,7 @@ impl Branch {
                 external,
                 provenance,
             } => {
+                let mut written = Vec::with_capacity(changes.len());
                 store.reader()?.read(|s| {
                     if external {
                         log::arguments::restore(
@@ -389,6 +394,7 @@ impl Branch {
                     }
                     for change in changes {
                         let (relation, id) = (change.relation, change.id);
+                        written.push((relation, id));
                         let mut rows = BTreeMap::new();
                         log::apply(s.db(), &mut rows, change)?;
                         self.overlay
@@ -400,6 +406,7 @@ impl Branch {
                 })?;
                 self.events.push(BranchEvent {
                     logged: *event,
+                    written,
                     provenance,
                 });
                 self.effects.extend(effects);
