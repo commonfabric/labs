@@ -901,6 +901,7 @@ fn a_kept_choice_loses_a_line_missing_from_the_answer() {
                 fields: Some(vec![]),
                 kept: vec![(chosen.clone(), Label::default())],
                 lists: Some(vec![(*lines, list)]),
+                given: vec![],
             },
         };
         let mut frame = settled(2, event.id, Outcome::Committed);
@@ -928,6 +929,133 @@ fn a_kept_choice_loses_a_line_missing_from_the_answer() {
             .any(|value| matches!(*value.value, Value::Reference(_)));
         assert_eq!(names, withheld);
     }
+}
+
+/// Only the server runs the verbs that a handler calls. A press waits for an earlier
+/// one only if that one can still change a value which the new press reads
+/// (CLIENT-53).
+#[test]
+fn a_press_waits_only_for_a_value_that_it_reads() {
+    let source = r#"
+    import { type Default, handler, type InstanceRef, pattern, type PatternState,
+        type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
+    interface Page {
+        saved: Default<string, "">;
+        draft: PerSession<Default<string, "">>;
+        other: PerSession<Default<string, "">>;
+        board?: InstanceRef<{ add: Verb<{ text: string }> }>;
+    }
+    const send = handler<void, Page>((_, s) => {
+        const board = s.board;
+        if (board) board.add({ text: s.draft });
+    });
+    const fill = handler<void, Page>((_, s) => { s.FILLED = s.saved; });
+    const set = handler<void, Page>((_, s) => { s.SET = "set"; });
+    export const ListView = pattern((s: PatternState<Page>) => ({
+        set: set(s),
+        [UI]: <div>
+            <button onClick={send(s)}>Send</button>
+            <button onClick={fill(s)}>Fill</button>
+        </div>,
+    }));
+    "#;
+    // The first press sends or fills. The browser cannot tell which instance the
+    // reference names, and it lacks the saved text.
+    for (first, filled, set, waits) in [
+        (0, "other", "draft", true),
+        (0, "other", "other", false),
+        (0, "other", "saved", false),
+        (1, "draft", "other", true),
+        (1, "other", "other", false),
+    ] {
+        let source = source.replace("FILLED", filled).replace("SET", set);
+        let (mut core, instance) = mount_draft(&source, |_| {});
+        core.send_called_values(true);
+        let press = |core: &mut BrowserCore, binding, time| {
+            let gesture = Gesture {
+                binding,
+                ..click(instance)
+            };
+            core.submit(gesture, time).unwrap()
+        };
+        let earlier = press(&mut core, first, 2.).event.unwrap();
+        let next = press(&mut core, 0, 3.);
+        let what = (first, filled, set);
+        let awaited = if waits {
+            vec![earlier.id.clone()]
+        } else {
+            vec![]
+        };
+        assert_eq!(next.awaits, awaited, "{what:?}");
+        assert_eq!(next.event.is_none(), waits, "{what:?}");
+        if waits {
+            core.frame(settled(2, earlier.id, Outcome::Committed))
+                .unwrap();
+            core.tick(4.).unwrap();
+            let again = press(&mut core, 0, 5.);
+            assert!(again.awaits.is_empty() && again.event.is_some(), "{what:?}");
+        }
+    }
+}
+
+/// The result for the event's own instance has what its handler changed and what a
+/// called verb did. Only the latter can be data that the space stores (CLIENT-53).
+#[test]
+fn an_event_names_only_the_fields_that_a_called_verb_wrote() {
+    let source = r#"
+    import { type Default, handler, type InstanceRef, pattern, type PatternState,
+        type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
+    interface Page {
+        draft: PerSession<Default<string, "">>;
+        state: PerSession<Default<string, "">>;
+        board?: InstanceRef<{ add: Verb<{ text: string }> }>;
+    }
+    const send = handler<void, Page>((_, s) => {
+        const board = s.board;
+        if (board) board.add({ text: s.draft + s.state });
+        s.draft = "";
+    });
+    const set = handler<void, Page>((_, s) => { s.state = "set"; });
+    export const ListView = pattern((s: PatternState<Page>) => ({
+        set: set(s),
+        [UI]: <button onClick={send(s)}>Send</button>,
+    }));
+    "#;
+    let plan = decode_executable(&compile_pattern(source).plan_bytes).unwrap();
+    let (mut core, instance) = mount_draft(source, |_| {});
+    core.send_called_values(true);
+    let labels = LabelDictionary::new();
+    let event = core.submit(click(instance), 2.).unwrap().event.unwrap();
+    assert!(event.spare_values.given.is_empty());
+    let relations = plan.relations.iter();
+    let mut tab = relations.filter(|(_, def)| def.scope == Scope::PerSession);
+    let (&relation, def) = tab.next().unwrap();
+    let slots = def.fields.keys().map(|&field| FieldUse { relation, field });
+    let slots: Vec<_> = slots.collect();
+    let left = slots.iter().map(|slot| {
+        let text = Datum::new(Value::Text("left".into()), labels.public());
+        let ty = &def.fields[&slot.field].ty;
+        let value = views::Field::pack(&plan, ty, &text, &labels).unwrap();
+        (slot.clone(), value)
+    });
+    let left = left.collect::<Vec<_>>();
+    assert_eq!(left.len(), 2);
+    let result = SessionResult {
+        event: event.id.clone(),
+        called: Some(event.instance.as_slice().try_into().unwrap()),
+        plan: event.plan,
+        changes: TabChanges {
+            fields: Some(left),
+            given: vec![slots[1].clone()],
+            ..Default::default()
+        },
+    };
+    let mut frame = settled(2, event.id, Outcome::Committed);
+    frame.deltas.push(session_delta(2, vec![result]));
+    core.frame(frame).unwrap();
+    core.tick(3.).unwrap();
+    let next = core.submit(click(instance), 4.).unwrap().event.unwrap();
+    assert_eq!(next.spare_values.given, [slots[1].clone()].into());
 }
 
 /// CLIENT-54: the page lacks the stored text that the button reads, so the value

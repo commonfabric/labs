@@ -1838,8 +1838,10 @@ impl Live {
                             let own = ui.and_then(|ui| ui.returned.take());
                             // It names its instance if a verb that the event called
                             // changed the tab here.
-                            let given = session.gives(instance).then_some(instance);
-                            let own = own.map(|changes| result(given, installed.hash, changes));
+                            let own = own.map(|changes| {
+                                let given = !changes.given.is_empty();
+                                result(given.then_some(instance), installed.hash, changes)
+                            });
                             let called = called
                                 .into_iter()
                                 .map(|c| result(Some(c.instance), c.plan, c.changes));
@@ -5203,11 +5205,13 @@ impl Execution<'_> {
             if !shown {
                 continue;
             }
+            let named = peer.is_some_and(|peer| peer.verified.called_values);
             let told = peer.map_or(client::Told::Nothing, |peer| match &peer.verified {
                 // An older browser cannot read what a call left.
-                session if !own && !session.called_values => client::Told::Nothing,
+                _ if !own && !named => client::Told::Nothing,
                 session => session.told(),
             });
+            let told = (told, named);
             let changes = match part.tab.left(plan, &part.world, owner, told, &mut labels) {
                 Ok(changes) => changes,
                 Err(class) => {

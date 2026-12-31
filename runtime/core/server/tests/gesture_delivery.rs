@@ -6327,6 +6327,17 @@ interface Reader extends Tab {"#,
     assert_eq!(show(&app, 2), ["caller", "none", "none"]);
     app.fire(0, click("Keep")).await;
     assert_eq!(show(&app, 2), ["called", "none", "none"]);
+
+    // The called verb can bring data that the space stores into the page. A browser
+    // of an earlier build could not say so when it later sends that data on.
+    app.reconnect_earlier(0).await;
+    let shown = show(&app, 0);
+    let pressed = app.fire(0, click("Self")).await.outcome;
+    assert!(
+        matches!(&pressed, Some(Outcome::Refused { reason }) if reason.class() == ReasonClass::Unavailable),
+        "{pressed:?}"
+    );
+    assert_eq!(show(&app, 0), shown);
     app.shutdown().await;
 }
 

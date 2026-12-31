@@ -801,6 +801,25 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
+    // CONN-28: such an answer does not hold back later events.
+    it("enters a waiting press after an answer that the client does not know", () => {
+      const f = fixture();
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+      f.submit({ event: event("one"), changes: [] });
+      f.submit({ awaits: [id("one")], changes: [] });
+      f.submit({ event: event("two"), changes: [] });
+      expect(f.submissions).toHaveLength(2);
+      f.submit({ event: event("three"), changes: [] }, 1, undefined, f.root);
+      const clientEventId = id("one");
+      f.transport.receive(frame(2n, [{ kind: "unknown", clientEventId }]));
+      f.scheduler.paint();
+      expect(f.submissions).toHaveLength(4);
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual(["one", "two", "three"].map(id));
+      expect(f.errors).toEqual([]);
+    });
+
     it("tells the person about a press that needs an answer which cannot come", () => {
       const f = fixture();
       f.open();

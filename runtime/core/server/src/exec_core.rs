@@ -1913,12 +1913,14 @@ impl BrowserBindings {
                 commonfabric_core_exec::runtime::apply_rows(world, &own_changes, &partition);
                 tx.deliver(
                     worlds,
-                    verified.hash(),
-                    dispatch::Participant {
-                        projection: parent,
-                        edits,
-                        tab,
-                    },
+                    (
+                        verified.hash(),
+                        dispatch::Participant {
+                            projection: parent,
+                            edits,
+                            tab,
+                        },
+                    ),
                     run,
                     // A page can send its event again after it has moved on.
                     (from_tab || carried != Default::default()).then_some(&carried),
@@ -1983,15 +1985,14 @@ impl BrowserBindings {
             if !edits.is_empty() {
                 self.session_edits.insert(request.ingress(), edits);
             }
-            let named = self.roots.sessions.get(&actor.id);
-            let named = named.is_some_and(|session| session.called_values);
             let results = left.iter_mut().filter_map(|left| {
-                let own = left.instance == policy.instance;
+                let changes = left.changes.take()?;
+                let named = left.instance != policy.instance || !changes.given.is_empty();
                 Some(client::SessionResult {
                     event: message.client_event_id.clone(),
-                    called: left.names_instance(own, named).then_some(left.instance),
+                    called: named.then_some(left.instance),
                     plan: left.plan,
-                    changes: left.changes.take()?,
+                    changes,
                 })
             });
             let results: Vec<_> = results.collect();

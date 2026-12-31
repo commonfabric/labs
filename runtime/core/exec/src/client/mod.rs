@@ -477,6 +477,9 @@ struct Pending {
     handler: Option<HandlerId>,
     confirmed_mixed: Option<HandlerId>,
     remote_reset: Option<(crate::RowKey, FieldId)>,
+    /// The handler of the event's own instance that the event runs, also if this
+    /// browser cannot run it.
+    runs: Option<HandlerId>,
     /// The session fields that the handler can write.
     session_writes: PlanKeys<FieldUse>,
     /// Whether the handler can change anything in the tab, also only its lists.
@@ -574,8 +577,8 @@ pub struct BrowserCore {
     /// The values per tab of every instance, whether or not a page shows it.
     session_local: Vec<SessionOverlay>,
     unshown: Vec<session::Unshown>,
-    /// What called verbs changed in each instance of a space.
-    given: PlanTable<(Vec<u8>, [u8; 32]), session::Given>,
+    /// The fields that called verbs wrote in each instance of a space.
+    given: PlanTable<(Vec<u8>, [u8; 32]), PlanSet<FieldUse>>,
     // Only paints register templates. Changes queued between paints
     // survive a failed publication and precede the next diff.
     staged: Vec<Change>,
@@ -2542,7 +2545,7 @@ impl BrowserCore {
             );
             let mut spare_values = TabValues::default();
             if let Some(calls) = &calls {
-                let given = self.given(&request, source.executable());
+                let given = self.given(&request);
                 spare_values = self.called_values(&request.space, &policy, calls)?;
                 spare_values.given = given;
             }
@@ -2615,6 +2618,7 @@ impl BrowserCore {
                     remote_reset: remote
                         .filter(|_| !projected)
                         .and_then(|id| session_reset(&verified, id, &world, &fields, &self.labels)),
+                    runs: own,
                     session_writes: own
                         .map(|id| session_writes(&verified, &verified.handlers[&id]))
                         .unwrap_or_default(),

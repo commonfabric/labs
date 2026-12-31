@@ -631,8 +631,7 @@ impl Transaction<'_, '_> {
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
-        root: PlanHash,
-        parent: Participant,
+        (root, parent): (PlanHash, Participant),
         run: Run,
         carried: Option<&columns::Carried>,
         budget: u64,
@@ -862,15 +861,6 @@ pub(super) struct Left {
     pub changes: Option<client::TabChanges>,
 }
 
-impl Left {
-    /// Whether the result says which instance it is from: another one than the
-    /// event's `own`, or that one after a called verb changed the tab there. An
-    /// older browser reads no named result.
-    pub(super) fn names_instance(&self, own: bool, named: bool) -> bool {
-        !own || named && !(self.given.is_empty() && self.lists.is_empty())
-    }
-}
-
 impl BrowserBindings {
     /// Collects what the runs of an event left for one instance.
     pub(super) fn left_in_tab(
@@ -885,12 +875,14 @@ impl BrowserBindings {
         let hash = plan.hash();
         let owner = (instance, super::partition(actor.principal));
         let own = tab.of_event;
-        let told = match self.roots.sessions.get(&actor.id) {
+        let session = self.roots.sessions.get(&actor.id);
+        let named = session.is_some_and(|session| session.called_values);
+        let told = match session {
             // An older browser cannot read what a call left.
-            Some(session) if own || session.called_values => session.told(),
+            Some(session) if own || named => session.told(),
             _ => client::Told::Nothing,
         };
-        let changes = match tab.left(plan.executable(), world, owner, told, labels) {
+        let changes = match tab.left(plan.executable(), world, owner, (told, named), labels) {
             Ok(changes) => changes,
             Err(class) => return Ok(Err(class)),
         };

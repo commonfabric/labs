@@ -1182,8 +1182,12 @@ server's durable store (DATA-24).
   it called left in the tab. A new gesture waits for that answer if both of
   these hold:
   - The earlier event called an instance whose exported verbs can change a
-    session-scope field or list. If the browser cannot tell which instances the
-    event called, it can have called every one.
+    session-scope field or list. The browser cannot tell which instances an
+    event called if its own run read a stored value, such as the reference that
+    names the instance. It then counts every instance of the space that the tab
+    shows. The same holds for an earlier event of the instance itself whose
+    handler can change the field or list, if the browser could not run it to its
+    end.
   - The new gesture can read the same field or list, because it calls that
     instance too or runs a handler of it.
 
@@ -1286,8 +1290,12 @@ server's durable store (DATA-24).
   keeps no list, only the names of the lists and fields that called verbs have
   changed. It drops what a call writes when no tab is behind it. It
   sends these values only to a session that understands `called-values`. In
-  any other tab the event commits, and the fields and lists of the called
-  instance stay as they are there.
+  any other tab the event commits, and the fields and lists of another
+  instance stay as they are there. A later event whose verb reads such a list is
+  refused as unavailable, because the server knows that the tab lacks its rows.
+  If a called verb changes a session-scope value of the event's own instance,
+  the server refuses the event of such a tab as unavailable. The tab could not
+  say later that the value can hold stored data (XSPACE-68).
 
   A value of the client's own run can name a row that this run created. It
   becomes the server's row if two conditions hold. Every run of the event on

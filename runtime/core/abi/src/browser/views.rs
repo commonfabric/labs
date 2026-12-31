@@ -184,6 +184,11 @@ pub(super) fn write_session(
         called.bytes(instance)?;
         called.byte(tag)?;
         blob_out(&mut called, &body)?;
+        count(&mut called, result.changes.given.len())?;
+        for slot in &result.changes.given {
+            called.u32(slot.relation.0)?;
+            called.u32(slot.field.0)?;
+        }
         frame.byte(CALLED)?;
         blob_out(frame, &called.finish())
     };
@@ -360,11 +365,20 @@ pub(super) fn read_called(frame: &mut Reader) -> Result<SessionResult> {
     if !matches!(tag, 4 | 5) {
         return Err(Error::Encoding);
     }
-    let result = read_session(tag, &mut body)?;
+    let mut result = read_session(tag, &mut body)?;
+    let given = ascending(&mut body, 8, |input| Ok((read_slot(input)?, ())))?;
+    result.changes.given = given.into_iter().map(|(slot, ())| slot).collect();
     body.finish()?;
     Ok(SessionResult {
         called: Some(instance),
         ..result
+    })
+}
+
+fn read_slot(input: &mut Reader) -> Result<FieldUse> {
+    Ok(FieldUse {
+        relation: RelationId(input.u32()?),
+        field: FieldId(input.u32()?),
     })
 }
 
@@ -375,12 +389,7 @@ pub(super) fn read_session(tag: u8, frame: &mut Reader) -> Result<SessionResult>
     let event = identifier(input)?.to_vec();
     let plan = PlanHash(input.fixed()?);
     let mut changes = TabChanges::default();
-    let slot = |input: &mut Reader| {
-        Ok::<_, Error>(FieldUse {
-            relation: RelationId(input.u32()?),
-            field: FieldId(input.u32()?),
-        })
-    };
+    let slot = read_slot;
     if tag == 4 {
         changes.fields = Some(ascending(input, 9, |input| {
             Ok((slot(input)?, read_tab_value(input)?))
@@ -822,14 +831,21 @@ fn a_session_result_keeps_its_values_and_labels() {
     };
     let own_bytes = encoded(&own);
     assert_eq!(decoded(&own_bytes).unwrap(), own);
-    let inner = [&[6; 32], &own_bytes[..]].concat();
+    let inner = [&[6; 32], &own_bytes[..], &[0; 4]].concat();
     let length = u32::try_from(inner.len()).unwrap().to_le_bytes();
     assert_eq!(bytes, [&[CALLED], &length[..], &inner[..]].concat());
     // A called instance does not contain another one.
-    let nested = [&[7; 32], &bytes[..]].concat();
+    let nested = [&[7; 32], &bytes[..], &[0; 4]].concat();
     let length = u32::try_from(nested.len()).unwrap().to_le_bytes();
     let nested = [&[CALLED], &length[..], &nested[..]].concat();
     assert!(matches!(decoded(&nested), Err(Error::Encoding)));
+
+    // It also says which fields the called verbs wrote.
+    let mut given = result.clone();
+    given.changes.given = vec![slot(1), slot(4)];
+    assert_eq!(decoded(&encoded(&given)).unwrap(), given);
+    given.changes.given.reverse();
+    assert!(matches!(decoded(&encoded(&given)), Err(Error::Encoding)));
 
     // Each table has one order.
     let mut turned = result.clone();
@@ -1052,6 +1068,7 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
                 list(3, steps, None),
                 list(5, vec![], Some(Label::default())),
             ]),
+            given: vec![],
         },
     };
     let bytes = encoded(&result);

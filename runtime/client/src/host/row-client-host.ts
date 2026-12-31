@@ -1253,8 +1253,9 @@ export class RowClientHost {
   /**
    * Enters the core once for a gesture and applies its result on return. The
    * events of the renderer's `onEvent` pass here, so a subclass can override
-   * this method to see each of them. `current` is called at most once, when the
-   * event's turn comes. If it returns false, the event is dropped.
+   * this method to see each of them. `current` is called when the event's turn
+   * comes, and again if the event then had to wait for the answer to an earlier
+   * one. If it returns false, the event is dropped.
    */
   submit(
     event: RenderEvent,
@@ -1545,7 +1546,7 @@ export class RowClientHost {
     const gesture: Gesture = {
       waits: () =>
         this.#drawing !== undefined || predictedItem && waitsForItem() ||
-        awaited.some((id) => this.#pending.spaceFor(id) !== undefined) ||
+        awaited.some((id) => this.#pending.hasTransmission(id)) ||
         press !== undefined && epoch === this.#recoveryEpoch &&
           (this.#awaits(repeated()) || press.waits()),
       run: () => {

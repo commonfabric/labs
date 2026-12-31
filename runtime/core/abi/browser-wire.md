@@ -429,8 +429,9 @@ transport carries unchanged.
 - Tag 6 carries what the event left for an instance if a handler of the event
   called its verb and the verb changed the tab (CLIENT-54). That instance can be
   the event's own. The tag has a blob with the 32-byte identity of the instance,
-  a byte 4 or 5, and the blob that this tag has. The server sends tag 6 only to
-  a session that understands `called-values`.
+  a byte 4 or 5, the blob that this tag has, and a list of the fields that
+  called verbs wrote, each a u32 relation and a u32 field. The server sends tag
+  6 only to a session that understands `called-values`.
 - A zero-length frame delta blob leaves rows unchanged. To confirm a window
   change, the correlated delta appends an optional 32-byte cursor and a u32
   count after the edit list, including an explicit zero edit count when the rows

@@ -35,6 +35,9 @@ pub struct TabChanges {
     /// the label learns of them, and the label is not sent.
     pub kept: Vec<(FieldUse, Label)>,
     pub lists: Option<ListChanges>,
+    /// The fields that called verbs wrote, in ascending order. The changes above
+    /// also have what the event's own handler did, and unchanged lists.
+    pub given: Vec<FieldUse>,
 }
 
 /// The changes of each list that the handler can write, also of one that this
@@ -192,6 +195,7 @@ pub fn tab_changes(
         fields,
         kept: kept.unwrap_or_default(),
         lists,
+        given: vec![],
     })
 }
 
@@ -545,13 +549,6 @@ pub(super) struct Unshown {
     pub lost: bool,
 }
 
-/// What called verbs changed in the tab.
-#[derive(Default)]
-pub(super) struct Given {
-    fields: PlanSet<FieldUse>,
-    lists: PlanSet<RelationId>,
-}
-
 /// The instances whose verbs an event calls.
 pub(super) struct Calls {
     /// Those that this browser's run of the handler called.
@@ -631,7 +628,8 @@ impl BrowserCore {
         }
         let mut awaited = PlanSet::new();
         for (instance, plan) in instances {
-            let Some(plan) = self.plans.get(&plan) else {
+            let hash = &plan;
+            let Some(plan) = self.plans.get(hash) else {
                 continue;
             };
             let plan = plan.verified();
@@ -642,7 +640,10 @@ impl BrowserCore {
             let readers: Vec<_> = readers
                 .filter_map(|handler| plan.handlers.get(&handler))
                 .collect();
-            let changed = verbs_change(&plan, &readers);
+            let handler = |id| plan.handlers.get(id);
+            let verbs = plan.interface.verbs.values();
+            let verbs = verbs.filter_map(|verb| handler(&verb.handler));
+            let changed = handlers_change(&plan, verbs, &readers);
             for event in earlier() {
                 let by_verb = changed
                     && event
@@ -650,8 +651,12 @@ impl BrowserCore {
                         .as_ref()
                         .is_some_and(|calls| calls.reach(instance));
                 // The browser could not run this handler of the instance itself.
-                let by_handler =
-                    called && event.instance == instance && event.changes_tab && !event.known;
+                let by_handler = called
+                    && event.instance == instance
+                    && event.changes_tab
+                    && !event.known
+                    && (event.plan != *hash
+                        || handlers_change(&plan, event.runs.iter().filter_map(handler), &readers));
                 if by_verb || by_handler {
                     awaited.insert(event.id.clone());
                 }
@@ -693,34 +698,21 @@ impl BrowserCore {
             return;
         };
         let event = &self.pending[index];
-        let changes = &left.changes;
-        let fields = changes.fields.iter().flatten().map(|(field, _)| field);
-        let fields = fields.chain(changes.kept.iter().map(|(field, _)| field));
         let given = self.given.entry((event.space.clone(), instance));
-        let given = given.or_default();
-        given.fields.extend(fields.cloned());
-        let lists = changes.lists.iter().flatten().map(|(id, _)| *id);
-        given.lists.extend(lists);
+        given
+            .or_default()
+            .extend(left.changes.given.iter().cloned());
     }
 
     /// The fields of a page's own instance that called verbs wrote. What the tab
     /// makes of them later can still hold the same data, so each stays in the set.
-    pub(super) fn given(
-        &self,
-        page: &BrowserSubscription,
-        plan: &ExecutablePlan,
-    ) -> PlanSet<FieldUse> {
+    pub(super) fn given(&self, page: &BrowserSubscription) -> PlanSet<FieldUse> {
         let instance = <[u8; 32]>::try_from(page.instance.as_slice());
         let given = instance.ok().and_then(|instance| {
             let at = (page.space.clone(), instance);
             self.given.get(&at)
         });
-        let Some(given) = given else {
-            return PlanSet::new();
-        };
-        let lists = given.lists.iter();
-        let lists = lists.flat_map(|&id| tab_lists::given_list(plan, id));
-        given.fields.iter().cloned().chain(lists).collect()
+        given.cloned().unwrap_or_default()
     }
 
     /// Makes the values of instances final whose plan is here.
@@ -971,9 +963,13 @@ pub(super) fn verbs_read(plan: &ExecutablePlan, field: &FieldUse) -> bool {
     })
 }
 
-/// Whether a verb of the plan can change a value of the tab that one of the
+/// Whether one of the `writers` can change a value of the tab that one of the
 /// `readers` reads.
-fn verbs_change(plan: &ExecutablePlan, readers: &[&HandlerDef]) -> bool {
+fn handlers_change<'a>(
+    plan: &ExecutablePlan,
+    mut writers: impl Iterator<Item = &'a HandlerDef>,
+    readers: &[&HandlerDef],
+) -> bool {
     let reads = |slot: &FieldUse| {
         readers.iter().any(|reader| {
             let reads = &reader.effects.reads;
@@ -989,8 +985,7 @@ fn verbs_change(plan: &ExecutablePlan, readers: &[&HandlerDef]) -> bool {
             })
     };
     !readers.is_empty()
-        && plan.interface.verbs.values().any(|verb| {
-            let def = &plan.handlers[&verb.handler];
+        && writers.any(|def| {
             let effects = &def.effects;
             session_writes(plan, def).iter().any(reads)
                 || effects.creates.iter().chain(&effects.removes).any(lists)
@@ -1066,6 +1061,7 @@ impl TabChanges {
         self.fields = self.fields.take().or(other.fields);
         self.lists = self.lists.take().or(other.lists);
         self.kept.extend(other.kept);
+        self.given.extend(other.given);
         Ok(())
     }
 

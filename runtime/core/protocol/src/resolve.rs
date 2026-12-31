@@ -331,7 +331,8 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
 
 /// Reads what an event left in its tab, and returns the rows that it names. The
 /// `tag` of the edit is 4 for fields and 5 for lists and for the fields whose
-/// values the tab does not get. With tag 6, an instance precedes such an edit.
+/// values the tab does not get. With tag 6, an instance precedes such an edit, and
+/// names of fields follow it.
 pub fn session_rows(tag: u8, frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
     if tag == 6 {
         let len = frame.u32()? as usize;
@@ -342,6 +343,11 @@ pub fn session_rows(tag: u8, frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
             return Err(Error::Encoding);
         }
         let rows = session_rows(tag, &mut called)?;
+        // The fields that called verbs wrote name no rows.
+        let mut last = None;
+        for _ in 0..called.count(65536, 8)? {
+            ascending(&mut last, (called.u32()?, called.u32()?))?;
+        }
         called.finish()?;
         return Ok(rows);
     }

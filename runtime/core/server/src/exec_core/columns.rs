@@ -55,12 +55,6 @@ impl SessionValues {
         lists.map(|&(_, id)| id).collect()
     }
 
-    /// Whether a called verb changed the tab's fields or lists of this instance.
-    pub(crate) fn gives(&self, instance: [u8; 32]) -> bool {
-        self.lists.iter().any(|(mount, _)| mount.1 == instance)
-            || self.given.iter().any(|(mount, _)| mount.1 == instance)
-    }
-
     fn spaces(&self) -> BTreeSet<[u8; 32]> {
         let columns = self.columns.keys().map(|key| key.0);
         columns
@@ -704,7 +698,7 @@ impl Tab {
         plan: &ExecutablePlan,
         world: &commonfabric_core_exec::World,
         owner: Owner,
-        told: client::Told,
+        (told, named): (client::Told, bool),
         labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> std::result::Result<Option<client::TabChanges>, ReasonClass> {
         let ran = client::Ran {
@@ -716,7 +710,7 @@ impl Tab {
             told,
             bytes: commonfabric_core_abi::list_change_bytes,
         };
-        let left = client::tab_changes(plan, &ran, world, owner, labels, delivery);
+        let mut left = client::tab_changes(plan, &ran, world, owner, labels, delivery);
         let called = &self.changes[self.own..];
         if !self.of_event && told == client::Told::Nothing {
             return Ok(None);
@@ -725,6 +719,24 @@ impl Tab {
             || self.of_event && client::hides_field(plan, called, owner, left.as_ref())
         {
             return Err(ReasonClass::Unavailable);
+        }
+        let mut given = self.given(owner);
+        let lists = self.changed_lists(owner).into_iter();
+        given.extend(lists.flat_map(|id| client::tab_lists::given_list(plan, id)));
+        // A page that does not learn which of its fields can hold stored data
+        // could later send that data to another space without its label.
+        if self.of_event && !named && !given.is_empty() {
+            return Err(ReasonClass::Unavailable);
+        }
+        if let Some(left) = &mut left {
+            // A name tells that the field was written. The labels of the values and
+            // lists beside it say who may know that.
+            let single = left.fields.iter().flatten().map(|(slot, _)| slot);
+            let single = single.chain(left.kept.iter().map(|(slot, _)| slot));
+            let lists = left.lists.iter().flatten().map(|(id, _)| *id);
+            let (single, lists): (BTreeSet<_>, BTreeSet<_>) = (single.collect(), lists.collect());
+            given.retain(|slot| single.contains(slot) || lists.contains(&slot.relation));
+            left.given = given.into_iter().collect();
         }
         Ok(left)
     }
