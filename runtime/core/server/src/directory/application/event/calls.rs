@@ -137,14 +137,15 @@ impl Drop for Caller {
     }
 }
 
-/// Changes to a view's session state by a handler that made a call. They
-/// apply when the call commits, if the page is still there.
+/// Session edits wait for all direct calls to commit. Controls belong to
+/// the open page. Occurrence fields belong to the connection and survive
+/// closing the page.
 pub(super) struct Edits {
     /// The state of a page with a window of its own. The engine of the space
     /// keeps that of any other page.
     mounted: Option<Weak<Mutex<bindings::Mounted>>>,
-    /// Empty while the call waits. The state of the page then holds them, since
-    /// the person can change the same fields before the call commits.
+    /// The page holds these controls while the calls wait so the person can
+    /// change them before the last answer arrives.
     values: Controls,
     /// Whether the engine holds them. It has no state for a nested pattern.
     held: bool,
