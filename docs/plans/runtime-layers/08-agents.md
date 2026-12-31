@@ -421,8 +421,8 @@ An agent with a page costs what a browser tab costs: measure server memory with
 
 ## Specification
 
-- §18.3.1.1 (specs#169) lets a stored text keep the claim. State that a
-  declaration in the pattern's own plan suffices. §13.13.19.7 has standing
+- §18.3.1.1 lets a stored text keep the claim for one turn when the
+  pattern declares the control. §13.13.19.7 has standing
   instructions for browsing: extend them to every act outside.
 - AGENT-30, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19: only for a call that
   leaves and changes something. AGENT-29: an event states the label of each
