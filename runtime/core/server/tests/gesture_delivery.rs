@@ -29,6 +29,8 @@ mod missed_changes;
 mod new_rows;
 #[path = "gesture_delivery/own_rows.rs"]
 mod own_rows;
+#[path = "gesture_delivery/part_inputs.rs"]
+mod part_inputs;
 #[path = "gesture_delivery/private_conditions.rs"]
 mod private_conditions;
 #[path = "gesture_delivery/private_presses.rs"]

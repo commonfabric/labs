@@ -412,6 +412,22 @@ impl Live {
                     return Err(ReasonClass::Unavailable.into());
                 }
                 let lock = self.core.lineage_lock(lineage)?;
+                let defaults;
+                let inputs = if let Some(purpose) = args.get(&5) {
+                    if !*root || !inputs.is_empty() {
+                        return Err(invalid());
+                    }
+                    defaults = super::system::defaults::bindings(
+                        purpose,
+                        lineage,
+                        lock.as_deref().ok_or_else(invalid)?,
+                        actor,
+                    )
+                    .ok_or_else(invalid)?;
+                    &defaults
+                } else {
+                    inputs
+                };
                 let mut resolved = arguments::Inputs::new(&plan, lock.as_deref())?;
                 for (&id, value) in inputs {
                     let input = InputId(id);
@@ -452,17 +468,19 @@ impl Live {
                     None
                 };
                 let bindings = &resolved.bindings;
-                let initial = if args.len() == 4 {
+                let initial = match args.get(&5) {
+                    Some(_) => (!inputs.is_empty()).then_some(b"[]".as_slice()),
+                    None if args.len() == 4 => Some(bytes(arg(4)?)?),
+                    None => None,
+                };
+                if initial.is_some() {
                     if !*root || actor.0 != self.core.space_id() {
                         return Err(invalid());
                     }
                     if !peer.verified.permits_creation() {
                         return Err(ReasonClass::SCOPE.into());
                     }
-                    Some(bytes(arg(4)?)?)
-                } else {
-                    None
-                };
+                }
                 let request = commonfabric_core_exec::space_instance::Creation {
                     session,
                     lineage,

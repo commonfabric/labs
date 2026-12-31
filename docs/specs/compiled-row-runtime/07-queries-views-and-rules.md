@@ -816,10 +816,19 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   starts every `agent` call that is due in the instance for one person, also a
   call that somebody else's event made due and that has not started. Where
   several people's chains wait for one answer, that person is the first of them
-  who may write. The answer to a request that only a view reads begins a chain
-  of its own, for the principal of the request. A harness takes a run, and
-  records its result, in a session of the person whom the run works for and with
-  verbs that need the role `writer`. A reader's act has no request allowance.
+  who may write. If this person waits for the answer in several sessions, one
+  without limits counts before one with limits. The answer to a request that
+  only a view reads begins a chain for the viewer, with their session's
+  limits. A grant to read as another person can cover the request to the
+  service (EFFECT-23). Only the viewer can act on its answer (IDENT-24).
+  A merge (LIFE-23) makes the requests of the branch's events anew, within
+  the limits of the session that merges. If a delegate wrote such an event, or
+  somebody else did than the person whose limited session merges, the answer
+  makes nothing due for its author, because the branch does not record these
+  limits. The next act of somebody who may write makes it due.
+  A harness takes a run, and records its result, in a session of the person
+  whom the run works for and with verbs that need the role `writer`. A reader's
+  act has no request allowance.
   An `agent` call due for the reader records a `budget` refusal and starts no
   run. A sender's act leaves the call for the next evaluation by a writer.
   The record that fixes the principal (LABEL-99) is the record of the
@@ -830,12 +839,11 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   recorded. An event of an `agent` call that the budget held back (VIEW-69) then
   reads as an error. The error is `budget` for a reader whose run comes due,
   `role` where the person has lost their role, `policy` where they may no longer
-  read the instance, and `session` where they
-  still have access and only the session that lent its authority has ended
-  (XSPACE-70). The error has the label of the event, so it tells this to those
-  who may see the event. That also happens when the session of the person's own
-  device ends, because the runtime does not support the event without that
-  session yet. An event of a user-scope call is not refused then. The next act
+  read the instance, and `session` where the person still has access and only
+  an `acts-for` link of the session that caused it has expired or was revoked
+  (IDENT-20), or its limits are not known. The error has the label of the
+  event, so it tells this to those who may see the event. An event of a
+  user-scope call is not refused then. The next act
   or read of the same person sends it, but not while an open session whose read
   caused it waits to send it. A page that reads the call meanwhile evaluates it
   again when the budget renews, so it sends the event if the other session has
@@ -853,7 +861,20 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   caused it, the next evaluation of the instance sends it. Where the causing
   event of a person's firing came from a session with an `acts-for` link, the
   firing is bound by that chain as the event was (IDENT-14) and records the same
-  delegate (IDENT-16).
+  delegate (IDENT-16). The same holds for what the answer to a request makes
+  due, where an event of such a session made the request or a rule made it
+  because of that event. A session that covers only some spaces, roles, verbs
+  or reads counts as one with an `acts-for` link here. The events of a branch
+  are an exception: the branch records the delegate of an event and no other
+  limits, so what a merge of them makes due has the limits of a delegate only.
+  The linked device of a person does not, because it may do as much as they do
+  (IDENT-10). The server stores the limits of the session, and which
+  delegations it had, but no key and no signature. They hold for a retry, after
+  the session has ended, and after a restart, until an `acts-for` link of its
+  chain has expired or was revoked. While the server cannot tell whether one
+  was revoked, the firing waits, and the events that run as the creator do not.
+  The person's own access is checked when the firing runs. A server that cannot
+  read the stored limits sends nothing for that session.
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an

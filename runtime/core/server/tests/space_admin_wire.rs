@@ -7152,6 +7152,8 @@ mod list_positions;
 #[path = "support/lent_lists.rs"]
 mod lent_lists;
 
+#[path = "support/instances_beside_parts.rs"]
+mod instances_beside_parts;
 #[path = "support/named_readers.rs"]
 mod named_readers;
 #[path = "support/older_fields.rs"]
