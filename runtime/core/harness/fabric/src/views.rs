@@ -274,7 +274,7 @@ fn projection(
         first.filter(|_| read.all(|other| other == first))
     };
     let (position, user_position) = (position("position"), position("user_position"));
-    // A listing shows some of its rows, and three fields of each.
+    // The listing projects only part of each instance record.
     let mut whole = delegate.is_none() && before == 0;
     for delivery in pages {
         let mut kept = Vec::new();
@@ -300,10 +300,11 @@ fn projection(
                             .map(|l| Label(l.clone()))
                             .reduce(|a, b| join(&a, &b))
                     };
-                    // Membership in the delegate listing reveals the comparison,
-                    // including when that comparison leaves a row out.
+                    // The instance count and continuation depend on every
+                    // row read, including earlier rows and the lookahead.
+                    // The creator mark has its own column label below.
                     if delegate.is_some() {
-                        labels.push(column(7).map_or_else(|| label.clone(), |l| join(&label, &l)));
+                        labels.push(label.clone());
                     }
                     let item = updates.next().ok_or("Missing update")?;
                     let key = row_key(id.as_bytes());
@@ -312,10 +313,10 @@ fn projection(
                     }
                     let mut data = item["fields"].clone();
                     if let Some(delegate) = delegate {
-                        if data["7"] != hex::encode(delegate) {
-                            continue;
-                        }
-                        data = json!({"lineage":data["2"],"created_at":data["5"],"root":data["6"]});
+                        data = json!({
+                            "lineage": data["2"], "created_at": data["5"], "root": data["6"],
+                            "made_by_agent": data["7"] == hex::encode(delegate)
+                        });
                     }
                     if rows.len() == PAGE_ROWS {
                         full = true;
@@ -367,6 +368,7 @@ fn projection(
                             (Some(_), 2) => "lineage".into(),
                             (Some(_), 5) => "created_at".into(),
                             (Some(_), 6) => "root".into(),
+                            (Some(_), 7) => "made_by_agent".into(),
                             _ => continue,
                         };
                         let Some(field) = column(*key) else { continue };
@@ -647,6 +649,135 @@ pub(super) fn bindings(call: Call<'_>, verb: &str, args: &mut Value) -> Result<(
 }
 
 impl Engine {
+    /// SPACE-24. A delegation covering every space has no directory of its
+    /// own. Home records the spaces the person created or joined.
+    async fn instance_spaces(&mut self) -> Result<Vec<Address>> {
+        use commonfabric_core_identity::Covered;
+        let mut spaces = vec![space(&self.target)?];
+        let mut add = |id: &MlDsa65Did| -> Result<()> {
+            let address = Address::new(
+                self.target.authority().clone(),
+                Some(id.to_string()),
+                Some(Entity::SpaceInstance),
+                vec![],
+            )?;
+            if !spaces.contains(&address) {
+                spaces.push(address);
+            }
+            Ok(())
+        };
+        match &self.scope.spaces {
+            Covered::Only(ids) => {
+                for id in ids {
+                    add(id)?;
+                }
+            }
+            Covered::All => {
+                add(&self.issuer)?;
+                let home = self.client.requester_home()?;
+                let root = client::at(&home, Entity::Root, vec![])?;
+                let description = match self.client.describe_labeled(&root).await {
+                    Ok(d) => d,
+                    Err(e) if readers::not_found(&*e) => return Ok(spaces),
+                    Err(e) => return Err(e),
+                };
+                // The list client returns values without their labels.
+                // The session's read bound covers the choice of space.
+                self.governed = self.ceiling.clone();
+                for name in ["spaces", "profiles"] {
+                    if !description.exports.iter().any(|e| {
+                        e.name == name
+                            && !matches!(e.kind, ExportKind::Query | ExportKind::Verb)
+                            && matches!(&e.rows, Some(Type::Record(_)))
+                    }) {
+                        continue;
+                    }
+                    let items = self.client.read_list(&export(&root, name)?).await?;
+                    for item in items {
+                        let Some(client::TypedValue::Record(fields)) = item else {
+                            continue;
+                        };
+                        let Some(client::TypedValue::Text(text)) = fields.get(&0) else {
+                            continue;
+                        };
+                        let id = if name == "spaces" {
+                            text.parse().ok()
+                        } else {
+                            parse_lenient(text, None)
+                                .ok()
+                                .filter(|a| a.authority() == root.authority())
+                                .and_then(|a| a.space()?.parse().ok())
+                        };
+                        if let Some(id) = id {
+                            add(&id)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(spaces)
+    }
+
+    /// Keeps each page in one space so its handles, query position and
+    /// membership label all come from the same read.
+    pub(super) async fn instances(&mut self, call: Call<'_>) -> Result<ToolOutcome> {
+        let spaces = self.instance_spaces().await?;
+        let parameters = commonfabric_core_protocol::argument::encode_parameters(&[])
+            .ok_or("Invalid instance query")?;
+        let page = |base: &Address| {
+            Reading::of(
+                &[],
+                &export(base, "instances")?,
+                &parameters,
+                "more".into(),
+                &Label::default(),
+            )
+        };
+        let mut cursor = call.references.iter().find(|r| r.pointer == "/more");
+        for (i, base) in spaces.iter().enumerate() {
+            if let Some(previous) = cursor
+                && !previous.referent.identity.starts_with(&page(base)?.prefix)
+            {
+                continue;
+            }
+            let references = if cursor.take().is_some() {
+                call.references
+            } else {
+                &[]
+            };
+            let d = match self.client.describe_labeled(base).await {
+                Ok(d) => d,
+                Err(e) if readers::not_found(&*e) => continue,
+                Err(e) => return Err(e),
+            };
+            let Some(e) = d.exports.iter().find(|e| e.name == "instances") else {
+                continue;
+            };
+            let mut out = self
+                .read(base, e, json!({}), true, Call { references, ..call }, false)
+                .await?;
+            let mut fields = out
+                .view
+                .as_mut()
+                .and_then(|v| v.fields.take())
+                .ok_or("Missing rows")?;
+            if fields.get("more").is_none()
+                && let Some(next) = spaces.get(i + 1)
+            {
+                page(next)?.follow(&mut out, &mut fields)?;
+            }
+            out.view.get_or_insert_default().fields = Some(fields);
+            readers::govern(&mut out, &self.governed);
+            return Ok(out);
+        }
+        if cursor.is_some() {
+            return Err(client::usage("Expected a continuation of this instance listing").into());
+        }
+        let mut out = events::plain(Disposition::Ok, &self.governed);
+        out.view.get_or_insert_default().fields = Some(json!({"rows":[]}));
+        Ok(out)
+    }
+
     pub async fn read(
         &mut self,
         base: &Address,
@@ -665,15 +796,9 @@ impl Engine {
         };
         let mut reading = Reading::of(call.references, &address, &parameters, more, &self.ceiling)?;
         reading.input = args;
-        // One window holds the rows already shown, a page, and one row more,
-        // which tells whether rows follow. A listing filters the rows it
-        // reads, so it asks for all of them at once.
-        let limit = self.client.limits.window;
-        let count = if listing {
-            limit
-        } else {
-            u32::try_from(reading.shown.len() + PAGE_ROWS + 1)?.min(limit)
-        };
+        // One extra row tells whether another page follows.
+        let count =
+            u32::try_from(reading.shown.len() + PAGE_ROWS + 1)?.min(self.client.limits.window);
         let mut after = None;
         let mut seen = BTreeSet::new();
         let mut unshown = 0;
@@ -691,8 +816,6 @@ impl Engine {
                     },
                 )
                 .await?;
-            // Page through the unfiltered catalog. A full page may contain
-            // no instances made by this agent.
             let placed = page
                 .changes
                 .values()
@@ -707,7 +830,7 @@ impl Engine {
                 .iter()
                 .filter(|(_, id)| !reading.shown.contains(&row_key(id)))
                 .count();
-            if placed.len() < count as usize || (!listing && unshown > PAGE_ROWS) {
+            if placed.len() < count as usize || unshown > PAGE_ROWS {
                 break;
             }
             let (_, next) = placed.into_iter().max().ok_or("Missing catalog cursor")?;
@@ -1194,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn t_tool_17_20_an_excluded_instance_taints_the_listing() {
+    fn t_tool_17_20_the_creator_mark_keeps_the_delegate_label() {
         use commonfabric_core_protocol::{outcome::Value as Data, payload::server};
 
         let owner = SigningKey::from_seed(&[3; 32]);
@@ -1231,9 +1354,14 @@ mod tests {
             Reading::default(),
         )
         .unwrap();
-        assert!(out.referents.is_empty());
-        assert_eq!(out.view.unwrap().fields, Some(json!({"rows":[]})));
-        assert_eq!(out.label, Some(join(&row, &delegate)));
+        assert_eq!(out.referents[0].label.as_ref(), Some(&row));
+        assert_eq!(
+            out.view.unwrap().fields.unwrap()["rows"][0]["fields"]["made_by_agent"],
+            false
+        );
+        assert!(out.parts.iter().any(|p| p.at
+            == PartPlace::Field("/rows/0/fields/made_by_agent".into())
+            && out.labels[p.label as usize] == delegate));
     }
 
     #[test]

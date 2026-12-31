@@ -35,16 +35,18 @@ pub(super) fn allowed(e: &Export, d: &Described, scope: &Scope) -> bool {
     if e.kind != ExportKind::Verb {
         return scope.role >= Role::Reader;
     }
-    matches!(e.callable, Some(Callable::Meets | Callable::AtCommit))
-        && scope.verbs.contains(&(
-            d.origin(&e.name).map_or(d.lineage, |o| o.lineage).0,
-            e.name.clone(),
-        ))
-        && !e.requirements.iter().any(|r| match r.as_str() {
-            "owner" => scope.role < Role::Owner,
-            "writer" => scope.role < Role::Writer,
-            _ => false,
-        })
+    matches!(e.callable, Some(Callable::Meets | Callable::AtCommit)) && delegated(e, d, scope)
+}
+
+fn delegated(e: &Export, d: &Described, scope: &Scope) -> bool {
+    scope.verbs.contains(&(
+        d.origin(&e.name).map_or(d.lineage, |o| o.lineage).0,
+        e.name.clone(),
+    )) && !e.requirements.iter().any(|r| match r.as_str() {
+        "owner" => scope.role < Role::Owner,
+        "writer" => scope.role < Role::Writer,
+        _ => false,
+    })
 }
 
 /// The name of the input that continues a read. It is no parameter's name.
@@ -349,8 +351,33 @@ impl Catalog {
             )?;
             catalog.tools.insert("fabric_save".into(), save);
         }
+        // The configured target can be read-only while another space in
+        // the delegation lets the person manage instances.
+        let several = !matches!(&scope.spaces, commonfabric_core_identity::Covered::Only(ids) if ids.len() == 1);
+        if several
+            && scope.role == Role::Owner
+            && !admin.exports.iter().any(|e| e.name == "instances")
+        {
+            let (property, position) = continues("more");
+            let mut listing = tool(
+                "fabric_instances",
+                "List visible instances in delegated spaces.",
+                json!({"type":"object","properties":{"more":property},"additionalProperties":false}),
+                ToolEffect::Read,
+                window,
+            )?;
+            listing.descriptor.references.push(position);
+            listing.label = Some(governed.clone());
+            catalog.tools.insert("fabric_instances".into(), listing);
+        }
         for e in &admin.exports {
-            if !allowed(e, &admin, scope) || !SPACE_TOOLS.contains(&e.name.as_str()) {
+            let routed = several && matches!(e.name.as_str(), "bind" | "remove" | "name");
+            let offered = if routed {
+                delegated(e, &admin, scope)
+            } else {
+                allowed(e, &admin, scope)
+            };
+            if !offered || !SPACE_TOOLS.contains(&e.name.as_str()) {
                 continue;
             }
             let name = format!("fabric_{}", e.name);

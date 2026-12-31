@@ -286,25 +286,16 @@ impl Engine {
                 | "fabric_remove"
                 | "fabric_instances"
         ) {
-            let base = space(&self.target)?;
             let verb = &name["fabric_".len()..];
-            let mut args = call.input.clone();
             if verb == "instances" {
-                let d = self.client.describe_labeled(&base).await?;
-                let e = d
-                    .exports
-                    .iter()
-                    .find(|e| e.name == "instances")
-                    .ok_or("Missing instances")?;
-                let args = arguments(call, e, false)?;
-                return self.read(&base, e, args, true, call, false).await.map(Some);
+                return self.instances(call).await.map(Some);
             }
+            let mut args = call.input.clone();
+            let mut base = space(&self.target)?;
             if verb != "instantiate" {
                 let field = if verb == "name" { "entity" } else { "instance" };
                 let address = instance(call, field)?;
-                if address.authority() != base.authority() || address.space() != base.space() {
-                    return Err(client::usage("Instance outside the target space").into());
-                }
+                base = space(&address)?;
                 let Some(Entity::Row(row)) = address.entity() else {
                     return Err("Missing instance".into());
                 };

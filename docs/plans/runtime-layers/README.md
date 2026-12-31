@@ -145,7 +145,6 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
 | 3.11 | A cursor reaches whoever may read it | 3.1, 2.2 |  |  |
-| 8.12 | An agent finds what its person has | 8.2 |  |  |
 | 5.4a | Calls, on the server | [labs#10985](https://github.com/commonfabric/labs/pull/10985) |  |  |
 | 6.5 | The harness states services |  | specs#166 | Whoever runs a harness changes its configuration |
 | 10.5 | `sender` ends | 2.1, 2.2, 5.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |

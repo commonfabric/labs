@@ -312,7 +312,10 @@ pub(crate) fn guest(
     for mount in &profile.mounts {
         let source = Location::resolve(Path::new(&mount.source))?;
         if area.overlaps(&source) {
-            if mount.writable || mount.label.as_ref().unwrap_or(&Label::default()) != label {
+            if (area.id != directory.id && source.id != directory.id)
+                || mount.writable
+                || mount.label.as_ref().unwrap_or(&Label::default()) != label
+            {
                 return Err(fault(
                     "A skill mount must be read-only and carry its source label.",
                 ));

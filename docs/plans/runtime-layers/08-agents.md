@@ -386,27 +386,6 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
     with 50 recorded runs. _A person notices:_ nothing, unless a text tries to
     misuse their agent. +350. Depends on 7, 9 and change 2 of plan 7.
 
-12. **An agent finds what its person has.** `fabric_instances` lists only what
-    this agent made, and does not say that there is more
-    (`harness/fabric/src/views.rs`). It lists what the person sees in the spaces
-    of the delegation, and marks what the agent made. Naming, binding and
-    removing an instance of another space is refused as a wrong argument
-    (`events.rs`). The call goes to the space of the instance, and the
-    delegation and the role decide there. Today, only the conversation that
-    acquired a skill can read it, and one store holds content of one label
-    (`harness/skills/src/`). With this change the skill belongs to the person.
-    Every session that acts for the person reads it, and the text has the label
-    of its origin. Its digest is compared as today. The reasons of the tools say
-    what happened: the sandbox has one text about a path for a label, a terminal
-    and a limit, and `perform` in `harness/skills/src/lib.rs` answers
-    `authority` to a missing argument and to a canceled call. They become
-    `invalid` and `interrupted`, which `acquire_skill` already uses for a
-    canceled call. _Tests,_ `fabric/tests/` and `skills/tests/`: an agent finds
-    a list that Ana made and renames it; one in a space outside the delegation
-    is not listed; a second conversation reads the skill; a skill from a private
-    address keeps that limit. _A person notices:_ "Add it to my shopping list"
-    works, although the agent did not make the list. +350 −200. Depends on 2.
-
 **Later.**
 
 - _Words that the server can check._ The program in which a person types to a
@@ -450,8 +429,8 @@ An agent with a page costs what a browser tab costs: measure server memory with
 - AGENT-30, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19: only for a call that
   leaves and changes something. AGENT-29: an event states the label of each
   argument (plan 3, change 1), so the Fabric provider attaches one. AGENT-39:
-  the network of a child follows from `may_leave`. TOOL-20 and TOOL-48 to 50: change 12. The limits of an event's arguments
-  belong to plan 3.
+  the network of a child follows from `may_leave`. The limits of an event's
+  arguments belong to plan 3.
 - CFC, pull request F of plan 15: "An agent's statement is evidence that its
   principal asked for an act. It is of its own kind, weaker than a press and
   than a bound command. It names the act, the released arguments and the reason.

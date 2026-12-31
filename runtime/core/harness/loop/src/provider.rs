@@ -184,6 +184,10 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// Binds personal resources to the one issuer authenticated by the
+    /// session's open providers. No issuer means no personal catalog.
+    fn bind_person(&self, _issuer: &str) {}
+
     /// Inputs the host sent to a stateful origin. The loop includes them
     /// in the ingest stamp independently of anything the origin states.
     fn retained_inputs(&self) -> Option<harness_records::Label> {

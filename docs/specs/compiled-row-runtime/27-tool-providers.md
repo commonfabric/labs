@@ -258,14 +258,17 @@ engine's protocol, and a _server outcome_ is the outcome of
   [module 26](26-agent-harness.md#what-this-asks-of-the-engine): a row in
   the person's home space, which the delegation has to cover.
 - **TOOL-20.** Tools that save a pattern's source, make an instance, name
-  one, list the instances the agent made, and remove one are offered when
+  one, bind an input, list visible instances and remove one are offered when
   the engine session's scope holds the role each needs
   ([LIFE-54, LIFE-59, LIFE-68, LIFE-69](13-lifecycle-and-migration.md)).
   The server compiles the source, and its diagnostics are the outcome of a
-  refused save. The provider compiles nothing (AGENT-4). The listing shows
-  the instances this agent made only once the server states the delegate
-  with each, which is a row of
-  [What this asks of the engine](26-agent-harness.md#what-this-asks-of-the-engine).
+  refused save. The provider compiles nothing (AGENT-4). The listing pages
+  through what the person sees in the spaces of the delegation. For a
+  delegation that covers every space, the provider uses the target, Home
+  and the spaces and profiles Home lists (SPACE-24). Each row marks whether
+  this agent made the instance, using the delegate the server reports.
+  Naming, binding and removal use the instance handle's space. The server
+  applies the delegation and the person's role there.
 
 ### The sandbox provider
 
@@ -352,10 +355,14 @@ tools. It is a mediator for what a process in the container read.
   `scripts/` that is not text. A package holds at most 256 files of at most
   256 KiB each and 16 MiB in total. Acquisition follows no redirect.
   Its outcome holds the skill's metadata and none of the skill's text.
+  The acquisition records the limits of the registry and of the conversation
+  that selected the skill.
 - **TOOL-49.** The harness records the identifier, commit, source address
-  and digests of an acquired skill for the session that acquired it. That
-  session, and a child it started whose profile reads the same store, list
-  and read the skill; no other session does. A read compares the file with
+  and digests of an acquired skill for the person whose delegation the
+  open providers authenticate. Sessions acting for that person with the
+  same store can list and read it within their ceilings. Without a single
+  authenticated issuer, a receipt belongs to its session and its children.
+  A read compares the file with
   its digest and refuses content that changed. The text carries the label of
   an external ingest from its address (TOOL-8), whatever the label of the
   provider's entry asserts. A skill with `disable-model-invocation: true`
@@ -368,8 +375,9 @@ tools. It is a mediator for what a process in the container read.
 - **TOOL-50.** Searching and acquiring are a provider entry of their own,
   labeled by origin and with a destination, and reading is another. A
   session that may no longer send anything to the registry can still read
-  what it acquired. A store holds content of one label, and a session whose
-  conversation is above that label adds nothing to it.
+  what the person acquired. Each receipt carries its own limits. A private
+  acquisition stays outside the public sandbox mount. Missing arguments
+  return `invalid` and cancellation returns `interrupted`.
 
 ### The knowledge provider
 
@@ -567,8 +575,9 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   before the skill is downloaded. After a private read, a search and an
   acquisition are refused, nothing reaches the registry, and the acquired
   skill is still read. Its content is changed on disk and the next read is
-  refused. A child reads what its parent acquired and another session does
-  not.
+  refused. A second session for the person can read the skill. The text
+  keeps the private registry's label and stays out of another person's
+  catalog and off the public mount.
 - **T-TOOL-13. A handle to an endpoint.** An address can reach a service
   across spaces and without a space. A handle of the wrong type is refused
   before the endpoint receives the request.
@@ -650,7 +659,7 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
 - **An acquired skill on several machines.** TOOL-32 keeps it in one
   harness's home. A skill a person wants on every machine would need a
   pattern to hold it.
-- **One mount for all acquired skills.** The sandbox mounts a whole store,
+- **One mount for public skills.** The sandbox mounts public content,
   so a command can list and read what other sessions of the same store
   acquired. The files are public, and which ones are there is not. A mount
   for each session would need the sandbox provider to take mounts from

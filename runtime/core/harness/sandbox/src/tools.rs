@@ -96,7 +96,7 @@ impl Request {
         input: &Value,
         context: &harness_records::CallContext,
         mounts: &Mounts,
-    ) -> Option<Self> {
+    ) -> Result<Self, Refusal> {
         let terminal = input
             .get("terminal")
             .and_then(Value::as_str)
@@ -104,9 +104,12 @@ impl Request {
         let mut label = context.conversation.clone();
         let mut stdin = Vec::new();
         let args = if tool == "bash" {
-            let command = input["command"].as_str()?;
-            if command.contains('\0') || terminal.as_ref().is_some_and(|s| !valid_terminal(s)) {
-                return None;
+            let command = input["command"].as_str().ok_or(Refusal::Command)?;
+            if command.contains('\0') {
+                return Err(Refusal::Command);
+            }
+            if terminal.as_ref().is_some_and(|s| !valid_terminal(s)) {
+                return Err(Refusal::TerminalName);
             }
             for mount in &mounts.entries {
                 if let Some(extra) = &mount.label {
@@ -128,11 +131,13 @@ impl Request {
             }
         } else {
             let change = matches!(tool, "write_file" | "edit_file");
-            let (mount, path) = mounts.file(input["path"].as_str()?, change)?;
+            let (mount, path) = mounts
+                .file(input["path"].as_str().ok_or(Refusal::Path)?, change)
+                .ok_or(Refusal::Path)?;
             if let Some(extra) = &mount.label {
                 label = join_labels(&label.0, &extra.0).into();
             }
-            stdin = serde_json::to_vec(input).ok()?;
+            stdin = serde_json::to_vec(input).map_err(|_| Refusal::Command)?;
             vec![
                 "/usr/bin/python3".into(),
                 "-I".into(),
@@ -141,10 +146,10 @@ impl Request {
                 include_str!("file.py").into(),
                 tool.to_string(),
                 mount.target.clone(),
-                path.to_str()?.to_owned(),
+                path.to_str().ok_or(Refusal::Path)?.to_owned(),
             ]
         };
-        Some(Self {
+        Ok(Self {
             args,
             stdin,
             terminal,
@@ -167,10 +172,56 @@ pub(super) struct Output {
     pub label: Option<Label>,
 }
 
-pub(super) fn refused(reason: &str) -> ToolOutcome {
-    let mut outcome = ToolOutcome::of(Disposition::Refused {
-        class: Class::invalid(),
-    });
+#[derive(Debug)]
+pub(super) enum Refusal {
+    Path,
+    Command,
+    TerminalName,
+    Terminal,
+    Limit,
+    Label,
+    Attestation,
+}
+
+impl Refusal {
+    pub fn outcome(self) -> ToolOutcome {
+        let (class, reason) = match self {
+            Self::Path => (
+                Class::invalid(),
+                "The path is unavailable for this operation on the mounted files.",
+            ),
+            Self::Command => (Class::invalid(), "The sandbox command is invalid."),
+            Self::TerminalName => (
+                Class::invalid(),
+                "Use a terminal name of up to 32 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit.",
+            ),
+            Self::Terminal => (
+                Class::unsupported(),
+                "This sandbox profile does not support named terminals.",
+            ),
+            Self::Limit => (
+                Class::new("limit").unwrap(),
+                "The sandbox already has eight open terminals.",
+            ),
+            Self::Label => (
+                Class::label(),
+                "The input label exceeds the session or network limit.",
+            ),
+            Self::Attestation => (
+                Class::evidence(),
+                "The terminal did not attest to public reads.",
+            ),
+        };
+        refusal(class, reason)
+    }
+}
+
+fn refused(reason: &str) -> ToolOutcome {
+    refusal(Class::invalid(), reason)
+}
+
+fn refusal(class: Class, reason: &str) -> ToolOutcome {
+    let mut outcome = ToolOutcome::of(Disposition::Refused { class });
     outcome.label = Some(Label::default());
     outcome.view = Some(ModelView {
         text: vec![Span::Text(reason.into())],

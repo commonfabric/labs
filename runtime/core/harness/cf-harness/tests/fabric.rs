@@ -5,6 +5,8 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/registry.rs"]
+mod registry;
 mod support;
 
 use std::{
@@ -587,7 +589,7 @@ mod peer;
 
 #[test]
 #[ignore = "requires a separately built cf executable"]
-fn t_tool_20_instances_are_limited_to_the_agent_and_reused_by_handle() {
+fn t_tool_20_instances_include_the_persons_and_mark_the_agents() {
     let b = Bakery::start();
     let owner = b.home.split('/').next_back().unwrap();
     // The session's write floor must fit the destination of the order.
@@ -661,9 +663,151 @@ export const NamedBakery = pattern((state: PatternState<State>) => ({heading:sta
     );
     let requests = world.gateway.recorded();
     let listed = String::from_utf8_lossy(&requests[3].body);
-    assert_eq!(listed.matches("created_at").count(), 1, "{listed}");
+    assert!(listed.matches("created_at").count() >= 2, "{listed}");
+    let rows = events
+        .iter()
+        .find_map(|e| e.pointer("/body/record/outcome/view/fields/rows"))
+        .unwrap()
+        .as_array()
+        .unwrap();
+    for made in [true, false] {
+        assert!(
+            rows.iter().any(|r| r["fields"]["made_by_agent"] == made),
+            "{rows:?}"
+        );
+    }
     assert!(!listed.contains("cfrow1:"));
     assert!(String::from_utf8_lossy(&requests[6].body).contains("Sourdough shop"));
+}
+
+#[test]
+#[ignore = "requires a separately built cf executable"]
+fn t_tool_20_ana_finds_and_renames_her_list_only_in_a_delegated_space() {
+    let b = Bakery::start();
+    fs::write(
+        b.dir.path().join("list.tsx"),
+        r#"import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface State {items: Default<{title:string}[], []>}
+export const List = pattern((state: PatternState<State>) => ({items:state.items}));"#,
+    )
+    .unwrap();
+    let list = || {
+        let created = b.owner(&["create"]);
+        let space = created["address"].as_str().unwrap();
+        let saved = b.owner(&["save", space, "list.tsx", "--first"]);
+        b.owner(&["instantiate", space, saved["lineage"].as_str().unwrap()]);
+        space.to_owned()
+    };
+    let family = list();
+    // Leave another space with an instance outside the grant.
+    let _outside = list();
+    let id = |address: &str| address.rsplit('/').next().unwrap().to_owned();
+    b.owner(&[
+        "delegation",
+        "issue",
+        &b.home,
+        &b.agent,
+        "--acts-for",
+        "--grant-scope",
+        &json!({"spaces":[b.person(), id(&family)]}).to_string(),
+        "--out",
+        "family",
+    ]);
+    let mut profile = b.profile(&["fabric_instances", "fabric_name"]);
+    profile["providers"][0]["source"]["built_in"]["settings"]["delegation"] =
+        json!([b.dir.path().join("family")]);
+    let mut next = calls("fabric_instances", json!({"more":"{{capture.next}}"}));
+    next["capture"] = json!([{"name":"next","output_of":0,"pointer":"/more"}]);
+    let mut rename = calls(
+        "fabric_name",
+        json!({"entity":"{{capture.list}}","name":"shopping"}),
+    );
+    rename["capture"] = json!([{"name":"list","output_of":1,"pointer":"/rows/0/instance"}]);
+    let world = World::new(
+        vec![
+            calls("fabric_instances", json!({})),
+            next,
+            rename,
+            says("Done."),
+        ],
+        profile,
+    );
+    let mut serving = world.serve();
+    let c = &mut serving.client;
+    let session = c.open(None).unwrap().session;
+    c.order(&session, "Find my list in Family and call it shopping.")
+        .unwrap();
+    let events = c.after_runs(&session, 1);
+    assert_eq!(states(&events), ["ok", "ok", "ok"], "{events:#?}");
+    let pages: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.pointer("/body/record/outcome/view/fields"))
+        .collect();
+    assert_eq!(pages[0]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(pages[0]["rows"][0]["fields"]["lineage"], b.lineage);
+    assert_eq!(pages[1]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(pages[1]["rows"][0]["fields"]["made_by_agent"], false);
+    assert!(pages[1].get("more").is_none());
+    assert!(
+        b.owner(&["names", &family])
+            .to_string()
+            .contains("shopping")
+    );
+    assert!(
+        !b.owner(&["names", &b.home])
+            .to_string()
+            .contains("shopping")
+    );
+}
+
+#[test]
+#[ignore = "requires a separately built cf executable"]
+fn t_tool_12_two_conversations_acting_for_one_person_share_a_skill() {
+    let b = Bakery::start();
+    let registry = registry::Registry::start();
+    // Authenticate the delegation without showing a private tool
+    // description before the request to a public endpoint.
+    let mut profile = b.profile(&[]);
+    let source = registry.entry();
+    profile["providers"]
+        .as_array_mut()
+        .unwrap()
+        .extend([source, registry::reader()]);
+    let world = World::new(
+        vec![
+            calls("acquire_skill", json!({"id":registry::ID})),
+            says("Acquired."),
+            calls(
+                "read_skill_resource",
+                json!({"skill":registry::ID,"path":"SKILL.md"}),
+            ),
+            says("Read."),
+        ],
+        profile,
+    );
+    let mut serving = world.serve();
+    let c = &mut serving.client;
+    let first = c.open(None).unwrap().session;
+    c.order(&first, "Acquire the bread skill.").unwrap();
+    let events = c.after_runs(&first, 1);
+    assert_eq!(states(&events), ["ok"], "{events:#?}");
+    let requests = registry.asked();
+
+    let second = c.open(None).unwrap().session;
+    assert_ne!(first, second);
+    c.order(&second, "Read the bread skill.").unwrap();
+    let events = c.after_runs(&second, 1);
+    assert_eq!(states(&events), ["ok"], "{events:#?}");
+    let outcome = events
+        .iter()
+        .find_map(|e| e.pointer("/body/record/outcome"))
+        .unwrap();
+    assert!(
+        outcome["view"]["text"]
+            .to_string()
+            .contains("order_supplies")
+    );
+    assert_eq!(registry.asked(), requests);
 }
 
 // AGENT-36, T-TOOL-20. The server turns text at an instance input into an

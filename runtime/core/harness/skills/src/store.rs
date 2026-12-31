@@ -1,7 +1,6 @@
-//! Skills that sessions acquired from a registry. Content is kept once, by
-//! the digest of its files, and each acquisition is a record of the session
-//! that made it. A named store holds content of one confidentiality, since
-//! a sandbox mounts all of its content at once.
+//! Skills acquired from a registry. Each session keeps its acquisition
+//! receipts for replay and retention. The person's sessions share the
+//! catalog. Only public content goes on the public sandbox mount.
 
 use crate::{
     fault,
@@ -45,6 +44,12 @@ pub(crate) struct Record {
     pub source: String,
     pub acquired_ms: u64,
     pub origin: StatedOrigin,
+    #[serde(default)]
+    pub person: Option<String>,
+    /// The registry's limits and the limits on the choice to acquire.
+    /// Receipts without this field use the label of the original mount.
+    #[serde(default)]
+    pub label: Option<Label>,
 }
 
 /// A session's view of a file of an acquired skill.
@@ -57,6 +62,7 @@ pub(crate) enum Resource {
 #[derive(Clone, Debug)]
 pub(crate) struct Store {
     pub root: PathBuf,
+    pub mount_label: Label,
     /// Separates the sessions of one work root from those of another that
     /// uses the same home, whose identifiers this harness cannot look up.
     work: String,
@@ -118,7 +124,7 @@ fn publish(stage: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
 
 impl Store {
     /// Creates the store's directories, so that a sandbox can mount its
-    /// content before the first acquisition, and fixes its confidentiality.
+    /// public content before the first acquisition.
     pub fn new(home: &Path, work: &Path, name: &str, label: &Label) -> Result<Self, Fault> {
         if !valid_name(name) {
             return Err(fault(
@@ -128,7 +134,8 @@ impl Store {
         if !label.0.integrity.is_empty() {
             return Err(fault("Acquired skills cannot assert integrity."));
         }
-        let store = Self {
+        let mut store = Self {
+            mount_label: Label::default(),
             root: home.join(STORES).join(name),
             work: work_key(work),
         };
@@ -139,22 +146,84 @@ impl Store {
         let kept = match read(&store.root, "label.json") {
             Ok(bytes) => serde_json::from_slice::<Label>(&bytes).map_err(unavailable)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                publish(&store.root, &path, &serde_json::to_vec(label).unwrap())
-                    .map_err(unavailable)?;
-                label.clone()
+                if !names(&store.content()).map_err(unavailable)?.is_empty()
+                    || !names(&store.root.join("sessions"))
+                        .map_err(unavailable)?
+                        .is_empty()
+                {
+                    return Err(fault("The label of the acquired skills mount is missing."));
+                }
+                publish(
+                    &store.root,
+                    &path,
+                    &serde_json::to_vec(&store.mount_label).unwrap(),
+                )
+                .map_err(unavailable)?;
+                store.mount_label.clone()
             }
             Err(error) => return Err(unavailable(error)),
         };
-        if kept != *label {
-            return Err(fault(
-                "This store of acquired skills holds content with another label. Use another name.",
-            ));
-        }
+        store.mount_label = kept;
         Ok(store)
+    }
+
+    /// Content with a private origin stays outside the sandbox mount.
+    pub fn directory(&self, record: &Record) -> PathBuf {
+        let area = if record
+            .label
+            .as_ref()
+            .is_some_and(|l| !l.is_public() || !self.mount_label.is_public())
+        {
+            self.root.join("unmounted")
+        } else {
+            self.content()
+        };
+        area.join(record.digest.as_str())
+    }
+
+    pub fn guest<'a>(&self, record: &Record, guest: Option<&'a str>) -> Option<&'a str> {
+        guest.filter(|_| self.directory(record).starts_with(self.content()))
     }
 
     pub fn content(&self) -> PathBuf {
         self.root.join("content")
+    }
+
+    /// The records that the session or its parent can account for, plus
+    /// those of other sessions with the same authenticated issuer.
+    pub fn catalog(
+        &self,
+        sessions: &[SessionId],
+        person: Option<&str>,
+    ) -> io::Result<(Vec<Record>, bool)> {
+        let mut records = Vec::new();
+        let mut unreadable = false;
+        let mut ids = sessions.to_vec();
+        if person.is_some() {
+            for name in names(&self.sessions())? {
+                let id = SessionId(name);
+                if !sessions.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        for id in ids {
+            let own = sessions.contains(&id);
+            let (entries, missing) = self.records(&id)?;
+            unreadable |= own && missing > 0;
+            records.extend(entries.into_iter().filter(|r| match r.person.as_deref() {
+                Some(owner) => Some(owner) == person,
+                None => own,
+            }));
+        }
+        records.sort_by(|a, b| {
+            (a.acquired_ms, &a.id, a.digest.as_str()).cmp(&(
+                b.acquired_ms,
+                &b.id,
+                b.digest.as_str(),
+            ))
+        });
+        Ok((records, unreadable))
     }
 
     fn sessions(&self) -> PathBuf {
@@ -209,7 +278,7 @@ impl Store {
     pub fn intact(&self, record: &Record) -> bool {
         let mut files = BTreeMap::new();
         Budget::default()
-            .scan(&self.content().join(record.digest.as_str()), "", &mut files)
+            .scan(&self.directory(record), "", &mut files)
             .is_ok()
             && files == record.files
     }
@@ -218,7 +287,7 @@ impl Store {
         let Some(expected) = record.files.get(path) else {
             return Resource::Missing;
         };
-        match read(&self.content().join(record.digest.as_str()), path) {
+        match read(&self.directory(record), path) {
             Ok(bytes) if Digest::of(&bytes) == *expected => Resource::Bytes(bytes),
             _ => Resource::Changed,
         }
@@ -240,7 +309,9 @@ impl Store {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let _lock = self.lock()?;
-        let target = self.content().join(record.digest.as_str());
+        let target = self.directory(record);
+        fs::create_dir_all(target.parent().unwrap())?;
+        directory(target.parent().unwrap())?;
         if !self.intact(record) {
             let stage = tempfile::Builder::new()
                 .prefix(STAGE)
@@ -282,13 +353,16 @@ impl Store {
             for session in names(&sessions)? {
                 for name in names(&sessions.join(&session))? {
                     let record = Self::read_record(&sessions, &session, &name)?;
-                    named.insert(record.digest.as_str().to_owned());
+                    named.insert(self.directory(&record));
                 }
             }
         }
-        for digest in names(&self.content())? {
-            if !named.contains(&digest) {
-                fs::remove_dir_all(self.content().join(digest))?;
+        for area in [self.content(), self.root.join("unmounted")] {
+            for digest in names(&area)? {
+                let path = area.join(digest);
+                if !named.contains(&path) {
+                    fs::remove_dir_all(path)?;
+                }
             }
         }
         let root = directory(&self.root)?;
@@ -316,11 +390,17 @@ pub fn sweep(
     let stores = home.join(STORES);
     let mut result = Ok(());
     for name in names(&stores)? {
-        let store = Store {
-            root: stores.join(name),
-            work: work_key(work),
+        let root = stores.join(name);
+        let sweep_one = || {
+            let mount_label = serde_json::from_slice(&read(&root, "label.json")?)?;
+            let store = Store {
+                mount_label,
+                root,
+                work: work_key(work),
+            };
+            store.sweep(&held)
         };
-        result = result.and(store.sweep(&held));
+        result = result.and(sweep_one());
     }
     result
 }

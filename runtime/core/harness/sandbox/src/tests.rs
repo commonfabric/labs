@@ -217,10 +217,39 @@ async fn a_sandbox_never_receives_an_input_above_the_run_bound() {
         })
         .await
         .unwrap();
+    assert_eq!(result, tools::Refusal::Label.outcome());
+}
+
+#[test]
+fn sandbox_refusals_identify_the_failed_check() {
+    use harness_records::EnforcementMode::{EnforceStrict, Observe};
+    use tools::Refusal;
+    let terminal = driver::terminal_refusal(EnforceStrict, false, 0, false).unwrap();
+    let limit = driver::terminal_refusal(Observe, false, 8, false).unwrap();
+    assert!(driver::terminal_refusal(Observe, false, 8, true).is_none());
+    assert!(driver::terminal_refusal(Observe, false, 7, false).is_none());
     assert!(matches!(
-        result.disposition,
-        harness_records::Disposition::Refused { .. }
+        driver::terminal_refusal(Observe, true, 0, false),
+        Some(Refusal::Terminal)
     ));
+    for (reason, class, detail) in [
+        (Refusal::Path, "invalid", "path"),
+        (Refusal::Command, "invalid", "command"),
+        (Refusal::TerminalName, "invalid", "terminal name"),
+        (terminal, "unsupported", "named terminals"),
+        (limit, "limit", "eight"),
+        (Refusal::Label, "label", "input label"),
+        (Refusal::Attestation, "evidence", "attest"),
+    ] {
+        let value = serde_json::to_value(reason.outcome()).unwrap();
+        assert_eq!(value["disposition"]["class"], class);
+        assert!(
+            value["view"]["text"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(detail)
+        );
+    }
 }
 
 #[test]

@@ -804,6 +804,22 @@ impl Harness {
             }
             return Err(refused);
         }
+        let mut issuers = providers
+            .iter()
+            .filter_map(|p| p.provider.delegation_issuer())
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        if issuers.is_empty()
+            && let Some(parent) = parent
+            && let Ok(inherited) = self.delegation_issuers(&parent.session)
+        {
+            issuers.extend(inherited);
+        }
+        if issuers.len() == 1 {
+            for opened in &providers {
+                opened.provider.bind_person(issuers.first().unwrap());
+            }
+        }
         Ok(Assembled {
             gateway,
             support,

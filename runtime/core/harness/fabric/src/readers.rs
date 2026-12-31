@@ -238,11 +238,11 @@ impl Engine {
         Ok(own)
     }
 
-    /// Prepares a call of a verb of the target's space, about `instance` if
-    /// there is one. Such a verb needs a bound that names the person, so the
+    /// Prepares a call in the instance's space, or the configured target's
+    /// space for a save or creation. Such a verb needs a bound that names the person, so the
     /// session bounded by the ceiling sends it (IDENT-17).
     pub(super) async fn aim_at_space(&mut self, instance: Option<Address>) -> Result<()> {
-        let base = self.target.clone();
+        let base = instance.clone().unwrap_or_else(|| self.target.clone());
         self.govern_call(instance.as_ref(), &base).await?;
         Ok(())
     }
