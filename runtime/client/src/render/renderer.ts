@@ -1353,14 +1353,19 @@ export class Renderer {
 
     for (const { path, output, attributes } of blueprint.displays) {
       const element = atPath(fragment, path) as DomElement;
+      const boundary = attributes.get("data-pending-scope");
+      const perItem = boundary?.kind === "Constant" &&
+        constants.get(boundary.value) === "item";
       cleanups.push(this.#pendingDisplays.bind(
         element,
         () => {
           let scope = mounted;
           while (scope.owner && scope.slot?.kind !== "slot") {
+            if (perItem && scope.list) return scope;
             scope = scope.owner;
           }
-          return scope;
+          // A scoped control without its list item cannot match an output.
+          return boundary ? element : scope;
         },
         output,
         (name) => {

@@ -944,7 +944,10 @@ An ordinary template can supply [pending display
 values](../../common/patterns/compiled.md#show-a-pending-action) for a
 submission that needs the server. The host selects only the strings already
 supplied by the template and its checked holes. The scope is the mounted
-pattern, excluding nested pattern slots. A preview can replace ordinary text
+pattern, excluding nested pattern slots. A literal `data-pending-scope="item"`
+on a control and output narrows the match to the same innermost list item.
+A scope that is computed, unknown or lacks its item matches nothing.
+A preview can replace ordinary text
 and the declared pressed states. It cannot affect a trusted surface, event
 arguments, editor contents, or the state used to run a subsequent handler.
 After any required confirmation the host may show the preview as soon as it

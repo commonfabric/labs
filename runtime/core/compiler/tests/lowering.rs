@@ -3726,6 +3726,27 @@ fn svg_follows_data() {
 }
 
 #[test]
+fn only_pending_controls_and_outputs_take_a_display_scope() {
+    let view = |content: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type PatternState}} from '@commonfabric/pattern-language';
+        export const App=pattern((s:PatternState<{{n:number}}>)=>({{[UI]:<div>{content}</div>}}));"#,
+        ))
+    };
+    for tag in ["button", "cf-textarea", "span"] {
+        accepted(&view(&format!(r#"<{tag} data-pending-scope="item"/>"#)));
+    }
+    let error = refused(&view(r#"<div data-pending-scope="item"/>"#), "Type error");
+    assert!(
+        error
+            .message
+            .contains("invalid attribute data-pending-scope")
+    );
+    let error = refused(&view("<span data-pending-scope={s.n}/>"), "Type error");
+    assert!(error.message.contains("is not assignable"));
+}
+
+#[test]
 fn native_elements_take_language_and_accessibility_attributes() {
     let view = |content: &str| {
         request(&format!(
