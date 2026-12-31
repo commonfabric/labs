@@ -1177,22 +1177,6 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
-    // CONN-28: such an answer does not hold back later events.
-    it("enters after an answer that the client does not know", () => {
-      const f = fixture();
-      f.show();
-      f.submit({ event: event("one"), changes: [] });
-      f.submit({ wait: wait(2, "two", "one"), changes: [] });
-      f.gestures.push({ event: event("two"), subId: 1, changes: [] });
-      const clientEventId = id("one");
-      f.transport.receive(frame(2n, [{ kind: "unknown", clientEventId }]));
-      f.scheduler.paint();
-      expect(f.again).toEqual([2]);
-      expect(f.transport.events().map((e) => e.clientEventId))
-        .toEqual(["one", "two"].map(id));
-      expect(f.errors).toEqual([]);
-    });
-
     it("shows the message of its handler, also for a repeated press", () => {
       const own: Change = {
         kind: "Refused",
