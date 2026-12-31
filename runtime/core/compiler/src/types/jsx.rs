@@ -554,6 +554,12 @@ impl<'a> Checker<'a, '_> {
             ] {
                 props.insert(n.into(), Field::new(T::String.optional()));
             }
+            if matches!(tag, "button" | "cf-textarea" | "span") {
+                props.insert(
+                    "data-pending-scope".into(),
+                    Field::new(T::String.optional()),
+                );
+            }
             if matches!(tag, "button" | "cf-textarea") {
                 for key in ["data-pending-group", "data-pending-text"] {
                     props.insert(key.into(), Field::new(T::String.optional()));
