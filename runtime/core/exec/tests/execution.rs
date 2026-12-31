@@ -7158,6 +7158,9 @@ mod derived_requests;
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
 
+#[path = "execution/handler_inputs.rs"]
+mod handler_inputs;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/failed_statements.rs"]
 mod failed_statements;
