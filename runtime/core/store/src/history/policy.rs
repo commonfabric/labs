@@ -95,10 +95,19 @@ fn resolve(
             });
         }
         if current || input {
-            let mut carried = data.ok_or_else(unavailable)?.confidentiality().iter();
-            let Some(clause) = carried.find(|clause| carries(clause, &alternatives, input)) else {
+            let mut carried = data
+                .ok_or_else(unavailable)?
+                .confidentiality()
+                .iter()
+                .filter(|clause| carries(clause, &alternatives, input));
+            let Some(clause) = carried.next() else {
                 continue;
             };
+            // A stored clause has no input ID. Two sets of people can
+            // both fit the same role, so neither identifies its readers.
+            if input && carried.next().is_some() {
+                return Err(unavailable());
+            }
             alternatives.clone_from(clause);
         }
         result.label.confidentiality.push(alternatives);

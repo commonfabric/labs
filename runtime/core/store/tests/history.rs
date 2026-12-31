@@ -709,7 +709,7 @@ fn a_value_for_the_current_person_keeps_the_label_that_it_has() {
     ));
 }
 
-fn for_readers() -> ExecutablePlan {
+fn for_readers(editor: Option<&str>) -> ExecutablePlan {
     let mut version = plan();
     let input_id = plan::InputId(1);
     version.types.push(TypeDef::Principal);
@@ -733,8 +733,14 @@ fn for_readers() -> ExecutablePlan {
         guards: Default::default(),
         evidence: Default::default(),
     };
-    let mut private = declaration(&["editor"], None);
-    let mut clause = private.confidentiality.clauses.pop_first().unwrap();
+    let mut private = declaration(editor.as_slice(), None);
+    let mut clause = private
+        .confidentiality
+        .clauses
+        .pop_first()
+        .unwrap_or_else(|| plan::PolicyClause {
+            alternatives: Default::default(),
+        });
     clause.alternatives.insert(readers);
     private.confidentiality.clauses.insert(clause);
     version.policies.insert(P.1, private);
@@ -746,7 +752,7 @@ fn for_readers() -> ExecutablePlan {
 fn an_undo_keeps_the_recorded_people_of_an_input() {
     use commonfabric_core_kernel::{Clearance, make_principal};
 
-    let version = for_readers();
+    let version = for_readers(Some("editor"));
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("space")).unwrap();
     store.install_plan(&version).unwrap();
@@ -795,9 +801,28 @@ fn an_undo_keeps_the_recorded_people_of_an_input() {
 /// earlier value can carry a different restriction with the same shape.
 #[test]
 fn an_undo_cannot_infer_an_input_of_a_ceiling_from_the_value() {
-    let mut version = for_readers();
+    let mut version = for_readers(Some("editor"));
     let relation = version.relations.get_mut(&R.relation).unwrap();
     relation.fields.get_mut(&FieldId(1)).unwrap().floor = None;
+    unavailable_readers(
+        version,
+        vec![vec![Atom::User("editor".into()), Atom::User("anna".into())]],
+    );
+}
+
+/// Either clause could have come from the input. Their order is immaterial.
+#[test]
+fn an_undo_cannot_pick_the_first_of_two_possible_sets_of_readers() {
+    unavailable_readers(
+        for_readers(None),
+        vec![
+            vec![Atom::User("anna".into())],
+            vec![Atom::User("ben".into()), Atom::User("charlie".into())],
+        ],
+    );
+}
+
+fn unavailable_readers(version: ExecutablePlan, confidentiality: Vec<Vec<Atom>>) {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("space")).unwrap();
     store.install_plan(&version).unwrap();
@@ -809,7 +834,7 @@ fn an_undo_cannot_infer_an_input_of_a_ceiling_from_the_value() {
         .unwrap()
         .write(&mut store, |tx| {
             tx.intern_class(Label {
-                confidentiality: vec![vec![Atom::User("editor".into()), Atom::User("anna".into())]],
+                confidentiality,
                 integrity: vec![],
             })
         })
