@@ -8656,6 +8656,8 @@ export const Requests = pattern((s: PatternState<State>) => {{
         )
     };
     let done = || Value::text(&"done".into());
+    // For a person who may not know that the request was sent (LANG-136).
+    let waits = || Value::text(&"waits".into());
     for (n, first, second, write) in [
         (10, secret, public, true),
         (11, public, secret, true),
@@ -8699,11 +8701,11 @@ export const Requests = pattern((s: PatternState<State>) => {{
                 _ => second.1.to_owned(),
             };
             let mut reader = server.connect(3).await;
-            // The old row keeps its readers, also after the rename. The view then
-            // reads the current request's input too, which can be private. A later
-            // input sends nothing, so the answer does not depend on it (LANG-136).
+            // The row keeps its readers, also after a rename. A person who may
+            // not know of it sees the request as pending. Whether they may read
+            // the request's input makes no difference (LANG-136).
             if first == secret {
-                assert_hidden(&mut reader, app, state).await;
+                assert_value(&rows(&mut reader, app, state, None).await, waits());
             } else {
                 assert_value(&rows(&mut reader, app, state, None).await, done());
             }
@@ -8734,11 +8736,8 @@ export const Requests = pattern((s: PatternState<State>) => {{
         }
         // The new run has a row of its own, with the label of its own input.
         let mut reader = server.connect(3).await;
-        if second == secret {
-            assert_hidden(&mut reader, app, state).await;
-        } else {
-            assert_value(&rows(&mut reader, app, state, None).await, done());
-        }
+        let seen = if second == secret { waits() } else { done() };
+        assert_value(&rows(&mut reader, app, state, None).await, seen);
         server.stop().await;
     }
 }

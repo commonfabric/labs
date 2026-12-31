@@ -795,7 +795,6 @@ impl Runner<'_> {
         world
             .scoped_fields
             .extend(plan.interface.field_scopes.keys().cloned());
-        world.issue_instance = Some(Id::from_bytes(instance.id));
         // Nothing in a test offers a value to a wish.
         world.wishes.reset(space);
         world.wishes.no_root(space);
@@ -2969,7 +2968,7 @@ export const check = test("read a code", t => {
     // A viewer who may not read the code is told the same in both cases
     // (VIEW-83).
     let refused = [3, 4].map(|step| runner.step(&test.steps[step].action).unwrap_err());
-    assert_eq!(refused, ["Refused"; 2]);
+    assert_eq!(refused, ["a value is unavailable (refused)"; 2]);
     for step in [5, 6] {
         runner.step(&test.steps[step].action).unwrap();
     }
@@ -3828,7 +3827,10 @@ export const check = test("read stored check-ins", t => {
     for step in allowed {
         runner.step(&step.action).unwrap();
     }
-    assert_eq!(runner.step(&private_read.action).unwrap_err(), "Refused");
+    assert_eq!(
+        runner.step(&private_read.action).unwrap_err(),
+        "a value is unavailable (refused)"
+    );
 }
 
 #[cfg(test)]

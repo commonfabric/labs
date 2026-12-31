@@ -3423,6 +3423,10 @@ impl Shared {
                 _ => None,
             })
             .collect();
+        // Sample before opening the snapshot that resolves these handles.
+        let version = (candidates.len() > 1)
+            .then(|| super::application::Lease::version(live.core.store()))
+            .flatten();
         let external = if candidates.is_empty() {
             BTreeMap::new()
         } else {
@@ -3436,14 +3440,18 @@ impl Shared {
                 leases.remove(&target);
                 continue;
             }
-            let source = match &target {
-                Target::Wish { space, .. } => Some(*space),
-                Target::Handle(handle) => external
-                    .get(&commonfabric_core_ir::identity::Id::from_bytes(*handle))
-                    .map(|a| a.space),
+            let (space, address) = match &target {
+                Target::Wish { space, .. } => (*space, None),
+                Target::Handle(handle) => {
+                    let key = commonfabric_core_ir::identity::Id::from_bytes(*handle);
+                    let Some(at) = external.get(&key) else {
+                        continue;
+                    };
+                    (at.space, version.map(|version| (at.instance, version)))
+                }
             };
-            if let Some(source) = source.filter(|source| *source != id) {
-                leases.insert(target, source);
+            if space != id {
+                leases.insert(target, super::application::Lease { space, address });
             }
         }
         let mut next = Watchers::new();
@@ -3481,7 +3489,7 @@ impl Shared {
                     .lease
                     .targets()
                     .iter()
-                    .filter_map(|t| leases.get(t))
+                    .filter_map(|t| leases.get(t).map(|lease| &lease.space))
                     .chain(&read.upstream)
                 {
                     if trigger {
