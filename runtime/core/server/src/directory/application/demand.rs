@@ -278,6 +278,9 @@ impl Subscription {
         peer: &Peer,
         parameters: &[u8],
     ) -> Option<Vec<Activation>> {
+        if self.window.plan.rules.is_empty() {
+            return None;
+        }
         Self::activation_for(
             live,
             self.instance(),
@@ -465,6 +468,7 @@ impl Activation {
             limit.as_ref(),
             true,
             reader.payer,
+            execution.event_labels,
         );
         notes.remote.borrow_mut().request = false;
         notes.blocked.replace(before.1);

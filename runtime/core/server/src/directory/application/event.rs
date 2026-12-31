@@ -520,6 +520,7 @@ impl Live {
             application,
             store,
             report,
+            None,
             Default::default(),
             DeliveryOrigin::Other,
         )
@@ -531,6 +532,7 @@ impl Live {
         application: &mut super::Worker,
         store: Store,
         report: &BatchReport,
+        labels: Option<Box<LabelStore>>,
         combine: std::collections::BTreeSet<SpaceId>,
         origin: DeliveryOrigin,
     ) -> HostResult<(Store, crate::directory::engine::BrowserFrames)> {
@@ -544,17 +546,23 @@ impl Live {
             directory.columns.removed(application.space_id, report);
         }
 
+        application.event_rows.get_mut().committed(report);
         application.changed = Some((
             report.durable.batch,
             report.changed.iter().map(|(_, id)| *id).collect(),
         ));
+        // The commit can add classes, consume a claim or change policies.
+        let labels = match labels {
+            Some(labels) if store.read(|s| Ok(labels.current_at(s)))? => *labels,
+            _ => LabelStore::open(&store)?,
+        };
         let Some(queue) = engine.take() else {
             application
                 .space
                 .get_mut()
                 .as_mut()
                 .ok_or("Missing space engine")?
-                .directory_committed(&store, report)?;
+                .directory_committed(&store, &labels, report)?;
             return Ok((store, BTreeMap::new()));
         };
         let delta = BatchReport {
@@ -567,6 +575,7 @@ impl Live {
             store,
             application.sequencing.state.take(),
             Some(delta),
+            labels,
             combine,
             origin,
         )?;
@@ -1053,10 +1062,12 @@ impl Live {
                     false,
                 );
                 let (store, resume) = self.core.pause_rows()?;
+                let labels = LabelStore::open(&store)?;
                 let (engine, store, state, deliveries) = engine.committed(
                     store,
                     self.application.sequencing.state.take(),
                     None,
+                    labels,
                     [peer.id].into(),
                     origin,
                 )?;
@@ -1121,10 +1132,11 @@ impl Live {
         if branch.is_some() {
             self = self.prepare_actor(actor, instance, &installed, settings)?;
         }
+        let mut labels = LabelStore::open(self.core.store())?;
+        let before = labels.next_class(0)?;
         let mut certificates = Vec::new();
         // Directory instances can receive an event before any subscription.
         if branch.is_none() {
-            let mut labels = LabelStore::open(self.core.store())?;
             for label in crate::exec_core::certification_labels(&installed.plan, actor)
                 .chain(crate::exec_core::principal_labels(actor))
                 .chain(super::Worker::delegate_labels(
@@ -1173,11 +1185,13 @@ impl Live {
         {
             let (mut store, resume) = self.core.pause_rows()?;
             if home && branch.is_none() {
-                self.application
-                    .homes
-                    .prepare_labels(actor, Some(&peer.verified), &mut store)?;
+                self.application.homes.prepare_labels_with(
+                    actor,
+                    Some(&peer.verified),
+                    &mut store,
+                    &mut labels,
+                )?;
             }
-            let mut labels = LabelStore::open(&store)?;
             if let Some(floor) = &bound {
                 certificates.push(floor.clone());
             }
@@ -1188,11 +1202,6 @@ impl Live {
                 certificates.push(authored(actor));
             }
             let mut ids = labels.intern_labels(&mut store, &certificates)?;
-            // The walk that found the part preceded admission. The first
-            // press by a writer can add the class of its arguments here.
-            if let Some(part) = &mut application {
-                part.projection.classes = LabelStore::open(&store)?;
-            }
             if submission.is_some() {
                 capture_class = ids.pop();
             }
@@ -1200,10 +1209,24 @@ impl Live {
                 argument_class = ids.pop().ok_or("Missing argument label")?;
             }
             self.core = resume(store)?;
-            if let Some(engine) = &mut self.engine {
-                engine.paused().replace_labels(labels);
-            }
         }
+        let supplied = ui.and_then(|ui| ui.supplied(&labels, actor));
+        let changed = labels.next_class(0)? != before;
+        // A part's walk can precede registration of the argument classes.
+        if changed && let Some(part) = &mut application {
+            part.projection.classes = self
+                .reader
+                .borrow_mut()
+                .read(|s| Ok(LabelStore::load(s)))??;
+        }
+        // Even an early refusal can return the writer to the queue.
+        let retained = if changed && let Some(engine) = &mut self.engine {
+            engine.paused().replace_labels(labels);
+            None
+        } else {
+            Some(Box::new(labels))
+        };
+        let event_labels = super::EventLabels::new(retained);
         let edit = peer.verified.paired(message);
         // A pair needs consecutive IDs and shares one retry cache until
         // settlement, including when only one ID remains in the block.
@@ -1434,10 +1457,8 @@ impl Live {
                 }];
                 // A browser invocation retains its session captures for replay.
                 // The last argument in either form holds overlay candidate keys.
-                if let Some(ui) = ui {
-                    let Some(label) =
-                        capture_class.or_else(|| ui.supplied(self.core.store(), actor))
-                    else {
+                if ui.is_some() {
+                    let Some(label) = capture_class.or(supplied) else {
                         release(&mut self.application)?;
                         return Ok((self, Some(rejected(ReasonClass::Policy)), None));
                     };
@@ -1479,6 +1500,7 @@ impl Live {
                 let missing_evidence = !editor
                     && message.evidence.is_none()
                     && settings.requires_review(installed.hash, &installed.plan, handler);
+                execution.event_labels = branch.is_none().then_some(&event_labels);
                 let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
                 {
                     Err(ReasonClass::Evidence)
@@ -1910,6 +1932,7 @@ impl Live {
                             &mut self.application,
                             store,
                             &report,
+                            event_labels.take(),
                             combine,
                             origin,
                         )?;
@@ -2930,6 +2953,7 @@ impl Execution<'_> {
             // Only the selected read supplies the gesture evidence and the
             // label of a rule's refusal, even when we cannot compare the two.
             let reference = Self {
+                event_labels: None,
                 over_rate: Default::default(),
                 over_day: Default::default(),
                 // Rebuild the same application for the independent full read.
@@ -3498,8 +3522,17 @@ impl Execution<'_> {
                         .flat_map(super::cursor::Named::window_relations)
                         .collect();
                     live.projection_of(
-                        peer, instance, installed, share, named, &windows, None, None, false,
+                        peer,
+                        instance,
+                        installed,
+                        share,
+                        named,
+                        &windows,
+                        None,
+                        None,
+                        false,
                         self.began,
+                        self.event_labels,
                     )
                 }
                 None => {
@@ -4063,6 +4096,9 @@ impl Execution<'_> {
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let fetched = std::cell::RefCell::new(commonfabric_core_exec::World::default());
+        // A handler often seeks the row it then edits. Keep one complete
+        // storage row from this snapshot, before fitting the handler's plan.
+        let sought = std::cell::Cell::new(None);
         let recompute = full && super::cursor::check_loads();
         let seek = |range: &commonfabric_core_exec::runtime::KeyRange,
                     limit: usize,
@@ -4136,6 +4172,9 @@ impl Execution<'_> {
                         )
                     })
                     .map_err(|_| Refusal::InvalidInput)?;
+                if let [row] = rows.as_slice() {
+                    sought.set(Some(Box::new((key, row.clone()))));
+                }
                 for row in rows {
                     if row.owner != scope.owner
                         || row.partition != scope.partition
@@ -4469,6 +4508,7 @@ impl Execution<'_> {
                 .iter()
                 .map(|(k, p)| (k.clone(), p.clone())),
         );
+        let mut sought = sought.into_inner();
         world
             .rows
             .extend(fetched.rows.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -5619,6 +5659,10 @@ impl Execution<'_> {
                     None
                 } else if let Some(rows) = &mut branch_rows {
                     rows.remove(&(relation, id))
+                } else if let Some(found) =
+                    sought.take_if(|found| found.0 == relation && found.1.id == id)
+                {
+                    Some(found.1)
                 } else {
                     self.reader
                         .borrow_mut()
@@ -6144,6 +6188,9 @@ impl Execution<'_> {
             .lenders
             .retain(|(id, _)| called.iter().all(|(known, _)| known != id));
         effects.staged_labels = staged_labels.into_inner();
+        if let Some(slot) = self.event_labels {
+            slot.set(Some(Box::new(classes)));
+        }
         Ok((overlay, requests, effects))
     }
 }
@@ -6681,6 +6728,7 @@ impl Live {
                     &mut self.application,
                     store,
                     &report,
+                    None,
                     self.subscribers.keys().copied().collect(),
                     DeliveryOrigin::Other,
                 )?;
@@ -8057,6 +8105,7 @@ impl super::Worker {
             event.random_seed,
         );
         let execution = Execution {
+            event_labels: None,
             applied: None,
             render_slice: Default::default(),
             used: Default::default(),

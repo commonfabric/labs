@@ -8599,6 +8599,8 @@ export const Requests = pattern((s: PatternState<State>) => {{
         )
     };
     let done = || Value::text(&"done".into());
+    // For a person who may not know that the request was sent (LANG-136).
+    let waits = || Value::text(&"waits".into());
     for (n, first, second, write) in [
         (10, secret, public, true),
         (11, public, secret, true),
@@ -8642,12 +8644,12 @@ export const Requests = pattern((s: PatternState<State>) => {{
                 _ => second.1.to_owned(),
             };
             let mut reader = server.connect(3).await;
-            // The old row keeps its readers. After the rename, the view
-            // also needs the current request's input, which only the
-            // writer can read once they have stored it. An untouched
-            // default has no writer.
-            if first == secret || (revision > 1 && second == secret && write) {
+            // A stored input can itself be private. Otherwise the reader
+            // sees a private call as pending, even after a rename.
+            if write && (if revision == 1 { first } else { second }) == secret {
                 assert_hidden(&mut reader, app, state).await;
+            } else if first == secret {
+                assert_value(&rows(&mut reader, app, state, None).await, waits());
             } else {
                 assert_value(&rows(&mut reader, app, state, None).await, done());
             }

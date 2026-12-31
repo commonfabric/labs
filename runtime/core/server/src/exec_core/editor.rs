@@ -359,8 +359,11 @@ impl ExecSpaceCore {
             host.root.as_ref().ok_or("Missing image")?,
             None,
         )?;
-        let classes = projection.classes.keys().copied();
-        if (host.roots.check_local(actor, read.labels, classes)).is_err() {
+        if host
+            .roots
+            .check_projection(actor, read.labels, projection)
+            .is_err()
+        {
             return Ok(Err(End::Withheld));
         }
         let dictionary = &mut projection.dictionary;

@@ -570,6 +570,7 @@ impl Subscription {
                     peer.limit(live).as_ref(),
                     true,
                     None,
+                    None,
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();
@@ -996,7 +997,6 @@ impl Preview {
             setter.apply(&mut rows)?;
         }
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
-        world.issue_instance = Some(Id::from_bytes(read.instance));
         super::inputs::attach(plan, &policy, &mut world)?;
         crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
         world.wishes.reset(live.core.space_id());

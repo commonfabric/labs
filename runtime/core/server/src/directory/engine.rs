@@ -560,7 +560,7 @@ impl Engine {
 
     pub(super) fn watches(
         &self,
-        leases: &BTreeMap<crate::exec_core::Target, SpaceId>,
+        leases: &BTreeMap<crate::exec_core::Target, super::application::Lease>,
         id: SpaceId,
         watchers: &mut super::routing::Watchers,
     ) {
@@ -573,8 +573,8 @@ impl Engine {
                         .or_default()
                         .insert((id, peer), client.peer.clone());
                 };
-                if let Some(source) = leases.get(target) {
-                    watch(source);
+                if let Some(lease) = leases.get(target) {
+                    watch(&lease.space);
                 }
                 if let crate::exec_core::Target::Handle(handle) = target
                     && let Some(sources) = self.upstream.get(&(peer, *handle))
@@ -2251,7 +2251,11 @@ impl Live {
                 let mut reads = std::collections::BTreeSet::new();
                 let mut inputs = std::collections::BTreeSet::new();
                 for target in core.session_targets(session) {
-                    let direct = self.application.leases.get(target);
+                    let direct = self
+                        .application
+                        .leases
+                        .get(target)
+                        .map(|lease| &lease.space);
                     reads.extend(direct.copied());
                     if let crate::exec_core::Target::Handle(handle) = target {
                         inputs.extend(direct.copied());
@@ -2448,6 +2452,7 @@ impl Engine {
         mut store: Store,
         mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
         report: Option<commonfabric_core_store::sequencer::BatchReport>,
+        mut labels: commonfabric_core_store::labels::LabelStore,
         combine: std::collections::BTreeSet<SpaceId>,
         origin: DeliveryOrigin,
     ) -> HostResult<(
@@ -2456,12 +2461,8 @@ impl Engine {
         Option<commonfabric_core_store::sequencer::SequencerState>,
         BrowserFrames,
     )> {
-        use commonfabric_core_store::{
-            labels::LabelStore,
-            sequencer::{BatchLimits, Sequencer},
-        };
+        use commonfabric_core_store::sequencer::{BatchLimits, Sequencer};
         self.worlds.clone().run_tracked(move |worlds, interrupted| {
-            let mut labels = LabelStore::open(&store)?;
             let source = self
                 .members
                 .as_ref()
