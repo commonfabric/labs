@@ -159,3 +159,33 @@ async fn an_editor_in_a_nested_pattern_shows_the_private_text_of_its_field() {
         app.shutdown().await;
     }
 }
+
+/// The server draws the nested pattern. It sends the text that the page passes
+/// to it only in the pattern's own window.
+#[tokio::test]
+async fn an_editor_in_a_nested_pattern_that_a_tab_shows_again_never_draws_an_empty_text() {
+    for reply in ["<Reply draft={s.draft} />", "<Reply />"] {
+        let body = format!("{{s.shown && <aside>{reply}</aside>}}");
+        let mut app = open(&body).await;
+        app.fire(0, click("Flip")).await;
+        commit(
+            &mut app,
+            on("cf-textarea", "cf-input", json!({"value":"Milk"})),
+        )
+        .await;
+        for _ in 0..2 {
+            let hidden = app.submit(0, click("Flip"));
+            assert!(values(&hidden.predicted).is_empty(), "{reply}");
+            app.settle(hidden).await;
+            let shown = app.submit(0, click("Flip"));
+            let predicted = values(&shown.predicted);
+            assert!(
+                predicted.iter().all(|text| text == "Milk"),
+                "{reply} {predicted:?}"
+            );
+            app.settle(shown).await;
+            assert_eq!(values(app.view(0)), ["Milk"], "{reply}");
+        }
+        app.shutdown().await;
+    }
+}
