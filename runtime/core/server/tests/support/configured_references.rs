@@ -1828,6 +1828,26 @@ async fn a_page_keeps_the_label_of_a_pattern_that_it_cannot_show() {
     }
 }
 
+/// The references that the fields of the instance hold.
+fn references(dir: &std::path::Path, space: Space, app: Space, lock: &PlanLock) -> Vec<Value> {
+    let path = sharded_path(&dir.join("directory/data"), space.0);
+    let store = Store::open(path.join("space.sqlite")).unwrap();
+    let instance = store.read(|s| s.instance(Id::from_bytes(app.1)));
+    let lineage = instance.unwrap().unwrap().lineage;
+    let mut found = vec![];
+    let names = lock.relations.active.iter();
+    for (_, &relation) in names.filter(|(name, _)| name.starts_with("entry#Page")) {
+        let relation = RelationId(relation);
+        let rows = store.read(|s| s.scan_relation(RelationKey { lineage, relation }));
+        let values = rows
+            .unwrap()
+            .into_iter()
+            .flat_map(|row| row.fields.into_values());
+        found.extend(values.filter(|value| matches!(value, Value::Ref(_))));
+    }
+    found
+}
+
 /// Each form that a field for a pattern can have, all in one page. A pattern inside
 /// another value is not stored, so a page never finds one there.
 #[tokio::test]
@@ -1922,21 +1942,10 @@ export default Page;"#
     // The refusals do not stop the tab.
     assert!(press("add").await);
     server.stop().await;
-    let path = sharded_path(&dir.path().join("directory/data"), space.0);
-    let store = Store::open(path.join("space.sqlite")).unwrap();
-    let instance = store.read(|s| s.instance(Id::from_bytes(app.1)));
-    let lineage = instance.unwrap().unwrap().lineage;
-    let mut stored = vec![];
-    let names = lock.relations.active.iter();
-    for (_, &relation) in names.filter(|(name, _)| name.starts_with("entry#Page")) {
-        let relation = RelationId(relation);
-        let rows = store.read(|s| s.scan_relation(RelationKey { lineage, relation }));
-        let fields = rows.unwrap().into_iter().flat_map(|row| row.fields);
-        stored.extend(fields.filter(|(_, value)| matches!(value, Value::Ref(_))));
-    }
+    let stored = references(dir.path(), space, app, &lock);
     // One is in the pool, and `y` and `z` hold one each.
     assert_eq!(stored.len(), 3 + kept.len(), "{stored:?}");
-    assert!(stored.iter().all(|(_, value)| *value == stored[0].1));
+    assert!(stored.iter().all(|value| *value == stored[0]));
 }
 
 /// An optional pattern that a page leaves out of a part, or that is empty, is absent
@@ -2004,4 +2013,66 @@ export default Page;"#
         tab.follow("the changed page", vec!["1 added"]).await;
         server.stop().await;
     }
+}
+
+/// A press that calls another instance runs where the patterns can be resolved. It
+/// reads them there, and it keeps each one that it does not read.
+#[tokio::test]
+async fn a_press_that_calls_an_instance_reads_and_keeps_the_patterns() {
+    let source = r#"import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Kind = PatternRef<{},{[UI]:JSX.Element}>;
+type Shown = {title:string;mark:Verb<void>};
+type State = {count:Default<number,0>;entries:Default<{name:string;kind:Kind;used:Default<number,0>}[],[]>;chosen?:Kind;made:Default<{card:InstanceRef<Shown>}[],[]>};
+const Rule = pattern((s:PatternState<{text:Default<string,"a rule">}>)=>({[UI]:<i>{s.text}</i>}));
+type Own = {title:Default<string,"new">};
+const mark = handler<void,Own>((_,s)=>{ s.title = "marked"; });
+const Slip = pattern((s:PatternState<Own>)=>({title:s.title,mark:mark(s)}));
+const fill = handler<void,State>((_,s)=>{
+    s.entries.push({name:"one",kind:Rule.bind({})});
+    const p = s.entries[0];
+    if (p!==undefined) { s.chosen = p.kind; s.entries.push({name:"two",kind:p.kind}); }
+});
+const make = handler<void,State>((_,s)=>{ const card:InstanceRef<Shown> = Slip({}); s.made.push({card}); });
+const ring = handler<void,State>((_,s)=>{
+    const made = s.made[0];
+    if (made!==undefined) made.card.mark();
+    const entry = s.entries.find(e=>e.name==="one");
+    if (entry!==undefined) entry.used = entry.used+1;
+});
+const ringAndCompare = handler<void,State>((_,s)=>{
+    const made = s.made[0];
+    if (made!==undefined) made.card.mark();
+    const entry = s.entries.find(e=>e.name==="two");
+    if (entry!==undefined && entry.kind===s.chosen) s.count = 100;
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    make:make(s),fill:fill(s),
+    [UI]:<main>{`${s.count} added`}<ul>{s.entries.map(e=><li>{`${e.name}: ${e.used}`}</li>)}</ul>
+        <button onClick={ring(s)}>ring</button><button onClick={ringAndCompare(s)}>ringAndCompare</button></main>
+}));
+export default Page;"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", source)];
+    let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
+    let app = root_instance(&mut owner, space, &lock, 4).await;
+    for (n, verb) in ["make", "fill"].into_iter().enumerate() {
+        let answer = send(&mut owner, app, verb, 11 + n as u8, vec![]).await;
+        assert_eq!(answer, None, "{verb}");
+    }
+    let (mut tab, _) = Tab::open(&server, "the page", app, &lock).await;
+    for (n, button) in ["ring", "ringAndCompare"].into_iter().enumerate() {
+        let outcome = tab
+            .press(&mut owner, app, &lock, button, 20 + n as u8)
+            .await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    let (_, page) = Tab::open(&server, "the changed page", app, &lock).await;
+    let texts = ["100 added", "one: 1", "two: 0"];
+    assert_eq!(texts.map(|text| times(&page, text)), [1; 3]);
+    server.stop().await;
+    let kept = references(dir.path(), space, app, &lock);
+    // The list `made` holds a reference to the instance.
+    let patterns = kept.iter().filter(|value| **value == kept[0]);
+    assert_eq!((patterns.count(), kept.len()), (3, 4), "{kept:?}");
 }
