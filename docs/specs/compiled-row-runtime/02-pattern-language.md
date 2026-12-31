@@ -417,9 +417,10 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-27.** Every policy value resolves at compile time to a constant. A
   declaration given through a value the compiler cannot resolve, and a
   declaration the compiler cannot carry into the plan exactly, are compile
-  errors. No policy type is treated as transparent. An exchange rule that
-  requires `TransformedBy` compiles with a notice, because no server gives
-  this evidence yet and the rule therefore never applies.
+  errors. No policy type is treated as transparent. For an exchange rule
+  that requires `TransformedBy`, a server gives the evidence about a function
+  of a plan whose source record names the version of a compiler (PLAN-96),
+  except about the function of a handler.
 - **LANG-28.** A policy type has its meaning by its definition, resolved to
   its declaration. A local alias of a policy type means what the type it
   names means, and a pattern-local type with the same spelling as a policy

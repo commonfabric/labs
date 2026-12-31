@@ -114,8 +114,10 @@ rule only to the matching policy alternative. Two forms compile.
   a reader or release the matching alternative. A clause is removed only when
   every alternative in it is released. The [verifier](../verify/src/plan.rs)
   recognizes the operation only with an independent host measurement for that
-  exact executable and operation. The directory server and `cf test` do not
-  supply those measurements. Endorsing a UI control does not endorse a
+  exact executable and operation. A server supplies the measurements for a plan
+  that it compiled from source, and `cf test` for the plans of a test. Neither
+  supplies one for the function of a handler. Endorsing a UI control does not
+  endorse a
   transformation.
 
 Other rule forms give a compile error. A signed action cannot serve as a module

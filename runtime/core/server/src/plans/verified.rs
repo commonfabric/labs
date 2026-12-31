@@ -12,9 +12,10 @@ use crate::{
     http::PlanAssets,
 };
 use axum::body::Bytes;
+use commonfabric_core_compiler::recorded_version;
 use commonfabric_core_exec::{
     eval::indexed::SortedWindow,
-    space_instance::{PrivatePlan, outdated},
+    space_instance::{PrivatePlan, following::installed_source, outdated},
 };
 use commonfabric_core_ir::plan::{
     ExecutablePlan, PlanHash, QueryId, SubPlanTarget, WishSource, WishSpec, decode_executable,
@@ -185,6 +186,11 @@ impl VerifiedPlans {
         drop((replaced, removed));
     }
 
+    fn forget(&self, space: u64, hash: PlanHash) {
+        let removed = self.plans.lock().expect("verified plans").remove(&(space, hash));
+        drop(removed);
+    }
+
     /// Applies the limit to plans whose sessions have ended, and removes the
     /// plans of spaces that have closed.
     pub(crate) fn sweep(&self) {
@@ -328,6 +334,14 @@ impl SpacePlans {
         plan
     }
 
+    /// Verifies `hash` again at its next use, because its source record has
+    /// changed. A session that holds the plan keeps the copy it has.
+    pub(crate) fn forget(&self, hash: PlanHash) {
+        self.used.borrow_mut().remove(&hash);
+        self.server.forget(self.space, hash);
+        self.forget_roots();
+    }
+
     /// Returns the rules for `key`, and finds them the first time.
     pub(crate) fn owner_rules<E>(
         &self,
@@ -402,13 +416,20 @@ impl SpacePlans {
     }
 
     /// Verifies the plan in `bytes` if it links no other one. A plan that does
-    /// is only decoded, and its hash is not checked.
-    fn single(&self, hash: PlanHash, bytes: &[u8]) -> Option<Declared> {
+    /// is only decoded, and its hash is not checked. Nor is that of a plan
+    /// with approved functions where there is no `store` to read its source
+    /// record from.
+    fn single(
+        &self,
+        store: Option<&Store>,
+        hash: PlanHash,
+        bytes: &[u8],
+    ) -> HostResult<Option<Declared>> {
         if let Some(plan) = self.verified(hash, bytes) {
-            return Some(Declared::Verified(plan));
+            return Ok(Some(Declared::Verified(plan)));
         }
         if self.refusal(hash).is_some() {
-            return None;
+            return Ok(None);
         }
         let plan = match decode_executable(bytes) {
             Ok(plan) => plan,
@@ -416,21 +437,25 @@ impl SpacePlans {
                 if intact(hash, bytes) {
                     self.refuse(hash, reason.into());
                 }
-                return None;
+                return Ok(None);
             }
         };
-        if !plan.sub_plans.is_empty() {
-            return Some(Declared::Decoded(plan.into()));
+        let approves = !plan.interface.transformations.is_empty();
+        if !plan.sub_plans.is_empty() || (approves && store.is_none()) {
+            return Ok(Some(Declared::Decoded(plan.into())));
         }
         match InstalledPlan::from_executable(plan, hash) {
-            Ok(installed) => {
+            Ok(mut installed) => {
+                if let Some(store) = store {
+                    vouch(store, &mut installed)?;
+                }
                 let plan = PlanAsset::new(bytes.to_vec().into(), installed, Parts::default());
-                Some(Declared::Verified(self.keep(hash, plan)))
+                Ok(Some(Declared::Verified(self.keep(hash, plan))))
             }
-            Err(PlanRejection::HashMismatch) => None,
+            Err(PlanRejection::HashMismatch) => Ok(None),
             Err(reason) => {
                 self.refuse(hash, reason);
-                None
+                Ok(None)
             }
         }
     }
@@ -466,7 +491,7 @@ impl SpacePlans {
         bytes: &[u8],
         private: Option<PrivatePlan<'_>>,
     ) -> HostResult<Option<Arc<PlanAsset>>> {
-        match self.single(hash, bytes) {
+        match self.single(Some(store), hash, bytes)? {
             Some(Declared::Verified(plan)) => return Ok(Some(plan)),
             Some(Declared::Decoded(_)) => {}
             None => return Ok(None),
@@ -514,8 +539,8 @@ impl SpacePlans {
     /// Does the same inside a snapshot, where the imports of a plan cannot be
     /// read. A plan that links others is verified before it runs.
     pub(crate) fn declared_in_snapshot(&self, hash: PlanHash, bytes: &[u8]) -> Option<Declared> {
-        match self.single(hash, bytes) {
-            Some(Declared::Verified(plan)) => Some(Declared::Verified(plan)),
+        match self.single(None, hash, bytes) {
+            Ok(Some(Declared::Verified(plan))) => Some(Declared::Verified(plan)),
             _ => declared(hash, bytes),
         }
     }
@@ -624,6 +649,24 @@ pub(crate) fn configured(store: &Store) -> HostResult<Vec<Instance>> {
         .filter(|lineage| retained.contains(lineage))
         .filter_map(|lineage| crate::exec_core::install::configured(store, lineage).transpose())
         .collect()
+}
+
+/// Endorses the approved functions of `plan` if this server compiled it. The
+/// source record of such a plan names the version of a compiler (PLAN-96),
+/// so each function is known to come from the module that it names. A plan
+/// without source, one from a compiler that wrote no version, and a release
+/// that this server has not compiled to the same plan (LIFE-97) get nothing.
+pub(crate) fn vouch(store: &Store, plan: &mut InstalledPlan) -> HostResult<()> {
+    let verified = plan.verified();
+    if verified.executable().interface.transformations.is_empty() {
+        return Ok(());
+    }
+    let source = installed_source(store, verified.hash())?;
+    let version = source.and_then(|source| recorded_version(&source.compiler_version));
+    if version.is_some_and(|version| version > 0) {
+        plan.endorse_compiled()?;
+    }
+    Ok(())
 }
 
 /// Whether `bytes` are the ones that a plan's hash was made from. This build

@@ -674,6 +674,23 @@ impl InstalledPlan {
         Ok(())
     }
 
+    /// Endorses each function that a policy of the plan names, except the
+    /// function of a handler. For a host that knows that the plan was compiled
+    /// from its source, so that each function comes from the module it names.
+    ///
+    /// The evidence of a handler would also cover what caused the handler to
+    /// run, and a claim about an operation covers only what the operation read.
+    pub fn endorse_compiled(&mut self) -> Admission<()> {
+        let mut measurements = Vec::new();
+        for (&id, op) in &self.plan.interface.transformations {
+            if self.plan.handlers.values().all(|h| h.function != id) {
+                let measured = transformation_binding(&self.plan, id, &op.module, &op.symbol)?;
+                measurements.push(measured);
+            }
+        }
+        self.endorse_operations(self.hash, &measurements)
+    }
+
     /// Borrows the checked executable and its verified classifications.
     pub fn verified(&self) -> VerifiedPlan<'_> {
         VerifiedPlan {

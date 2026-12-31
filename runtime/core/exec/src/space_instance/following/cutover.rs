@@ -183,6 +183,39 @@ fn release_compiler(
     String::from_utf8(version).map(Some).map_err(|_| INVALID)
 }
 
+/// The source record of an installed plan. The record of a release names a
+/// compiler only after [`SpaceInstance::record_compiler`], and "release" before.
+pub fn installed_source(
+    store: &Store,
+    hash: PlanHash,
+) -> binding::Result<Option<StoredSourceBundle>> {
+    let Some(Value::Bytes(bytes)) = generation(store, hash)?.and_then(|mut r| r.fields.remove(&4))
+    else {
+        return store.source_bundle(hash);
+    };
+    let bundle = SourceBundle::decode(&bytes)?;
+    let files = SourceFiles {
+        entry: bundle.entry,
+        modules: bundle
+            .modules
+            .into_iter()
+            .map(commonfabric_core_ir::bundle::file_bytes)
+            .collect::<std::result::Result<_, _>>()?,
+        lock: bundle.lock.ok_or(INVALID)?,
+    };
+    let record = files.record("release")?;
+    let compiler = release_compiler(store, hash, record.bundle_hash)?;
+    Ok(Some(StoredSourceBundle {
+        bundle_hash: record.bundle_hash,
+        entry: record.entry,
+        compiler_version: compiler.unwrap_or(record.compiler_version),
+        bytes: record.bytes,
+        export: "default".into(),
+        debug: None,
+        files: Some(files),
+    }))
+}
+
 /// The admin install and its audit digest are committed in the same batch.
 pub struct ReleaseLink {
     /// Explicit apply and automatic admission can have the same principal.
@@ -416,35 +449,9 @@ impl SpaceInstance {
         self.store.read(|s| stored_lock(s, plan, || release(s)))
     }
 
-    /// The source record of an installed plan. The record of a release names a
-    /// compiler only after [`Self::record_compiler`], and "release" before.
+    /// The source record of an installed plan, as [`installed_source`] reads it.
     pub fn installed_source(&self, hash: PlanHash) -> binding::Result<Option<StoredSourceBundle>> {
-        let Some(Value::Bytes(bytes)) =
-            generation(&self.store, hash)?.and_then(|mut r| r.fields.remove(&4))
-        else {
-            return self.store.source_bundle(hash);
-        };
-        let bundle = SourceBundle::decode(&bytes)?;
-        let files = SourceFiles {
-            entry: bundle.entry,
-            modules: bundle
-                .modules
-                .into_iter()
-                .map(commonfabric_core_ir::bundle::file_bytes)
-                .collect::<std::result::Result<_, _>>()?,
-            lock: bundle.lock.ok_or(INVALID)?,
-        };
-        let record = files.record("release")?;
-        let compiler = release_compiler(&self.store, hash, record.bundle_hash)?;
-        Ok(Some(StoredSourceBundle {
-            bundle_hash: record.bundle_hash,
-            entry: record.entry,
-            compiler_version: compiler.unwrap_or(record.compiler_version),
-            bytes: record.bytes,
-            export: "default".into(),
-            debug: None,
-            files: Some(files),
-        }))
+        installed_source(&self.store, hash)
     }
 
     /// The version of the compiler that is known to give the plan of `running`

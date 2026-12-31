@@ -60,7 +60,7 @@ use crate::{
     directory::files::Location,
     exec_core::lookups,
     page_policy,
-    plans::verified::{PlanAsset, SpacePlans, configured, intact},
+    plans::verified::{PlanAsset, SpacePlans, configured, intact, vouch},
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
 
@@ -290,12 +290,15 @@ impl PlanAssets {
 
     /// Verifies the decoded plans after their imports. A plan of a space that
     /// this build refuses stays out, with every plan that links it. A refused
-    /// plan of a catalog is an error.
+    /// plan of a catalog is an error. A catalog has no store, and none of its
+    /// plans has a source record.
     fn verify(
         mut assets: Self,
         mut pending: BTreeMap<PlanHash, Pending>,
-        space: Option<&SpacePlans>,
+        space: Option<(&SpacePlans, &Store)>,
     ) -> HostResult<Self> {
+        let store = space.map(|(_, store)| store);
+        let space = space.map(|(plans, _)| plans);
         let refusal = |hash| space.and_then(|plans| plans.refusal(hash));
         while !pending.is_empty() {
             let ready = pending
@@ -334,7 +337,7 @@ impl PlanAssets {
             crate::directory::measurement::record(
                 crate::directory::measurement::Observation::PlanVerification,
             );
-            let installed = match InstalledPlan::install_with_imports(
+            let mut installed = match InstalledPlan::install_with_imports(
                 &encode_executable(&executable)?,
                 ready,
                 &imports,
@@ -348,6 +351,9 @@ impl PlanAssets {
                     _ => return Err(reason.into()),
                 },
             };
+            if let Some(store) = store {
+                vouch(store, &mut installed)?;
+            }
             let parts = assets.parts(installed.verified().executable());
             let asset = PlanAsset::new(bytes.into(), installed, parts);
             let asset = match space {
@@ -585,7 +591,7 @@ impl PlanAssets {
             }
             pending.insert(hash, plan);
         }
-        Self::verify(next, pending, Some(plans))
+        Self::verify(next, pending, Some((plans, store)))
     }
 
     pub(crate) fn provider(

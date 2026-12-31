@@ -176,8 +176,12 @@ async fn compare(dir: &Arc<Shared>, space: SpaceId, release: Saved) -> Result<()
         })
         .await?;
     if let Some(version) = version.clone() {
-        let record =
-            move |live: &mut Live| Ok(live.core.record_compiler(plan, bundle, &version)?);
+        let record = move |live: &mut Live| {
+            live.core.record_compiler(plan, bundle, &version)?;
+            // The copy that the space keeps was verified without the record.
+            live.application.plans.forget(plan);
+            Ok(())
+        };
         with_space(dir, space, record).await?;
         #[cfg(test)]
         dir.following.compiler_changed.notify_waiters();
