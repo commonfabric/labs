@@ -69,9 +69,17 @@ sharer cannot withdraw it and share it again. Anyone who knows its coordinates
 reads the reason from `status`, so write a reason that can be public. Removing a
 listing frees its coordinates for another sharer.
 
-A reader that verifies `publications` refuses the whole answer when one listing
-does not verify. Hide such a listing to bring search back. A read that an
-owner's change interrupts fails once and works when repeated.
+**One bad listing stops search for everyone.** A reader that verifies
+`publications` refuses the whole answer when one listing does not verify, for
+example because a statement is not a signed release or a device link in it has
+expired. Find the listing by running `cf verify releases` over the rows of
+`publications`, then hide it:
+
+```sh
+cf call "$index/curate" '{"space":"did:peer:…","lineage":"…","hidden":true,"reason":"Does not verify"}'
+```
+
+A read that an owner's change interrupts fails once and works when repeated.
 
 ## What the index does not check
 
@@ -85,7 +93,10 @@ owner's change interrupts fails once and works when repeated.
   Readers verify. Any sharer can therefore add a listing that does not verify,
   which stops a verifying reader's search until an owner hides it.
 - **Who fills it.** The index holds at most 1,000 listings and has no limit for
-  one sharer. Each `share` reads every listing. Keep the server off the open
-  internet while both hold.
+  one sharer. Each `share` reads every listing, and a later release sends the
+  whole history again. Keep the server off the open internet while these hold.
+- **Who listed it first.** The first sharer of a publication owns its listing
+  and its card text, whoever published it. An owner removes a listing that
+  somebody else should hold.
 - **The card text.** Names, tags, descriptions and parents are the sharer's
   claims.
