@@ -134,6 +134,14 @@ export const releases = test("a later release continues the history", (t) => {
       release: "bb",
       tags: [],
     }]),
+    pat.sends(index.share, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      publisher: "did:peer:3zQmc5nADByahzVUbApQBCAQph4Rv2rQU4yjNXRrsq5e5jNJ",
+      release: "bb",
+      name: "Tally two",
+    }).refused("handler"),
     mal.sends(index.unshare, {
       space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
       lineage:
@@ -194,6 +202,28 @@ export const malformed = test("a malformed listing is refused", (t) => {
       release: "aa",
       name: "Tally counter",
       tags: ["Has Spaces"],
+    }).refused("handler"),
+    pat.sends(index.share, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      publisher: "did:peer:11111111",
+      release: "aa",
+      name: "Tally counter",
+    }).refused("handler"),
+    pat.sends(index.share, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      publisher: "did:peer:3zQmcPMtJC1Up2wzLYvakZDfaNLizQ1YT5QpVabfibAZVhjv",
+      release: "aa",
+      name: "Tally counter",
+      parents: [{
+        space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+        lineage: "cd",
+        publisher: "did:peer:3zQmc5nADByahzVUbApQBCAQph4Rv2rQU4yjNXRrsq5e5jNJ",
+        number: 1,
+      }],
     }).refused("handler"),
     ada.sees(index.publications, []),
   ];
@@ -277,5 +307,40 @@ export const curates = test("an owner hides and features a listing", (t) => {
       lineage:
         "abababababababababababababababababababababababababababababababab",
     }),
+    ada.sends(index.curate, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      hidden: true,
+    }),
+    // Withdrawing and sharing again would undo the hide.
+    pat.sends(index.unshare, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+    }).refused("handler"),
+    ada.sends(index.curate, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      remove: true,
+    }),
+    wes.sees(index.status, []).given({
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+    }),
+    wes.sends(index.share, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      publisher: "did:peer:3zQmcPMtJC1Up2wzLYvakZDfaNLizQ1YT5QpVabfibAZVhjv",
+      release: "aa",
+      name: "Tally, shared again",
+    }),
+    wes.sees(index.cards, [
+      { name: "Reading list", featured: true },
+      { name: "Tally, shared again" },
+    ]),
   ];
 });

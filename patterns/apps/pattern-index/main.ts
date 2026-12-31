@@ -18,9 +18,11 @@ import {
 
 /**
  * The most rows the index holds. Whoever can reach `share` can fill the
- * index up to here, and nothing else bounds them.
+ * index up to here, and nothing else bounds them. A handler that looks a row
+ * up loads every row, because a row holds arrays, so the ceiling also bounds
+ * what one event reads.
  */
-const CEILING = 5000;
+const CEILING = 1000;
 
 /** The most earlier statements a row carries, one for each earlier release. */
 const HISTORY = 64;
@@ -105,8 +107,9 @@ function isStatement(text: string): boolean {
   return text.length <= STATEMENT && isHex(text);
 }
 
+/** Whether `text` has the form of an ML-DSA-65 principal's identifier. */
 function isIdentifier(text: string): boolean {
-  return /^did:peer:[1-9A-HJ-NP-Za-km-z]{8,128}$/.test(text);
+  return /^did:peer:3zQm[1-9A-HJ-NP-Za-km-z]{44}$/.test(text);
 }
 
 /** Refuses a listing that no reader could verify or show. */
@@ -223,11 +226,16 @@ const unshare = handler<
     if (known === undefined || known.sharer !== issuer) {
       throw new Error("You have no such listing.");
     }
+    // Sharing again would list it anew, so only an owner removes a hidden one.
+    if (known.hidden) throw new Error("An owner has hidden this listing.");
     state.entries.remove(known);
   },
 );
 
-/** Hides a listing from every view with a reason, or features it. */
+/**
+ * Hides a listing from every list with a reason, features it, or removes it,
+ * which lets somebody else share those coordinates.
+ */
 const curate = handler<
   RequiresOwner<{
     space: string;
@@ -235,13 +243,18 @@ const curate = handler<
     hidden?: boolean;
     reason?: string;
     featured?: boolean;
+    remove?: boolean;
   }>,
   State
->(({ space, lineage, hidden, reason, featured }, state) => {
+>(({ space, lineage, hidden, reason, featured, remove }, state) => {
   const known = state.entries.find((row) =>
     row.space === space && row.lineage === lineage
   );
   if (known === undefined) throw new Error("No such listing.");
+  if (remove === true) {
+    state.entries.remove(known);
+    return;
+  }
   if ((reason ?? "").length > REASON) throw new Error("Shorten the reason.");
   if (hidden !== undefined) {
     known.hidden = hidden;

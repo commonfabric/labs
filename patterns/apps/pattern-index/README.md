@@ -3,12 +3,12 @@
 A place to find published patterns. Each row points at a publication by its
 coordinates (the source space, the lineage and the publisher) and carries the
 publication's signed release statements. A reader verifies those statements
-itself, so it does not have to trust the index or its admins about who published
+itself, so it does not have to trust the index or its owners about who published
 what. The index stores no pattern source.
 
 ## Run one
 
-An admin creates a space, saves `main.ts`, creates one instance and lets
+An owner creates a space, saves `main.ts`, creates one instance and lets
 everyone read:
 
 ```sh
@@ -18,9 +18,10 @@ index=$(cf instantiate "$space" "$lineage" | jq -er .instance)
 cf grant "$space" everyone reader
 ```
 
-With `everyone` as a reader, the member list holds the admins alone, and anyone
-who reaches the server can search and share. The index and the spaces it points
-at are on one server.
+With `everyone` as a reader, the member list holds the owners alone, and anyone
+who reaches the server can search and share: `share` admits every role from
+`sender` up. Somebody with no role at all gets `not-found`. The index and the
+spaces it points at are on one server.
 
 ## Share a publication
 
@@ -38,9 +39,11 @@ cf call "$index/share" '{"space":"did:peer:…","lineage":"…","publisher":"did
 - `release` is the newest statement and `history` the earlier ones from the
   first, all in hexadecimal. A later release has to continue the history the
   index already lists.
+- A listing holds at most 64 earlier statements, so the index lists a
+  publication up to its release 65.
 - Whoever shares a publication first is the only one who changes or removes its
-  listing (`unshare`). A publisher shares with the key that signs its releases,
-  so the index learns no other key.
+  listing (`unshare`), until an owner removes it. A publisher who shares with
+  the key that signs its releases shows the index no other key.
 - `parents` names the releases a pattern builds on, as the sharer declares them.
 
 ## Read
@@ -60,9 +63,15 @@ then `unfollow` and `forget` the followed one.
 
 ## Curate
 
-An owner of the index space hides a listing with a reason, or features it, with
-`curate`. A hidden listing is in no list or search. Its sharer reads the reason
-from `status`.
+An owner of the index space hides a listing with a reason, features it, or
+removes it, with `curate`. A hidden listing is in no list or search, and its
+sharer cannot withdraw it and share it again. Anyone who knows its coordinates
+reads the reason from `status`, so write a reason that can be public. Removing a
+listing frees its coordinates for another sharer.
+
+A reader that verifies `publications` refuses the whole answer when one listing
+does not verify. Hide such a listing to bring search back. A read that an
+owner's change interrupts fails once and works when repeated.
 
 ## What the index does not check
 
@@ -70,11 +79,13 @@ from `status`.
   an identifier written as text, so `publisher` is the sharer's word. The
   statements prove that this publisher made the releases. They do not prove that
   the publisher wrote the name, tags or description. `cards` gives the
-  authenticated `sharer` beside `publisher`, and a client that shows card text
-  compares the two.
+  authenticated `sharer` as a principal beside `publisher`, and a client that
+  shows card text compares the principal's identifier with `publisher`.
 - **The statements.** A handler cannot verify a signature or read another space.
-  Readers verify.
-- **Who fills it.** The index holds at most 5,000 listings and has no limit for
-  one sharer. Keep the server off the open internet until there is one.
+  Readers verify. Any sharer can therefore add a listing that does not verify,
+  which stops a verifying reader's search until an owner hides it.
+- **Who fills it.** The index holds at most 1,000 listings and has no limit for
+  one sharer. Each `share` reads every listing. Keep the server off the open
+  internet while both hold.
 - **The card text.** Names, tags, descriptions and parents are the sharer's
   claims.
