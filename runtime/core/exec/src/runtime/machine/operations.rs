@@ -886,10 +886,7 @@ impl Machine<'_, '_, '_> {
                         self.check_integrity(output.ty.requires_integrity, &value.label)?;
                     }
                     if kind == LibraryOpId::MEMBER_VALUE || kind == LibraryOpId::MEMBER_VIEW {
-                        // Selection contributes confidentiality. The direct export
-                        // retains only the evidence on that exact stored value.
-                        let observed = self.operation_label()?;
-                        value.label = self.overwrite_label(&observed, &value.label)?;
+                        value.label = self.passed(&value.label)?;
                         return Ok(Some(Slot::immutable(value)));
                     }
                     // RULING-PENDING(LABEL-95) Keep the projected source's label on ranges.
@@ -1481,8 +1478,7 @@ impl Machine<'_, '_, '_> {
                         Value::Some(inner) => inner.clone(),
                         _ => event,
                     };
-                    let used = self.operation_label()?;
-                    event.label = Self::join(self.labels, &event.label, &used)?;
+                    event.label = self.passed(&event.label)?;
                     pending
                         .events
                         .borrow_mut()

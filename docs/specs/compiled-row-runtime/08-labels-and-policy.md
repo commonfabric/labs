@@ -155,6 +155,15 @@ Policy that an author declares reaches enforcement in a _portable policy
 representation_: a canonical encoding of the specification's own structures,
 carried in the plan and stored in the `policies` table.
 
+A source-entry `Caveat` (§4.1, §10.1) occupies a confidentiality
+clause of its own (§3.1.8). The compiled declaration uses a concept URI and
+a public 32-byte source reference. It carries no claim about the writer.
+The dictionary, the wire and the reference interpreter use the kernel's
+ordinary confidentiality join. A labeled delivery keeps the prompt clauses
+for the receiving display or agent. The harness gives a caveated part the
+role `quote`, including when the same text also has evidence of a press.
+The declaration authorizes no discharge (§8.10.5).
+
 - **LABEL-9.** The representation carries structured atoms with typed
   parameters, clauses with alternatives, guard parameters, and evidence
   bindings, as §4 and §15 of the specification define them. A policy is
@@ -353,7 +362,9 @@ Checks run in four places:
 - **LABEL-112.** An event from a session that acts for a principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) adds no
   `AuthoredBy` for that principal, to a field or to a file it uploads. It
-  does attest that a row represents the principal. What the delegate writes
+  can attest that a row represents the principal. A session adds no claim
+  about the acting principal to a value that carries another person's
+  authorship unchanged (LABEL-116). What the delegate writes
   to a field that declares authorship carries
   `AuthoredFor { principal, delegate }` (§4.9.6), minted by the server from
   the authenticated delegation. The atom states that the
@@ -499,7 +510,11 @@ the meaning. In summary:
   its position, an element of a list made with `concat`, `with`, `toSpliced`,
   or `toSorted`, a value of a `Map`, the result of an arm or of a loop, an
   argument and a result of a call, a value held in a local, and a value that
-  an instance reads from the output of another one. What led to the choice
+  an instance reads from the output of another one. A minimum, maximum,
+  distinct value or group key keeps only the evidence common to all sources
+  of that equal value. A change of stored encoding, such as replacing negative
+  zero with positive zero, computes a new value. A record rebuilt from its
+  fields is new, and each field keeps its own evidence. What led to the choice
   adds its confidentiality and takes no integrity away (§8.9.2): the
   condition, the position, and the branch label. A text that Ada wrote is
   therefore Ada's wherever a pattern shows it, stores it from a firing
@@ -1514,7 +1529,7 @@ correspondence procedure, which is where its text and its proof belong.
 | The acting principal of a device or profile | A device represents the issuer. A profile acts as itself. Its writes name the profile (IDENT-9, IDENT-11, IDENT-12). |
 | The acting principal of an agent’s session | The issuer is the acting principal. The event records the delegate, and the write carries no authorship of the issuer (D33, IDENT-13, IDENT-16, LABEL-112). |
 | A deleted space | Resolution returns the same result as for a missing space, including to a former member (ADDR-15, SPACE-23, LABEL-33). |
-| The caveats of a picture that the server downloads for a person | The owner ruled on 2026-12-25 that such a picture is marked as from the web, without its address, and that every member sees it. [specs#170](https://github.com/commonfabric/specs/pull/170) states the ruling: both prompt caveats for an origin that is not named, an `ExternalIngest` atom of the channel `picture-address`, and a rule by which a display shows these bytes. LABEL-105 mints the atom. The kernel has no caveat atom, so the label has no caveat and no input of a model checks one: a reader can tell the picture from an uploaded file by its channel only. The picture that an agent asks for has the same label (EFFECT-76). |
+| The caveats of a picture that the server downloads for a person | The owner ruled on 2026-12-25 that such a picture is marked as from the web, without its address, and that every member sees it. [specs#170](https://github.com/commonfabric/specs/pull/170) states the ruling: both prompt caveats for an origin that is not named, an `ExternalIngest` atom of the channel `picture-address`, and a rule by which a display shows these bytes. LABEL-105 mints the atom. The compiled profile supports source-entry references. A downloaded picture still needs the opaque web-page source and a display check bound to the exact bytes at an image-only sink. Until those are implemented together the picture carries the channel alone. The source-entry text policy cannot stand in for the image check. The picture that an agent asks for has the same label (EFFECT-76). |
 
 ### Parked
 

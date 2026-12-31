@@ -612,12 +612,16 @@ interface Installed {
   instance: string;
 }
 
-/** Makes an instance of a pattern in a new space and returns its address. */
+/**
+ * Makes an instance of a pattern in a new space and returns its address. The
+ * compiler's lock, which holds the ID of each declaration, goes to `lock`.
+ */
 export async function instantiate(
   cf: Cf,
   me: string,
   root: string,
   listed: z.input<typeof instanceSchema>,
+  lock?: string,
 ): Promise<string> {
   const { address: space } = parsed(
     z.object({ address: z.string() }),
@@ -628,6 +632,7 @@ export async function instantiate(
     z.object({ lineage: z.string() }),
     await cf(
       ...["save", space, join(root, listed.entry), "--root", base, "--first"],
+      ...lock ? ["--lock", lock] : [],
     ),
   );
   const bindings = JSON.stringify(listed.bindings ?? {}).replaceAll(

@@ -564,10 +564,10 @@ impl Runner<'_> {
         &mut self,
         actor: usize,
         index: usize,
-    ) -> Result<(ViewId, client::views::Delivered)> {
+    ) -> Result<(ViewId, client::views::Delivered, execution::Snapshot)> {
         let view = self.presentation(index).ok_or("pattern has no view")?;
-        let (projection, _) = self.projection(actor, index, view, None)?;
-        Ok((view, projection))
+        let (projection, snapshot) = self.projection(actor, index, view, None)?;
+        Ok((view, projection, snapshot))
     }
 
     /// Renders the view of every instance that computes a style, for each
@@ -605,7 +605,7 @@ impl Runner<'_> {
             .key
             .did()
             .to_string();
-        let (view, projection) = self.control_projection(actor, index)?;
+        let (view, projection, _) = self.control_projection(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
         let found = tree
@@ -649,10 +649,21 @@ impl Runner<'_> {
             None
         };
         let supplier = self.supplier(actor)?;
-        let (view, projection) = self.control_projection(actor, index)?;
+        let (view, projection, snapshot) = self.control_projection(actor, index)?;
         // A press can send several events, so the runner stays free for them.
         let installed = self.instances[index].plan.clone();
         let plan = installed.verified();
+        // All events of this gesture read the row and session of the same projection.
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(
+            &plan,
+            &snapshot.world,
+            &snapshot.session,
+            &snapshot.identity,
+            &bindings,
+            &authority,
+        );
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
         let mut found = tree
             .controls
@@ -732,6 +743,17 @@ impl Runner<'_> {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));
             }
         }
+        let capture = |function, labels: &mut LabelDictionary| {
+            evaluator
+                .event_capture(
+                    function,
+                    *template,
+                    Some(row),
+                    labels,
+                    &mut Default::default(),
+                )
+                .map_err(debug)
+        };
         // A pointer also goes down and up on a native element, at its place. The
         // element's own click has that place too, and the click then toggles a
         // collapsible. A reviewed click follows on its own path.
@@ -795,6 +817,9 @@ impl Runner<'_> {
                             row.field(*field).map_err(debug)?.clone()
                         }
                         EventArgument::Constant { value } => tree.constant(*value)?,
+                        EventArgument::Compute { function } => {
+                            capture(*function, &mut self.labels)?
+                        }
                         EventArgument::Payload { name } => {
                             let name = text(name);
                             let next;
@@ -959,6 +984,7 @@ impl Runner<'_> {
                         space::captured_principal(&plan, *function, row, &mut self.labels)
                             .ok_or("missing disclosed principal")?
                     }
+                    EventArgument::Compute { function } => capture(*function, &mut self.labels)?,
                     EventArgument::Payload { name } => {
                         let sent = match (&value, payload) {
                             (Some(v), _) => Some(v),

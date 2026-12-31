@@ -36,6 +36,18 @@ impl Output {
     }
 }
 
+pub(super) fn display_column(plan: &ExecutablePlan, id: ViewId, key: u32) -> bool {
+    plan.templates.values().filter(|t| t.view == id).any(|t| {
+        t.holes.values().any(|h| {
+            h.field.0 == key
+                && matches!(
+                    h.sink,
+                    SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
+                )
+        }) || projected::member_holes(t).any(|h| t.holes[&h].field.0 == key)
+    })
+}
+
 /// Whether a list of the image shows a reason. Only a page that understands
 /// `list-reason` can draw one (CONN-5).
 pub fn has_reason(image: &Image) -> bool {
@@ -1455,17 +1467,7 @@ pub(super) fn restore_delta(
                 // Only the server may supply a display encoding, and only for a
                 // column that a link, a title or a part shows.
                 if let Some(Stored::Opaque(bytes)) = &field.value
-                    && plan.templates.values().filter(|t| t.view == id).any(|t| {
-                        t.holes.values().any(|h| {
-                            h.field.0 == key
-                                && matches!(
-                                    h.sink,
-                                    SinkClass::InsideLink
-                                        | SinkClass::OutsideLink
-                                        | SinkClass::Title
-                                )
-                        }) || projected::member_holes(t).any(|h| t.holes[&h].field.0 == key)
-                    })
+                    && display_column(plan, id, key)
                 {
                     let [label] = field.labels.as_slice() else {
                         return Err(Refusal::InvalidInput);
@@ -1488,9 +1490,7 @@ pub(super) fn restore_delta(
                 if field.wrapped
                     && let Value::Some(inner) = &*value.value
                 {
-                    let label = labels
-                        .join_ids(&value.label, &inner.label)
-                        .map_err(|_| Refusal::Refused)?;
+                    let label = crate::cfc::observe(labels, &inner.label, &value.label)?;
                     value = Datum::new((*inner.value).clone(), label);
                 }
                 fields.insert(key, value);

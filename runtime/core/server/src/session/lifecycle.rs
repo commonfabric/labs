@@ -21,8 +21,8 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, PARTS, RELEASE_SESSION,
-    Refused, TAB_LIST_CHANGES,
+    COMPACT_VIEWS, ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, PARTS,
+    RELEASE_SESSION, Refused, TAB_LIST_CHANGES,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -118,6 +118,7 @@ impl Requirements {
                     | "mount-reuse"
                     | "removed-rows"
                     | "failed-parts"
+                    | COMPACT_VIEWS
                     | FIRST_DRAWING
                     | "list-reason"
                     | PARTS
@@ -522,6 +523,7 @@ impl Deployment {
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
         let removed_rows = supports("removed-rows");
+        let compact_views = supports(COMPACT_VIEWS);
         let failed_parts = supports("failed-parts");
         let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
@@ -626,6 +628,7 @@ impl Deployment {
             restore_gap,
             mount_reuse,
             removed_rows,
+            compact_views,
             failed_parts,
             first_drawing,
             list_reason,
@@ -826,6 +829,7 @@ impl Deployment {
             restore_gap: false,
             mount_reuse: false,
             removed_rows: false,
+            compact_views: false,
             failed_parts: false,
             first_drawing: false,
             list_reason: false,
@@ -860,6 +864,7 @@ pub(crate) struct Lease {
     pub restore_gap: bool,
     pub mount_reuse: bool,
     pub removed_rows: bool,
+    pub compact_views: bool,
     pub failed_parts: bool,
     pub first_drawing: bool,
     /// The page can show why a list has no rows.

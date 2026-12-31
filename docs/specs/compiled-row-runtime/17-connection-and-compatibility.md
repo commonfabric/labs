@@ -187,6 +187,11 @@ named features.
   ([CLIENT-143](09-client-and-rendering.md)). A page that does not list it
   keeps what its own run of the handler did. A server that does not offer it
   states no such changes, and the page does the same.
+  With `compact-views`, a browser reads an update that names the row just
+  placed by its position in the edit sequence. A field with one label and
+  no references can carry that label directly and its text as UTF-8.
+  A session without this feature gets explicit identifiers, label and
+  reference lists, and UTF-16 text.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,

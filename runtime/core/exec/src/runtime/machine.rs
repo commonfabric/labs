@@ -950,7 +950,7 @@ impl<'p> Machine<'p, '_, '_> {
         let joined;
         let mut label = &slot.datum.label;
         if let Some(cell) = &slot.mutable {
-            joined = Self::join(self.labels, label, &cell.borrow().datum.label)?;
+            joined = self.passed_through(&cell.borrow().datum.label, label)?;
             label = &joined;
         }
         self.operand(label)?;

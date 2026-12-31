@@ -907,7 +907,7 @@ impl Live {
         branch: Option<u64>,
         (instance, mut installed, handler, required): (SpaceId, InstancePlan, HandlerId, Role),
         native: bool,
-        application: Option<Box<super::windows::Application>>,
+        mut application: Option<Box<super::windows::Application>>,
     ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
         let actor = peer.session.principal;
         if peer.access(&self).is_none_or(|r| r < required)
@@ -961,9 +961,10 @@ impl Live {
             });
             return Ok((self, Some(Outcome::Rejected { reason }), None));
         }
-        if let Err(reason) = statement::read(&message.statement) {
-            return Ok((self, Some(Outcome::Rejected { reason }), None));
-        }
+        let stated = match statement::read(&message.statement) {
+            Ok(stated) => stated,
+            Err(reason) => return Ok((self, Some(Outcome::Rejected { reason }), None)),
+        };
         let controls = ui.and_then(|_| {
             let id = branch.unwrap_or(0);
             self.application
@@ -1098,7 +1099,7 @@ impl Live {
             )?);
         }
         let home = installed.plan.reads_home();
-        let bound = peer.verified.write_bound();
+        let bound = statement::write_floor(peer.verified.write_bound(), stated.as_ref());
         let direct_prompt = !editor
             && !peer.session.acts_for
             && bound.is_none()
@@ -1113,11 +1114,12 @@ impl Live {
                 });
         let mut argument_class = self.application.public;
         let mut capture_class = None;
-        if branch.is_none()
-            && (home || direct_prompt || !certificates.is_empty() || bound.is_some())
+        // Replay uses the label on the logged argument, including on a branch.
+        if bound.is_some()
+            || (branch.is_none() && (home || direct_prompt || !certificates.is_empty()))
         {
             let (mut store, resume) = self.core.pause_rows()?;
-            if home {
+            if home && branch.is_none() {
                 self.application
                     .homes
                     .prepare_labels(actor, Some(&peer.verified), &mut store)?;
@@ -1135,6 +1137,11 @@ impl Live {
                 certificates.push(authored(actor));
             }
             let mut ids = labels.intern_labels(&mut store, &certificates)?;
+            // The walk that found the part preceded admission. The first
+            // press by a writer can add the class of its arguments here.
+            if let Some(part) = &mut application {
+                part.projection.classes = LabelStore::open(&store)?;
+            }
             if bound.is_some() && ui.is_some() {
                 capture_class = ids.pop();
             }
@@ -3844,6 +3851,20 @@ impl Execution<'_> {
             // Copy the rows only after each reference has the label of the
             // instance's existence (LABEL-32).
             client::tab_lists::state_lists(&mut world, &values.lists, &caller, &label);
+            // The path also names state rows of ancestor parts. Only rows
+            // bound in this world to a tab relation supply session inputs.
+            for key in state.keys() {
+                if plan
+                    .relations
+                    .get(&key.relation)
+                    .is_some_and(|relation| relation.scope == Scope::PerSession)
+                    && let Some(row) = world.rows.get(key)
+                {
+                    for (&field, value) in &row.fields {
+                        values.fields.insert((key.clone(), field), value.clone());
+                    }
+                }
+            }
         }
         if matches!(input, Input::Verb(..)) && installed.branch.is_none() {
             self.admit_calls(plan, handler, &mut world, &external, &mut labels);
@@ -4215,7 +4236,11 @@ impl Execution<'_> {
             }
             let value = value.map_err(|error| self.notes.unread(&world, error.into()))?;
             let place = world.inputs.get(&input);
-            let supplied = place.is_some_and(|place| values.fields.contains_key(place));
+            // A tab column of a mounted part came from the server's own
+            // read. Only the other tab inputs came with the event.
+            let supplied = place.is_some_and(|place| {
+                !state.contains_key(&place.0) && values.fields.contains_key(place)
+            });
             given.add(plan, input, &value, place, supplied);
             args.push(value);
         }

@@ -287,6 +287,7 @@ fn authenticate(
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
             (lease.removed_rows, "removed-rows"),
+            (lease.compact_views, session::COMPACT_VIEWS),
             (lease.failed_parts, "failed-parts"),
             (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
@@ -1128,6 +1129,11 @@ pub(crate) fn register(
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
     verified.removed_rows = lease.removed_rows;
+    verified.views = if lease.compact_views {
+        commonfabric_core_abi::ViewEncoding::Compact
+    } else {
+        commonfabric_core_abi::ViewEncoding::Base
+    };
     verified.failed_parts = lease.failed_parts;
     verified.list_reason = lease.list_reason;
     verified.parts = lease.parts;

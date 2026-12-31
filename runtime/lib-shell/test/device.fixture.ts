@@ -90,3 +90,35 @@ export function boundWelcomeBytes(
     },
   );
 }
+
+/** An IndexedDB factory for `binaryRecords`, over the entries of `data`. */
+export function recordStore(data: Map<string, unknown>) {
+  const store = {
+    get(key: string) {
+      const request: { result: unknown; onsuccess?: () => void } = {
+        result: structuredClone(data.get(key)),
+      };
+      queueMicrotask(() => request.onsuccess?.());
+      return request;
+    },
+    put: (value: unknown, key: string) => data.set(key, structuredClone(value)),
+    delete: (key: string) => data.delete(key),
+  };
+  return {
+    open() {
+      const open: { result: object; onsuccess?: () => void } = {
+        result: {
+          transaction() {
+            const tx: { objectStore(): typeof store; oncomplete?: () => void } =
+              { objectStore: () => store };
+            queueMicrotask(() => queueMicrotask(() => tx.oncomplete?.()));
+            return tx;
+          },
+          close() {},
+        },
+      };
+      queueMicrotask(() => open.onsuccess?.());
+      return open;
+    },
+  };
+}

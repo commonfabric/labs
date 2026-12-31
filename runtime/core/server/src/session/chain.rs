@@ -305,6 +305,7 @@ pub struct Verified {
     pub(crate) mount_reuse: bool,
     /// Whether the browser can read the rows that a policy names as removed.
     pub(crate) removed_rows: bool,
+    pub(crate) views: commonfabric_core_abi::ViewEncoding,
     /// Whether the browser can show that a sub-pattern is not drawn.
     pub(crate) failed_parts: bool,
     pub(crate) list_reason: bool,
@@ -432,6 +433,7 @@ pub(crate) fn direct(
         restore_gap: false,
         mount_reuse: false,
         removed_rows: false,
+        views: Default::default(),
         failed_parts: false,
         list_reason: false,
         parts: false,
@@ -651,6 +653,7 @@ pub(crate) fn verify_delegated(
         restore_gap: false,
         mount_reuse: false,
         removed_rows: false,
+        views: Default::default(),
         failed_parts: false,
         list_reason: false,
         parts: false,
@@ -687,7 +690,7 @@ pub(crate) fn redact_for_viewer(
             {
                 return;
             }
-            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. } => return,
+            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. } | Atom::Caveat { .. } => return,
             _ => {}
         }
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).expect("fixed key");

@@ -1330,7 +1330,7 @@ impl Harness {
         let mut decisions = Vec::new();
         let mut refused = false;
         let mut check = |subject, label: &Label| {
-            if mode != EnforcementMode::Disabled && !labels::within(label, ceiling) {
+            if mode != EnforcementMode::Disabled && !labels::observable(label, ceiling) {
                 refused |= enforcing(mode);
                 decisions.push(Decision {
                     reason: None,
@@ -1374,6 +1374,9 @@ impl Harness {
                 Some(stated) => labels::join(stated, default),
                 None => default.clone(),
             };
+            if let Some(binding) = &part.evidence {
+                labels::include_caveats(&mut label, &binding.label);
+            }
             check(Subject::PromptPart(index as u32), &label);
             if let Some(prompt) = &prompt {
                 labels::include_inputs(&mut label, prompt);
@@ -1386,6 +1389,7 @@ impl Harness {
             // bytes of this part, and name a capture unused by other turns.
             let evidence = part
                 .evidence
+                .filter(|_| labels::accepts_role(&label, part.role))
                 .filter(|evidence| {
                     evidence
                         .capture()
@@ -1406,7 +1410,7 @@ impl Harness {
                         })
                 });
             accepted.push(RecordedPart {
-                role: labels::role(part.role, evidence.is_some()),
+                role: labels::role(&label, part.role, evidence.is_some()),
                 content: part.content,
                 raw: Some(RecordedPartRaw {
                     stated_role: part.role,

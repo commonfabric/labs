@@ -91,6 +91,7 @@ pub enum KernelFault {
     UnknownLabel(LabelId),
     LabelIdsExhausted,
     InvalidExpiryClause,
+    InvalidCaveatClause,
     StaleMemoPosition {
         current: MemoPosition,
         proposed: MemoPosition,
@@ -109,6 +110,9 @@ impl fmt::Display for KernelFault {
         match self {
             Self::UnknownLabel(id) => write!(formatter, "unknown label ID {id:?}"),
             Self::LabelIdsExhausted => formatter.write_str("label IDs exhausted"),
+            Self::InvalidCaveatClause => {
+                formatter.write_str("a caveat needs a canonical kind and a clause of its own")
+            }
             Self::InvalidExpiryClause => formatter.write_str("expiry must be a singleton clause"),
             Self::StaleMemoPosition { current, proposed } => {
                 write!(
@@ -458,31 +462,6 @@ impl LabelDictionary {
         }
         let label = self.join_ids(&result, observation)?;
         Ok((subject.filter(|_| !ambiguous), label))
-    }
-
-    /// Removes the claims about one value, such as its author, from the shape
-    /// of a value that is assembled again.
-    pub fn without_authorship(&mut self, label: &TimedLabel) -> Result<TimedLabel, KernelFault> {
-        let original = self.resolve(label)?;
-        if !original
-            .integrity()
-            .iter()
-            .any(crate::IntegrityAtom::is_of_one_value)
-        {
-            return Ok(label.clone());
-        }
-        self.intern(FactoredLabel::new(
-            crate::Label {
-                confidentiality: original.confidentiality().to_vec(),
-                integrity: original
-                    .integrity()
-                    .iter()
-                    .filter(|atom| !atom.is_of_one_value())
-                    .cloned()
-                    .collect(),
-            },
-            original.exchange_units().to_vec(),
-        )?)
     }
 
     /// Adds an input to what a result depends on.
@@ -1399,8 +1378,10 @@ mod tests {
             let passed = labels.passed_on(&[&value], LedBy::Data(&inputs)).unwrap();
             let computed = labels.computed(&inputs);
             assert_eq!(computed, expected);
-            assert_eq!(labels.without_authorship(&passed), Ok(expected.clone()));
-            assert_eq!(labels.without_authorship(&computed), Ok(expected.clone()));
+            for source in [&passed, &computed] {
+                let inputs = labels.observed(source).unwrap();
+                assert_eq!(labels.computed(&inputs), expected);
+            }
 
             let mut subject = |value: &TimedLabel, claim| {
                 labels

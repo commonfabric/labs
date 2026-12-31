@@ -91,7 +91,7 @@ export function messageText(n: number): string {
 }
 
 /** Waits for a page, but not forever for one that never shows what it should. */
-async function within<T>(what: string, step: Promise<T>): Promise<T> {
+export async function within<T>(what: string, step: Promise<T>): Promise<T> {
   const failed = Promise.withResolvers<never>();
   const timer = setTimeout(
     () => failed.reject(new Error(`Nothing after a minute: ${what}`)),
@@ -306,7 +306,7 @@ const row = (label: string): Target => ({
 });
 
 /** Types a message in FabriChat, and returns the button that sends it. */
-async function compose({ page }: Tab, text: string) {
+export async function compose({ page }: Tab, text: string) {
   await page.locator("footer cf-textarea textarea").fill(text);
   return page.getByRole("button", { name: "Send", exact: true });
 }
@@ -472,8 +472,14 @@ export interface Prepared {
   /** The directory of the server, which no run changes. */
   home: string;
 
-  /** The key files of the two people. */
-  files: [string, string];
+  /** The DID of the deployment. */
+  deployment: string;
+
+  /** The key files of the voters. The first two people fill the apps. */
+  files: string[];
+
+  /** The key file of a person who can create a Home and is in no app yet. */
+  watcher: string;
 
   installed: Record<AppName, Installed>;
 
@@ -503,7 +509,7 @@ export async function explained(browser: Browser, step: () => Promise<void>) {
 }
 
 /** Makes a profile in the person's Home. FabriChat takes the name from it. */
-async function makeProfile(tab: Tab, home: string, name: string) {
+export async function makeProfile(tab: Tab, home: string, name: string) {
   const { page } = tab;
   await page.goto(home);
   // The tab, not the shell's own button for the profile.
@@ -550,12 +556,14 @@ export async function prepareApps(
   const keys = await Promise.all(
     files.map(async (file) => new SigningKey(await Deno.readFile(file))),
   );
+  const watcher = join(dir, "watcher.key");
+  await output(binary, ["keygen", watcher]);
   const home = join(dir, "server");
   const { deployment } = z.object({ deployment: z.string() }).parse(
     JSON.parse(
       await output(binary, [
         ...["init", home, "--listen", "127.0.0.1:0"],
-        ...files.flatMap((file) => ["--creator-key", file]),
+        ...[...files, watcher].flatMap((file) => ["--creator-key", file]),
         ...["--creator-limit", "10"],
       ]),
     ),
@@ -633,7 +641,9 @@ export async function prepareApps(
   return {
     version,
     home,
-    files: [files[0], files[1]],
+    deployment,
+    files,
+    watcher,
     messages,
     installed: installed as Record<AppName, Installed>,
   };

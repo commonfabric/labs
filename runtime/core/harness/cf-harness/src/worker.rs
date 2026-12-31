@@ -249,19 +249,17 @@ fn input_handle(
     })
 }
 
-impl Task {
-    /// The role of what the row holds without an author: the schema of the
-    /// result and the names of the inputs.
-    fn role(&self) -> PromptRole {
-        if self.quoted {
+impl Request {
+    /// The schema and the names of the inputs have no author of their own.
+    /// They keep the source constraints of the request and its space.
+    fn task_role(&self, label: &Label) -> PromptRole {
+        if label.0.has_caveat() || self.task.as_ref().is_some_and(|task| task.quoted) {
             PromptRole::Quote
         } else {
             PromptRole::Context
         }
     }
-}
 
-impl Request {
     /// Whether a result was recorded or the requester canceled.
     fn ended(&self) -> bool {
         matches!(self.status.as_str(), "completed" | "canceled")
@@ -433,6 +431,16 @@ fn narrow(profile: &Label, declared: Option<&Label>) -> Label {
     let clauses = &mut result.0.confidentiality;
     for left in &profile.0.confidentiality {
         for right in &declared.0.confidentiality {
+            // A caveat is a conjunct of its own (§3.1.8). Only a caveat
+            // admitted by both declarations belongs to their common bound.
+            if left != right
+                && left
+                    .iter()
+                    .chain(right)
+                    .any(|atom| matches!(atom, commonfabric_core_kernel::Atom::Caveat { .. }))
+            {
+                continue;
+            }
             let mut union = left.clone();
             union.extend_from_slice(right);
             union.sort();
@@ -742,6 +750,9 @@ fn request(field: &TypedField, issuer: &str, signer: &str, connector: bool) -> O
 /// The command that `subject` gave with the text `prompt` by pressing a
 /// control, as the server's label of the text records it (RUN-15).
 fn command(label: &Label, subject: &str, prompt: &str) -> Option<PromptEvidence> {
+    if label.0.has_caveat() {
+        return None;
+    }
     let digest = Digest::of(prompt.as_bytes()).to_bytes();
     let capture = label.0.integrity.iter().find_map(|atom| match atom {
         IntegrityAtom::PromptSlotBound(capture) if capture.commands(subject, digest) => {
@@ -817,7 +828,7 @@ fn role(label: &Label, subject: &str) -> PromptRole {
         IntegrityAtom::PromptSlotBound(capture) => capture.subject != subject,
         _ => false,
     });
-    if another {
+    if another || label.0.has_caveat() {
         PromptRole::Quote
     } else {
         PromptRole::Context
@@ -961,16 +972,14 @@ impl Worker {
     /// `governed` is the label of what the request's space governs.
     fn parts(row: &Request, subject: &str, governed: &Label) -> Vec<PromptPart> {
         let mut parts = vec![];
-        let context = |content: String| {
-            let mut label = confine(&row.response, governed);
-            label.0.integrity.clear();
-            PromptPart {
-                role: PromptRole::Context,
-                content: content.into(),
-                label: (!label.is_public()).then_some(label),
-                evidence: None,
-                data: None,
-            }
+        let mut context_label = confine(&row.response, governed);
+        context_label.0.integrity.clear();
+        let context = |content: String| PromptPart {
+            role: role(&context_label, subject),
+            content: content.into(),
+            label: (!context_label.is_public()).then(|| context_label.clone()),
+            evidence: None,
+            data: None,
         };
         if row.claims > 1 {
             parts.push(context(
@@ -980,7 +989,7 @@ impl Worker {
         if let Some(task) = &row.task {
             let text = format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text());
             parts.push(PromptPart {
-                role: task.role(),
+                role: row.task_role(&context_label),
                 ..context(text)
             });
         }
@@ -1007,7 +1016,7 @@ impl Worker {
             parts.push(PromptPart {
                 role: match (&evidence, &row.task) {
                     (Some(_), _) => PromptRole::DirectCommand,
-                    (None, Some(task)) if task.quoted => task.role(),
+                    (None, Some(task)) if task.quoted => PromptRole::Quote,
                     (None, _) => role(&label, subject),
                 },
                 content: prompt.clone().into(),
@@ -1346,7 +1355,7 @@ impl Worker {
         if task.parts.is_empty() {
             return Err((Configuration, "Missing prompt parts"));
         }
-        let above = |label: &Label| !can_write(&label.0, &self.ceiling.0);
+        let above = |label: &Label| !label.0.within_observation(&self.ceiling.0);
         if task.parts.iter().any(|(_, label)| above(&self.held(label))) {
             return Err((Refused, TEXT_ABOVE_CEILING));
         }
@@ -1506,10 +1515,11 @@ impl Worker {
                         .map_err(|_| "Cannot bind request input")?;
                     handles.insert(name, handle);
                 }
+                let label = self.held(&row.response);
                 parts.push(PromptPart {
-                    role: row.task.as_ref().map_or(PromptRole::Context, Task::role),
+                    role: row.task_role(&label),
                     content: serde_json::to_string(&handles)?.into(),
-                    label: Some(self.held(&row.response)),
+                    label: Some(label),
                     evidence: None,
                     data: None,
                 });
@@ -2453,9 +2463,32 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_structured_result_keeps_the_conversation_caveat() {
+        let mut conversation = Label::default();
+        conversation.0.confidentiality.push(vec![
+            commonfabric_core_kernel::Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32])
+                .unwrap(),
+        ]);
+        let labels = harness_records::EventLabels {
+            label_assumed: false,
+            event: None,
+            conversation: conversation.clone(),
+        };
+        let outcome = RunOutcome::Completed {
+            result: None,
+            message: Some("unstructured".into()),
+            ending: harness_records::Ending::Completed,
+        };
+        let (answer, bound) = terminal(outcome, Some(labels), true);
+        assert_eq!(answer.class, Some(AgentFailure::Other));
+        assert_eq!(bound, Some(conversation));
+    }
+
+    #[test]
     fn a_journaled_reason_matches_only_its_own_request_and_message() {
         let stored = json!({"requestId":"a","result":"No model."});
         let args = json!({"requestId":"a","result":"No model.","stopClass":"configuration"});
+        assert!(same_arguments("settle-request", &args, &args));
         assert!(same_arguments("settle-request", &stored, &args));
         assert!(!same_arguments("recordResult", &stored, &args));
         for other in [
@@ -2891,6 +2924,81 @@ mod stock_tests {
     }
 
     #[test]
+    fn a_caveated_part_requires_a_response_that_keeps_its_source() {
+        let mut label = Label::default();
+        label.0.confidentiality.push(vec![
+            Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap(),
+        ]);
+        let mut columns = Columns::default();
+        for (field_id, value) in [
+            (1, Value::Bytes(vec![7; 32])),
+            (2, Value::Text("settled".into())),
+            (6, Value::Text(json!([["ask", label]]).to_string())),
+            (13, Value::Int(0)),
+        ] {
+            columns.0.insert(
+                field_id,
+                TypedField {
+                    field_id,
+                    value: Some(value),
+                    labels: vec![Default::default()],
+                    ..fixture()
+                },
+            );
+        }
+        assert!(columns.request("unused").is_none());
+        columns.0.insert(
+            11,
+            TypedField {
+                field_id: 11,
+                value: Some(Value::Text(json!(label).to_string())),
+                ..fixture()
+            },
+        );
+        let row = columns.request("unused").unwrap();
+        assert_eq!(row.status, "completed");
+        assert_eq!(row.response, label);
+        assert_eq!(role(&row.label, "Ada"), PromptRole::Quote);
+
+        columns.0.get_mut(&13).unwrap().value = Some(Value::Text("invalid".into()));
+        assert!(columns.request("unused").is_none());
+        columns.0.get_mut(&13).unwrap().value = Some(Value::Int(0));
+        columns.0.get_mut(&1).unwrap().value = Some(Value::Text("invalid".into()));
+        assert!(columns.request("unused").is_none());
+    }
+
+    #[test]
+    fn a_plain_queue_needs_the_exact_layout_to_locate_the_prompt_caveat() {
+        let mut field = fixture();
+        field.value = Some(Value::Text("ask".into()));
+        assert!(request(&field, "Ada", "worker", false).is_none());
+        let mut row = std::collections::BTreeMap::from([
+            (1, Value::Array(vec![])),
+            (2, Value::Number(0.)),
+            (3, Value::Number(0.)),
+            (4, Value::Text("ask".into())),
+            (5, Value::Text("01".repeat(32))),
+            (6, Value::Opaque(Text::from("Ada").index_key().to_vec())),
+            (7, Value::Text(String::new())),
+            (8, Value::Text("waiting".into())),
+        ]);
+        field.labels = vec![Default::default(); 1 + row.len()];
+        field.labels[4].confidentiality.push(vec![
+            Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap(),
+        ]);
+        field.value = Some(Value::Record(row.clone()));
+        let read = |field: &TypedField| request(field, "Ada", "worker", false);
+        let plain = read(&field).unwrap();
+        assert_eq!(role(&plain.label, "Ada"), PromptRole::Quote);
+        assert!(request(&field, "Ben", "worker", false).is_none());
+        field.labels.pop();
+        assert!(read(&field).is_none());
+        row.remove(&4);
+        field.value = Some(Value::Record(row));
+        assert!(read(&field).is_none());
+    }
+
+    #[test]
     fn a_plain_request_needs_no_task_columns_but_a_schema_needs_its_inputs() {
         let mut columns = Columns::default();
         let mut set = |id, value| {
@@ -2970,6 +3078,13 @@ mod stock_tests {
                 ..Default::default()
             });
             assert_eq!(role(&label, "did:ada"), expected, "{label:?}");
+            let mut stored = label;
+            stored.0.confidentiality.push(vec![Atom::Caveat {
+                kind: commonfabric_core_kernel::PROMPT_RISK.into(),
+                source: [42; 32],
+            }]);
+            assert_eq!(role(&stored, "did:ada"), PromptRole::Quote);
+            assert!(command(&stored, "did:ada", "Order rye").is_none());
         }
     }
 
@@ -3076,6 +3191,33 @@ mod stock_tests {
                     .contains(&governed.0.confidentiality[0])
             );
         }
+
+        let risk = Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap();
+        request.task.as_mut().unwrap().parts[1]
+            .1
+            .0
+            .confidentiality
+            .push(vec![risk]);
+        let tainted = Worker::parts(&request, "Ada", &governed);
+        let order = |text: &str| {
+            tainted
+                .iter()
+                .find(|part| part.content.as_text() == Some(text))
+                .unwrap()
+        };
+        assert_eq!(order("Order rye").role, PromptRole::Quote);
+        assert!(order("Order rye").evidence.is_none());
+        assert!(order("Order rye").label.as_ref().unwrap().0.has_caveat());
+        assert_eq!(order("Order oat").role, PromptRole::DirectCommand);
+
+        let mut constrained = governed.clone();
+        constrained.0.confidentiality.push(vec![
+            Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [7; 32]).unwrap(),
+        ]);
+        let held = Worker::parts(&request, "Ada", &constrained);
+        assert!(held.iter().all(|part| part.role == PromptRole::Quote
+            && part.evidence.is_none()
+            && part.label.as_ref().unwrap().0.has_caveat()));
 
         // A plain queue can still hold the words and label of an earlier press.
         request.task = None;
@@ -3241,6 +3383,13 @@ mod stock_tests {
         assert_eq!(narrow(&profile, Some(&Label::default())), Label::default());
         assert_eq!(output_bound(&Label::default(), &profile), profile);
         assert!(output_bound(&Label::default(), &Label::default()).is_public());
+
+        let risk = vec![Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap()];
+        profile.0.confidentiality.push(risk.clone());
+        assert_eq!(narrow(&profile, Some(&declared)), expected);
+        declared.0.confidentiality.push(risk.clone());
+        expected.0.confidentiality.push(risk);
+        assert_eq!(narrow(&profile, Some(&declared)), expected);
     }
 
     fn queue(profiles: serde_json::Value) -> std::result::Result<Queue, serde_json::Error> {

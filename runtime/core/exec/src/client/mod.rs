@@ -1907,6 +1907,7 @@ impl BrowserCore {
             return publish(outdated());
         };
         let (id, plan) = (place.subscription, place.plan);
+        let source_template = place.template;
         let (receiver, path) = self.receiver(&place);
         let receiver = receiver.to_vec();
         let applied_owner = path.last().and_then(|step| {
@@ -2049,7 +2050,9 @@ impl BrowserCore {
         if reviewed && (self.overtaken(id, made) || self.snapshots[&id].needs_paint) {
             return publish(outdated());
         }
-        let session_local = binding.prediction == Prediction::SessionLocal;
+        // A part that the server draws keeps its tab columns on this connection.
+        // Only a locally composed part can apply its edits in the browser.
+        let session_local = binding.prediction == Prediction::SessionLocal && !projected;
         if !session_local && self.pending.len() >= MAX_PENDING {
             return Err(Refusal::Limit);
         }
@@ -2153,6 +2156,7 @@ impl BrowserCore {
             &gesture,
             source_binding,
             prediction::Place {
+                template: source_template,
                 row: row.as_ref(),
                 dropped: &dropped,
             },
