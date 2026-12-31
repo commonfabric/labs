@@ -356,10 +356,10 @@ Tests run with the place as a parameter where that is possible (`places`, plan
 
 Changes 6 to 9 do not need each other.
 
-In the test where Dan copies his note from Cabin to Home and leaves Cabin,
-change 4 of plan 2 adds `Space(Cabin)` to arguments that may come from stored
-data. Check that the copy is withheld until change 6 of plan 3 lets Dan read
-it again.
+Dan can still read a direct copy of his private note in Home after he leaves
+Cabin (decision 15). Test a copy made through a call separately. Change 4 of
+plan 2 adds `Space(Cabin)` to call arguments that may come from stored data.
+Until change 6 of plan 3, that copy is withheld after Dan leaves.
 
 3. **Lookup.** `lookup` beside `role` in `exec/src/roles.rs`. These places
    compute a role from the entries today and call it instead: `Members::me` for
