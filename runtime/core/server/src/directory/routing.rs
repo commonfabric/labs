@@ -3423,6 +3423,10 @@ impl Shared {
                 _ => None,
             })
             .collect();
+        // Sample before opening the snapshot that resolves these handles.
+        let version = (candidates.len() > 1)
+            .then(|| super::application::Lease::version(live.core.store()))
+            .flatten();
         let external = if candidates.is_empty() {
             BTreeMap::new()
         } else {
@@ -3436,14 +3440,18 @@ impl Shared {
                 leases.remove(&target);
                 continue;
             }
-            let source = match &target {
-                Target::Wish { space, .. } => Some(*space),
-                Target::Handle(handle) => external
-                    .get(&commonfabric_core_ir::identity::Id::from_bytes(*handle))
-                    .map(|a| a.space),
+            let (space, address) = match &target {
+                Target::Wish { space, .. } => (*space, None),
+                Target::Handle(handle) => {
+                    let key = commonfabric_core_ir::identity::Id::from_bytes(*handle);
+                    let Some(at) = external.get(&key) else {
+                        continue;
+                    };
+                    (at.space, version.map(|version| (at.instance, version)))
+                }
             };
-            if let Some(source) = source.filter(|source| *source != id) {
-                leases.insert(target, source);
+            if space != id {
+                leases.insert(target, super::application::Lease { space, address });
             }
         }
         let mut next = Watchers::new();
@@ -3481,7 +3489,7 @@ impl Shared {
                     .lease
                     .targets()
                     .iter()
-                    .filter_map(|t| leases.get(t))
+                    .filter_map(|t| leases.get(t).map(|lease| &lease.space))
                     .chain(&read.upstream)
                 {
                     if trigger {
@@ -21481,20 +21489,15 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 let branched = Some(branch);
                 (live, _, _) =
                     live.application_event(author, &message, &shared.policy, &effects, branched)?;
-                let (application, generation) = (&mut live.application, live.generation);
-                let report = live
-                    .core
-                    .merge_branch(merger.session, branch, now, |input| match input {
-                        Replay::Event(store, event) => application.replay(
-                            &live.notes,
-                            store,
-                            merger,
-                            event,
-                            (branch, generation),
-                            &shared.policy,
-                        ),
-                        _ => panic!("The branch has one event"),
-                    })
+                let mut merge = live.core.begin_merge(merger.session, branch, now).unwrap();
+                while let Some(mut replay) = merge.next(&mut live, |l| &mut l.core).unwrap() {
+                    let (live, step) = replay.parts();
+                    assert!(matches!(step.input(&mut live.core), Ok(Replay::Event(..))));
+                    let result = live.replay(merger, step, branch, &shared.policy);
+                    replay.record(result).unwrap();
+                }
+                let report = merge
+                    .finish(&mut live.core, commonfabric_core_store::schema::Value::Unit)
                     .unwrap();
                 let [(_, EventOutcome::Invocation { applied: true, .. })] = &report.outcomes[..]
                 else {

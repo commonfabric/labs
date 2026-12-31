@@ -218,8 +218,7 @@ pub enum IntegrityAtom {
     /// RULING-PENDING(LABEL-101) Provenance for one prompt invocation.
     #[cfg(not(target_arch = "wasm32"))]
     PromptSlotInfluence(Box<PromptSlotInfluence>),
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/169
-    /// A person gave exactly this text by a press.
+    /// A person gave exactly this text by a press (CFC §18.3.1.1).
     PromptSlotBound(Box<CommandCapture>),
 }
 

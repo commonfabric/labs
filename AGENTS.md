@@ -305,6 +305,9 @@ leaves out; read it when one fails, or before adding a check exemption.
 - `check-completion-slots` — a `cf` option or positional nobody decided about
   completing
 - `check-command-docs` — a public `cf` command missing help or a manual entry
+- `compare-row-plans` — a comparison that cannot run, or a plan change, refusal
+  or required effect for an unchanged pattern missing from the new files in
+  `runtime/core/compiler/plan-changes/`
 - `check-test-topology` — test surfaces the lanes fail to account for
 - `check-action-pins` — action revisions that disagree with their release tags
 - `check-host-boundary` — application logic inside compiled row hosts
