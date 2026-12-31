@@ -521,6 +521,8 @@ export class Renderer {
   readonly #startComposition: EventListener;
   readonly #endComposition: EventListener;
   readonly #afterComposition: EventListener;
+  readonly #leaveComposition: EventListener;
+  readonly #resumeComposition: EventListener;
   #composing: DomNode | null = null;
   #insertions = 0;
   #applying = false;
@@ -561,6 +563,32 @@ export class Renderer {
     // The control reports the composed text between these two listeners, so
     // the value that waited cannot replace it first.
     this.#afterComposition = () => this.#writeDeferred();
+    // A field can report its last change or lose focus without the input
+    // method ending the composition. Finish it before the report runs.
+    this.#leaveComposition = (event) => {
+      const field = this.#composing;
+      if (!field || !Object.is(event.target, field)) return;
+      // A window switch keeps the field active. A component can also send
+      // `cf-change` for each letter while the person is still composing.
+      const root = field.getRootNode?.() ?? this.#document;
+      if (event.type !== "change" && root.activeElement === field) return;
+      event.composedPath()[0]?.dispatchEvent(
+        new Event("compositionend", { bubbles: true, composed: true }),
+      );
+    };
+    this.#resumeComposition = (event) => {
+      // Some input methods keep composing after a native `change`.
+      const root = this.#root.getRootNode?.() ?? this.#document;
+      if (!this.#composing && Object.is(root.activeElement, event.target)) {
+        event.composedPath()[0]?.dispatchEvent(
+          new Event("compositionstart", { bubbles: true, composed: true }),
+        );
+      }
+    };
+    root.addEventListener("compositionupdate", this.#resumeComposition, true);
+    root.addEventListener("cf-change", this.#leaveComposition, true);
+    root.addEventListener("change", this.#leaveComposition, true);
+    root.addEventListener("blur", this.#leaveComposition, true);
     root.addEventListener("compositionstart", this.#startComposition, true);
     root.addEventListener("compositionend", this.#endComposition, true);
     root.addEventListener("compositionend", this.#afterComposition);
@@ -672,6 +700,14 @@ export class Renderer {
       true,
     );
     this.#root.removeEventListener("compositionend", this.#afterComposition);
+    this.#root.removeEventListener(
+      "compositionupdate",
+      this.#resumeComposition,
+      true,
+    );
+    this.#root.removeEventListener("cf-change", this.#leaveComposition, true);
+    this.#root.removeEventListener("change", this.#leaveComposition, true);
+    this.#root.removeEventListener("blur", this.#leaveComposition, true);
     this.#templates.clear();
   }
 
