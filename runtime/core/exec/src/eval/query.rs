@@ -1635,20 +1635,26 @@ impl Read<'_, '_> {
                         ArraySource::Member(handle, interface, field, mark) => {
                             let world = self.evaluator.world;
                             let slot = (*handle, *interface, Some(*field));
-                            let failed = || {
-                                // A list that failed is the reason that its rows have.
-                                let status = world.member_unavailable.get(&slot);
-                                status.filter(|status| status.failed())
+                            // A list that failed, or that the reader may not read, is
+                            // the reason that its rows have.
+                            let mut value = match world.member_values.get(&slot) {
+                                Some(array) => array.clone(),
+                                None => match world.member_unavailable.get(&slot) {
+                                    Some(status) if status.failed() => status.clone(),
+                                    Some(status)
+                                        if self.evaluator.isolated
+                                            && *status.value == Value::Bool(true) =>
+                                    {
+                                        let reader = self.evaluator.session;
+                                        cfc::withheld(&status.label, reader, self.labels)
+                                            .map_err(|_| Refusal::Refused)?
+                                    }
+                                    _ => return Err(Refusal::Refused),
+                                },
                             };
-                            let array = world
-                                .member_values
-                                .get(&slot)
-                                .or_else(failed)
-                                .ok_or(Refusal::Refused)?;
-                            let mut value = array.clone();
                             value.label = self
                                 .labels
-                                .observe(&array.label, mark)
+                                .observe(&value.label, mark)
                                 .map_err(|_| Refusal::Refused)?;
                             named = value;
                             (*handle, &named, true)

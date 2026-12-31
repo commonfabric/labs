@@ -5574,7 +5574,7 @@ async fn a_private_answer_stays_private_in_the_table_of_an_earlier_public_reques
         CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
     };
 
-    use commonfabric_core_server::protocol::{Refusal, ServerMessage};
+    use commonfabric_core_server::protocol::ServerMessage;
 
     let source = |request: &str| {
         format!(
@@ -5639,10 +5639,14 @@ export default pattern((s:PatternState<State>)=>{{
     // Only the writer can ask with the stored prompt. The other person
     // gets neither the private answer nor the earlier public answer.
     let (_reader, after) = read_answer(&server, view, 2).await;
-    assert!(
-        matches!(&after, ServerMessage::Refusal(r) if matches!(r.reason, Refusal::NotFound)),
-        "{after:?}"
-    );
+    // The page opens and says that the answer is not theirs to read (VIEW-83).
+    let ServerMessage::First(page) = &after else {
+        panic!("{after:?}")
+    };
+    assert!(refuses_a_value(&page.rows), "{after:?}");
+    for text in ["a hidden answer", "an open answer"] {
+        assert!(!shows(&after, text), "{text}");
+    }
     // Storing the very same words as the other writer gives that writer
     // a request of their own. It cannot revive the first writer's answer.
     run_verb_as(server.ready.address, &second, "hide", 10, 2).await;
@@ -5700,6 +5704,20 @@ fn shows(message: &commonfabric_core_server::protocol::ServerMessage, text: &str
         ServerMessage::Frame(frame) => frame.deltas.iter().any(|d| has_text(&d.delta, text)),
         _ => false,
     }
+}
+
+/// Whether rows say that a value is withheld from their reader.
+fn refuses_a_value(rows: &[u8]) -> bool {
+    use commonfabric_core_ir::plan::UnavailableReason::Refused;
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+
+    let edits = decode_projection(rows, false).unwrap();
+    edits.values().flatten().any(|edit| {
+        matches!(edit, Edit::Update { fields, .. } if fields
+            .values()
+            .flatten()
+            .any(|field| field.reason == Some(Refused) && field.value.is_none()))
+    })
 }
 
 /// Answers the next model request, which must have `prompt`, and waits until the

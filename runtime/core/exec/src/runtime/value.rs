@@ -393,7 +393,7 @@ impl Datum {
     }
 
     /// Whether the reader of the view may not have this value (VIEW-83).
-    pub(crate) fn withheld(&self) -> bool {
+    pub fn withheld(&self) -> bool {
         matches!(*self.value, Value::Reason(UnavailableReason::Refused))
     }
 

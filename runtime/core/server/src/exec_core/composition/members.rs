@@ -985,7 +985,7 @@ impl Frame {
                 report_export(decl, export.view, true);
                 let label = checked(label)?.ok_or("Unlabeled export failure")?;
                 let reason = Datum::new(Value::Reason(UnavailableReason::Error), label);
-                return self.projection(export.view, reason, labels);
+                return self.projection(decl, export.view, reason, labels);
             }
             other => checked(other.map_err(|failed| failed.refusal))?,
         }
@@ -1049,7 +1049,7 @@ impl Frame {
                     let floor = floor.ok_or("Missing export policy")?;
                     datum.label = labels.passed_on(&[&datum.label], LedBy::Declared(floor))?;
                 }
-                return self.projection(view, datum, labels);
+                return self.projection(decl, view, datum, labels);
             }
         };
         let floor = match decl.plan.views[&view].label {
@@ -1080,7 +1080,7 @@ impl Frame {
                 }
                 value => checked(value.map_err(|failed| failed.refusal))?,
             };
-            let export = self.projection(view, datum, labels)?;
+            let export = self.projection(decl, view, datum, labels)?;
             return Ok(export.map(|export| Projection {
                 rows,
                 remaining,
@@ -1108,16 +1108,24 @@ impl Frame {
         if let Some(floor) = floor {
             datum.label = labels.passed_on(&[&datum.label], LedBy::Declared(floor))?;
         }
-        self.projection(view, datum, labels)
+        self.projection(decl, view, datum, labels)
     }
 
     fn projection(
         &self,
+        decl: &Declaration,
         view: ViewId,
         datum: Datum,
         labels: &mut LabelDictionary,
     ) -> HostResult<MemberOutcome<Projection>> {
-        if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
+        // A field that the reader may not read is refused alike whether the view
+        // passes it on or computes with it. A row of another space can be refused
+        // for a reason that only the reader may know.
+        let field = datum.withheld()
+            && self.world.references.is_empty()
+            && decl.plan.refuses_only_fields(view);
+        let readable = commonfabric_core_exec::cfc::readable;
+        if field || !readable(&datum, self.session.clearance(), labels)? {
             return Ok(Err(Unreadable::Refused(labels.public())));
         }
         Ok(Ok(Projection {

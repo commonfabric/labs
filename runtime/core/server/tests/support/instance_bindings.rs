@@ -2666,13 +2666,7 @@ export const Page = pattern((s: PatternState<State>) => ({
     let list = page.views.active["entry#Page.inDeclared"];
     // The declaration now names Ben as the reader of the new value.
     assert!(holds(&rows(&mut ben, app, list, None).await, "new owner"));
-    assert!(matches!(
-        read(&mut ana, app, list, vec![], None).await,
-        ServerMessage::Refusal(RefusalMessage {
-            reason: Refusal::NotFound,
-            ..
-        })
-    ));
+    assert_withheld(read(&mut ana, app, list, vec![], None).await, "new owner");
     let event = unit_event(&mut ana, app, "rewrite", 13).await;
     let reply = invoke(&mut ana, event).await;
     let class = refused(&reply.replies[0].kind);
