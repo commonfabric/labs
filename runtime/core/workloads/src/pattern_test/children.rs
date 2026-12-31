@@ -46,6 +46,21 @@ impl Children {
         rules.any(|rule| matches!(rule.principal, RulePrincipal::Writer { .. }))
     }
 
+    /// Gives a new instance the labels that the store keeps with its values.
+    pub(super) fn labeled(
+        child: Created,
+        pending: &Child,
+        labels: &mut LabelDictionary,
+        store: &Store,
+    ) -> Result<Created> {
+        let classes = LabelStore::open(store).map_err(debug)?;
+        let state = pending.labeled(child.state, &classes, labels);
+        Ok(Created {
+            state: state.map_err(debug)?,
+            ..child
+        })
+    }
+
     pub(super) fn insert(&mut self, child: Created) {
         self.committed.insert(child.state.id, child);
     }

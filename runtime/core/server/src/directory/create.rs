@@ -1047,6 +1047,8 @@ impl Drop for WriterLock {
 
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
+    /// What the last events left in their tabs.
+    pub(super) answers: Arc<crate::exec_core::answers::Answers>,
     pub(super) plans: Arc<VerifiedPlans>,
     pub(super) weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
@@ -1055,6 +1057,12 @@ pub(crate) struct Shared {
     pub(crate) remote: Arc<dyn super::remote::RemoteView>,
     /// Signals each new answer to the events that wait for one.
     pub(super) arrivals: tokio::sync::watch::Sender<()>,
+    /// Names each space that is created here, whose files come to this server, or
+    /// that this server recovers.
+    pub(super) arrived: tokio::sync::broadcast::Sender<SpaceId>,
+    /// The scans that wait for word about a session, by space and ingress.
+    pub(super) undecided_scans:
+        Mutex<BTreeMap<(SpaceId, u64), tokio_util::sync::CancellationToken>>,
     /// The host's runtime. The directory can open before it starts.
     pub(super) runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The recovery of each space that a gated directory defers until the
@@ -1063,6 +1071,9 @@ pub(crate) struct Shared {
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
+    /// What tells whether a delegation was revoked, for work that goes on without
+    /// its session. Without this, nobody can say.
+    pub(super) delegations: Mutex<Option<crate::lifecycle::chain::Policy>>,
     /// The timers for events that a read caused, with the sessions that wait.
     pub(super) held_reads: Mutex<BTreeMap<super::routing::HeldRead, super::routing::ReadTimer>>,
     pub(super) homes: crate::exec_core::roots::Homes,
@@ -1331,11 +1342,15 @@ impl Directory {
             gate,
             remote,
             arrivals: Default::default(),
+            arrived: tokio::sync::broadcast::channel(16).0,
+            undecided_scans: Default::default(),
             runtime: Default::default(),
             recovering: Default::default(),
             file_deadlines: Default::default(),
             #[cfg(test)]
             collected: Default::default(),
+            // No delegation is revoked in a test that does not say otherwise.
+            delegations: Mutex::new(cfg!(test).then(crate::lifecycle::chain::Policy::local)),
             held_reads: Default::default(),
             heads: homes.heads.clone(),
             homes,
@@ -1364,6 +1379,7 @@ impl Directory {
             followed: Default::default(),
             commits: Default::default(),
             columns: Default::default(),
+            answers: Default::default(),
             plans: Default::default(),
             withdrawal: Default::default(),
             authority: Default::default(),
@@ -1445,6 +1461,7 @@ impl Directory {
             Arc::downgrade(&self.shared),
             sessions,
         )?;
+        *self.shared.delegations.lock().unwrap() = Some(policy.clone());
         Ok(())
     }
 
@@ -1920,6 +1937,10 @@ impl SpaceSlot {
                     .read(commonfabric_core_store::events::pending_internal)?
                     .is_empty();
             application.sweep_journal(&dispatcher, policy);
+            // The next opening tries again.
+            if let Err(error) = super::restore::forget_unused_causes(dispatcher.outbox()) {
+                crate::auth::log_error("Cannot delete records of answered requests", error);
+            }
             store = dispatcher.into_store();
         }
         application.restore_calls(&mut reader)?;
@@ -2605,6 +2626,7 @@ impl Shared {
             })
             .collect();
         self.columns.sweep();
+        self.answers.sweep();
         self.plans.sweep();
         let mut parked = 0;
         let mut failure = None;
@@ -2814,6 +2836,28 @@ impl Shared {
         Ok(())
     }
 
+    /// A press and a received call both run a handler under the space's
+    /// turn. Save its new authority before firing any insertion handlers.
+    pub(super) fn finish_membership(
+        &self,
+        id: SpaceId,
+        slot: &mut SpaceSlot,
+        previous: u64,
+    ) -> HostResult<()> {
+        let live = slot.live.as_ref().expect("live directory entry");
+        if live.core.deleted() {
+            return self.delete(id, slot);
+        }
+        if live.core.membership_position() == previous {
+            return Ok(());
+        }
+        if let Err(error) = checkpoint(&self.space_root(id), id, live.core.store()) {
+            slot.fence(&*error);
+            return Err(error);
+        }
+        slot.update(|live| live.inserted_members(previous, &self.policy))
+    }
+
     pub(super) fn delete(&self, id: SpaceId, slot: &mut SpaceSlot) -> HostResult<()> {
         slot.shut();
         let result = self.remove(id, slot);
@@ -2852,6 +2896,8 @@ impl Shared {
         let result = self.create_in_turn(actor, g, &mut turn, reviews)?;
         if matches!(result, CreateResult::Created { .. }) {
             turn.finish_permit()?;
+            // Without a receiver, nobody waits for a space.
+            let _ = self.arrived.send(g.space_id);
         }
         Ok(result)
     }
@@ -3104,6 +3150,7 @@ impl Shared {
             }
             shared.resume_stalled()?;
         }
+        let _ = self.arrived.send(id);
         let mut recovering = self.recovering.lock().unwrap();
         if deliver {
             recovering.insert(id, Recovery::Deliver);
@@ -3255,6 +3302,7 @@ impl Shared {
             self.space_roots.write().unwrap().insert(id, root);
         }
         self.clear_departed(id);
+        let _ = self.arrived.send(id);
         Ok(())
     }
 

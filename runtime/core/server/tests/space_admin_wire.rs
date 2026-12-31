@@ -7152,6 +7152,8 @@ mod list_positions;
 #[path = "support/lent_lists.rs"]
 mod lent_lists;
 
+#[path = "support/instances_beside_parts.rs"]
+mod instances_beside_parts;
 #[path = "support/named_readers.rs"]
 mod named_readers;
 #[path = "support/older_fields.rs"]
@@ -7190,6 +7192,8 @@ mod root_upgrades;
 mod saved_types;
 #[path = "support/shared_text_edits.rs"]
 mod shared_text_edits;
+#[path = "support/stored_readers.rs"]
+mod stored_readers;
 #[path = "support/stricter_labels.rs"]
 mod stricter_labels;
 #[path = "support/typed_fields.rs"]
@@ -8393,21 +8397,26 @@ type Private = Confidential<Default<string, "">, readonly [User]>;
 type State = {{secret: Private; kept: Private; log: Default<string, "">}};
 const keep = handler<{{text: string}}, State>(({{text}}, s) => {{ s.kept = text; }});
 const say = handler<{{text: string}}, State>(({{text}}, s) => {{ s.log = `${{s.log}}${{text}}`; }});
+const touch = handler<void, State>((_, s) => {{ s.log = "touched"; }});
 const hide = handler<void, State>((_, s) => {{ s.secret = "a secret"; }});
 export const Requests = pattern((s: PatternState<State>) => {{
     const store = keep(s);
     const speak = say(s);
     {request}
-    return {{store, speak, hide: hide(s), state: {state}.pending ? "waits" : "done"}};
+    return {{store, speak, touch: touch(s), hide: hide(s), state: {state}.pending ? "waits" : "done"}};
 }});
 "#
         )
     };
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
     let done = || Value::text(&"done".into());
-    for (n, first, second) in [(10, secret, public), (11, public, secret)] {
+    for (n, first, second, write) in [
+        (10, secret, public, true),
+        (11, public, secret, true),
+        (12, public, secret, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
         let target = (id(n), create(&mut owner, &genesis(n, 1, 7)).await);
         let join = SpaceVerb::Grant(person(3), Role::Reader);
         commit(&mut owner, target, 3, join).await;
@@ -8428,7 +8437,10 @@ export const Requests = pattern((s: PatternState<State>) => {{
             panic!("{frame:?}")
         };
         let app = (target.0, instance.as_slice().try_into().unwrap());
-        invoke_unit(&mut owner, app, "hide", 5).await;
+        // A write starts the request. Touch the log to leave the secret
+        // at its default in the case without a writer.
+        let start = if write { "hide" } else { "touch" };
+        invoke_unit(&mut owner, app, start, 5).await;
         until_shown(&mut owner, app, state, done()).await;
 
         // The first save makes the request continue the row. The third gives the
@@ -8440,7 +8452,11 @@ export const Requests = pattern((s: PatternState<State>) => {{
                 _ => second.1.to_owned(),
             };
             let mut reader = server.connect(3).await;
-            if first == secret {
+            // The old row keeps its readers. After the rename, the view
+            // also needs the current request's input, which only the
+            // writer can read once they have stored it. An untouched
+            // default has no writer.
+            if first == secret || (revision > 1 && second == secret && write) {
                 assert_hidden(&mut reader, app, state).await;
             } else {
                 assert_value(&rows(&mut reader, app, state, None).await, done());
@@ -8466,7 +8482,8 @@ export const Requests = pattern((s: PatternState<State>) => {{
                 panic!("{saved:?} {report:?}")
             };
             lock = String::from_utf8(next).unwrap();
-            invoke_unit(&mut owner, app, "hide", 8 + revision as u8).await;
+            let verb = if revision == 3 { "hide" } else { start };
+            invoke_unit(&mut owner, app, verb, 8 + revision as u8).await;
             until_shown(&mut owner, app, state, done()).await;
         }
         // The new run has a row of its own, with the label of its own input.
@@ -8476,8 +8493,8 @@ export const Requests = pattern((s: PatternState<State>) => {{
         } else {
             assert_value(&rows(&mut reader, app, state, None).await, done());
         }
+        server.stop().await;
     }
-    server.stop().await;
 }
 
 #[path = "support/referenced_rows.rs"]

@@ -720,6 +720,7 @@ impl ExecSpaceCore {
             let record = store
                 .read(|s| commonfabric_core_store::log::read_batch(s, head.generation, batch))?
                 .ok_or("Missing external batch")?;
+            changed.extend(record.space_row_keys()?);
             changed.extend(
                 record
                     .prior_rows

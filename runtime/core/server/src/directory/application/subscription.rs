@@ -736,10 +736,7 @@ impl Subscription {
             .wishes()
             .filter(|wish| wish.source == commonfabric_core_ir::plan::WishSource::Home)
         {
-            for source in [Some(peer.session.principal), peer.verified.read_home()]
-                .into_iter()
-                .flatten()
-            {
+            for source in peer.homes() {
                 if dependencies.contains(&source.0) {
                     targets.insert(Target::Wish {
                         space: source.0,

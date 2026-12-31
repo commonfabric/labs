@@ -86,6 +86,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("cause", "enum"),
             ("evidenceDigest?", "bytes"),
             ("surface?", "enum"),
+            ("pattern?", "bytes"),
         ],
         5 => &[
             ("note", "bytes"),
@@ -301,6 +302,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
                 ("bindings", "record"),
                 ("root", "bool"),
                 ("initial?", "bytes"),
+                ("purpose?", "enum"),
             ],
             Bind => &[
                 ("instance", "bytes"),
@@ -572,7 +574,7 @@ impl Live {
         direct: bool,
         label: &commonfabric_core_kernel::FactoredLabel,
         labels: &commonfabric_core_store::labels::LabelStore,
-        branch: Option<u64>,
+        reader: Option<commonfabric_core_store::events::PrincipalId>,
     ) -> bool {
         let allows = |person| {
             let limit = if person == peer.session.principal {
@@ -586,8 +588,7 @@ impl Live {
             };
             crate::describe::clearance(person, labels, limit.as_ref()).allows(label)
         };
-        direct && allows(peer.session.principal)
-            || branch.is_none() && peer.reader(self).is_some_and(allows)
+        direct && allows(peer.session.principal) || reader.is_some_and(allows)
     }
 
     /// The person of this session, who follows the delegated exports of an
@@ -600,21 +601,29 @@ impl Live {
         // A policy that names the current person means the one whose access this
         // read uses. A session that may not read here itself reads for another
         // person, and only with the access of that person.
-        let access = peer.access(self);
         let reads = peer.direct_read(self).is_some_and(|role| role.can_read());
-        let reader = || peer.reader(self).filter(|_| branch.is_none());
-        let person = (!reads).then(reader).flatten();
-        let direct = person.is_none() && access.is_some();
-        crate::resolve::PathReader::new(
+        let grant = peer.reader(self).filter(|_| branch.is_none());
+        let person = grant.filter(|_| !reads);
+        let direct = person.is_none() && peer.access(self).is_some();
+        let admits = |direct, reader| {
+            Box::new(
+                move |label: &Label, labels: &commonfabric_core_store::labels::LabelStore| {
+                    label
+                        .clone()
+                        .try_into()
+                        .is_ok_and(|shape| self.admits(peer, direct, &shape, labels, reader))
+                },
+            )
+        };
+        let path = crate::resolve::PathReader::new(
             crate::auth::did(&person.unwrap_or(peer.session.principal).0),
-            Box::new(move |label, labels| {
-                label
-                    .clone()
-                    .try_into()
-                    .is_ok_and(|shape| self.admits(peer, direct, &shape, labels, branch))
-            }),
+            admits(direct, person),
         )
-        .with_plans(&self.application.plans)
+        .with_plans(&self.application.plans);
+        match grant.filter(|_| reads) {
+            Some(owner) => path.with_grant(crate::auth::did(&owner.0), admits(false, grant)),
+            None => path,
+        }
     }
 
     /// Checks current authority and existence labels on a retained instance.
@@ -659,7 +668,15 @@ impl Live {
                 confidentiality: l.confidentiality().to_vec(),
                 integrity: l.integrity().to_vec(),
             };
-            if !l.exchange_units().is_empty() || !self.admits(peer, direct, l, &labels, branch) {
+            if !l.exchange_units().is_empty()
+                || !self.admits(
+                    peer,
+                    direct,
+                    l,
+                    &labels,
+                    peer.reader(self).filter(|_| branch.is_none()),
+                )
+            {
                 return Ok(None);
             }
             label
@@ -1543,6 +1560,7 @@ impl Demand {
                             Some(cause(c.cause)),
                             c.evidence_digest.map(|b| Value::Bytes(b.to_vec())),
                             c.surface.map(|s| Value::Enum(s as u32)),
+                            c.pattern.map(|hash| Value::Bytes(hash.to_vec())),
                         ],
                     );
                 }

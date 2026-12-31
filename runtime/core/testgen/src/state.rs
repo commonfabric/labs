@@ -215,6 +215,7 @@ pub enum Target {
     Membership(RelationId),
     Handler(HandlerId),
     Effect(EffectId),
+    Space,
     Member(InterfaceId, VerbId),
     Verb(Id),
     Collection(Id),
@@ -399,6 +400,7 @@ impl Catalog {
         let mut targets = vec![
             Target::Handler(schema::RECEIVE),
             Target::Effect(schema::REQUEST),
+            Target::Space,
             Target::Member(schema::BOUND, schema::RECEIVE_VERB),
             Target::Instance(schema::CHILD),
             Target::Instance(schema::CHILD_REF),

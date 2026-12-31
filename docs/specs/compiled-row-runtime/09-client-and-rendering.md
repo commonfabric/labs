@@ -696,6 +696,13 @@ instance of the sub-pattern's template per item.
   entering the window, and through a remount.
 - **CLIENT-39.** An event from an item names the verb and the owning row. Two
   items of one list that bind the same verb send events for different rows.
+  When the connection needs the stored row identifier, a gesture on an item
+  waits for unanswered events of the same instance that preceded the item's
+  appearance. One of them may have created the row, even if a filter first
+  showed it later. The browser applies their answers before entering the
+  gesture, and later gestures wait behind it. A connection that accepts the
+  creating event and allocation site can send the gesture with that
+  dependency (CLIENT-44).
 - **CLIENT-40.** A session draft of an item is a row in the session
   partition, keyed by the site and the owning row. A trusted action's
   bindings in an item belong to that item's row.
@@ -724,7 +731,10 @@ instance of the sub-pattern's template per item.
   An applied sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
   viewer says "This page does not exist, or you cannot open it." at its own place. The server
   draws a sub-pattern with stored scalar fields of its own. Each application
-  reads the fields of its place and owning instance or row (DATA-36). A session
+  reads the fields of its place and owning instance or row (DATA-36). Where
+  the server draws the sub-patterns of a page, a value that only they read
+  can arrive in the sub-pattern's own window alone. The page's column is then
+  empty and keeps its label. A session
   field can appear beside the instances the page shows. The server draws its
   declared initial value when the page supplies none. A browser that
   draws the parts itself also cannot draw one with a handler that writes a stored
@@ -1176,7 +1186,7 @@ server's durable store (DATA-24).
   - The handler belongs to a parent pattern and an embedded child calls it.
   - The event is on a branch.
   - The outcome reaches the client without the deltas of its frame, or from
-    the receipt of an earlier run.
+    the receipt of an earlier run. CLIENT-144 has an exception.
 
   A value of the client's own run can name a row that this run created. It
   becomes the server's row if two conditions hold. Every run of the event on
@@ -1222,6 +1232,30 @@ server's durable store (DATA-24).
   labels of withheld lists and values. For each atom that the server can
   redact it counts the larger of the stated and redacted sizes (CLIENT-89).
   If it cannot pack the changes, it states no lists.
+- **CLIENT-144.** A connection can end between the commit of an event and its
+  answer. The server therefore keeps in memory for a while what CLIENT-54
+  returns, with no copy in the store of the space (DATA-24). It gives this only
+  to a session with the signing key of the one that sent the event, when that
+  session asks for the outcome of the same event (CALL-18) and shows its
+  instance. The session must also learn as much of the lists of its tab as the
+  first one (CLIENT-143). The values then come in a frame together with the
+  outcome, before the answer to the question, and the client applies them as it
+  does with the first answer. The server checks what the session may read when it
+  sends the values. A right that the person lost meanwhile withholds them like
+  any other value of CLIENT-54. The server keeps the values for ten minutes at
+  most, up to 1 MiB for each signing key and 16 MiB in all. It counts the
+  packed changes, the labels kept on the server and the entry itself.
+  For a call into another space these limits apply from the time the call
+  starts. The values are available for recovery only after a visible commit.
+  A view that stays open gets its live answer even if the server has dropped
+  the recovery copy. The server drops the oldest entries first, and a restart
+  drops all of them. If a client had to ask for the outcome, gets it without
+  the values, and cannot tell itself what the event changed in the tab, it
+  keeps what the tab contains. This includes a press that read the clock or a handler that can
+  draw random numbers, since the server supplies those values. The client says
+  that the action was saved and that the page did not learn what it changed
+  there, so the person does not repeat it. A client
+  asks only after it subscribed again.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
@@ -1951,7 +1985,15 @@ collaboration were compared against the real-time targets:
   CLIENT-65 applies to all its words. A change during the press, including
   a change of a name supplied by the host, cancels the press.
 
-  A pattern's view asks the person to make a space or to change one with
+  A reviewed control signs its displayed grants, removals and deletions in
+  display order, together with the template evidence. The host resolves
+  `"here"` to the subscription's space. The server reconstructs each act from
+  the disclosed holes of the corresponding `cf-access` and the authenticated
+  space. A handler calls `space().give`, `space().take` or `space().delete`
+  with these terms. The kernel checks each change under SPACE-18. A call to
+  `space().leave()` needs no review (SPACE-19).
+
+  A view can also ask the shell to make a space or to change one with
   `cf-space-act`. Its `act` is one of five:
 
   | Act | The view proposes | The shell sends |

@@ -580,6 +580,10 @@ export function socketWelcome(socket: WebSocket) {
   return welcomes.get(socket);
 }
 
+/** Publication to follow for a named root. The server binds its inputs. */
+export type RootSource = { space: string; publisher: string };
+export type DefaultRoots = { home: RootSource; profile: RootSource };
+
 /** Resolves the signed endpoint and system lineages for one deployment. */
 export async function directoryEndpoint(
   origin: URL,
@@ -612,25 +616,38 @@ export async function directoryEndpoint(
   }
   if (socket.protocol === "https:") socket.protocol = "wss:";
   else if (socket.protocol === "http:") socket.protocol = "ws:";
-  const homeRoot: unknown = description.system_patterns?.home_root;
-  if (
-    homeRoot !== undefined &&
-    (typeof homeRoot !== "string" || !/^[0-9a-f]{64}$/.test(homeRoot))
-  ) {
-    throw new Error("Invalid Home lineage");
-  }
-  const profileRoot: unknown = description.system_patterns?.profile_root;
-  if (
-    profileRoot !== undefined &&
-    (typeof profileRoot !== "string" || !/^[0-9a-f]{64}$/.test(profileRoot))
-  ) {
-    throw new Error("Invalid Profile lineage");
-  }
+  const listing = description.system_patterns;
+  const roots = listing?.default_roots;
+  const root = (declaration: typeof roots, fallback: unknown) => {
+    const { source, inputs, lineage } = declaration ?? {};
+    if (
+      roots !== undefined && (
+        typeof source?.space !== "string" || !parseDid(source.space) ||
+        source.publisher !== description.identity ||
+        !inputs || typeof inputs !== "object" || Array.isArray(inputs)
+      )
+    ) throw new Error("Invalid default root");
+    const id: unknown = roots === undefined ? fallback : lineage;
+    if (id === undefined && roots === undefined) return;
+    if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) {
+      throw new Error("Invalid root lineage");
+    }
+    return id;
+  };
+  const homeRoot = root(roots?.home, listing?.home_root);
+  const profileRoot = root(roots?.profile, listing?.profile_root);
+  const defaultRoots: DefaultRoots | undefined = roots === undefined
+    ? undefined
+    : {
+      home: roots.home.source,
+      profile: roots.profile.source,
+    };
   return {
     socket,
     identity: description.identity as string,
     homeRoot,
     profileRoot,
+    defaultRoots,
     received,
     date,
   };
@@ -639,13 +656,14 @@ export async function directoryEndpoint(
 /** Opens a standalone directory socket after checking the pinned deployment. */
 export async function directorySocket(base: string, identity: string) {
   const origin = new URL(base);
-  const { socket, homeRoot, profileRoot } = await directoryEndpoint(
-    origin,
-    identity,
-  );
+  const { socket, homeRoot, profileRoot, defaultRoots } =
+    await directoryEndpoint(
+      origin,
+      identity,
+    );
   const ws = new WebSocket(socket, "cf-row-v1");
   authorities.set(ws, origin.host);
-  return { socket: ws, homeRoot, profileRoot };
+  return { socket: ws, homeRoot, profileRoot, defaultRoots };
 }
 
 /** Opens the session endpoint from a verified deployment description. */
@@ -843,6 +861,9 @@ export interface RowTransportListener {
 
 /** A reconnectable, binary, ordered connection owned by one host. */
 export interface RowTransport {
+  /** The transport needs the server's row ID to address a press on an item. */
+  readonly requiresStoredOwner?: boolean;
+
   /** Authenticated limits for this connection. */
   readonly welcome?: Welcome;
 
@@ -893,6 +914,11 @@ export class WebSocketRowTransport implements RowTransport {
   #deployment?: string;
   #retry?: ReturnType<typeof setTimeout>;
   #attempt = 0;
+
+  /** @inheritDoc */
+  get requiresStoredOwner() {
+    return true;
+  }
 
   /** @inheritDoc */
   get welcome() {

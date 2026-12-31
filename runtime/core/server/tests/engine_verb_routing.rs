@@ -618,10 +618,8 @@ async fn a_control_uses_the_role_and_verb_of_its_own_handler() {
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn an_optional_wish_distinguishes_a_missing_home_from_one_outside_the_session() {
-    use commonfabric_core_identity::{Covered, Scope};
-    let source = BOARD
+fn board_that_wishes_for_a_topic() -> String {
+    BOARD
         .replace("type BlobRef", "type Wish, type BlobRef")
         .replace(
             "type Board = {",
@@ -632,7 +630,13 @@ async fn an_optional_wish_distinguishes_a_missing_home_from_one_outside_the_sess
   s.title = "Closed";"#,
             r#"Pick<Board, "title" | "topic">>((_, s) => {
   s.title = s.topic ?? "No topic";"#,
-        );
+        )
+}
+
+#[tokio::test]
+async fn an_optional_wish_distinguishes_a_missing_home_from_one_outside_the_session() {
+    use commonfabric_core_identity::{Covered, Scope};
+    let source = board_that_wishes_for_a_topic();
     let (dir, hash, lock, _) = seed_source(&source, false);
     installed::home(dir.path(), 1);
     let (addr, stop, task) = installed::serve(dir.path()).await;
@@ -665,6 +669,93 @@ async fn an_optional_wish_distinguishes_a_missing_home_from_one_outside_the_sess
             expect_update(&mut tab, Some(id), "No topic").await;
         }
     }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_read_limit_hides_even_the_absence_of_a_home_export() {
+    let source = board_that_wishes_for_a_topic()
+        .replace(
+            r#"title: Default<string, "">"#,
+            r#"title: Default<string, "Board">"#,
+        )
+        .replace("{s.draft}", r#"{s.topic ?? "No topic"}"#);
+    let (dir, hash, lock, _) = seed_source(&source, false);
+    installed::home(dir.path(), 1);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (owner, first) = socket::connect_view(addr, 7, hash, 1, true, view).await;
+    assert!(contains(&first.rows, "No topic"));
+
+    // Person 2 reads the board, but the Home of person 1 is private.
+    let limited = commonfabric_core_identity::Scope {
+        reads: Some(vec![socket::key(2).did().clone()]),
+        ..commonfabric_core_identity::Scope::ALL
+    };
+    let (mut agent, _) = socket::agent(addr, 1, limited).await;
+    let request = socket::subscribe(
+        installed::id(7).to_vec(),
+        owner.instance.to_vec(),
+        true,
+        view,
+    );
+    agent
+        .send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    // Only the part of the page that reads the wish is withheld.
+    let ServerMessage::First(page) = socket::receive(&mut agent).await else {
+        panic!("Expected the readable part of the board");
+    };
+    assert!(contains(&page.rows, "Board"));
+    assert!(!contains(&page.rows, "No topic"));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_wish_outside_scope_does_not_wait_for_a_closed_home() {
+    use commonfabric_core_identity::{Covered, Scope};
+    let source = board_that_wishes_for_a_topic();
+    let (dir, hash, lock, _) = seed_source(&source, false);
+    installed::home(dir.path(), 1);
+    let file = installed::path(dir.path(), 1);
+    fs::rename(&file, file.with_extension("aside")).unwrap();
+    fs::create_dir(&file).unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let scope = Scope {
+        spaces: Covered::Only(vec![socket::key(7).did().clone()]),
+        ..Scope::ALL
+    };
+    let url = format!("ws://{addr}/ws");
+    let (caller, token, _) = socket::open_session(
+        url,
+        1,
+        socket::browser(),
+        &[],
+        None,
+        vec!["base".into()],
+        Some(scope.encode().unwrap()),
+    )
+    .await;
+    let (mut caller, _) = socket::view_in(
+        (caller, token),
+        addr,
+        7,
+        hash,
+        false,
+        lock.views.active["entry#Topics.[UI]"],
+    )
+    .await;
+    let mut event = socket::browser_event(&caller, 7, hash, &[1; 32]);
+    event.handler = HandlerId(lock.handlers.active["entry#close"]);
+    event.arguments.clear();
+    let denied = settle(&mut caller, &event).await;
+    assert!(
+        matches!(&denied, Outcome::Refused {reason} if reason.class() == ReasonClass::SCOPE),
+        "{denied:?}"
+    );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -719,6 +810,16 @@ export const Topics = pattern((s:PatternState<Settings>)=>({
         matches!(socket::receive(&mut agent).await, ServerMessage::Refusal(reply) if reply.reason == Refusal::Refused)
     );
     drop(agent);
+    // An agent with access to just this space sees the person's own rows
+    // here, including later changes, without access to the person's Home.
+    let here = commonfabric_core_identity::Scope {
+        spaces: commonfabric_core_identity::Covered::Only(vec![socket::key(7).did().clone()]),
+        ..commonfabric_core_identity::Scope::ALL
+    };
+    let open = socket::agent(addr, 1, here).await;
+    let (mut scoped, page) = socket::view_in(open, addr, 7, hash, true, view).await;
+    assert!(contains(&page.rows, "Initial"));
+    assert!(!contains(&page.rows, "Unrelated"));
     let mut update = socket::browser_event(&tab, 7, hash, &[1; 32]);
     update.handler = file;
     update.arguments.clear();
@@ -726,6 +827,10 @@ export const Topics = pattern((s:PatternState<Settings>)=>({
     let frame = expect_subscription_update(&mut tab, &[1], Some(1), "Updated").await;
     assert!(!contains(&frame.deltas[0].delta, "Unrelated"));
     deliver(first, frame);
+    let frame = expect_subscription_update(&mut scoped, &[1], None, "Updated").await;
+    assert!(!contains(&frame.deltas[0].delta, "Unrelated"));
+    deliver(page, frame);
+    drop(scoped);
     drop(tab);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -2434,6 +2539,61 @@ type Board = {
             );
         }
     }
+}
+
+// LABEL-130. The person whose event creates an instance stores the values that
+// the creation gives it.
+#[tokio::test]
+async fn a_created_instance_keeps_the_readers_of_a_value_that_it_gets() {
+    use commonfabric_core_kernel::Atom;
+    use commonfabric_core_store::{instances::Source, labels::LabelStore};
+    let source = notes_with(
+        r#"type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type Inputs = { title: Default<string, "Note">; wish: Confidential<string, Own> };
+export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
+  [UI]: <p>{s.title}{s.wish}</p>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", wish: "Rye bread" });
+  s.topics.push({ name: "New", piece });
+"#,
+    )
+    .replace(
+        "  handler, once,",
+        "  handler, once, type Confidential, type CurrentPrincipal,",
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    let made = settle(&mut author, &make).await;
+    assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let [commonfabric_core_store::schema::Value::Ref(piece)] =
+        stored(dir.path(), &lock, "piece")[..]
+    else {
+        panic!("The creation stored no reference");
+    };
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let readers = |class| labels.class_shape(class).unwrap().confidentiality();
+    let piece = commonfabric_core_ir::identity::Id::from_bytes(piece);
+    let bindings = store.read(|s| s.bindings(piece)).unwrap();
+    let given = |name: &str| {
+        let input = lock.exports.active[&format!("input:entry#Note.{name}")];
+        let binding = &bindings[&commonfabric_core_ir::plan::InputId(input)];
+        let Source::Value(value) = &binding.source else {
+            panic!("{binding:?}");
+        };
+        readers(value.label)
+    };
+    let author = vec![vec![Atom::User(socket::key(1).did().as_str().into())]];
+    assert_eq!(given("wish"), author);
+    assert_eq!(given("title"), Vec::<Vec<Atom>>::new());
 }
 
 /// Replaces the pattern whose instances `make` creates.
