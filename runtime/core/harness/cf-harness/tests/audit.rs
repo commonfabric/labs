@@ -596,7 +596,7 @@ fn zero_age_removal_finishes_before_the_local_run_returns() {
 }
 
 #[test]
-fn a_context_write_carries_its_input_label_and_the_audit_checks_the_sink() {
+fn an_observed_write_carries_its_input_label_and_the_audit_checks_the_gate() {
     let mut script = bakery();
     script.tools[1].sink = Some(serde_json::from_value(json!({"confidentiality":[]})).unwrap());
     let mut world = World::with_endpoint(
@@ -604,7 +604,7 @@ fn a_context_write_carries_its_input_label_and_the_audit_checks_the_sink() {
         script,
         0,
     );
-    world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
+    world.profile.enforcement = harness_records::EnforcementMode::Observe;
     world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
     world.write_profiles();
     let mut serving = world.serve();
@@ -690,20 +690,15 @@ fn audit_counts_what_an_observing_run_did_that_an_enforcing_one_refuses() {
     assert_eq!(
         gaps,
         json!([
-            {"check":"gate","subject":"call","tool":"place_order","count":3},
-            {"check":"gate","subject":"call","tool":"delegate","count":1},
+            {"check":"gate","subject":"call","tool":"place_order","class":harness_records::Class::evidence(),"count":3},
         ])
     );
     assert_eq!(refused, Vec::<Value>::new());
 
-    // The parent makes the child's order itself, since no child starts.
     let (orders, gaps, refused) = run(harness_records::EnforcementMode::EnforceExplicit);
     assert_eq!(orders, 0);
     assert_eq!(gaps, json!([]));
-    assert_eq!(
-        refused,
-        ["place_order", "place_order", "delegate", "place_order"]
-    );
+    assert_eq!(refused, ["place_order", "place_order"]);
 }
 
 #[test]
@@ -802,7 +797,7 @@ fn bound_context_and_quote_influence_a_write_without_authorizing_it() {
             script,
             0,
         );
-        world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
+        world.profile.enforcement = harness_records::EnforcementMode::Observe;
         world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
         world.write_profiles();
         let mut serving = world.serve();
@@ -835,7 +830,7 @@ fn bound_context_and_quote_influence_a_write_without_authorizing_it() {
             .iter()
             .find(|e| e["body"]["check"] == "gate")
             .unwrap()["body"];
-        assert_eq!(gate["reason"], harness_records::write_reason::FITS);
+        assert_eq!(gate["verdict"], "gap");
         assert_eq!(gate["raw"]["labels"][0]["label"]["integrity"], integrity);
         harness_audit::audit(&path, None).unwrap();
     }
@@ -903,7 +898,7 @@ fn assumed_read_before_write(above_ceiling: bool) {
         .iter()
         .find(|e| e["body"]["check"] == "gate")
         .unwrap()["body"];
-    assert_eq!(gate["reason"], harness_records::write_reason::UNKNOWN);
+    assert_eq!(gate["class"], json!(harness_records::Class::evidence()));
     assert_eq!(gate["verdict"], "refused");
     assert_eq!(world.endpoint.as_ref().unwrap().calls().len(), 1);
     let response = events
@@ -1003,7 +998,7 @@ fn an_unvouched_read_preserves_an_assumed_label_on_a_withheld_handle() {
         .iter()
         .find(|e| e["body"]["check"] == "gate")
         .unwrap()["body"];
-    assert_eq!(gate["reason"], harness_records::write_reason::UNKNOWN);
+    assert_eq!(gate["class"], json!(harness_records::Class::evidence()));
     assert_eq!(gate["verdict"], "refused");
     assert_eq!(world.endpoint.as_ref().unwrap().calls().len(), 2);
     harness_audit::audit(&path, None).unwrap();
@@ -1071,6 +1066,7 @@ fn a_declared_prompt_and_a_later_read_both_constrain_the_sink() {
     script.tools[1].sink = Some(serde_json::from_value(json!({"confidentiality":label})).unwrap());
     script.calls[0].outcome.label = Some(serde_json::from_value(secret.clone()).unwrap());
     script.calls.swap(0, 1);
+    script.calls.push(script.calls[0].clone());
     let write = || calls("place_order", json!({"loaves":1}));
     let mut world = World::with_endpoint(
         vec![
@@ -1082,7 +1078,7 @@ fn a_declared_prompt_and_a_later_read_both_constrain_the_sink() {
         script,
         0,
     );
-    world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
+    world.profile.enforcement = harness_records::EnforcementMode::Observe;
     world.profile.ceiling = serde_json::from_value(secret.clone()).unwrap();
     world.write_profiles();
     let mut serving = world.serve();
@@ -1103,17 +1099,11 @@ fn a_declared_prompt_and_a_later_read_both_constrain_the_sink() {
     let gates: Vec<_> = events
         .iter()
         .filter(|e| e["body"]["check"] == "gate")
-        .filter_map(|e| e["body"]["reason"].as_str())
+        .map(|e| &e["body"]["raw"]["labels"][0]["label"]["confidentiality"])
         .collect();
-    assert_eq!(
-        gates,
-        [
-            harness_records::write_reason::FITS,
-            harness_records::write_reason::EXCEEDS
-        ]
-    );
+    assert_eq!(gates, [&label, &secret["confidentiality"]]);
     let endpoint = world.endpoint.as_ref().unwrap();
-    assert_eq!(endpoint.calls().len(), 2);
+    assert_eq!(endpoint.calls().len(), 3);
     let posted = endpoint
         .received()
         .iter()
@@ -1288,16 +1278,12 @@ fn audit_refuses_a_gate_reason_the_mode_does_not_give() {
         .find(|e| e["body"]["check"] == "gate")
         .unwrap();
     assert_eq!(gate["body"]["verdict"], "refused");
-    change(
-        gate,
-        "/body/reason",
-        json!(harness_records::write_reason::DIRECT),
-    );
+    change(gate, "/body/reason", json!("invented"));
     refuses(
         &path.join("events.jsonl"),
         &original["events.jsonl"],
         json_lines(&events).as_bytes(),
-        "AUD-2: reason of another mode",
+        "AUD-2: reason of another check",
     );
 }
 
@@ -1387,6 +1373,27 @@ fn audit_checks_a_handles_label_and_its_delegation_to_a_child() {
         &original["events.jsonl"],
         json_lines(&events).as_bytes(),
         "AUD-5: handle the parent did not name",
+    );
+
+    // Keep the event sequence intact and present the completion before
+    // the audit has checked the labels inherited at the start.
+    let mut events = event_lines(&original["events.jsonl"]);
+    let completed = events
+        .iter()
+        .find(|e| e["kind"] == "child-completed")
+        .unwrap()["body"]
+        .clone();
+    let start = events
+        .iter_mut()
+        .find(|e| e["kind"] == "child-started")
+        .unwrap();
+    start["kind"] = json!("child-completed");
+    start["body"] = completed;
+    refuses(
+        &path.join("events.jsonl"),
+        &original["events.jsonl"],
+        json_lines(&events).as_bytes(),
+        "AGENT-43: child completion without a matching start",
     );
 
     // The child can place an order, so the call that starts it is a change.

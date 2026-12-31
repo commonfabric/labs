@@ -966,6 +966,38 @@ fn a_class_is_public_if_it_restricts_no_reader() {
     assert!(!public(&unknown));
 }
 
+/// A directory turn can reuse only the writer's committed classes, policies
+/// and grants, even if another snapshot stages the same class number.
+#[test]
+fn a_writer_dictionary_follows_the_head_of_its_own_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("labels")).unwrap();
+    let current =
+        |store: &Store, labels: &LabelStore| store.read(|s| Ok(labels.current_at(s))).unwrap();
+    let mut writer = LabelStore::open(&store).unwrap();
+    writer.write(&mut store, |_| Ok(())).unwrap();
+    let mut snapshot = store.read(|s| Ok(LabelStore::load(s))).unwrap().unwrap();
+    assert!(current(&store, &writer));
+    assert!(!current(&store, &snapshot));
+    let saved = LabelStore::open(&store).unwrap();
+    let staged = snapshot
+        .stage_class(&private("reader").try_into().unwrap())
+        .unwrap();
+    let added = writer
+        .write(&mut store, |tx| tx.intern_class(private("owner")))
+        .unwrap();
+    assert_eq!(staged, added);
+    assert!(!current(&store, &snapshot));
+    assert!(!current(&store, &saved));
+    assert!(current(&store, &writer));
+    let mut other = Store::open(dir.path().join("other")).unwrap();
+    LabelStore::open(&other)
+        .unwrap()
+        .write(&mut other, |tx| tx.intern_class(private("owner")))
+        .unwrap();
+    assert!(!current(&other, &writer));
+}
+
 #[test]
 fn a_reader_reuses_only_the_durable_dictionary_at_its_sqlite_version() {
     let dir = tempfile::tempdir().unwrap();

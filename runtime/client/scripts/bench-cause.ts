@@ -43,6 +43,14 @@ export interface Range {
   passed?: string;
 }
 
+/** Why a commit is not confirmed as the cause. */
+interface Doubt {
+  reason: string;
+
+  /** Whether the second timings disagree with the search. */
+  differs: boolean;
+}
+
 /**
  * Times `commit` and the version before it, `parent`, once more. Returns why
  * they do not confirm that `commit` is the cause, or `undefined` if they do.
@@ -53,16 +61,24 @@ async function doubt(
   parent: string,
   commit: string,
   { slowness, hasTime }: Timer,
-): Promise<string | undefined> {
+): Promise<Doubt | undefined> {
   const found = `The search ended at ${commit.slice(0, 12)}, but `;
   const timings: number[][] = [];
   for (const version of [parent, commit]) {
-    if (!hasTime(version)) return found + "no time was left to confirm it.";
+    if (!hasTime(version)) {
+      return {
+        reason: found + "no time was left to confirm it.",
+        differs: false,
+      };
+    }
     try {
       timings.push(await slowness(version));
     } catch (error) {
       console.error(error);
-      return found + `${version.slice(0, 12)} could not be timed again.`;
+      return {
+        reason: found + `${version.slice(0, 12)} could not be timed again.`,
+        differs: false,
+      };
     }
   }
   const [before, after] = timings;
@@ -75,15 +91,19 @@ async function doubt(
   const isCause = !before.some(isSlow) &&
     after.some((value, i) => isSlow(value) && value - before[i] >= 0.5);
   if (!isCause) {
-    return found + "a second timing did not show that it caused most of the " +
-      "slowdown.";
+    return {
+      reason: found + "a second timing did not show that it caused most of " +
+        "the slowdown.",
+      differs: true,
+    };
   }
 }
 
 /**
  * Halves the range until one commit is left, with the timings of `search`. The
  * timings of `check`, which are taken anew, must then confirm this commit. If they
- * do not, the cause is the whole range.
+ * disagree, the cause is the whole range. If they cannot be taken, the cause is
+ * the commit, and `unresolved` says that it is not confirmed.
  */
 export async function findCause(
   { accepted, commits, passed }: Range,
@@ -115,10 +135,9 @@ export async function findCause(
   }
   const after = fast < 0 ? accepted : commits[fast];
   if (unresolved === undefined) {
-    unresolved = await doubt(after, commits[slow], check);
-    if (unresolved !== undefined) {
-      return { after: accepted, commits, unresolved };
-    }
+    const doubts = await doubt(after, commits[slow], check);
+    unresolved = doubts?.reason;
+    if (doubts?.differs) return { after: accepted, commits, unresolved };
   }
   return {
     after,

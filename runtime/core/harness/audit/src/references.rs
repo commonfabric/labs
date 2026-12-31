@@ -15,6 +15,9 @@ pub(super) fn positions(
     sent: &Value,
 ) -> Result<()> {
     let mut expected = written.clone();
+    if descriptor.release(written).is_some() {
+        expected.as_object_mut().unwrap().remove("cf_release");
+    }
     for position in &descriptor.references {
         let Some(place) = expected.pointer_mut(&position.pointer) else {
             continue;

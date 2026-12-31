@@ -828,7 +828,7 @@
       "oneOf": [
         {
           "const": "gate",
-          "description": "The gate: whether a call that is not a read has the authority of a direct command (AGENT-30).",
+          "description": "Whether the recipient may receive the inputs and a direct command authorizes the outside change (AGENT-30, AGENT-56).",
           "type": "string"
         },
         {
@@ -2023,7 +2023,7 @@
         },
         {
           "const": "enforce-strict",
-          "description": "Every observation and every change requires its evidence.",
+          "description": "Enforces the checks and refuses unvouched providers.",
           "type": "string"
         }
       ]
@@ -3079,6 +3079,17 @@
           ],
           "description": "The value it names, where the session holds the value itself."
         },
+        "initial": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HandleInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The original input when its label has since changed."
+        },
         "referent": {
           "$ref": "#/$defs/Referent",
           "description": "What it names."
@@ -3093,6 +3104,23 @@
         "referent",
         "source"
       ],
+      "type": "object"
+    },
+    "HandleInput": {
+      "description": "What a request or a parent supplied before a later return changed the handle's label. An absent label means the input was incomplete.",
+      "properties": {
+        "label": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Label"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The label supplied with the handle, if known."
+        }
+      },
       "type": "object"
     },
     "HandleSource": {
@@ -5108,7 +5136,7 @@
       "oneOf": [
         {
           "const": "direct-command",
-          "description": "A command a person gave. Only this role can authorize a call that changes something, and only with accepted evidence.",
+          "description": "A command a person gave. With accepted evidence it can authorize an outside change.",
           "type": "string"
         },
         {
@@ -6932,7 +6960,7 @@
               "type": "null"
             }
           ],
-          "description": "The `delegate` call of the parent's run that started this run, for a call of a child that is not a read (AGENT-55)."
+          "description": "The parent's `delegate` call that started this child run (AGENT-55)."
         },
         "effect": {
           "anyOf": [
@@ -8985,7 +9013,7 @@
               "type": "null"
             }
           ],
-          "description": "The `delegate` call of the parent's run that started this run, for a call of a child that is not a read (AGENT-55)."
+          "description": "The parent's `delegate` call that started this child run (AGENT-55)."
         },
         "effect": {
           "anyOf": [

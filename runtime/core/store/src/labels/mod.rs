@@ -382,6 +382,13 @@ impl LabelStore {
         Ok(labels)
     }
 
+    /// Checks whether a writer dictionary still describes this snapshot.
+    /// A restore changes the database generation even when every table has
+    /// the same length. A read-only dictionary can have provisional classes.
+    pub fn current_at(&self, snapshot: &Snapshot<'_>) -> bool {
+        self.path.is_some() && self.check_head(snapshot.db()).is_ok()
+    }
+
     /// Rebuilds a read-only label state from the same snapshot as its rows.
     pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
         Self::load_cached(&snapshot.db().read_only(), Some(snapshot.db()))
