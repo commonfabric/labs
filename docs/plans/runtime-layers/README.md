@@ -56,7 +56,7 @@ These give people the most:
 | --- | --- | --- |
 | 1.5 | The shopping list opens, and one private price reads "Not shown to you" | nothing |
 | 3.4 | "Post" publishes a private draft with one press | 3.2; specs#178, specs#158 |
-| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.4 |
+| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 3.4 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.2, 8.2 |
 
 ## The order
@@ -89,7 +89,6 @@ only a part of the change needs it.
 | 1.1c | Keep the delegation lifetime cap on retry | Every rollback build reads `delegation-lifetime-ms` |  | A retry returns `budget` without the cap |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
 | 2.2 | Data of a space carries the clause |  |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
-| 2.5b | A replaced value does not limit the other writes |  | A | A handler that writes a private `Text` again and a shared field stays refused |
 | 3.2 | The kernel's release |  | specs#178, specs#158 | No caller |
 | 8.2 (part 2) | Pages for every session | Deploy the `cf` and harness that sign `Authority::Export` |  |  |
 | 13.2 | One text for each refusal |  |  | Its first text lands with 3.4, because it names `ReleasedByAction`. The check for a wished collection goes only after 1.6 |
@@ -120,7 +119,7 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 2.4 | Values leave with the clause | 2.3a | A | Open pages reload. Until 3.6, a copy of a private note that a call made closes when its person leaves the space that it came from. Until 3.8, a stored value that a handler passes to another space reads "Not shown to you" there for whoever is not in both |
-| 2.5 | A write keeps the label of its value | 2.3a, 2.5b, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
+| 2.5 | A write keeps the label of its value | 2.3a, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.4, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | branch `claude/child-session-state-66b773` |  | A tab open before reloads |
 | 5.4c | Calls on a branch | nothing |  | A rehearsal still refuses a press that calls another instance |

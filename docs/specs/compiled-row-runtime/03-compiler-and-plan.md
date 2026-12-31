@@ -817,8 +817,10 @@ error: this write to a field anyone in the space may read reveals whether
   | Decided at run time | Paths disagree, the final batch can change the verdict, or a term is `Dynamic` or depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the recipient of a sink | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
 
   A write's reaching paths describe the assignment. Admission can also
-  depend on subsequent observations and the prior labels of other fields
-  overwritten in the same batch. An early return can commit the batch.
+  depend on subsequent observations. If the batch replaces a collaborative
+  text, its label contributes too. A write to a shared field whose readers
+  or list limit name the acting person can depend on the replaced value's label
+  at run time (LABEL-131). An early return can commit the batch.
   A fault abandons it. A static allowance must cover the observations at
   admission on every normal completion that includes the write.
 

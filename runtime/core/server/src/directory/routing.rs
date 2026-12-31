@@ -1624,6 +1624,14 @@ enum HeldRetry {
     Waits(u64),
 }
 
+/// How long a delivery of effects waits after it failed `failures` times in a
+/// row, unless the space is used earlier: five seconds, and twice as long after
+/// each further failure, to at most five minutes.
+fn redelivery(failures: u32) -> std::time::Duration {
+    let doubled = 5 << failures.saturating_sub(1).min(6);
+    std::time::Duration::from_secs(doubled).min(std::time::Duration::from_secs(300))
+}
+
 pub(crate) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
     use commonfabric_core_store::binding::Error;
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
@@ -4659,7 +4667,9 @@ impl Shared {
             });
             return;
         }
-        turn.slot.delivering = Some(Arc::default());
+        let id = turn.id;
+        let signal = Arc::<tokio::sync::Notify>::default();
+        turn.slot.delivering = Some(signal.clone());
         let (abort, registration) = futures_util::future::AbortHandle::new_pair();
         turn.slot.delivery = Some(abort);
         let shared = self.clone();
@@ -4669,18 +4679,47 @@ impl Shared {
                 _ = shared.stop.cancelled() => return,
                 permit = shared.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
             };
-            if let Err(error) = shared.drain(turn, permit).await
-                && !shared.stop.is_cancelled()
-            {
-                crate::auth::log_error("Directory effect delivery failed", error);
+            let error = match shared.drain(turn, permit).await {
+                Ok(()) => {
+                    shared.failed_deliveries.lock().unwrap().remove(&id);
+                    return;
+                }
+                Err(error) => error,
+            };
+            if shared.stop.is_cancelled() {
+                return;
             }
+            crate::auth::log_error("Directory effect delivery failed", error);
+            // A failure that fenced the space has aborted this task. After any
+            // other, an engine panic for one, the space stays in use and has
+            // work left.
+            let Some(mut turn) = shared.turn_once_admitted(id).await else {
+                shared.failed_deliveries.lock().unwrap().remove(&id);
+                return;
+            };
+            let slot = &mut turn.slot;
+            // Without a caller the slot was dropped, and a new one can have a
+            // delivery of its own.
+            let ours = |owner| Arc::ptr_eq(owner, &signal);
+            if slot.fenced() || !slot.delivering.as_ref().is_none_or(ours) {
+                return;
+            }
+            slot.delivering = None;
+            slot.delivery = None;
+            let failures = {
+                let mut failed = shared.failed_deliveries.lock().unwrap();
+                let failures = failed.entry(id).or_default();
+                *failures = failures.saturating_add(1);
+                *failures
+            };
+            let delay = redelivery(failures).as_millis() as i64;
+            shared.schedule_worker(id, Some(crate::lifecycle::now() as i64 + delay));
         };
         self.tasks
             .spawn(futures_util::future::Abortable::new(delivery, registration));
     }
 
-    // Refresh and delivery acquire the space turns before the worker.
-    // A sleeping connector owns neither resource.
+    // A sleeping connector owns neither the turn nor the worker.
     async fn wait_delivery(
         &self,
         id: SpaceId,
@@ -4694,6 +4733,11 @@ impl Shared {
             _ = signal.notified() => (),
             _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => (),
         }
+        self.delivery_turn(id).await
+    }
+
+    // Refresh and delivery acquire the space turns before the worker.
+    async fn delivery_turn(&self, id: SpaceId) -> HostResult<(Turn, OwnedSemaphorePermit)> {
         tokio::select! {
             _ = self.stop.cancelled() => Err("Directory stopped".into()),
             pair = async {
@@ -4704,6 +4748,8 @@ impl Shared {
         }
     }
 
+    /// Sends requests and stores responses until nothing is left to do.
+    /// After an error the delivery still owns the space's work.
     async fn drain(
         self: &Arc<Self>,
         mut turn: Turn,
@@ -4732,7 +4778,16 @@ impl Shared {
                     turn.slot.delivering = None;
                     return Ok(Break(()));
                 }
-                turn.slot.wake(&shared, id)?;
+                if let Err(error) = turn.slot.wake(&shared, id) {
+                    if retryable_wake(&*error) {
+                        return Err(error);
+                    }
+                    // Only the next use of the space tries to open it again.
+                    crate::auth::log_error("Directory effect delivery failed", error);
+                    turn.slot.delivering = None;
+                    turn.slot.delivery = None;
+                    return Ok(Break(()));
+                }
                 if let Some(live) = turn.slot.live.as_ref() {
                     shared.deliver_calls(id, &live.application.calls.routes);
                 }
@@ -7863,6 +7918,12 @@ pub(super) mod tests {
     use commonfabric_core_ir::agent::AgentFailure;
     use commonfabric_core_store::daily::{DailyCalls, daily_calls};
     use commonfabric_core_store::{binding::Store, members::Subject};
+
+    #[test]
+    fn a_delivery_that_keeps_failing_waits_longer_each_time() {
+        let waits = [1, 2, 3, 6, 7, 40].map(|failures| redelivery(failures).as_secs());
+        assert_eq!(waits, [5, 10, 20, 160, 300, 300]);
+    }
 
     #[tokio::test]
     async fn overlapping_rounds_leave_their_shared_spaces_free() -> HostResult<()> {
@@ -18183,7 +18244,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         Ok(())
     }
 
-    fn fork_form(
+    pub(in crate::directory) fn fork_form(
         live: &mut Live,
         actor: Session,
         request: commonfabric_core_compiler::CompileRequest,
