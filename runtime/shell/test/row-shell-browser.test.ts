@@ -45,7 +45,9 @@ import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
   installBuild,
+  installWorkerHold,
   invite,
+  releaseWorker,
   seedCounter,
   withDirectory,
 } from "./row-shell-directory.ts";
@@ -1467,6 +1469,91 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       });
     });
   }
+
+  it("keeps an action of the earlier visit while the server refuses the view", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        const earlier = await cutConnections(page);
+        await page.reload();
+        await input.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+
+        // The action waits for a connection. A new build then replaces the
+        // page, which saves the action for the next visit.
+        const back = Promise.withResolvers<void>();
+        await page.route("**/.well-known/cf-server", async (route) => {
+          await back.promise;
+          await route.continue();
+        });
+        let refusing = true;
+        const later = await cutConnections(page, [{
+          before: "welcome",
+          message: {
+            kind: "refused",
+            reason: "update-required",
+            features: [],
+          },
+        }], (bytes) => {
+          if (typeof bytes === "string" || bytes[5] !== 4 || !refusing) {
+            return bytes;
+          }
+          const first = decodeServerMessage(new Uint8Array(bytes));
+          if (first.kind !== "first") return bytes;
+          const { seq, subId, requestId } = first;
+          return Buffer.from(encodeMessage({
+            kind: "refusal",
+            seq,
+            subId,
+            requestId,
+            reason: "refused",
+          }));
+        });
+        await Promise.all(earlier.sockets.map((socket) => socket.close()));
+        await page.getByText("Connection interrupted.").waitFor();
+        await page.getByRole("button", { name: "Add item" }).click();
+        const reloaded = page.waitForEvent("load");
+        back.resolve();
+        await reloaded;
+        await page.getByText(viewRefusalMessage()).waitFor();
+
+        // The server shows the view again.
+        refusing = false;
+        await later.sockets.at(-1)!.close();
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        expect(await item.count()).toBe(1);
+      },
+    );
+  });
+
+  it("keeps the press that the busy worker has when the session ends (CONN-21)", async () => {
+    await exerciseInstance(list, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      await page.addInitScript(installWorkerHold);
+      const { sockets } = await cutConnections(page);
+      await page.reload();
+      await input.fill("Milk");
+      await page.locator('span:text-is("Milk")').waitFor();
+      await page.evaluate("worker.held = []");
+      await page.getByRole("button", { name: "Add item" }).click();
+      for (const socket of sockets) {
+        socket.send(Buffer.from(encodeControl({
+          kind: "closing",
+          reason: "features",
+        })));
+      }
+      const reloaded = page.waitForEvent("load");
+      await page.evaluate(releaseWorker);
+      await reloaded;
+      const item = page.locator('p:text-is("Milk")');
+      await item.waitFor();
+      expect(await item.count()).toBe(1);
+    });
+  });
 
   it("sends an action of the earlier visit once after a restart", async () => {
     await exerciseInstance(
