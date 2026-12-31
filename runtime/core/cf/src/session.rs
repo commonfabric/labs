@@ -762,7 +762,8 @@ fn lock_edits(message: &Value) -> Result<Vec<LockEdit>> {
 
 /// The lock that a source gets when it is saved after `lock` with these edits.
 /// It is compiled in this process on a thread of its own, so that follows go on
-/// meanwhile.
+/// meanwhile. A lock that numbers sites by their order is refused, because only
+/// the installed source, which the server has, tells which sites those are.
 async fn next_lock(message: &Value) -> Result<Value> {
     let lock = PlanLock::parse(text(message, "lock")?)
         .map_err(|_| usage("Expected the lock of a pattern"))?;

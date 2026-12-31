@@ -873,7 +873,11 @@ can be sent back unchanged. The Rust client returns such text as
   - `next_lock` takes an `entry`, `modules`, a `lock` and optional `edits`, and
     returns the `lock` that a `save` with `update_lock` would give. The session
     compiles the source itself and does not contact the server. Compare the two
-    locks to find the stored data that the save would delete.
+    locks to find the stored data that the save would delete. A lock from an
+    earlier compiler can number requests, children and other sites by their
+    order, as in `/request/0`. The server names those from the installed source
+    before it compiles a save. `next_lock` does not have that source and refuses
+    such a lock with `PLAN-11`, although the save can succeed.
   - A line with `"failed":true` reports that the request produced no result. For
     a write, `journaled` says whether the server may have received it. When it is
     `true`, look up the `event` with `outcome` before you retry. When it is
