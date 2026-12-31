@@ -245,17 +245,10 @@ impl mounts::Source for DirectoryWindows<'_> {
     }
 
     fn session_lock(&mut self, id: [u8; 32]) -> Option<commonfabric_core_compiler::PlanLock> {
-        let installed = self
-            .live
-            .instance_plan(self.peer, id, self.windows.branch)?;
-        let Some(bytes) = installed.lock.as_deref() else {
-            return crate::exec_core::install::installed_lock(
-                self.live.core.store(),
-                installed.hash,
-            )
-            .ok()?;
-        };
-        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
+        self.live
+            .instance_plan(self.peer, id, self.windows.branch)?
+            .part_lock(self.live.core.store())
+            .ok()?
     }
 
     fn choice(&self, subscription: u32) -> Choice {

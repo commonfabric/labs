@@ -464,10 +464,15 @@ communicate.
   because an earlier delivery can have run.
 - **XSPACE-70.** The called space checks a delegated or narrowed session as it
   checks one that calls the verb directly: which spaces, role and verbs its
-  grant covers, and whether the grant still holds. The runtime does not store
-  the grant. If the session ends, the server restarts, or the calling space is
-  opened again after a failure, before the call runs, the call is refused as
-  `unavailable`. What the call changed can make an event of a rule due, in the
+  grant covers. The server stores these limits with the call, and no key and no
+  signature. If the session ends, the server restarts, or the calling space is
+  opened again after a failure, before the call runs, the call runs with the
+  same limits. It is refused with class `session` and the case `ended` if an
+  `acts-for` link of the session has expired or was revoked by then (IDENT-20).
+  A session that could also read as another person cannot do so once it has
+  ended. The person's own access is checked then. A call whose limits the server
+  cannot read is refused as `unavailable`.
+  What the call changed can make an event of a rule due, in the
   called space or in another one. An event that runs as the creator of its
   instance does not depend on that session (VIEW-90). An event that has the
   principal of the person, as that of an `agent` call has, has the limits of the
@@ -714,6 +719,8 @@ after the first ([VIEW-87](07-queries-views-and-rules.md)).
   branch from before the removal still shows that instance. An upgrade does
   not check the binding of a removed consumer. If the provider is removed,
   the consumer can drop the input. An input it keeps must keep its kind.
+  Reinstalling an accepted release after a restore skips this upgrade check
+  ([FOLLOW-46](25-releases-and-following.md)).
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never

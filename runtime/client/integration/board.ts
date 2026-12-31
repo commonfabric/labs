@@ -62,7 +62,7 @@ async function save(driver: RowDriver, lineage: string, source: string) {
 export async function board(
   url: string,
   identity: string,
-  person: Person,
+  person: Pick<Person, "key">,
   pattern = source,
 ) {
   const lineage = crypto.getRandomValues(new Uint8Array(32)).toHex();

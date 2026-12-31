@@ -28,6 +28,7 @@ import {
   type Page,
   type WebSocketRoute,
 } from "../../client/integration/browser.ts";
+import { board, show } from "../../client/integration/board.ts";
 import {
   createSpace,
   instantiate,
@@ -1854,6 +1855,53 @@ async function pressWithoutConnection(
   return { later, found };
 }
 
+/**
+ * Installs a pattern and visits the root of its space, then another instance.
+ * With `shows`, each of them shows a third instance first.
+ */
+async function visitRootAndInstance(
+  source: string,
+  shows: boolean,
+  visit: (page: Page) => Promise<void>,
+) {
+  const owner = ownerWithSeed();
+  await withDirectory(
+    owner.key,
+    owner.key.did,
+    async ({ url, identity }, _, assets) => {
+      const key = join(dirname(assets), "owner.key");
+      await Deno.writeFile(key, owner.seed, { mode: 0o600 });
+      const own = await board(url, identity, owner, source);
+      const other = await own.create(false);
+      if (shows) {
+        const card = await own.create(false);
+        for (const page of [own.root, other]) {
+          await show(own.driver, page, card);
+        }
+      }
+      await own.driver.close();
+      const base = new URL(url);
+      const space = didFromDigest(Uint8Array.fromHex(own.space));
+      await chrome(async (page) => {
+        for (const instance of ["~root", `cfrow1:${other}`]) {
+          const address = `cf://${base.host}/${space}/${instance}`;
+          await page.goto(rowLocation(base, { address, embed: false }).href);
+          if (instance === "~root") {
+            await page.getByLabel("Identity key file").setInputFiles(key);
+          }
+          await visit(page);
+        }
+      });
+    },
+    installBuild("../shell/src/row/start.ts"),
+    false,
+    {},
+    "commonfabric-row-server",
+    // The directory's space, the page's one, and the home of the visitor.
+    3,
+  );
+}
+
 describe("directory instances", { ignore: unavailable }, () => {
   for (const standalone of [true, false]) {
     const location = standalone
@@ -1907,6 +1955,71 @@ describe("directory instances", { ignore: unavailable }, () => {
         await message.waitFor();
       },
     );
+  });
+  for (const shows of [false, true]) {
+    const beside = shows ? " beside an instance" : "";
+    it(`draws a part that keeps a session field${beside}`, async () => {
+      const source = `
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type Entry = {card: InstanceRef<{title: string}>};
+type State = {title: Default<string,"Card">; cards: Default<Entry[],[]>};
+const add = handler<Entry,State>(({card},s)=>{s.cards.push({card});});
+type Open = {open: PerSession<Default<boolean,false>>};
+const toggle = handler<void,Open>((_,s)=>{s.open=!s.open;});
+const Details = pattern((s:PatternState<Open>)=>({
+  [UI]: <button onClick={toggle(s)}>{s.open ? "Close" : "Open"}</button>
+}));
+export const Page = pattern((s:PatternState<State>)=>({
+  title: s.title, add: add(s),
+  [UI]: <main><Details/>${
+        shows ? "{s.cards.map(({card})=><section>{card}</section>)}" : ""
+      }</main>
+}));`;
+      await visitRootAndInstance(source, shows, async (page) => {
+        const exact = true;
+        const closed = page.getByRole("button", { name: "Open", exact });
+        const open = page.getByRole("button", { name: "Close", exact });
+        // The card on the page draws the part once more.
+        await closed.nth(shows ? 1 : 0).waitFor();
+        await closed.first().click();
+        await open.waitFor();
+        expect(await closed.count()).toBe(shows ? 1 : 0);
+      });
+    });
+  }
+  it("keeps the session fields of two uses of a part apart", async () => {
+    const source = `
+import {handler,pattern,UI,type Default,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type Open = {open: PerSession<Default<boolean,false>>};
+type Count = {count: PerSession<Default<number,0>>};
+const toggle = handler<void,Open>((_,s)=>{s.open=!s.open;});
+const count = handler<void,Count>((_,s)=>{s.count+=1;});
+const Part = pattern((s:PatternState<Open & Count>)=>({
+  [UI]: <p>{s.open ? "open" : "closed"} {s.count}<button onClick={count(s)}>Count</button></p>
+}));
+const Own = pattern((_:PatternState<{}>)=>({[UI]: <section><Part/></section>}));
+export default pattern((s:PatternState<Open>)=>({
+  [UI]: <main><Part open={s.open}/><Own/><button onClick={toggle(s)}>Page</button></main>
+}));`;
+    await visitRootAndInstance(source, false, async (page) => {
+      const parts = page.locator("p").filter({ hasText: "Count" });
+      const shown = async (passed: string, own: string) => {
+        await parts.nth(0).getByText(passed).waitFor();
+        await parts.nth(1).getByText(own).waitFor();
+      };
+      const press = (name: string, nth = 0) =>
+        page.getByRole("button", { name, exact: true }).nth(nth).click();
+      await shown("closed 0", "closed 0");
+      await press("Count", 1);
+      await shown("closed 0", "closed 1");
+      await press("Page");
+      await shown("open 0", "closed 1");
+      await press("Count");
+      await press("Count");
+      await shown("open 2", "closed 1");
+      await press("Page");
+      await shown("closed 2", "closed 1");
+    });
   });
   it("commits a present or absent optional session draft", async () => {
     await exerciseInstance(

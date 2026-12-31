@@ -1912,16 +1912,18 @@ A part can keep a `PerSession` field with a default. When the browser draws
 the part, it keeps the value in the tab. When the server draws a pattern
 chosen by a value and binds its state, it keeps the tab fields on that
 connection. This works for parts beside the chosen pattern and inside it
-too. Reloading the page starts those counters or drafts at their defaults.
+too. It also works on an instance other than the root of a space whose page
+shows the result of `generateText`, where the server draws the parts as well.
+Reloading the page starts those counters or drafts at their defaults.
 
 If the server needs to draw the parts, pass each `PerUser` input without
 a default from the page. Leaving one unbound keeps the parts in the
 browser, even when a pattern chosen by a value keeps its own state.
 
-Where the browser draws the parts, a part can be missing if one keeps a
-tab field and the page passes a list or a `Verb` to any of them. In that
-case keep the field in the page, pass the part the value, and pass a
-handler of the page as a `Verb` for its control.
+Where the browser draws the parts and one of them keeps a tab field, a part
+that gets a list from the page is missing. In that case keep the field in the
+page, pass the part the value, and pass a handler of the page as a `Verb` for
+its control.
 
 If the page omits a required input that has no default, the place of the part
 shows "This page does not exist, or you cannot open it." The rest of the page works.
