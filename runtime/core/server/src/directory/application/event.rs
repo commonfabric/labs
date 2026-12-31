@@ -132,7 +132,11 @@ pub(super) enum Input<'a> {
     ),
     Member(RuleId, commonfabric_core_ir::identity::Id),
     Demand(&'a super::demand::Reader<'a>, &'a super::demand::Activation),
-    Edit(&'a Peer, &'a EventMessage),
+    Edit(
+        &'a Peer,
+        &'a EventMessage,
+        Option<&'a commonfabric_core_kernel::Label>,
+    ),
     Verb(&'a Peer, &'a EventMessage, Role, Origin<'a>),
     Call(&'a calls::Received<'a>),
     Response(&'a ResponseEvent),
@@ -627,7 +631,8 @@ impl Live {
             if peer.engine
                 || !peer.direct()
                 || peer.provenance().is_some()
-                || statement::read(&m.statement).is_err()
+                || !statement::read(&m.statement)
+                    .is_ok_and(|stated| statement::write_floor(None, stated.as_ref()).is_none())
                 || !peer.verified.covers(&self.core.space_id())
                 || m.instance != instance
                 || m.evidence.is_some()
@@ -1487,7 +1492,7 @@ impl Live {
                     })?
                 } else {
                     let input = if editor {
-                        Input::Edit(peer, message)
+                        Input::Edit(peer, message, bound.as_ref())
                     } else {
                         Input::Verb(peer, message, required, Origin::Live(settings))
                     };
@@ -2957,7 +2962,7 @@ impl Execution<'_> {
     /// The decision to store nothing for an event.
     fn declined(&self, input: Input<'_>, disposition: Disposition) -> Prepared {
         let outcome = match input {
-            Input::Edit(_, m) | Input::Verb(_, m, ..) => {
+            Input::Edit(_, m, _) | Input::Verb(_, m, ..) => {
                 invocation(self.generation, m, disposition, false)
             }
             Input::Call(call) => calls::receipt(self.generation, call.key, disposition, false),
@@ -2978,6 +2983,7 @@ impl Execution<'_> {
         installed: &InstancePlan,
         instance: SpaceId,
         verified: &commonfabric_core_exec::VerifiedPlan<'_>,
+        floor: Option<&commonfabric_core_kernel::Label>,
     ) -> Result<Prepared, ReasonClass> {
         use crate::exec_core::{
             bound_columns, collaborative, composition::mapped_edit, default_singleton,
@@ -3074,9 +3080,8 @@ impl Execution<'_> {
             return Err(ReasonClass::Policy);
         }
         let delegate = peer.provenance().map(|proof| did(&proof.delegate.0));
-        let trigger = peer
-            .verified
-            .write_bound()
+        let trigger = floor
+            .cloned()
             .map(|label| labels.intern(label))
             .transpose()
             .map_err(|_| ReasonClass::Policy)?;
@@ -3329,10 +3334,11 @@ impl Execution<'_> {
         let actor = PrincipalId(event.principal);
         let declined = |d| Ok(self.declined(input, d));
         let (peer, definition, required) = match input {
-            Input::Edit(peer, message) => {
+            Input::Edit(peer, message, floor) => {
                 // Offsets are checked against the version in the writer.
                 // Keep its refusal for a retry even if the text moves on.
-                return match self.prepare_edit(peer, message, installed, instance, &verified) {
+                return match self.prepare_edit(peer, message, installed, instance, &verified, floor)
+                {
                     Err(class @ (ReasonClass::Invalid | ReasonClass::Expired)) => {
                         declined(Disposition::Refused {
                             reason: call::Reason::new(class),
@@ -7414,6 +7420,9 @@ fn commit_batch(
             signer_keys.insert(event.ingress, Box::new(proof.key));
         }
     }
+    let delegates = proof
+        .map(|proof| events.iter().map(|e| (e.ingress, proof.clone())).collect())
+        .unwrap_or_default();
     let mut pair_expired = false;
     let report = check.submit_using(
         &mut sequencer,
@@ -7421,6 +7430,7 @@ fn commit_batch(
         BatchOptions {
             signatures,
             signer_keys,
+            delegates,
             remote_basis: effects.basis.clone(),
             derive: Some(&mut prepare),
             write_plane: Some(Box::new(|writer, records| {
@@ -7442,12 +7452,6 @@ fn commit_batch(
                     labels
                         .consume_in_batch(writer, ConsumedClaim { class: 0, id: *id })
                         .map_err(|_| binding::Error::Format("Cannot consume review nonce"))?;
-                }
-                if let Some(proof) = proof {
-                    if let Some(first) = paired_ingress {
-                        writer.record_provenance(first, &proof)?;
-                    }
-                    writer.record_provenance(ingress, &proof)?;
                 }
                 for (scan, limits) in &scans {
                     writer.record_scan_limits(*scan, &limits.name, &limits.bytes)?;

@@ -910,11 +910,24 @@ impl BrowserBindings {
         let name = subject(actor.principal);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
-            let admits = self.roots.admits(actor, labels, policy.time);
+            // A stored reference reads another instance, even in a handler (IDENT-17).
+            let local = self
+                .roots
+                .admits(actor, labels, policy.time, policy.access.limit.as_ref());
+            let borrowed =
+                self.roots
+                    .admits(actor, labels, policy.time, self.roots.limit(actor).as_ref());
             let keeps = |id: &InputId| {
                 crate::directory::application::inputs::keeps_readers(plan, state.inputs.get(id))
             };
-            if !directory.readable(&name, admits, labels, policy.time, root_read, keeps) {
+            if !directory.readable(
+                &name,
+                (local, borrowed),
+                labels,
+                policy.time,
+                root_read,
+                keeps,
+            ) {
                 return Ok(None);
             }
             self.roots.check_shapes(
@@ -1478,7 +1491,7 @@ impl BrowserBindings {
             columns::Source::Overlay(overlay),
             &|id| {
                 let snapshot = overlay.durable_snapshot();
-                crate::describe::visible_in(snapshot, actor.principal, labels, id, None)
+                self.roots.sees_in(actor, snapshot, labels, id)
             },
             None,
             None,
@@ -1497,7 +1510,7 @@ impl BrowserBindings {
             columns::Source::Overlay(overlay),
             |id| {
                 let snapshot = overlay.durable_snapshot();
-                crate::describe::visible_in(snapshot, actor.principal, labels, id, None)
+                self.roots.sees_in(actor, snapshot, labels, id)
             },
         )?;
         let dictionary = &mut projection.dictionary;
@@ -5324,7 +5337,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             )
         };
         let mut provisional = None;
-        let mut proofs = Vec::new();
+        let mut proofs = BTreeMap::new();
         let mut queued = Vec::new();
         for event in events
             .iter()
@@ -5340,7 +5353,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                         argument.label = writer;
                     }
                 }
-                proofs.push((event.ingress(), proof));
+                proofs.insert(event.ingress(), proof);
             }
             queued.push(entry);
         }
@@ -5455,20 +5468,10 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 .filter(|e| !rejected.contains_key(&e.ingress()))
                 .filter_map(|e| Some((e.ingress(), e.signer.clone()?)))
                 .collect(),
+            delegates: proofs,
             coarse_time_ms: events.last().ok_or("Empty turn")?.admitted_at_ms(),
             ..Default::default()
         };
-        if !proofs.is_empty() {
-            options.write_plane = Some(Box::new(move |writer, records| {
-                if !records.is_empty() {
-                    return Err(binding::Error::Format("Missing space plane writer"));
-                }
-                for (ingress, proof) in proofs {
-                    writer.record_provenance(ingress, &proof)?;
-                }
-                Ok(())
-            }));
-        }
         if indexed {
             options.derive = Some(&mut prepare);
         }

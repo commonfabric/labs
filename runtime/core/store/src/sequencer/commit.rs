@@ -130,6 +130,7 @@ impl PreparedBatch {
         epoch: u64,
         plane: PlaneApplication<'_, '_>,
         derive: &mut Option<&mut dyn super::DeriveHook>,
+        delegates: &BTreeMap<u64, crate::space::Provenance>,
     ) -> Result<BatchReport> {
         // Only the settlement's direct writes need a second journal. The
         // sequencer already captures the row overlay and its prior images.
@@ -229,6 +230,9 @@ impl PreparedBatch {
 
         for (event, retry_key) in &self.events {
             write_event(writer, batch, event, retry_key.as_deref())?;
+            if let Some(proof) = delegates.get(&event.ingress) {
+                writer.record_provenance(event.ingress, proof)?;
+            }
             if event.outcome.applied() {
                 report.accepted += 1;
             } else {
@@ -326,16 +330,7 @@ impl PreparedBatch {
         }
         self.plane_records.extend(external_records);
         self.plane_records.extend(text_records);
-        let (mut events, retry_keys): (Vec<_>, Vec<_>) = self.events.drain(..).unzip();
-        // The report keeps the class that the sender is told.
-        let told: Vec<_> = events
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(index, event)| {
-                let recorded = event.outcome.recorded()?;
-                Some((index, std::mem::replace(&mut event.outcome, recorded)))
-            })
-            .collect();
+        let (events, retry_keys): (Vec<_>, Vec<_>) = self.events.drain(..).unzip();
         let mut record = BatchRecord {
             header: Header {
                 batch: self.positions.batch,
@@ -367,9 +362,6 @@ impl PreparedBatch {
         })?;
 
         report.log_record_bytes = bytes.len();
-        for (index, outcome) in told {
-            record.events[index].outcome = outcome;
-        }
         // SQLite checks the frame count at COMMIT. Keep the admitted inputs
         // available until that check has succeeded.
         self.events

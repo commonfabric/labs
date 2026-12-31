@@ -63,7 +63,7 @@ pub(crate) fn visible(
         .unwrap_or(false)
 }
 
-pub(crate) fn visible_in(
+fn visible_in(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     actor: PrincipalId,
     labels: &LabelStore,

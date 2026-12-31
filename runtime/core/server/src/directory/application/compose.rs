@@ -2443,7 +2443,7 @@ impl Trail {
 /// rows and reads as the person who sent the event (CALL-15).
 pub(super) enum ProjectionFor<'a> {
     View(Option<&'a ReadLimit>),
-    Handler(Option<[u8; 32]>),
+    Handler(Option<[u8; 32]>, Option<&'a ReadLimit>),
 }
 
 impl Execution<'_> {
@@ -2534,7 +2534,7 @@ impl Execution<'_> {
     ) -> Option<Projection> {
         let (skip, written, limit) = match purpose {
             ProjectionFor::View(limit) => (true, None, limit),
-            ProjectionFor::Handler(written) => (false, written, None),
+            ProjectionFor::Handler(written, limit) => (false, written, limit),
         };
         #[cfg(feature = "measure")]
         COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

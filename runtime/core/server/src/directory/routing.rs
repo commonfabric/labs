@@ -2947,7 +2947,10 @@ impl Shared {
             let Some(branch) = super::admin::merge_id(m) else {
                 return Ok(None);
             };
-            if turn.slot.wake(self, id).is_err() {
+            if self
+                .wake_as(&mut turn.slot, id, peer, Some(request))
+                .is_err()
+            {
                 return Ok(None);
             }
             let Some(live) = turn.slot.live.as_ref().filter(|l| m.instance == l.instance) else {
@@ -2995,7 +2998,10 @@ impl Shared {
         {
             return Ok(None);
         }
-        if turn.slot.wake(self, id).is_err() {
+        if self
+            .wake_as(&mut turn.slot, id, peer, Some(request))
+            .is_err()
+        {
             return Ok(None);
         }
         let Some(live) = turn.slot.live.as_mut() else {
@@ -3150,25 +3156,32 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
-        if !slot.fenced()
-            && let Err(error) = slot.wake(self, id)
-            && !slot.fenced()
-        {
-            if retryable_wake(&*error) {
-                // The space can open for the next event of the same page.
-                if let Request::View(ClientMessage::Event(m), _) = &request {
-                    peer.await_repeat(&admission, id, &m.client_event_id);
+        let opened = if slot.fenced() {
+            false
+        } else {
+            let public = extensions.branch.is_none().then_some(&request);
+            match self.wake_as(slot, id, peer, public) {
+                Ok(opened) => opened,
+                // A failed opening can itself start the recovery delay.
+                Err(_) if slot.fenced() => false,
+                Err(error) if retryable_wake(&*error) => {
+                    // The space can open for the next event of the same page.
+                    if let Request::View(ClientMessage::Event(m), _) = &request {
+                        peer.await_repeat(&admission, id, &m.client_event_id);
+                    }
+                    peer.defer(&request);
+                    return Ok(());
                 }
-                peer.defer(&request);
-                return Ok(());
+                Err(error) => {
+                    eprintln!(
+                        "Directory wake failed for {}: {}",
+                        crate::auth::redacted_space(&id),
+                        crate::auth::scrub_log_text(&error.to_string())
+                    );
+                    return Err(error);
+                }
             }
-            eprintln!(
-                "Directory wake failed for {}: {}",
-                crate::auth::redacted_space(&id),
-                crate::auth::scrub_log_text(&error.to_string())
-            );
-            return Err(error);
-        }
+        };
         if let Some(wait) = slot.fenced_for_ms() {
             // An event that failed may have committed, and only the reopened
             // space can tell. Its client repeats the event until then.
@@ -3191,6 +3204,10 @@ impl Shared {
         } else {
             admission
         };
+        if !opened {
+            peer.refuse(&request);
+            return Ok(());
+        }
         let home = slot.home(id);
         let mut write = match &request {
             Request::View(ClientMessage::Event(event), _) => {

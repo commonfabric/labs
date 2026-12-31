@@ -288,19 +288,22 @@ impl Shared {
         }
         let id = turn.id;
         let previous_members = live.core.membership_position();
-        let person = delivery.principal().0;
-        // The rules and the views of the called pattern can read the caller's
-        // Home as well, so it is loaded also for a verb that does not.
-        if person != id
-            && let Some(needed) = live.call_reads_home(delivery)?
-        {
-            let waits = match self.load_home(person) {
-                Ok(()) => self.homes.waits(person),
-                Err(error) if error.is::<Unavailable>() || error.is::<GateRefusal>() => true,
-                Err(error) => return Err(error),
-            };
-            if needed && waits {
-                return Ok(Delivered::Needs(person));
+        let maker = delivery.maker();
+        // Rules and views can also read a Home, even when the verb does not.
+        if let Some(needed) = live.call_reads_home(delivery)? {
+            for source in delivery.homes(maker.as_ref()).into_iter().flatten() {
+                let person = source.0;
+                if person == id {
+                    continue;
+                }
+                let waits = match self.load_home(person) {
+                    Ok(()) => self.homes.waits(person),
+                    Err(error) if error.is::<Unavailable>() || error.is::<GateRefusal>() => true,
+                    Err(error) => return Err(error),
+                };
+                if needed && waits {
+                    return Ok(Delivered::Needs(person));
+                }
             }
         }
         let charge = |cap| {
@@ -308,7 +311,6 @@ impl Shared {
             let space = spaces.get_mut(&id).ok_or(Busy)?;
             space.charge(delivery.principal(), cap, now())
         };
-        let maker = delivery.maker();
         let home = turn.slot.home(id);
         let mut delivered = None;
         let updated = turn.slot.update(|mut live| {

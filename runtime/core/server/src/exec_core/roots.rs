@@ -1329,8 +1329,9 @@ impl Roots {
         actor: ActingSession,
         labels: &LabelStore,
         time: u64,
+        limit: Option<&ReadLimit>,
     ) -> impl Fn(&FactoredLabel) -> bool + use<> {
-        let own = crate::describe::clearance_at(actor.principal, labels, time, None);
+        let own = crate::describe::clearance_at(actor.principal, labels, time, limit);
         let granted = self.reader(actor).map(|person| {
             let grant = self.sessions[&actor.id].reading_as(person, self.space, &self.roles);
             let principal = commonfabric_core_kernel::make_principal(time, &grant.facts);

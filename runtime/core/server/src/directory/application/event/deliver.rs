@@ -659,7 +659,7 @@ impl Execution<'_> {
                 &installed,
                 labels,
                 &Trail::new(id),
-                ProjectionFor::Handler(calls.written),
+                ProjectionFor::Handler(calls.written, calls.limit.as_ref()),
             )
             .ok_or(ReasonClass::Policy)?;
         *labels = std::mem::take(&mut projection.labels);

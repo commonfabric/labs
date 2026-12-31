@@ -1256,8 +1256,14 @@ pub(super) fn invocation(
     // The queue commits only the events of writers. The directory checks
     // the role each field needs, including a reader's own text.
     let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer);
+    // The directory writer joins the signed caveats to the session floor
+    // for the trigger, supplied values and recorded arguments.
+    let stated = crate::lifecycle::statement::read(&event.statement)
+        .ok()
+        .flatten();
+    let caveats = crate::lifecycle::statement::write_floor(None, stated.as_ref()).is_some();
     if event.handler == commonfabric_core_abi::collaborative::EDIT {
-        return (directory_mounted || admits_reader).then_some(Invocation::Action);
+        return (directory_mounted || admits_reader || caveats).then_some(Invocation::Action);
     }
     if event.plan != Some(installed.hash.0) && applied_control(event).is_some() {
         return Some(Invocation::Action);
@@ -1330,6 +1336,7 @@ pub(super) fn invocation(
             .is_some_and(|directory| directory.remote.connected())
         && live.has_presentation(peer, 0, instance, &installed);
     (directory_only
+        || caveats
         || admits_reader
         || directory_mounted
         || live.embedding_keys_enabled(&installed.plan)

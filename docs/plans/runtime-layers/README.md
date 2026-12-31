@@ -89,7 +89,7 @@ only a part of the change needs it.
 | --- | --- | --- | --- | --- |
 | 9.3a | Work that waits in its own space needs no open page | [labs#11154](https://github.com/commonfabric/labs/pull/11154) |  | A call into another space still ends with the session of an agent until 9.3b |
 | 1.7 | Undo rows whose labels name people from an input |  |  | A branch event still cannot create an instance, send to another instance or store a new pattern reference |
-| 1.1b | The log states `role`, `session` and `unsupported` | a release that reads them, on every deployment |  | An event that is sent again gets `policy` in their place |
+| 1.1c | Keep the delegation lifetime cap on retry | Every rollback build reads `delegation-lifetime-ms` |  | A retry returns `budget` without the cap |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
 | 2.2 | Data of a space carries the clause | 2.1 |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 2.5b | A replaced value does not limit the other writes |  | A | A handler that writes a private `Text` again and a shared field stays refused |

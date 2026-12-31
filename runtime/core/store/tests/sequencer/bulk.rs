@@ -703,13 +703,21 @@ fn call_29_wal_guard_settles_an_invocation_and_redelivers_after_reopen() {
         r.fields.insert(2, Value::Bytes(vec![n as u8; 1024 * 1024]));
         overlay.upserts.push((RELATION, r));
     }
+    let ingress = input.ingress;
+    let proof = commonfabric_core_store::space::Provenance {
+        delegate: PrincipalId([4; 32]),
+        delegation_ids: vec![[5; 16]],
+    };
     let mut overlay = Some(overlay);
     let report = Sequencer::open(&mut store, BatchLimits::default())
         .unwrap()
         .submit(
             vec![input],
             &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
-            BatchOptions::default(),
+            BatchOptions {
+                delegates: [(ingress, proof.clone())].into(),
+                ..Default::default()
+            },
         )
         .unwrap();
     let EventOutcome::Invocation { receipt, applied } = &mut decision else {
@@ -736,6 +744,7 @@ fn call_29_wal_guard_settles_an_invocation_and_redelivers_after_reopen() {
     };
     drop(retry(store));
     let mut store = retry(Store::open(&path).unwrap());
+    assert_eq!(store.event_provenance(ingress).unwrap(), Some(proof));
     let report = Sequencer::open(&mut store, BatchLimits::default())
         .unwrap()
         .submit(

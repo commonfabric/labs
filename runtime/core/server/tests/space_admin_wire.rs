@@ -705,6 +705,51 @@ async fn an_agent_creates_with_owner_scope_and_uses_invitations_for_its_person()
 }
 
 #[tokio::test]
+async fn home_names_the_lifetime_limit_for_each_kind_of_delegation() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
+    let start = now() / 1000 * 1000;
+    for (n, kind, value) in [(2, Kind::ActsFor, 60_000), (3, Kind::Represents, 120_000)] {
+        let link = Delegation::issue(
+            &key(1),
+            key(n).did().clone(),
+            Some(key(99).did().clone()),
+            kind,
+            Scope::ALL,
+            start,
+            Some(start + value + 1),
+        )
+        .unwrap();
+        let request = event(
+            home,
+            n,
+            SpaceVerbId::RecordDelegation,
+            one(link.encode().unwrap()),
+            None,
+        );
+        let reply = invoke(&mut owner, request.clone()).await;
+        let expected = call::Reason::detailed(call::Detail::Limit {
+            limit: call::Limit::DelegationLifetimeMs,
+            value,
+        });
+        assert!(
+            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason } if *reason == expected),
+            "{reply:?}"
+        );
+        let repeat = invoke(&mut owner, request).await;
+        assert!(
+            matches!(&repeat.replies[0].kind, Outcome::Receipt(receipt)
+                if matches!(&receipt.disposition, call::Disposition::Refused { reason }
+                    if reason.class() == ReasonClass::Budget && reason.detail().is_none())),
+            "{repeat:?}"
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn an_agent_can_record_what_its_principal_signed() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -4124,6 +4169,53 @@ async fn a_writer_who_grants_a_role_is_told_that_it_needs_an_owner() {
         drop(writer);
         server.stop().await;
     }
+}
+
+#[tokio::test]
+async fn a_repeated_write_keeps_its_role_refusal_after_a_restart_and_a_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = INBOX.replace("AdmitsSender<{}>", "{}");
+    let inbox = Inbox::install_source(&mut owner, target, &source).await;
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let mut reader = server.connect(2).await;
+    let request = inbox.call(4, "deliver");
+    let refused = |frame: &FrameMessage| {
+        let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
+            panic!("Expected a durable receipt: {frame:?}");
+        };
+        assert!(
+            matches!(&receipt.disposition, call::Disposition::Refused { reason }
+            if reason.class() == ReasonClass::Role(Role::Writer)),
+            "{frame:?}"
+        );
+    };
+    refused(&invoke(&mut reader, request.clone()).await);
+    commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut writer = server.connect(2).await;
+    refused(&invoke(&mut writer, request).await);
+    assert_eq!(
+        result(&invoke(&mut writer, inbox.call(6, "deliver")).await),
+        &Value::Unit
+    );
+    let mut owner = server.connect(1).await;
+    inbox.assert_items(&mut owner, None, &["delivered"]).await;
+    server.stop().await;
 }
 
 #[tokio::test]

@@ -330,6 +330,7 @@ impl OutboxCheck<'_> {
                 })),
                 coarse_time_ms: options.coarse_time_ms,
                 signer_keys: options.signer_keys,
+                delegates: options.delegates,
                 signatures: options.signatures,
                 remote_basis: options.remote_basis,
                 partition_principals: options.partition_principals,
