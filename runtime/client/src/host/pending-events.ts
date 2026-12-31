@@ -5,10 +5,12 @@ import { binaryRecords, recordBytes } from "./records.ts";
 import {
   type Bytes,
   decodeClientMessage,
+  deliveryOf,
   encodeMessage,
   type EventMessage,
   type EventOutcome,
   type SettledState,
+  withDelivery,
   withoutDelivery,
 } from "../protocol/mod.ts";
 
@@ -92,6 +94,12 @@ interface Pending {
 
   /** Earlier events that this one can run before (CLIENT-139). */
   readonly independentOf: ReadonlySet<string>;
+
+  /**
+   * Whether the event names earlier ones whose changes the page did not know.
+   * The core can still replace its message (CLIENT-53).
+   */
+  unanswered?: boolean;
 
   /** When this page took on the event, in milliseconds. */
   readonly since: number;
@@ -225,7 +233,7 @@ export class PendingEvents {
   /**
    * Retains the canonical copy of an event the core has produced. It can be
    * sent while an earlier one of its space waits only if `independentOf` names
-   * that one.
+   * that one. `unanswered` says that the core can still replace the message.
    */
   add(
     subId: number,
@@ -233,9 +241,46 @@ export class PendingEvents {
     label?: string,
     generation?: bigint,
     independentOf?: readonly string[],
+    unanswered?: boolean,
   ): void {
     const bytes = encodeMessage(event);
     this.#add(subId, event, bytes, label, generation, independentOf);
+    this.#events.get(event.clientEventId)!.unanswered = unanswered;
+  }
+
+  /**
+   * How the page takes an outcome. If the server lacked a value for an event
+   * that names earlier ones, the event waits until the core states the value.
+   */
+  read(outcome: EventOutcome): EventOutcome {
+    const { clientEventId } = outcome;
+    const pending = this.#events.get(clientEventId);
+    return pending?.unanswered && pending.transmission &&
+        outcome.kind === "rejected" && outcome.reason.class === "dependency"
+      ? { kind: "busy", clientEventId, retryAfterMs: Infinity }
+      : outcome;
+  }
+
+  /**
+   * Replaces the message of an event by the one that states all its values, and
+   * sends it again. Returns false if the event no longer waits.
+   */
+  restate(event: EventMessage): boolean {
+    const pending = this.#events.get(event.clientEventId);
+    if (!pending?.transmission) return false;
+    const { transmission } = pending;
+    const earlier = decodeClientMessage(transmission.bytes);
+    if (earlier.kind !== "event") throw new TypeError("Invalid pending event");
+    const { branch, evidence } = earlier;
+    transmission.bytes = encodeMessage({
+      ...withDelivery(event, deliveryOf(earlier)),
+      ...(branch === undefined ? {} : { branch }),
+      ...(evidence === undefined ? {} : { evidence }),
+    });
+    transmission.sent = false;
+    transmission.retryAt = undefined;
+    pending.unanswered = false;
+    return true;
   }
 
   /** Preserves sends made while storage was opening, after the saved prefix. */
@@ -865,6 +910,11 @@ export class PendingEventsStore {
   ): void {
     if (!label.trim()) throw new TypeError("Invalid pending action");
     this.#queue.add(0, event, label, generation, independentOf);
+  }
+
+  /** Replaces the message of an action, in storage too if it is stored. */
+  async restate(event: EventMessage) {
+    if (this.#queue.restate(event) && this.#saved) await this.#saveQueue();
   }
 
   /** Validates the entire saved queue before making any event replayable. */

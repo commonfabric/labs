@@ -1179,7 +1179,7 @@ server's durable store (DATA-24).
   sends accordingly (XSPACE-68).
 
   Until an event has its answer, the browser does not know what the verbs that
-  it called left in the tab. A new gesture waits for that answer if both of
+  it called left in the tab. A new event is open in a field or list if both of
   these hold:
   - The earlier event called an instance whose exported verbs can change a
     session-scope field or list. The browser cannot tell which instances an
@@ -1188,11 +1188,45 @@ server's durable store (DATA-24).
     shows. The same holds for an earlier event of the instance itself whose
     handler can change the field or list, if the browser could not run it to its
     end.
-  - The new gesture can read the same field or list, because it calls that
-    instance too or runs a handler of it.
+  - The new event can read the same field or list, because it calls that
+    instance too or runs a handler of it. Nothing that the person or a later
+    event did in the tab has given it a known value since.
 
-  The later gestures of the page then wait as well, in their order. A called
-  verb that changes only stored rows makes no gesture wait.
+  If the server offers `unanswered-events` (CONN-5), the new event goes out at
+  once. After its values it names each such earlier event, in order, with the
+  open fields and lists. It also carries the values that the tab has now. The
+  server runs the events of a session in their order, so the earlier one has
+  ended by then. Before the server logs the new event, it puts in what the
+  earlier ones left in the open fields and lists. The event is then the same as
+  if the browser had sent it after the answers, with the labels of the values,
+  and a replay reads nothing else. The server uses what it keeps for CLIENT-144
+  and applies the same checks:
+  - Only an event of the same person, signing key and space counts, and only
+    what this session may see.
+  - An earlier event that was refused left nothing. The values that the new event
+    carries stay.
+  - If an earlier event still waits for another space, the new one is answered
+    `busy`.
+  - If the server does not have what an earlier event left, for example after a
+    restart, it does not run the new event. It answers `rejected` with the
+    reason `dependency` and keeps no outcome. The browser takes this answer as a
+    question. It keeps the event pending and waits for the outstanding answers.
+    Then it sends the event again with the same identifier. This message has all
+    values and names no other event. The answer to it is final. If no page is
+    left that holds the values, the first answer is final too, and the change
+    does not happen. This is the case after a reload and when the view was
+    closed.
+
+  A gesture waits in the browser for the answer, and the later gestures of the
+  page wait behind it in their order, in these cases:
+  - The server does not offer `unanswered-events`.
+  - The open list belongs to the instance of the event, or to an instance whose
+    own handler can change it in the earlier event.
+  - The tab itself has changed the open list in the earlier event or after it.
+    Only with the answer does the browser know which rows the list then has.
+  - The earlier event ran with another version of the pattern.
+
+  A called verb that changes only stored rows opens nothing.
   An event with no tab behind it, such as one from a rule or from `cf call`,
   reads the defaults, and what it writes to session-scope rows ends with it. A
   press that calls a verb in another space belongs to its tab in the same way,

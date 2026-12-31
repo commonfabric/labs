@@ -155,12 +155,13 @@ canonical envelopes.
   first blob is empty. Each subscription must resume through a catch-up or a
   fresh baseline before a live resync can reuse its confirmed request. The first
   accepted baseline names the new session.
-- The host says whether the server of a connection offers `called-values`
-  (CLIENT-53) with a local control of kind `0x48`, whose body is one byte, 1 or
-  0, and an empty list of optional fields. It calls `deliver` with it before the
-  first message on a connection whose offer differs from the last one. A new
-  core expects no offer. The control consumes no delivery number, and its
-  success payload is empty.
+- The host says whether the server of a connection offers `called-values` and
+  `unanswered-events` (CLIENT-53) with a local control of kind `0x48`. Its body
+  is one byte and an empty list of optional fields. The byte is 0 for neither
+  feature, 1 for the first and 3 for both. The host calls `deliver` with it
+  before the first message on a connection whose offer differs from the last
+  one. A new core expects no offer. The control consumes no delivery number, and
+  its success payload is empty.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, a list
   of named payload fields, and a u32 with the number of Baseline commands that
@@ -197,12 +198,19 @@ canonical envelopes.
   that is 1 if the rows follow, and the rows. The byte is 0 if the browser may
   not send the rows or they do not fit. Last comes a list of the fields of the
   event's own instance that a called verb wrote in this tab, each a u32 relation
-  and a u32 field, if there are any. The lists before it can then be empty. An
-  expected refusal succeeds with a Refused, a Threw, or an Outdated command and
-  no outbound event. In place of the byte 1 that announces an outbound event,
-  the byte 2 comes before a list of the identifiers of pending events. The
-  gesture needs their answers first (CLIENT-53) and has changed nothing. The
-  host enters it again after them.
+  and a u32 field, if there are any. The lists before it can then be empty. If
+  the event names earlier ones that the page has no answer to, a list of them
+  ends the values, and each list before it can be empty. An item has the
+  identifier of the event, a list of the fields that it can still change, each a
+  u32 relation, a 32-byte row and a u32 field, and a list of the lists that it
+  can still change, each the 32-byte identity of the instance and a u32
+  relation. After the list of the events that the new one can run before comes a
+  byte that is 1 if the event names earlier ones, else 0. An expected refusal
+  succeeds with a Refused, a Threw, or an Outdated command and no outbound
+  event. In place of the byte 1 that announces an outbound event, the byte 2
+  comes before a list of the identifiers of pending events. The gesture needs
+  their answers first (CLIENT-53) and has changed nothing. The host enters it
+  again after them.
 - `submit` with a u64 of `0xfffffffffffffffd` in place of the time, followed by
   a list of instance references, asks where the painted templates belong. The
   reply is a list with one optional entry for each: the u32 subscription, the
@@ -535,6 +543,7 @@ numbers, and 2 session local.
 | ViewRefused | 16  | u32 subscription whose view is withheld                                |
 | Ended       | 17  | u32 subscription ended by the server                                   |
 | Unreturned  | 18  | Event identifier. See below                                            |
+| Restated    | 19  | Blob with an `event` message. See below                                |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
 on. Its element is gone, or stands for another row, template or view, or two new
@@ -548,6 +557,13 @@ has no place for a text that the person typed (CLIENT-26).
 An Unreturned command names an event that was saved without telling the page
 what it changed in the tab. The core could not find it out itself. The host
 shows a message if it had to ask for the outcome (CLIENT-144).
+
+A Restated command has the new message of a pending event. The server had
+answered the first one with `rejected` and the reason `dependency`, because it
+lacked what an earlier event left in the tab (CLIENT-53). The host keeps the
+event pending after that answer. It replaces the message, keeps the evidence,
+the branch and the number of the delivery that it had added, and sends it. A
+Refused command for the event says that the answer is final.
 
 No view has instance 0. An Unmount of it is only the first command of the core's
 first tick. It tells the host to remove everything that it painted from the

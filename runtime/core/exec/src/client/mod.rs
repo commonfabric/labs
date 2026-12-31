@@ -46,7 +46,7 @@ pub use session::{
     ListChange, ListChanges, ListDelivery, ListPlace, ListStep, ListValue, Ran, SessionResult,
     TabChanges, Told, called_writes, hides_field, hides_list, tab_changes,
 };
-pub use tab_lists::{TabLists, TabValues};
+pub use tab_lists::{TabLists, TabValues, Unanswered};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
@@ -190,6 +190,9 @@ pub enum Outcome {
     Busy,
     PlanChanged,
     Undisclosed,
+    /// The server did not run the event and keeps no outcome of it. An event that
+    /// names earlier ones can go out again with its values (CLIENT-53).
+    NotRun(Reason),
 }
 
 /// One authoritative release containing deltas and their outcomes.
@@ -205,6 +208,9 @@ pub enum GesturePayload {
     Literal(Literal),
     Files(Vec<(commonfabric_core_store::schema::BlobRef, Vec<u8>, Text)>),
 }
+
+// The creation time comes from the host's clock and is always a number.
+impl Eq for Event {}
 
 /// The gesture shape supplied by the browser renderer.
 pub struct Gesture {
@@ -240,6 +246,7 @@ pub struct Location<'a> {
 }
 
 /// A durable event to be sent by the host under the authenticated session.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Event {
     pub subscription: u32,
     pub id: Vec<u8>,
@@ -492,6 +499,8 @@ struct Pending {
     args: Vec<Datum>,
     session_values: SessionFields,
     lists: TabLists,
+    /// The message of an event that names earlier ones without an answer.
+    sent: Option<Box<Sent>>,
     predict: bool,
     /// A shifted loop keeps its session writes until settlement. Neither the
     /// paint nor another gesture can use this run's provisional rows.
@@ -509,7 +518,25 @@ struct Pending {
     footprint: Option<Footprint>,
 }
 
+/// An event that went out before this browser had all the values that it reads.
+struct Sent {
+    /// The event as it would go out again. Its values follow the answers that
+    /// this browser gets.
+    event: Event,
+    /// The earlier events that have no answer yet.
+    after: Vec<Unanswered>,
+    /// The server lacks what an earlier event left, and needs the values.
+    again: bool,
+}
+
 impl Pending {
+    /// Whether the event ran on values that this browser has not seen yet.
+    fn names_unanswered(&self) -> bool {
+        self.sent
+            .as_ref()
+            .is_some_and(|sent| !sent.after.is_empty())
+    }
+
     /// A loop gives several creations the same place. Even a unique
     /// element match cannot authorize a gesture sent before confirmation.
     fn unresolved(
@@ -568,6 +595,8 @@ pub struct BrowserCore {
     /// Whether the server of this session reads the values of a called instance
     /// in an event.
     called_values: bool,
+    /// Whether it fills in what an unanswered event left.
+    unanswered_events: bool,
     /// How many paints contained a new baseline of a view on the page.
     baselines: u32,
     /// What the page showed of each view before the last new baseline of it.
@@ -927,6 +956,13 @@ impl BrowserCore {
     /// earlier server refuses an event that has a value of a called instance.
     pub fn send_called_values(&mut self, offered: bool) {
         self.called_values = offered;
+    }
+
+    /// Says whether the server of the current session offers
+    /// `unanswered-events`. To an earlier server an event goes only with all its
+    /// values (CLIENT-53).
+    pub fn name_unanswered_events(&mut self, offered: bool) {
+        self.unanswered_events = offered;
     }
 
     /// Marks the start of a new socket session before its first delivery.
@@ -1313,6 +1349,7 @@ impl BrowserCore {
         let mut finalized = Vec::new();
         let mut called = Vec::new();
         let mut named = Vec::new();
+        let mut again = Vec::new();
         let mut seen = PlanSet::new();
         for (position, settlement) in frame.settlements.into_iter().enumerate() {
             if !seen.insert(settlement.id.clone()) {
@@ -1331,7 +1368,9 @@ impl BrowserCore {
                     if queried {
                         answers.insert(settlement.id.clone());
                     }
-                    let unresolved = self.pending[index].unresolved(&completed, &retained, &rekeys);
+                    // The run in this browser can have used old values.
+                    let unresolved = self.pending[index].names_unanswered()
+                        || self.pending[index].unresolved(&completed, &retained, &rekeys);
                     let mut mapped = PlanMap::new();
                     let mut confirmed = PlanSet::new();
                     for allocation in settlement.allocations {
@@ -1458,6 +1497,16 @@ impl BrowserCore {
                 Outcome::Undisclosed => {
                     undisclosed.insert(settlement.id);
                 }
+                Outcome::NotRun(reason) => {
+                    // The server lacks a value that this browser gets or has.
+                    if self.pending[index].sent.is_some()
+                        && reason.class() == ReasonClass::Dependency
+                    {
+                        again.push(settlement.id);
+                    } else {
+                        rejected.insert(settlement.id, reason);
+                    }
+                }
                 Outcome::Busy => {}
             }
         }
@@ -1470,6 +1519,15 @@ impl BrowserCore {
         for (index, result) in called {
             self.called_session(index, result);
         }
+        let stale: PlanSet<_> = (self.pending.iter())
+            .filter(|event| event.names_unanswered())
+            .map(|event| event.id.clone())
+            .collect();
+        let settled = completed.iter().chain(&undisclosed).chain(rejected.keys());
+        for id in settled {
+            let results: Vec<_> = returned.iter().filter(|left| left.event == *id).collect();
+            self.answer_named(id, &results, &plans);
+        }
         let mut pending = Vec::new();
         for mut entry in std::mem::take(&mut self.pending) {
             if undisclosed.contains(&entry.id) {
@@ -1479,7 +1537,8 @@ impl BrowserCore {
                 continue;
             }
             entry.dependencies.retain(|id| !undisclosed.contains(id));
-            if entry.unresolved(&completed, &retained, &rekeys) {
+            let stale = stale.contains(&entry.id) && completed.contains(&entry.id);
+            if stale || entry.unresolved(&completed, &retained, &rekeys) {
                 // The server alone knows the place in which it created a row.
                 // Its answer decides whether the event counts (CLIENT-46).
                 entry.handler = None;
@@ -1695,6 +1754,13 @@ impl BrowserCore {
                 }
             }
         }
+        for id in again {
+            let event = self.pending.iter_mut().find(|event| event.id == id);
+            if let Some(sent) = event.and_then(|event| event.sent.as_mut()) {
+                sent.again = true;
+            }
+        }
+        self.state_again();
         for (event, reason) in rejected {
             self.staged.push(Change::Refused {
                 event: Some(event),
@@ -2245,7 +2311,25 @@ impl BrowserCore {
         let mut edits = vec![];
         let mut handler = None;
         let mut confirmed_mixed = None;
-        let mut capture_declared = remote.is_some();
+        let running = remote.or(match &target {
+            Target::Handler(id, _) => Some(*id),
+            _ => None,
+        });
+        // A part can show a button for a handler of the page's plan.
+        let source = self.plans[&route.unwrap_or(plan)].clone();
+        let source = source.verified();
+        let calling = running
+            .filter(|_| self.called_values)
+            .filter(|&handler| calls_member(source.executable(), handler));
+        // An earlier event can still change what the handler reads. The run in
+        // this browser then decides nothing, and the event states all inputs.
+        let unanswered = !session_local && self.unanswered_events && {
+            let calls = calling.map(|_| session::Calls::unknown());
+            let own = running.filter(|_| route.is_none());
+            let needs = self.needs(&request, &policy, own, calls.as_ref());
+            needs.opens(&request.instance, policy.partition)
+        };
+        let mut capture_declared = remote.is_some() || unanswered;
         if let Some(id) = remote {
             if !projected {
                 let def = &verified.handlers[&id];
@@ -2314,7 +2398,9 @@ impl BrowserCore {
                     }
                     // The server clock can take the handler down another
                     // branch. Send the event without showing a refusal.
-                    Ok(run) if decides && !session_local && run.observations.time => {
+                    Ok(run)
+                        if decides && !session_local && (run.observations.time || unanswered) =>
+                    {
                         observed.extend_reads(run.observations);
                     }
                     // The handler refused the gesture, so nothing is sent.
@@ -2495,17 +2581,8 @@ impl BrowserCore {
             });
             refresh
         } else {
-            let running = remote.or(match &target {
-                Target::Handler(id, _) => Some(*id),
-                _ => None,
-            });
-            // A part can show a button for a handler of the page's plan.
-            let source = self.plans[&route.unwrap_or(plan)].verified();
             let mut calls = None;
-            if let Some(handler) = running
-                && self.called_values
-                && calls_member(source.executable(), handler)
-            {
+            if let Some(handler) = calling {
                 let run = (remote, route) == (None, None);
                 let run = run.then(|| {
                     evaluator.predict_handler(
@@ -2520,13 +2597,32 @@ impl BrowserCore {
                 calls = Some(self.calls(&policy, run.and_then(Result::ok)));
             }
             let own = running.filter(|_| route.is_none());
-            let awaits = self.awaited(&request, &policy, own, calls.as_ref());
-            if !awaits.is_empty() {
+            let needs = self.needs(&request, &policy, own, calls.as_ref());
+            if !needs.waits.is_empty() {
                 return publish(Submission {
-                    awaits,
+                    awaits: needs.waits,
                     ..Default::default()
                 });
             }
+            if let Some(calls) = &mut calls
+                && needs.opens(&request.instance, policy.partition)
+            {
+                // The run used old values and can have called other instances.
+                calls.forget();
+            }
+            let mut after = needs.named;
+            for named in &mut after {
+                // The browser never states a field with a declared label.
+                named.fields.retain(|(row, field)| {
+                    let at = (row.relation, *field);
+                    let own = <[u8; 32]>::try_from(request.instance.as_slice());
+                    own.is_ok_and(|own| *row != session_key(own, row.relation, policy.partition))
+                        || (world.field_labels.get(&at))
+                            .is_none_or(|label| self.labels.is_public(label))
+                });
+            }
+            after.retain(|named| !named.fields.is_empty() || !named.lists.is_empty());
+            let named: Vec<_> = after.iter().map(|named| named.event.clone()).collect();
             let mut session_values = PlanTable::new();
             for ((row, field), value) in &observed.fields {
                 if session_fields.contains(&FieldUse {
@@ -2578,7 +2674,8 @@ impl BrowserCore {
                 }
                 _ => None,
             };
-            independent_of = self.independent_of(&request.space, footprint.as_ref(), &dependencies);
+            let before: Vec<_> = named.iter().chain(&dependencies).cloned().collect();
+            independent_of = self.independent_of(&request.space, footprint.as_ref(), &before);
             // The event states these rows itself. No answer lists them.
             for row in lists.values().flatten().chain(spare_values.called_rows()) {
                 causes.remove(&row.id);
@@ -2625,11 +2722,12 @@ impl BrowserCore {
                     changes_tab: own.is_some_and(|id| {
                         writes_session(&verified, &verified.handlers[&id], &world)
                     }),
-                    known,
+                    known: known && after.is_empty(),
                     calls,
                     args,
                     session_values,
                     lists,
+                    sent: None,
                     predict: matches!(binding.prediction, Prediction::Predict { .. }),
                     allocations: observed.allocations,
                     edits,
@@ -2654,7 +2752,7 @@ impl BrowserCore {
                 &fields,
                 named.as_ref().unwrap_or(&payload),
             );
-            Some(Event {
+            let mut event = Event {
                 provenance,
                 subscription: id,
                 id: event_id,
@@ -2698,7 +2796,19 @@ impl BrowserCore {
                     ..Default::default()
                 },
                 spare_values,
-            })
+            };
+            if !after.is_empty() {
+                if !preview {
+                    let sent = Sent {
+                        event: event.clone(),
+                        after: after.clone(),
+                        again: false,
+                    };
+                    self.pending.last_mut().expect("the new event").sent = Some(Box::new(sent));
+                }
+                event.session_values.after = after;
+            }
+            Some(event)
         };
         // Session-local edits have their own overlay, which every paint shows.
         let unchanged = !session_local && !predicts && self.shows_current(time);
@@ -3007,6 +3117,10 @@ impl BrowserCore {
                 true
             }
         });
+        for id in &retired {
+            self.answer_named(id, &[], &PlanMap::default());
+        }
+        self.state_again();
         self.subscriptions.unsubscribe(id, &mut self.staged);
         let mut pending = Vec::new();
         // A gesture in flight can still name either of the last two paints,
@@ -3263,6 +3377,78 @@ impl BrowserCore {
         })
     }
 
+    /// Puts what the event `id` left into the later events that name it. It
+    /// changed nothing if there are no `results`. An event that is no longer
+    /// pending gets no answer here, so what it left stays unknown.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn answer_named(
+        &mut self,
+        id: &[u8],
+        results: &[&SessionResult],
+        plans: &PlanMap<PlanHash, SharedPlan>,
+    ) {
+        let mut pending = self.pending.iter();
+        let sender = pending.find(|event| event.id == id);
+        let sender: Option<[u8; 32]> =
+            sender.and_then(|event| event.instance.as_slice().try_into().ok());
+        for index in 0..self.pending.len() {
+            let event = &self.pending[index];
+            let Some(at) = (event.sent.as_ref())
+                .and_then(|sent| sent.after.iter().position(|named| named.event == id))
+            else {
+                continue;
+            };
+            let Ok(instance) = <[u8; 32]>::try_from(event.instance.as_slice()) else {
+                continue;
+            };
+            let partition = self.snapshots[&event.subscription].policy.partition;
+            let own = (instance, partition);
+            let event = &mut self.pending[index];
+            let sent = event.sent.as_mut().expect("an event that names others");
+            let named = sent.after.remove(at);
+            if sender.is_some() && results.is_empty() {
+                continue;
+            }
+            let results: Vec<_> = results.iter().map(|&left| left.clone()).collect();
+            let held = results.iter().filter_map(|left| plans.get(&left.plan));
+            let held: Vec<_> = held.map(|plan| plan.verified()).collect();
+            let held = held.iter().map(|plan| (plan.hash(), plan.executable()));
+            let held = held.collect();
+            let mut values = sent.event.take_values();
+            let labels = &mut self.labels;
+            let answered = sender.and_then(|sender| {
+                (values.answer(&named, &results, sender, own, &held, labels)).ok()
+            });
+            match answered {
+                Some(fields) => event.session_values.extend(fields),
+                None => {
+                    values.forget(&named, own, &self.labels);
+                    let gone = |at: &(crate::RowKey, FieldId)| named.fields.contains(at);
+                    event.session_values.retain(|at, _| !gone(at));
+                }
+            }
+            sent.event.put_values(values, own, event.calls.is_some());
+        }
+    }
+
+    /// Sends the events again for which the server lacked a value, once this
+    /// browser has the answers that they name.
+    fn state_again(&mut self) {
+        for index in 0..self.pending.len() {
+            let sent = &mut self.pending[index].sent;
+            if !(sent.as_ref()).is_some_and(|sent| sent.again && sent.after.is_empty()) {
+                continue;
+            }
+            let mut event = sent.take().expect("an event to send").event;
+            let mut fields = event.spare_values.fields.clone();
+            fields.extend(event.session_values.fields.clone());
+            event.provenance.fields = self.stated_fields(&fields);
+            self.staged.push(Change::Restated {
+                event: Box::new(event),
+            });
+        }
+    }
+
     // A finalized session owns current row state, independent of pending capacity.
     fn finalize(&mut self, mut overlay: SessionOverlay) {
         if overlay.edits.is_empty() {
@@ -3288,7 +3474,7 @@ impl BrowserCore {
         #[cfg(test)]
         self.reconcile_local_models();
         self.replay_pending(0, &mut |event, plan, run, known| {
-            event.known = known;
+            event.known = known && event.sent.is_none();
             event.record(plan, run);
         });
     }
@@ -4071,6 +4257,40 @@ pub fn session_reads(
             && !plan.relations[&field.relation].presence()
     });
     fields
+}
+
+impl Event {
+    /// Takes the values of the tab out, as the server reads them.
+    fn take_values(&mut self) -> TabValues {
+        let own = std::mem::take(&mut self.session_values);
+        let mut values = std::mem::take(&mut self.spare_values);
+        values.fields.extend(own.fields);
+        values.lists = own.lists;
+        values
+    }
+
+    /// Puts `values` back. The message always has those of the own instance.
+    fn put_values(
+        &mut self,
+        mut values: TabValues,
+        (own, partition): ([u8; 32], u32),
+        calls: bool,
+    ) {
+        self.session_values.lists = std::mem::take(&mut values.lists);
+        for (at, value) in std::mem::take(&mut values.fields) {
+            let of_own = at.0 == session_key(own, at.0.relation, partition);
+            let values = if of_own {
+                &mut self.session_values
+            } else {
+                &mut values
+            };
+            values.fields.insert(at, value);
+        }
+        if !calls {
+            values.given.clear();
+        }
+        self.spare_values = values;
+    }
 }
 
 impl BrowserPolicy {

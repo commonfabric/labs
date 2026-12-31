@@ -464,6 +464,9 @@ export async function mountPattern(
         names.set(id, label(controlName));
       },
       onUnreturned: () => notice.show(UNRETURNED),
+      onRestated(event) {
+        if (!closed) session.restate(event);
+      },
       onOutcome(outcome) {
         if (closed) return;
         names.delete(outcome.clientEventId);

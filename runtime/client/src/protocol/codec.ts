@@ -137,6 +137,13 @@ export function withoutDelivery(bytes: Bytes): Bytes {
   return bytes.slice().fill(0, start, start + 8);
 }
 
+/** Returns the number that `withDelivery` has put into an event. */
+export function deliveryOf({ statement }: EventMessage): bigint {
+  if (!statement) return 0n;
+  const { buffer, byteOffset } = statement;
+  return new DataView(buffer, byteOffset).getBigUint64(0, true);
+}
+
 /** States which delivery the page showed when the person made an event. */
 export function withDelivery(event: EventMessage, delivery: bigint) {
   if (!event.statement) return event;

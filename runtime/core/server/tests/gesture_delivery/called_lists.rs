@@ -172,24 +172,140 @@ async fn an_earlier_browser_can_call_a_verb_that_only_adds_a_line() {
     app.shutdown().await;
 }
 
-/// A press at once after another one waits if the first called a verb that can
-/// change what the second one's verb reads. The browser has the new lines only with
-/// the answer (CLIENT-53).
+/// A press goes out before the answer to another one that called a verb. The
+/// server puts in what that verb left in the tab (CLIENT-53).
 #[tokio::test]
-async fn a_press_waits_for_the_answer_to_a_call_that_changes_what_it_reads() {
+async fn a_press_goes_out_before_the_answer_to_a_call_that_changes_what_it_reads() {
+    let take = "s.sent = s.sent * 10 + s.lines.length; \
+                if (s.mark === \"none\") s.lines.push({ text: \"again\" }); \
+                else for (const line of s.lines) s.lines.remove(line); \
+                s.mark = s.mark + \"+\";";
+    let mut app = page(take, "item.take();").await;
+    write(&mut app, 0, 0).await;
+    let presses = [0; 3].map(|_| app.submit(0, click("Note")));
+    // The poll has its own lines.
+    let other = app.submit(0, click("Poll"));
+    for press in presses.into_iter().chain([other]) {
+        assert!(press.event.is_some());
+        let answer = app.settle(press).await;
+        committed(&answer);
+        assert!(answer.restated.is_none());
+    }
+    assert_eq!(
+        shown(&app, 0),
+        [["120", "0", "none+++"], ["0", "1", "none+"]]
+    );
+    committed(&app.fire(0, click("Note")).await);
+    assert_eq!(shown(&app, 0)[0], ["1200", "0", "none++++"]);
+    app.shutdown().await;
+}
+
+/// The page has added a line itself since. Only with the answer does it know the
+/// list, so the press waits.
+#[tokio::test]
+async fn a_press_waits_if_the_tab_changed_the_list_after_the_call() {
     let mut app = page(EMPTY, "item.take();").await;
     write(&mut app, 0, 0).await;
     let first = app.submit(0, click("Note"));
+    app.submit(0, click("Write").nth(0));
     assert!(app.submit(0, click("Note")).waits_for(&first));
-    // The poll has its own lines, and the note's own button reads none.
-    let other = app.submit(0, click("Poll"));
-    let line = app.submit(0, click("Write").nth(0));
-    assert!(!line.waits_for(&first));
     committed(&app.settle(first).await);
-    committed(&app.settle(other).await);
     assert_eq!(shown(&app, 0)[0], ["1", "1", "none"]);
     committed(&app.fire(0, click("Note")).await);
     assert_eq!(shown(&app, 0)[0], ["2", "0", "none"]);
+    app.shutdown().await;
+}
+
+/// The earlier press was refused, so it left nothing. The next one runs with the
+/// values that it states.
+#[tokio::test]
+async fn a_refused_press_changes_nothing_for_the_next_one() {
+    let take = "if (s.lines.length === 0) { s.sent = 1; return; } \
+                if (s.sent === 0) throw new Error(\"closed\"); \
+                s.sent = s.sent + s.lines.length; \
+                for (const line of s.lines) s.lines.remove(line);";
+    let mut app = page(take, "item.take();").await;
+    write(&mut app, 0, 0).await;
+    let first = app.submit(0, click("Note"));
+    let second = app.submit(0, click("Note"));
+    let refused = app.settle(first).await.outcome;
+    assert!(
+        matches!(refused, Some(Outcome::Refused { .. })),
+        "{refused:?}"
+    );
+    committed(&app.fire(2, click("Note")).await);
+    let answer = app.settle(second).await;
+    committed(&answer);
+    assert!(answer.restated.is_none());
+    assert_eq!(shown(&app, 0)[0], ["2", "0", "none"]);
+    app.shutdown().await;
+}
+
+#[track_caller]
+fn lacks_a_value(outcome: &Option<Outcome>) {
+    assert!(
+        matches!(outcome, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
+            if reason.class() == ReasonClass::Dependency),
+        "{outcome:?}"
+    );
+}
+
+/// The server does not know what an earlier press left. The page then sends the
+/// same event again with the values.
+#[tokio::test]
+async fn a_press_is_sent_again_with_its_values_if_the_server_lacks_them() {
+    let mut app = page(EMPTY, "item.take();").await;
+    write(&mut app, 0, 0).await;
+    // The next session does not know the events of the last one.
+    let first = app.submit(0, click("Note"));
+    let second = app.submit(0, click("Note"));
+    committed(&app.settle(first).await);
+    app.reconnect(0).await;
+    let answer = app.settle(second).await;
+    committed(&answer);
+    assert!(answer.restated.is_some());
+    assert_eq!(shown(&app, 0)[0], ["1", "0", "none"]);
+    app.shutdown().await;
+}
+
+/// An event can name only events that its own session has sent. A session that does
+/// not name the feature can name none.
+#[tokio::test]
+async fn a_press_gets_nothing_from_the_event_of_another_session() {
+    for other in [1, 2] {
+        let mut app = page(EMPTY, "item.take();").await;
+        for tab in [0, other] {
+            write(&mut app, tab, 0).await;
+        }
+        let theirs = app.submit(other, click("Note"));
+        let foreign = theirs.event.clone().unwrap().client_event_id;
+        committed(&app.settle(theirs).await);
+        let first = app.submit(0, click("Note"));
+        let mut second = app.submit(0, click("Note"));
+        let own = first.event.clone().unwrap().client_event_id;
+        assert_eq!(own.len(), foreign.len());
+        let event = second.event.as_mut().unwrap();
+        let values = &mut event.session_values;
+        let at = values.windows(own.len()).position(|id| id == own).unwrap();
+        values[at..at + own.len()].copy_from_slice(&foreign);
+        let answer = app.settle(second).await;
+        lacks_a_value(&answer.outcome);
+        app.shutdown().await;
+    }
+
+    let mut app = page(EMPTY, "item.take();").await;
+    write(&mut app, 0, 0).await;
+    let first = app.submit(0, click("Note"));
+    let second = app.submit(0, click("Note"));
+    committed(&app.settle(first).await);
+    app.reconnect_earlier(0).await;
+    let refused = app.settle(second).await.outcome;
+    assert!(
+        matches!(&refused, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
+            if reason.class() == ReasonClass::Invalid),
+        "{refused:?}"
+    );
+    assert_eq!(shown(&app, 0)[0][0], "1");
     app.shutdown().await;
 }
 

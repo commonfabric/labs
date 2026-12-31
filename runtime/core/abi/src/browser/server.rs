@@ -583,6 +583,10 @@ fn frame(
         use super::outcome::{self, Disposition, Minted, Positions, Response, Shown};
         let response = if event.outcome == Outcome::Busy {
             Response::Busy { retry_after_ms: 0 }
+        } else if let Outcome::NotRun(reason) = &event.outcome {
+            Response::Rejected {
+                reason: reason.clone(),
+            }
         } else {
             let disposition = match &event.outcome {
                 Outcome::Committed => Disposition::Committed {
@@ -605,7 +609,7 @@ fn frame(
                 Outcome::Fault => Disposition::Fault,
                 Outcome::PlanChanged => Disposition::PlanChanged,
                 Outcome::Undisclosed => Disposition::Undisclosed,
-                Outcome::Busy => unreachable!(),
+                Outcome::Busy | Outcome::NotRun(_) => unreachable!(),
             };
             Response::Settled(outcome::Outcome {
                 not_kept: vec![],

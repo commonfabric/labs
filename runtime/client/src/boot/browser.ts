@@ -238,6 +238,11 @@ export const host = createHost({
       }
     });
   },
+  onRestated(event) {
+    events.restate(event).catch((error) =>
+      console.error("Cannot update saved actions", error)
+    );
+  },
   onOutcome(outcome) {
     events.settle(outcome).catch((error) =>
       console.error("Cannot update saved actions", error)

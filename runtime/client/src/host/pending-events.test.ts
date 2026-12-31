@@ -125,6 +125,42 @@ describe("pending-events", () => {
     expect(await sent(open())).toEqual([encodeMessage(again)]);
   });
 
+  it("replaces the message of an event and keeps what the host added to it", async () => {
+    const numbered = Uint8Array.of(7, 0, 0, 0, 0, 0, 0, 0, 1);
+    const evidence = Uint8Array.of(4);
+    const [first] = events();
+    const event = { ...first, statement: numbered, evidence, branch: 2n };
+    const stated = {
+      ...first,
+      sessionValues: Uint8Array.of(3),
+      statement: Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 0, 2),
+    };
+    const message = encodeMessage({
+      ...stated,
+      statement: Uint8Array.of(7, 0, 0, 0, 0, 0, 0, 0, 2),
+      evidence,
+      branch: 2n,
+    });
+    const disk = storage();
+    const store = new PendingEventsStore("server", "actor", "tab", disk);
+    store.track(event, labels[0]);
+    expect((await store.persist()).saved).toBe(true);
+    await store.settle({
+      kind: "busy",
+      clientEventId: first.clientEventId,
+      retryAfterMs: Infinity,
+    });
+    await store.restate(stated);
+    const wire: Bytes[] = [];
+    store.flush((bytes) => {
+      wire.push(bytes);
+      return true;
+    }, Date.now());
+    expect(wire).toEqual([message]);
+    const [saved] = disk.data.values();
+    expect(saved?.map(({ bytes }) => bytes)).toEqual([message]);
+  });
+
   it("keeps an event with an unknown answer until the next session, and sends the later ones (T-CONN-19)", () => {
     const queue = new PendingEvents();
     const [first, ...later] = events();

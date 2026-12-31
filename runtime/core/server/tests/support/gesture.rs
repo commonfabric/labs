@@ -210,6 +210,8 @@ pub struct Delivery {
     pub submission: Submission,
     pub outcome: Option<Outcome>,
     pub broadcasts: usize,
+    /// The event as the page sent it again, because the server lacked a value.
+    pub restated: Option<EventMessage>,
 }
 
 struct Renderer(Child);
@@ -268,6 +270,8 @@ struct Viewer {
     commands: Vec<u8>,
     /// The space and the view of a page of `visit` that opened again.
     page: Option<([u8; 32], u32)>,
+    /// An event that the page wants to send again with its values.
+    restated: Option<EventMessage>,
 }
 
 /// Whether `bytes` contain `text` in the encoding of rows and commands.
@@ -321,17 +325,18 @@ impl Viewer {
             received: vec![],
             commands: vec![],
             page: None,
+            restated: None,
         };
-        viewer.offer_called_values(true);
+        viewer.offer_event_values(true);
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
     }
 
-    /// Says to the core whether the server offers `called-values`, as the host
-    /// of a page does.
-    fn offer_called_values(&mut self, offered: bool) {
+    /// Says to the core whether the server offers `called-values` and
+    /// `unanswered-events`, as the host of a page does.
+    fn offer_event_values(&mut self, offered: bool) {
         let mut control = b"CRAB\x01\x48\x05\0\0\0".to_vec();
-        control.extend([u8::from(offered), 0, 0, 0, 0]);
+        control.extend([if offered { 3 } else { 0 }, 0, 0, 0, 0]);
         assert!(success(&self.core.deliver(&control)).is_empty());
     }
 
@@ -375,7 +380,9 @@ impl Viewer {
             self.held = hashes.as_chunks::<32>().0[..count].to_vec();
         }
         let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
-        assert!(self.paint(b'T', batch).is_none());
+        if let Some(event) = self.paint(b'T', batch) {
+            assert!(self.restated.replace(event).is_none());
+        }
     }
 
     /// Returns the values that the core gives for the control `request`.
@@ -407,6 +414,23 @@ impl Viewer {
             .send(Message::Binary(message.encode().unwrap().into()))
             .await
             .unwrap();
+    }
+
+    /// Sends an event and paints up to its answer.
+    async fn answer_to(&mut self, event: &EventMessage) -> Outcome {
+        self.send(ClientMessage::Event(event.clone())).await;
+        // Changes of other people can come before the answer.
+        let frame = loop {
+            let frame = self.frame().await;
+            if !frame.outcomes.is_empty() {
+                break frame;
+            }
+        };
+        let [receipt] = frame.outcomes.as_slice() else {
+            panic!("Expected one settlement, got {:?}", frame.outcomes)
+        };
+        assert_eq!(receipt.client_event_id, event.client_event_id);
+        receipt.kind.clone()
     }
 
     async fn frame(&mut self) -> FrameMessage {
@@ -1201,21 +1225,16 @@ impl Harness {
     pub async fn settle(&mut self, submission: Submission) -> Delivery {
         let mut broadcasts = 0;
         let mut outcome = None;
+        let mut restated = None;
         if let Some(event) = &submission.event {
             let viewer = &mut self.viewers[submission.actor];
-            viewer.send(ClientMessage::Event(event.clone())).await;
-            // Changes of other people can come before the answer.
-            let frame = loop {
-                let frame = viewer.frame().await;
-                if !frame.outcomes.is_empty() {
-                    break frame;
-                }
-            };
-            let [receipt] = frame.outcomes.as_slice() else {
-                panic!("Expected one settlement, got {:?}", frame.outcomes)
-            };
-            assert_eq!(receipt.client_event_id, event.client_event_id);
-            outcome = Some(receipt.kind.clone());
+            let mut kind = viewer.answer_to(event).await;
+            restated = viewer.restated.take();
+            if let Some(restated) = &restated {
+                assert_eq!(restated.client_event_id, event.client_event_id);
+                kind = viewer.answer_to(restated).await;
+            }
+            outcome = Some(kind);
             for (index, peer) in self.viewers.iter_mut().enumerate() {
                 if index != submission.actor && peer.connected {
                     broadcasts += peer.sync().await;
@@ -1226,6 +1245,7 @@ impl Harness {
             submission,
             outcome,
             broadcasts,
+            restated,
         }
     }
 
@@ -1486,7 +1506,8 @@ impl Harness {
     }
 
     /// Continues the same page on a session where neither side names
-    /// `called-values`, as with an earlier build of the browser or the server.
+    /// `called-values` or `unanswered-events`, as with an earlier build of the
+    /// browser or the server.
     #[allow(dead_code)]
     pub async fn reconnect_earlier(&mut self, index: usize) {
         let held = self.viewers[index].held.clone();
@@ -1529,8 +1550,9 @@ impl Harness {
         self.replace(index, socket, true).await;
     }
 
-    /// Replaces the connection of a page. Its server can offer `called-values`.
-    async fn replace(&mut self, index: usize, mut socket: Socket, called_values: bool) {
+    /// Replaces the connection of a page. Its server can offer `called-values`
+    /// and `unanswered-events`.
+    async fn replace(&mut self, index: usize, mut socket: Socket, event_values: bool) {
         if self.viewers[index].connected {
             self.disconnect(index).await;
         }
@@ -1538,7 +1560,7 @@ impl Harness {
         viewer.connected = true;
         socket.instance = viewer.socket.instance;
         viewer.socket = socket;
-        viewer.offer_called_values(called_values);
+        viewer.offer_event_values(event_values);
     }
 
     /// Asks for the current version with the values that the tab brings to it.

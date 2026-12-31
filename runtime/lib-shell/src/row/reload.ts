@@ -588,6 +588,12 @@ export class RowSession {
     this.#changed();
   }
 
+  /** Takes the message in which an action states all its values. */
+  restate(event: EventMessage) {
+    this.#store.restate(event).catch((error) => this.#report(error));
+    this.flush();
+  }
+
   /** Waits for the final receipt even if it arrives through recovery. */
   async invoke(event: EventMessage, label: string) {
     const receipt = Promise.withResolvers<EventOutcome>();

@@ -306,6 +306,7 @@ pub struct Verified {
     /// Whether the browser can show that a sub-pattern is not drawn.
     pub(crate) failed_parts: bool,
     pub(crate) called_values: bool,
+    pub(crate) unanswered_events: bool,
     pub(crate) list_reason: bool,
     pub(crate) parts: bool,
     pub(crate) tab_list_changes: bool,
@@ -433,6 +434,7 @@ pub(crate) fn direct(
         views: Default::default(),
         failed_parts: false,
         called_values: false,
+        unanswered_events: false,
         list_reason: false,
         parts: false,
         tab_list_changes: false,
@@ -656,6 +658,7 @@ pub(crate) fn verify_delegated(
         views: Default::default(),
         failed_parts: false,
         called_values: false,
+        unanswered_events: false,
         list_reason: false,
         parts: false,
         tab_list_changes: false,

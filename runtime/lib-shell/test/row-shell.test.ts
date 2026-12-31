@@ -2268,6 +2268,7 @@ describe("Compiled-row shell", () => {
     expect(open.keys).toEqual([root.publicKey]);
     // Only a session with a browser core can read what a called verb wrote.
     expect(open.understands).toContain("called-values");
+    expect(open.understands).toContain("unanswered-events");
     expect(
       verifySignature(
         open.signingKey,

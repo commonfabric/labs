@@ -10230,6 +10230,19 @@ export const Page=pattern((s:PatternState<State>)=>({
         let committed = matches!(pressed, Some(Outcome::Committed { .. }));
         assert!(committed, "{name}: {pressed:?}");
     }
+    // The page does not have a value of the poll yet.
+    for press in ["Flag"; 2].map(|name| app.submit(0, click(name))) {
+        assert!(press.event.is_some());
+        let answer = app.settle(press).await;
+        let committed = matches!(answer.outcome, Some(Outcome::Committed { .. }));
+        assert!(
+            committed && answer.restated.is_none(),
+            "{:?}",
+            answer.outcome
+        );
+    }
+    assert_eq!(app.view(0).one("i").text, "none flagged flagged");
+
     app.fire(0, click("Note line")).await;
     for tab in [0, 0, 0, 1] {
         app.fire(tab, click("Poll line")).await;
@@ -10254,10 +10267,30 @@ export const Page=pattern((s:PatternState<State>)=>({
     }
 
     // Nothing that a space stores changes here.
-    for marks in ["none flagged", "none flagged flagged"] {
+    for flags in [3, 4] {
         press(&mut app, 0, "Flag").await;
+        let marks = format!("none{}", " flagged".repeat(flags));
         assert_eq!(app.view(0).one("i").text, marks);
     }
+
+    // These presses go out before the page has any answer. The server puts in what
+    // the earlier ones left.
+    assert_eq!(app.view(0).one("b").text, "1");
+    let presses = ["Flag", "Send", "Flag", "Send"].map(|name| app.submit(0, click(name)));
+    for press in presses {
+        assert!(press.event.is_some());
+        let answer = app.settle(press).await;
+        let committed = matches!(answer.outcome, Some(Outcome::Committed { .. }));
+        assert!(
+            committed && answer.restated.is_none(),
+            "{:?}",
+            answer.outcome
+        );
+    }
+    let marks = app.view(0).one("i").text.clone();
+    assert_eq!(marks, format!("none{}", " flagged".repeat(6)));
+    assert_eq!(show(&app, 0), ["0", "passed", "10111", "4"]);
+    press(&mut app, 0, "Empty").await;
     press(&mut app, 1, "Count").await;
     assert_eq!(app.view(1).one("i").text, "none");
 
