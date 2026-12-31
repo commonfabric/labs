@@ -488,6 +488,11 @@ export class PendingEvents {
     transmission.sent = false;
   }
 
+  /** Whether the page waits for the stored outcome of an event that it sent. */
+  isHeld(id: string): boolean {
+    return this.#events.get(id)?.transmission?.held ?? false;
+  }
+
   /** Fences old gestures and leaves journaled attempts to their recovery owner. */
   uncertain(journaled = false) {
     const events: EventMessage[] = [];
@@ -804,6 +809,11 @@ export class PendingEventsStore {
     this.#dropped = dropped;
   }
 
+  /** Whether recovery still holds this event instead of sending it again. */
+  isHeld(id: string): boolean {
+    return this.#queue.isHeld(id);
+  }
+
   /** Returns the exact ordered list for a storage failure prompt. */
   get actions(): UnconfirmedAction[] {
     return this.#queue.actions;
@@ -1079,6 +1089,7 @@ export class PendingEventsStore {
     settled: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
     flush: () => void,
     report: (error: unknown) => void,
+    subscribing?: () => Promise<unknown> | undefined,
   ) {
     this.stopRecovery();
     const epoch = this.#epoch;
@@ -1090,6 +1101,14 @@ export class PendingEventsStore {
     const check = async (ids: string[]) => {
       for (const id of ids) {
         if (epoch !== this.#epoch) return;
+        // A later lookup can belong to a view that joined during this pass.
+        // While it subscribes, the connection can close or change again.
+        for (;;) {
+          const views = subscribing?.();
+          if (!views) break;
+          await views;
+          if (epoch !== this.#epoch) return;
+        }
         const space = this.#queue.spaceFor(id);
         const opens = space === undefined ? undefined : closed.get(space);
         if (opens !== undefined && opens > Date.now() && !unsent.has(id)) {

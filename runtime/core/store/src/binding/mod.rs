@@ -903,16 +903,7 @@ impl Store {
     // Only mark the catalog ready once every index is durable. A restart
     // skips completed indexes. Each build gets its own bounded WAL turn.
     fn ensure_projection_indexes(&mut self) -> Result<()> {
-        if !self
-            .db
-            .query(
-                "SELECT 1 FROM meta WHERE k='projection_indexes' AND v=X'02'
-                 AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index' AND sql LIKE '%WHERE part=0%')",
-                [],
-                |_| Ok(()),
-            )?
-            .is_empty()
-        {
+        if projection_indexes_ready(&self.db)? {
             return Ok(());
         }
         let old = self
@@ -2267,10 +2258,22 @@ fn plan_headers_ready(db: &Database) -> Result<bool> {
     Ok(!ready.is_empty())
 }
 
+/// A writer can add a partial index while leaving the marker intact.
+fn projection_indexes_ready(db: &Database) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM meta WHERE k='projection_indexes' AND v=X'02'
+             AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index' AND sql LIKE '%WHERE part=0%')",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
 /// Legacy sparse heads can write a verified position during validation.
-/// A parked reader never interprets reference counts. Promotion to a
-/// writer checks their format under the writer lock.
-fn current_metadata(db: &Database, allow_narrow_counts: bool) -> Result<bool> {
+/// Parked reads can skip blob counts and let SQLite choose an index.
+/// Promotion checks both formats under the writer lock.
+fn current_metadata(db: &Database, parked_read: bool) -> Result<bool> {
     if db
         .query(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'",
@@ -2285,18 +2288,19 @@ fn current_metadata(db: &Database, allow_narrow_counts: bool) -> Result<bool> {
         "SELECT v FROM meta WHERE k='format'
          AND coalesce((SELECT v IS X'01' FROM meta WHERE k='wide_blob_counts'), ?1)
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
-         AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes' AND v=X'02')
-         AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index' AND sql LIKE '%WHERE part=0%')
+         AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes'
+                     AND (v=X'02' OR (?1 AND v=X'01')))
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
               ('publications','release_statements','follows','standing_follows','upgrade_records','follow_log'))=6",
-        [allow_narrow_counts],
+        [parked_read],
         |row| row.get::<_, Vec<u8>>(0),
     )?;
     Ok(ready.as_slice() == [FORMAT]
+        && (parked_read || projection_indexes_ready(db)?)
         && db.query("PRAGMA auto_vacuum", [], |row| row.get::<_, i32>(0))? == [2]
         && crate::log::meta(db, "batch")? == crate::log::meta(db, "complete_log_positions")?)
 }

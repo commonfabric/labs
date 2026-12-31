@@ -2940,7 +2940,7 @@ fn upgraded_projection_indexes_isolate_colliding_partitions() -> binding::Result
     let db = Connection::open(&path).unwrap();
     let table = relation_table(&db);
     db.execute_batch(&format!(
-        "UPDATE meta SET v=X'01' WHERE k='projection_indexes';
+        "UPDATE meta SET v=X'03' WHERE k='projection_indexes';
          DROP INDEX {table}_x17_scoped;
          DROP INDEX {table}_x17_rev_scoped;
          DROP INDEX {table}_scoped_exp;
@@ -2950,9 +2950,77 @@ fn upgraded_projection_indexes_isolate_colliding_partitions() -> binding::Result
          CREATE INDEX {table}_admit_exist ON {table} (owner, exist) WHERE part=0;"
     ))
     .unwrap();
+    assert!(matches!(
+        binding::ParkedRead::open(&path),
+        Err(Error::Format("Parked space requires migration"))
+    ));
+    db.execute("UPDATE meta SET v=X'01' WHERE k='projection_indexes'", [])?;
     drop(db);
 
+    let check_scopes = |s: &binding::Snapshot<'_>| -> binding::Result<()> {
+        assert!(s.projection_admitted(RELATION, mine, |_| true, |class| class != WITHHELD)?);
+        assert_eq!(s.projection_classes(RELATION, ORDERED, 0, mine)?, [GRANTED]);
+        assert_eq!(
+            s.projection_classes(RELATION, ORDERED, 0, other)?,
+            [GRANTED, WITHHELD]
+        );
+        for (scope, n) in [(mine, 1), (different, 2), (mine, 1)] {
+            assert_eq!(s.collection_len(RELATION, scope)?, n);
+            let ids = s.scoped_window_ids(RELATION, window(ORDERED), 0, Some(scope))?;
+            assert_eq!(ids.len(), n);
+            assert!(ids.iter().all(|(_, part)| *part == scope.partition));
+            let rows = s.scoped_window(RELATION, window(ORDERED), Some((scope, 0)))?;
+            assert_eq!(rows.len(), n);
+            assert!(
+                rows.iter()
+                    .all(|row| row.partition == scope.partition && row.owner == scope.owner)
+            );
+        }
+        assert_eq!(s.seek_append_position(RELATION, mine, 0)?, 10_002);
+        Ok(())
+    };
+    let parked = binding::ParkedRead::open(&path)?;
+    let snapshot = parked.snapshot();
+    check_scopes(&snapshot)?;
+    assert_eq!(snapshot.scoped_expiry(RELATION, mine, 0)?, None);
+    let reverse = Window {
+        reverse: true,
+        ..window(ORDERED)
+    };
+    assert_eq!(
+        snapshot.scoped_window_ids(RELATION, reverse, 0, Some(different))?,
+        [
+            (id(10_003), different.partition),
+            (id(10_002), different.partition)
+        ]
+    );
+    let scope = Some((different, 0));
+    let first = snapshot.scoped_ordered_page(
+        RELATION,
+        Window {
+            limit: 1,
+            ..window(ORDERED)
+        },
+        None,
+        scope,
+    )?;
+    assert_eq!(first.len(), 1);
+    let next = snapshot.scoped_ordered_page(RELATION, window(ORDERED), Some(&first[0].1), scope)?;
+    assert_eq!(next.len(), 1);
+    assert_eq!([first[0].2.id, next[0].2.id], [id(10_002), id(10_003)]);
+    drop(parked);
+
+    let version = || {
+        Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT v FROM meta WHERE k='projection_indexes'", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(version(), [1]);
     let store = Store::open(&path)?;
+    assert_eq!(version(), [2]);
     let db = Connection::open(&path).unwrap();
     let sql: String = db
         .query_row(
@@ -2978,29 +3046,10 @@ fn upgraded_projection_indexes_isolate_colliding_partitions() -> binding::Result
     ))
     .unwrap();
     drop(db);
+    check_scopes(&binding::ParkedRead::open(&path)?.snapshot())?;
     let store = Store::open(&path)?;
     store.read(|_| Ok(()))?;
-    let (_, work) = store.read_counted(|s| {
-        assert!(s.projection_admitted(RELATION, mine, |_| true, |class| class != WITHHELD)?);
-        assert_eq!(s.projection_classes(RELATION, ORDERED, 0, mine)?, [GRANTED]);
-        assert_eq!(
-            s.projection_classes(RELATION, ORDERED, 0, other)?,
-            [GRANTED, WITHHELD]
-        );
-        for (scope, n) in [(mine, 1), (different, 2), (mine, 1)] {
-            assert_eq!(s.collection_len(RELATION, scope)?, n);
-            let ids = s.scoped_window_ids(RELATION, window(ORDERED), 0, Some(scope))?;
-            assert_eq!(ids.len(), n);
-            assert!(ids.iter().all(|(_, part)| *part == scope.partition));
-            let rows = s.scoped_window(RELATION, window(ORDERED), Some((scope, 0)))?;
-            assert!(
-                rows.iter()
-                    .all(|row| row.partition == scope.partition && row.owner == scope.owner)
-            );
-        }
-        assert_eq!(s.seek_append_position(RELATION, mine, 0)?, 10_002);
-        Ok(())
-    })?;
+    let (_, work) = store.read_counted(check_scopes)?;
     assert!(
         work.rows_read < 60 && work.read_steps < 2000 && work.read_sorts == 0,
         "{work:?}"

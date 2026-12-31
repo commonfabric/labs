@@ -34,7 +34,13 @@ export type Access =
     role: "reader" | "writer" | "owner";
     space: string;
   }
-  | { act: "take"; subject: Principal; space: string }
+  | {
+    act: "give";
+    subject: "everyone";
+    role: "reader" | "writer";
+    space: string;
+  }
+  | { act: "take"; subject: Principal | "everyone"; space: string }
   | { act: "delete"; space: string; members: number }
   | {
     act: "link";
@@ -302,6 +308,26 @@ export type Verb<Event> =
   & ((event: Event) => void)
   & { readonly [verb]: true }
   & BoundReading<Event>;
+
+/** Changes membership in the same commit as the handler's other writes. */
+export declare function space(): {
+  /** Gives the displayed person the displayed role. */
+  give(
+    subject: Principal,
+    role: "reader" | "writer" | "owner",
+  ): void;
+  give(subject: "everyone", role: "reader" | "writer"): void;
+
+  /** Removes the displayed entry. */
+  take(subject: Principal): void;
+  take(subject: "everyone"): void;
+
+  /** Removes the caller's own entry. */
+  leave(): void;
+
+  /** Deletes this space for all its members. */
+  delete(): void;
+};
 
 /**
  * Reads the viewer's role in this space or the space containing `ref`.
@@ -767,6 +793,15 @@ interface AgentRequest {
 
 /** The latest milestone stays available after the run settles. */
 interface AgentResult<T> extends DemandResult<T> {
+  /** Why the request ended without a result. The caller's message is in `.error`. */
+  stopClass?:
+    | "limit"
+    | "gateway"
+    | "canceled"
+    | "configuration"
+    | "refused"
+    | "other";
+
   progress?: { message: string; sequence: number; time: number };
 }
 

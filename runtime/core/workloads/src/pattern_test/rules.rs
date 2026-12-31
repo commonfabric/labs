@@ -9,7 +9,6 @@ use commonfabric_core_exec::{
     demand::Consumer,
     firing::{self, Allowance, CREATOR_LOST_ACCESS, HOP_LIMIT, Marker, Outcome, Passes, Used},
     issues::{self, Event, Failure, Sent},
-    outbox::OutboxResponse,
     requests::Host,
 };
 use commonfabric_core_ir::identity::Id as RowId;
@@ -294,11 +293,7 @@ pub(super) fn receive(
         });
     let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
     if let Some(mut row) = row {
-        let bytes = match &response.response {
-            OutboxResponse::Ok(bytes) => Some(bytes.as_slice()),
-            _ => None,
-        };
-        firing::answer(plan, output, &task.schema, bytes, &mut row).map_err(debug)?;
+        firing::answer(plan, output, &task.schema, &response.response, &mut row).map_err(debug)?;
         let mut class = response.label;
         if task.unbounded {
             let mut classes = LabelStore::open(out.store()).map_err(debug)?;
@@ -711,7 +706,11 @@ impl Runner<'_> {
             class,
             (None, outcome(error)),
         );
-        let row = marker.row(self.store.indexes(relation).map_err(debug)?);
+        let row = marker.row(
+            &plan,
+            firing.rule,
+            self.store.indexes(relation).map_err(debug)?,
+        );
         let target = EventTarget {
             instance: instance.id,
             handler: plan.rules[&firing.rule].handler.0,

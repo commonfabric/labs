@@ -844,6 +844,40 @@ pub(crate) struct Snapshot {
     rows: SnapshotRows,
 }
 
+/// A dynamic Home has no configured installation to bind its reader policies.
+/// Keep those class numbers local to this snapshot, beyond the row classes.
+fn dynamic_classes(
+    plan: &ExecutablePlan,
+    actor: PrincipalId,
+    labels: &LabelStore,
+    policy: &mut BrowserPolicy,
+    rows: &[ConfirmedRow],
+) -> HostResult<BTreeMap<u32, Label>> {
+    policy.bindings.clear();
+    policy.floors.clear();
+    let mut classes = table(labels, policy, rows)?;
+    let name = subject(actor);
+    for (&id, def) in &plan.policies {
+        // A missing roster leaves the policy unresolved at the read.
+        let Ok(shape) = confidentiality(def, &name) else {
+            continue;
+        };
+        let class = if shape == Label::default() {
+            0
+        } else {
+            let class = labels.next_class(policy.bindings.len())?;
+            classes.insert(class, shape);
+            class
+        };
+        policy.bindings.insert(id, class);
+        let floors = checked(integrity_floor(&def.integrity, &name))?;
+        if !floors.is_empty() {
+            policy.floors.insert(id, floors);
+        }
+    }
+    Ok(classes)
+}
+
 impl Snapshot {
     /// Binds the dynamic Home to the same sequenced image as local readers.
     pub(super) fn dynamic(
@@ -913,7 +947,7 @@ impl Snapshot {
             return Ok(None);
         }
         let pos = image.sequenced().positions();
-        let classes = table(&labels, &policy, &rows)?;
+        let classes = dynamic_classes(plan, actor, &labels, &mut policy, &rows)?;
         let externals = snapshot_externals_from_rows(store, plan, &rows, Some(id))?;
         let snapshot = Snapshot {
             space: id,
@@ -1039,7 +1073,7 @@ impl Snapshot {
             assets: self.assets.clone(),
             hash: self.hash,
             identity: store.space_identity()?,
-            classes: table(labels, &policy, &rows)?,
+            classes: dynamic_classes(plan, PrincipalId(space), labels, &mut policy, &rows)?,
             externals: snapshot_externals_from_rows(store, plan, &rows, Some(space))?,
             policy,
             rows: SnapshotRows::Dynamic {
@@ -1374,9 +1408,47 @@ impl Roots {
         )
     }
 
+    /// Checks an input of a wrapper under each person's own clearance and
+    /// read bound. A grant cannot widen the session's own clearance (IDENT-24).
+    pub(super) fn path_reader(
+        &self,
+        actor: ActingSession,
+        time: u64,
+    ) -> crate::resolve::PathReader<'_> {
+        let person = self.current_person(actor);
+        let grant = self.reader(actor);
+        let auth = self.sessions.get(&actor.id);
+        let admits = move |person| {
+            let limit = self.limit(actor);
+            Box::new(move |label: &Label, labels: &LabelStore| {
+                FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
+                    if let Some(auth) = auth.filter(|a| a.has_read_grant()) {
+                        let direct = self.direct_reader(actor, auth).filter(|p| *p == person);
+                        return check_local_shapes(
+                            auth,
+                            direct,
+                            grant.filter(|p| *p == person),
+                            labels,
+                            time,
+                            std::iter::once(Some(&shape)),
+                        )
+                        .is_ok();
+                    }
+                    crate::describe::clearance_at(person, labels, time, limit.as_ref())
+                        .allows(&shape)
+                })
+            })
+        };
+        let mut reader = crate::resolve::PathReader::new(subject(person), admits(person));
+        if let Some(owner) = grant.filter(|p| *p != person) {
+            reader = reader.with_grant(subject(owner), admits(owner));
+        }
+        reader
+    }
+
     /// The person whom a policy names as the current one: the actor, or the person
     /// that the session reads for if the actor may not read here.
-    pub(super) fn current_person(&self, actor: ActingSession) -> PrincipalId {
+    fn current_person(&self, actor: ActingSession) -> PrincipalId {
         let auth = self.sessions.get(&actor.id);
         if role(actor.principal, &self.roles).is_some_and(Role::can_read)
             && auth.is_none_or(|auth| auth.admits_space(&self.roles))

@@ -134,9 +134,9 @@ impl Groups {
         ];
         let mut filter =
             format!("v_{index}=? AND owner=? AND part=? AND (expiry IS NULL OR expiry>=?)");
-        let mut source = format!(
-            "{table} INDEXED BY {}_scoped",
-            physical_index(&table, &index, false)
+        let mut source = snapshot.db.projection_source(
+            &table,
+            format_args!("{}_scoped", physical_index(&table, &index, false)),
         );
         let mut suffix = format!(" ORDER BY {}", schema.order(order, false, 0));
         match range {

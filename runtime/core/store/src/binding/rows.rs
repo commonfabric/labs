@@ -166,6 +166,18 @@ pub(super) struct CollectionReads {
     page: Option<CollectionPage>,
 }
 
+impl Database {
+    /// A parked snapshot may have only part-zero indexes or lack an index
+    /// entirely. SQLite can choose a scan for the same predicates and order.
+    pub(super) fn projection_source(&self, table: &str, index: impl std::fmt::Display) -> String {
+        if self.partial_projections {
+            table.to_owned()
+        } else {
+            format!("{table} INDEXED BY {index}")
+        }
+    }
+}
+
 impl Snapshot<'_> {
     fn collection_reads(&self) -> Option<MutexGuard<'_, CollectionReads>> {
         let (shared, _, _) = self.combined?;
@@ -423,7 +435,7 @@ impl Snapshot<'_> {
         owner: Option<RowScope>,
     ) -> Result<Vec<([u8; 32], u32)>> {
         let schema = self.catalog.schema(relation)?;
-        let Some((query, access)) = window_seek(relation, schema, &window, owner)? else {
+        let Some((query, access)) = window_seek(self.db, relation, schema, &window, owner)? else {
             return Ok(vec![]);
         };
         if access.keys.iter().any(|&(column,_)| matches!(column, Column::Field(id) if schema.fields[&id].kind.external_column())) {
@@ -435,8 +447,11 @@ impl Snapshot<'_> {
         let mut page = None;
         let query = if let Some(owner) = owner {
             let table = schema.table(relation);
+            let source = self
+                .db
+                .projection_source(&table, format_args!("{table}_scoped_exp"));
             let probe = format!(
-                "SELECT 1 FROM {table} INDEXED BY {table}_scoped_exp
+                "SELECT 1 FROM {source}
                  WHERE expiry IS NOT NULL AND expiry < ? AND owner=? AND part=? LIMIT 1"
             );
             if self
@@ -520,8 +535,11 @@ impl Snapshot<'_> {
         let table = schema.table(relation);
         // An owner seek can fetch every payload to compare the two labels.
         // The partial index contains only rows where they differ.
+        let source = self
+            .db
+            .projection_source(&table, format_args!("{table}_admit_deriv"));
         let mut sql = format!(
-            "SELECT 1 FROM {table} INDEXED BY {table}_admit_deriv
+            "SELECT 1 FROM {source}
             WHERE owner=? AND part=? AND deriv<>exist"
         );
         // A subset of the required columns is sufficient to establish use.
@@ -565,8 +583,11 @@ impl Snapshot<'_> {
         if !schema.indexes.contains_key(&inverse) {
             return Ok(false);
         }
+        let source = self
+            .db
+            .projection_source(&targets, format_args!("{targets}_scoped_exp"));
         let expiry = format!(
-            "SELECT 1 FROM {targets} INDEXED BY {targets}_scoped_exp
+            "SELECT 1 FROM {source}
              WHERE expiry IS NOT NULL AND owner=? AND part=? LIMIT 1"
         );
         if !self
@@ -581,10 +602,16 @@ impl Snapshot<'_> {
         // Both indexes contain the row ID. Read the supplied IDs once instead
         // of fetching a target payload for every source reference.
         let index = physical_index(&rows, &inverse, true);
+        let from_rows = self
+            .db
+            .projection_source(&rows, format_args!("{index}_scoped"));
+        let from_targets = self
+            .db
+            .projection_source(&targets, format_args!("{targets}_admit_exist"));
         let sql = format!(
-            "SELECT 1 FROM {rows} INDEXED BY {index}_scoped
+            "SELECT 1 FROM {from_rows}
              WHERE owner=? AND part=? AND (f_{field} IS NULL OR f_{field} NOT IN (
-                 SELECT id FROM {targets} INDEXED BY {targets}_admit_exist
+                 SELECT id FROM {from_targets}
                  WHERE owner=? AND part=?))
              LIMIT 1"
         );
@@ -614,9 +641,10 @@ impl Snapshot<'_> {
             return Ok(count);
         }
         let table = self.catalog.schema(relation)?.table(relation);
-        let sql = format!(
-            "SELECT count(*) FROM {table} INDEXED BY {table}_admit_exist WHERE owner=? AND part=?"
-        );
+        let source = self
+            .db
+            .projection_source(&table, format_args!("{table}_admit_exist"));
+        let sql = format!("SELECT count(*) FROM {source} WHERE owner=? AND part=?");
         let count = self
             .db
             .query(&sql, params![owner.owner, owner.partition], |r| r.get(0))?[0];
@@ -803,7 +831,7 @@ impl Snapshot<'_> {
         scope: Option<(RowScope, i64)>,
     ) -> Result<Vec<Row>> {
         let schema = self.catalog.schema(relation)?;
-        let Some((query, access)) = window_query(relation, schema, &window, scope)? else {
+        let Some((query, access)) = window_query(self.db, relation, schema, &window, scope)? else {
             return Ok(Vec::new());
         };
         if window.limit == 0 {
@@ -1032,13 +1060,14 @@ pub(super) fn uncovered_windows(
 }
 
 fn window_query<'a>(
+    db: &Database,
     relation: RelationKey,
     schema: &'a Schema,
     window: &Window<'_>,
     scope: Option<(RowScope, i64)>,
 ) -> Result<Option<(Seek, &'a Access)>> {
     let Some((seek, access)) =
-        window_seek(relation, schema, window, scope.map(|(owner, _)| owner))?
+        window_seek(db, relation, schema, window, scope.map(|(owner, _)| owner))?
     else {
         return Ok(None);
     };
@@ -1050,6 +1079,7 @@ fn window_query<'a>(
 }
 
 fn window_seek<'a>(
+    db: &Database,
     relation: RelationKey,
     schema: &'a Schema,
     window: &Window<'_>,
@@ -1095,7 +1125,7 @@ fn window_seek<'a>(
         physical.push_str("_scoped");
     }
     let mut seek = Seek {
-        source: format!("{table} INDEXED BY {physical}"),
+        source: db.projection_source(&table, physical),
         filters: filters.join(" AND "),
         parameters,
     };
@@ -2302,8 +2332,9 @@ impl Snapshot<'_> {
         } else {
             "(expiry IS NULL OR expiry>=?2) AND ?3 IS NULL AND ?4 IS NULL"
         };
+        let source = self.db.projection_source(&table, physical);
         let sql = format!(
-            "SELECT v_{name} FROM {table} INDEXED BY {physical}
+            "SELECT v_{name} FROM {source}
             WHERE v_{name}>?1 AND {scope} ORDER BY v_{name} LIMIT 1"
         );
         let mut classes = vec![];
@@ -2400,8 +2431,11 @@ impl Snapshot<'_> {
         after: i64,
     ) -> Result<Option<i64>> {
         let table = self.catalog.schema(relation)?.table(relation);
+        let source = self
+            .db
+            .projection_source(&table, format_args!("{table}_scoped_exp"));
         let sql = format!(
-            "SELECT expiry FROM {table} INDEXED BY {table}_scoped_exp
+            "SELECT expiry FROM {source}
              WHERE owner=? AND part=? AND expiry > ? ORDER BY expiry LIMIT 1"
         );
         Ok(self
@@ -2444,7 +2478,7 @@ impl Snapshot<'_> {
     ) -> Result<Vec<(Vec<u8>, crate::image::Cursor, Row)>> {
         use crate::image::Cursor;
         let schema = self.catalog.schema(relation)?;
-        let Some((query, access)) = window_query(relation, schema, &window, scope)? else {
+        let Some((query, access)) = window_query(self.db, relation, schema, &window, scope)? else {
             return Ok(vec![]);
         };
         let encode = |cursor: &Cursor| {
@@ -2532,6 +2566,7 @@ impl WindowRead<'_> {
                 break;
             }
             let Some((seek, _)) = window_query(
+                self.db,
                 relation,
                 self.schema,
                 &Window {
@@ -2810,6 +2845,7 @@ mod tests {
         for prefix in [None, Some(Value::Bytes(vec![1, 2, 3]))] {
             for reverse in [false, true] {
                 let (query, access) = window_query(
+                    &db,
                     relation,
                     &schema,
                     &Window {

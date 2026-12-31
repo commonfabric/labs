@@ -45,6 +45,10 @@ has been measured or run unless a plan says so.
   nobody has decided yet. If a decision turns out differently, the plan says
   what changes.
 
+Change 13.1 remains provisional until the owner rules on LABEL-130 and
+LABEL-131 in [specs#173](https://github.com/commonfabric/specs/pull/173).
+Changes 2.5b, 4.7, 7.2, 10.5, 13.3, 13.7 and 13.10 wait for 13.1 to land.
+
 ## The first pull requests
 
 In this order: 1.5, 11.4, 5.1, 12.1. Then 12.3, 2.1, 3.1 and
@@ -97,13 +101,10 @@ only a part of the change needs it.
 | 11.4 | `skip` decides |  | E, only if CFC §8.17.2 does not cover a row without a certificate |  |
 | 11.5a | Links and senders without a switch |  |  | A sender may write a row that no owner may read |
 | 11.6a | No endorsed plans, no reviewed actions |  | specs#158 | `Supplied::proposals` stays until 7.3. Removes `CreationPolicy::names_plans` and its use in `follow/recompile.rs` (LIFE-99) |
-| 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 13.9 | An export may have fewer readers than its space |  |  | Whoever may not read it loses the whole page until 1.5 |
 | 14.5 | A link to a page on another server can be pressed |  |  |  |
 | 16.1, 16.2 | A label lets nobody into a space; servers read group entries |  | G |  |
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
-
-Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 
 ### Step 2
 
@@ -112,16 +113,15 @@ Changes 1.5 and 13.1 edit `state.rs`. Land them in that order.
 | 5.1 | A role belongs to a write |  |  | The test of labs#11113 stays green |
 | 12.1 | A press names where the control was drawn |  |  |  |
 | 9.3a | Work that waits in its own space needs no open page | [labs#11154](https://github.com/commonfabric/labs/pull/11154), [labs#11168](https://github.com/commonfabric/labs/pull/11168) |  | A call into another space still ends with the session of an agent until 9.3b |
-| 9.12 | Rules that read another instance of their space | [labs#11112](https://github.com/commonfabric/labs/pull/11112) |  |  |
 | 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | Built. Rows whose label names the people of an input still refuse an undo, and an event on a branch cannot create an instance |
 | 1.1b | The log states `role`, `session` and `unsupported` | a release that reads them, on every deployment |  | An event that is sent again gets `policy` in their place |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
 | 6.2c | A search by meaning works on a server |  |  | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
 | 2.2 | Data of a space carries the clause | 2.1, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
-| 2.5b | A replaced value does not limit the other writes | 13.1 | A | A handler that writes a private `Text` again and a shared field stays refused |
+| 2.5b | A replaced value does not limit the other writes |  | A | A handler that writes a private `Text` again and a shared field stays refused |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
 | 4.2 | Values of other instances keep their author |  | specs#50 (in part) |  |
-| 4.7 | One's own words can be edited | 13.1, because both edit `state.rs` |  |  |
+| 4.7 | One's own words can be edited |  |  |  |
 | 8.2 | Pages for every session | 8.1, 11.3 |  | Its first part alone first: a server with the second part needs the `cf` and the harness of the first |
 | 10.2 | One check for an act | 3.1 | B | An agent cannot invite until 8.9, as today. It can leave a space. Pages reload |
 | 13.2 | One text for each refusal |  |  | Its first text lands with 3.4, because it names `ReleasedByAction`. The check for a wished collection goes only after 1.6 |
@@ -149,7 +149,7 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 8.12 | An agent finds what its person has | 8.2 |  |  |
 | 5.4a | Calls, on the server | [labs#10985](https://github.com/commonfabric/labs/pull/10985) |  |  |
 | 6.5 | The harness states services |  | specs#166 | Whoever runs a harness changes its configuration |
-| 10.5 | `sender` ends | 2.1, 2.2, 5.1, 13.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
+| 10.5 | `sender` ends | 2.1, 2.2, 5.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
 | 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 10.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
 | 14.3 | The address is shown | 2.1, 2.2, 3.2 | specs#172 | A private value in a Markdown link leaves unseen until this change. Open pages reload |
 
@@ -169,9 +169,9 @@ One after the other, because they edit the same file: `event.rs`: 5.4a,
 | 9.2 | Several calls, calls with writes | 5.4a; signed acts: 10.2 |  | Deliver waiting rows before 9.3b |
 | 10.3 | Handlers call the space | 10.2, 5.4a; 9.2 for another space | B |  |
 | 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |
-| 13.3 | One word leaves rows out | 13.1, 1.6 | A, E |  |
+| 13.3 | One word leaves rows out | 1.6 | A, E |  |
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
-| 7.2 | The harness asks | 7.1, 3.4, 2.2, 13.1 | specs#158 | Delegations that name `propose` need `ask` and `withdraw` |
+| 7.2 | The harness asks | 7.1, 3.4, 2.2 | specs#158 | Delegations that name `propose` need `ask` and `withdraw` |
 | 8.7 | One gate in the harness | [labs#11075](https://github.com/commonfabric/labs/pull/11075), 6.5 | specs#166 | Its last test changes with 2.5, with 8.9 and again with 6.6 |
 | 11.8 | Revisions have a label | 11.7, 2.1, 3.1, 8.1, 8.2 | D | A save that would close a pattern for somebody who can open it is refused with `label` until 11.9 |
 | 14.4 | A private map draws no background | 14.3 | specs#172 | No pattern in the repository uses `cf-map` |
@@ -183,7 +183,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 13.10 | A missing value has no limit of its own | 1.5, 13.1, 2.5 and the conditional expression under "Later" in plan 2 | A | A field stored before with its default shows others "Not shown to you" |
+| 13.10 | A missing value has no limit of its own | 1.5, 2.5 and the conditional expression under "Later" in plan 2 | A | A field stored before with its default shows others "Not shown to you" |
 | 4.3 | A person's own copy keeps its author | 3.5, 2.5 | specs#50 | A pattern that copies another person's text into a field for one's own words is refused: Lunch Poll, Topics, Lobby, FabriChat declare such fields. Run their tests first |
 | 3.6 | Remove the page analysis | 3.5 | specs#158 |  |
 | 3.7 | Guest frames | 3.5 |  | In Safari a hostile guest can still look up a host name, until 3.9 |
@@ -195,7 +195,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
 | 13.11 | A handler leaves rows out too | 13.3 | E | Decide first which label the handler's writes have |
 | 11.9 | Drafts and "Update for Family" | 11.8, 3.4, 8.9 | D | An agent that states no limit needs a press or a statement in a shared space from here on |
 | 13.5 | `cf test` looks as a second person | 13.2, 1.5, 1.6, 5.1 | E | Read the notes of all patterns before it lands |
-| 13.7 | The documents | 13.1, 13.3, 13.8 | A |  |
+| 13.7 | The documents | 13.3, 13.8 | A |  |
 | 12.5 | Remove the evaluation of parts in a page | measurements |  | Not beside 5.9. Older sessions get `update-required` |
 
 One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,

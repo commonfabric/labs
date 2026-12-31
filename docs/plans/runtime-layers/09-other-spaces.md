@@ -80,7 +80,6 @@ exception names the change that removes it.
 | Read a list | Another node of one deployment | `not-found` | 9.8 |
 | Read a list | Another deployment | `not-found` | 9.6, 9.8 |
 | Wake a rule with a change to its source | Both peer cases | No value | 9.8, 9.9 |
-| Wake a rule from another instance in its space | One space | No value | 9.12 |
 | See why the called handler failed | One space | `policy` | 1.3 |
 | See why a value is hidden | All five places | `not-found` | 1.5 |
 | Read while the peer is away | Both peer cases | `not-found` | 1.5 |
@@ -195,7 +194,6 @@ labs#11154 and labs#11168.
 | 8. Complete reads | 6, plan 1, changes 7 and 8 of plan 5 | +650, −400 | The reading rows of the first table; a removed reader sees nothing after the renewal; a handler does not store a value older than `LEASE` | Totals and photos work with a list on another server |
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
 | 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
-| 12. Rules that read another instance of their space | labs#11112 | +100 | The rule of `OneSpace` in `places.rs`, with the page open and with nobody there | A rule runs when the list that it reads changes |
 
 2. `run_event` returns `Vec<Outgoing>`. `outgoing_calls` gets an `ordinal`, also
    in its unique key. A called verb may call on; the count of steps (VIEW-70)
@@ -291,11 +289,6 @@ labs#11154 and labs#11168.
     new space in `outgoing_calls`, so later calls wait for it, and a repeated
     `create` changes nothing (SPACE-7). It needs no press, because nobody else
     gets access.
-12. Today a rule that reads another instance of its space does not run when that
-    instance changes. It runs at the next event in its own instance. With this
-    change, a commit runs the rules of every instance in the space that read
-    what it changed, as labs#11112 does for an instance of another space. The
-    exception for `OneSpace` in `places.rs` goes.
 
 ## Stored data, clients and cost
 

@@ -107,6 +107,7 @@ pub enum Destination {
     Membership(RelationId),
     Handler(HandlerId),
     Effect(EffectId),
+    Space,
     Member(InterfaceId, VerbId),
     Verb(commonfabric_core_ir::identity::Id),
     Collection(commonfabric_core_ir::identity::Id),
@@ -122,6 +123,7 @@ pub enum Change {
     MoveAfter(RowKey, RowKey),
     Send(HandlerId, Datum),
     Enqueue(EffectId, Datum),
+    Space(SpaceAction, Option<Datum>),
     SendMember(Datum, InterfaceId, VerbId, Datum),
     SendVerb(Datum, Datum),
     Collection(CollectionEdit),
@@ -147,6 +149,7 @@ impl Change {
     pub(super) fn payloads(&mut self) -> Vec<&mut Datum> {
         match self {
             Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => vec![value],
+            Self::Space(_, subject) => subject.iter_mut().collect(),
             Self::SendMember(target, _, _, value)
             | Self::SendVerb(target, value)
             | Self::CreateInstance {

@@ -527,6 +527,30 @@ fn issue_checks_field_overrides_and_nested_bindings() {
     assert!(!p.issue_scope_allows(&p.queries[&q], Scope::PerSpace));
 }
 
+/// What an instance shows has the scope of the field that holds the instance.
+#[test]
+fn a_call_reads_an_instance_in_a_field() {
+    let source = |field: &str, call: &str| {
+        format!(
+            r#"import {{pattern,handler,once,type Default,type InstanceRef,type PatternState,type PerUser}} from "@commonfabric/pattern-language";
+interface Shelf {{items:{{text:string}}[]}}
+interface State {{shelf:{field};saved:Default<{{text:string}}[],[]>}}
+const save=handler<{{text:string}},State>(({{text}},s)=>{{s.saved.push({{text}});return true;}});
+export const Reader=pattern((s:PatternState<State>)=>{{
+ const send=save(s);
+ return {{send,rows:s.shelf.items.map(item=>({{pending:{call}(send,{{text:item.text}}).pending}}))}};
+}});"#
+        )
+    };
+    let shared = "InstanceRef<Shelf>";
+    let own = "PerUser<InstanceRef<Shelf>>";
+    accepted(&source(shared, "once"));
+    accepted(&source(own, "once<PerUser<boolean>>"));
+    let refused = format!("{:?}", compile(&source(own, "once")));
+    assert!(refused.contains("LANG-136"), "{refused}");
+    assert!(refused.contains("PerUser"), "{refused}");
+}
+
 #[test]
 fn issue_requires_exported_target() {
     let mut p = tasks_plan();
@@ -615,22 +639,22 @@ fn once_asks_for_the_export_of_its_verb() {
 }
 
 #[test]
-fn once_names_the_field_of_another_instance_that_it_cannot_read() {
-    for (field, event, named) in [
+fn once_reads_shared_instance_fields_and_refuses_session_fields() {
+    for (field, event, shared) in [
         (
             "source: InstanceRef<Source>",
             "{ text: s.source.title }",
-            "`source.title`",
+            true,
         ),
         (
             r#"near: Wish<InstanceRef<Source>, "space", "near">"#,
             "isReady(s.near) ? { text: s.near.title } : undefined",
-            "`near.title`",
+            true,
         ),
         (
             r#"draft: PerSession<Default<string, "">>"#,
             "{ text: s.draft }",
-            "session",
+            false,
         ),
     ] {
         let source = r#"import { handler, isReady, once, pattern, type Default, type InstanceRef, type PatternState, type PerSession, type Wish } from "@commonfabric/pattern-language";
@@ -646,14 +670,28 @@ export const Work = pattern((s: PatternState<State>) => {
         let mut imported = request("export { Work as default } from './other.tsx';");
         imported.modules.insert("other.tsx".into(), source.clone());
         for req in [request(&source), imported] {
-            let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            let result = compile_in_process(&req);
+            if shared {
+                assert!(
+                    matches!(
+                        result,
+                        CompileResponse::Analyzed {
+                            executable: Some(_),
+                            ..
+                        }
+                    ),
+                    "{result:?}"
+                );
+                continue;
+            }
+            let CompileResponse::Rejected(errors) = result else {
                 panic!("accepted {event}")
             };
             let [error] = errors.as_slice() else {
                 panic!("{errors:?}")
             };
             assert_eq!((error.rule.as_str(), error.line), ("LANG-136", 6));
-            assert!(error.message.contains(named), "{error:?}");
+            assert!(error.message.contains("session"), "{error:?}");
         }
     }
 }

@@ -16,7 +16,7 @@ use crate::{
         routing::{NOBODY, Publication, RuleWriter, press_id},
         views::InstancePlan,
     },
-    exec_core::{ExecSpaceCore, Retry},
+    exec_core::{ExecSpaceCore, Retry, answers::Kept},
     lifecycle::{now, statement},
     plans::verified::{SpacePlans, declared},
     protocol::{
@@ -73,7 +73,7 @@ pub(super) mod calls;
 mod issues;
 mod lent;
 mod publication;
-pub(super) use issues::Settled;
+pub(super) use issues::{CallReads, Settled};
 pub(in crate::directory) use issues::{ISSUE_SCANS, RuleKey, RuleRetry};
 pub(super) use lent::Borrowed;
 pub(in crate::directory) use lent::{Lack, writes as writes_lent};
@@ -574,6 +574,7 @@ impl Live {
                 .any(|scope| *scope != Scope::PerSpace)
             || self.application.supplied.contains(installed.hash)
             || self.application.needs_ingress(self.core.store())?
+            || !self.readers(instance)?.is_empty()
         {
             return Ok((self, vec![], false));
         }
@@ -800,6 +801,47 @@ impl Live {
             self.name_lost_fields(peer, reply)?;
         }
         Ok((self, replies, changed))
+    }
+
+    /// A handler that changes the member relation refreshes the same readers
+    /// and the same ingress queue as the reserved verbs.
+    fn after_membership(
+        mut self,
+        peer: &Peer,
+        settings: &CreationPolicy,
+        previous: u64,
+        frames: &mut crate::directory::engine::BrowserFrames,
+        ended: &mut Vec<(u32, u32)>,
+    ) -> HostResult<Self> {
+        let directory = self
+            .application
+            .directory
+            .upgrade()
+            .ok_or("Directory stopped")?;
+        let id = self.core.space_id();
+        if let Some(queue) = directory.ingress.lock().unwrap().get_mut(&id) {
+            queue.refresh(&self);
+        }
+        if self.core.deleted() {
+            self.detach_browsers(peer, ended);
+            frames.clear();
+            return Ok(self);
+        }
+        let changes = self.core.store().member_changes_after(previous)?;
+        let mut updated = BTreeMap::new();
+        self = self
+            .withdraw_reader(peer, settings, ended)?
+            .refresh_membership(settings, peer.id, &mut updated, &changes)?;
+        for (id, delta) in updated {
+            let frame = frames.entry(id).or_default();
+            super::append_delta(&mut frame.dictionaries, delta.dictionaries)
+                .ok_or("Cannot combine membership deliveries")?;
+            frame.deltas.extend(delta.deltas);
+        }
+        if !ended.is_empty() {
+            frames.remove(&peer.id);
+        }
+        Ok(self)
     }
 
     /// Returns any publication still due after releasing the author's batch.
@@ -1218,6 +1260,7 @@ impl Live {
         let mut left = None;
         let mut frames = BTreeMap::new();
         let mut others = Vec::new();
+        let previous_members = self.core.membership_position();
         let mut journal_guard = None;
         let mut outcome = match decision {
             Admission::Redelivery { outcome, .. } => {
@@ -1471,8 +1514,9 @@ impl Live {
                         });
                     let made = (overlay.commit_decision.clone(), std::mem::take(effects));
                     let admitted = (queued, admitted_at_ms);
-                    let edits =
-                        ui.map(|ui| calls::Edits::new(ui, controls, installed.hash, message));
+                    let edits = ui.map(|ui| {
+                        calls::Edits::new(ui, controls, instance, installed.hash, message)
+                    });
                     let (live, outcome) = self.make_call(
                         peer,
                         message,
@@ -1583,7 +1627,12 @@ impl Live {
                             overlay.0.sender_limits = Some(settings.sender_limits());
                         }
                         let person = (actor, Some(peer));
-                        if causes_rules(&overlay.0, &overlay.1, &overlay.2) {
+                        // A paired edit commits even if the reviewed verb is refused.
+                        // One scan after the batch sees both writes.
+                        if let Some((source, edit)) = &mut paired {
+                            staged_issues =
+                                self.stage_issues(source, person, instance, &installed, edit)?;
+                        } else if causes_rules(&overlay.0, &overlay.1, &overlay.2) {
                             staged_issues = self.stage_issues(
                                 &queued,
                                 person,
@@ -1601,8 +1650,10 @@ impl Live {
                         }
                         staged_issues |=
                             self.stage_created_issues(&queued, person, &overlay.2, &mut overlay.0)?;
+                        let alters_members = !overlay.2.space_changes.is_empty();
                         let (mut store, resume) = self.core.pause_rows()?;
-                        if overlay.2.child.is_none()
+                        if !alters_members
+                            && overlay.2.child.is_none()
                             && overlay.2.removed_owners.is_empty()
                             && overlay.2.external.is_empty()
                             && overlay.2.patterns.is_empty()
@@ -1625,7 +1676,7 @@ impl Live {
                             .plane_records
                             .iter()
                             .any(|p| matches!(p, PlaneRecord::ConsumedClaim { .. }));
-                        journal_guard = consumes_claim
+                        journal_guard = (consumes_claim || alters_members)
                             .then(|| {
                                 crate::directory::restore::Journal::begin(
                                     &mut self.application.journal,
@@ -1688,7 +1739,7 @@ impl Live {
                             }
                             report => report?,
                         };
-                        if consumes_claim
+                        if (consumes_claim || alters_members)
                             && report.outcomes.last().is_some_and(|(_, o)| o.applied())
                         {
                             crate::directory::restore::Journal::append(
@@ -1706,12 +1757,14 @@ impl Live {
                             return Err("Missing application receipt".into());
                         };
                         self.application.pending |= !report.outbox.is_empty();
-                        changed = !report.changed.is_empty() || !report.parts.is_empty();
+                        let applied = matches!(receipt.disposition, Disposition::Committed { .. });
+                        changed = (alters_members && applied)
+                            || !report.changed.is_empty()
+                            || !report.parts.is_empty();
                         personal = resume_rows.is_some()
                             && others.iter().all(|&id| id == instance)
                             && !consumes_claim
                             && changes_one_person(&report, &installed.plan);
-                        let applied = matches!(receipt.disposition, Disposition::Committed { .. });
                         if applied {
                             // The answer to a paired edit is read from the log,
                             // which does not keep this notice (CALL-31).
@@ -1734,11 +1787,16 @@ impl Live {
                             if let Some(changes) = ui.and_then(|ui| ui.returned.take())
                                 && self.application.receipts.always_shown(&store, message)?
                             {
-                                returned = Some(commonfabric_core_exec::client::SessionResult {
+                                let result = commonfabric_core_exec::client::SessionResult {
                                     event: message.client_event_id.clone(),
                                     plan: installed.hash,
                                     changes,
-                                });
+                                };
+                                let kept = Kept::new(message, instance, result);
+                                if branch.is_none() {
+                                    self.application.keep_answer(peer, message, &kept);
+                                }
+                                returned = Some(kept);
                             }
                             if let Some(engine) = &mut self.engine
                                 && (session_changed
@@ -1799,6 +1857,12 @@ impl Live {
                 outcome
             }
         };
+        let mut ended = Vec::new();
+        let membership = self.core.membership_position() > previous_members || self.core.deleted();
+        if membership {
+            self =
+                self.after_membership(peer, settings, previous_members, &mut frames, &mut ended)?;
+        }
         // The event can have changed the people of a role.
         if changed
             && super::inputs::uses_roles(&installed.plan)
@@ -1817,9 +1881,8 @@ impl Live {
         }
         // The events of rules publish before this outcome, and the browser uses
         // the values only in the frame with the outcome.
-        if let Some((controls, result)) = left {
-            let mut mount = controls.lock().expect("live controls");
-            mount.returned.push(result);
+        if let Some((controls, kept)) = left {
+            self.give_back(peer, &kept, Some(&controls));
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -1827,7 +1890,11 @@ impl Live {
         if opened {
             self.open_reply(peer, &mut outcome);
         }
-        let publication = if changed {
+        let publication = if !ended.is_empty() {
+            Some(Publication::DepartedWithWrites(peer.id, ended))
+        } else if membership {
+            Some(Publication::Merge)
+        } else if changed {
             let person = personal.then_some(actor);
             Some(Publication::Application(instance, others, origin, person))
         } else if session_changed {
@@ -3104,6 +3171,7 @@ impl Execution<'_> {
         if let Input::Call(call) = input {
             caller.bind_session_key(call.session_key.into());
         }
+        let mut shown = Vec::new();
         let mut claim = None;
         if let Input::Verb(peer, message, _, origin) = input {
             use commonfabric_core_exec::cfc::ReviewTarget;
@@ -3134,6 +3202,7 @@ impl Execution<'_> {
             };
             if let Some((_, state)) = &template
                 && target.is_none()
+                && !plan.reviews_membership(handler)
                 && !plan.template_actions(handler).any(|c| c == state.contract)
             {
                 return Err(ReasonClass::Evidence);
@@ -3165,6 +3234,13 @@ impl Execution<'_> {
                     .map_err(|_| review_failure(peer, message))?
                     .ok_or_else(|| review_failure(peer, message))?;
                 let id = approval.id;
+                // Only the verified interaction review binds the act list in
+                // signed_slice. The legacy nonce signature covers no acts.
+                if approval.slice.is_some()
+                    && let Some((_, action)) = &template
+                {
+                    shown.clone_from(&action.acts);
+                }
                 self.render_slice.set(approval.slice);
                 let consumed = ConsumedClaim {
                     class: self.application.public,
@@ -4341,6 +4417,7 @@ impl Execution<'_> {
         let mut asked = BTreeMap::<Counted, u32>::new();
         let mut requests = Vec::new();
         let mut changed = std::collections::BTreeSet::new();
+        let mut membership = None;
         let mut first_rows = false;
         for (index, entry) in run.changes.iter().enumerate() {
             match &entry.change {
@@ -4349,6 +4426,21 @@ impl Execution<'_> {
                 | Change::Set(key, ..)
                 | Change::MoveAfter(key, _) => {
                     changed.insert(key.clone());
+                }
+                Change::Space(action, subject) => {
+                    let core = self
+                        .core
+                        .ok_or(ReasonClass::Unsupported(Unsupported::Branch))?;
+                    let peer = peer.ok_or(ReasonClass::Unsupported(Unsupported::Call))?;
+                    if installed.branch.is_some() {
+                        return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                    }
+                    let membership = membership
+                        .get_or_insert_with(|| core.handler_membership(peer.session, access));
+                    match membership.prepare(*action, subject.as_ref(), &mut shown, claim) {
+                        Ok(change) => effects.space_changes.push((installed.hash, change)),
+                        Err(reason) => return refuse(reason),
+                    }
                 }
                 Change::CreateInstance { .. } if installed.branch.is_none() => {
                     let live = self.live.ok_or(ReasonClass::Policy)?;
@@ -5189,10 +5281,15 @@ impl Execution<'_> {
                     stored.fields.insert(field.0, original);
                     continue;
                 }
+                // An optional field holds what the handler wrote as `Some`.
+                let content = match &*v.value {
+                    Value::Some(content) => content,
+                    _ => v,
+                };
                 if let Value::Reference(commonfabric_core_exec::Reference::Pattern {
                     use_id,
                     bindings,
-                }) = &*v.value
+                }) = &*content.value
                 {
                     let written = run.changes.iter().any(|entry| {
                         matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)
@@ -5379,8 +5476,20 @@ impl Execution<'_> {
             positions: next, ..
         } = &mut disposition
         {
-            next.space = positions.space + u64::from(space || installed.branch.is_some());
+            next.space = positions.space
+                + u64::from(
+                    space || installed.branch.is_some() || !effects.space_changes.is_empty(),
+                );
             next.user = (!personal.is_empty()).then(|| positions.user.unwrap_or_default() + 1);
+        }
+        if !effects.space_changes.is_empty() {
+            let previous = self
+                .core
+                .ok_or(ReasonClass::Unavailable)?
+                .membership_position();
+            overlay
+                .plane_records
+                .push(PlaneRecord::Membership { previous });
         }
         if let Input::Verb(_, m, ..) = input {
             if let Some(claim) = claim {
@@ -5778,6 +5887,25 @@ fn installed_plan(
 }
 
 impl Live {
+    /// A handler may grant and revoke several entries together. Fire only
+    /// for the insertions whose original entry is still present.
+    pub(in crate::directory) fn inserted_members(
+        mut self,
+        previous: u64,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let changes = self.core.store().member_changes_after(previous)?;
+        for change in changes.iter().filter(|c| c.before.is_none()) {
+            if let Some(entry) = self.core.store().members().entry(change.subject)
+                && entry.id == change.entry_id
+            {
+                let id = commonfabric_core_exec::runtime::SpaceMember::from(entry).id;
+                self = self.member_inserted(id, settings)?;
+            }
+        }
+        Ok(self)
+    }
+
     /// Run insertion handlers from the durable membership transition. No
     /// subscriber or caller-provided argument participates in the firing.
     pub(in crate::directory) fn member_inserted(
@@ -5845,7 +5973,7 @@ impl Live {
                         &self.application.effects,
                     )
                 };
-                let prepared = prepared.unwrap_or_else(|reason| {
+                let mut prepared = prepared.unwrap_or_else(|reason| {
                     // Nobody is shown this refusal, so the log has it. The
                     // log uses the verb number for an exported handler.
                     let name = match handler.exported_verb {
@@ -5869,6 +5997,14 @@ impl Live {
                         Effects::default(),
                     )
                 });
+                let staged = causes_rules(&prepared.0, &prepared.1, &prepared.2)
+                    && self.stage_issues(
+                        &queued,
+                        (actor, None),
+                        target.instance,
+                        &installed,
+                        &mut prepared.0,
+                    )?;
                 let mut store = self.core.into_store()?;
                 let report = commit(
                     &mut store,
@@ -5901,6 +6037,9 @@ impl Live {
                     None,
                     Publication::Application(target.instance, vec![], DeliveryOrigin::Other, None),
                 )?;
+                if staged {
+                    self = self.drain_issues(None, settings)?.0;
+                }
             }
         }
         Ok(self)
@@ -6569,6 +6708,7 @@ fn commit_batch(
     let limits = BatchLimits::default();
     let time = queued.admitted_at_ms;
     let mut overlay = overlay;
+    let mut effects = effects;
     if !effects.staged_labels.is_empty() {
         let invalid = |_| binding::Error::Format("Cannot stage event labels");
         let classes = LabelStore::open(store).map_err(invalid)?;
@@ -6597,7 +6737,7 @@ fn commit_batch(
             .refuse(RefusalReason::class(ReasonClass::Unsupported(
                 Unsupported::Tables,
             )));
-    } else if let Some(child) = &effects.child {
+    } else if let Some(child) = &mut effects.child {
         // The creation registers the classes of the new instance's policies.
         // Record the event's own classes first, so that they keep the numbers
         // that its rows hold. A claim needs the registry as it is afterward.
@@ -6608,8 +6748,13 @@ fn commit_batch(
         }
     }
     let claims = match overlay.plane_records.as_slice() {
+        [PlaneRecord::Membership { .. }] => None,
         [] => None,
-        [PlaneRecord::ConsumedClaim { claim }] => Some((
+        [
+            PlaneRecord::Membership { .. },
+            PlaneRecord::ConsumedClaim { claim },
+        ]
+        | [PlaneRecord::ConsumedClaim { claim }] => Some((
             *claim,
             LabelStore::open(store).map_err(|_| binding::Error::Format("Cannot load claims"))?,
         )),
@@ -6694,6 +6839,10 @@ fn commit_batch(
             remote_basis: effects.basis.clone(),
             derive: Some(&mut prepare),
             write_plane: Some(Box::new(|writer, records| {
+                let records = match records {
+                    [PlaneRecord::Membership { .. }, rest @ ..] => rest,
+                    _ => records,
+                };
                 if !records.is_empty() {
                     let Some((id, labels)) = &claims else {
                         return Err(binding::Error::Format("Unexpected claim"));
@@ -7020,8 +7169,14 @@ impl super::Worker {
                 super::stored_roles(s, &self.plans, &installed, id, &mut labels, |_| {})
             })?;
             let roles = super::inputs::people(roles);
-            let missing = super::unregistered_audiences(&installed.plan, &roles, actor, &labels)
-                .map_err(|_| unlabeled())?;
+            let missing = super::unregistered_audiences(
+                self.space_id,
+                &installed.plan,
+                &roles,
+                actor,
+                &labels,
+            )
+            .map_err(|_| unlabeled())?;
             if !missing.is_empty() {
                 labels
                     .intern_labels(store, &missing)
@@ -7097,7 +7252,7 @@ impl super::Worker {
         };
         // A branch accepts no evidence of a review, so a merge has none either.
         let needs_review = settings.requires_review(installed.hash, &installed.plan, handler);
-        let prepared = (!needs_review)
+        let mut prepared = (!needs_review)
             .then_some(())
             .ok_or(ReasonClass::Evidence)
             .and_then(|()| {
@@ -7132,6 +7287,18 @@ impl super::Worker {
                     Effects::default(),
                 )
             });
+        if prepared.0.commit_decision.applied()
+            && causes_rules(&prepared.0, &prepared.1, &prepared.2)
+        {
+            issues::stage_replay(
+                self,
+                store,
+                (peer, event.provenance.is_some()),
+                &queued,
+                instance,
+                &mut prepared.0,
+            )?;
+        }
         let report = commit(
             store,
             &mut self.sequencing,
