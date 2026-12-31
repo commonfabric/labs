@@ -487,7 +487,7 @@ pub(super) fn of_called(
         let mut rows = public.then(Vec::new);
         for key in world.ordered_keys(relation) {
             let Some(known) = &mut rows else { break };
-            let row = &world.rows[&key];
+            let row = world.rows.get(&key).expect("a listed row");
             let mut stated = PlanTable::new();
             let mut fits = labels.is_public(&row.existence);
             for &id in &fields {

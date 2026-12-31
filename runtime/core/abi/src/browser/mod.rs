@@ -1637,6 +1637,7 @@ impl NewRows {
 enum Created<'a> {
     Known(&'a NewRows),
     /// The row has a zero identifier until the event has run.
+    #[cfg(not(target_arch = "wasm32"))]
     Unknown,
     /// The row has a stand-in, under which its name is kept.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1655,6 +1656,7 @@ impl Inputs<'_> {
                 let cause = read_cause(read)?;
                 match &self.0 {
                     Created::Known(created) => created.get(&cause).ok_or(Error::Arguments)?,
+                    #[cfg(not(target_arch = "wasm32"))]
                     Created::Unknown => [0; 32],
                     #[cfg(not(target_arch = "wasm32"))]
                     Created::Named(causes) => {
