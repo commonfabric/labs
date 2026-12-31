@@ -7,7 +7,7 @@
 use std::{fs, path::Path};
 
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{Error, ParkedRead, Store},
     events::PrincipalId,
     history::{Input, recover},
     invitations::{
@@ -220,6 +220,46 @@ fn legacy_invitations(dir: &Path, extra: u32) {
         schema.replace("(1,2,3)", "(1,2)")
     )).unwrap();
     drop(db);
+}
+
+#[test]
+fn parked_reads_use_the_live_invitation_table_until_the_role_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    legacy_invitations(dir.path(), 1);
+    let path = dir.path().join("space");
+    let parked = ParkedRead::open(&path).unwrap();
+    let me = parked.snapshot().me(OWNER).unwrap().unwrap();
+    assert_eq!(me.role, Role::Owner);
+    assert_eq!(parked.snapshot().me(A).unwrap(), None);
+
+    let db = Connection::open(&path).unwrap();
+    let schema = || {
+        db.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='invitations'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert!(schema().contains("role IN (1,2)"));
+    drop(parked);
+
+    let store = Store::open(&path).unwrap();
+    assert!(schema().contains("role IN (1,2,3)"));
+    let preview = preview_invitation(&store, SPACE, actor(A), ID, None, None, 2).unwrap();
+    assert_eq!(preview.space_name.as_deref(), Some("Garden"));
+    assert_eq!(preview.role, Role::Writer);
+    drop(store);
+
+    // Recreate the cut between the atomic rename and the final cleanup.
+    db.execute_batch("CREATE TABLE narrow_invitations AS SELECT * FROM invitations")
+        .unwrap();
+    assert!(matches!(
+        ParkedRead::open(&path),
+        Err(Error::Format("Parked space requires migration"))
+    ));
+    drop(Store::open(&path).unwrap());
+    ParkedRead::open(&path).unwrap();
 }
 
 #[test]

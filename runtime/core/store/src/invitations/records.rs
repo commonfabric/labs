@@ -404,3 +404,31 @@ impl Event {
         Ok(())
     }
 }
+
+#[test]
+fn a_parked_snapshot_decodes_both_roles_in_a_two_role_table() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    Store::open(&path)?.park()?;
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch("DROP TABLE invitations")?;
+    db.execute_batch(&INVITATIONS.replace("(1,2,3)", "(1,2)"))?;
+    for role in [Role::Reader, Role::Writer] {
+        db.execute(
+            "INSERT INTO invitations
+             (id,space,role,addressee,max_uses,expires_at_ms,note,space_name,issuer,created_at_position)
+             VALUES(?,zeroblob(32),?,zeroblob(32),1,101,'Join us','Garden',zeroblob(32),1)",
+            params![[role as u8; 16], role as u8],
+        )?;
+    }
+    drop(db);
+
+    let parked = crate::binding::ParkedRead::open(&path)?;
+    let snapshot = parked.snapshot();
+    for role in [Role::Reader, Role::Writer] {
+        let invitation = Invitation::load(&snapshot.db().read_only(), [role as u8; 16])?;
+        assert_eq!(invitation.role, role);
+        assert_eq!(invitation.space_name.as_deref(), Some("Garden"));
+    }
+    Ok(())
+}

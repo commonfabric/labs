@@ -101,6 +101,11 @@ pub enum Change {
     ViewRefused {
         subscription: u32,
     },
+    /// An event was saved, but its answer lacks what it changed in the tab, and
+    /// this browser cannot tell.
+    Unreturned {
+        event: Vec<u8>,
+    },
     /// The batch paints the new baseline of a view that the page already showed.
     Baseline,
     /// The page shows a new version of its pattern, which has no place for a

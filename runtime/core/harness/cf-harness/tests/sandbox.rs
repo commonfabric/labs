@@ -134,9 +134,6 @@ fn t_tool_7_stdout_cannot_replace_a_missing_result_descriptor() {
         vec![calls("bash", json!({"command":"echo rye"})), says("Done.")],
         profile(),
     );
-    world.configure(
-        &json!({"command_line":{"surface":"kit","subject":harness_kit::binary::SUBJECT}}),
-    );
     let output = script(
         &world,
         r#"
@@ -359,9 +356,6 @@ fn t_tool_7_losing_the_real_drivers_report_withholds_the_output() {
             says("Done."),
         ],
         profile(),
-    );
-    world.configure(
-        &json!({"command_line":{"surface":"kit","subject":harness_kit::binary::SUBJECT}}),
     );
     let mut command = script(
         &world,

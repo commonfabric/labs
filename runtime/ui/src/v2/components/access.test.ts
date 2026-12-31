@@ -6,6 +6,11 @@ import { afterEach, describe, it } from "@commonfabric/test-support/test";
 
 import { registerRowControls } from "../../../../client/src/bindings/controls.ts";
 import { providePeople } from "../../../../client/src/bindings/people.ts";
+import { accessActs } from "../../../../client/src/render/access.ts";
+import {
+  readSpaceArguments,
+  spaceVerbs,
+} from "../../../../client/src/protocol/space.ts";
 import { describeControl } from "../../../../client/src/render/described.ts";
 
 import { type AccessFace, drawAccess } from "./access.ts";
@@ -133,6 +138,66 @@ function invitation() {
 
 describe("cf-access", () => {
   afterEach(() => document.body.replaceChildren());
+
+  it("binds the shown roles, people and local space in display order", async () => {
+    const control = document.createElement("button");
+    document.body.append(control);
+    providePeople(control, {
+      resolve() {
+        return Promise.resolve([{ state: "unknown" }]);
+      },
+      space: (did) => Promise.resolve(did === space ? "Family" : undefined),
+    });
+    const give = Object.assign(invitation(), {
+      accessAct: "give",
+      accessSpace: "here",
+      accessHere: "01".repeat(32),
+    });
+    const take = Object.assign(document.createElement("cf-access"), {
+      accessAct: "take",
+      accessSpace: space,
+      accessSubject: "everyone",
+    });
+    const remove = Object.assign(document.createElement("cf-access"), {
+      accessAct: "delete",
+      accessSpace: space,
+      accessMembers: 3,
+    });
+    control.append(give, take, remove);
+    expect(accessActs(control)).toEqual([]);
+    await settle();
+    const acts = accessActs(control);
+    expect(accessActs(control, new Set([take]))).toEqual([acts[1]]);
+    expect(acts.map((act) => act.verb)).toEqual([
+      spaceVerbs.grant,
+      spaceVerbs.revoke,
+      spaceVerbs.delete,
+    ]);
+    for (const act of acts) expect(act.space.toHex()).toBe("01".repeat(32));
+    const grant = readSpaceArguments(acts[0].terms);
+    expect(grant.get(1)).toEqual({
+      kind: "bytes",
+      value: new Uint8Array(32).fill(2),
+    });
+    expect(grant.get(2)).toEqual({ kind: "enum", value: 2 });
+    expect(readSpaceArguments(acts[1].terms).get(1)).toEqual({
+      kind: "bytes",
+      value: new Uint8Array(),
+    });
+    expect(readSpaceArguments(acts[2].terms).get(1)).toEqual({
+      kind: "bytes",
+      value: acts[2].space,
+    });
+    Object.assign(give, { accessRole: "owner" });
+    expect(readSpaceArguments(accessActs(control)[0].terms).get(2)).toEqual({
+      kind: "enum",
+      value: 3,
+    });
+    Object.assign(give, { accessSubject: "not a person" });
+    expect(accessActs(control).length).toBe(2);
+    Object.assign(give, { accessSubject: undefined });
+    expect(accessActs(control).length).toBe(2);
+  });
 
   it("shares a host lookup with a face and replaces the display on a rename", async () => {
     const root = document.createElement("div");

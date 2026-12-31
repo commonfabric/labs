@@ -19,7 +19,7 @@ import {
   type Verb,
 } from "@commonfabric/pattern-language";
 
-import type { Piece, Refusal, Run, SharedSpace } from "./cards.tsx";
+import type { Piece, Refusal, Resources, Run, SharedSpace } from "./cards.tsx";
 import { type InboxState, listedOffers, type Offer } from "./inbox.ts";
 
 interface Favorite {
@@ -154,6 +154,9 @@ interface HomeInput extends InboxState {
 
   /** Selected default profile amongst `profiles`. */
   defaultProfile?: PerSpace<MaxConfidentiality<ProfileEntry, readonly []>>;
+
+  /** Provider offered to the owner's wishes from any space. */
+  resources?: PerSpace<Private<InstanceRef<Resources>>>;
 
   /** Private `IDENT-11` / `IDENT-24` persona credentials controlled by this owner. */
   personas: PerSpace<Private<Default<Persona[], []>>>;

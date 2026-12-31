@@ -20,7 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use commonfabric_core_address::{Address, Entity, parse_lenient};
@@ -57,6 +57,9 @@ pub struct Settings {
 pub struct Fabric {
     settings: Settings,
     engine: Mutex<Option<Engine>>,
+    // A message can arrive while a call holds the engine. The identity
+    // authenticated for this provider stays fixed for its session.
+    issuer: OnceLock<String>,
 }
 
 struct Engine {
@@ -148,6 +151,7 @@ impl Fabric {
         Ok(Self {
             settings,
             engine: Mutex::new(None),
+            issuer: OnceLock::new(),
         })
     }
 
@@ -414,6 +418,7 @@ impl Provider for Fabric {
                     failure(error)
                 })?;
             let tools = engine.catalog.tools.values().cloned().collect();
+            self.issuer.get_or_init(|| engine.issuer.to_string());
             *self.engine.lock().await = Some(engine);
             Ok(tools)
         })
@@ -431,6 +436,10 @@ impl Provider for Fabric {
                 detail: None,
             }
         })
+    }
+
+    fn delegation_issuer(&self) -> Option<&str> {
+        self.issuer.get().map(String::as_str)
     }
 
     fn authority(&self) -> Option<String> {
@@ -664,6 +673,7 @@ mod tests {
                 })
                 .await;
             assert!(!provider.health().await.reachable);
+            assert_eq!(provider.delegation_issuer(), None);
             opened.unwrap_err()
         }
     }
@@ -800,6 +810,9 @@ mod tests {
     async fn an_ended_delegation_and_an_unreachable_server_are_different_faults() {
         let ceiling = || people(&[key(1).did().as_str()]);
         let ended = Configured::new(1000);
+        // The file still names the person even when opening the session fails.
+        let person = settings(ended.settings.clone()).person().unwrap();
+        assert_eq!(&person, key(1).did());
         let fault = ended.refused(&ended.profile(ceiling())).await;
         assert_eq!(fault.class, Class::authority(), "{fault:?}");
         let away = Configured::valid();

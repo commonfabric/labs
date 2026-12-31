@@ -19,7 +19,7 @@ mod layout;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
-pub(super) use event::calls::{Answer, Delivered, Delivery};
+pub(super) use event::calls::{Answer, Delivered, Delivery, SentCalls};
 pub(crate) mod exports;
 mod member;
 pub(crate) mod owner_readers;
@@ -207,6 +207,9 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) between_rule_reads: Option<Box<dyn FnOnce() + Send>>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    /// What the calls of each instance read, or `None` for an instance
+    /// without calls that can read another.
+    pub(super) call_reads: BTreeMap<[u8; 32], Option<event::CallReads>>,
     /// The instance whose rules the next round starts with, because the last one
     /// ended before it.
     next_instance: Option<commonfabric_core_ir::identity::Id>,
@@ -508,6 +511,21 @@ impl Worker {
         self.changed = None;
     }
 
+    /// Keeps what `message` left in its tab, for a page that asks again.
+    fn keep_answer(
+        &self,
+        peer: &super::Peer,
+        message: &crate::protocol::EventMessage,
+        kept: &crate::exec_core::answers::Kept,
+    ) {
+        use crate::exec_core::answers::Asked;
+        if let Some(directory) = self.directory.upgrade()
+            && let Some(asked) = Asked::by(&peer.verified, peer.session.principal, message)
+        {
+            directory.answers.keep(asked, kept.clone());
+        }
+    }
+
     /// Notes the presses that began the change at `at`, for the rules of other
     /// spaces that read this one. If the server stops before it has queued the
     /// change for them, their runs get the text as background.
@@ -781,6 +799,7 @@ impl Worker {
             supplied: policy.supplied.clone(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
+            call_reads: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),
             unmatched: Default::default(),
@@ -851,6 +870,7 @@ impl Worker {
             response_turns: Default::default(),
             supplied: self.supplied.clone(),
             writer: Default::default(),
+            call_reads: Default::default(),
             issue_deadlines: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),
@@ -1137,9 +1157,10 @@ pub(in crate::directory) fn stored_roles(
     Ok(roles)
 }
 
-/// The audiences that the policies of a plan name for this person and that the store
-/// has no class for. Every projection for the person looks for all of them.
+/// The classes missing for this person's policy audiences and for the labels
+/// of shared places and their indexes when this person writes (LABEL-130).
 fn unregistered_audiences(
+    space: [u8; 32],
     plan: &ExecutablePlan,
     roles: &BTreeMap<InputId, Vec<String>>,
     actor: commonfabric_core_store::events::PrincipalId,
@@ -1147,10 +1168,11 @@ fn unregistered_audiences(
 ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
     let mut missing = Vec::new();
     let name = did(&actor.0);
-    for def in plan.policies.values() {
-        let Ok(label) = crate::exec_core::audience(def, &name, roles) else {
-            continue;
-        };
+    let readers =
+        |def: &PolicyDef| crate::exec_core::space_audience(plan, space, def, &name, roles);
+    let declared = plan.policies.values().flat_map(readers);
+    let stored = crate::exec_core::stored_labels(plan, actor, readers);
+    for label in declared.chain(stored) {
         if labels.find_class(&label.clone().try_into()?).is_none() {
             missing.push(label);
         }
@@ -1208,8 +1230,8 @@ impl Live {
         self.prepare_actor(actor, instance, plan, settings)
     }
 
-    /// The labels of the plan's policies for `actor` that the space does not have
-    /// yet.
+    /// Resolves the instance's roles to find which policy audiences and labels
+    /// for stored values and indexes the space still needs for `actor`.
     fn missing_audiences(
         &self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -1227,7 +1249,7 @@ impl Live {
             .borrow_mut()
             .read(|s| stored_roles(s, &self.application.plans, installed, id, labels, |_| {}))?;
         let roles = inputs::people(roles);
-        unregistered_audiences(plan, &roles, actor, labels)
+        unregistered_audiences(self.core.space_id(), plan, &roles, actor, labels)
     }
 
     /// Adds the labels of an instance's policies for `actor` to the space.
@@ -2282,7 +2304,13 @@ impl Execution<'_> {
                 }
                 references.insert(input, reference);
             } else {
-                inputs::readable(binding, &store, admits)?;
+                inputs::readable(binding, &store, admits, || {
+                    let Some(lock) = inputs::stored_lock(installed.lock.as_deref()) else {
+                        return false;
+                    };
+                    let columns = input_columns(plan, &lock, &bindings);
+                    inputs::keeps_readers(plan, columns.as_ref().and_then(|c| c.get(&input)))
+                })?;
             }
         }
         let uses_roles = !configured && inputs::uses_roles(plan);

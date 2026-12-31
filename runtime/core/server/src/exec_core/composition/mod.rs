@@ -5,10 +5,10 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
     cfc::Session,
-    eval::{EvalCounters, EventOrigin, QueryOutput},
+    eval::{EvalCounters, EventOrigin, QueryOutput, event_fields},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
-use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
+use commonfabric_core_kernel::{LabelDictionary, MemoPosition, TimedLabel};
 use commonfabric_core_verify::upgrade::Arguments;
 
 mod members;
@@ -279,6 +279,20 @@ impl State {
             }
         }
         self.lent = lent;
+        self
+    }
+
+    /// Gives bound values of a new instance the labels that the store keeps
+    /// with them.
+    pub(crate) fn with_stored_labels(mut self, inputs: BTreeMap<InputId, TimedLabel>) -> Self {
+        for (input, label) in inputs {
+            if let Some((key, field)) = self.base.inputs.get(&input)
+                && let Some(row) = self.base.rows.get_mut(key)
+                && let Some(value) = row.fields.get_mut(field)
+            {
+                value.label = label;
+            }
+        }
         self
     }
 
@@ -974,6 +988,9 @@ impl Frame {
         let mut event =
             commonfabric_core_exec::members::member_argument(&provider.plan, sent, received, event)
                 .map_err(|_| "Invalid verb argument")?;
+        // The sender can hold the value of an optional field as `Some`.
+        event_fields(&provider.plan, export.argument_row_type, &mut event, labels)
+            .map_err(|_| "Invalid verb argument")?;
         let (TypeDef::Row { fields }, Value::Record(values)) = (
             &provider.plan.types[export.argument_row_type.0 as usize],
             &*event.value,
