@@ -813,7 +813,7 @@ pub(crate) fn derive(
                     effects.reads.relations.insert(relation);
                     effects.reads.fields.insert(FieldUse {
                         relation,
-                        field: ExecutablePlan::REPLY,
+                        field: plan.response_field(*rule).expect("request rule"),
                     });
                 }
                 Operation::SendVerb { reference, .. } => {

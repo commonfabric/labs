@@ -98,6 +98,12 @@ async fn generation_keeps_the_editor_stream_attached_to_the_session() {
 }
 
 async fn exercise_editors(source: &str) {
+    for directory in [false, true] {
+        exercise_writer(source, directory).await;
+    }
+}
+
+async fn exercise_writer(source: &str, directory: bool) {
     let dir = tempfile::tempdir().unwrap();
     let CompileResponse::Analyzed {
         executable: Some(executable),
@@ -145,7 +151,12 @@ async fn exercise_editors(source: &str) {
         batch
     };
     let before = durable_batch();
-    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let forced = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        force_directory: directory.then(|| forced.clone()),
+        ..Default::default()
+    };
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
     let connect = |n| socket::connect_view(addr, 1, hash, n, false, view.0);
     let (mut alice, _) = connect(2).await;
     let (mut bob, _) = connect(3).await;
@@ -230,7 +241,7 @@ async fn exercise_editors(source: &str) {
         Update::Snapshot { version: 0, .. }
     ));
     let instance = alice.instance;
-    let edit = |id: u8| {
+    let edit = |id: u8, base| {
         ClientMessage::Event(EventMessage {
             client_event_id: vec![id; 32],
             space: installed::id(1).to_vec(),
@@ -244,7 +255,7 @@ async fn exercise_editors(source: &str) {
             owning_row: None,
             arguments: Submission {
                 editor: editor.clone(),
-                base: 0,
+                base,
                 changes: vec![Change {
                     from: 1,
                     to: 1,
@@ -263,7 +274,7 @@ async fn exercise_editors(source: &str) {
     };
     {
         let (author, other) = (&mut alice, &mut bob);
-        send(author, edit(65)).await;
+        send(author, edit(65, 0)).await;
         assert_eq!(
             next(author).await,
             Update::Edit {
@@ -286,7 +297,7 @@ async fn exercise_editors(source: &str) {
         ));
         assert!(matches!(outcome(author).await, Outcome::Committed { .. }));
     }
-    send(&mut bob, edit(66)).await;
+    send(&mut bob, edit(66, 0)).await;
     assert_eq!(
         next(&mut bob).await,
         Update::Edit {
@@ -351,6 +362,20 @@ async fn exercise_editors(source: &str) {
             value: "aABbc".encode_utf16().collect()
         }
     );
+    // A submission against a future version must also restore the
+    // author's cursor. Its text never reaches the field.
+    send(&mut bob, edit(67, 3)).await;
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Snapshot {
+            version: 2,
+            value: "aABbc".encode_utf16().collect()
+        }
+    );
+    assert!(matches!(
+        outcome(&mut bob).await,
+        Outcome::Refused { .. } | Outcome::Rejected { .. }
+    ));
     // A page opens all of its editors at once.
     let (page, _) = connect(2).await;
     let (template, ..) = plan.shared_editors().next().unwrap();
@@ -408,7 +433,10 @@ async fn exercise_editors(source: &str) {
         .expect("waiting for the server to stop")
         .unwrap()
         .unwrap();
-    // Only the two edits advance the durable queue.
+    // The two edits and the refused submission each settle once.
     installed::wait_for_park(installed::path(dir.path(), 1));
-    assert_eq!(durable_batch(), before + 2);
+    assert_eq!(durable_batch(), before + 3);
+    if directory {
+        assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
 }

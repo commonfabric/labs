@@ -559,7 +559,7 @@ pub(crate) enum DeliveryKind {
 }
 
 fn reads_response(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
-    plan.reply(rule).is_some()
+    plan.response_field(rule).is_some()
         && plan.views.get(&view).is_some_and(|slot| {
             slot.inputs.contains(&ViewInput::Relation {
                 relation: RelationId(rule.0),
