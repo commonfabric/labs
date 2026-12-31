@@ -624,24 +624,32 @@ impl Schema {
     pub(crate) fn projection_labels(
         &self,
         reads: impl Fn(u32) -> bool,
-    ) -> impl Iterator<Item = (String, String)> {
+    ) -> impl Iterator<Item = (String, Option<String>)> {
         [
-            ("exist".to_owned(), "part=0".to_owned()),
-            ("deriv".to_owned(), "part=0 AND deriv<>exist".to_owned()),
+            ("exist".to_owned(), None),
+            ("deriv".to_owned(), Some("deriv<>exist".to_owned())),
         ]
         .into_iter()
         .chain(self.fields.keys().filter(move |id| reads(**id)).map(|id| {
             (
                 format!("l_{id}"),
-                format!("part=0 AND l_{id}<>exist AND l_{id}<>deriv"),
+                Some(format!("l_{id}<>exist AND l_{id}<>deriv")),
             )
         }))
     }
 
+    /// Both new relations and upgraded ones probe deadlines inside one scope.
+    pub(crate) fn scoped_expiry_index(table: &str) -> String {
+        format!(
+            "CREATE INDEX IF NOT EXISTS {table}_scoped_exp ON {table} (owner, part, expiry) WHERE expiry IS NOT NULL"
+        )
+    }
+
     pub(crate) fn create_indexes(&self, table: &str) -> Vec<String> {
-        let mut indexes = vec![format!(
-            "CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"
-        )];
+        let mut indexes = vec![
+            format!("CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"),
+            Self::scoped_expiry_index(table),
+        ];
         // A handler can append on a miss without loading the prefix.
         if self.has_lookup() {
             indexes.push(format!(

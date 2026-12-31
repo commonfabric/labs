@@ -1038,6 +1038,11 @@ impl<'a> Evaluator<'a> {
                     Refusal::Refused
                 });
             }
+            // An omitted optional input denotes absence and supplies no evidence (§8.10.3.1).
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
+            if def.default.is_none() && self.world.left_out.contains_key(&id) {
+                return Ok(Datum::new(Value::Undefined, labels.public()));
+            }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
         if !self.in_scope(row) {
@@ -1131,20 +1136,24 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-/// The inputs of `part` that read as their declared default, because its page does
-/// not pass them. Nothing stores a value for such a field yet (DATA-37). The
-/// browser has the session fields.
+/// Inputs the page leaves out (DATA-37). A named part reads its declared
+/// default or, for an optional input without a default, `undefined`. The
+/// viewer's own fields, wishes and instance members have separate sources.
 pub fn left_out(
     part: &ExecutablePlan,
+    named: bool,
     passed: impl Fn(&InputId) -> bool,
 ) -> impl Iterator<Item = InputId> {
     part.inputs.iter().filter_map(move |(id, input)| {
-        let reads_default = input.default.is_some()
+        let optional = named
+            && input.scope != Some(Scope::PerUser)
+            && matches!(part.types[input.ty.0 as usize], TypeDef::Optional { .. });
+        let omitted = (input.default.is_some() || optional)
             && input.wish.is_none()
             && input.scope != Some(Scope::PerSession)
             && !part.interface.member_inputs.contains_key(id)
             && !passed(id);
-        reads_default.then_some(*id)
+        omitted.then_some(*id)
     })
 }
 

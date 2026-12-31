@@ -4068,6 +4068,8 @@ pub(super) struct Effects {
     pub writer: Option<commonfabric_core_store::space::Provenance>,
     /// Who created `children` for the person, if no session takes part.
     pub creator_delegate: Option<PrincipalId>,
+    /// The scan that continues an agent's chain when its answer commits.
+    pub agent_scan: Option<(u64, Vec<u8>)>,
     pub issue_result: Option<(
         Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
@@ -4079,6 +4081,8 @@ pub(super) struct Effects {
     pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
     pub children: Vec<Child>,
+    /// Initial rows that a called verb replaced or removed in the same event.
+    pub changed_seeds: std::collections::BTreeSet<(RelationKey, [u8; 32])>,
     /// A browser edit has one permanent target and one checked value class.
     pub editor: Option<(Staged, commonfabric_core_store::sequencer::text::Field, u32)>,
     pub edits: Vec<commonfabric_core_exec::runtime::collaborative::durable::Write>,
@@ -4123,7 +4127,7 @@ pub struct Child {
     label: u32,
     plan: ExecutablePlan,
     instance: Instance,
-    bindings: BTreeMap<InputId, Binding>,
+    pub(super) bindings: BTreeMap<InputId, Binding>,
     /// The first rows of the instance's own lists, by permanent column ID.
     /// Every value in them is public.
     rows: BTreeMap<RelationId, Vec<BTreeMap<u32, commonfabric_core_store::schema::Value>>>,
@@ -4199,6 +4203,7 @@ impl Effects {
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
             && self.children == other.children
+            && self.changed_seeds == other.changed_seeds
             && editor(self) == editor(other)
             && self.edits == other.edits
             && self.part_text.len() == other.part_text.len()
@@ -4267,12 +4272,16 @@ impl Effects {
             && self.removed_owners.is_empty()
             && self.children.is_empty()
             && self.patterns.is_empty()
+            && self.agent_scan.is_none()
         {
             return Ok(());
         }
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
             return Ok(());
         };
+        if let Some((ingress, scan)) = &self.agent_scan {
+            writer.keep_scan(*ingress, scan)?;
+        }
         writer.apply_membership(actor, batch, &self.space_changes)?;
         for &target in self.external.values() {
             writer.bind_external_instance(target)?;
@@ -4607,11 +4616,9 @@ impl Child {
     {
         let lineage = self.instance.lineage;
         let stored = store.read(|s| Ok(s.relations()))?;
-        if self
-            .rows
-            .keys()
-            .any(|&relation| !stored.contains(&RelationKey { lineage, relation }))
-        {
+        if self.plan.relations.iter().any(|(&relation, def)| {
+            def.scope != Scope::PerSession && !stored.contains(&RelationKey { lineage, relation })
+        }) {
             store.write(|writer| writer.install_child(&self.plan))?;
         }
         use commonfabric_core_exec::space_instance::AdminError;
@@ -4646,6 +4653,97 @@ impl Child {
             }
         }
         Ok(state.with_stored_labels(stored))
+    }
+
+    pub(super) fn id(&self) -> Id {
+        self.instance.id
+    }
+
+    /// Resolves the verified executable and the existence label of a staged instance.
+    pub(super) fn installed(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        classes: &LabelStore,
+        staged: &[commonfabric_core_kernel::FactoredLabel],
+    ) -> Option<InstancePlan> {
+        let hash = self.instance.plan;
+        let assets = live.application.assets(live.core.store(), hash).ok()?;
+        let plan = assets.entries.get(&hash)?.clone();
+        let shape = classes.class_shape(self.label).or_else(|| {
+            let first = classes.next_class(0).ok()?;
+            staged.get(self.label.checked_sub(first)? as usize)
+        })?;
+        if !live.admits(
+            peer,
+            peer.access(live).is_some(),
+            shape,
+            classes,
+            peer.reader(live),
+        ) {
+            return None;
+        }
+        Some(InstancePlan {
+            existence: bindings::portable(shape)?,
+            ui: None,
+            hash,
+            plan,
+            lock: live.core.instance_lock(self.instance.lineage, hash).ok()?,
+            branch: None,
+        })
+    }
+
+    /// Supplies the projection with the values of the creation. Class numbers
+    /// allocated on this snapshot belong only to the read. The event numbers
+    /// each label it writes in its own dictionary.
+    pub(super) fn initial(
+        &self,
+        live: &Live,
+        actor: PrincipalId,
+        classes: &mut LabelStore,
+        staged: &[commonfabric_core_kernel::FactoredLabel],
+        rows: &mut Vec<client::ConfirmedRow>,
+    ) -> Option<BTreeMap<InputId, Binding>> {
+        for label in staged {
+            classes.stage_class(label).ok()?;
+        }
+        let mut bindings = self.bindings.clone();
+        inputs::bind_readers(
+            &self.plan,
+            &self.places,
+            &mut bindings,
+            actor,
+            classes,
+            |classes, label| {
+                classes
+                    .stage_class(label)
+                    .map_err(|_| crate::protocol::ReasonClass::Policy.into())
+            },
+        )
+        .ok()?;
+        // DATA-32 admits first rows only in public lists with public fields.
+        for (&relation, seeds) in &self.rows {
+            if seeds.is_empty() {
+                continue;
+            }
+            let indexes = binding::Snapshot::creation_indexes(&self.plan, relation).ok()?;
+            for (index, values) in seeds.iter().enumerate() {
+                let row = commonfabric_core_exec::space_instance::initial_occurrence(
+                    &live.application.identity,
+                    self.instance,
+                    relation,
+                    index as u64,
+                    values.clone(),
+                    &indexes,
+                    0,
+                );
+                rows.push(client::ConfirmedRow {
+                    relation,
+                    row: row.into(),
+                });
+            }
+        }
+        Some(bindings)
     }
 
     /// Whether the creation writes rows that the whole space can read.

@@ -1539,6 +1539,165 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
 }
 
 #[tokio::test]
+async fn personal_windows_and_handler_seeks_use_only_the_callers_rows() {
+    use commonfabric_core_exec::eval::indexed::{handler_reads, sorted_window};
+    use commonfabric_core_ir::plan::{LineageId, RelationId, ViewId};
+    use commonfabric_core_store::{
+        binding::{RowScope, Window},
+        schema::{Index, RelationKey, Value as Column},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
+type Item={key:string,n:number,body:string};
+type State={items:PerUser<Default<Item[],[]>>};
+const seed=handler<{n:number},State>(({n},s)=>{s.items.push({key:"hit",n,body:""});});
+const find=handler<void,State>((_,s)=>{const item=s.items.find(r=>r.key==="hit"); if(item===undefined) throw new Error("absent"); const before=item.n; item.n=before+10; return before;});
+export const List=pattern((s:PatternState<State>)=>({
+    seed:seed(s), find:find(s),
+    recent:s.items.filter(r=>r.key==="hit").toSorted((a,b)=>b.n-a.n).slice(0,3)
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let view = lock.views.active["entry#List.recent"];
+    for viewer in [1, 2] {
+        let mut socket = server.connect(viewer).await;
+        super::part_lookups::call(
+            &mut socket,
+            app,
+            "seed",
+            7,
+            vec![(
+                "n",
+                commonfabric_core_protocol::argument::Argument::Number(
+                    commonfabric_core_ir::plan::Number::new(f64::from(viewer)),
+                ),
+            )],
+        )
+        .await;
+    }
+    server.stop().await;
+    {
+        let mut store = Store::open(
+            sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite"),
+        )
+        .unwrap();
+        let number = lock.relations.active["entry#List.items"];
+        let key = RelationKey {
+            lineage: LineageId(hex::decode(&lock.lineage).unwrap().try_into().unwrap()),
+            relation: RelationId(number),
+        };
+        let plan = store
+            .retained_plans()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.header.lineage == key.lineage)
+            .unwrap();
+        let recent = sorted_window(&plan, plan.views[&ViewId(view)].query).unwrap();
+        let verb = plan
+            .interface
+            .verbs
+            .values()
+            .find(|v| v.name.current.index_key() == b"find")
+            .unwrap();
+        let reads = handler_reads(&plan, &plan.handlers[&verb.handler]).unwrap();
+        let (_, index) = reads
+            .seeks
+            .iter()
+            .find(|(r, _)| *r == key.relation)
+            .unwrap();
+        let key_field = lock.fields[&number].active["key"];
+        let number_field = lock.fields[&number].active["n"];
+        let seeds = store.read(|s| s.scan_relation(key)).unwrap();
+        assert_eq!(seeds.len(), 2);
+        assert_ne!(seeds[0].owner, seeds[1].owner);
+        let mut item = seeds[0].clone();
+        let scope = RowScope {
+            owner: item.owner,
+            partition: item.partition,
+        };
+        assert_ne!(scope.partition, 0);
+        item.fields.insert(key_field, Column::text(&"miss".into()));
+        // The bodies alone exceed 32 MiB. Neither the window nor the
+        // handler needs to materialize any of the nonmatching rows.
+        let body = "x".repeat(3_500);
+        item.fields.insert(
+            lock.fields[&number].active["body"],
+            Column::text(&body.as_str().into()),
+        );
+        for start in (1..=10_000u64).step_by(100) {
+            store
+                .write(|writer| {
+                    for n in start..start + 100 {
+                        item.id[..8].copy_from_slice(&n.to_be_bytes());
+                        item.occurrence = Some(n.to_be_bytes().to_vec());
+                        item.fields.insert(number_field, Column::number(n as f64));
+                        writer.upsert(key, &item)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let prefix = [Some(Column::text(&"hit".into()))];
+        let (page, cost) = store
+            .read_counted(|s| recent.seek(s, key, scope, 0, &prefix, |_| true))
+            .unwrap();
+        assert_eq!(page.unwrap(), [seeds[0].clone()]);
+        eprintln!("10,001 personal rows, filtered window {cost:?}");
+        assert!(
+            cost.rows_read < 32 && cost.read_sorts == 0 && cost.read_steps < 1000,
+            "{cost:?}"
+        );
+        let index = Index::Declared(index.0);
+        let (matches, cost) = store
+            .read_counted(|s| {
+                let classes = s.projection_classes(key, index, 0, scope)?;
+                assert_eq!(classes.len(), 1);
+                s.scoped_window(
+                    key,
+                    Window {
+                        index,
+                        class: classes[0],
+                        prefix: &prefix,
+                        reverse: false,
+                        limit: 1,
+                    },
+                    Some((scope, 0)),
+                )
+            })
+            .unwrap();
+        assert_eq!(matches, [seeds[0].clone()]);
+        eprintln!("10,001 personal rows, handler index {cost:?}");
+        assert!(
+            cost.rows_read < 16 && cost.read_sorts == 0 && cost.read_steps < 500,
+            "{cost:?}"
+        );
+    }
+    let server = Server::start(dir.path(), 99).await;
+    for (viewer, nonce, number) in [(1, 8, 1.), (2, 9, 2.), (1, 10, 11.)] {
+        let mut socket = server.connect(viewer).await;
+        let expected = Value::Number(f64::to_bits(number));
+        let page = rows(&mut socket, app, view, None).await;
+        assert_eq!(ids(&page).len(), 1);
+        assert_value(&page, expected.clone());
+        let find = unit_event(&mut socket, app, "find", nonce).await;
+        assert_eq!(result(&invoke(&mut socket, find).await), &expected);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_view_26_first_rows_use_full_comparators_and_fall_back_for_nan() {
     use commonfabric_core_exec::eval::indexed::sorted_window;
     use commonfabric_core_ir::plan::{LineageId, RelationId, ViewId};
@@ -1615,7 +1774,16 @@ export const List=pattern((s:PatternState<State>)=>{
         assert!(recent.first.is_some() && !recent.sorted && recent.rows.is_none());
         let seek = |store: &Store| {
             store
-                .read(|s| recent.seek(s, key, &app.1, 0, &[], |_| true))
+                .read(|s| {
+                    recent.seek(
+                        s,
+                        key,
+                        commonfabric_core_store::binding::RowScope::space(app.1),
+                        0,
+                        &[],
+                        |_| true,
+                    )
+                })
                 .unwrap()
         };
         assert_eq!(seek(&store).unwrap().len(), 1);
