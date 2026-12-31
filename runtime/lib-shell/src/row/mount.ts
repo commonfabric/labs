@@ -317,6 +317,9 @@ export async function mountPattern(
     const notice = new RefusalNotice(pageNotice(root));
     const names = new Map<string, string>();
     let pageName: string | undefined;
+    const label = (controlName?: string) =>
+      [pageName, controlName].flatMap((part) => part ? [excerpt(part)] : [])
+        .join(" · ") || "Pattern action";
     const refused = (reason: Reason) => {
       if (!closed && root.isConnected) notice.show(refusalMessage(reason));
     };
@@ -433,7 +436,7 @@ export async function mountPattern(
               sub.branch === undefined || message.space !== sub.space
                 ? message
                 : { ...message, branch: sub.branch },
-              names.get(message.clientEventId) ?? "Pattern action",
+              names.get(message.clientEventId) ?? label(),
               independentOf,
             );
             names.delete(message.clientEventId);
@@ -458,10 +461,7 @@ export async function mountPattern(
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onInvocation(id, time, controlName) {
         notice.made(id, time);
-        const name = [pageName, controlName].flatMap((part) =>
-          part ? [excerpt(part)] : []
-        ).join(" · ");
-        if (name) names.set(id, name);
+        names.set(id, label(controlName));
       },
       onUnreturned: () => notice.show(UNRETURNED),
       onOutcome(outcome) {
@@ -536,6 +536,15 @@ export async function mountPattern(
       branch: sub.branch,
       setTheme,
       whenSettled: () => drawing.whenSettled(),
+      /** The actions that are lost if the view closes now. */
+      get unentered(): LostAction[] {
+        return drawing.unentered.map(({ event, view }) => ({
+          space: view.space,
+          instance: view.instance,
+          label: label(event.controlName),
+        }));
+      },
+      journalUnsent: () => drawing.journalUnsent(),
       close: () => {
         closed = true;
         // The host gives its waiting events to the journal first.
@@ -628,8 +637,25 @@ function lostConnection(error: unknown) {
     error instanceof RowDisconnected;
 }
 
-/** What ended a mount. */
-export type MountEnd =
+/**
+ * An action that may be lost with its mount. One without a `clientEventId` was
+ * still on its way through the page, so the server never got it.
+ */
+export type LostAction =
+  & Pick<UnconfirmedAction, "space" | "label">
+  & Partial<UnconfirmedAction>;
+
+/**
+ * What ended a mount. `unconfirmed` lists actions that are lost unless the
+ * server has run them. Actions restored from `journal` are not in it, because
+ * they are still saved there, and a mount with the same `journal` sends them
+ * again. After `update` it lists the actions that could not be saved.
+ */
+export type MountEnd = EndCause & {
+  unconfirmed: readonly LostAction[];
+};
+
+type EndCause =
   /** The caller closed it. */
   | { kind: "closed" }
   /**
@@ -637,28 +663,17 @@ export type MountEnd =
    * `authority` closing when the device's delegation expired or was revoked,
    * a `protocol` closing when the server could not read a message, or a
    * refusal: `authentication` for a chain that does not hold, or `features`.
-   * `unconfirmed` lists actions that are lost unless the server has run them.
-   * Actions restored from `journal` are not in it, because they are still
-   * saved there, and a mount with the same `journal` sends them again. After
-   * `protocol`, one of them can be the message that the server could not read.
-   * If the next mount ends in the same way, mount with a new `journal`.
+   * After `protocol`, an action restored from `journal` can be the message
+   * that the server could not read. If the next mount ends in the same way,
+   * mount with a new `journal`.
    */
-  | {
-    kind: "ended";
-    message: EndSession;
-    unconfirmed: readonly UnconfirmedAction[];
-  }
+  | { kind: "ended"; message: EndSession }
   /**
    * The mount needs a newer build, which is verified here. The host
    * serves it and mounts again with `journal`, which sends the actions saved
-   * under it again. `unconfirmed` lists actions that could not be saved.
+   * under it again.
    */
-  | {
-    kind: "update";
-    build: VerifiedBuild;
-    journal: string;
-    unconfirmed: readonly UnconfirmedAction[];
-  }
+  | { kind: "update"; build: VerifiedBuild; journal: string }
   /**
    * Opening the address again failed, or the element left the page while
    * the mount opened it.
@@ -777,7 +792,8 @@ export async function mountAddress(
   let done = false;
   let ending = false;
   let restartDelay: number | undefined;
-  let unconfirmed: readonly UnconfirmedAction[] = [];
+  let unstored: UnconfirmedAction[] = [];
+  let unentered: readonly LostAction[] = [];
   let connected = true;
   const backoff = new Backoff();
 
@@ -795,15 +811,22 @@ export async function mountAddress(
     return active?.close().catch(report);
   }
 
-  function finish(end: MountEnd) {
+  function finish(cause: EndCause, listed?: readonly UnconfirmedAction[]) {
     if (done) return;
     done = true;
     stopRenewals();
+    // The view holds the actions made without a connection. The session takes
+    // them only until it closes.
+    pattern?.journalUnsent();
+    const unconfirmed = [
+      ...(listed ?? session.unsaved),
+      ...(pattern?.unentered ?? unentered),
+    ];
     session.close(pattern?.subscriptions);
     const closing = release();
     unsaved.close();
     element.replaceChildren();
-    ended.resolve(end);
+    ended.resolve({ ...cause, unconfirmed });
     return closing;
   }
 
@@ -824,12 +847,13 @@ export async function mountAddress(
       ) return Promise.resolve();
     }
     ending = true;
+    unentered = pattern?.unentered ?? [];
     // An action made from now on could not be saved for the next build.
     release();
     return session.end(message).then(
       (replacing) => {
         if (replacing) return;
-        finish({ kind: "ended", message, unconfirmed: session.unsaved });
+        finish({ kind: "ended", message });
       },
       (error) => finish({ kind: "failed", error }),
     );
@@ -1094,10 +1118,10 @@ export async function mountAddress(
         unsaved.replaceView();
       },
       replace(build) {
-        finish({ kind: "update", build, journal, unconfirmed });
+        finish({ kind: "update", build, journal }, unstored);
       },
       warn(actions, proceed) {
-        unconfirmed = actions;
+        unstored = [...actions];
         proceed();
       },
     },

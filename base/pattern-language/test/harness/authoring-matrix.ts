@@ -256,15 +256,14 @@ export const allAuthoringMatrix: readonly AuthoringCase[] = [
   {
     exports: "space",
     test: typed(`
-      import { type Principal, space } from "@commonfabric/pattern-language";
-      export function probe(person: Principal) {
+      import { handler, type Principal, space } from "@commonfabric/pattern-language";
+      export const invite = handler<{ person: Principal }, object>(({ person }) => {
         space().give(person, "writer");
+      });
+      export const remove = handler<{ person: Principal }, object>(({ person }) => {
         space().take(person);
-        space().give("everyone", "reader");
-        space().take("everyone");
-        space().leave();
-        space().delete();
-      }
+      });
+      export const leave = handler<void, object>(() => space().leave());
     `),
   },
   {
@@ -362,6 +361,22 @@ export const allAuthoringMatrix: readonly AuthoringCase[] = [
         const opened: Opened<RowRef & { title: string }> = open(room);
         const page = { [TITLE]: opened.title };
         return page[TITLE];
+      }
+    `),
+  },
+  {
+    exports: "Principal space",
+    test: typed(`
+      import { type Principal, space } from "@commonfabric/pattern-language";
+      export function probe(person: Principal) {
+        space().give(person, "owner");
+        space().give("everyone", "reader");
+        // @ts-expect-error Everyone cannot be an owner.
+        space().give("everyone", "owner");
+        space().take(person);
+        space().take("everyone");
+        space().leave();
+        space().delete();
       }
     `),
   },

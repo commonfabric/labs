@@ -4358,11 +4358,18 @@ impl<'a> Lower<'a, '_> {
         Ok((field, self.read_type(&ty), default))
     }
 
-    fn command_column(&self, columns: Columns, field: FieldId) -> bool {
+    /// The runtime must distinguish an omitted default from an explicit write
+    /// of the same value for a command or a writer's readers (RUN-15, LABEL-130).
+    fn needs_presence(&self, columns: Columns, field: FieldId) -> bool {
         let Columns::Stored(relation) = columns else {
             return false;
         };
         let column = FieldUse { relation, field };
+        if let Some(policy) = self.plan.relations[&relation].fields[&field].floor
+            && self.plan.policies[&policy].confidentiality.names_actor()
+        {
+            return true;
+        }
         self.plan
             .interface
             .commands
@@ -4412,9 +4419,7 @@ impl<'a> Lower<'a, '_> {
                     ) {
                     let optional = self.optional(ty);
                     let value = self.expected(f, &p.value, optional)?;
-                    // Keep the presence of a command until the runtime knows
-                    // whether the handler supplied the text (RUN-15).
-                    if self.command_column(columns, FieldId(field)) {
+                    if self.needs_presence(columns, FieldId(field)) {
                         value
                     } else {
                         self.present_or(f, value, default)?
@@ -4506,7 +4511,7 @@ impl<'a> Lower<'a, '_> {
             let value = self
                 .convert_checked_value(f, value, target, Some(&source.ty))
                 .map_err(|error| self.locate(&f.file, span, error))?;
-            let value = if use_default && !self.command_column(columns, FieldId(field)) {
+            let value = if use_default && !self.needs_presence(columns, FieldId(field)) {
                 self.present_or(f, value, default)?
             } else {
                 value
@@ -4543,7 +4548,7 @@ impl<'a> Lower<'a, '_> {
                 // a handler write (LANG-120). A command declared on a list
                 // covers even a column without its own write condition.
                 if (def.write_ceiling.is_some()
-                    || self.command_column(Columns::Stored(relation), id))
+                    || self.needs_presence(Columns::Stored(relation), id))
                     && def.default.is_some()
                     && rel.owner_column != Some(id)
                 {

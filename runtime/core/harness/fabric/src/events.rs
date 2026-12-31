@@ -681,8 +681,9 @@ mod tests {
         read.0.confidentiality.push(vec![
             Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap(),
         ]);
-        let joined = views::join(&read, &read);
+        let joined = views::join(&read, &Label::default());
         assert_eq!(joined, read);
+        assert_eq!(views::join(&joined, &read), read);
         assert!(!joined.0.fits_unlabeled_action());
         for outcome in [
             pending(PendingOn::Provider, &joined),
@@ -691,6 +692,19 @@ mod tests {
             assert_eq!(outcome.label.as_ref(), Some(&read));
             assert!(outcome.view.is_none());
         }
+        let refused = outcome(
+            LabeledOutcome {
+                json: json!({"status":"refused","class":"policy"}),
+                detail_label: Some(joined.0),
+                ..Default::default()
+            },
+            &Label::default(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(refused.disposition, Disposition::Refused { .. }));
+        assert_eq!(refused.label, Some(read));
     }
 
     #[test]

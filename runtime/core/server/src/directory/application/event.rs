@@ -13,6 +13,7 @@ use crate::{
     directory::{
         CreationPolicy, SpaceId,
         gesture::{TemplatePress, verify_gesture},
+        restore,
         routing::{NOBODY, Publication, RuleWriter, press_id},
         views::InstancePlan,
     },
@@ -57,7 +58,7 @@ use commonfabric_core_store::{
     },
     signers::SignedBy,
 };
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use super::{
     compose::{Effects, ProjectionFor, Trail},
@@ -5519,8 +5520,11 @@ impl Execution<'_> {
 
 struct Response {
     queued: QueuedEvent,
-    /// The people whose events began the chains that wait for the answer.
+    /// The people whose events began the chains that wait for the answer. A person
+    /// whose session had limits is named by these limits.
     causes: Vec<PrincipalId>,
+    /// The random seed of the event that made the request.
+    act: Option<[u8; 32]>,
     target: EventTarget,
     result: ResponseEvent,
     request: commonfabric_core_store::outbox::Request,
@@ -5566,6 +5570,7 @@ impl Response {
                 Ok((origin, history_floor(s)?))
             })?;
             let mut causes = Vec::new();
+            let mut act = None;
             let plan_hash = match origin {
                 Some(origin) => {
                     // `prepare_setter` admits no edit in a plan with effects,
@@ -5583,6 +5588,7 @@ impl Response {
                         return Err("Invalid effect origin".into());
                     }
                     causes = store.request_causes(&source.random_seed)?;
+                    act = Some(source.random_seed);
                     source.plan_hash
                 }
                 // Without its origin the answer has no plan to run in. No plan
@@ -5611,6 +5617,7 @@ impl Response {
             let mut reply = Self {
                 queued,
                 causes,
+                act,
                 target,
                 result,
                 request,
@@ -6184,16 +6191,13 @@ impl Live {
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             // The answer starts what is due as a change of one person does: the
             // first who may write of those who waited for it.
-            let writes =
-                |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
-            let mut people = reply.causes.iter().filter(|&&person| person != NOBODY);
-            let first = people.clone().next();
-            let person = people.find(writes).or(first).copied();
+            let person = self.answered(&reply.causes)?;
             let nobody = person.is_none() && !reply.causes.is_empty();
-            let person = person.unwrap_or(reply.request.principal);
+            let (person, peer) = person.unwrap_or((reply.request.principal, None));
+            let person = (person, peer.as_deref());
             self.application.response_writer = Some(match nobody {
-                true => RuleWriter::ended(person),
-                false => RuleWriter::new(person, None),
+                true => RuleWriter::ended(person.0),
+                false => RuleWriter::new(person.0, person.1),
             });
             let mut installed = reply.installation(&self)?.ready();
             let lost = installed.is_none() && reply.target.owning_row.is_some();
@@ -6217,12 +6221,15 @@ impl Live {
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 let staged = self.stage_issues(
                     &reply.queued,
-                    (person, None),
+                    person,
                     reply.target.instance,
                     installed,
                     &mut overlay,
                 )?;
-                let mut outbox = super::demand::outbox(self.core.into_store()?)?;
+                let scans = std::mem::take(&mut self.application.sequencing.scan_limits);
+                let store = self.core.into_store()?;
+                restore::record_scan_limits(store.path(), &scans)?;
+                let mut outbox = super::demand::outbox(store)?;
                 let report =
                     site.receive(&mut outbox, reply.queued, &overlay.rule_firings, lost)?;
                 let store = Self::install_batch(
@@ -6233,10 +6240,14 @@ impl Live {
                 )?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
+                if !reply.causes.is_empty() {
+                    let waited = (reply.target.owning_row, reply.act);
+                    restore::forget_causes(self.core.store(), waited, reply.request.batch)?;
+                }
                 if !report.changed.is_empty() {
                     self.publish_response(reply.target.instance)?;
                     if staged {
-                        self = self.drain_issues(None, settings)?.0;
+                        self = self.drain_issues(person.1, settings)?.0;
                     }
                 }
                 continue;
@@ -6249,7 +6260,7 @@ impl Live {
                 }
                 Some(installed) => {
                     let mut execution = self.execution();
-                    execution.began = Some(person);
+                    execution.began = Some(person.0);
                     execution.unattended = nobody;
                     execution.run(
                         Input::Response(&reply.result),
@@ -6274,7 +6285,7 @@ impl Live {
             if let Some(plan) = &installed {
                 staged = self.stage_issues(
                     &reply.queued,
-                    (person, None),
+                    person,
                     reply.target.instance,
                     plan,
                     &mut prepared.0,
@@ -6283,12 +6294,16 @@ impl Live {
             let others = prepared.2.others().map(|(id, _)| *id).collect::<Vec<_>>();
             for (target, plan) in prepared.2.others() {
                 if *target != reply.target.instance {
-                    let person = (person, None);
                     let overlay = &mut prepared.0;
                     staged |= self.stage_issues(&reply.queued, person, *target, plan, overlay)?;
                 }
             }
             let mut store = self.core.into_store()?;
+            if !prepared.1.is_empty()
+                && let Some(writer) = &self.application.response_writer
+            {
+                writer.awaits(&store, &reply.queued)?;
+            }
             let report = commit(
                 &mut store,
                 &mut self.application.sequencing,
@@ -6303,8 +6318,12 @@ impl Live {
                 Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
+            if !reply.causes.is_empty() {
+                let waited = (reply.target.owning_row, reply.act);
+                restore::forget_causes(self.core.store(), waited, reply.request.batch)?;
+            }
             if staged {
-                self = self.drain_issues(None, settings)?.0;
+                self = self.drain_issues(person.1, settings)?.0;
             }
             if !report.changed.is_empty() {
                 self.publish_response(reply.target.instance)?;
@@ -6314,6 +6333,34 @@ impl Live {
             }
         }
         Ok(self)
+    }
+}
+
+impl Live {
+    /// For whom an answer starts what is due (VIEW-90): the first of `causes` who
+    /// may write, or else the first whose limits are known.
+    pub(in crate::directory) fn answered(
+        &self,
+        causes: &[PrincipalId],
+    ) -> HostResult<Option<(PrincipalId, Option<Arc<Peer>>)>> {
+        let mut people = vec![];
+        for &began in causes {
+            people.extend(self.continues(began)?);
+        }
+        let writes = |(person, peer): &&(PrincipalId, Option<Arc<Peer>>)| {
+            let role = match peer {
+                Some(peer) => peer.access(self),
+                None => self.core.role(*person),
+            };
+            role.is_some_and(Role::can_write)
+        };
+        let first = people.iter().find(writes).or(people.first());
+        // The same person can also wait for it in a session without limits.
+        let own = first.and_then(|(person, _)| {
+            let mut own = people.iter().filter(writes);
+            own.find(|(other, peer)| other == person && peer.is_none())
+        });
+        Ok(own.or(first).cloned())
     }
 }
 
@@ -6563,6 +6610,27 @@ struct Caller<'a> {
     replay: Option<&'a BranchEvent>,
 }
 
+impl Caller<'_> {
+    /// Whose act waits for the answer to a request of this event. A merge makes
+    /// the requests of a branch's events within the limits of the session that
+    /// merges. It cannot use the authority of a delegate who wrote an event, and
+    /// lends its own to nobody else.
+    fn writer(&self) -> RuleWriter {
+        let person = self.peer.session.principal;
+        let own = RuleWriter::new(person, Some(self.peer));
+        let Some(event) = self.replay else {
+            return own;
+        };
+        let author = PrincipalId(event.principal);
+        match author == person {
+            _ if event.provenance.is_some() => RuleWriter::ended(author),
+            true => own,
+            false if own.limits.is_some() => RuleWriter::ended(author),
+            false => RuleWriter::new(author, None),
+        }
+    }
+}
+
 #[test]
 fn refused_export_upload_leaves_no_classes() -> HostResult<()> {
     use crate::exec_core::fixture::{REL, fixture};
@@ -6652,6 +6720,19 @@ pub(super) fn record_classes(
     Ok(())
 }
 
+/// The home stopped answering during a rule evaluation. The sequencer must
+/// leave no outcome that a retry would take for a refusal.
+#[derive(Debug)]
+struct WaitingForHome;
+
+impl std::fmt::Display for WaitingForHome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The home cannot confirm the delegation")
+    }
+}
+
+impl std::error::Error for WaitingForHome {}
+
 /// Admission and evaluation run under the directory lock. The authority
 /// registry can also change independently between evaluation and commit.
 fn commit(
@@ -6688,9 +6769,16 @@ fn commit_batch(
     (overlay, requests, effects): Prepared,
     caller: Option<Caller<'_>>,
 ) -> binding::Result<BatchReport> {
+    if let Some(caller) = &caller
+        && !requests.is_empty()
+    {
+        let recorded = caller.writer().awaits(store, &queued);
+        recorded.map_err(|_| binding::Error::Format("Cannot record who waits for an answer"))?;
+    }
     let limits = BatchLimits::default();
     let time = queued.admitted_at_ms;
     let mut overlay = overlay;
+    let mut effects = effects;
     if !effects.staged_labels.is_empty() {
         let invalid = |_| binding::Error::Format("Cannot stage event labels");
         let classes = LabelStore::open(store).map_err(invalid)?;
@@ -6719,7 +6807,7 @@ fn commit_batch(
             .refuse(RefusalReason::class(ReasonClass::Unsupported(
                 Unsupported::Tables,
             )));
-    } else if let Some(child) = &effects.child {
+    } else if let Some(child) = &mut effects.child {
         // The creation registers the classes of the new instance's policies.
         // Record the event's own classes first, so that they keep the numbers
         // that its rows hold. A claim needs the registry as it is afterward.
@@ -6772,6 +6860,7 @@ fn commit_batch(
             edit,
         )?;
     }
+    let scans = std::mem::take(&mut sequencing.scan_limits);
     // The writer claims an epoch when it first commits to the space and
     // again once another sequencer has written to it. In between it resumes
     // the claim, which every transaction still verifies (STORE-27).
@@ -6846,6 +6935,9 @@ fn commit_batch(
                     }
                     writer.record_provenance(ingress, &proof)?;
                 }
+                for (scan, limits) in &scans {
+                    writer.record_scan_limits(*scan, &limits.name, &limits.bytes)?;
+                }
                 effects.commit(writer, ingress, actor, creator_delegate)?;
                 if let Some(settled) = &effects.settles {
                     commonfabric_core_store::calls::remove(
@@ -6861,10 +6953,20 @@ fn commit_batch(
         },
         |_, view| {
             let at = now().max(time as u64);
+            let active = |peer: &Peer| -> binding::Result<bool> {
+                let live = peer.verified.live_at_commit(at).ok_or_else(|| {
+                    binding::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        WaitingForHome,
+                    ))
+                })?;
+                Ok(live && peer.active())
+            };
             if let Some(mut edit) = first.take() {
-                pair_expired = caller.is_none_or(|Caller { peer, .. }| {
-                    !peer.active() || peer.verified.live(at).is_err()
-                });
+                pair_expired = match caller {
+                    Some(caller) => !active(caller.peer)?,
+                    None => true,
+                };
                 if pair_expired {
                     edit.commit_decision
                         .refuse(RefusalReason::class(ReasonClass::ENDED));
@@ -6879,7 +6981,7 @@ fn commit_batch(
                 ..
             }) = caller
                 && let Some(reason) = writer_refusal(
-                    !pair_expired && peer.active() && peer.verified.live(at).is_ok(),
+                    !pair_expired && active(peer)?,
                     message.and_then(|m| crate::directory::gesture::deadline(peer, m)),
                     at,
                 )
@@ -7151,8 +7253,14 @@ impl super::Worker {
                 super::stored_roles(s, &self.plans, &installed, id, &mut labels, |_| {})
             })?;
             let roles = super::inputs::people(roles);
-            let missing = super::unregistered_audiences(&installed.plan, &roles, actor, &labels)
-                .map_err(|_| unlabeled())?;
+            let missing = super::unregistered_audiences(
+                self.space_id,
+                &installed.plan,
+                &roles,
+                actor,
+                &labels,
+            )
+            .map_err(|_| unlabeled())?;
             if !missing.is_empty() {
                 labels
                     .intern_labels(store, &missing)
@@ -7263,13 +7371,20 @@ impl super::Worker {
                     Effects::default(),
                 )
             });
+        let caller = Caller {
+            peer,
+            message: Some(&message),
+            generation,
+            signed: signed.as_ref(),
+            replay: Some(event),
+        };
         if prepared.0.commit_decision.applied()
             && causes_rules(&prepared.0, &prepared.1, &prepared.2)
         {
             issues::stage_replay(
                 self,
                 store,
-                (peer, event.provenance.is_some()),
+                caller.writer(),
                 &queued,
                 instance,
                 &mut prepared.0,
@@ -7282,13 +7397,7 @@ impl super::Worker {
             Some(&installed.plan),
             queued,
             prepared,
-            Some(Caller {
-                peer,
-                message: Some(&message),
-                generation,
-                signed: signed.as_ref(),
-                replay: Some(event),
-            }),
+            Some(caller),
         )?;
         self.pending |= !report.outbox.is_empty();
         self.replenish(store)

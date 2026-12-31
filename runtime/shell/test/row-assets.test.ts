@@ -26,9 +26,7 @@ import {
   type WebSocketRoute,
   withServer,
 } from "../../client/integration/browser.ts";
-import { buildFixture } from "../../client/scripts/native-fixture.ts";
 import { compileRust } from "../../client/scripts/rust-compiler.ts";
-import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import {
   decodeDetachedDelegation,
@@ -52,40 +50,6 @@ const systemPatterns = fromFileUrl(new URL("patterns/system", root));
 type MountedRowPage = typeof globalThis & {
   commonfabric: { viewSettled(): Promise<void> };
 };
-
-/** Installs the compiler's column bindings and the owner's initial directory row. */
-async function seed(
-  dir: string,
-  owner: string,
-  compiled: Awaited<ReturnType<typeof compileRust>>,
-) {
-  const { fixture } = await buildFixture(
-    dir,
-    fromFileUrl(new URL("../../client/demo/fixtures.rs", import.meta.url)),
-  );
-  const { lock, plans } = compiled;
-  const state = lock.relations.active["entry#Home/PerSpace"];
-  const directory = lock.relations.active["entry#Home.directory"];
-  const bootstrap = {
-    inputs: plans.flatMap((p) => p.inputs),
-    rows: [{
-      relation: state,
-      subject: owner,
-      fields: { [lock.fields[state].active.owner]: { context: "principal" } },
-    }, {
-      relation: directory,
-      fields: { [lock.fields[directory].active.label]: "My home" },
-    }],
-  };
-  await run(fixture, [], root, [
-    spaceDatabase(dir, spaceDigest(owner)),
-    plans.map((p) => join(dir, p.file)),
-    [],
-    [owner],
-    bootstrap,
-    true,
-  ]);
-}
 
 /** Checks both the decoded entity and the encoding selected by the listener. */
 async function checkAssets(origin: string, manifest: BuildManifest) {
@@ -2624,7 +2588,6 @@ describe("row-assets", () => {
         ).toEqual(manifest);
         await Deno.writeFile(path, bytes);
       });
-      await seed(dir, did, compiled);
       await serve(true, async (host) => {
         const base = new URL("http://" + host);
         const origin = base.origin;
