@@ -898,6 +898,7 @@ impl Read<'_> {
                 ))
             });
             if let Some(requests) = &requests {
+                self.host.effects.bind_embeddings(plan, world, dictionary);
                 demand.expiry.include(requests.expiry());
             }
             world.requests = requests

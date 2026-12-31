@@ -115,6 +115,12 @@ A request whose service has no entry is not sent, and the page reads an error.
       "credential_file": "private/model.json",
       "models": ["small"]
     },
+    "encoder": {
+      "kind": "embed",
+      "address": "http://127.0.0.1:8401/v1/embeddings",
+      "model": "small",
+      "dimension": 768
+    },
     "http": {
       "kind": "http",
       "address": "https://api.example.org/",
@@ -126,18 +132,20 @@ A request whose service has no entry is not sent, and the page reads an error.
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `model` for chat completions, `http` for the paths of one origin, or `post` for one address, such as a webhook, that gets the body of a `POST` |
-| `address` | The complete address for `model` and `post`, and an origin for `http`. It uses `https`, or `http` with an address of this machine such as `127.0.0.1` |
+| `kind` | `model` for chat completions, `embed` for embeddings, `http` for the paths of one origin, or `post` for one address, such as a webhook, that gets the body of a `POST` |
+| `address` | The complete address for `model`, `embed` and `post`, and an origin for `http`. It uses `https`, or `http` with an address of this machine such as `127.0.0.1` |
 | `credential_file` | A file with the origin of the address and a token |
 | `headers` | Headers that each request has, such as `{"x-caller": "bakery"}` for a gateway that wants to know who calls. A secret does not belong here |
-| `recipient` | Who learns what the service receives: `deployment` or `everyone`. Required, except for `model`, where it is `deployment` |
+| `recipient` | Who learns what the service receives: `deployment` or `everyone`. Required, except for `model` and `embed`, where it defaults to `deployment` |
+| `model` | For `embed`, the name of the model that encodes every text |
+| `dimension` | For `embed`, the number of components of each vector |
 | `models` | For `model`: the names of the models that a pattern may ask for. A request that names none uses the first |
 | `model_header` | For `model`: a header that repeats the name of the model, for a gateway that routes by it |
 | `methods` | For `http`: the methods that a pattern may use. The default is `GET` alone. A page can cause a request only if `GET` is one of them |
 | `response_headers` | For `http`: the headers of a response that a pattern may read |
 | `idempotency_header` | The header with the key of a request. The default is `idempotency-key` |
 | `idempotent` | For `http` and `post`: whether the service performs a request only once when it arrives twice with the same key |
-| `paid` | Requests to a `model` always count against the daily limits. For other services this defaults to `false`. Set it to `true` for a paid service such as one that computes embeddings |
+| `paid` | Requests to `model` and `embed` always count against the daily limits. For other services this defaults to `false`. Set it to `true` for a paid service |
 | `limits` | `attempt_ms` (60,000), `request_ms` (3,600,000), `max_response_bytes` (262,144), `max_retries` (0) and `max_requests` (64) |
 
 To choose the `recipient`, ask two questions. Can anybody else see what
@@ -148,6 +156,15 @@ sent to it. A `deployment` service takes requests from every space, and it
 receives what the person who asks may read, private notes too. Only the readers
 of a request read its answer. A model at a provider that keeps no text for
 others, a map and a weather service are examples of `deployment`.
+
+For `embed({ sink: "encoder", text })`, the server sends a `POST` with the text
+in `input`, the model name in `model` and the length in `dimensions`. The
+answer must have one item in `data`. Its `embedding` is an array of that many
+finite numbers. Set `max_response_bytes` high enough for the entire JSON
+answer, including the numbers as text and any metadata. At startup the server
+checks that an answer with every component written as `0.0` would fit.
+The server stores the vector with the answer. Changing the model or the
+length makes the server ask again.
 
 A pattern sends to a `post` service with the path `/`, as in
 `fetch({ sink: "board", method: "POST", url: "/", body })`. Only the entry holds
@@ -164,7 +181,8 @@ sets that limit. Visitors outside the member list of a space share these limits
 there. The limits count requests regardless of their price.
 
 Each space also has two numbers for a day, which starts at midnight UTC. They
-count the requests to services that are `paid` and the runs of agents.
+count all requests to `model` and `embed`, requests to other services with
+`paid: true`, and the runs of agents.
 
 ```json
 { "daily_limits": { "people": 5000, "unattended": 1000 } }
@@ -1092,7 +1110,7 @@ confirmation prevents submission.
   [--inviter-name TEXT] [--addressee DID] [--secret HEX]` requests a reviewed
   invitation. The optional names are your claims, each limited to 200 Unicode
   scalar values. Check both in the review. Use an absolute Unix time
-  in milliseconds and a reader or writer role. The default is one use.
+  in milliseconds and a reader, writer, or owner role. The default is one use.
   Prefer an addressee where possible. Command-line secrets can appear in
   shell history. `withdraw SPACE ID` withdraws the invitation.
 - `preview SPACE_INSTANCE ID [--secret HEX] [--text | --json]` reads an

@@ -889,6 +889,7 @@ impl Store {
             copied: None,
         };
         if store.checkpointer.is_some() {
+            crate::invitations::records::widen_roles(&mut store)?;
             store.ensure_projection_indexes()?;
         }
         store.open_members()?;
@@ -898,6 +899,16 @@ impl Store {
             .unwrap()
             .insert(store.path.clone(), Arc::downgrade(&store.readers));
         Ok((store, head))
+    }
+
+    /// Runs one schema migration step with the same WAL headroom and
+    /// passive checkpoints as other bulk writes. A reader can keep its
+    /// snapshot while the log has room for the next step.
+    pub(crate) fn migration_batch(&mut self, sql: &str) -> Result<u64> {
+        self.transact_bounded(COMMIT_PAGES, |db, _| {
+            db.batch(sql)?;
+            db.run(|conn| Ok(conn.changes()))
+        })
     }
 
     // Only mark the catalog ready once every index is durable. A restart
@@ -2290,6 +2301,9 @@ fn current_metadata(db: &Database, parked_read: bool) -> Result<bool> {
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
          AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes'
                      AND (v=X'02' OR (?1 AND v=X'01')))
+         AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='narrow_invitations')
+         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='invitations'
+                     AND (?1 OR sql NOT LIKE '%role IN (1,2)%'))
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
               ('sender_rows','file_refs','event_provenance','publications','release_statements',

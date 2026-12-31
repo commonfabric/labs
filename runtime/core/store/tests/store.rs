@@ -2931,6 +2931,9 @@ fn upgraded_projection_indexes_isolate_colliding_partitions() -> binding::Result
         for (n, scope) in [(10_001, mine), (10_002, different), (10_003, different)] {
             let mut item = row(n, GRANTED);
             item.partition = scope.partition;
+            if scope == different {
+                item.labels.derived = GRANTED;
+            }
             item.occurrence = Some(n.to_be_bytes().to_vec());
             w.upsert(RELATION, &item)?;
         }
@@ -2945,6 +2948,8 @@ fn upgraded_projection_indexes_isolate_colliding_partitions() -> binding::Result
          DROP INDEX {table}_x17_rev_scoped;
          DROP INDEX {table}_scoped_exp;
          DROP INDEX {table}_admit_exist;
+         DROP INDEX {table}_admit_deriv;
+         CREATE INDEX {table}_admit_deriv ON {table} (owner, deriv) WHERE part=0 AND deriv<>exist;
          CREATE INDEX {table}_x17_scoped ON {table} (v_x17, owner, f_2, id, expiry) WHERE part=0;
          CREATE INDEX {table}_x17_rev_scoped ON {table} (owner, v_x17, f_2 DESC, id) WHERE part=0;
          CREATE INDEX {table}_admit_exist ON {table} (owner, exist) WHERE part=0;"
@@ -2979,9 +2984,27 @@ fn upgraded_projection_indexes_isolate_colliding_partitions() -> binding::Result
         assert_eq!(s.seek_append_position(RELATION, mine, 0)?, 10_002);
         Ok(())
     };
+    let check_references = |s: &binding::Snapshot<'_>| -> binding::Result<()> {
+        assert!(!s.uses_derived_labels(RELATION, mine)?);
+        assert!(s.uses_derived_labels(RELATION, different)?);
+        assert_eq!(s.collection_ids(RELATION, mine)?, [id(10_001)]);
+        let mut selected = Vec::new();
+        s.scan_selected(RELATION, Some(different), |rows| {
+            selected.extend(rows.into_iter().map(|row| row.id));
+            Ok(())
+        })?;
+        assert_eq!(selected, [id(10_002), id(10_003)]);
+        // Field 25 names row 74. Only the other owner in partition 7 has it.
+        assert!(s.collection_references(RELATION, mine, 25, RELATION, other)?);
+        for supplier in [mine, different] {
+            assert!(!s.collection_references(RELATION, mine, 25, RELATION, supplier)?);
+        }
+        Ok(())
+    };
     let parked = binding::ParkedRead::open(&path)?;
     let snapshot = parked.snapshot();
     check_scopes(&snapshot)?;
+    check_references(&snapshot)?;
     assert_eq!(snapshot.scoped_expiry(RELATION, mine, 0)?, None);
     let reverse = Window {
         reverse: true,
@@ -3046,9 +3069,12 @@ fn upgraded_projection_indexes_isolate_colliding_partitions() -> binding::Result
     ))
     .unwrap();
     drop(db);
-    check_scopes(&binding::ParkedRead::open(&path)?.snapshot())?;
+    let parked = binding::ParkedRead::open(&path)?;
+    check_scopes(&parked.snapshot())?;
+    check_references(&parked.snapshot())?;
+    drop(parked);
     let store = Store::open(&path)?;
-    store.read(|_| Ok(()))?;
+    store.read(check_references)?;
     let (_, work) = store.read_counted(check_scopes)?;
     assert!(
         work.rows_read < 60 && work.read_steps < 2000 && work.read_sorts == 0,
