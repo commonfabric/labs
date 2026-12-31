@@ -267,11 +267,14 @@ function card(row: Entry) {
 }
 
 export const PatternIndex = pattern((state: PatternState<State>) => {
-  const listed = state.entries.filter((row) => !row.hidden);
   return {
     // Exactly the fields that a reader verifies. A reader refuses a row with
-    // any other field, so a card's fields are in `cards`.
-    publications: listed.toSorted((a, b) => a.rank - b.rank).map((row) => ({
+    // any other field, so a card's fields are in `cards`. Each chain starts at
+    // the collection, which makes every listing a row of the view. A chain
+    // from a local value gives one row that holds them all.
+    publications: state.entries.filter((row) => !row.hidden).toSorted((a, b) =>
+      a.rank - b.rank
+    ).map((row) => ({
       history: row.history,
       lineage: row.lineage,
       name: row.name,
@@ -280,7 +283,7 @@ export const PatternIndex = pattern((state: PatternState<State>) => {
       space: row.space,
       tags: row.tags,
     })),
-    cards: listed.toSorted((a, b) =>
+    cards: state.entries.filter((row) => !row.hidden).toSorted((a, b) =>
       Number(b.featured) - Number(a.featured) || a.rank - b.rank
     ).map(card),
     matches: (text: string) =>
