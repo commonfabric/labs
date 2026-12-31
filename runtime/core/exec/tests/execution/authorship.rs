@@ -239,17 +239,9 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
         }
         let viewer = session(&labels, actor, 0);
         if allowed && matches!(handler, EDIT | CLEAR) {
-            // An annotation alone can attest creation. Updates must name
-            // their writer, and replacing old evidence needs a resolved floor.
+            // An explicit writer and an integrity floor each still apply.
             let post_only = authored_plan(&[POST]);
             for (writers, expected) in [
-                (None, Cause::Policy),
-                (
-                    Some(Confidentiality {
-                        clauses: Default::default(),
-                    }),
-                    Cause::Policy,
-                ),
                 (
                     post_only.policies[&POLICY].authorized_writers.clone(),
                     Cause::Policy,
@@ -323,6 +315,86 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
             );
         }
         data = world;
+    }
+}
+
+#[test]
+fn each_edit_names_its_writer_unless_the_task_restricts_who_can_edit() {
+    for restricted in [false, true] {
+        let mut plan = attested_plan();
+        let policy = plan.policies.get_mut(&POLICY).unwrap();
+        policy.authorized_writers = None;
+        if restricted {
+            let ceiling = PolicyId(1);
+            let mut writers = policy.clone();
+            writers.authorship = None;
+            writers.authorized_writers = Some(Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [PolicyAtom {
+                        kind: atom_kind::OWNER_PRINCIPAL,
+                        parameters: vec![AtomParameter::Principal {
+                            value: "Ada".into(),
+                        }],
+                        guards: Default::default(),
+                        evidence: Default::default(),
+                    }]
+                    .into(),
+                }]
+                .into(),
+            });
+            plan.policies.insert(ceiling, writers);
+            let fields = &mut plan.relations.get_mut(&RECORDS).unwrap().fields;
+            fields.get_mut(&KEY).unwrap().write_ceiling = Some(ceiling);
+        }
+        let verified = verify_plan(&plan).unwrap();
+        let identity = SpaceIdentity::new(&[1; 32]);
+        let mut labels = LabelDictionary::new();
+        let policy = BrowserPolicy {
+            bindings: plan.policies.keys().map(|id| (*id, 0)).collect(),
+            ..Default::default()
+        };
+        let mut world = materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
+        let mut target: Option<RowKey> = None;
+        let authority = BTreeMap::new();
+        for (handler, actor, task) in [
+            (POST, "Ada", "Buy mil"),
+            (EDIT, "Ada", "Buy milk"),
+            (EDIT, "Ben", "Buy oat milk"),
+        ] {
+            let text = Datum::new(Value::Text(task.into()), labels.public());
+            let mut args = vec![Datum::new(
+                Value::Record([(KEY.0, text)].into()),
+                labels.public(),
+            )];
+            if let Some(key) = &target {
+                args.push(Datum::new(
+                    Value::Reference(Reference::Row(key.clone())),
+                    labels.public(),
+                ));
+            }
+            let mut viewer = session(&labels, actor, 0);
+            viewer.bind_owner("Ada".into());
+            let bindings = Default::default();
+            let mut evaluator =
+                Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+            evaluator.origin = EventOrigin::Session;
+            let result = evaluator.handler(handler, args, 1, &mut labels, 65536);
+            if restricted && actor == "Ben" {
+                assert_eq!(result, Err(Refusal::Refused));
+                continue;
+            }
+            let edits = result.unwrap();
+            if let Change::Create(key, _) = &edits[0].change {
+                target = Some(key.clone());
+            }
+            apply_rows(&mut world, &edits, &[]);
+            let saved = &world.rows[target.as_ref().unwrap()].fields[&KEY];
+            assert_eq!(*saved.value, Value::Text(task.into()));
+            assert_eq!(
+                labels.resolve(&saved.label).unwrap().integrity(),
+                [author(actor)]
+            );
+        }
     }
 }
 
@@ -682,7 +754,10 @@ fn a_pattern_reads_whom_a_text_was_written_for_and_can_require_it() {
 
 /// The integrity a new row stores for its text and for the principal field,
 /// which declares `RepresentsCurrentUser`. Another person wrote the text.
-fn create_represented_row(origin: EventOrigin) -> [Vec<IntegrityAtom>; 2] {
+fn create_represented_row(
+    origin: EventOrigin,
+    who: Option<&str>,
+) -> Result<[Vec<IntegrityAtom>; 2], Refusal> {
     let mut plan = attested_plan();
     let represents = PolicyId(1);
     let mut policy = plan.policies[&POLICY].clone();
@@ -715,16 +790,12 @@ fn create_represented_row(origin: EventOrigin) -> [Vec<IntegrityAtom>; 2] {
             ..Default::default()
         })
         .unwrap();
-    let event = Value::Record(
-        [
-            (KEY.0, Datum::new(Value::Text("text".into()), written)),
-            (
-                COUNT.0,
-                Datum::new(Value::Principal("requester".into()), labels.public()),
-            ),
-        ]
-        .into(),
-    );
+    let mut fields = BTreeMap::from([(KEY.0, Datum::new(Value::Text("text".into()), written))]);
+    if let Some(who) = who {
+        let person = Datum::new(Value::Principal(who.into()), labels.public());
+        fields.insert(COUNT.0, Datum::new(Value::Some(person), labels.public()));
+    }
+    let event = Value::Record(fields);
     let trigger = labels.public();
     let (bindings, authority) = (Default::default(), Default::default());
     let mut evaluator =
@@ -732,19 +803,17 @@ fn create_represented_row(origin: EventOrigin) -> [Vec<IntegrityAtom>; 2] {
     evaluator.origin = origin;
     evaluator.trigger = Some(&trigger);
     let event = Datum::new(event, labels.public());
-    let edits = evaluator
-        .handler(POST, vec![event], 1, &mut labels, 65536)
-        .unwrap();
+    let edits = evaluator.handler(POST, vec![event], 1, &mut labels, 65536)?;
     let Change::Create(_, row) = &edits[0].change else {
         panic!("expected a new row")
     };
-    [KEY, COUNT].map(|field| {
-        labels
-            .resolve(&row.fields[&field].label)
-            .unwrap()
-            .integrity()
-            .to_vec()
-    })
+    assert_eq!(row.fields.contains_key(&COUNT), who.is_some());
+    Ok([KEY, COUNT].map(|field| {
+        let Some(value) = row.fields.get(&field) else {
+            return vec![];
+        };
+        labels.resolve(&value.label).unwrap().integrity().to_vec()
+    }))
 }
 
 #[test]
@@ -754,11 +823,17 @@ fn only_a_sessions_event_attests_that_a_row_represents_its_principal() {
     };
     // A delegate acts for the principal, so its rows represent them too.
     for origin in [EventOrigin::Session, EventOrigin::Delegate] {
-        let [_, principal] = create_represented_row(origin);
+        let [_, principal] = create_represented_row(origin, Some("requester")).unwrap();
         assert_eq!(principal, std::slice::from_ref(&represents), "{origin:?}");
+        let [_, absent] = create_represented_row(origin, None).unwrap();
+        assert!(absent.is_empty());
+        assert_eq!(
+            create_represented_row(origin, Some("other")),
+            Err(Refusal::Refused)
+        );
     }
 
-    let [text, principal] = create_represented_row(EventOrigin::Engine);
+    let [text, principal] = create_represented_row(EventOrigin::Engine, Some("requester")).unwrap();
     assert_eq!(text, [author("other")]);
     assert_eq!(principal, []);
 }

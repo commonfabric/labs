@@ -817,6 +817,7 @@ impl Turn<'_, '_> {
             request_label: class,
             expires_at_ms: dest.expires_at_ms,
             response_role: None,
+            response_plan: None,
             response_target: EventTarget {
                 instance: self.dialog.instance,
                 handler: dest.receiver,

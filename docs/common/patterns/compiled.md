@@ -381,13 +381,13 @@ Call a pattern in a handler to create an instance of it, and keep the reference
 in a row. The instance, its rows and the other changes of the event are saved
 together. If the event is refused, none of them exist.
 
-An event can create one instance, and it must be an event that someone sends:
-from a control on the page, or by calling the verb. When `once` or the response
-to a web request runs the handler, the event is refused with `unsupported`, and
-none of its changes are saved. A handler can create one in several places, such
-as the two branches of an `if`. If it creates them through a `PatternRef`, give
-the constant in each place its own name. An event that reaches more than one of
-these places is refused with `unsupported`, and none of its changes are saved.
+An event can create several instances, also in a loop. It must be an event that
+someone sends: from a control on the page, or by calling the verb. When `once`
+or the response to a web request runs the handler, the event is refused with
+`unsupported`, and none of its changes are saved. The same happens if the
+handler calls an instance that it has just created, because the instance exists
+only when the event is saved. If a handler creates instances through a
+`PatternRef` in several places, give the constant in each place its own name.
 
 When you save a new version of a pattern, the instances that it has created take
 the new version of their own pattern in the same step. A new field gets its
@@ -517,7 +517,6 @@ The server refuses these changes from the new instance. The first two get
 - Only the owner may write the collection, as with `ownerPrincipal`, and somebody
   else presses. The owner is the person who created the instance that owns it.
 - The change comes from a `once` rule or a member event, or is made on a branch.
-- The handler changes the list and also calls another instance.
 - The change sets a `PerSession` field of a row.
 
 A handler cannot create an instance with a collection that is `PerUser`, or that
@@ -854,6 +853,13 @@ A field that can be absent or `null`, such as `card?: InstanceRef<…>`, shows
 nothing while it holds no instance. To show something else instead, write
 `{state.card || <p>No card yet</p>}`. `??` works too for a field that is never
 `null`. As everywhere in a pattern, it replaces only an absent value.
+
+A page can show a list of an instance that can be absent, such as
+`board?: InstanceRef<{ items: Item[] }>`. Write
+`{state.board?.items.map(…)}` or `{state.board && state.board.items.map(…)}`.
+Write `(state.board?.items ?? []).filter(…).map(…)` to filter or sort the list
+first. For a field that can be `null`, and for an instance in a row of a list,
+give the instance to a pattern of its own that shows the list.
 
 The two sides of a condition in braces can show different kinds of values. One
 can be an element and the other an instance, a text or a `map`, as in
@@ -1899,19 +1905,31 @@ other pages show the instance.
 A part such as `<Rating recipe={recipe} />` can keep a number of stars of
 its own. Give the field a default, for example `PerUser<Default<number, 0>>`.
 The first write stores it. Each place that applies the part has its own
-value. In a list of stored recipes the rating stays with its recipe when the
-list changes order or a filter hides it. Removing the recipe removes the
-rating. Use `PerSpace` for one value that everyone who can read it shares.
+value. In a list of stored recipes the rating stays with its recipe through
+a `map`, a change of order or a filter that hides it. If the recipe chooses
+which pattern to show, each pattern keeps a separate rating. Switching
+back brings back the rating for that pattern. Removing the recipe removes
+all of its ratings. Use `PerSpace` for one value that everyone who can read
+it shares.
 `PerUser` gives each person a separate value. Declare who may read the
 value if it must stay private.
 
-A part can keep `PerSession` fields of its own where the browser draws the parts. Where the server draws them, for example because the
-page also shows the result of `generateText`, a part with such a field is
-missing. Where the browser draws them, a part can be missing if one part of the
-page has such a field and the page passes a list or a `Verb` to that part or to
-another one. To make it work everywhere, keep the field in the page, so that no
-part has a `PerSession` field of its own. Pass the part the value, and pass a
-handler of the page as a `Verb` for its control.
+A part can keep a `PerSession` field with a default. When the browser draws
+the part, it keeps the value in the tab. When the server draws a pattern
+chosen by a value and binds its state, it keeps the tab fields on that
+connection. This works for parts beside the chosen pattern and inside it
+too. It also works on an instance other than the root of a space whose page
+shows the result of `generateText`, where the server draws the parts as well.
+Reloading the page starts those counters or drafts at their defaults.
+
+If the server needs to draw the parts, pass each `PerUser` input without
+a default from the page. Leaving one unbound keeps the parts in the
+browser, even when a pattern chosen by a value keeps its own state.
+
+Where the browser draws the parts and one of them keeps a tab field, a part
+that gets a list from the page is missing. In that case keep the field in the
+page, pass the part the value, and pass a handler of the page as a `Verb` for
+its control.
 
 If the page omits a required input that has no default, the place of the part
 shows "This page does not exist, or you cannot open it." The rest of the page works.
@@ -2991,7 +3009,9 @@ handler reads rows outside the window. Give a button or a submitting
 computed in the view. Give one `span` the same group as its
 `data-pending-output`. Use an empty element or a single text value. Keep the
 output and controls in ordinary layout elements in the same pattern instance.
-A component, link, control, or trusted surface cannot contain the output.
+A `cf-screen` can contain the layout, and a layout element can have
+`role="group"`. Keep the output outside other components, links, controls,
+and trusted surfaces.
 
 For a choice among buttons with `aria-pressed`, each button can also supply
 `data-pending-pressed` for a click on itself and `data-pending-rest` for a
@@ -3005,8 +3025,14 @@ The browser removes the preview if the worker returns no event, the action
 settles, or the session disconnects. Unmounting the view clears the preview
 even if the worker has yet to reply. If events overlap on one output, the
 browser shows confirmed values until the outstanding actions settle. Use a
-stable group name unique to the item, and keep any display that requires a
-confirmed result separate.
+stable group name and keep any display that requires a confirmed result
+separate.
+
+In a list, put the literal `data-pending-scope="item"` on the output and
+each control to reuse a group name in every item. Only controls and outputs
+in the same innermost list item can then match. Matching stops at a pattern
+slot, so a nested pattern cannot use the list item that contains it. Without
+this attribute, group names must be unique across the pattern instance.
 
 ## Show a destination
 

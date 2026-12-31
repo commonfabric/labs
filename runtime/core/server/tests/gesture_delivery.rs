@@ -181,6 +181,15 @@ export default pattern((_s: PatternState<{}>) => ({
 
 #[tokio::test]
 async fn a_child_keeps_its_own_counter_when_a_row_moves_or_leaves_the_view() {
+    counter_in_list("s.items").await;
+}
+
+#[tokio::test]
+async fn a_computed_list_keeps_the_counter_of_each_source_row() {
+    counter_in_list("s.items.map(item => ({name: item.name, rank: item.rank}))").await;
+}
+
+async fn counter_in_list(items: &str) {
     let source = r#"
 import {pattern, handler, UI, type PatternState, type Default, type PerSpace, type PerUser, type PerSession} from "@commonfabric/pattern-language";
 interface Count { count: PerSpace<Default<number, 0>> }
@@ -206,7 +215,7 @@ export default pattern((s: PatternState<State>) => ({
     {s.items.filter(item => !s.hide || item.name !== "One").toSorted((a,b) => a.rank - b.rank)
       .map(item => <Card name={item.name}/>)}
   </div>
-}));"#;
+}));"#.replace("s.items.filter", &format!("{items}.filter"));
     for scope in ["PerSpace", "PerUser", "PerSession"] {
         let source = source.replace("PerSpace<", &format!("{scope}<"));
         let compiled = compile(&source);
@@ -234,10 +243,26 @@ export default pattern((s: PatternState<State>) => ({
         assert_eq!(texts(app.view(0), "span"), ["Two:0"]);
         app.fire(0, click("Filter")).await;
         assert_eq!(texts(app.view(0), "span"), ["Two:0", "One:1"]);
+        app.fire(1, click("Two")).await;
+        assert_eq!(texts(app.view(1), "span"), ["Two:1", other]);
+        app.reload(0).await;
+        let first = if scope == "PerSession" {
+            "One:0"
+        } else {
+            "One:1"
+        };
+        let second = if scope == "PerSpace" {
+            "Two:1"
+        } else {
+            "Two:0"
+        };
+        assert_eq!(texts(app.view(0), "span"), [second, first]);
         app.fire(0, click("Clear")).await;
+        assert!(texts(app.view(1), "span").is_empty());
         assert!(texts(app.view(0), "span").is_empty());
         app.fire(0, click("Add")).await;
         assert_eq!(texts(app.view(0), "span"), ["One:0", "Two:0"]);
+        assert_eq!(texts(app.view(1), "span"), ["One:0", "Two:0"]);
         let dir = app.stop().await;
         let store =
             commonfabric_core_store::binding::Store::open(installed::path(dir.path(), 7)).unwrap();
@@ -247,6 +272,15 @@ export default pattern((s: PatternState<State>) => ({
 
 #[tokio::test]
 async fn a_child_keeps_its_own_counter_with_the_readers_of_its_row() {
+    counter_of_private_recipe("listWithSkip(s.recipes)").await;
+}
+
+#[tokio::test]
+async fn a_computed_recipe_keeps_its_counter_with_the_readers_of_its_row() {
+    counter_of_private_recipe("listWithSkip(s.recipes).map(r => ({name: r.name}))").await;
+}
+
+async fn counter_of_private_recipe(recipes: &str) {
     let source = r#"
 import { pattern, handler, UI, type PatternState, type Default, type Confidential,
   type AllowListingSkip, type CurrentPrincipal, listWithSkip } from "@commonfabric/pattern-language";
@@ -259,7 +293,7 @@ const Card = pattern((s: PatternState<Count & {name: string}>) => ({
 interface Recipe { name: string }
 interface Page { recipes: AllowListingSkip<Confidential<Default<Recipe[], []>, Owner>> }
 const add = handler<{name: Confidential<string, Owner>}, Page>(({name}, s) => {
-  s.recipes.push({name});
+  s.recipes.push({name: name + " of the day"});
 });
 export default pattern((s: PatternState<Page>) => {
   const put = add(s);
@@ -267,21 +301,24 @@ export default pattern((s: PatternState<Page>) => {
     <button onClick={() => put({name: "Soup"})}>Add</button>
     {listWithSkip(s.recipes).map(r => <Card name={r.name}/>)}
   </div> };
-});"#;
+});"#.replace("listWithSkip(s.recipes)", recipes);
+    let source = source.as_str();
     let compiled = compile(source);
     let dir = tempfile::tempdir().unwrap();
     install_source(dir.path(), source, &compiled);
     installed::writer(dir.path(), 7, 2);
     let mut app = Harness::start(dir, compiled, &[1, 2]).await;
     app.fire(0, click("Add")).await;
-    app.fire(0, click("Soup")).await;
+    app.fire(0, click("Soup of the day")).await;
     assert_eq!(texts(app.view(0), "span"), ["1"]);
+    assert!(!app.received(1, "Soup of the day"));
+    assert!(!app.receives(2, "Soup of the day").await);
     app.reload(1).await;
     assert!(texts(app.view(1), "span").is_empty());
     assert!(
         !texts(app.view(1), "button")
             .iter()
-            .any(|name| name == "Soup")
+            .any(|name| name == "Soup of the day")
     );
     app.shutdown().await;
 }
@@ -357,6 +394,196 @@ export default pattern((_s: PatternState<{}>) => ({[UI]: <div><Card/></div>}));"
     app.reload(0).await;
     assert_eq!(texts(app.view(0), "span"), ["1"]);
     assert_eq!(texts(app.view(1), "span"), ["0"]);
+    app.shutdown().await;
+}
+
+/// The kernel rejects the copy to a public field only when the rating
+/// declares who can read it. Both ratings use a per-user partition.
+#[tokio::test]
+async fn a_computed_cards_rating_keeps_its_declared_label_when_copied() {
+    let private = r#"
+import {pattern, handler, UI, type PatternState, type Default, type Confidential, type CurrentPrincipal, type PerUser, type PerSpace} from "@commonfabric/pattern-language";
+type Own = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface Rating {
+  score: PerUser<Confidential<Default<string, "">, Own>>;
+  copy: PerSpace<Default<string, "">>;
+}
+const rate = handler<void, Rating>((_, s) => { s.score = "Five"; s.score += " stars"; });
+const copy = handler<void, Rating>((_, s) => { s.copy = s.score; });
+const Card = pattern((s: PatternState<Rating & {title:string}>) => ({
+  [UI]: <div><span>{s.score}</span><b>{s.copy}</b>
+    <button onClick={rate(s)}>{s.title}</button><button onClick={copy(s)}>Copy</button></div>
+}));
+interface Page { items: Default<{name: string}[], []> }
+const add = handler<void, Page>((_, s) => { s.items.push({name: "Soup"}); });
+export default pattern((s: PatternState<Page>) => ({[UI]: <div>
+  <button onClick={add(s)}>Add</button>
+  {s.items.map(item => ({title:item.name})).map(r => <Card title={r.title}/>)}
+</div>}));"#;
+    let public = private.replace(
+        r#"Confidential<Default<string, "">, Own>"#,
+        r#"Default<string, "">"#,
+    );
+    for (source, shared) in [(private, false), (public.as_str(), true)] {
+        let compiled = compile(source);
+        let dir = tempfile::tempdir().unwrap();
+        install_source(dir.path(), source, &compiled);
+        installed::writer(dir.path(), 7, 2);
+        let mut app = Harness::start(dir, compiled, &[1, 2]).await;
+        app.fire(0, click("Add")).await;
+        app.fire(0, click("Soup")).await;
+        app.reload(0).await;
+        assert_eq!(texts(app.view(0), "span"), ["Five stars"]);
+        assert_eq!(texts(app.view(1), "span"), [""]);
+        let press = app.fire(0, click("Copy")).await;
+        if shared {
+            assert!(matches!(press.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(texts(app.view(0), "b"), ["Five stars"]);
+        } else {
+            assert!(
+                matches!(press.outcome, Some(Outcome::Refused { reason }) if reason.class() == ReasonClass::Policy)
+            );
+            assert_eq!(texts(app.view(0), "b"), [""]);
+        }
+        app.reload(1).await;
+        assert_eq!(
+            texts(app.view(1), "b").contains(&"Five stars".to_owned()),
+            shared
+        );
+        assert_eq!(app.receives(2, "Five stars").await, shared);
+        app.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_chosen_pattern_keeps_its_counter_when_the_choice_changes() {
+    let source = r#"
+import {pattern, handler, UI, type JSX, type PatternRef, type PatternState, type Default, type PerSpace, type PerUser, type PerSession} from "@commonfabric/pattern-language";
+type Choice = PatternRef<{}, {[UI]: JSX.Element}>;
+interface Count { count: PerSpace<Default<number, 0>> }
+const bump = handler<void, Count>((_, s) => { s.count += 1; });
+const First = pattern((s: PatternState<Count>) => ({
+  [UI]: <div><span>First:{s.count}</span><button onClick={bump(s)}>Bump</button></div>
+}));
+const Second = pattern((s: PatternState<Count>) => ({
+  [UI]: <div><span>Second:{s.count}</span><button onClick={bump(s)}>Bump</button></div>
+}));
+interface Item { kind: Choice }
+interface State { items: Default<Item[], []> }
+const add = handler<void, State>((_, s) => { s.items.push({kind: First.bind({})}); });
+const first = handler<void, State>((_, s) => { for (const item of s.items) item.kind = First.bind({}); });
+const second = handler<void, State>((_, s) => { for (const item of s.items) item.kind = Second.bind({}); });
+const clear = handler<void, State>((_, s) => { for (const item of s.items) s.items.remove(item); });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={add(s)}>Add</button><button onClick={clear(s)}>Clear</button>
+    <button onClick={first(s)}>First</button><button onClick={second(s)}>Second</button>
+    {s.items.map(item => <item.kind/>)}
+  </div>
+}));"#;
+    for scope in ["PerSpace", "PerUser", "PerSession"] {
+        let source = source.replace("PerSpace<", &format!("{scope}<"));
+        let compiled = compile(&source);
+        let lineage = decode_executable(&compiled.plan_bytes)
+            .unwrap()
+            .header
+            .lineage;
+        let dir = tempfile::tempdir().unwrap();
+        install_source(dir.path(), &source, &compiled);
+        installed::writer(dir.path(), 7, 2);
+        let mut app = Harness::start(dir, compiled, &[1, 2]).await;
+        app.fire(0, click("Add")).await;
+        assert_eq!(texts(app.view(0), "span"), ["First:0"], "{scope}");
+        let press = app.fire(0, click("Bump")).await;
+        assert_eq!(
+            texts(app.view(0), "span"),
+            ["First:1"],
+            "{scope} {:?}",
+            press.outcome
+        );
+        let other = if scope == "PerSpace" {
+            "First:1"
+        } else {
+            "First:0"
+        };
+        assert_eq!(texts(app.view(1), "span"), [other]);
+        app.fire(0, click("Second")).await;
+        assert_eq!(texts(app.view(0), "span"), ["Second:0"]);
+        app.fire(0, click("Bump")).await;
+        app.fire(0, click("Bump")).await;
+        assert_eq!(texts(app.view(0), "span"), ["Second:2"]);
+        app.fire(0, click("First")).await;
+        assert_eq!(texts(app.view(0), "span"), ["First:1"]);
+        app.reload(0).await;
+        let first = if scope == "PerSession" {
+            "First:0"
+        } else {
+            "First:1"
+        };
+        assert_eq!(texts(app.view(0), "span"), [first]);
+        app.fire(0, click("Second")).await;
+        let second = if scope == "PerSession" {
+            "Second:0"
+        } else {
+            "Second:2"
+        };
+        assert_eq!(texts(app.view(0), "span"), [second]);
+        app.fire(0, click("Clear")).await;
+        assert!(texts(app.view(0), "span").is_empty());
+        let dir = app.stop().await;
+        let store =
+            commonfabric_core_store::binding::Store::open(installed::path(dir.path(), 7)).unwrap();
+        assert!(store.read(|s| s.stored_parts(lineage)).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_chosen_part_and_its_page_keep_separate_session_counters() {
+    let source = r#"
+import {pattern, handler, UI, type JSX, type PatternRef, type PatternState, type Default, type PerSpace, type PerSession} from "@commonfabric/pattern-language";
+type Choice = PatternRef<{}, {[UI]: JSX.Element}>;
+interface Count { count: PerSession<Default<number, 0>> }
+const bump = handler<void, Count>((_, s) => { s.count += 1; });
+const Counter = pattern((s: PatternState<Count & {name:string}>) => ({
+  [UI]: <div><span>{s.name}:{s.count}</span><button onClick={bump(s)}>{s.name}</button></div>
+}));
+interface Card { value: PerSpace<Default<number, 0>> }
+const more = handler<void, Card>((_, s) => { s.value += 1; });
+const First = pattern((s: PatternState<Card>) => ({
+  [UI]: <div><b>{s.value}</b><button onClick={more(s)}>More</button><Counter name="Inside"/></div>
+}));
+interface Page { cards: Default<{kind:Choice}[], []> }
+const add = handler<void, Page>((_, s) => { s.cards.push({kind: First.bind({})}); });
+export default pattern((s: PatternState<Page>) => ({
+  [UI]: <div><Counter name="Outside"/><button onClick={add(s)}>Add</button>
+    {s.cards.map(card => <card.kind/>)}
+  </div>
+}));"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    installed::writer(dir.path(), 7, 2);
+    let mut app = Harness::start(dir, compiled, &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    for (person, button) in [
+        (0, "Outside"),
+        (0, "Inside"),
+        (0, "Inside"),
+        (1, "More"),
+        (1, "Inside"),
+    ] {
+        let press = app.fire(person, click(button)).await;
+        assert!(
+            matches!(press.outcome, Some(Outcome::Committed { .. })),
+            "{button} {:?}",
+            press.outcome
+        );
+    }
+    assert_eq!(texts(app.view(0), "b"), ["1"]);
+    assert_eq!(texts(app.view(0), "span"), ["Outside:1", "Inside:2"]);
+    assert_eq!(texts(app.view(1), "span"), ["Outside:0", "Inside:1"]);
+    app.reload(0).await;
+    assert_eq!(texts(app.view(0), "span"), ["Outside:0", "Inside:0"]);
     app.shutdown().await;
 }
 

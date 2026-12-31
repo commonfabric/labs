@@ -1085,6 +1085,32 @@ impl BrowserBindings {
         }
     }
 
+    /// Supplies the lists that `parent` reads from instances that can be absent.
+    /// A field with a handle gets its arguments in [`Self::compose_inputs`].
+    fn optional_lists(
+        &self,
+        parent: &mut world::Projection,
+        browser: &BrowserSession,
+        policy: &BrowserPolicy,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let asset = parent
+            .plan
+            .and_then(|hash| self.assets.installed_plan(hash));
+        let Some(plan) = asset.map(|asset| asset.installed.verified()) else {
+            return Ok(BTreeMap::new());
+        };
+        if !composition::lists_absent(&plan) {
+            return Ok(BTreeMap::new());
+        }
+        let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
+        let (labels, world) = (&mut parent.dictionary, &mut parent.world);
+        let lists = composition::absent_lists(&plan, caller.clearance(), labels, world)?;
+        // A nested query needs a reason even for an instance with no edge.
+        // Only a successful projection below may supply its list arguments.
+        composition::named_lists(&plan, caller.clearance(), labels, world)?;
+        Ok(lists)
+    }
+
     /// Groups the members of a contract by the instance that declares each of
     /// them.
     fn member_owners<'a>(
@@ -1258,6 +1284,14 @@ impl BrowserBindings {
                 (trail, true),
             )?;
         }
+        if composition::lists_absent(plan) {
+            composition::named_lists(
+                plan,
+                session.clearance(),
+                &mut source.dictionary,
+                &mut world,
+            )?;
+        }
         let frame = composition::Frame::directory(
             plan.hash(),
             provider,
@@ -1286,11 +1320,11 @@ impl BrowserBindings {
         read: Option<&projection::Read>,
         trail: &Trail,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
-        let mut arguments = BTreeMap::new();
+        let (parent, worlds) = projection.split();
+        let mut arguments = self.optional_lists(parent, browser, policy)?;
         if !self.has_instances(policy.instance) {
             return Ok(arguments);
         }
-        let (parent, worlds) = projection.split();
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
         let reach = self.reach(actor, policy.time, labels, source, visible);
@@ -1314,7 +1348,10 @@ impl BrowserBindings {
             {
                 return Err("Mismatched instance interface".into());
             }
-            let Some(datum) = row.fields.get(field) else {
+            // A field that was emptied under a label keeps an `undefined` with it.
+            let value = row.fields.get(field);
+            let Some(datum) = value.filter(|datum| !matches!(*datum.value, Value::Undefined))
+            else {
                 if matches!(consumer.types[slot.ty.0 as usize], TypeDef::Optional { .. }) {
                     continue;
                 }

@@ -219,12 +219,24 @@ impl Worker {
     /// Tells the operator, once, that an instance fails for those that refer to
     /// it. They show it as unavailable, which does not say why.
     fn unreadable(&self, id: Id, plan: PlanHash, reason: impl std::fmt::Display) {
+        let what = "The instances that refer to it cannot read it";
+        self.report_once(id, plan, what, reason);
+    }
+
+    /// Tells the operator what fails in an instance, once for as long as the
+    /// space is open.
+    pub(super) fn report_once(
+        &self,
+        id: Id,
+        plan: PlanHash,
+        what: &'static str,
+        reason: impl std::fmt::Display,
+    ) {
         // Nothing is wrong with an instance whose reader has left.
-        if !binding::is_unwanted() && self.unreadable.borrow_mut().insert((id, plan)) {
+        if !binding::is_unwanted() && self.unreadable.borrow_mut().insert((id, plan, what)) {
             let [id, plan] = [id.as_bytes(), &plan.0].map(|bytes| crate::auth::hex(bytes));
             let instance = format!("Instance {id} with plan {plan}");
-            let error = format!("The instances that refer to it cannot read it: {reason}");
-            crate::auth::log_error(&instance, error);
+            crate::auth::log_error(&instance, format!("{what}: {reason}"));
         }
     }
 }
@@ -2541,7 +2553,9 @@ impl Execution<'_> {
         )?;
         let live = self.live?;
         live.attach_exports(peer, installed, written, &mut current, &trail.root, limit);
-        let composed = live.compose_handles(peer, installed, skip, &mut current, trail);
+        let composed = live
+            .compose_handles(peer, installed, skip, &mut current, trail)
+            .and_then(|()| live.compose_absent(installed, &mut current));
         if composed.is_none() {
             *labels = current.labels;
             self.notes.failed(current.dependencies);
@@ -3242,7 +3256,23 @@ impl Live {
             limit.as_ref(),
         );
         self.compose_handles(peer, installed, skip, &mut current, trail)?;
+        self.compose_absent(installed, &mut current)?;
         Some(current)
+    }
+
+    /// Supplies the lists that `current` reads from instances that are absent.
+    fn compose_absent(&self, installed: &InstancePlan, current: &mut Projection) -> Option<()> {
+        use crate::exec_core::composition::{absent_lists, lists_absent};
+        let plan = &installed.plan;
+        if !lists_absent(plan) {
+            return Some(());
+        }
+        let session = current.policy.session(&current.session, 0, &current.labels);
+        let (caller, _) = session.ok()?;
+        let (labels, world) = (&mut current.labels, &mut current.world);
+        let absent = absent_lists(plan, caller.clearance(), labels, world).ok()?;
+        current.home_inputs.extend(absent);
+        Some(())
     }
 
     /// Reads the values that `current` takes from the instances it refers to.
@@ -4036,7 +4066,7 @@ pub(super) struct Effects {
     pub space_changes: Vec<(PlanHash, commonfabric_core_store::space::HandlerChange)>,
     /// Who signed for the person, if no session takes part in the commit.
     pub writer: Option<commonfabric_core_store::space::Provenance>,
-    /// Who created `child` for the person, if no session takes part.
+    /// Who created `children` for the person, if no session takes part.
     pub creator_delegate: Option<PrincipalId>,
     pub issue_result: Option<(
         Option<commonfabric_core_store::schema::Value>,
@@ -4048,7 +4078,7 @@ pub(super) struct Effects {
     pub removed_owners: Vec<Id>,
     pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
-    pub child: Option<Child>,
+    pub children: Vec<Child>,
     /// A browser edit has one permanent target and one checked value class.
     pub editor: Option<(Staged, commonfabric_core_store::sequencer::text::Field, u32)>,
     pub edits: Vec<commonfabric_core_exec::runtime::collaborative::durable::Write>,
@@ -4056,10 +4086,13 @@ pub(super) struct Effects {
     /// Full operation and value labels for the comparison of independent loads.
     pub edit_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
-    pub destination: Option<([u8; 32], InstancePlan)>,
+    /// The instances whose verbs this event calls, with their plans.
+    pub destinations: Vec<([u8; 32], InstancePlan)>,
     /// The other instances whose lists this event changes, with their plans.
     pub lenders: Vec<([u8; 32], InstancePlan)>,
-
+    /// The plans of the instances that own the lent lists which this event changes.
+    pub list_owners:
+        BTreeMap<LineageId, (std::sync::Arc<crate::plans::verified::PlanAsset>, PlanHash)>,
     /// How many requests the event makes for a person, by the limit that they
     /// count against.
     pub asked: BTreeMap<
@@ -4140,14 +4173,14 @@ impl Effects {
     /// Append hints belong only to the selective loader. Every committed
     /// change, including edits outside the row overlay, must agree.
     pub(super) fn same_changes(&self, other: &Self) -> bool {
-        let destination = |effects: &Self| {
-            effects
-                .destination
-                .as_ref()
-                .map(|(id, plan)| (*id, plan.hash))
-        };
-        fn lenders(effects: &Effects) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
-            effects.lenders.iter().map(|(id, plan)| (*id, plan.hash))
+        fn plans(
+            instances: &[([u8; 32], InstancePlan)],
+        ) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
+            instances.iter().map(|(id, plan)| (*id, plan.hash))
+        }
+        fn owners(effects: &Effects) -> impl Iterator<Item = (LineageId, PlanHash)> {
+            let owners = effects.list_owners.iter();
+            owners.map(|(&lineage, (_, hash))| (lineage, *hash))
         }
         // The two reads intern labels in separate dictionaries. Compare
         // the edit and its permanent target here and the resolved labels
@@ -4165,7 +4198,7 @@ impl Effects {
             && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
-            && self.child == other.child
+            && self.children == other.children
             && editor(self) == editor(other)
             && self.edits == other.edits
             && self.part_text.len() == other.part_text.len()
@@ -4180,20 +4213,22 @@ impl Effects {
             && self.parts == other.parts
             && self.shared_state == other.shared_state
             && self.call == other.call
-            && destination(self) == destination(other)
-            && lenders(self).eq(lenders(other))
+            && plans(&self.destinations).eq(plans(&other.destinations))
+            && plans(&self.lenders).eq(plans(&other.lenders))
+            && owners(self).eq(owners(other))
     }
 
     /// The instances beside the event's own that it changes.
     pub(super) fn others(&self) -> impl Iterator<Item = &([u8; 32], InstancePlan)> {
-        self.destination.iter().chain(&self.lenders)
+        self.destinations.iter().chain(&self.lenders)
     }
 
-    /// The instance that this event creates, with its plan.
-    pub(super) fn created(&self) -> Option<([u8; 32], (&ExecutablePlan, PlanHash))> {
-        let child = self.child.as_ref()?;
-        let id = *child.instance.id.as_bytes();
-        Some((id, (&child.plan, child.instance.plan)))
+    /// The instances that this event creates, with their plans.
+    pub(super) fn created(&self) -> impl Iterator<Item = ([u8; 32], (&ExecutablePlan, PlanHash))> {
+        self.children.iter().map(|child| {
+            let id = *child.instance.id.as_bytes();
+            (id, (&child.plan, child.instance.plan))
+        })
     }
 
     /// The values that [`Self::commit`] stores outside the row overlay.
@@ -4201,7 +4236,7 @@ impl Effects {
         &self,
     ) -> impl Iterator<Item = &commonfabric_core_store::schema::Value> {
         let arguments = self
-            .child
+            .children
             .iter()
             .flat_map(|child| child.bindings.values())
             .filter_map(|binding| match &binding.source {
@@ -4230,7 +4265,7 @@ impl Effects {
             && self.part_text.is_empty()
             && self.parts.is_empty()
             && self.removed_owners.is_empty()
-            && self.child.is_none()
+            && self.children.is_empty()
             && self.patterns.is_empty()
         {
             return Ok(());
@@ -4270,7 +4305,11 @@ impl Effects {
             };
             writer.handle_state(key, *owner, value, |_, _| Ok(value.clone()))?;
         }
-        if let Some(child) = &self.child {
+        let mut installed = std::collections::BTreeSet::new();
+        for child in &self.children {
+            if installed.insert(child.instance.plan) {
+                writer.install_child(&child.plan)?;
+            }
             child.install(writer, batch, actor, delegate)?;
         }
         Ok(())
@@ -4484,11 +4523,13 @@ impl Child {
         actor: PrincipalId,
     ) -> binding::Result<()> {
         if let Some(batch) = writer.applied_batch(ingress, actor)? {
+            writer.install_child(&self.plan)?;
             self.install(writer, batch, actor, None)?;
         }
         Ok(())
     }
 
+    /// Records the instance. Its plan is installed already.
     fn install(
         &self,
         writer: &Writer<'_>,
@@ -4501,7 +4542,6 @@ impl Child {
                 "Starting rows require a top-level instance",
             ));
         }
-        writer.install_child(&self.plan)?;
         writer.create_linked(self.instance, &self.bindings)?;
         if self.label != 0 {
             writer.label_instance(self.instance.id, self.label)?;

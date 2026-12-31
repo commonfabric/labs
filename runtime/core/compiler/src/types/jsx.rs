@@ -46,9 +46,12 @@ impl<'a> Checker<'a, '_> {
             return Err(self.error(x.span(), &kind.text()));
         }
         let inside = x.get_inner_expression();
-        let mapped = matches!(inside, Expression::CallExpression(call)
-            if call.callee.as_member_expression().and_then(|m| m.static_property_name())
-                == Some("map"));
+        let mapped = crate::frontend::called(inside).is_some_and(|call| {
+            call.callee
+                .as_member_expression()
+                .and_then(|m| m.static_property_name())
+                == Some("map")
+        });
         if let T::Array(item, _) = &value
             && item.shows_instance()
             && mapped
@@ -553,6 +556,12 @@ impl<'a> Checker<'a, '_> {
                 "slot",
             ] {
                 props.insert(n.into(), Field::new(T::String.optional()));
+            }
+            if matches!(tag, "button" | "cf-textarea" | "span") {
+                props.insert(
+                    "data-pending-scope".into(),
+                    Field::new(T::String.optional()),
+                );
             }
             if matches!(tag, "button" | "cf-textarea") {
                 for key in ["data-pending-group", "data-pending-text"] {

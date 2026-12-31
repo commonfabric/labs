@@ -1,7 +1,8 @@
 /**
- * Times FabriChat, Lunch Poll and Home, a new person's first visit, and writes by
- * several people at once, against those of an accepted version on the same machine.
- * Fails when a step takes longer, or moves more bytes, than the limits allow.
+ * Times FabriChat, Lunch Poll and Home, a new person's first visit, writes by
+ * several people at once, and an edit that many people watch, against those of an
+ * accepted version on the same machine. Fails when a step takes longer, or moves
+ * more bytes, than the limits allow.
  */
 
 import { parseArgs } from "@std/cli/parse-args";
@@ -35,6 +36,12 @@ import {
 } from "./bench-first-visit.ts";
 import { summarize } from "./bench-stats.ts";
 import {
+  dataName as watchersData,
+  timeWatchersApart,
+  watcherCounts,
+  type WatcherTimes,
+} from "./bench-watchers.ts";
+import {
   dataName as writersData,
   type PreparedWriters,
   prepareWriters,
@@ -57,8 +64,17 @@ fail again are written to FILE, with the commits that can hold the cause. The
 search builds and times versions between the baseline and this checkout, first
 the one that --passed names, and starts none that would exceed --search-minutes.`;
 
+/** The edits that are timed for each number of watchers on each server. */
+const watchedEdits = 30;
+
+/**
+ * How many servers time the watched edits in one run. On some machines a server
+ * is faster or slower by a fifth for as long as it runs.
+ */
+const watchedServers = 3;
+
 /** Names the generated data of all programs. */
-const data = `${dataName}, ${writersData}`;
+const data = [dataName, writersData, watchersData].join(", ");
 
 /** What a report calls each step of the apps. */
 const appActions = Object.fromEntries(
@@ -103,6 +119,20 @@ const writeActions = {
     "See another person's edit while people steadily edit 20 shared notes",
 };
 
+/** What a report calls each end of an edit that many people watch. */
+const watchActions = Object.fromEntries(
+  watcherCounts.flatMap((count) => [
+    [
+      `watchers${count}.saved`,
+      `Save an edit of a shared note that ${count} other people have open`,
+    ],
+    [
+      `watchers${count}.seen`,
+      `Show an edit of a shared note to all ${count} people who have it open`,
+    ],
+  ]),
+);
+
 /** What a report calls each step. The names identify the actions, so keep them. */
 const actions = {
   ...appActions,
@@ -110,6 +140,7 @@ const actions = {
     visitSteps.map((step) => ["visit." + step, visitActions[step]]),
   ),
   ...writeActions,
+  ...watchActions,
 };
 
 /** The middle time and byte count of some samples. */
@@ -151,6 +182,30 @@ export function writersRun<L extends keyof WriterTimes>(
       Object.entries<Timed[]>(times).map((
         [end, samples],
       ) => [`${load}.${end}`, middle(samples)]),
+    ),
+  };
+}
+
+/**
+ * The time and byte count of each end of the watched edits: the average over the
+ * servers of the middle of each server's samples.
+ */
+export function watchersRun(servers: WatcherTimes[]): Run {
+  const average = (samples: Timed[][]) => {
+    const middles = samples.map(middle);
+    const mean = (key: "ms" | "bytes") =>
+      middles.reduce((sum, value) => sum + value[key], 0) / middles.length;
+    return { ms: mean("ms"), bytes: mean("bytes") };
+  };
+  return {
+    data,
+    values: Object.fromEntries(
+      servers[0].flatMap(({ watchers }, i) =>
+        (["saved", "seen"] as const).map((end) => [
+          `watchers${watchers}.${end}`,
+          average(servers.map((times) => times[i][end])),
+        ])
+      ),
     ),
   };
 }
@@ -230,6 +285,15 @@ export function appsBenchmark(
             await timeWriters(load, writers.get(root)!, iterations),
           ),
       ),
+      async (root) => {
+        const servers: WatcherTimes[] = [];
+        for (let i = 0; i < watchedServers; i++) {
+          servers.push(
+            await timeWatchersApart(prepared.get(root)!.version, watchedEdits),
+          );
+        }
+        return watchersRun(servers);
+      },
     ],
   };
 }

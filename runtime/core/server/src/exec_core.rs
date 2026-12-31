@@ -961,12 +961,21 @@ fn checked<T>(result: Result<T, commonfabric_core_exec::Refusal>) -> HostResult<
     result.map_err(|error| Failure::new("execution", error).into())
 }
 
+fn view_encoding(roots: &roots::Roots, peer: &Peer) -> commonfabric_core_abi::ViewEncoding {
+    roots
+        .sessions
+        .get(&peer.actor.id)
+        .map(|s| s.views)
+        .unwrap_or_default()
+}
+
 fn encode_first(
+    encoding: commonfabric_core_abi::ViewEncoding,
     first: &mut CheckedFirst,
     expose: &dyn Fn(&Label) -> Label,
 ) -> HostResult<FirstMessage> {
     let bytes = first
-        .encode_with(|first| commonfabric_core_abi::encode_first_for(first, expose))
+        .encode_with(|first| encoding.first(first, expose))
         .ok_or("Invalid first encoding")?;
     let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
         return Err("Expected first".into());
@@ -1655,6 +1664,12 @@ impl BrowserBindings {
             None,
             &trail,
         )?;
+        if composition::lists_absent(plan) {
+            let clearance = session.clearance();
+            home_inputs.extend(composition::named_lists(
+                &verified, clearance, dictionary, world,
+            )?);
+        }
         // The sender has to look again before it acts on a row that the run of
         // an earlier event did not create where the sender expected it.
         let unnamed = |class| {
@@ -2003,7 +2018,8 @@ impl BrowserBindings {
         let children = self
             .assets
             .delivery_hashes(demand.children.iter().chain(members.values()).copied())?;
-        let mut bundle = None;
+        let page = self.installations.get(&policy.instance);
+        let lock = std::cell::LazyCell::new(|| page.and_then(|p| p.selection.part_lock()));
         for hash in children {
             let child = self.assets.entries[&hash].installed.verified().executable();
             let mut inputs = BTreeMap::new();
@@ -2025,27 +2041,16 @@ impl BrowserBindings {
                     return Err("Ambiguous child state binding".into());
                 }
             }
-            // A directory mount can own session columns without a separate
-            // installation. Resolve them from its enclosing bundle's lock.
+            // A part can own session columns without an installation of its
+            // own. The lock of the page's bundle names them.
             if demand.children.contains(&hash)
                 && self.assets.installed_plan(hash).is_none()
                 && child
                     .relations
                     .values()
                     .any(|r| r.scope == Scope::PerSession)
-                && let Some(lock) = self
-                    .installations
-                    .get(&policy.instance)
-                    .and_then(|s| s.selection.directory.as_ref())
-                    .and_then(|d| d.lock.as_deref())
+                && let Some(lock) = &*lock
             {
-                let lock = match &bundle {
-                    Some(lock) => lock,
-                    None => bundle.insert(
-                        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock)?)
-                            .map_err(|_| "Invalid session input lock")?,
-                    ),
-                };
                 cursor::session_inputs(child, lock, &mut inputs)?;
             }
             if demand.children.contains(&hash) && self.assets.installed_plan(hash).is_some() {
@@ -2332,6 +2337,7 @@ impl BrowserBindings {
         })
         .map_err(|error| Failure::new("first_views", error))?;
         let reply = encode_first(
+            view_encoding(&self.roots, peer),
             &mut checked_first,
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )?;
@@ -2904,7 +2910,11 @@ impl BrowserBindings {
                     let mut checked_first = checked(with_release_reader(reader.clone(), || {
                         release.first_views(&first, &[], &bindings, None, empty)
                     }))?;
-                    let reset = encode_first(&mut checked_first, &expose)?;
+                    let reset = encode_first(
+                        view_encoding(&self.roots, peer),
+                        &mut checked_first,
+                        &expose,
+                    )?;
                     match action {
                         Reset::Retire => ends.replaced.push(reset),
                         Reset::Withdraw => {
@@ -2912,7 +2922,8 @@ impl BrowserBindings {
                         }
                     }
                 }
-                commonfabric_core_abi::encode_frame_for(&delivery, &expose)
+                view_encoding(&self.roots, peer)
+                    .frame(&delivery, &expose)
                     .ok_or("Invalid frame encoding")?
             };
             let ServerMessage::Frame(reply) = ServerMessage::decode(&bytes)? else {
