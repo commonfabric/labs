@@ -1103,6 +1103,7 @@ struct Execution<'a> {
     /// The daily number of the space, if the event would exceed it.
     over_day: std::cell::Cell<Option<u32>>,
     render_positions: Option<Positions>,
+    creation: Option<(&'a compose::Child, &'a [FactoredLabel])>,
     member_asset: Option<&'a Arc<PlanAsset>>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
     capture: Option<Capture>,
@@ -1365,6 +1366,7 @@ impl Live {
             over_rate: Default::default(),
             over_day: Default::default(),
             render_positions: None,
+            creation: None,
             member_asset: None,
             windows: None,
             capture: None,
@@ -1563,6 +1565,15 @@ impl Execution<'_> {
             .read(|s| Ok(subscription::PublicationRead::load(s, publication)))
             .ok()??;
         let mut rows = vec![];
+        let creation = self
+            .creation
+            .filter(|(child, _)| child.id().as_bytes() == &instance);
+        let initial = match creation {
+            Some((child, staged)) => {
+                Some(child.initial(self.live?, actor, &mut store, staged, &mut rows)?)
+            }
+            None => None,
+        };
         // One time decides which rows have expired, at the load and after it.
         let time = reader.snapshot_time().unwrap_or_else(|| now() / 1000);
         // Headless verbs address the same storage as the mounted template.
@@ -1980,7 +1991,9 @@ impl Execution<'_> {
             let bindings = reader
                 .read(|snapshot| {
                     let id = Id::from_bytes(instance);
-                    let mut bindings = if let Some(child) = snapshot.instance(id)? {
+                    let mut bindings = if let Some(initial) = initial {
+                        initial
+                    } else if let Some(child) = snapshot.instance(id)? {
                         let bindings = snapshot.authenticated_bindings(child)?;
                         if let Some(live) = self.live {
                             live.with_space_engine(|engine| {
@@ -2050,6 +2063,10 @@ impl Execution<'_> {
                             )?
                         {
                             restricted.insert(relation, readers);
+                        }
+                        // The event supplies all rows owned by a new instance.
+                        if creation.is_some() && collection.is_none() {
+                            continue;
                         }
                         // A collection bound from another instance is
                         // loaded for every request.
@@ -2349,7 +2366,8 @@ impl Execution<'_> {
         if matches!(
             self.capture,
             Some(Capture::Provider | Capture::Member | Capture::Root)
-        ) {
+        ) || creation.is_some()
+        {
             // The actor can read this instance through another one before they
             // open it. Resolve the same policy classes on this read snapshot
             // alone. The reader gets portable labels, and no class number.

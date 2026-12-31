@@ -5060,12 +5060,13 @@ impl Execution<'_> {
             let Some((from, entry)) = pending.pop_front() else {
                 break;
             };
-            let created: Vec<_> = effects.created().map(|(id, _)| id).collect();
             let sent = deliver::Sent {
                 from,
                 entry: &entry,
                 made: &made,
-                created: &created,
+                created: &effects.children,
+                classes: &classes,
+                staged: &staged_labels.borrow(),
             };
             let called = match self.deliver(&calls, &mut participants, &sent, &mut labels, fuel)? {
                 Delivered::Ran(called) => *called,
@@ -5272,6 +5273,25 @@ impl Execution<'_> {
                 }
             }
             let wished = super::wish_columns(plan, installed.lock.as_deref());
+            let fresh = effects
+                .children
+                .iter()
+                .any(|child| child.id().as_bytes() == &instance);
+            let missing = if fresh {
+                let stored = self
+                    .reader
+                    .borrow_mut()
+                    .read(|s| Ok(s.relations()))
+                    .map_err(|_| ReasonClass::Unavailable)?;
+                plan.relations
+                    .keys()
+                    .copied()
+                    .map(relation_key)
+                    .filter(|key| !stored.contains(key))
+                    .collect::<std::collections::BTreeSet<_>>()
+            } else {
+                Default::default()
+            };
             let mut tables = BTreeMap::new();
             let refused = |relation, field, missing| {
                 let what = lent::Lack::Own(missing);
@@ -5416,6 +5436,9 @@ impl Execution<'_> {
                     }
                 };
                 let id = *k.id.as_bytes();
+                if fresh && lender.is_none() && !columns_only {
+                    effects.changed_seeds.insert((relation, id));
+                }
                 // A borrower finds shared rows by the lending instance. A
                 // configured page keys only its personal rows by author.
                 let configured = configured && lender.is_none();
@@ -5435,6 +5458,8 @@ impl Execution<'_> {
                     Some(overlay.upserts[at].1.clone())
                 } else if let Some(row) = prefix.and_then(|rows| rows.get(&(relation, id))) {
                     Some(row.clone())
+                } else if fresh && lender.is_none() {
+                    None
                 } else if let Some(rows) = &mut branch_rows {
                     rows.remove(&(relation, id))
                 } else {
@@ -5718,6 +5743,11 @@ impl Execution<'_> {
                 super::label_absent(def, &mut stored, |field| elsewhere.contains(&field.0));
                 let layout = match tables.entry(relation) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e)
+                        if missing.contains(&relation) =>
+                    {
+                        e.insert(layout::Layout::new_table(relation, plan)?)
+                    }
                     std::collections::btree_map::Entry::Vacant(e) => {
                         let plans = installed
                             .branch
@@ -5823,7 +5853,14 @@ impl Execution<'_> {
         // A rule inside a lent list is one of its owner's plan.
         let lent = participants.iter().flat_map(|p| p.lenders.values());
         let lent = lent.flatten().map(|lender| &**lender.installed.plan);
-        let plans = participants.iter().map(|p| &**p.installed.plan).chain(lent);
+        // A new instance has no markers from an earlier event.
+        let retained = participants.iter().filter(|p| {
+            !effects
+                .children
+                .iter()
+                .any(|child| child.id().as_bytes() == &p.instance)
+        });
+        let plans = retained.map(|p| &**p.installed.plan).chain(lent);
         let mut markers = std::collections::BTreeSet::new();
         for plan in plans {
             markers.extend(commonfabric_core_exec::firing::owned_markers(
@@ -5935,7 +5972,12 @@ impl Execution<'_> {
                     effects.lenders.push((id, plan));
                 }
             }
-            if let Runs::Called(plan) = part.installed {
+            if let Runs::Called(plan) = part.installed
+                && !effects
+                    .children
+                    .iter()
+                    .any(|child| child.id().as_bytes() == &part.instance)
+            {
                 effects.destinations.push((part.instance, *plan));
             }
         }
@@ -7248,7 +7290,10 @@ fn commit_batch(
         record_classes(store, &effects.staged_labels)?;
         for child in &mut effects.children {
             match child.prepare(store, actor)? {
-                Ok(rows) => overlay.upserts.extend(rows),
+                Ok(rows) => overlay.upserts.extend(
+                    rows.into_iter()
+                        .filter(|(key, row)| !effects.changed_seeds.contains(&(*key, row.id))),
+                ),
                 Err(class) => {
                     overlay.commit_decision.refuse(RefusalReason::class(class));
                     break;
@@ -7779,6 +7824,7 @@ impl super::Worker {
             over_rate: Default::default(),
             over_day: Default::default(),
             render_positions: None,
+            creation: None,
             member_asset: None,
             windows: None,
             capture: None,
