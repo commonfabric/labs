@@ -42,7 +42,10 @@ impl Atom {
     }
 
     fn prompt_caveat(&self) -> bool {
-        matches!(self, Self::Caveat { kind, .. } if PROMPT_KINDS.contains(&kind.as_str()))
+        match self {
+            Self::Caveat { kind, .. } => prompt_kind(kind),
+            _ => false,
+        }
     }
 }
 
@@ -51,8 +54,7 @@ impl Label {
     pub fn has_caveat(&self) -> bool {
         self.confidentiality
             .iter()
-            .flatten()
-            .any(|a| matches!(a, Atom::Caveat { .. }))
+            .any(|clause| clause.iter().any(|a| matches!(a, Atom::Caveat { .. })))
     }
 
     /// Whether a sink carrying only a reader bound can preserve every
@@ -100,15 +102,33 @@ impl Label {
             return can_access(principal, self);
         }
         let mut facts = principal.facts.to_vec();
-        facts.extend(
-            self.confidentiality
-                .iter()
-                .flatten()
-                .filter(|a| a.prompt_caveat())
-                .cloned(),
-        );
+        self.accept_prompt_caveats(&mut facts);
         can_access(&make_principal(principal.now, &facts), self)
     }
+
+    fn accept_prompt_caveats(&self, facts: &mut Vec<Atom>) {
+        for clause in &self.confidentiality {
+            for atom in clause {
+                if atom.prompt_caveat() {
+                    facts.push(atom.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether the principal may read the value, or may receive it in a
+    /// delivery that carries this label along.
+    pub(crate) fn admits(&self, principal: &Principal<'_>, labeled_delivery: bool) -> bool {
+        if labeled_delivery {
+            self.allows_delivery(principal)
+        } else {
+            can_access(principal, self)
+        }
+    }
+}
+
+fn prompt_kind(kind: &str) -> bool {
+    PROMPT_KINDS.contains(&kind)
 }
 
 #[cfg(test)]

@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::{
-    Atom, Clause, Confidentiality, IntegrityAtom, KernelFault, Label, Principal, can_access,
-    can_write, is_more_restrictive_cnf, join_labels,
+    Atom, Clause, Confidentiality, IntegrityAtom, KernelFault, Label, Principal, can_write,
+    is_more_restrictive_cnf, join_labels,
 };
 
 #[cfg(not(all(target_arch = "wasm32", not(feature = "serde"))))]
@@ -79,9 +79,11 @@ impl ExchangeUnit {
         }
     }
 
-    fn allows(&self, admits: &impl Fn(&Label) -> bool) -> bool {
-        admits(&self.parts.default_ceiling)
-            || (admits(&self.parts.lower_ceiling) && admits(&self.parts.release_condition))
+    fn allows(&self, principal: &Principal<'_>, labeled_delivery: bool) -> bool {
+        let parts = &self.parts;
+        parts.default_ceiling.admits(principal, labeled_delivery)
+            || (parts.lower_ceiling.admits(principal, labeled_delivery)
+                && parts.release_condition.admits(principal, labeled_delivery))
     }
 
     fn class_shape(&self) -> Self {
@@ -262,21 +264,19 @@ impl FactoredLabel {
     }
 
     pub(crate) fn allows(&self, principal: &Principal<'_>, labeled_delivery: bool) -> bool {
-        let admits = |label: &Label| {
-            if labeled_delivery {
-                label.allows_delivery(principal)
-            } else {
-                can_access(principal, label)
-            }
-        };
-        admits(&self.plain) && self.exchange_units.iter().all(|unit| unit.allows(&admits))
+        self.plain.admits(principal, labeled_delivery)
+            && self
+                .exchange_units
+                .iter()
+                .all(|unit| unit.allows(principal, labeled_delivery))
     }
 
     pub(crate) fn has_module_policy(&self) -> bool {
-        self.confidentiality()
-            .iter()
-            .flatten()
-            .any(|atom| matches!(atom, Atom::ModulePolicy(_)))
+        self.confidentiality().iter().any(|clause| {
+            clause
+                .iter()
+                .any(|atom| matches!(atom, Atom::ModulePolicy(_)))
+        })
     }
 
     pub(crate) fn exchange(
@@ -362,14 +362,13 @@ impl TryFrom<Label> for FactoredLabel {
 
 /// Expiry and caveats are separate conjuncts (§3.1.8).
 pub fn validate_clauses(clauses: &[Clause]) -> Result<(), KernelFault> {
-    for clause in clauses {
-        for atom in clause {
-            if let Atom::Caveat { kind, .. } = atom
-                && (clause.len() != 1 || !crate::caveat::canonical(kind))
-            {
-                return Err(KernelFault::InvalidCaveatClause);
-            }
-        }
+    if !clauses.iter().all(|clause| {
+        clause.iter().all(|atom| match atom {
+            Atom::Caveat { kind, .. } => clause.len() == 1 && crate::caveat::canonical(kind),
+            _ => true,
+        })
+    }) {
+        return Err(KernelFault::InvalidCaveatClause);
     }
     if clauses.iter().any(|clause| {
         clause.len() > 1 && clause.iter().any(|atom| matches!(atom, Atom::Expires(_)))
