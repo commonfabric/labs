@@ -269,6 +269,8 @@ export class ServedPage implements Disposable {
         get: (name: string) => defined.get(name),
         define: (name: string, element: unknown) => defined.set(name, element),
       },
+      // A press that waits long enough gets a sign, which asks for this.
+      matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
       requestAnimationFrame: (callback: () => void) => setTimeout(callback),
       cancelAnimationFrame: clearTimeout,
     });
