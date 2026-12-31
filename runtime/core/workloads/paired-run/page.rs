@@ -1,22 +1,24 @@
 //! A page of a server in a browser core, with the renderer that draws it.
 
+use super::review::ReviewedPress;
 use commonfabric_core_abi::{
     Core,
     session::{ClientKind, Control, CoreSupport, Open, TAB_LIST_CHANGES},
 };
-use commonfabric_core_client::random;
+use commonfabric_core_client::{Entity, at, parse_lenient, random};
 use commonfabric_core_compiler::isolated::{read_frame, write_frame};
 use commonfabric_core_exec::client::Unpredicted;
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_protocol::{
     lifecycle::{PROTOCOL, open_proof},
     protocol::*,
+    resolve::{Resolve, ResolvedMessage},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     net::SocketAddr,
     process::{Child, Command, Stdio},
@@ -107,10 +109,13 @@ impl Drop for Renderer {
 }
 
 pub struct Page {
+    addr: SocketAddr,
     socket: Socket,
     core: Core,
     renderer: Renderer,
     pub view: View,
+    /// Where the page stands. It is absent until the server has sent the page.
+    positions: Option<Positions>,
     delivered: u64,
     request: u32,
 }
@@ -188,20 +193,31 @@ async fn read(socket: &mut Socket) -> Result<Vec<u8>> {
 }
 
 /// A session of a program that has no page.
-pub struct Caller(Socket);
+pub struct Caller {
+    addr: SocketAddr,
+    socket: Socket,
+}
 
 impl Caller {
     pub async fn open(addr: SocketAddr, key: &SigningKey) -> Result<Self> {
-        open_session(addr, key, ClientKind::Row).await.map(Self)
+        let socket = open_session(addr, key, ClientKind::Row).await?;
+        Ok(Self { addr, socket })
     }
 
-    /// Calls a verb and returns the outcome.
-    pub async fn call(&mut self, event: Vec<u8>) -> Result<Outcome> {
+    /// Calls a verb and returns the outcome. `names` has the rows and instances
+    /// that the call names.
+    pub async fn call(
+        &mut self,
+        event: Vec<u8>,
+        space: &str,
+        names: &BTreeSet<[u8; 32]>,
+    ) -> Result<Outcome> {
+        look_up(&mut self.socket, self.addr, space, names).await?;
         let id = event_id(&event)?;
         let message = Message::Binary(event.into());
-        self.0.send(message).await.map_err(debug)?;
+        self.socket.send(message).await.map_err(debug)?;
         loop {
-            let message = decode(&read(&mut self.0).await?)?;
+            let message = receive(&mut self.socket).await?;
             let ServerMessage::Frame(frame) = message else {
                 return Err(format!("unexpected {message:?}"));
             };
@@ -209,6 +225,39 @@ impl Caller {
             if let Some(own) = outcomes.find(|it| it.client_event_id == id) {
                 return Ok(own.kind);
             }
+        }
+    }
+}
+
+/// Asks for rows and instances by address. An event of a session may only name
+/// what the server has sent to the session.
+async fn look_up(
+    socket: &mut Socket,
+    addr: SocketAddr,
+    space: &str,
+    names: &BTreeSet<[u8; 32]>,
+) -> Result<()> {
+    let space = parse_lenient(&format!("cf://{addr}/{space}"), None).map_err(debug)?;
+    for (request_id, id) in (1..).zip(names) {
+        let address = at(&space, Entity::Row(*id), vec![]).map_err(debug)?;
+        let address = address.to_string();
+        let request = Resolve {
+            request_id,
+            address,
+        };
+        let request = request.encode().ok_or("invalid request")?;
+        let message = Message::Binary(request.into());
+        socket.send(message).await.map_err(debug)?;
+    }
+    Ok(())
+}
+
+/// The next message that is not the answer to [`look_up`].
+async fn receive(socket: &mut Socket) -> Result<ServerMessage> {
+    loop {
+        let bytes = read(socket).await?;
+        if ResolvedMessage::decode(&bytes).is_none() {
+            return decode(&bytes);
         }
     }
 }
@@ -239,10 +288,12 @@ impl Page {
             profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
         });
         let mut page = Self {
+            addr,
             socket: open_session(addr, key, engine).await?,
             core: Core::default(),
             renderer: Renderer::new()?,
             view: View::default(),
+            positions: None,
             delivered: 0,
             request: 1,
         };
@@ -286,7 +337,7 @@ impl Page {
     }
 
     async fn message(&mut self) -> Result<ServerMessage> {
-        decode(&read(&mut self.socket).await?)
+        receive(&mut self.socket).await
     }
 
     fn paint(&mut self, op: u8, reply: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -298,6 +349,15 @@ impl Page {
 
     fn deliver(&mut self, message: &ServerMessage) -> Result<()> {
         self.delivered += 1;
+        match message {
+            ServerMessage::First(first) => self.positions = Some(first.positions),
+            ServerMessage::Frame(frame) => {
+                if let Some(delta) = frame.deltas.last() {
+                    self.positions = Some(delta.positions);
+                }
+            }
+            _ => {}
+        }
         let mut bytes = message.encode().map_err(debug)?;
         // The host marks the first page of a new connection.
         if matches!(message, ServerMessage::First(_)) {
@@ -311,27 +371,78 @@ impl Page {
     }
 
     /// Dispatches an event on an element and returns the message that the page
-    /// sends for it. `view` then has the page before the answer.
-    pub fn dispatch(
+    /// sends for it. `view` then has the page before the answer. `key` signs
+    /// the press of a reviewed control.
+    pub async fn dispatch(
         &mut self,
         index: usize,
-        event: &str,
+        events: &[&str],
         value: Option<&Value>,
         detail: Value,
+        key: &SigningKey,
     ) -> Result<Option<Vec<u8>>> {
-        let mut request = json!({"index": index, "event": event, "detail": detail});
+        let mut request = json!({"index": index, "event": events, "detail": detail});
         if let Some(value) = value {
             request["value"] = value.clone();
         }
         let request = serde_json::to_vec(&request).map_err(debug)?;
         let gesture = self.renderer.request(b'G', &request)?;
+        if gesture.is_empty() {
+            return Ok(None);
+        }
+        let positions = self.positions;
         let reply = self.core.submit(&timed(gesture));
-        self.paint(b'S', &reply)
+        let Some(event) = self.paint(b'S', &reply)? else {
+            return Ok(None);
+        };
+        let review = self.renderer.request(b'R', &[])?;
+        match serde_json::from_slice::<Option<Value>>(&review).map_err(debug)? {
+            Some(review) if self.view.wait.is_none() => {
+                let positions = positions.ok_or("no page")?;
+                self.sign(event, review, positions, key).await.map(Some)
+            }
+            _ => Ok(Some(event)),
+        }
+    }
+
+    /// Adds the evidence for the press of a reviewed control.
+    async fn sign(
+        &mut self,
+        event: Vec<u8>,
+        review: Value,
+        positions: Positions,
+        key: &SigningKey,
+    ) -> Result<Vec<u8>> {
+        let ClientMessage::Event(mut event) = ClientMessage::decode(&event).map_err(debug)? else {
+            return Err("expected an event".into());
+        };
+        let signed = review["inputs"].as_object().ok_or("no inputs")?.iter();
+        let signed = signed.map(|(name, value)| match value {
+            Value::String(text) => (name.clone(), json!(text)),
+            value => (name.clone(), json!(value.to_string())),
+        });
+        let signed = Value::Object(signed.collect());
+        let press = ReviewedPress::new(&event, review, positions);
+        self.send_bytes(press.request(&event)).await?;
+        let nonce = loop {
+            let bytes = read(&mut self.socket).await?;
+            match ReviewedPress::nonce(&bytes) {
+                Some(nonce) => break nonce,
+                None => self.deliver(&decode(&bytes)?)?,
+            }
+        };
+        event.evidence = Some(press.sign(key, nonce, signed));
+        ClientMessage::Event(event).encode().map_err(debug)
     }
 
     /// Why the browser did not compute the last press.
-    pub fn unpredicted(&self) -> Option<&Unpredicted> {
+    pub fn unpredicted(&self) -> Option<Unpredicted> {
         self.core.unpredicted()
+    }
+
+    /// Asks for the rows and instances that a call names.
+    pub async fn look_up(&mut self, space: &str, names: &BTreeSet<[u8; 32]>) -> Result<()> {
+        look_up(&mut self.socket, self.addr, space, names).await
     }
 
     /// Sends an event and delivers everything up to its answer.
@@ -355,8 +466,9 @@ impl Page {
     }
 
     /// Delivers what the server has sent so far. The answer to a request for
-    /// the window that the page has already marks the end.
-    pub async fn sync(&mut self) -> Result<()> {
+    /// the window that the page has already marks the end. Returns whether the
+    /// person can still open the page.
+    pub async fn sync(&mut self) -> Result<bool> {
         self.request += 1;
         let request = self.request;
         self.send(&ClientMessage::Window(WindowMessage {
@@ -367,12 +479,17 @@ impl Page {
         .await?;
         loop {
             let message = self.message().await?;
-            let ServerMessage::Frame(frame) = &message else {
-                return Err(format!("unexpected {message:?}"));
+            let frame = match &message {
+                ServerMessage::Frame(frame) => frame,
+                ServerMessage::Refusal(RefusalMessage {
+                    reason: Refusal::NotFound,
+                    ..
+                }) => return Ok(false),
+                other => return Err(format!("unexpected {other:?}")),
             };
             self.deliver(&message)?;
             if frame.deltas.iter().any(|d| d.request_id == Some(request)) {
-                return Ok(());
+                return Ok(true);
             }
         }
     }

@@ -7,7 +7,10 @@ use commonfabric_core_exec::{
     space_instance as space,
 };
 use commonfabric_core_ir::{
-    bundle::content_hash, identity::SpaceIdentity, pattern_test::*, plan::*,
+    bundle::content_hash,
+    identity::{Id, SpaceIdentity},
+    pattern_test::*,
+    plan::*,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
@@ -285,6 +288,9 @@ struct Runner<'a> {
     /// A control's own open or expanded state where the view binds none, as
     /// the component keeps it between presses in one actor's page.
     toggled: Map<(usize, usize, controls::Toggle), bool>,
+    /// What the first event of a step created, by the place in the code. A
+    /// server gives the same places identifiers of its own.
+    created: Map<(SiteId, u64), Id>,
 }
 
 impl Runner<'_> {

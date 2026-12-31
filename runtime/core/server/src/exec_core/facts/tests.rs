@@ -149,6 +149,22 @@ fn a_link_holds_back_what_a_control_changes_in_the_same_view() {
 }
 
 #[test]
+fn a_control_with_a_pending_group_has_a_preview() {
+    let page = page_of(
+        r#"{s.items.map((item) => <div>
+          <span data-pending-output={item.title}>{item.done ? "Done" : "Open"}</span>
+          <button data-pending-group={item.title} data-pending-text="Done" onClick={() => press({ item })}>Finish</button>
+          <input value={s.draft} onChange={draft(s)} />
+        </div>)}"#,
+    );
+    let previews: Vec<_> = page.controls.iter().map(|c| (c.preview, c.tab)).collect();
+    assert_eq!(
+        BTreeSet::from_iter(previews),
+        [(true, false), (false, true)].into()
+    );
+}
+
+#[test]
 fn a_stored_text_in_a_text_field_follows_from_the_row() {
     let page = page_of("{s.items.map((item) => <input value={item.title} />)}");
     let needs: BTreeSet<_> = page.views.values().flat_map(|view| &view.needs).collect();

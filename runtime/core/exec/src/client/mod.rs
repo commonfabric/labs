@@ -16,6 +16,7 @@ use crate::{
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
 
+mod arms;
 mod image;
 #[cfg(test)]
 mod local_model;
@@ -2602,17 +2603,14 @@ impl BrowserCore {
                 Target::Handler(id, _) => Some(*id),
                 _ => None,
             });
-            let inputs = handler.iter().flat_map(|id| {
+            let mut inputs = handler.iter().flat_map(|id| {
                 let state = &verified.handlers[id].state;
-                state.values().copied()
+                state.values()
             });
-            let absent: Vec<_> = inputs
-                .filter(|id| !world.inputs.contains_key(id))
-                .collect();
             self.unpredicted = if projected {
                 Some(Unpredicted::Part)
-            } else if !absent.is_empty() {
-                Some(Unpredicted::Inputs(absent))
+            } else if inputs.any(|input| !world.inputs.contains_key(input)) {
+                Some(Unpredicted::Inputs)
             } else if let Target::Verb(_) = target {
                 Some(Unpredicted::Verb)
             } else if remote.is_some() || binding.prediction == Prediction::ConfirmedOnly {

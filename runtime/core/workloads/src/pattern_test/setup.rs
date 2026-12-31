@@ -553,6 +553,7 @@ pub(super) fn open<'a>(
         time: START,
         staged: Map::new(),
         toggled: Map::new(),
+        created: Map::new(),
     })
 }
 

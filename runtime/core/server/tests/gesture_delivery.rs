@@ -35,6 +35,10 @@ mod part_inputs;
 mod private_conditions;
 #[path = "gesture_delivery/private_presses.rs"]
 mod private_presses;
+#[path = "gesture_delivery/revealed_parts.rs"]
+mod revealed_parts;
+#[path = "support/review.rs"]
+mod review;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
 #[path = "gesture_delivery/shown_tab_lists.rs"]

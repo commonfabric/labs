@@ -14,8 +14,14 @@ pub enum Class {
     Waited,
     /// A part of the page changed before the answer and the rest with it.
     Partly,
-    /// The page showed something that neither page before nor after it shows.
+    /// The page showed something that it shows neither before the press nor
+    /// after the answer.
     Different,
+    /// The program cannot repeat the step, or the server decided otherwise than
+    /// the test expects.
+    NotReached,
+    /// The page or its session ended, and the rest of the test did not run.
+    Lost,
 }
 
 /// What an element shows, by name. The sign that a control waits is left out.
@@ -114,7 +120,9 @@ pub fn compare(
         for name in names {
             let [x, y, z] = [a, b, c].map(|part| part.and_then(|part| part.get(name)));
             let line = || format!("{number} <{}> {name}: {x:?} {y:?} {z:?}", shown["tag"]);
-            if (a.is_none() || y != x) && (c.is_none() || y != z) {
+            // Of an element that the answer removes, nothing says what it
+            // would show.
+            if c.is_some() && y != z && (a.is_none() || y != x) {
                 wrong.push(line());
             } else if c.is_none() || y != z {
                 missing.push(line());

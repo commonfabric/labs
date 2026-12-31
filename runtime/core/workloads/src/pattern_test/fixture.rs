@@ -3,9 +3,12 @@
 
 use super::*;
 use commonfabric_core_abi::space::{CreateResult, Genesis};
+use commonfabric_core_exec::Reference;
 use commonfabric_core_identity::{SigningKey, derive_child_seed};
+use commonfabric_core_ir::identity::{Id, SiteId};
 use commonfabric_core_server::directory::{CreationPolicy, Directory, sharded_path};
 use commonfabric_core_store::events::PrincipalId;
+use std::collections::BTreeSet;
 
 /// The role of an element that states none. `interactive` says whether a chip
 /// can be pressed.
@@ -65,7 +68,12 @@ pub fn create_spaces(spaces: &Path, tests: &[(&Test, [u8; 32])]) -> Result<()> {
 
 /// A test in its own space. The steps that it has run decide what the
 /// expressions of later steps mean.
-pub struct Fixture<'a>(Runner<'a>);
+pub struct Fixture<'a> {
+    twin: Runner<'a>,
+    /// The identifier on the server of each row and instance that a step
+    /// created here.
+    created: Map<Id, Id>,
+}
 
 impl<'a> Fixture<'a> {
     /// Installs a test in its space, which no server uses yet. The result
@@ -98,44 +106,50 @@ impl<'a> Fixture<'a> {
             store_id,
             path: None,
         };
-        setup::open(plan, test, seed, origin).map(Self)
+        let twin = setup::open(plan, test, seed, origin)?;
+        let created = Map::new();
+        Ok(Self { twin, created })
     }
 
     pub fn space(&self) -> [u8; 32] {
-        self.0.space_id
+        self.twin.space_id
     }
 
     /// The key of the person in a session.
     pub fn signer(&self, session: usize) -> &SigningKey {
-        &self.0.actors[self.0.session_principals[session]].key
+        &self.twin.actors[self.twin.session_principals[session]].key
     }
 
     /// An instance and the view that shows it in a browser.
     pub fn page(&self, instance: usize) -> Option<([u8; 32], ViewId)> {
-        let view = self.0.presentation(instance)?;
-        Some((self.0.instances[instance].id, view))
+        let view = self.twin.presentation(instance)?;
+        Some((self.twin.instances[instance].id, view))
     }
 
-    /// The name of an input in the pattern of an instance.
-    pub fn input(&self, instance: usize, id: InputId) -> Option<&str> {
-        let source = self.0.instances[instance].source;
-        let names = source.names[&ScopeName::Export].iter();
-        let mut inputs = names.filter(|(name, _)| name.starts_with("input:"));
-        let (name, _) = inputs.find(|(_, found)| **found == id.0)?;
-        name.rsplit('.').next()
-    }
-
-    pub fn step(&mut self, action: &Action) -> Result<()> {
-        self.0.step(action)
+    /// Runs a step here too. `allocations` lists what the step created on the
+    /// server, as its answer does.
+    pub fn step(&mut self, action: &Action, allocations: &[u8]) -> Result<()> {
+        self.twin.created.clear();
+        let result = self.twin.step(action);
+        let (entries, _) = allocations.get(4..).unwrap_or_default().as_chunks::<72>();
+        for entry in entries {
+            let part = |at: usize| entry[at..at + 32].try_into().expect("32 bytes");
+            let ordinal = entry[32..40].try_into().expect("8 bytes");
+            let place = (SiteId(part(0)), u64::from_le_bytes(ordinal));
+            if let Some(&here) = self.twin.created.get(&place) {
+                self.created.insert(here, Id::from_bytes(part(40)));
+            }
+        }
+        result
     }
 
     pub fn value(&mut self, session: usize, value: &Expr) -> Result<Json> {
-        self.0.eval(session, value, &mut vec![])
+        self.twin.eval(session, value, &mut vec![])
     }
 
     /// Encodes the message with which a session calls a verb.
     fn verb(&self, target: &Export) -> Result<(VerbId, &ExportVerb)> {
-        let plan = self.0.instances[target.instance].plan.verified();
+        let plan = self.twin.instances[target.instance].plan.verified();
         let mut verbs = plan.executable().interface.verbs.iter();
         let (number, verb) = verbs
             .find(|(_, verb)| text(&verb.name.current) == target.name)
@@ -146,11 +160,17 @@ impl<'a> Fixture<'a> {
     /// Whether the number of a verb is also that of a handler.
     pub fn is_handler(&self, target: &Export) -> Result<bool> {
         let (number, _) = self.verb(target)?;
-        let plan = self.0.instances[target.instance].plan.verified();
+        let plan = self.twin.instances[target.instance].plan.verified();
         Ok(plan.handlers.contains_key(&HandlerId(number.0)))
     }
 
-    /// Encodes the call of a verb as the message of a session.
+    /// The DID of the space.
+    pub fn address(&self) -> String {
+        space_key(&self.twin.seed).did().to_string()
+    }
+
+    /// Encodes the call of a verb as the message of a session. Also returns
+    /// the rows and instances that the message names.
     pub fn call(
         &mut self,
         session: usize,
@@ -158,24 +178,25 @@ impl<'a> Fixture<'a> {
         event: &Expr,
         id: Vec<u8>,
         now_ms: f64,
-    ) -> Result<Vec<u8>> {
-        let instance = &self.0.instances[target.instance];
+    ) -> Result<(Vec<u8>, BTreeSet<[u8; 32]>)> {
+        let instance = &self.twin.instances[target.instance];
         let plan = instance.plan.clone();
         let (instance, plan) = (instance.id, plan.verified());
-        let mut verbs = plan.interface.verbs.iter();
-        let (number, verb) = verbs
-            .find(|(_, verb)| text(&verb.name.current) == target.name)
-            .ok_or("missing verb")?;
-        let arguments = self
-            .0
-            .event(session, target, verb.argument_row_type, event)?;
+        let (number, verb) = self.verb(target)?;
+        let row = verb.argument_row_type;
+        let mut arguments = self.twin.event(session, target, row, event)?;
+        rename(&mut arguments, &self.created);
         let Value::Record(arguments) = &*arguments.value else {
             return Err("expected an event record".into());
         };
-        commonfabric_core_abi::Core::encode_event(&client::Event {
+        let mut names = BTreeSet::from([instance]);
+        for argument in arguments.values() {
+            add_names(argument, &mut names);
+        }
+        let event = client::Event {
             subscription: 0,
             id,
-            space: self.0.space_id.to_vec(),
+            space: self.twin.space_id.to_vec(),
             instance: instance.to_vec(),
             plan: plan.hash(),
             // A call names the verb in the place of a handler.
@@ -188,7 +209,36 @@ impl<'a> Fixture<'a> {
             provenance: Default::default(),
             arguments: arguments.clone(),
             dependencies: vec![],
-        })
-        .ok_or_else(|| "event encoding failed".into())
+        };
+        let event = commonfabric_core_abi::Core::encode_event(&event);
+        Ok((event.ok_or("event encoding failed")?, names))
+    }
+}
+
+/// Puts the server's identifiers in the place of those that steps created here.
+fn rename(value: &mut Datum, created: &Map<Id, Id>) {
+    match std::rc::Rc::make_mut(&mut value.value) {
+        Value::Reference(Reference::Handle(id)) => {
+            *id = *created.get(id).unwrap_or(id);
+        }
+        Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
+            row.id = *created.get(&row.id).unwrap_or(&row.id);
+        }
+        Value::Record(fields) => fields.values_mut().for_each(|value| rename(value, created)),
+        Value::Array(items) => items.iter_mut().for_each(|value| rename(value, created)),
+        Value::Some(value) | Value::Union { payload: value, .. } => rename(value, created),
+        _ => {}
+    }
+}
+
+fn add_names(value: &Datum, names: &mut BTreeSet<[u8; 32]>) {
+    match &*value.value {
+        Value::Reference(Reference::Handle(id)) => {
+            names.insert(*id.as_bytes());
+        }
+        Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
+            names.insert(*row.id.as_bytes());
+        }
+        _ => value.children().for_each(|value| add_names(value, names)),
     }
 }

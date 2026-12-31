@@ -255,7 +255,8 @@ class TestElement extends TestNode implements DomElement {
   selectionEnd = 0;
   scrollTop = 0;
   readonly style = {
-    getPropertyValue: (name: string) => this.properties.get(name) ?? "",
+    getPropertyValue: (name: string) =>
+      this.properties.get(name) ?? this.#declared(name) ?? "",
     setProperty: (name: string, value: string) => {
       this.dom.operations.writes.push(this);
       this.properties.set(name, value);
@@ -286,6 +287,18 @@ class TestElement extends TestNode implements DomElement {
       };
       this.connectedMoveCallback = () => this.lifecycle.push("moved");
     }
+  }
+
+  /**
+   * The value that the `style` attribute gives a custom property. A browser
+   * keeps any text for one, but ignores an invalid value of another property,
+   * which this class cannot recognize.
+   */
+  #declared(name: string): string | undefined {
+    if (!name.startsWith("--")) return undefined;
+    const parts = this.attributes.get("style")?.split(";") ?? [];
+    const own = parts.findLast((part) => part.split(":")[0].trim() === name);
+    return own?.slice(own.indexOf(":") + 1).trim();
   }
 
   get value(): string {

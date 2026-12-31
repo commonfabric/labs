@@ -134,6 +134,17 @@ pub struct Control {
     pub held_by: BTreeSet<Need>,
     /// Whether the handler changes only this tab.
     pub tab: bool,
+    /// Whether the author wrote what the page shows until the answer, in a
+    /// `data-pending-group`.
+    pub preview: bool,
+}
+
+impl Control {
+    /// Whether the browser could show the whole result if it could also compute
+    /// the views that have one of `computed` as their only needs.
+    pub fn follows_with(&self, computed: &[Need]) -> bool {
+        self.held_by.iter().all(|need| computed.contains(need))
+    }
 }
 
 /// What the plan says about its page.
@@ -195,13 +206,23 @@ pub fn page(
             match node {
                 TemplateNode::Fragment { children } => nodes.extend(children),
                 TemplateNode::Element {
-                    children, events, ..
+                    children,
+                    events,
+                    attributes,
+                    ..
                 }
                 | TemplateNode::Component {
-                    children, events, ..
+                    children,
+                    events,
+                    properties: attributes,
+                    ..
                 } => {
                     nodes.extend(children);
-                    controls.extend(events.iter().map(|event| facts.control(event, &views)));
+                    let preview = attributes.contains_key(&Text::from("data-pending-group"));
+                    controls.extend(events.iter().map(|event| Control {
+                        preview,
+                        ..facts.control(event, &views)
+                    }));
                 }
                 TemplateNode::Guest { events, .. } => {
                     controls.extend(events.iter().map(|event| facts.control(event, &views)));
@@ -435,6 +456,7 @@ impl Facts<'_> {
                 local: Shown::Unknown,
                 held_by: BTreeSet::new(),
                 tab: false,
+                preview: false,
             };
         };
         let handler = &self.plan.handlers[id];
@@ -460,6 +482,7 @@ impl Facts<'_> {
             held_by,
             tab: relations.peek().is_some()
                 && relations.all(|id| self.plan.relations[&id].scope == Scope::PerSession),
+            preview: false,
         }
     }
 

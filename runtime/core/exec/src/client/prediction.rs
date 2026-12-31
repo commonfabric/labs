@@ -22,12 +22,12 @@ pub enum Target {
 
 /// Why the browser did not compute the last press of a page.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unpredicted {
     /// The server draws the part of the page that has the control.
     Part,
-    /// The page did not get the columns of these inputs of the handler.
-    Inputs(Vec<InputId>),
+    /// The page did not get the rows behind all inputs of the handler.
+    Inputs,
     /// The press calls a verb of an instance.
     Verb,
     /// The handler does something that only the server does.

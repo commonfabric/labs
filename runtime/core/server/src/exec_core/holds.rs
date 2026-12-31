@@ -87,6 +87,7 @@ impl Holds {
         self.views.is_empty()
     }
 
+    #[cfg(feature = "measure")]
     pub fn contains(&self, view: ViewId) -> bool {
         self.views.contains_key(&view)
     }

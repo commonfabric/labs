@@ -52,8 +52,8 @@ impl Core {
     /// Why this core did not compute the last press.
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
-    pub fn unpredicted(&self) -> Option<&commonfabric_core_exec::client::Unpredicted> {
-        self.browser.unpredicted.as_ref()
+    pub fn unpredicted(&self) -> Option<commonfabric_core_exec::client::Unpredicted> {
+        self.browser.unpredicted
     }
 
     /// Applies a server message using the row-client CRAB envelope.

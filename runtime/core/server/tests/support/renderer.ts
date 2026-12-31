@@ -125,7 +125,11 @@ function paint(batch: SubmitResult) {
   write(batch.event ? encodeMessage(batch.event) : new Uint8Array());
 }
 
-/** Only a mounted listener can produce the instance, binding index and handles. */
+/**
+ * Only a mounted listener can produce the instance, binding index and handles.
+ * Of several events, the first that gives a gesture counts. The answer is empty
+ * if none does.
+ */
 function dispatch(bytes: Uint8Array) {
   const { index, event, detail, value } = JSON.parse(
     new TextDecoder().decode(bytes),
@@ -134,9 +138,13 @@ function dispatch(bytes: Uint8Array) {
   if (typeof value === "boolean") target.checked = value;
   else if (value !== undefined) target.value = value;
   review = undefined;
-  target.dispatch(new CustomEvent(event, { detail, cancelable: true }));
-  if (events.length !== 1) throw new Error("Expected one bound gesture");
-  write(browserCoreCodec.encodeGesture(events.pop()!));
+  for (const name of [event].flat()) {
+    if (events.length > 0) break;
+    target.dispatch(new CustomEvent(name, { detail, cancelable: true }));
+  }
+  if (events.length > 1) throw new Error("Expected one bound gesture");
+  const gesture = events.pop();
+  write(gesture ? browserCoreCodec.encodeGesture(gesture) : new Uint8Array());
 }
 
 const op = new Uint8Array(1);
