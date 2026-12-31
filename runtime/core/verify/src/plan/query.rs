@@ -544,7 +544,12 @@ impl QueryCheck<'_, '_> {
     /// be left out. Only a scan leaves rows out. Every other read refuses the
     /// query.
     fn only_asks(&self, relation: RelationId) -> Check<bool> {
-        if self.schema.plan.reply(RuleId(relation.0)).is_none() {
+        if self
+            .schema
+            .plan
+            .response_field(RuleId(relation.0))
+            .is_none()
+        {
             return Ok(false);
         }
         self.schema.charge_scan(self.query.nodes.len())?;

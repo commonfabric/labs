@@ -356,7 +356,9 @@ Checks run in four places:
 - **LABEL-112.** An event from a session that acts for a principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) adds no
   `AuthoredBy` for that principal, to a field or to a file it uploads. It
-  does attest that a row represents the principal. What the delegate writes
+  can attest that a row represents the principal. A session adds no claim
+  about the acting principal to a value that carries another person's
+  authorship unchanged (LABEL-116). What the delegate writes
   to a field that declares authorship carries
   `AuthoredFor { principal, delegate }` (§4.9.6), minted by the server from
   the authenticated delegation. The atom states that the
@@ -506,7 +508,11 @@ the meaning. In summary:
   field takes that field's evidence at each read. The class supplied with a
   link or a literal contributes only confidentiality. The server records who
   submitted a literal from the authenticated session (§4.9.6, LABEL-112),
-  including when a delegate adds limits on its readers. What led to the choice
+  including when a delegate adds limits on its readers. A minimum, maximum,
+  distinct value or group key keeps only the evidence common to all sources
+  of that equal value. A change of stored encoding, such as replacing negative
+  zero with positive zero, computes a new value. A record rebuilt from its
+  fields is new, and each field keeps its own evidence. What led to the choice
   adds its confidentiality and takes no integrity away (§8.9.2): the
   condition, the position, and the branch label. A text that Ada wrote is
   therefore Ada's wherever a pattern shows it, stores it from a firing

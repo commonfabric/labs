@@ -324,25 +324,38 @@ fn each_edit_names_its_writer_unless_the_task_restricts_who_can_edit() {
         let mut plan = attested_plan();
         let policy = plan.policies.get_mut(&POLICY).unwrap();
         policy.authorized_writers = None;
+        if restricted {
+            let ceiling = PolicyId(1);
+            let mut writers = policy.clone();
+            writers.authorship = None;
+            writers.authorized_writers = Some(Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [PolicyAtom {
+                        kind: atom_kind::OWNER_PRINCIPAL,
+                        parameters: vec![AtomParameter::Principal {
+                            value: "Ada".into(),
+                        }],
+                        guards: Default::default(),
+                        evidence: Default::default(),
+                    }]
+                    .into(),
+                }]
+                .into(),
+            });
+            plan.policies.insert(ceiling, writers);
+            let fields = &mut plan.relations.get_mut(&RECORDS).unwrap().fields;
+            fields.get_mut(&KEY).unwrap().write_ceiling = Some(ceiling);
+        }
         let verified = verify_plan(&plan).unwrap();
         let identity = SpaceIdentity::new(&[1; 32]);
         let mut labels = LabelDictionary::new();
         let policy = BrowserPolicy {
-            bindings: [(POLICY, 0)].into(),
+            bindings: plan.policies.keys().map(|id| (*id, 0)).collect(),
             ..Default::default()
         };
         let mut world = materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
         let mut target: Option<RowKey> = None;
-        let mut authority = BTreeMap::new();
-        if restricted {
-            let ada = labels
-                .intern(Label {
-                    confidentiality: vec![vec![Atom::User("Ada".into())]],
-                    ..Default::default()
-                })
-                .unwrap();
-            authority.insert(RECORDS, ada);
-        }
+        let authority = BTreeMap::new();
         for (handler, actor, task) in [
             (POST, "Ada", "Buy mil"),
             (EDIT, "Ada", "Buy milk"),
@@ -359,7 +372,8 @@ fn each_edit_names_its_writer_unless_the_task_restricts_who_can_edit() {
                     labels.public(),
                 ));
             }
-            let viewer = session(&labels, actor, 0);
+            let mut viewer = session(&labels, actor, 0);
+            viewer.bind_owner("Ada".into());
             let bindings = Default::default();
             let mut evaluator =
                 Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
@@ -563,7 +577,12 @@ fn a_delegates_event_never_adds_its_principals_authorship() {
         };
         assert_eq!(store(None, &[]), [vec![], vec![]]);
         // A delegate that sends the person's own words is still the writer.
-        for authors in [vec![], vec![author("requester")], vec![author("other")]] {
+        let original = author("other");
+        assert_eq!(
+            store(Some("agent"), std::slice::from_ref(&original)),
+            [vec![original.clone()], vec![original]]
+        );
+        for authors in [vec![], vec![author("requester")]] {
             assert_eq!(
                 store(Some("agent"), &authors),
                 [
@@ -572,6 +591,21 @@ fn a_delegates_event_never_adds_its_principals_authorship() {
                 ]
             );
         }
+    }
+}
+
+#[test]
+fn a_copy_of_another_persons_text_never_names_the_person_who_copied_it() {
+    for claim in [author("ada"), written_for("ada")] {
+        let text = std::slice::from_ref(&claim);
+        assert_eq!(
+            create_and_edit(&attested_plan(), EventOrigin::Session, text).unwrap(),
+            [text.to_vec(), text.to_vec()]
+        );
+        assert_eq!(
+            create_and_edit(&authored_plan(&[POST, EDIT]), EventOrigin::Session, text),
+            Err(Refusal::Refused)
+        );
     }
 }
 
@@ -3423,4 +3457,243 @@ fn a_pattern_reference_keeps_the_authors_of_its_bindings_through_a_list_and_reco
     // The other reference binds the same text without an author.
     assert_eq!(*fields[&0].value, Value::Bool(false));
     assert_eq!(*fields[&1].value, Value::Bool(false));
+}
+
+fn choices(
+    plan: &mut ExecutablePlan,
+    element: TypeId,
+    ty: TypeId,
+    operator: Operator,
+) -> (InputId, QueryId) {
+    let array = plan_type(plan, TypeDef::Array { element });
+    let input = InputId(0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: array,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let query = QueryId(1);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: element,
+                    operator: Operator::Input {
+                        input,
+                        arguments: Default::default(),
+                    },
+                },
+                QueryNode {
+                    row_type: ty,
+                    operator,
+                },
+            ],
+            output: edge(1, ty),
+            inputs: [ViewInput::Binding { input }].into(),
+            identity: ElementIdentity::Untraced,
+            ..point_query()
+        },
+    );
+    (input, query)
+}
+
+#[test]
+fn a_query_keeps_the_common_author_of_the_text_it_chooses() {
+    use commonfabric_core_exec::{eval::OutputRow, runtime::QueryOrder};
+
+    let mut plan = fixture();
+    let text = plan_type(&mut plan, TypeDef::String);
+    let group = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [(KEY, field(text)), (COUNT, field(text))].into(),
+        },
+    );
+    let key_fn = PureBody::new(vec![text]).finish(&mut plan, text, ValueId(0));
+    let all = plan_constant(
+        &mut plan,
+        text,
+        Literal::String {
+            value: "all".into(),
+        },
+    );
+    let mut constant = PureBody::new(vec![text]);
+    let literal = constant.constant(text, all);
+    let single = constant.finish(&mut plan, text, literal);
+    let site = SiteId([35; 32]);
+    let from = edge(0, text);
+    let reduce = |key, kind| Operator::Group {
+        from: from.clone(),
+        key,
+        site,
+        aggregates: [(
+            COUNT,
+            Aggregate {
+                kind,
+                value: Some(key_fn),
+                predicate: None,
+                empty: None,
+            },
+        )]
+        .into(),
+    };
+    for (name, ty, operator) in [
+        ("key", group, reduce(key_fn, AggregateKind::Min)),
+        ("min", group, reduce(single, AggregateKind::Min)),
+        ("max", group, reduce(single, AggregateKind::Max)),
+        (
+            "distinct",
+            text,
+            Operator::Distinct {
+                from: from.clone(),
+                key: key_fn,
+                site,
+            },
+        ),
+        (
+            "first",
+            text,
+            Operator::FirstRows {
+                from: from.clone(),
+                key: key_fn,
+                compare: None,
+                site,
+            },
+        ),
+    ] {
+        let (input, query) = choices(&mut plan, text, ty, operator);
+        let verified = verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let identity = SpaceIdentity::new(&[5; 32]);
+        let world = world(&labels);
+        let authority = Default::default();
+        let reader = session(&labels, "bea", 0);
+        let other = session(&labels, "ada", 0);
+        for (writers, private, expected) in [
+            (["ada", "ada"], false, vec![author("ada")]),
+            (["ada", "bea"], false, vec![]),
+            (["bea", "ada"], false, vec![]),
+            (["ada", "bea"], true, vec![author("ada")]),
+        ] {
+            let rows = writers.into_iter().enumerate().map(|(i, writer)| {
+                let label = labels
+                    .intern(Label {
+                        confidentiality: if private && i == 1 {
+                            vec![vec![Atom::User("bea".into())]]
+                        } else {
+                            vec![]
+                        },
+                        integrity: vec![author(writer)],
+                    })
+                    .unwrap();
+                OutputRow {
+                    id: key(&identity, i as u64).id,
+                    order: std::rc::Rc::new(QueryOrder::Ordinal(i as u64)),
+                    record: Datum::new(
+                        Value::Text(
+                            if private && i == 1 {
+                                if name == "max" { "earlier" } else { "other" }
+                            } else {
+                                "note"
+                            }
+                            .into(),
+                        ),
+                        label,
+                    ),
+                }
+            });
+            let bindings = [(input, rows.collect())].into();
+            let mut read =
+                |viewer| {
+                    Evaluator::new(&verified, &world, viewer, &identity, &bindings, &authority)
+                        .query(query, &[], &mut labels, 65_536, &mut Default::default())
+                };
+            if private {
+                assert!(matches!(read(&other), Err(Refusal::Refused)), "{name}");
+            }
+            let result = read(&reader).unwrap();
+            assert_eq!(
+                result.rows.len(),
+                if private && !matches!(name, "min" | "max") {
+                    2
+                } else {
+                    1
+                }
+            );
+            let row = &result.rows[0];
+            let check = |value: &Datum| {
+                assert_eq!(*value.value, Value::Text("note".into()));
+                let label = labels.resolve(&value.label).unwrap();
+                assert_eq!(label.integrity(), expected, "{name} {writers:?}");
+                assert_eq!(
+                    label.confidentiality().len(),
+                    usize::from(private),
+                    "{name}"
+                );
+            };
+            if ty == group {
+                if name == "key" {
+                    check(row.field(KEY).unwrap());
+                }
+                check(row.field(COUNT).unwrap());
+            } else {
+                check(&row.record);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_distinct_zero_keeps_its_author_only_if_its_encoding_is_unchanged() {
+    use commonfabric_core_exec::{eval::OutputRow, runtime::QueryOrder};
+
+    let mut plan = fixture();
+    let number = plan_type(&mut plan, TypeDef::Number);
+    let by = PureBody::new(vec![number]).finish(&mut plan, number, ValueId(0));
+    let (input, query) = choices(
+        &mut plan,
+        number,
+        number,
+        Operator::Distinct {
+            from: edge(0, number),
+            key: by,
+            site: SiteId([35; 32]),
+        },
+    );
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let reader = session(&labels, "bea", 0);
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let world = world(&labels);
+    let authority = Default::default();
+    let ada = labels
+        .intern(Label {
+            integrity: vec![author("ada")],
+            ..Default::default()
+        })
+        .unwrap();
+    for zero in [0.0, -0.0] {
+        let row = OutputRow {
+            id: key(&identity, 0).id,
+            order: std::rc::Rc::new(QueryOrder::Ordinal(0)),
+            record: Datum::new(Value::Number(Number::new(zero)), ada.clone()),
+        };
+        let bindings = [(input, vec![row])].into();
+        let evaluator =
+            Evaluator::new(&verified, &world, &reader, &identity, &bindings, &authority);
+        let output = evaluator
+            .query(query, &[], &mut labels, 65_536, &mut Default::default())
+            .unwrap();
+        let record = &output.rows[0].record;
+        assert_eq!(*record.value, Value::Number(Number::new(0.0)));
+        assert_eq!(record.label == ada, zero.is_sign_positive());
+    }
 }

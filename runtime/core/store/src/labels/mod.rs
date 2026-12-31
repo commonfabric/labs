@@ -681,12 +681,12 @@ impl LabelStore {
         Ok(self.dictionary.join_ids(left, right)?)
     }
 
-    /// Passes on an unchanged field with the limits of what selected it.
-    pub fn passed_on(&mut self, field: &TimedLabel, selection: &TimedLabel) -> Result<TimedLabel> {
-        let by = self.dictionary.observed(selection)?;
+    /// The label of a stored value reached through a link or row.
+    pub fn passed_on(&mut self, value: &TimedLabel, through: &TimedLabel) -> Result<TimedLabel> {
+        let by = self.dictionary.observed(through)?;
         Ok(self
             .dictionary
-            .passed_on(&[field], commonfabric_core_kernel::LedBy::Data(&by))?)
+            .passed_on(&[value], commonfabric_core_kernel::LedBy::Data(&by))?)
     }
 
     /// Checks writer-fit with the store's kernel dictionary and memo position.

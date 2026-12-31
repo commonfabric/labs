@@ -28,6 +28,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+#[derive(Default)]
 pub(in crate::directory) struct Ui {
     pub(super) inputs: Option<Vec<[u32; 3]>>,
     pub(super) edits: std::cell::RefCell<Controls>,
@@ -42,22 +43,27 @@ impl Ui {
         hash: PlanHash,
         instance: [u8; 32],
     ) -> Option<Self> {
-        let lineage = plan.header.lineage;
-        let configured = install::is_configured(store, lineage, instance).ok()?;
-        let inputs = if configured {
-            Some(if plan.inputs.is_empty() {
-                Vec::new()
-            } else {
-                install::local_bindings(store, plan, hash).ok()?.inputs
-            })
-        } else {
-            None
+        Some(
+            Self::installed(store, plan, hash, instance)
+                .ok()?
+                .unwrap_or_default(),
+        )
+    }
+
+    /// A row subscription only needs controls when the lineage has an installation.
+    pub(super) fn installed(
+        store: &Store,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+        instance: [u8; 32],
+    ) -> HostResult<Option<Self>> {
+        let Some(descriptor) = store.installation(plan.header.lineage)? else {
+            return Ok(None);
         };
-        Some(Self {
-            inputs,
-            edits: Default::default(),
-            returned: Default::default(),
-        })
+        Ok(Some(Self {
+            inputs: install::ui_inputs(store, &descriptor, plan, hash, instance)?,
+            ..Default::default()
+        }))
     }
 
     pub(super) fn supplied(&self, store: &Store, actor: PrincipalId) -> Option<u32> {
@@ -3251,13 +3257,15 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         }
     }
 
+    /// Recording an edit's author preserves the direct input mark. The mark
+    /// alone cannot meet a separate integrity requirement.
     #[test]
-    fn t_label_42_control_input_does_not_authorize_an_authorship_write() {
+    fn t_label_42_typed_text_keeps_its_mark_on_an_authored_field_but_needs_required_evidence() {
         check_link_copy(
             "s.authField=e.value;",
             "<a href={s.authField}>Auth</a>",
             LinkSource::TYPED,
-            LinkOutcome::NoWriter,
+            LinkOutcome::Direct,
         );
         check_link_copy(
             "s.required=e.value;",
@@ -3271,7 +3279,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
     enum LinkOutcome {
         Direct,
         Withheld,
-        NoWriter,
         MissingIntegrity,
     }
 
@@ -3441,17 +3448,13 @@ type State = {{"#,
             let released = match outcome {
                 LinkOutcome::Direct => channel == "person",
                 LinkOutcome::Withheld => false,
-                LinkOutcome::NoWriter | LinkOutcome::MissingIntegrity => {
+                LinkOutcome::MissingIntegrity => {
                     use commonfabric_core_exec::runtime::RunFault;
                     let run = eval
                         .trace_handler(handler, args.clone(), 1, &mut labels, 1_000_000)
                         .unwrap();
                     let fault = run.result.unwrap_err().fault;
-                    if matches!(outcome, LinkOutcome::NoWriter) {
-                        assert_eq!(fault, RunFault::PolicyUnavailable);
-                    } else {
-                        assert!(matches!(fault, RunFault::WriteRefused(_)), "{fault:?}");
-                    }
+                    assert!(matches!(fault, RunFault::WriteRefused(_)), "{fault:?}");
                     assert_eq!(
                         eval.handler(handler, args, 1, &mut labels, 1_000_000),
                         Err(commonfabric_core_exec::Refusal::Refused)

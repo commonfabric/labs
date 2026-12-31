@@ -886,10 +886,7 @@ impl Machine<'_, '_, '_> {
                         self.check_integrity(output.ty.requires_integrity, &value.label)?;
                     }
                     if kind == LibraryOpId::MEMBER_VALUE || kind == LibraryOpId::MEMBER_VIEW {
-                        // Selection contributes confidentiality. The direct export
-                        // retains only the evidence on that exact stored value.
-                        let observed = self.operation_label()?;
-                        value.label = self.overwrite_label(&observed, &value.label)?;
+                        value.label = self.passed(&value.label)?;
                         return Ok(Some(Slot::immutable(value)));
                     }
                     // RULING-PENDING(LABEL-95) Keep the projected source's label on ranges.
@@ -1475,8 +1472,7 @@ impl Machine<'_, '_, '_> {
                         Value::Some(inner) => inner.clone(),
                         _ => event,
                     };
-                    let used = self.operation_label()?;
-                    event.label = Self::join(self.labels, &event.label, &used)?;
+                    event.label = self.passed(&event.label)?;
                     pending
                         .events
                         .borrow_mut()
@@ -1490,54 +1486,7 @@ impl Machine<'_, '_, '_> {
                 arguments,
                 owner,
             } => self.request(frame, *rule, arguments, *owner, calls)?,
-            Embedding { sink, text } => {
-                let mut input = self.arg(frame, *text)?;
-                let binding = self
-                    .environment
-                    .world
-                    .embedding(sink)
-                    .filter(|binding| binding.dimension > 0)
-                    .ok_or_else(Failure::policy_unavailable)?;
-                input.label = self.operation_label()?;
-                let asking = self.environment.session.clearance();
-                let sent = self
-                    .labels
-                    .may_send(asking, &input.label, binding.recipient)?;
-                let response = if sent == Access::Allowed {
-                    let mut response = self.read(|| Read::Embedding {
-                        sink: sink.clone(),
-                        model: binding.model,
-                        dimension: binding.dimension,
-                        text: input,
-                    })?;
-                    self.use_read_label(&binding.response)?;
-                    response.label = self.operation_label()?;
-                    response
-                } else {
-                    // SEARCH-32 exposes a labeled error without contacting the sink.
-                    self.branch_on()?;
-                    Datum::new(
-                        Value::Text(Text::from("The service may not receive this text")),
-                        input.label,
-                    )
-                };
-                let label = response.label.clone();
-                let mut fields = PlanTable::new();
-                let pending = match &*response.value {
-                    Value::Undefined => true,
-                    Value::Text(_) => {
-                        fields.insert(0, response);
-                        false
-                    }
-                    Value::Vector { origin, components } if binding.accepts(origin, components) => {
-                        fields.insert(2, response);
-                        false
-                    }
-                    _ => return Err(Failure::invalid_value()),
-                };
-                fields.insert(1, Datum::new(Value::Bool(pending), label));
-                Value::Record(fields)
-            }
+            Embedding { sink, text } => self.embedding(frame, sink, *text, None)?,
             Copy { value } => {
                 let datum = self.branch_arg(frame, *value)?.into_owned();
                 if let Value::Object(fields) = &*datum.value {
@@ -1593,6 +1542,121 @@ impl Machine<'_, '_, '_> {
         Ok(Some(Slot::immutable(self.read(request)?)))
     }
 
+    fn embedding(
+        &mut self,
+        frame: &Frame<'_>,
+        sink: &str,
+        text: ValueId,
+        site: Option<RuleId>,
+    ) -> Step<Value> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = site;
+        let mut input = self.arg(frame, text)?;
+        let binding = self
+            .environment
+            .world
+            .embedding(sink)
+            .filter(|binding| binding.dimension > 0);
+        input.label = self.operation_label()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rule) = site {
+            if self.environment.world.requests.is_none() {
+                return Err(Failure::policy_unavailable());
+            }
+            // The request host checks each possible sender with their own facts.
+            self.branch_on()?;
+            return self.embedding_response(rule, input, binding);
+        }
+        let binding = binding.ok_or_else(Failure::policy_unavailable)?;
+        let asking = self.environment.session.clearance();
+        let sent = self
+            .labels
+            .may_send(asking, &input.label, binding.recipient)?;
+        let response = if sent == Access::Allowed {
+            let read = Read::Embedding {
+                sink: sink.to_owned(),
+                model: binding.model,
+                dimension: binding.dimension,
+                text: input,
+            };
+            let mut response = self.read(|| read)?;
+            self.use_read_label(&binding.response)?;
+            response.label = self.operation_label()?;
+            response
+        } else {
+            // SEARCH-32 exposes a labeled error without contacting the sink.
+            self.branch_on()?;
+            Datum::new(
+                Value::Text(Text::from("The service may not receive this text")),
+                input.label,
+            )
+        };
+        let label = response.label.clone();
+        let mut fields = PlanTable::new();
+        let pending = match &*response.value {
+            Value::Undefined => true,
+            Value::Text(_) => {
+                fields.insert(0, response);
+                false
+            }
+            Value::Vector { origin, components } if binding.accepts(origin, components) => {
+                fields.insert(2, response);
+                false
+            }
+            _ => return Err(Failure::invalid_value()),
+        };
+        fields.insert(1, Datum::new(Value::Bool(pending), label));
+        Ok(Value::Record(fields))
+    }
+
+    /// Joins the response to a labeled text through the same demand rows as a
+    /// typed request. The service supplies only the vector's components.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn embedding_response(
+        &mut self,
+        rule: RuleId,
+        input: Datum,
+        binding: Option<&crate::runtime::EmbeddingBinding>,
+    ) -> Step<Value> {
+        use crate::requests::Reply;
+        let Value::Text(text) = &*input.value else {
+            return Err(Failure::invalid_value());
+        };
+        let mut label = input.label;
+        let reply = if let Some(binding) = binding {
+            // The answer policy governs even the pending bit. The request
+            // itself still carries the label of the text sent to the service.
+            self.use_read_label(&binding.response)?;
+            let request = crate::outbox::native::Request::embedding(
+                text,
+                label.clone(),
+                binding.model,
+                binding.dimension,
+            );
+            let response =
+                self.stored_response(rule, request, &mut label, vec![], None, Some(text.clone()))?;
+            label = self.operation_label()?;
+            response
+        } else {
+            Reply::Settled(Err("MissingService".into()))
+        };
+        let mut fields = PlanTable::new();
+        fields.insert(
+            1,
+            Datum::new(Value::Bool(matches!(reply, Reply::Pending)), label.clone()),
+        );
+        match reply {
+            Reply::Settled(Ok(value)) => {
+                fields.insert(2, Datum::new(value, label));
+            }
+            Reply::Settled(Err(message)) => {
+                fields.insert(0, Datum::new(Value::Text(message.as_str().into()), label));
+            }
+            Reply::Pending | Reply::Idle => {}
+        }
+        Ok(Value::Record(fields))
+    }
+
     #[cfg(target_arch = "wasm32")]
     fn request(
         &mut self,
@@ -1617,16 +1681,12 @@ impl Machine<'_, '_, '_> {
         calls: usize,
     ) -> Step<Value> {
         use crate::{
-            outbox::{
-                derived::request_fuel,
-                native::{self, Request},
-            },
-            requests::{Asked, Reply},
+            outbox::native::{self, Request},
+            requests::Reply,
         };
-        use commonfabric_core_ir::identity::Id;
-        let Some(host) = &self.environment.world.requests else {
-            return Err(Failure::policy_unavailable());
-        };
+        if let Some(sink) = self.plan.embedding_sink(rule) {
+            return self.embedding(frame, sink, arguments[0], Some(rule));
+        }
         let output = self.plan.reply(rule).ok_or_else(Failure::invalid_plan)?;
         let owner = match owner {
             Some(slot) => {
@@ -1673,81 +1733,7 @@ impl Machine<'_, '_, '_> {
             Request::encode(payload, self.labels, Some((self.plan, rule)))
         {
             request.label = label.clone();
-            self.charge((request.bytes.len() + request.key.len()) as u64)?;
-            match host.key(rule, &request, self.labels) {
-                Err(error) => Reply::Settled(Err(error.into())),
-                Ok(key) => {
-                    let asked = Asked {
-                        rule,
-                        fuel: request_fuel(&request.bytes),
-                        response: Id::from_bytes(key.row_id(self.environment.identity)),
-                        key,
-                        rows: selected,
-                        owner,
-                        label: label.clone(),
-                    };
-                    let stored = crate::RowKey {
-                        relation: RelationId(rule.0),
-                        id: asked.response,
-                    };
-                    if self.trace_reads {
-                        self.overlay.reads.rows.insert(stored.clone());
-                    }
-                    if let Some(issues) = &self.environment.world.issues {
-                        issues.responses.borrow_mut().insert(stored.id);
-                    }
-                    let rows = &self.environment.world.rows;
-                    let current = rows.get(&stored);
-                    let answer = current.or_else(|| {
-                        let sink = host.previous_sink(rule)?;
-                        let previous = key.with_sink(sink, &request.key, &request.bytes);
-                        let stored = crate::RowKey {
-                            relation: RelationId(rule.0),
-                            id: Id::from_bytes(previous.row_id(self.environment.identity)),
-                        };
-                        if self.trace_reads {
-                            self.overlay.reads.rows.insert(stored.clone());
-                        }
-                        if let Some(issues) = &self.environment.world.issues {
-                            issues.responses.borrow_mut().insert(stored.id);
-                        }
-                        rows.get(&stored)
-                    });
-                    let reply = if let Some(row) = answer {
-                        self.operand(&row.existence)?;
-                        for field in row.fields.values() {
-                            self.operand(&field.label)?;
-                        }
-                        label = self.operation_label()?;
-                        if !self
-                            .labels
-                            .can_access_id(self.environment.session.clearance(), &label)?
-                        {
-                            return Err(Failure::read_refused());
-                        }
-                        let reply = request
-                            .reply(row, &label)
-                            .ok_or_else(Failure::invalid_value)?;
-                        Some(reply)
-                    } else {
-                        None
-                    };
-                    // Only settled answers survive a change of destination.
-                    if let Some(reply) = reply
-                        && (current.is_some() || !matches!(reply, Reply::Pending))
-                    {
-                        if !matches!(reply, Reply::Settled(Ok(_))) {
-                            host.unsettled(asked, matches!(reply, Reply::Pending));
-                        }
-                        reply
-                    } else {
-                        match host.absent(asked, self.environment.world, self.labels) {
-                            Ok(()) => Reply::Pending,
-                            Err(error) => Reply::Settled(Err(error.into_owned())),
-                        }
-                    }
-                }
-            }
+            self.stored_response(rule, request, &mut label, selected, owner, None)?
         } else {
             Reply::Settled(Err("Destination".into()))
         };
@@ -1772,6 +1758,104 @@ impl Machine<'_, '_, '_> {
         {
             None
         }
+    }
+
+    /// Reads only the response of this site, request, label class and freshness
+    /// interval. A missing response records demand with the host.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stored_response(
+        &mut self,
+        rule: RuleId,
+        request: crate::outbox::native::Request,
+        label: &mut commonfabric_core_kernel::TimedLabel,
+        selected: Vec<crate::RowKey>,
+        owner: Option<commonfabric_core_ir::identity::Id>,
+        embedding: Option<Text>,
+    ) -> Step<crate::requests::Reply> {
+        use crate::{
+            outbox::derived::request_fuel,
+            requests::{Asked, Reply},
+        };
+        use commonfabric_core_ir::identity::Id;
+        let Some(host) = &self.environment.world.requests else {
+            return Err(Failure::policy_unavailable());
+        };
+        self.charge((request.bytes.len() + request.key.len()) as u64)?;
+        Ok(match host.key(rule, &request, self.labels) {
+            Err(error) => Reply::Settled(Err(error.into())),
+            Ok(key) => {
+                let asked = Asked {
+                    rule,
+                    fuel: request_fuel(&request.bytes),
+                    response: Id::from_bytes(key.row_id(self.environment.identity)),
+                    key,
+                    rows: selected,
+                    owner,
+                    label: label.clone(),
+                    embedding,
+                };
+                let stored = crate::RowKey {
+                    relation: RelationId(rule.0),
+                    id: asked.response,
+                };
+                if self.trace_reads {
+                    self.overlay.reads.rows.insert(stored.clone());
+                }
+                if let Some(issues) = &self.environment.world.issues {
+                    issues.responses.borrow_mut().insert(stored.id);
+                }
+                let rows = &self.environment.world.rows;
+                let current = rows.get(&stored);
+                let answer = current.or_else(|| {
+                    let sink = host.previous_sink(rule)?;
+                    let previous = key.with_sink(sink, &request.key, &request.bytes);
+                    let stored = crate::RowKey {
+                        relation: RelationId(rule.0),
+                        id: Id::from_bytes(previous.row_id(self.environment.identity)),
+                    };
+                    if self.trace_reads {
+                        self.overlay.reads.rows.insert(stored.clone());
+                    }
+                    if let Some(issues) = &self.environment.world.issues {
+                        issues.responses.borrow_mut().insert(stored.id);
+                    }
+                    rows.get(&stored)
+                });
+                let reply = if let Some(row) = answer {
+                    self.operand(&row.existence)?;
+                    for field in row.fields.values() {
+                        self.operand(&field.label)?;
+                    }
+                    *label = self.operation_label()?;
+                    if !self
+                        .labels
+                        .can_access_id(self.environment.session.clearance(), label)?
+                    {
+                        return Err(Failure::read_refused());
+                    }
+                    let reply = request
+                        .reply(row, label)
+                        .ok_or_else(Failure::invalid_value)?;
+                    Some(reply)
+                } else {
+                    None
+                };
+                // Only settled answers survive a change of destination.
+                if let Some(reply) = reply
+                    && (current.is_some() || !matches!(reply, Reply::Pending))
+                {
+                    if !matches!(reply, Reply::Settled(Ok(_))) {
+                        host.unsettled(asked, matches!(reply, Reply::Pending));
+                    }
+                    reply
+                } else {
+                    match host.absent(asked, self.environment.world, self.labels) {
+                        Ok(()) => Reply::Pending,
+                        Err(error) => Reply::Settled(Err(error.into_owned())),
+                    }
+                }
+            }
+        })
     }
 
     /// The reference keeps the label of what the argument holds now, even
