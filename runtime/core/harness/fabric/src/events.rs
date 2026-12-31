@@ -676,6 +676,24 @@ mod tests {
     }
 
     #[test]
+    fn pending_and_refused_operations_keep_the_caveat_of_their_inputs() {
+        let mut read = Label::default();
+        read.0.confidentiality.push(vec![
+            Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap(),
+        ]);
+        let joined = views::join(&read, &read);
+        assert_eq!(joined, read);
+        assert!(!joined.0.fits_unlabeled_action());
+        for outcome in [
+            pending(PendingOn::Provider, &joined),
+            failed(Class::label(), false, &joined),
+        ] {
+            assert_eq!(outcome.label.as_ref(), Some(&read));
+            assert!(outcome.view.is_none());
+        }
+    }
+
+    #[test]
     fn a_saved_lineage_is_a_resource_that_can_be_forgotten() {
         let saved = json!({"status":"committed","lineage":"0404","lock":"{}","revision":2,"diagnostics":[]});
         let out = answered(saved, true).unwrap();

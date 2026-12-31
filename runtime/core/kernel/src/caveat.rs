@@ -151,7 +151,9 @@ mod tests {
         assert_ne!(dict.intern(other).unwrap(), first);
         let mut mixed = mail();
         mixed.confidentiality[0].push(atom);
-        assert!(dict.intern(mixed.clone()).is_err());
+        let fault = dict.intern(mixed.clone()).unwrap_err();
+        assert!(matches!(fault, crate::KernelFault::InvalidCaveatClause));
+        assert!(fault.to_string().contains("clause of its own"));
         assert!(!can_access(
             &make_principal(
                 0,
@@ -162,6 +164,24 @@ mod tests {
             ),
             &mixed
         ));
+    }
+
+    #[test]
+    fn stated_caveats_add_only_source_constraints_to_the_verified_bound() {
+        let mut bound = mail();
+        let risk = bound.confidentiality.pop().unwrap();
+        assert!(bound.fits_unlabeled_action());
+        assert_eq!(
+            Label::with_stated_caveats(None, bound.confidentiality.iter()),
+            None
+        );
+        let stated = [vec![Atom::User("ben".into())], risk.clone(), risk.clone()];
+        let combined = Label::with_stated_caveats(Some(bound), stated.iter()).unwrap();
+        assert_eq!(combined, mail());
+        assert!(!combined.fits_unlabeled_action());
+        let alone = Label::with_stated_caveats(None, stated.iter()).unwrap();
+        assert_eq!(alone.confidentiality, [risk]);
+        assert!(!alone.fits_unlabeled_action());
     }
 
     #[test]

@@ -985,6 +985,69 @@ mod tests {
     }
 
     #[test]
+    fn replay_requires_a_quote_and_the_source_constraint_of_its_capture() {
+        let (mut records, _) = read();
+        records.handles.entries.clear();
+        records.events = include_str!("../../records/examples/Event.session.jsonl")
+            .lines()
+            .take(2)
+            .map(|line| {
+                let mut event: Event = serde_json::from_str(line).unwrap();
+                event.id = format!("{}-e{}", event.session, event.position).into();
+                event
+            })
+            .collect();
+        let EventBody::SessionOpened(open) = &mut records.events[0].body else {
+            unreachable!()
+        };
+        open.profile = records.snapshot.profile_name.clone();
+        let usage = UsageLedger {
+            schema: Stamp::current(),
+            session: records.snapshot.session.clone(),
+            runs: vec![],
+        };
+        let check = |records: &mut Records, role: PromptRole, keep: bool| {
+            let event = &mut records.events[1];
+            let EventBody::TurnStarted(turn) = &mut event.body else {
+                unreachable!()
+            };
+            let part = &mut turn.parts[0];
+            part.role = role;
+            let raw = part.raw.as_mut().unwrap();
+            raw.stated_role = role;
+            let original = raw.stated_label.clone().unwrap();
+            records.snapshot.profile.ceiling = original.clone();
+            let binding = raw.evidence.as_mut().unwrap();
+            binding.influence.0.role = role.into();
+            binding.influence.0.value_digest = part.content.digest().to_bytes();
+            binding.label = original.clone();
+            binding.label.0.confidentiality.push(vec![
+                kernel::Atom::caveat(kernel::PROMPT_RISK, [42; 32]).unwrap(),
+            ]);
+            raw.label = if keep {
+                binding.label.clone()
+            } else {
+                original
+            };
+            let labels = event.labels.as_mut().unwrap();
+            labels.event = Some(raw.label.clone());
+            labels.conversation = Label::default().join(&raw.label);
+            records.replay(None, &BTreeMap::new(), &usage)
+        };
+        check(&mut records, PromptRole::Quote, true).unwrap();
+        assert_eq!(
+            check(&mut records, PromptRole::Quote, false),
+            Err("AUD-22: prompt binding")
+        );
+        for role in [PromptRole::DirectCommand, PromptRole::Context] {
+            assert_eq!(
+                check(&mut records, role, true),
+                Err("AUD-22: caveated prompt outside a quote")
+            );
+        }
+    }
+
+    #[test]
     fn the_part_check_and_the_value_behind_its_handle_must_agree() {
         let (mut records, checks) = read();
         replay_read(&records, &checks).unwrap();

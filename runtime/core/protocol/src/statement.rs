@@ -363,6 +363,19 @@ mod tests {
     }
 
     #[test]
+    fn a_stated_caveat_cannot_be_an_alternative_to_a_reader() {
+        let mut value = statement();
+        let risk = Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap();
+        value.provenance.trigger.push(vec![risk]);
+        assert_eq!(Statement::decode(&value.encode().unwrap()).unwrap(), value);
+        value.provenance.trigger[1].extend(only("ada"));
+        assert!(matches!(
+            Statement::decode(&value.encode().unwrap()),
+            Err(Error::Encoding)
+        ));
+    }
+
+    #[test]
     fn a_reference_to_an_unknown_clause_is_malformed() {
         // No clause, a trigger with one reference, no argument and no field.
         let bytes: Vec<u8> = [0u32, 1, 0, 0, 0]

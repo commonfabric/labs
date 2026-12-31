@@ -1167,10 +1167,24 @@ fn a_caveat_survives_a_row_read_for_a_labeled_display() {
         .unwrap()
         .label = stored.clone();
     fixture.reader = fixture.reader.for_labeled_delivery();
-    let run = fixture.run(&plan, main, vec![fixture.link()], 128);
+    let mut run = fixture.run(&plan, main, vec![fixture.link()], 128);
     assert_eq!(run.result.as_ref().unwrap().label, stored);
     assert_eq!(fixture.view(&run).outcome, Visible::Refused);
+    // A public map can show its keys while each value keeps its source.
+    let field = run.result.unwrap();
+    let public = fixture.public.clone();
+    let entry = |value| {
+        Datum::new(
+            Value::Map(vec![(Datum::new(Value::Int(1), public.clone()), value)]),
+            public.clone(),
+        )
+    };
+    run.result = Ok(entry(field));
+    let strict = fixture.view(&run).outcome;
+    run.result = Ok(entry(Datum::new(Value::Int(17), stored)));
+    assert_eq!(fixture.view(&run).outcome, strict);
     fixture.viewer = fixture.viewer.for_labeled_delivery();
+    assert_ne!(fixture.view(&run).outcome, strict);
     assert!(matches!(
         fixture.view(&run).outcome,
         Visible::Readable(Ok(_))
