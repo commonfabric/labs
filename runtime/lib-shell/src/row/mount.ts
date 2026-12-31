@@ -536,6 +536,7 @@ export async function mountPattern(
       branch: sub.branch,
       setTheme,
       whenSettled: () => drawing.whenSettled(),
+      gesturesEntered: () => drawing.gesturesEntered(),
       /** The actions that are lost if the view closes now. */
       get unentered(): LostAction[] {
         return drawing.unentered.map(({ event, view }) => ({
@@ -793,7 +794,7 @@ export async function mountAddress(
   let ending = false;
   let restartDelay: number | undefined;
   let unstored: UnconfirmedAction[] = [];
-  let unentered: readonly LostAction[] = [];
+  const unentered: LostAction[] = [];
   let connected = true;
   const backoff = new Backoff();
 
@@ -803,12 +804,19 @@ export async function mountAddress(
     options.onConnectionChange?.(now);
   }
 
-  function release() {
+  /** Closes the view, and keeps what `ended` has to name of it. */
+  function closeView() {
     const active = pattern;
     pattern = undefined;
+    if (!active) return;
+    for (const action of active.unentered) unentered.push(action);
+    return active.close().catch(report);
+  }
+
+  function release() {
     current?.retire();
     current = undefined;
-    return active?.close().catch(report);
+    return closeView();
   }
 
   function finish(cause: EndCause, listed?: readonly UnconfirmedAction[]) {
@@ -818,20 +826,18 @@ export async function mountAddress(
     // The view holds the actions made without a connection. The session takes
     // them only until it closes.
     pattern?.journalUnsent();
-    const unconfirmed = [
-      ...(listed ?? session.unsaved),
-      ...(pattern?.unentered ?? unentered),
-    ];
+    const unanswered = listed ?? session.unsaved;
     session.close(pattern?.subscriptions);
     const closing = release();
+    const unconfirmed = [...unanswered, ...unentered];
     unsaved.close();
     element.replaceChildren();
     ended.resolve({ ...cause, unconfirmed });
     return closing;
   }
 
-  function end(message: EndSession) {
-    if (done || ending) return Promise.resolve();
+  async function end(message: EndSession) {
+    if (done || ending) return;
     // The engine closes its socket after each of these, and the view moves to
     // a new session: after the interval that the server asks for, if any, and
     // otherwise after the client's own wait, for a lease that the server did
@@ -839,24 +845,30 @@ export async function mountAddress(
     if (message.kind === "closing") {
       if (message.reason === "restart" || invitesBack(message)) {
         restartDelay = message.retryAfterMs ?? 0;
-        return Promise.resolve();
+        return;
       }
       if (
         message.reason === "expired" ||
         message.reason === "authority" && chain !== renewals
-      ) return Promise.resolve();
+      ) return;
     }
     ending = true;
-    unentered = pattern?.unentered ?? [];
+    const entered = pattern?.gesturesEntered();
+    if (entered) {
+      await entered;
+      if (done) return;
+    }
     // An action made from now on could not be saved for the next build.
     release();
-    return session.end(message).then(
-      (replacing) => {
-        if (replacing) return;
-        finish({ kind: "ended", message });
-      },
-      (error) => finish({ kind: "failed", error }),
-    );
+    let replacing: boolean;
+    try {
+      replacing = await session.end(message);
+    } catch (error) {
+      finish({ kind: "failed", error });
+      return;
+    }
+    if (replacing) return;
+    finish({ kind: "ended", message });
   }
 
   /**
@@ -926,9 +938,7 @@ export async function mountAddress(
   function onWithdrawn(code: RefusalCode) {
     const kept = current;
     if (code !== "unknown" || !kept) return reopen();
-    const active = pattern;
-    pattern = undefined;
-    active?.close().catch(report);
+    closeView();
     const { socket } = kept.connection;
     const closed = () => {
       if (current !== kept || done || ending) return;

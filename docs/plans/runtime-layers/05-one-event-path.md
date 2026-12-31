@@ -51,7 +51,7 @@ rules and the commit.
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
 | A row made by an unsettled event (`dependencies`) | yes | a press on a page outside a branch, excluding control refreshes | not needed |
-| Edits of collaborative text (`EDIT`) | yes | no | own code |
+| Edits of collaborative text (`EDIT`) | yes | yes | own code |
 | A handler whose result opens an instance (`opened_handlers`) | no | yes | no code for it |
 | A refresh of a control (`is_refresh`) | its pages | every mounted page | no |
 | An event formed under an earlier plan (`upgraded_plan`, which finds each argument by its name where both plans state names) | yes | yes | no |
@@ -108,11 +108,11 @@ enum RowOwner { Instance, Author }
 ## Changes
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
-present choice until 7, so each change leaves `main` working. 1, 4c and 4e need
-nothing, 4d needs a ruling in `commonfabric/specs`, 4b and 5 need 2, 6 needs 5, 7
-needs 2, 4b, 5 and 6, 11 comes directly after 7 if its trial succeeds, 8 and 9
-follow in order, and 10 comes at the end, because no person notices it. Open pull
-requests that come first: labs#10959 before 2, labs#11056 before 8.
+present choice until 7, so each change leaves `main` working. 1, 4c, 4e and 6 need
+nothing, 4d needs a ruling in `commonfabric/specs`, 4b needs 2, 7 needs 2, 4b and
+6, 11 comes directly after 7 if its trial succeeds, 8 and 9 follow in order, and
+10 comes at the end, because no person notices it. Open pull requests that come
+first: labs#10959 before 2, labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
@@ -181,7 +181,7 @@ Remove `AdmitsSender` from the handlers of `m1-tracker`, and from `hide` and
 
 **2. Compare the implementations.** (+500) A test-only setting forces the
 directory. `event_paths.rs` sends one case for each row of the first table
-through both, and compares rows, receipt and frames. 4 and 5 repair what fails.
+through both, and compares rows, receipt and frames. 4 repairs what fails.
 
 **4b. Calls and values of the tab.** (+300/-50) The browser adds the
 `PerSession` values of the mounted instances that have a verb with the called
@@ -222,10 +222,6 @@ if only the readers of the number may read the count.
 cannot call it, because the store has it only after the commit. Load such an
 instance from its staged creation, so that `const slip = Slip({}); slip.note({
 text })` works in one handler.
-
-**5. Collaborative text.** (+300/-100) `EDIT` becomes an `Input` of the
-directory and uses `collaborative::durable::stage`. `collaborative_text.rs`
-passes with the setting of 2.
 
 **6. Cost.** (+350/-150) Open `LabelStore` once for each event. Record the
 figures under [Cost](#cost) in the pull request. If one is missed, the same

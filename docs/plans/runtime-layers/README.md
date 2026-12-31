@@ -169,8 +169,7 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 5.4c | Calls on a branch | nothing |  | A rehearsal still refuses a press that calls another instance |
 | 5.4d | What a failed call shows | nothing | A new one | A press that writes a public value and calls a verb that depends on a private one is refused |
 | 5.4e | Calls to a new instance | nothing |  |  |
-| 5.5 | Collaborative text in the directory | 5.2 |  |  |
-| 5.6 | Cost of the directory's path | 5.5 |  |  |
+| 5.6 | Cost of the directory's path | nothing |  |  |
 | 9.2 | Several calls, calls with writes | Signed acts: 10.2 |  | Deliver waiting rows before 9.3b |
 | 10.3 | Handlers call the space | 10.2; 9.2 for another space | B |  |
 | 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |
