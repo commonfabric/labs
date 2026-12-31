@@ -3196,6 +3196,39 @@ describe("host", () => {
       expect(f.transport.events().slice(4)).toEqual([event("d")]);
     });
 
+    it("names a press that waits for the stored row of its item", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({
+        event: event("plant"),
+        changes: item("provisional", 2, "Tulip"),
+      });
+      expect(f.host.unentered).toEqual([]);
+      f.pressItem(2, { subId: 1, event: event("choose"), changes: [] });
+      f.submit({ event: event("water"), changes: [] });
+      const waiting = f.host.unentered;
+      expect(waiting.map(({ event }) => event.subId)).toEqual([1, 1]);
+      expect(waiting[0]?.view.instance).toBe(event("choose").instance);
+      await f.host.close();
+      expect(f.host.unentered).toEqual(waiting);
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual([id("plant")]);
+    });
+
+    it("names no press after its event was made", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({
+        event: event("plant"),
+        changes: item("provisional", 2, "Tulip"),
+      });
+      f.pressItem(2, { subId: 1, event: event("choose"), changes: [] });
+      f.transport.receive(frame(2n, [committed("plant")]));
+      expect(f.host.unentered).toEqual([]);
+      await f.host.close();
+      expect(f.host.unentered).toEqual([]);
+    });
+
     it("waits for the stored row of a predicted item before entering its press", async () => {
       const f = fixture(undefined, { requiresStoredOwner: true });
       f.show();
