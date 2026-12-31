@@ -948,7 +948,7 @@ fn mount(
     };
     let bindings = Default::default();
     let authority = Default::default();
-    let child = Evaluator::new(
+    let mut child = Evaluator::new(
         &verified,
         &world,
         session,
@@ -956,6 +956,7 @@ fn mount(
         &bindings,
         &authority,
     );
+    child.repeated_calls = eval.repeated_calls;
     let sub = BrowserSubscription {
         id: request.id,
         space: request.space.clone(),

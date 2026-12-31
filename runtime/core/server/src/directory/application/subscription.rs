@@ -258,11 +258,16 @@ impl Subscription {
         request: &mut SubscribeMessage,
         options: &ReadOptions,
     ) -> Option<Self> {
+        let can_draw =
+            options.projection.is_none() && peer.verified.unrestricted() && !peer.session.acts_for;
+        // A spread has a private forwarding template. A reader that cannot
+        // draw it still asks for the rows under its own authority.
+        let forwarded = options.page.is_some()
+            && plan.plan.interface.delegate_mount == Some(ViewId(request.view));
         let browser = if peer.engine
             && !options.rows
             && (crate::http::presentation(&plan.plan, ViewId(request.view))
-                || options.page.is_some()
-                    && plan.plan.interface.delegate_mount == Some(ViewId(request.view)))
+                || forwarded && can_draw)
             && plan
                 .plan
                 .views
@@ -270,10 +275,7 @@ impl Subscription {
                 .template
                 .is_some()
         {
-            if options.projection.is_some()
-                || !peer.verified.unrestricted()
-                || peer.session.acts_for
-            {
+            if !can_draw {
                 return None;
             }
             Some(super::bindings::Browser::new(request, options.once))

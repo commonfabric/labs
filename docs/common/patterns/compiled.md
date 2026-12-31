@@ -819,8 +819,9 @@ a private value, a later write to a field with more readers is refused.
 ## Show another instance's view
 
 Write the reference itself in JSX to show the instance's own view there.
-The page gets its address and opens a separate subscription when the card
-comes near the screen. This board shows each card that a person added to it.
+The page passes the card's address to its place in the view. When that place
+comes near the screen, the page opens a separate subscription for the card.
+This board shows each card that a person added to it.
 
 ```tsx
 // Shown as a compiled pattern.

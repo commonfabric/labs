@@ -57,8 +57,9 @@ Facts that decide the design:
   in `client/src/render/renderer.ts` ignores `input`, `change`, `submit` and
   `cf-*` events of elements inside.
 - **The server sends the address of a part** in the page's delivery
-  (`release_parts` in `exec/src/client/views.rs`). Every engine session
-  supports `parts` (CONN-7). A `subscribe` can ask for the page of an instance,
+  (`release_parts` in `exec/src/client/views.rs`). An engine must advertise
+  `parts` to open a session or it gets `update-required` (CONN-7).
+  A `subscribe` can ask for the page of an instance,
   without a view number (`Choice` in `protocol/src/protocol.rs`). The browser uses
   both for each place it opens.
 - Reading exports (`s.recipe.title`) across spaces works by another path

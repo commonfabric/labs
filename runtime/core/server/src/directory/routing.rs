@@ -14616,6 +14616,14 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         payload.windows(utf16.len()).any(|window| window == utf16)
     }
 
+    fn first_has_text(first: &crate::protocol::FirstMessage, needle: &str) -> bool {
+        bytes_have_text(&first.rows, needle)
+            || first
+                .changes
+                .as_deref()
+                .is_some_and(|changes| bytes_have_text(changes, needle))
+    }
+
     #[test]
     fn row_embedded_instance_exports_project_live_in_browser_panes() -> HostResult<()> {
         use commonfabric_core_compiler::{
@@ -14689,13 +14697,6 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         let provider_plan = live.instance_plan(&driver, provider, None).unwrap();
         let consumer_plan = live.instance_plan(&driver, consumer, None).unwrap();
         let view = crate::http::root_view(&consumer_plan.plan).unwrap().0;
-        let first_has_text = |first: &crate::protocol::FirstMessage, needle: &str| {
-            bytes_have_text(&first.rows, needle)
-                || first
-                    .changes
-                    .as_deref()
-                    .is_some_and(|changes| bytes_have_text(changes, needle))
-        };
         // 1. Both principals mount `[UI]` while PerUser `sources` is empty and see "unavailable".
         let subscribe_first = |turn: &mut Turn,
                                peer: &Arc<Peer>,
@@ -15119,9 +15120,28 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         let mut turn = shared.available(id).unwrap();
         turn.slot.wake(shared, id)?;
         let live = turn.slot.live.as_mut().unwrap();
-        let (instance, ..) = install_setter(live, &peer, DIRECTORY_MEMBER_VIEW)?;
+        use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+        let (_writer, writer, mut replies) = connect(&host);
+        let (child, ..) = install_title(live, &writer)?;
+        live.position += 1;
+        let source = DIRECTORY_MEMBER_VIEW.replace(
+            r#"handler<void,HostState>((_,s)=>{s.title="Named";})"#,
+            "handler<{item:InstanceRef<Child>},HostState>(({item},s)=>{s.items.push({item});})",
+        );
+        let (instance, handler, _, hash) = install_with_event(live, &writer, &source, 34)?;
+        live.position += 1;
         let plan = live.instance_plan(&peer, instance, None).unwrap();
         let view = crate::http::root_view(&plan.plan).unwrap().0;
+        writer.ids.lock().unwrap().sent(id, child);
+        writer.ids.lock().unwrap().sent(id, instance);
+        let event = crate::protocol::EventMessage {
+            instance: instance.to_vec(),
+            handler,
+            plan: Some(hash),
+            arguments: encode_arguments(&[(0, Argument::Handle(child))].into()).unwrap(),
+            ..setter_message(35, "")
+        };
+        assert!(send_event(shared, &mut turn, &writer, &mut replies, event)?);
         let once_request = |request_id| SubscribeMessage {
             sub_id: 1,
             request_id,
@@ -15156,7 +15176,11 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
             )?;
             let packet = output.try_recv()?;
             let message = ServerMessage::decode(&packet.0)?;
-            assert!(matches!(message, ServerMessage::First(f) if f.sub_id == 1));
+            let ServerMessage::First(first) = message else {
+                panic!("Expected a one-shot view, got {message:?}")
+            };
+            assert_eq!((first.sub_id, first.request_id), (1, request_id));
+            assert!(first_has_text(&first, "Room"));
             assert!(peer.subs.lock().unwrap().is_empty());
         }
         Ok(())

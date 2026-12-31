@@ -5510,7 +5510,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, [
         space,
         r#"
 import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
-export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({...page}));
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({...page, heading:page.title}));
 "#,
         3,
     )
@@ -5568,6 +5568,45 @@ export const Page = pattern((s:PatternState<{items:Entry[]}>)=>({
     };
     assert_eq!(socket::part_rows(&next), [page.1]);
     shows(open(&server, 1, page, &source).await, "from row");
+
+    // The spread exports its heading. Its private forwarding template
+    // does not give a delegated reader a new row export.
+    let start = now() - 1000;
+    let grant = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55_000),
+    )
+    .unwrap();
+    let url = format!("ws://{}/ws", server.addr);
+    let (mut agent, _) =
+        socket::open_with_chain(url, 2, socket::browser(), &[grant.encode().unwrap()]).await;
+    let (mut reader, _) = server.open(2, vec![grant.encode().unwrap()]).await;
+    let heading = middle.views.active["entry#Page.heading"];
+    for viewer in [&mut agent, &mut reader] {
+        let reply = open_view(viewer, subscription(space.0, wrapped.1, heading)).await;
+        let ServerMessage::First(rows) = reply else {
+            panic!("Expected the exported heading, got {reply:?}")
+        };
+        assert_value(&rows.rows, text("from row"));
+        assert_eq!(rows.dictionaries.plans, [0; 4]);
+        assert!(rows.changes.is_none());
+        let reply = open_view(viewer, open_part(wrapped.1)).await;
+        assert!(
+            matches!(
+                reply,
+                ServerMessage::Refusal(RefusalMessage {
+                    reason: Refusal::NotFound,
+                    ..
+                })
+            ),
+            "{reply:?}"
+        );
+    }
 
     let local = pattern(
         &mut owner,

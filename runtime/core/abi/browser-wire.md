@@ -339,10 +339,13 @@ transport carries unchanged.
   count, then the policy record. A nonempty frame identifiers blob is a list of
   u32 subscription and policy record pairs. A split frame carries the full
   dictionary. Each fragment installs only its subscriptions' policy records.
-  When a policy carries child slots or member bindings, their tables follow the
-  policy records in subscription order. If any child has a durable event target,
-  one more table per policy follows in the same order. Each entry pairs a
-  32-byte child plan hash with a 32-byte instance ID.
+  When any policy carries child slots or durable event targets, the policy
+  records are followed by one child slot table per policy in subscription order.
+  Each table ends with a reserved u32 zero. Only applied sub-patterns have slots
+  in this table. An instance shown by a page has its address in the view and its
+  own subscription. If any child has a durable event target, one more table per
+  policy follows in the same order. Each entry pairs a 32-byte child plan hash
+  with a 32-byte instance ID.
 - A first or correlated delta carries the subscribe or window request ID it
   answers. Zero on a delta denotes an unsolicited update. The server checks the
   requested slice and the browser applies the same window to its confirmed query
