@@ -32,7 +32,7 @@ function setup(wrap: (node: TemplateNode) => TemplateNode = (node) => node) {
   renderer.registerTemplate(
     key(1),
     template(element("div", [button, wrap(output)]), [{ kind: "Attribute" }]),
-    new Map([[0, "entry"]]),
+    new Map([[0, "entry"], [1, "button"], [2, "group"]]),
   );
   const change = (
     value: string,
@@ -286,6 +286,79 @@ describe("pending", () => {
     pending.clear();
     pending.start(capture(), "e");
     expect(target.textContent).toBe("first");
+  });
+
+  it("shows the selected choice in a screen group until refusal", () => {
+    const { root, renderer, events } = recording();
+    const constant = (value: number) => ({ kind: "Constant", value } as const);
+    const choice = (text: number, pressed: boolean) =>
+      element("button", [], [
+        ["aria-pressed", constant(pressed ? 3 : 4)],
+        ["data-pending-group", constant(0)],
+        ["data-pending-text", constant(text)],
+        ["data-pending-pressed", constant(3)],
+        ["data-pending-rest", constant(4)],
+      ], [["click", binding()]]);
+    const output = element("span", [{ kind: "Hole", hole: 0 }], [
+      ["data-pending-output", constant(0)],
+    ]);
+    const group = element("div", [choice(1, true), choice(2, false), output], [
+      ["role", constant(5)],
+    ]);
+    renderer.registerTemplate(
+      key(1),
+      template({
+        kind: "Component",
+        component: "cf-screen",
+        properties: new Map(),
+        children: [group],
+        events: new Map(),
+      }, [{ kind: "Text" }]),
+      new Map([
+        [0, "color"],
+        [1, "Red"],
+        [2, "Blue"],
+        [3, "true"],
+        [4, "false"],
+        [5, "group"],
+      ]),
+    );
+    expect(renderer.apply([
+      mount(1, 1),
+      { kind: "SetHole", instance: 1, hole: 0, value: "Red" },
+    ])).toEqual([]);
+    const buttons = root.descendants("button");
+    const selected = () => buttons.map((b) => b.getAttribute("aria-pressed"));
+    const [name] = root.descendants("span");
+    buttons[1].dispatch(new Event("click"));
+    expect(renderer.pendingDisplays.start(events.pop()!, "one")).toBe(true);
+    expect(name.textContent).toBe("Blue");
+    expect(selected()).toEqual(["false", "true"]);
+    renderer.pendingDisplays.clear();
+    expect(name.textContent).toBe("Red");
+    expect(selected()).toEqual(["true", "false"]);
+  });
+
+  it("keeps a group inside an interactive role out of previews", () => {
+    const { target, pending, capture } = setup((node) =>
+      element("div", [
+        element("div", [node], [["role", { kind: "Constant", value: 2 }]]),
+      ], [["role", { kind: "Constant", value: 1 }]])
+    );
+    expect(pending.start(capture(), "one")).toBe(false);
+    expect(target.textContent).toBe("");
+  });
+
+  it("keeps a trusted group out of previews", () => {
+    const { target, pending, capture } = setup((node) =>
+      element("div", [node], [
+        ["role", { kind: "Constant", value: 2 }],
+        ["data-ui-pattern", { kind: "Constant", value: 0 }],
+        ["data-ui-event-integrity", { kind: "Constant", value: 0 }],
+      ])
+    );
+    expect(pending.start(capture(), "one")).toBe(false);
+    expect(target.textContent).toBe("");
   });
 
   it("keeps ordinary values outside a public render boundary", () => {

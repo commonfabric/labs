@@ -3001,7 +3001,9 @@ handler reads rows outside the window. Give a button or a submitting
 computed in the view. Give one `span` the same group as its
 `data-pending-output`. Use an empty element or a single text value. Keep the
 output and controls in ordinary layout elements in the same pattern instance.
-A component, link, control, or trusted surface cannot contain the output.
+A `cf-screen` can contain the layout, and a layout element can have
+`role="group"`. Keep the output outside other components, links, controls,
+and trusted surfaces.
 
 For a choice among buttons with `aria-pressed`, each button can also supply
 `data-pending-pressed` for a click on itself and `data-pending-rest` for a
