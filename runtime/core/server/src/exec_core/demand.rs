@@ -217,7 +217,12 @@ pub(crate) fn passes_storage<'a>(
                     let bound =
                         |id: &InputId| site.bindings.contains_key(id) || bindings.contains_key(id);
                     let child = child.installed.verified();
-                    local |= lookups::keeps_field(&child, bound);
+                    for scope in lookups::kept_fields(&child, bound) {
+                        if scope == Scope::PerUser {
+                            return false;
+                        }
+                        local = true;
+                    }
                     passes |= part_state::keeps(assets, &child, false, bound);
                 } else if !chosen && plan.interface.ref_sites.contains_key(sub_plan) {
                     chosen = choices(plan, &lookups::made(plan)).any(|hash| {
