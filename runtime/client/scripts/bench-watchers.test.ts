@@ -2,7 +2,7 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chunk, watcherCounts } from "./bench-watchers.ts";
+import { chunk, Watcher, watcherCounts } from "./bench-watchers.ts";
 
 describe("bench-watchers", () => {
   describe("chunk()", () => {
@@ -12,6 +12,17 @@ describe("bench-watchers", () => {
 
     it("returns no part of an empty list", () => {
       expect(chunk([], 2)).toEqual([]);
+    });
+  });
+
+  describe("Watcher", () => {
+    describe("receive()", () => {
+      it("throws when the connection was lost before the call", async () => {
+        const socket = { onclose: () => {}, close() {} };
+        using watcher = new Watcher(socket as unknown as WebSocket);
+        socket.onclose();
+        await expect(watcher.receive()).rejects.toThrow("disconnected");
+      });
     });
   });
 

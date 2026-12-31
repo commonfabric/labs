@@ -65,12 +65,16 @@ export function chunk<T>(list: T[], size: number): T[][] {
 }
 
 /** A person who has a page open and only receives its changes. */
-class Watcher implements Disposable {
+export class Watcher implements Disposable {
   readonly #socket: WebSocket;
   readonly #opened = Promise.withResolvers<void>();
   #next = Promise.withResolvers<{ at: number; data: Bytes }>();
 
-  private constructor(socket: WebSocket) {
+  /** Why no further message can be used. */
+  #failure?: Error;
+
+  /** Constructs an instance on a socket that is signed in. */
+  constructor(socket: WebSocket) {
     this.#socket = socket;
     // Nobody awaits these when another step fails first.
     this.#opened.promise.catch(() => {});
@@ -89,9 +93,14 @@ class Watcher implements Disposable {
     socket.onclose = () => this.#fail("A watcher was disconnected");
   }
 
-  /** Returns the next message, which must arrive after this call. */
+  /**
+   * Returns the next message, which must arrive after this call. Throws when the
+   * connection has failed, also when that was before the call.
+   */
   receive() {
     this.#next = Promise.withResolvers();
+    this.#next.promise.catch(() => {});
+    if (this.#failure) this.#next.reject(this.#failure);
     return this.#next.promise;
   }
 
@@ -101,9 +110,9 @@ class Watcher implements Disposable {
   }
 
   #fail(message: string) {
-    const error = new Error(message);
-    this.#opened.reject(error);
-    this.#next.reject(error);
+    this.#failure ??= new Error(message);
+    this.#opened.reject(this.#failure);
+    this.#next.reject(this.#failure);
   }
 
   //
@@ -281,7 +290,8 @@ async function timeNote(
       "setTitle",
       spaceArguments(new Map([[field, value]])),
     );
-    // Lets the server finish what it does after the change before.
+    // The pause makes it rare that work which the server does after a change
+    // adds to the time of the next one. The server does not say when it is done.
     await delay(50);
     const changes = open.map((watcher) => watcher.receive());
     const start = now();
