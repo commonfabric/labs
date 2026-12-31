@@ -1375,6 +1375,27 @@ fn audit_checks_a_handles_label_and_its_delegation_to_a_child() {
         "AUD-5: handle the parent did not name",
     );
 
+    // Keep the event sequence intact and present the completion before
+    // the audit has checked the labels inherited at the start.
+    let mut events = event_lines(&original["events.jsonl"]);
+    let completed = events
+        .iter()
+        .find(|e| e["kind"] == "child-completed")
+        .unwrap()["body"]
+        .clone();
+    let start = events
+        .iter_mut()
+        .find(|e| e["kind"] == "child-started")
+        .unwrap();
+    start["kind"] = json!("child-completed");
+    start["body"] = completed;
+    refuses(
+        &path.join("events.jsonl"),
+        &original["events.jsonl"],
+        json_lines(&events).as_bytes(),
+        "AGENT-43: child completion without a matching start",
+    );
+
     // The child can place an order, so the call that starts it is a change.
     for effect in [json!("read"), Value::Null] {
         let mut events = event_lines(&original["events.jsonl"]);

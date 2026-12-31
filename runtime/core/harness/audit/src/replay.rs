@@ -165,6 +165,7 @@ impl Records {
         let mut refused = BTreeSet::new();
         let mut answered = BTreeSet::new();
         let mut calls = BTreeSet::new();
+        let mut started = BTreeMap::new();
         let mut completed = BTreeMap::new();
         let mut prior = None;
         let mut assumed = false;
@@ -216,6 +217,7 @@ impl Records {
                 )?;
                 active = Some((&turn.turn, &turn.run));
                 pending.clear();
+                started.clear();
                 completed.clear();
                 records.clear();
                 resources.clear();
@@ -509,8 +511,20 @@ impl Records {
                         "AGENT-43: child records",
                     )?;
                     if matches!(event.body, EventBody::ChildStarted(_)) {
+                        require(
+                            child.state.is_none()
+                                && pending.iter().any(|(_, _, c, _)| c.call == child.call)
+                                && started.insert(&child.call, child).is_none(),
+                            "AGENT-43: child start",
+                        )?;
                         disclosed.check_child(&held.handles)?;
                     } else {
+                        require(
+                            started.get(&child.call).is_some_and(|start| {
+                                start.run == child.run && start.profile == child.profile
+                            }),
+                            "AGENT-43: child completion without a matching start",
+                        )?;
                         let report = held
                             .events
                             .iter()
