@@ -75,8 +75,13 @@ export function drawAccess(
   } else if (
     (((act === "give" || act === "invite") && fields.size === 4) ||
       (act === "take" && fields.size === 3)) &&
-    typeof subject === "string" && parseDid(subject) && face
+    typeof subject === "string" &&
+    (subject === "everyone" || parseDid(subject) && face)
   ) {
+    if (subject === "everyone") {
+      face = { name: "Everyone", initial: "*", ring: "", unfamiliar: false };
+    }
+    if (!face) return body;
     const badge = document.createElement("b");
     badge.setAttribute("aria-hidden", "true");
     if (face.ring) badge.style.background = face.ring;

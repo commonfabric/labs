@@ -82,11 +82,11 @@ pub struct MembershipChange {
     pub cause: ChangeCause,
     pub evidence_digest: Option<[u8; 32]>,
     pub surface: Option<ReviewSurface>,
+    pub pattern: Option<[u8; 32]>,
 }
 
 impl SpaceInstance {
     /// Returns the caller's own effective role, including sender.
-    /// RULING-PENDING(SPACE-16).
     pub fn me(&self, actor: PrincipalId) -> Result<Me, ReasonClass> {
         let role = self.require_role(actor)?;
         let me = self

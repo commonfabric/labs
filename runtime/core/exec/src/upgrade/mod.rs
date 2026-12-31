@@ -44,7 +44,7 @@ pub use labels::{FieldDefault, missing_defaults};
 /// with the installed plan and the migration of the rows. A follow tries a
 /// refused release again where an earlier version refused it (FOLLOW-24). Raise
 /// it in a change that can accept a release which was refused before.
-pub const COMPARISON: u32 = 5;
+pub const COMPARISON: u32 = 6;
 
 fn require_bindings(
     store: &Store,

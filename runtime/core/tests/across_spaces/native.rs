@@ -295,6 +295,7 @@ fn viewer() -> Viewer<'static> {
         grant: A,
         now: 0,
         facts: &[],
+        limit: None,
         required: std::sync::LazyLock::force(&EMPTY),
     }
 }
@@ -989,7 +990,7 @@ fn t_view_1_verified_join_tracks_changes_and_stable_identity_across_wakes() {
             let session = Session::authenticated(
                 "ada".into(),
                 labels.public(),
-                Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+                Clearance::new(&make_principal(0, &[]), &[], Default::default(), None),
                 vec![],
                 vec![],
                 0,
@@ -1059,6 +1060,7 @@ fn t_lang_26_ten_spaces_resolve_only_the_viewers_role() {
                 &make_principal(0, &[Atom::User(user.into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],
@@ -1151,6 +1153,7 @@ fn t_xspace_15_references_are_projected_as_each_reader() {
                 &make_principal(0, &[Atom::User(name.into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],

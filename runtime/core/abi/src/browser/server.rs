@@ -331,6 +331,21 @@ fn first(
     write.finish_message()
 }
 
+/// The packed changes of one event, including evidence kept only on the server.
+pub fn session_result_bytes(
+    result: &commonfabric_core_exec::client::SessionResult,
+) -> Option<usize> {
+    let mut edits = Writer::payload();
+    super::views::write_session(&mut edits, result, &Label::clone).ok()?;
+    if let Some(lists) = &result.changes.lists {
+        super::views::withheld_labels(&mut edits, lists).ok()?;
+    }
+    for (_, label) in &result.changes.kept {
+        binary(&mut edits, label).ok()?;
+    }
+    Some(edits.finish().len())
+}
+
 /// Encodes one sequenced release frame in the row-client protocol.
 pub fn encode_frame(
     delivery: &commonfabric_core_exec::client::release::CheckedFrame,
@@ -880,6 +895,37 @@ mod tests {
             ]
         );
         assert_eq!(core.deliver(&bytes)[5], 1);
+    }
+
+    #[test]
+    fn an_answer_frame_requires_one_recovery_flag_per_outcome() {
+        use super::super::outcome::Response;
+
+        let answer = |tag, flags: &[u8]| {
+            let mut write = Writer::message(tag);
+            write.u64(1).unwrap();
+            blob_out(&mut write, flags).unwrap();
+            tables(&mut write, &[], &[], &[], &Label::clone).unwrap();
+            count(&mut write, 0).unwrap();
+            count(&mut write, 2).unwrap();
+            let busy = Response::Busy { retry_after_ms: 0 }.encode().unwrap();
+            for event in [1, 2] {
+                identifier(&mut write, &[event]).unwrap();
+                blob_out(&mut write, &busy).unwrap();
+            }
+            write.finish_message().unwrap()
+        };
+        for tag in [0x65, 0x75] {
+            let mut core = crate::Core::default();
+            for flags in [&[1][..], &[1, 0, 1], &[1, 2]] {
+                assert_eq!(core.deliver(&answer(tag, flags))[5], 1);
+            }
+            // Invalid frames leave the ordinal for the mixed answer.
+            assert_eq!(
+                core.deliver(&answer(tag, &[1, 0])),
+                b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0"
+            );
+        }
     }
 
     #[test]

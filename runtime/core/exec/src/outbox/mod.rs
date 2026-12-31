@@ -99,16 +99,8 @@ impl<'a> Senders<'a> {
         (sink.sink_id == *id && sink.serves(&self.roles)).then_some(sink)
     }
 
-    /// Whether somebody may cause a request. The answer to a page is for those
-    /// who may read what it asked, and every other answer is a change of the
-    /// space.
-    fn admits(&self, person: PrincipalId, of_page: bool) -> bool {
-        let needed = if of_page {
-            Role::can_read
-        } else {
-            Role::can_write
-        };
-        role(person, &self.roles).is_some_and(needed)
+    fn admits(&self, person: PrincipalId, required: Role) -> bool {
+        role(person, &self.roles).is_some_and(|current| current >= required)
     }
 
     /// Decides whether a request that is sent with this person's access may carry
@@ -123,7 +115,7 @@ impl<'a> Senders<'a> {
         let facts = sender_facts(self.space, &self.roles, person);
         let now = u64::try_from(now_ms / 1000).unwrap_or(0);
         let person = make_principal(now, &facts);
-        let asking = Clearance::new(&person, &[], self.labels.position());
+        let asking = Clearance::new(&person, &[], self.labels.position(), None);
         self.labels.may_send(&asking, value, sink.recipient) == Ok(Access::Allowed)
     }
 }
@@ -146,12 +138,17 @@ pub struct OutboxRequest {
     pub request_label: LabelClassId,
     pub expires_at_ms: i64,
     pub response_target: EventTarget,
+    pub response_role: Option<Role>,
 }
 
 /// A page or a rule reads the answer from the row that asks. Exactly those
 /// who may read the request read the answer, and nothing else is written.
 pub fn page_request(repeatable: bool, owning_row: Option<&[u8; 32]>) -> bool {
     repeatable && owning_row.is_some()
+}
+
+fn required_role(of_page: bool, receiver: Option<Role>) -> Role {
+    receiver.unwrap_or(if of_page { Role::Reader } else { Role::Writer })
 }
 
 /// Uses the same DATA-17 cause as the allocation at this effect site.
@@ -246,8 +243,10 @@ impl OutboxCheck<'_> {
                 };
                 let of_page =
                     page_request(sink.repeatable, request.response_target.owning_row.as_ref());
-                if !senders.admits(request.person, of_page)
-                    || !senders.may_send(sink, request.person, &value, event.admitted_at_ms)
+                if !senders.admits(
+                    request.person,
+                    required_role(of_page, request.response_role),
+                ) || !senders.may_send(sink, request.person, &value, event.admitted_at_ms)
                 {
                     invalid.set(true);
                     break;
@@ -275,6 +274,7 @@ impl OutboxCheck<'_> {
                             confidentiality: shape.confidentiality().to_vec(),
                             integrity: sink.integrity.clone(),
                         },
+                        response_role: request.response_role,
                         instance: request.response_target.instance,
                         handler: request.response_target.handler,
                         owning_row: request.response_target.owning_row,
@@ -354,7 +354,10 @@ impl OutboxCheck<'_> {
         }
         let mut senders = Senders::new(self.sinks, store).map_err(|_| Failure::Denied)?;
         let of_page = page_request(request.repeatable, request.binding.owning_row.as_ref());
-        let admitted = senders.admits(request.principal, of_page);
+        let admitted = senders.admits(
+            request.principal,
+            required_role(of_page, request.binding.response_role),
+        );
         if !of_page && !admitted {
             return Err(Failure::Canceled);
         }

@@ -280,10 +280,6 @@ impl SpaceInstance {
         time: i64,
         change: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<()>,
     ) -> binding::Result<Outcome> {
-        if session.acts_for {
-            let scope = ReasonClass::SCOPE;
-            return self.refuse(session.principal, verb, scope, time);
-        }
         if session.principal.0 != self.space_id()
             || !matches!(
                 verb,

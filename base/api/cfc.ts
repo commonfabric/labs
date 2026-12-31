@@ -969,6 +969,7 @@ export const CFC_CANONICAL_ALIAS_NAMES = [
   "WritePolicyAnyOf",
   "TrustedActionWriteWithIntegrity",
   "TrustedActionWrite",
+  "CommandByAction",
   "TrustedActionUiContract",
   "ExactCopy",
   "ProjectionPath",
@@ -1162,6 +1163,20 @@ export type TrustedActionWrite<
   Action extends string,
   Pattern extends string,
 > = TrustedActionWriteWithIntegrity<T, Binding, Action, Pattern, [Pattern]>;
+
+/**
+ * A `TrustedActionWrite` whose press also gives a command. An agent run that
+ * the press starts takes a text that the handler stores here as the command of
+ * the person who pressed, if they typed it or the control showed it. In a list,
+ * this holds for the text fields of the rows that the handler adds.
+ */
+export type CommandByAction<
+  T,
+  Binding,
+  Action extends string,
+  Pattern extends string,
+  Integrity extends readonly [string, ...string[]] = [Pattern],
+> = TrustedActionWriteWithIntegrity<T, Binding, Action, Pattern, Integrity>;
 
 /**
  * `T`, writable through any one of `Policies`, each a complete writer policy:

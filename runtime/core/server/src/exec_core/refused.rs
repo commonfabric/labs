@@ -134,7 +134,14 @@ impl BrowserBindings {
         let asset = self.assets.root(hash).ok_or("Unknown instance")?;
         let plan = asset.installed.verified().executable();
         let time = policy_time(read.sequencer)?;
-        let policy = self.policy(instance, plan, read.labels, actor, time)?;
+        let policy = self.policy(
+            instance,
+            plan,
+            read.labels,
+            actor,
+            time,
+            self.roots.limit(actor).as_ref(),
+        )?;
         let subscription = subscription(request, row)?;
         let demand = Demand::new(
             &self.assets,
@@ -307,7 +314,14 @@ impl BrowserBindings {
         if changed.peek().is_none() {
             return Ok(false);
         }
-        let policy = self.policy(view.instance, plan, labels, view.actor, time)?;
+        let policy = self.policy(
+            view.instance,
+            plan,
+            labels,
+            view.actor,
+            time,
+            self.roots.limit(view.actor).as_ref(),
+        )?;
         let session = browser(&self.connections, view.actor);
         let release = Release {
             plan: &verified,

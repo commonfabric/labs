@@ -30,10 +30,7 @@ use commonfabric_core_store::{
     schema::{RelationKey, Value},
 };
 
-use crate::{
-    directory::Peer,
-    exec_core::demand::{collections, dependencies, include_targets, include_type_targets},
-};
+use crate::exec_core::demand::{collections, dependencies, include_targets, include_type_targets};
 
 /// The relations a request names and the indexes that can supply them.
 #[derive(Clone)]
@@ -858,6 +855,63 @@ pub(crate) fn handler(
     })
 }
 
+/// A field update can use just its argument row when no scan, index, stored
+/// reference, session value or call can reach another row of that relation.
+/// The owner alone is never evidence of which row the handler uses.
+pub(super) fn event_row(
+    plan: &ExecutablePlan,
+    id: HandlerId,
+    message: &super::EventMessage,
+    lock: Option<&[u8]>,
+) -> Option<(RelationId, [u8; 32])> {
+    let owner = message.owning_row.as_deref()?;
+    let definition = plan.handlers.get(&id)?;
+    let effects = &definition.effects;
+    if !message.dependencies.is_empty()
+        || !message.session_values.is_empty()
+        || !effects.creates.is_empty()
+        || !effects.removes.is_empty()
+        || !effects.reads.queries.is_empty()
+        || !plan.interface.field_scopes.is_empty()
+        || !plan.interface.requires.is_empty()
+        || !plan.rules.is_empty()
+        || !plan
+            .relations
+            .values()
+            .all(|def| commonfabric_core_exec::eval::indexed::plain_columns(plan, def))
+    {
+        return None;
+    }
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    let argument = commonfabric_core_abi::event_arguments(&message.arguments, &public)?;
+    let mut rows = BTreeSet::new();
+    commonfabric_core_exec::client::visit_event_rows(
+        plan,
+        definition.argument_row_type,
+        &argument,
+        |key| {
+            rows.insert((key.relation, *key.id.as_bytes()));
+        },
+    )?;
+    let (relation, row) = rows.pop_first()?;
+    if !rows.is_empty()
+        || owner != row
+        || plan.relations[&relation].scope != Scope::PerSpace
+        || !effects.writes.iter().any(|f| f.relation == relation)
+    {
+        return None;
+    }
+    let named = handler(plan, id, BTreeSet::from([row]), false)?;
+    let load = loaded(plan, lock, named, None)?;
+    if !load.referenced.contains(&relation)
+        || load.seeks.iter().any(|(r, _)| *r == relation)
+        || load.windows.contains_key(&relation)
+    {
+        return None;
+    }
+    Some((relation, row))
+}
+
 /// The relations of which a handler with these effects reads or writes fields.
 fn used(effects: &EffectSummary) -> BTreeSet<RelationId> {
     let fields = effects.reads.fields.iter().chain(&effects.writes);
@@ -968,8 +1022,17 @@ pub(super) fn session_inputs(
     lock: &PlanLock,
     inputs: &mut BTreeMap<InputId, FieldUse>,
 ) -> super::HostResult<()> {
+    part_inputs(plan, lock, inputs, true)
+}
+
+pub(super) fn part_inputs(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    inputs: &mut BTreeMap<InputId, FieldUse>,
+    session_only: bool,
+) -> super::HostResult<()> {
     for (root, number, relation, def) in singletons(plan, lock) {
-        if def.scope != Scope::PerSession {
+        if session_only && def.scope != Scope::PerSession {
             continue;
         }
         let fields = lock
@@ -1210,19 +1273,18 @@ pub(crate) struct Viewer<'a> {
     pub store: &'a LabelStore,
     pub clearance: &'a Clearance,
     pub has_read_grant: bool,
-    pub grant: Option<Clearance>,
-    pub admits: &'a dyn Fn(&Label) -> bool,
-    pub delegated: &'a dyn Fn(&Label) -> bool,
+    pub grant: Option<&'a Clearance>,
 }
 
 impl Viewer<'_> {
-    /// A read bound applies to every stored label before evaluation.
-    /// Admission includes labels on rows outside the requested range.
+    /// The evaluator withholds the rows that the viewer may not read. A session
+    /// with a grant is checked for every stored label before that, including labels
+    /// on rows outside the requested range.
     pub(crate) fn admits_projection_class(&self, id: u32) -> bool {
         if self.has_read_grant {
             self.allows(id)
         } else {
-            admits_class(id, resolved_class(self.store, id), self.admits)
+            portable_class(id, resolved_class(self.store, id))
         }
     }
 
@@ -1251,15 +1313,12 @@ impl Viewer<'_> {
             .find(|&class| !self.allows(class)))
     }
 
-    fn allows(&self, id: u32) -> bool {
+    pub(crate) fn allows(&self, id: u32) -> bool {
         let shape = resolved_class(self.store, id);
-        admits_class(id, shape, |label| {
-            let Some(shape) = shape else { return false };
-            (self.admits)(label)
-                && (self.clearance.allows(shape)
-                    || self.grant.as_ref().is_some_and(|c| c.allows(shape))
-                        && (self.delegated)(label))
-        })
+        portable_class(id, shape)
+            && shape.is_some_and(|shape| {
+                self.clearance.allows(shape) || self.grant.is_some_and(|c| c.allows(shape))
+            })
     }
 }
 
@@ -1302,6 +1361,13 @@ impl SharedPage {
         report: &commonfabric_core_store::sequencer::BatchReport,
     ) {
         let Some(page) = slot else { return };
+        // A control refresh republishes the current head for one tab.
+        if report.changed.is_empty()
+            && page.generation == report.durable.generation
+            && page.batch == report.durable.batch
+        {
+            return;
+        }
         if page.generation != report.durable.generation
             || page.batch.checked_add(1) != Some(report.durable.batch)
             || report.changed.iter().any(|(key, _)| *key == page.key)
@@ -1586,16 +1652,11 @@ fn scanned(
 /// Whether a row of every label class in the space passes the checks a
 /// projection makes on the labels of each row it loads. Where one class
 /// fails, a row the request does not read can refuse the whole projection,
-/// so the projection has to load that row to decide. An event that runs
-/// without its person's session has none of a session's restrictions.
-pub(crate) fn admits_every_class(store: &LabelStore, peer: Option<&Peer>) -> bool {
+/// so the projection has to load that row to decide.
+pub(crate) fn admits_every_class(store: &LabelStore) -> bool {
     (0..)
         .map_while(|id| store.class_shape(id).map(|_| id))
-        .all(|id| {
-            admits_class(id, resolved_class(store, id), |label| {
-                peer.is_none_or(|p| p.verified.admits_label(label))
-            })
-        })
+        .all(|id| portable_class(id, resolved_class(store, id)))
 }
 
 /// A class with unbound expiry slots has no label for projection admission.
@@ -1603,22 +1664,28 @@ pub(crate) fn resolved_class(store: &LabelStore, id: u32) -> Option<&FactoredLab
     store.dictionary().resolve(store.label(id)?).ok()
 }
 
-fn admits_class(
-    id: u32,
-    shape: Option<&FactoredLabel>,
-    admits: impl FnOnce(&Label) -> bool,
-) -> bool {
+fn portable_class(id: u32, shape: Option<&FactoredLabel>) -> bool {
     let Some(shape) = shape else { return false };
     let label = Label {
         confidentiality: shape.confidentiality().to_vec(),
         integrity: shape.integrity().to_vec(),
     };
-    shape.exchange_units().is_empty() && (id != 0 || label == Label::default()) && admits(&label)
+    shape.exchange_units().is_empty() && (id != 0 || label == Label::default())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Turns the check on for the tests of this thread.
+    pub(crate) static CHECKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether `CF_CHECK_LOADS` asks each read to be computed a second time
 /// from every relation and compared.
 pub(crate) fn check_loads() -> bool {
+    #[cfg(test)]
+    if CHECKS.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CF_CHECK_LOADS").is_some())
 }

@@ -318,8 +318,13 @@ impl Fixture {
                 integrity: Vec::new(),
             })
             .unwrap();
-        let reader = Clearance::new(&make_principal(0, &[owner]), &[], MemoPosition::default());
-        let viewer = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+        let reader = Clearance::new(
+            &make_principal(0, &[owner]),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
+        let viewer = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None);
         let row = RowKey {
             relation: RELATION,
             id: mint(
@@ -1152,7 +1157,12 @@ fn kernel_refusals_discard_changes_and_enforce_integrity_and_deadlines() {
     };
     fixture.world.integrity.insert(
         PolicyId(0),
-        Clearance::new(&make_principal(0, &[]), &[floor], MemoPosition::default()),
+        Clearance::new(
+            &make_principal(0, &[]),
+            &[floor],
+            MemoPosition::default(),
+            None,
+        ),
     );
     plan.relations
         .get_mut(&RELATION)
@@ -1210,7 +1220,7 @@ fn kernel_refusals_discard_changes_and_enforce_integrity_and_deadlines() {
         .get_mut(&FIELD)
         .unwrap()
         .label = expired;
-    fixture.reader = Clearance::new(&make_principal(6, &[]), &[], MemoPosition::default());
+    fixture.reader = Clearance::new(&make_principal(6, &[]), &[], MemoPosition::default(), None);
     fixture.viewer = fixture.reader.clone();
     let refused = fixture.run(&plan, main, vec![fixture.link()], 128);
     assert_eq!(
@@ -1224,6 +1234,7 @@ fn kernel_refusals_discard_changes_and_enforce_integrity_and_deadlines() {
         &make_principal(0, &[Atom::User("owner".into())]),
         &[],
         MemoPosition::default(),
+        None,
     );
     let refused = fixture.run(
         &plan,
@@ -1917,6 +1928,7 @@ fn overwrite_with_a_sibling_certificate_satisfies_the_floor_and_stores_it() {
             enforcer: None,
         }],
         MemoPosition::default(),
+        None,
     );
     assert!(floor.allows(fixture.labels.resolve(&previous).unwrap()));
     assert!(floor.allows(fixture.labels.resolve(&replacement).unwrap()));
@@ -2121,6 +2133,7 @@ fn policy_certificate(fixture: &mut Fixture, policy: &str) -> (TimedLabel, Clear
             enforcer: None,
         }],
         MemoPosition::default(),
+        None,
     );
     (label, floor)
 }
@@ -2332,8 +2345,12 @@ fn row_exists_uses_the_same_clearance_and_label_for_presence_tombstone_and_absen
         } else {
             certified.clone()
         };
-        fixture.viewer =
-            Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default());
+        fixture.viewer = Clearance::new(
+            &make_principal(0, &[]),
+            &required,
+            MemoPosition::default(),
+            None,
+        );
         let mut world = fixture.world.clone();
         if !required.is_empty() {
             world.existence.insert(RELATION, observed.clone());
@@ -2863,6 +2880,132 @@ fn embeddings_check_the_bound_model_dimension_and_request_label() {
     );
     assert_eq!(*fields[&1].value, Value::Bool(false));
     assert!(!fields.contains_key(&2));
+}
+
+/// A declaration of readers that names the acting person is stored with the
+/// value. It limits neither the other writes of the event nor a later writer.
+#[test]
+fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
+    const OWN: PolicyId = PolicyId(0);
+    const OPEN: FieldId = FieldId(1);
+    let mut fixture = Fixture::new();
+    let public = fixture.public.clone();
+    let other = Label {
+        confidentiality: vec![vec![Atom::User("other".into())]],
+        ..Label::default()
+    };
+    let other = fixture.labels.intern(other).unwrap();
+    let mut plan = plan();
+    let person = PolicyAtom {
+        kind: atom_kind::USER,
+        parameters: vec![AtomParameter::Context {
+            value: ContextValue::Principal,
+        }],
+        guards: BTreeMap::new(),
+        evidence: BTreeMap::new(),
+    };
+    plan.policies.insert(
+        OWN,
+        PolicyDef {
+            integrity: IntegrityExpr::None,
+            confidentiality: Confidentiality {
+                clauses: BTreeSet::from([PolicyClause {
+                    alternatives: BTreeSet::from([person]),
+                }]),
+            },
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        panic!()
+    };
+    fields.insert(OPEN, fields[&FIELD].clone());
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    let open = relation.fields[&FIELD].clone();
+    relation.fields.insert(OPEN, open);
+    let ceiling = |label: &TimedLabel| WritePolicy {
+        ceiling: label.clone(),
+        integrity: None,
+    };
+    let world = &mut fixture.world;
+    let place = |field| Destination::Field(RELATION, field);
+    world.destinations.insert(place(OPEN), ceiling(&public));
+
+    // The collection declares the readers.
+    let mut private = plan.clone();
+    let policies = &mut private.relations.get_mut(&RELATION).unwrap().policies;
+    policies.existence = Some(OWN);
+    policies.declared_floor = Some(OWN);
+    let mut body = Body::new(&[ROW]);
+    let row = body.add(
+        Operation::RowCreate {
+            relation: RELATION,
+            site: SiteId([2; 32]),
+            record: v(0),
+        },
+        Some(OTHER),
+    );
+    let create = handler(&mut private, body.finish(ret(row.0)), &[]);
+    let record = fixture.public(Value::Int(4));
+    let record = fixture.public(Value::Record(BTreeMap::from([(FIELD.0, record)])));
+    let owner = fixture.secret.clone();
+    for (name, readers) in [("other", &other), ("owner", &owner)] {
+        let principal = fixture.public(Value::Principal(text(name)));
+        fixture
+            .world
+            .context
+            .insert(ContextValue::Principal, principal);
+        fixture.world.policies.insert(OWN, readers.clone());
+        fixture.reader = Clearance::new(
+            &make_principal(0, &[Atom::User(name.into())]),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
+        let run = fixture.run(&private, create, vec![record.clone()], 256);
+        let Change::Create(_, row) = &run.changes[0].change else {
+            panic!("{run:?}")
+        };
+        assert_eq!(&row.existence, readers);
+        assert_eq!(&row.fields[&FIELD].label, readers);
+        // The change itself was decided by public values.
+        assert_eq!(run.changes[0].label, public);
+    }
+
+    // One field declares them, and another person wrote its present value.
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.fields.get_mut(&FIELD).unwrap().floor = Some(OWN);
+    let world = &mut fixture.world;
+    world.destinations.insert(place(FIELD), ceiling(&owner));
+    for (field, declared, stored) in [(FIELD, &owner, other), (OPEN, &public, public.clone())] {
+        world
+            .field_labels
+            .insert((RELATION, field), declared.clone());
+        let row = world.rows.get_mut(&fixture.row).unwrap();
+        row.fields.insert(field, Datum::new(Value::Int(9), stored));
+    }
+    let mut body = Body::new(&[OTHER, INT]);
+    for field in [FIELD, OPEN] {
+        body.add(
+            Operation::RowSet {
+                row: v(0),
+                field,
+                value: v(1),
+            },
+            None,
+        );
+    }
+    let write = handler(&mut plan, body.finish(ret(1)), &[]);
+    let args = vec![fixture.link(), fixture.public(Value::Int(4))];
+    let run = fixture.run(&plan, write, args, 256);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let labels = run.changes.iter().map(|entry| match &entry.change {
+        Change::Set(_, _, value) => value.label.clone(),
+        change => panic!("{change:?}"),
+    });
+    assert_eq!(labels.collect::<Vec<_>>(), [owner, public]);
 }
 
 #[test]
