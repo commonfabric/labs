@@ -912,25 +912,7 @@ fn topics_dispatches_tagged_actions_and_projects_activity() {
         panic!()
     };
     assert_eq!(*card[&count.0].value, number(1.));
-    // Atomic admission joins the previous private query label into the
-    // public mode write. Exercise search on a preexisting words-mode snapshot.
-    let search = app.record(vec![Value::Enum(2), text("agen")]);
-    assert!(matches!(
-        app.invoke("setSearch", search, app.labels.public()),
-        Err(RunFault::WriteRefused(_))
-    ));
-    for (name, value) in [("mode", Value::Enum(2)), ("query", text("agen"))] {
-        let (key, id) = app.input(name);
-        let field = app
-            .world
-            .rows
-            .get_mut(&key)
-            .unwrap()
-            .fields
-            .get_mut(&id)
-            .unwrap();
-        *field = Datum::new(value, field.label.clone());
-    }
+    app.send("setSearch", vec![Value::Enum(2), text("agen")]);
     assert!(app.query(activity).is_empty());
     let Value::Array(hits) = app.output("textHits") else {
         panic!()

@@ -668,8 +668,11 @@ fn grouped_count_feeds_the_window_after_every_edit_restart_and_rebuild() {
                                 classes: &classes,
                             };
                             // Global counts cannot answer a single instance's query.
-                            let index =
-                                crate::eval::indexed::InstanceIndex::new(s, SOURCE, [1; 32]);
+                            let index = crate::eval::indexed::InstanceIndex::new(
+                                s,
+                                SOURCE,
+                                commonfabric_core_store::binding::RowScope::space([1; 32]),
+                            );
                             let scoped = eval.with_instance_prefix(query, &index, &classes);
                             assert!(
                                 scoped

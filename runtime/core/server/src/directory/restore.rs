@@ -1154,6 +1154,9 @@ pub(super) fn transfer_engine_intent(
 /// The limits of a scan caused by a change in another instance.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Follow {
+    /// A run whose recorded answer continues the chain (VIEW-70).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<[u8; 32]>,
     /// A read or a change in another space can start a chain without a
     /// press in the local batch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

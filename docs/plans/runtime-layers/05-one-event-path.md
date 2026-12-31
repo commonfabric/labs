@@ -46,7 +46,7 @@ rules and the commit.
 | An agent, a sender, a restricted session | no | exported verbs | senders only |
 | Evidence, effects, new instances | no | yes | yes |
 | Paired edits, branches, a system verb | no | yes | no |
-| Calls to instances of the space, also with writes and from a called handler | yes | yes, not on a branch, from a response or to an instance that the event creates | "unsupported" |
+| Calls to instances of the space, also with writes and from a called handler | yes | yes, including an instance the event creates, except on a branch or from a response | "unsupported" |
 | A called handler that uses a `PerSession` value | "Unbound provider session" | `unsupported` | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
@@ -108,7 +108,7 @@ enum RowOwner { Instance, Author }
 ## Changes
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
-present choice until 7, so each change leaves `main` working. 1, 4c, 4e and 6 need
+present choice until 7, so each change leaves `main` working. 1, 4c and 6 need
 nothing, 4d needs a ruling in `commonfabric/specs`, 4b needs 2, 7 needs 2, 4b and
 6, 11 comes directly after 7 if its trial succeeds, 8 and 9 follow in order, and
 10 comes at the end, because no person notices it. Open pull requests that come
@@ -217,11 +217,6 @@ This decides something about labels, so a pull request in `commonfabric/specs`
 comes first. *Tests:* a page changes a public count and calls a verb that throws
 if a private number is large; the event is refused for each number, and it commits
 if only the readers of the number may read the count.
-
-**4e. Calls to a new instance.** (+200/-20) An event can create an instance but
-cannot call it, because the store has it only after the commit. Load such an
-instance from its staged creation, so that `const slip = Slip({}); slip.note({
-text })` works in one handler.
 
 **6. Cost.** (+350/-150) Open `LabelStore` once for each event. Record the
 figures under [Cost](#cost) in the pull request. If one is missed, the same

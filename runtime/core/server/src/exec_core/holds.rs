@@ -609,7 +609,11 @@ fn collect(
     }
     if let Some(directory) = directory {
         let complete = read.store.read_accounted(|snapshot| {
-            let owner = &directory.instance;
+            let owner = directory.collection_scope(
+                relation,
+                plan.relations[&relation].scope,
+                read.actor.principal,
+            );
             let count = read.collection_len(snapshot, key, owner)?;
             if count > limit {
                 return Ok(false);
