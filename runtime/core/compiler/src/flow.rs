@@ -141,6 +141,8 @@ pub(crate) struct Sink {
     /// checks each write against that one.
     pub earlier: Rc<Trace>,
     pub ceiling: Vec<PolicyId>,
+    /// The writer policy of the field or collection membership being changed.
+    pub writers: Option<PolicyId>,
     pub dynamic: bool,
 }
 
