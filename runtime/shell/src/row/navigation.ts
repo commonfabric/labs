@@ -77,16 +77,26 @@ export function spaceNavigation(
     link.append(icon(tool), element("span", link.title));
     nav.append(link);
   }
-  const personalLink = element("a", "Personal space");
+  const personalLink = element("a");
+  const personalTitle = element("span", "Personal space");
   personalLink.href = home;
-  personalLink.prepend(icon("house"));
+  personalLink.append(icon("house"), personalTitle);
   if (personal) personalLink.setAttribute("aria-current", "location");
   const list = element("div");
   const identities = element("div");
   menu.append(element("h2", "My Spaces"), personalLink);
   action(menu, "Create a space", create).prepend(icon("plus"));
   menu.append(list, identities, appearanceControl());
-  return { nav, menu, title, list, identities, historyLink };
+  return {
+    nav,
+    menu,
+    title,
+    list,
+    identities,
+    historyLink,
+    personalLink,
+    personalTitle,
+  };
 }
 
 /** Shell styles stay outside the pattern's controls and embedded hosts. */
@@ -110,12 +120,11 @@ export const shellStyles = `
   ) {
     padding-block:12px
   }
-  > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))):has(
+  > main:not(.row-panel):not(:has(> :not(cf-theme))):has(
     > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
     > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
   ) {
     max-width:none; padding:0; flex:1 0 0; min-height:min(32rem, calc(100dvh - 58px));
-    & > p[role=alert] { padding:12px clamp(12px, 3vw, 32px) }
   }
   > main:not(.row-panel) {
     & :where(cf-iframe) { min-height:min(28rem, 65dvh) }
@@ -134,7 +143,7 @@ export const shellStyles = `
     }
     & [data-cf-sized] > cf-iframe { flex:1 1 0; min-height:0 }
   }
-  > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))) {
+  > main:not(.row-panel):not(:has(> :not(cf-theme))) {
     & > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
     & > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child {
       flex:1 1 0; min-height:0
@@ -147,7 +156,7 @@ export const shellStyles = `
     border:1px solid var(--shell-divider); border-radius:8px; font:14px/1.5 system-ui;
     &:empty { padding:0; border:0 }
   }
-  > :where(nav, aside, section, .row-messages, .row-panel) {
+  > :where(nav, aside, section, .row-messages, .row-panel, [role=status]) {
     color:var(--font-color); font:14px/1.5 system-ui;
     & a { color:inherit; text-decoration:none }
     & button, & input, & select, & textarea {
@@ -268,7 +277,7 @@ export const shellStyles = `
     > nav a:not(:first-of-type) span, > nav a:has(bdi:not(:empty)) span { display:none }
     > nav a > svg { width:19px }
     > main { padding-block:16px 32px }
-    > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))):has(
+    > main:not(.row-panel):not(:has(> :not(cf-theme))):has(
       > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
       > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
     ) { padding:0; min-height:min(32rem, calc(100dvh - 54px)) }

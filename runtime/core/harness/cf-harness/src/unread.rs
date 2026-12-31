@@ -87,7 +87,7 @@ mod tests {
             serde_json::to_value(harness_kit::scenario::kit_base_profile().unwrap()).unwrap();
         let mut provider = json!({
             "name": "bakery", "trust": "mediator", "required": true, "tools": ["list"],
-            "source": { "tool_endpoint": { "connect": { "loopback": "127.0.0.1:1" },
+            "source": { "tool_endpoint": { "recipient":"deployment", "connect": { "loopback": "127.0.0.1:1" },
                                            "secret": { "value": "kept" } } },
         });
         let spaced = format!("{SECRET} {SECRET}");

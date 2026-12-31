@@ -158,6 +158,65 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// A key made from the row alone can be computed before anyone types
+    /// a query. A callback that captures a value still runs in its frame.
+    fn row_embedding(&self, f: &Frame, key: &'a Expression<'a>) -> Result<bool> {
+        let Expression::ArrowFunctionExpression(arrow) = key.get_inner_expression() else {
+            return Ok(false);
+        };
+        let body = Body::arrow(arrow);
+        let [param] = body.params.items.as_slice() else {
+            return Ok(false);
+        };
+        let Some(row) = param
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return Ok(false);
+        };
+        let Some(Expression::StaticMemberExpression(result)) =
+            body.returned().map(Expression::get_inner_expression)
+        else {
+            return Ok(false);
+        };
+        let Expression::CallExpression(call) = result.object.get_inner_expression() else {
+            return Ok(false);
+        };
+        if body.body.statements.len() != 1
+            || result.property.name != "result"
+            || !matches!(self.graph.operation(&f.file,call)?,Ty::Author(n) if n=="embed")
+        {
+            return Ok(false);
+        }
+        let Some(opts) = call.arguments.first().and_then(Argument::as_expression) else {
+            return Ok(false);
+        };
+        let opts = options(f, opts)?;
+        let Some(&text) = opts.get("text") else {
+            return Ok(false);
+        };
+        let mut parts = vec![text];
+        let mut reads_row = false;
+        while let Some(part) = parts.pop() {
+            match part.get_inner_expression() {
+                Expression::StringLiteral(_) => {}
+                Expression::BinaryExpression(e) if e.operator.as_str() == "+" => {
+                    parts.extend([&e.left, &e.right]);
+                }
+                Expression::TemplateLiteral(t) => parts.extend(t.expressions.iter()),
+                Expression::StaticMemberExpression(m)
+                    if matches!(m.object.get_inner_expression(),Expression::Identifier(id)
+                        if self.graph.sources[f.file.as_str()].refs.get(&id.span.start)==Some(&row)) =>
+                {
+                    reads_row = true;
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(reads_row)
+    }
+
     fn set_index(&mut self, f: &mut Frame, local: LocalId, value: ValueId) -> Result<()> {
         let mut arm = self.branch_frame(f, 0)?;
         let unit = self.literal(&mut arm, TypeDef::Unit, Literal::Unit);
@@ -339,17 +398,17 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn space_member_type(&mut self) -> TypeId {
         let role = self.ty(viewer_role_type());
         let subject = self.ty(TypeDef::Principal);
+        let group = self.ty(TypeDef::String);
+        let optional = |ty| FieldType {
+            optional: true,
+            ..field_type(ty)
+        };
         self.record_type(
-            vec!["role".into(), "subject".into()],
+            vec!["group".into(), "role".into(), "subject".into()],
             [
-                (0, field_type(role)),
-                (
-                    1,
-                    FieldType {
-                        optional: true,
-                        ..field_type(subject)
-                    },
-                ),
+                (0, optional(group)),
+                (1, field_type(role)),
+                (2, optional(subject)),
             ]
             .into(),
         )
@@ -687,6 +746,13 @@ impl<'a> Lower<'a, '_> {
         if name == "decode" {
             return self.decode(f, c, args[0]);
         }
+        if name == "parseMail" {
+            let raw = self.expr(f, args[0])?;
+            let mail = self.graph.checked(&f.file, c.span)?.clone();
+            let mail = self.scalar(&mail)?;
+            let mail = self.plan.types[mail.0 as usize].clone();
+            return Ok(self.library(f, Op::ParseMail, mail, vec![raw]));
+        }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;
             let ty = self.ty(TypeDef::Vector {
@@ -719,13 +785,18 @@ impl<'a> Lower<'a, '_> {
                 interval,
                 effects::Response::Embedding,
             )?;
+            let path = &self.sites[&(f.file.clone(), c.span.start)];
+            let rule = RuleId(self.lock.relations.active[path]);
+            let mut trace = text.trace;
+            trace.insert(self.influence(f, &sink, c.span, None, true));
             return Ok(f.push(
                 ty,
-                Operation::Embedding {
-                    sink,
-                    text: text.id,
+                Operation::Request {
+                    rule,
+                    arguments: vec![text.id],
+                    owner: f.slots.get("$embeddingRow").map(|row| row.id),
                 },
-                text.trace,
+                trace,
             ));
         }
         if !matches!(name, "searchText" | "nearest") {
@@ -845,18 +916,24 @@ impl<'a> Lower<'a, '_> {
                     kind: RefKind::RowRef { .. }
                 }
             );
+        let per_row = !text && self.relation(row).is_ok() && self.row_embedding(f, key)?;
         let given = matches!(ranker, Ranker::Index(_));
         let keys = if let Ranker::Index(keys) = ranker {
             keys
-        } else if direct {
+        } else if direct || per_row {
             let mut extractor = self.frame(&f.file, true);
             let param = extractor.param(row);
+            if per_row {
+                extractor
+                    .slots
+                    .insert("$embeddingRow".into(), param.clone());
+            }
             let fields = self.callback_value(&mut extractor, key, param)?;
             extractor.block.exit = Exit::Return {
                 value: Some(fields.id),
             };
             let function = self.finish(extractor, fields.ty, false)?;
-            self.rank_map(f, rows.clone(), key_ty, true, |this, inner, v| {
+            self.rank_map(f, rows.clone(), key_ty, direct, |this, inner, v| {
                 let (_, resolved) = this.resolve_row(inner, v)?;
                 Ok(inner.push(
                     key_ty,

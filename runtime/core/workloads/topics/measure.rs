@@ -466,6 +466,7 @@ fn parked_figures(base: &Path) {
     for history in SIZES {
         let path = base.join(format!("parked-{history}"));
         let mut board = Fixture::new(&path, false, false);
+        board.follow_filing_window();
         board.seed(100, |_| String::new());
         let before = positions(&mut board);
         let relation = board.engine.key(TOPICS);

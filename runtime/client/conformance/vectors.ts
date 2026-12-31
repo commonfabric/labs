@@ -132,7 +132,8 @@ function checkMessages() {
       messages.outcomes,
     ]
   ) {
-    for (const v of [...group.accepted, ...group.skipped]) {
+    const unknown = "unknown" in group ? group.unknown : [];
+    for (const v of [...group.accepted, ...group.skipped, ...unknown]) {
       checkMessage(v);
       if ("after" in v) {
         const next = group.accepted.find((item) => item.value.kind === v.after);

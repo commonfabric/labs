@@ -32,7 +32,7 @@ import {
   type TextEdit,
   textHandler,
 } from "../src/protocol/mod.ts";
-import { chrome, root, unitOnly, withShell } from "./browser.ts";
+import { checkAuthor, chrome, root, unitOnly, withShell } from "./browser.ts";
 
 import { receive } from "./directory.ts";
 
@@ -425,7 +425,13 @@ describe("shared-note", { ignore: unitOnly }, () => {
         const thread = viewer.page.locator("article");
         await thread.getByText(comment, exact).waitFor();
         expect(await thread.locator("blockquote").innerText()).toBe(quote);
-        await thread.getByText("Alice", exact).waitFor();
+        await checkAuthor(
+          thread,
+          "Comment posted by",
+          "Alice",
+          alice,
+          viewer,
+        );
         expect(await viewer.button("Delete").count()).toBe(
           viewer === alice ? 1 : 0,
         );
@@ -444,11 +450,26 @@ describe("shared-note", { ignore: unitOnly }, () => {
       async function checkReply(viewer: Viewer) {
         const thread = viewer.page.locator("article");
         await thread.getByText(reply, exact).waitFor();
-        await thread.getByText("Bob", exact).waitFor();
+        await checkAuthor(thread, "Reply posted by", "Bob", bob, viewer);
       }
 
       for (const viewer of viewers) await checkReply(viewer);
-      await alice.click("Resolve");
+      await alice.hold();
+      await commitGesture(alice.socket, async () => {
+        await alice.button("Resolve").click();
+        await alice.page.locator("html[data-held='1']").waitFor({
+          state: "attached",
+        });
+        const preview = alice.page.getByText("Resolved", exact);
+        await preview.waitFor();
+        expect(await preview.getAttribute("aria-busy")).toBe("true");
+        expect(await bob.page.getByText("Resolved", exact).count()).toBe(0);
+        await bob.button("Resolve").waitFor();
+        await alice.release();
+      });
+      await alice.page.getByText("Resolved", exact).and(
+        alice.page.locator("span:not([aria-busy])"),
+      ).waitFor();
       await bob.page.getByText("Resolved", exact).waitFor();
 
       await Promise.all(viewers.map((viewer) => viewer.reload()));

@@ -639,13 +639,7 @@ fn summarize(body: &mut Body, index: ConstantId, rows: ValueId) -> [ValueId; 2] 
     [first, count]
 }
 
-// T-EFFECT-23
-/// No response is stored for the reference, so each request is pending. What
-/// the request holds decides which one it is.
-#[test]
-fn a_request_is_pending_with_the_label_of_everything_that_it_holds() {
-    let mut fixture = Fixture::new();
-    let (mut plan, _) = query_fixture(&mut fixture);
+fn demand_rule(plan: &mut ExecutablePlan) -> RuleId {
     let rule = RuleId(0);
     plan.rules.insert(
         rule,
@@ -662,6 +656,83 @@ fn a_request_is_pending_with_the_label_of_everything_that_it_holds() {
             },
         },
     );
+    rule
+}
+
+#[test]
+fn a_request_for_an_embedding_reads_the_service_answer_and_its_label() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let rule = demand_rule(&mut plan);
+    let bytes = add_type(&mut plan, TypeDef::Bytes);
+    plan.queries.get_mut(&QueryId(2)).unwrap().parameters = [TEXT, bytes]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ty)| Parameter {
+            id: ParameterId(i as u32),
+            ty,
+            source: ParameterSource::Caller,
+        })
+        .collect();
+    let mut body = Body::new(&[TEXT]);
+    let asked = body.add(
+        Operation::Request {
+            rule,
+            arguments: vec![v(0)],
+            owner: None,
+        },
+        Some(ROW),
+    );
+    let main = handler(&mut plan, body.finish(ret(asked.0)), &[]);
+    for sink in ["pending", "failed", "embedder"] {
+        plan.effects.insert(
+            EffectId(rule.0),
+            EffectDef {
+                sink: text(sink),
+                request: FunctionId(0),
+                response: ROW,
+                repeatable: true,
+                receiver: HandlerId(0),
+                request_label: LabelExpr::Dynamic,
+            },
+        );
+        fixture.world.embeddings.insert(
+            sink.into(),
+            EmbeddingBinding {
+                model: [1; 32],
+                dimension: 2,
+                recipient: Recipient::Service,
+                response: fixture.secret.clone(),
+            },
+        );
+        let input = fixture.public(Value::Text(text("query")));
+        let result = fixture.run(&plan, main, vec![input], 256).result.unwrap();
+        let Value::Record(fields) = &*result.value else {
+            panic!()
+        };
+        assert_eq!(*fields[&1].value, Value::Bool(sink == "pending"));
+        assert_eq!(fields[&1].label, fixture.secret);
+        match sink {
+            "pending" => assert_eq!(fields.len(), 1),
+            "failed" => assert_eq!(*fields[&0].value, Value::Text(text("unavailable"))),
+            _ => {
+                assert_eq!(fields[&2].label, fixture.secret);
+                assert!(
+                    matches!(&*fields[&2].value, Value::Vector { components, .. } if components.len() == 2)
+                );
+            }
+        }
+    }
+}
+
+// T-EFFECT-23
+/// No response is stored for the reference, so each request is pending. What
+/// the request holds decides which one it is.
+#[test]
+fn a_request_is_pending_with_the_label_of_everything_that_it_holds() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let rule = demand_rule(&mut plan);
     let pending = FieldType {
         ty: BOOL,
         optional: false,
@@ -1151,6 +1222,7 @@ fn materialization_enforces_the_same_field_integrity_as_row_get() {
             enforcer: None,
         }],
         MemoPosition::default(),
+        None,
     );
     fixture.world.integrity.insert(requirement, floor);
     let target = fixture
@@ -1389,4 +1461,50 @@ fn scalar_distinct_projects_the_canonical_key_after_witnesses_reorder() {
         *initial.result.unwrap().value,
         Value::Array(vec![fixture.public(Value::Int(17))])
     );
+}
+
+#[test]
+fn a_literal_vector_and_a_number_list_have_the_same_distance_as_their_components() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let array = add_type(&mut plan, TypeDef::Array { element: NUMBER });
+    let vector = add_type(
+        &mut plan,
+        TypeDef::Vector {
+            source: VectorSource::Numbers,
+        },
+    );
+    let first = plan.constants.len() as u32;
+    plan.constants.push(Constant::Value {
+        ty: array,
+        value: Literal::Array {
+            elements: [4.0, 6.0]
+                .map(|n| Literal::Number {
+                    value: Number::new(n),
+                })
+                .into(),
+        },
+    });
+    plan.constants.push(Constant::Value {
+        ty: vector,
+        value: Literal::Vector {
+            origin: VectorOrigin::Numbers,
+            components: [1.0, 2.0].map(|n| Component::new(n).unwrap()).into(),
+        },
+    });
+    let mut body = Body::new(&[]);
+    let numbers = body.add(constant(first), Some(array));
+    let left = body.add(Operation::ToVector { numbers }, Some(vector));
+    let right = body.add(constant(first + 1), Some(vector));
+    let distance = body.add(
+        Operation::Distance {
+            left,
+            right,
+            metric: Metric::Euclidean,
+        },
+        Some(NUMBER),
+    );
+    let main = handler(&mut plan, body.finish(ret(distance.0)), &[]);
+    let result = fixture.run(&plan, main, vec![], 1024).result.unwrap();
+    assert_eq!(*result.value, Value::Number(Number::new(5.0)));
 }

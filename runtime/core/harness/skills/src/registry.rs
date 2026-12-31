@@ -5,7 +5,7 @@ use crate::{Settings, fault};
 use harness_loop::Fault;
 use harness_records::{Digest, Label, ProviderSource, SnapshotProfile};
 use rustix::fs::{Dir, Mode, OFlags, openat};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -31,6 +31,7 @@ pub(crate) struct Pin {
 pub(crate) struct Skill {
     directory: PathBuf,
     description: String,
+    pub invocation: Invocation,
     files: BTreeMap<String, Digest>,
     digest: Digest,
     commit: Option<String>,
@@ -43,13 +44,13 @@ pub(crate) struct Registry {
     diagnostics: Vec<&'static str>,
 }
 
-fn component(name: &str) -> bool {
+pub(crate) fn component(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && !name.contains(['/', '\\', ':'])
         && !name.chars().any(char::is_control)
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     name.len() <= 64
         && name.split('-').all(|part| {
             !part.is_empty()
@@ -59,7 +60,7 @@ fn valid_name(name: &str) -> bool {
         })
 }
 
-fn open(parent: &File, name: &str, directory: bool) -> io::Result<File> {
+pub(crate) fn open(parent: &File, name: &str, directory: bool) -> io::Result<File> {
     if !component(name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -70,7 +71,7 @@ fn open(parent: &File, name: &str, directory: bool) -> io::Result<File> {
     Ok(openat(parent, name, flags, Mode::empty())?.into())
 }
 
-fn directory(path: &Path) -> io::Result<File> {
+pub(crate) fn directory(path: &Path) -> io::Result<File> {
     let mut dir = File::open("/")?;
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -140,7 +141,7 @@ fn check_root(root: &Path, home: &Path, work: &Path) -> Result<(), Fault> {
     Ok(())
 }
 
-fn read(root: &Path, relative: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn read(root: &Path, relative: &str) -> io::Result<Vec<u8>> {
     let mut dir = directory(root)?;
     let mut parts = relative.split('/').peekable();
     while let Some(name) = parts.next() {
@@ -164,7 +165,7 @@ fn read(root: &Path, relative: &str) -> io::Result<Vec<u8>> {
 }
 
 #[derive(Default)]
-struct Budget {
+pub(crate) struct Budget {
     entries: usize,
     bytes: usize,
     #[cfg(test)]
@@ -205,7 +206,7 @@ impl Budget {
         Ok(data)
     }
 
-    fn scan(
+    pub fn scan(
         &mut self,
         root: &Path,
         sub: &str,
@@ -230,15 +231,52 @@ impl Budget {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct Manifest {
-    name: String,
-    description: String,
+pub(crate) struct Manifest {
+    pub name: String,
+    pub description: String,
     #[serde(default)]
     disable_model_invocation: bool,
     user_invocable: Option<bool>,
 }
 
-fn manifest(bytes: &[u8]) -> Option<Manifest> {
+/// How a skill can be selected through the skills provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Invocation {
+    #[default]
+    Either,
+    Explicit,
+    Model,
+}
+
+impl Invocation {
+    pub fn accepts(self, name: &str, evidence: &[harness_records::PromptEvidence]) -> bool {
+        if self == Self::Either {
+            return true;
+        }
+        // The loop supplies only verified commands of this turn. The model
+        // cannot select an explicit invocation with a tool argument.
+        let digest = Digest::of(format!("/{name}").as_bytes()).to_bytes();
+        let named = evidence
+            .iter()
+            .any(|e| e.influence.0.value_digest == digest);
+        named == (self == Self::Explicit)
+    }
+}
+
+impl Manifest {
+    pub fn invocation(&self) -> Invocation {
+        if self.disable_model_invocation {
+            Invocation::Explicit
+        } else if self.user_invocable == Some(false) {
+            Invocation::Model
+        } else {
+            Invocation::Either
+        }
+    }
+}
+
+pub(crate) fn manifest(bytes: &[u8]) -> Option<Manifest> {
     let text = std::str::from_utf8(bytes).ok()?.replace("\r\n", "\n");
     let rest = text.strip_prefix("---\n")?;
     let (yaml, _) = rest.split_once("\n---").filter(|(yaml, body)| {
@@ -248,13 +286,48 @@ fn manifest(bytes: &[u8]) -> Option<Manifest> {
     (valid_name(&m.name)
         && !m.description.trim().is_empty()
         && m.description.len() <= 2048
-        && !m.disable_model_invocation
-        && m.user_invocable != Some(false))
+        && (!m.disable_model_invocation || m.user_invocable != Some(false)))
     .then_some(m)
 }
 
 fn invalid() -> Fault {
     fault("A skill root, pin, resource or manifest is unavailable or exceeds its bound.")
+}
+
+/// Where the profile's sandbox sees `directory`. Any mount that overlaps
+/// `area`, which holds the directory, is read-only and carries the label.
+pub(crate) fn guest(
+    directory: &Path,
+    area: &Path,
+    profile: &SnapshotProfile,
+    label: &Label,
+) -> Result<Option<String>, Fault> {
+    let sandbox = profile
+        .providers
+        .iter()
+        .any(|p| matches!(&p.source,ProviderSource::BuiltIn{provider,..} if provider=="sandbox"));
+    let directory = Location::skill(directory)?;
+    let area = Location::skill(area)?;
+    let mut guest = None;
+    for mount in &profile.mounts {
+        let source = Location::resolve(Path::new(&mount.source))?;
+        if area.overlaps(&source) {
+            if mount.writable || mount.label.as_ref().unwrap_or(&Label::default()) != label {
+                return Err(fault(
+                    "A skill mount must be read-only and carry its source label.",
+                ));
+            }
+            if directory.id == source.id {
+                guest = Some(mount.target.clone());
+            }
+        }
+    }
+    if sandbox && guest.is_none() {
+        return Err(fault(
+            "Each skill needs a read-only sandbox mount at its directory.",
+        ));
+    }
+    Ok(guest)
 }
 
 impl Skill {
@@ -264,6 +337,7 @@ impl Skill {
         let digest = Digest::of(&serde_json::to_vec(&files).unwrap());
         Ok(Self {
             directory: path.into(),
+            invocation: manifest.invocation(),
             description: manifest.description,
             files,
             digest,
@@ -351,28 +425,7 @@ impl Skill {
     }
 
     fn mount(&mut self, profile: &SnapshotProfile, label: &Label) -> Result<(), Fault> {
-        let sandbox = profile.providers.iter().any(
-            |p| matches!(&p.source,ProviderSource::BuiltIn{provider,..} if provider=="sandbox"),
-        );
-        let location = Location::skill(&self.directory)?;
-        for mount in &profile.mounts {
-            let source = Location::resolve(Path::new(&mount.source))?;
-            if location.overlaps(&source) {
-                if mount.writable || mount.label.as_ref().unwrap_or(&Label::default()) != label {
-                    return Err(fault(
-                        "A skill mount must be read-only and carry its source label.",
-                    ));
-                }
-                if location.id == source.id {
-                    self.guest = Some(mount.target.clone());
-                }
-            }
-        }
-        if sandbox && self.guest.is_none() {
-            return Err(fault(
-                "Each skill needs a read-only sandbox mount at its directory.",
-            ));
-        }
+        self.guest = guest(&self.directory, &self.directory, profile, label)?;
         Ok(())
     }
 
@@ -476,7 +529,13 @@ impl Registry {
     }
 
     pub fn catalog(&self) -> Value {
-        json!({"skills":self.skills.iter().map(|(name,skill)|skill.summary(name)).collect::<Vec<_>>(),"diagnostics":self.diagnostics})
+        let skills = self
+            .skills
+            .iter()
+            .filter(|(_, skill)| skill.invocation != Invocation::Explicit)
+            .map(|(name, skill)| skill.summary(name))
+            .collect::<Vec<_>>();
+        json!({"skills":skills,"diagnostics":self.diagnostics})
     }
 }
 
@@ -558,6 +617,7 @@ mod tests {
                 roots: vec![],
                 pins: vec![pin_at(registry)],
                 host_scripts: BTreeMap::new(),
+                acquired: None,
             };
             assert!(
                 Registry::discover(&settings, &profile, &home, &work, &Label::default()).is_err()
@@ -687,7 +747,10 @@ mod tests {
             ("c", &HEADER.replace("starter", "hidden")),
             (
                 "disabled",
-                &HEADER.replace("allowed-tools: [extra]", "user-invocable: false"),
+                &HEADER.replace(
+                    "allowed-tools: [extra]",
+                    "user-invocable: false\ndisable-model-invocation: true",
+                ),
             ),
             ("missing", "---\nname: missing\n---\n"),
             ("malformed", "---\nname: bad--name\ndescription: bad\n---\n"),
