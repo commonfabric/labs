@@ -80,9 +80,8 @@ type State = {
 interface Written { note: Words; sign: Words; fail: Words; shown: string }
 type SlipState = {lines: Default<{text: string}[], []>; prefix: Default<string, "">};
 const line = handler<{text: string}, SlipState>(({text}, s) => {
-    for (const row of s.lines) {
-        if (row.text === "start") row.text = "edited";
-    }
+    const row = s.lines.find(line => line.text === "start");
+    if (row !== undefined) row.text = "edited";
     s.lines.push({text: s.prefix + text});
 });
 const sign = handler<RequiresOwner<{text: string}>, SlipState>(({text}, s) => {

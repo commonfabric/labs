@@ -4717,6 +4717,10 @@ impl Child {
         .ok()?;
         // DATA-32 admits first rows only in public lists with public fields.
         for (&relation, seeds) in &self.rows {
+            if seeds.is_empty() {
+                continue;
+            }
+            let indexes = binding::Snapshot::creation_indexes(&self.plan, relation).ok()?;
             for (index, values) in seeds.iter().enumerate() {
                 let row = commonfabric_core_exec::space_instance::initial_occurrence(
                     &live.application.identity,
@@ -4724,7 +4728,7 @@ impl Child {
                     relation,
                     index as u64,
                     values.clone(),
-                    &[],
+                    &indexes,
                     0,
                 );
                 rows.push(client::ConfirmedRow {
