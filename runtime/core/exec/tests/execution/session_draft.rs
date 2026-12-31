@@ -984,7 +984,7 @@ fn a_press_waits_only_for_a_value_that_it_reads() {
         assert_eq!(next.event.is_none(), waits, "{what:?}");
         assert_eq!(next.wait.is_some(), waits, "{what:?}");
         if let Some(wait) = next.wait {
-            assert_eq!(wait.earlier, [earlier.id.clone()], "{what:?}");
+            assert_eq!(wait.earlier, std::slice::from_ref(&earlier.id), "{what:?}");
             core.frame(settled(2, earlier.id, Outcome::Committed))
                 .unwrap();
             core.tick(4.).unwrap();
