@@ -973,7 +973,12 @@ impl Read<'_> {
             let selection = &self.host.installations[&self.policy.instance].selection;
             let restrict_index = !plan.interface.field_scopes.is_empty() || selection.scoped();
             let mut counters = EvalCounters::default();
-            let walk = self.store.read_accounted(|snapshot| {
+            let share =
+                !historical
+                    && self.host.released_page.as_ref().is_some_and(|page| {
+                        page.prefix(verified.hash(), self.policy.time).is_some()
+                    });
+            let project = |snapshot: &binding::Snapshot| {
                 // Input singletons can have synthetic defaults or reference
                 // values that supersede the stored columns in this projection.
                 let stored_collection = |relation| {
@@ -1120,6 +1125,14 @@ impl Read<'_> {
                                         self.actor.principal,
                                     ),
                                 );
+                                if let Some(page) = self.released_page(
+                                    key(plan, relation),
+                                    &directory.collection_instance(relation),
+                                ) && let Some(prefix) =
+                                    page.prefix(verified.hash(), self.policy.time)
+                                {
+                                    index.use_prefix(prefix, self.policy.time as i64);
+                                }
                                 evaluator.with_instance_prefix(
                                     view.query,
                                     &index,
@@ -1179,6 +1192,11 @@ impl Read<'_> {
                                 needed.extend(&missing_inputs);
                                 return Err(Refusal::Missing);
                             };
+                            if let Some(relation) = source
+                                && let Some(proof) = &mut projection.prefix
+                            {
+                                proof.keep_prefix(key(plan, relation), reader);
+                            }
                             page = rows;
                             bounded = reader
                                 .with_instance_page(&page, bound)
@@ -1314,7 +1332,12 @@ impl Read<'_> {
                     applied = bindings;
                 }
                 Ok(walk)
-            })?;
+            };
+            let walk = if share {
+                self.store.read_projection(project)?
+            } else {
+                self.store.read_accounted(project)?
+            };
             if matches!(walk, Err(Refusal::Refused))
                 && demand.projected_only
                 && counters.clearance_denied

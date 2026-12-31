@@ -298,11 +298,12 @@
     "presses": {
       "Mark 1.3": {
         "local": true,
-        "firstRows": 33,
+        "firstRows": 13,
         "bytes": 5861,
-        "rows": 34,
+        "rows": 15,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 396
       },
       "Count for me": {
         "local": true,
@@ -314,9 +315,10 @@
       "Mark 1.3, 10 visitors": {
         "local": true,
         "bytes": 5861,
-        "rows": 73,
+        "rows": 16,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 493
       },
       "Count for me, 10 visitors": {
         "local": true,
@@ -521,14 +523,14 @@
     },
     "presses": {
       "The shop is open. Close it.": {
-        "local": false,
+        "local": true,
         "bytes": 13283,
         "rows": 29,
         "syncs": 1,
         "transactions": 1
       },
       "The shop is closed. Open it.": {
-        "local": false,
+        "local": true,
         "bytes": 13657,
         "rows": 29,
         "syncs": 1,
