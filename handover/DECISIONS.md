@@ -1,13 +1,23 @@
 # Decisions for Berni
 
 Branch: `codex/runtime-features-plan`
-Last updated: 2026-12-27 21:22 (UTC-5)
+Last updated: 2026-12-31 09:46 (UTC-5)
 
 This file tracks open trade-offs, design questions, and PRs that need Berni's call before merging or closing. Pure wins without big trade-offs are merged directly once verified, self-reviewed, green in CI, and cleared through the required complete run.
 
-## Operational status (2026-12-27 21:22 UTC-5)
+## Operational status (2026-12-31 09:46 UTC-5)
 
-- **67 PRs landed on `main` (`4aaa21766a`).**
+- **209 PRs landed on `main` (`acd36aeeaa`) · All Q1–Q18 questions decided by Berni!**
+- **Dec 31 decisions from Berni (Q9–Q18):**
+  - **Q9 (`specs#169`):** Merged by Berni in `commonfabric/specs` -> refresh snapshot & drop `SPEC-PENDING` on `#11150`.
+  - **Q10 (`"me or the team"`):** Option A — static at write time (`rowAuthor | Group<"team">`).
+  - **Q11 (`specs#173` / `#168`):** Option A — yes to both (allow tainted agent text in declared-reader fields; close `specs#168` once `specs#173` merges).
+  - **Q12 (`#11164`):** Not worried about keeping the leak open; build per-viewer cursors / compact reconnect diffs (**Option B**) *only if* they make a material difference on faster connections — otherwise merge `#11164` (**Option A**). Needs fast-connection measurement first.
+  - **Q13 (`plan-upgrades.md` Q8/Q10/Q11/Q15; defer Q3–Q7/Q9):** Approved as recommended, **with guardrail**: come back to Berni if Q10 or Q15 require heavy extra tracking machinery.
+  - **Q14–Q15 (Showcase + 52 obsolete PRs `<= #10531`):** Approved, **explicitly excluding `#11165` and `#11472`** (which Claude will finish or supersede). Closing the 52 obsolete PRs (`#3861`–`#10531`) now; keeping the 11 keep/review PRs (`#10570`–`#10846`).
+  - **Q16 (`13.2` — Deleting a row with `TrustedActionWrite`):** Option A (require declared press to delete the row) **AND** update the spec so it is explicit that deletes are writes.
+  - **Q17 (`runtime/agent-browsing/` custom rules):** Option B is fine *if* the end state (`8.8` standing instructions) comes soon (part of this plan) and does not limit functionality.
+  - **Q18 (`#11649` DEFLATE vs Option C structural dedup):** Option A (`#11649`) is fine AND Option C is a major perf win too — `#11692` (Option C zero-BREACH structural dedup: `−27.5%` press / `−14.5%` reload bytes) is already merged on `main`, and we will also sync/verify `#11649` on top of `#11692` (and investigate further structural protocol dedup in future waves).
 - **Standing pre-launch compatibility policy (Berni, 2026-12-27 21:20):** Backwards compatibility is **not** required pre-launch, **except for the `topics` pattern** — and even for `topics`, an explicit migration is fine if necessary.
 - **Updated guidance from Berni (2026-12-25, 21:39–21:40):**
   - Security issues and branches may be pushed publicly (not launched yet); keys, credentials, tokens, and personal data stay private.
@@ -34,12 +44,12 @@ This file tracks open trade-offs, design questions, and PRs that need Berni's ca
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
-| ~~4~~ | ~~Merge `specs#169` (a direct command can stay with a stored text)?~~ | **Approved (Dec 27) — ready for Berni to merge in `commonfabric/specs`** | Drops `SPEC-PENDING` on `#11150` |
-| 6 | What does "me or the team" mean in a list's readers? ("me" alone is decided: the current user) | — | Second release of group labels |
-| ~~16~~ | ~~`#11373`: browser plan caching (71% smaller reloads)~~ | **Decided (Option A, Dec 27)** — review browser part, sync & merge | Queued |
-| ~~18~~ | ~~Daily limits of 5,000 paid requests/space for people and 1,000 for unattended~~ | **Decided (Option A, Dec 27)** — 5,000 / 1,000 confirmed | Queued (`#11513`) |
-| 21 (`#11539`) | Deleting a row with a `TrustedActionWrite` field: require the declared press (assumed in `13.2`), or treat deletion as an ordinary write? | Require press (`13.2` assumed) | Plan 13 (`13.2`) |
-| 22 (`#11539`) | `runtime/agent-browsing/` custom label/consent rules (2026-12-21): keep until `8.7` and `8.8` land (assumed), or drop with `8.7`? | Keep until `8.7`+`8.8` (assumed) | Plan 8 (`8.7`, `8.8`) |
+| ~~4~~ | ~~Merge `specs#169` (a direct command can stay with a stored text)?~~ | **MERGED by Berni (Dec 31)** | Refresh snapshot & drop `SPEC-PENDING` on `#11150` |
+| ~~6~~ | ~~What does "me or the team" mean in a list's readers?~~ | **Decided (Option A, Dec 31)** — static at write time (`rowAuthor \| Group<"team">`) | Second release of group labels |
+| ~~16~~ | ~~`#11373`: browser plan caching (71% smaller reloads)~~ | **Decided (Option A, Dec 27) & Merged (`0fc8d5d9d6`)** | Done |
+| ~~18~~ | ~~Daily limits of 5,000 paid requests/space for people and 1,000 for unattended~~ | **Decided (Option A, Dec 27) & Merged (`b4555488e2`)** | Done |
+| ~~21 (`#11539`)~~ | ~~Deleting a row with a `TrustedActionWrite` field~~ | **Decided (Option A + spec update, Dec 31)** — require declared press & state explicitly in spec that deletes are writes | Unblocks `13.2` |
+| ~~22 (`#11539`)~~ | ~~`runtime/agent-browsing/` custom label/consent rules (2026-12-21)~~ | **Decided (Option B if end state comes soon & doesn't limit functionality, Dec 31)** | Plan 8 (`8.7` / `8.8`) |
 
 *(Note: Question 14 — pushing `claude/rule-of-the-last-version` and `claude/keep-deleted-fields` — was cleared by Berni on 2026-12-25 21:39 once `#11226` merges and checks pass.)*
 
@@ -157,7 +167,7 @@ None will be closed without Berni's explicit yes. Grouped into **Keep / review**
 
 - **Q18 — `#11649` (`codex/perf-w73-press-wire-bytes`, `f3000ea614`):** Per-delivery WebSocket DEFLATE (`cf-row-v1.deflate`) for frames `>= 4 KiB` cuts 27-page press wire bytes **-52.3%** (`992 → 473 KB`) and reload wire bytes **-52.0%** (`5.48 → 2.63 MB`) — Battleship Ready `97.1 → 18.8 KB`, Bar 42 `293.6 → 60.3 KB`, Line 4 `66.5/55.6 → 16.7/15.4 KB`. However, compressing a single view delivery containing both viewer-readable secrets and attacker-controlled text over TLS creates a classic single-frame BREACH length-oracle side channel (and adds ~10–15 ms zlib overhead on loopback Ready).
   - **Options:** (A) Merge `#11649` as-is (accept TLS-observer BREACH, matching HTTPS/HTTP2 gzip); (B) Compress only label-homogeneous/public frames or structural headers; (C, recommended if zero BREACH surface desired) Hold `#11649` and shrink the 240 repeated placement/update frames structurally via wire ID interning/delta encoding without general DEFLATE.
-  - **Held pending Berni's call.**
+  - **Decision (Berni, Dec 31):** Option A (`#11649`) is fine AND Option C is a major perf win too. `#11692` (Option C zero-BREACH structural dedup: `−27.5%` press / `−14.5%` reload wire bytes) is ALREADY merged on `main`; queued `#11649` for sync + measurement on top of `#11692` (plus deeper structural wire dedup where it cuts CPU & bytes further).
 
 ---
 
