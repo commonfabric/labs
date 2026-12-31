@@ -359,8 +359,13 @@ fn repeated_collection_reads_seek_once_per_snapshot() -> binding::Result<()> {
     let owner = id(99);
     let read = |s: &binding::Snapshot<'_>| {
         Ok((
-            s.collection_len(RELATION, &owner)?,
-            s.scoped_window_ids(RELATION, window(ORDERED), 12, Some(&owner))?,
+            s.collection_len(RELATION, binding::RowScope::space(owner))?,
+            s.scoped_window_ids(
+                RELATION,
+                window(ORDERED),
+                12,
+                Some(binding::RowScope::space(owner)),
+            )?,
         ))
     };
     let expected = (101, (1..=50).map(|n| (id(n), 0)).collect::<Vec<_>>());
@@ -407,8 +412,9 @@ fn repeated_collection_reads_seek_once_per_snapshot() -> binding::Result<()> {
     assert_eq!(count, 100);
     assert_eq!(ids[0], (id(2), 0));
     reader.read(|s| {
-        let page =
-            |window: Window<'_>, now, who| s.scoped_window_ids(RELATION, window, now, Some(&who));
+        let page = |window: Window<'_>, now, who| {
+            s.scoped_window_ids(RELATION, window, now, Some(binding::RowScope::space(who)))
+        };
         assert_eq!(page(window(ORDERED), 13, owner)?[0], (id(3), 0));
         assert_eq!(page(window(ORDERED), 12, owner)?, ids);
         let filtered = Window {
@@ -433,7 +439,10 @@ fn repeated_collection_reads_seek_once_per_snapshot() -> binding::Result<()> {
         };
         assert_eq!(page(private, 12, owner)?, [(id(101), 0)]);
         assert_eq!(page(window(ORDERED), 12, owner)?, ids);
-        assert_eq!(s.collection_len(RELATION, &id(98))?, 1);
+        assert_eq!(
+            s.collection_len(RELATION, binding::RowScope::space(id(98)))?,
+            1
+        );
         assert_eq!(page(window(ORDERED), 12, id(98))?, [(id(102), 0)]);
         Ok(())
     })
@@ -452,8 +461,13 @@ fn a_deferred_read_cannot_reuse_the_previous_writer_collection() -> binding::Res
     let read = || {
         reader.borrow_mut().read(|s| {
             Ok((
-                s.collection_len(RELATION, &id(99))?,
-                s.scoped_window_ids(RELATION, window(ORDERED), 12, Some(&id(99)))?,
+                s.collection_len(RELATION, binding::RowScope::space(id(99)))?,
+                s.scoped_window_ids(
+                    RELATION,
+                    window(ORDERED),
+                    12,
+                    Some(binding::RowScope::space(id(99))),
+                )?,
             ))
         })
     };
@@ -522,7 +536,7 @@ fn a_group_read_can_end_between_index_lookups() -> binding::Result<()> {
         relation: RELATION,
         grouped: Index::Declared(18),
         ordered: ORDERED,
-        owner: &item.owner,
+        scope: binding::RowScope::space(item.owner),
         time: 0,
     };
     item.visibility.insert(groups.grouped, GRANTED);
@@ -1257,40 +1271,49 @@ fn projection_classes_are_shared_but_admission_and_expiry_belong_to_the_reader()
     first.expiry = Some(commonfabric_core_store::TimestampSecs(12));
     store.write(|w| w.upsert(RELATION, &first))?;
     let mut reader = store.reader()?;
-    let owner = first.owner;
+    let owner = binding::RowScope::space(first.owner);
     reader.read(|s| {
-        assert!(s.projection_admitted(RELATION, &owner, |_| true, |c| c == 0)?);
-        assert_eq!(s.projection_classes(RELATION, ORDERED, 12, &owner)?, [0]);
+        assert!(s.projection_admitted(RELATION, owner, |_| true, |c| c == 0)?);
+        assert_eq!(s.projection_classes(RELATION, ORDERED, 12, owner)?, [0]);
         Ok(())
     })?;
     reader.take_work();
     reader.read(|s| {
-        assert!(!s.projection_admitted(RELATION, &owner, |_| false, |c| c != 0)?);
-        assert_eq!(s.projection_classes(RELATION, ORDERED, 11, &owner)?, [0]);
+        assert!(!s.projection_admitted(RELATION, owner, |_| false, |c| c != 0)?);
+        assert_eq!(s.projection_classes(RELATION, ORDERED, 11, owner)?, [0]);
         Ok(())
     })?;
     // Only the snapshot version. The second viewer ran its own admission.
     assert_eq!(reader.take_work().rows_read, 1);
     reader.read(|s| {
+        let empty = binding::RowScope {
+            partition: 1,
+            ..owner
+        };
+        assert!(s.projection_admitted(RELATION, empty, |_| true, |_| false)?);
         assert!(
-            s.projection_classes(RELATION, ORDERED, 12, &id(98))?
+            s.projection_classes(RELATION, ORDERED, 12, empty)?
                 .is_empty()
         );
         assert!(
-            s.projection_classes(RELATION, ORDERED, 13, &owner)?
+            s.projection_classes(RELATION, ORDERED, 12, binding::RowScope::space(id(98)))?
                 .is_empty()
         );
-        assert_eq!(s.projection_classes(RELATION, ORDERED, 12, &owner)?, [0]);
+        assert!(
+            s.projection_classes(RELATION, ORDERED, 13, owner)?
+                .is_empty()
+        );
+        assert_eq!(s.projection_classes(RELATION, ORDERED, 12, owner)?, [0]);
         Ok(())
     })?;
     let mut second = row(2, WITHHELD);
     second.expiry = Some(commonfabric_core_store::TimestampSecs(4));
     store.write(|w| w.upsert(RELATION, &second))?;
     reader.read(|s| {
-        assert!(!s.projection_admitted(RELATION, &owner, |_| true, |c| c != WITHHELD)?);
-        assert_eq!(s.projection_classes(RELATION, ORDERED, 12, &owner)?, [0]);
+        assert!(!s.projection_admitted(RELATION, owner, |_| true, |c| c != WITHHELD)?);
+        assert_eq!(s.projection_classes(RELATION, ORDERED, 12, owner)?, [0]);
         assert_eq!(
-            s.projection_classes(RELATION, ORDERED, 4, &owner)?,
+            s.projection_classes(RELATION, ORDERED, 4, owner)?,
             [0, WITHHELD]
         );
         Ok(())
@@ -1299,7 +1322,7 @@ fn projection_classes_are_shared_but_admission_and_expiry_belong_to_the_reader()
     other.execute(&format!("DELETE FROM {}", relation_table(&other)), [])?;
     reader.read(|s| {
         assert!(
-            s.projection_classes(RELATION, ORDERED, 12, &owner)?
+            s.projection_classes(RELATION, ORDERED, 12, owner)?
                 .is_empty()
         );
         Ok(())
@@ -1327,7 +1350,14 @@ fn projection_admission_for_an_empty_owner_costs_one_seek_at_any_width() {
     let mut measure = |owner, all| {
         reader.take_work();
         let admitted = reader
-            .read(|s| s.projection_admitted(RELATION, &id(owner), |_| all, |c| c != WITHHELD))
+            .read(|s| {
+                s.projection_admitted(
+                    RELATION,
+                    binding::RowScope::space(id(owner)),
+                    |_| all,
+                    |c| c != WITHHELD,
+                )
+            })
             .unwrap();
         (admitted, reader.take_work())
     };
@@ -1371,7 +1401,12 @@ fn adding_a_field_keeps_projection_admission_covered() {
     reader.take_work();
     assert!(
         reader
-            .read(|s| s.projection_admitted(RELATION, &id(99), |_| true, |class| class != WITHHELD))
+            .read(|s| s.projection_admitted(
+                RELATION,
+                binding::RowScope::space(id(99)),
+                |_| true,
+                |class| class != WITHHELD
+            ))
             .unwrap()
     );
     let work = reader.take_work();
@@ -1384,7 +1419,9 @@ fn adding_a_field_keeps_projection_admission_covered() {
     for (reads, admitted) in [(43, false), (0, true)] {
         let found = reader.read(|s| {
             let reads = |field| field != 43 || reads == 43;
-            s.projection_admitted(RELATION, &id(99), reads, |class| class != WITHHELD)
+            s.projection_admitted(RELATION, binding::RowScope::space(id(99)), reads, |class| {
+                class != WITHHELD
+            })
         });
         assert_eq!(found.unwrap(), admitted);
     }
@@ -2960,6 +2997,204 @@ fn a_required_field_becomes_optional_without_a_new_table() {
 }
 
 #[test]
+fn upgraded_projection_indexes_isolate_colliding_partitions() -> binding::Result<()> {
+    use binding::RowScope;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("personal");
+    let mut store = Store::open(&path)?;
+    let mut plan = plan();
+    let definition = plan.relations.get_mut(&RELATION.relation).unwrap();
+    definition.scope = Scope::PerUser;
+    let IndexDef::Ordered { keys } = definition.indexes.get_mut(&SearchIndexId(17)).unwrap() else {
+        unreachable!()
+    };
+    keys.extend(
+        [OrderColumn::InputOrder, OrderColumn::RowIdentity].map(|column| OrderKey {
+            column,
+            direction: Direction::Ascending,
+        }),
+    );
+    store.install_plan(&plan)?;
+    let mine = RowScope {
+        owner: id(99),
+        partition: 7,
+    };
+    let other = RowScope {
+        owner: id(100),
+        ..mine
+    };
+    let different = RowScope {
+        partition: 8,
+        ..mine
+    };
+    for start in (1..=10_000u64).step_by(250) {
+        store.write(|w| {
+            for n in start..start + 250 {
+                let mut sibling = row(n, if n == 1 { GRANTED } else { WITHHELD });
+                sibling.partition = other.partition;
+                sibling.owner = other.owner;
+                w.upsert(RELATION, &sibling)?;
+            }
+            Ok(())
+        })?;
+    }
+    store.write(|w| {
+        for (n, scope) in [(10_001, mine), (10_002, different), (10_003, different)] {
+            let mut item = row(n, GRANTED);
+            item.partition = scope.partition;
+            if scope == different {
+                item.labels.derived = GRANTED;
+            }
+            item.occurrence = Some(n.to_be_bytes().to_vec());
+            w.upsert(RELATION, &item)?;
+        }
+        Ok(())
+    })?;
+    store.park().unwrap();
+    let db = Connection::open(&path).unwrap();
+    let table = relation_table(&db);
+    db.execute_batch(&format!(
+        "UPDATE meta SET v=X'03' WHERE k='projection_indexes';
+         DROP INDEX {table}_x17_scoped;
+         DROP INDEX {table}_x17_rev_scoped;
+         DROP INDEX {table}_scoped_exp;
+         DROP INDEX {table}_admit_exist;
+         DROP INDEX {table}_admit_deriv;
+         CREATE INDEX {table}_admit_deriv ON {table} (owner, deriv) WHERE part=0 AND deriv<>exist;
+         CREATE INDEX {table}_x17_scoped ON {table} (v_x17, owner, f_2, id, expiry) WHERE part=0;
+         CREATE INDEX {table}_x17_rev_scoped ON {table} (owner, v_x17, f_2 DESC, id) WHERE part=0;
+         CREATE INDEX {table}_admit_exist ON {table} (owner, exist) WHERE part=0;"
+    ))
+    .unwrap();
+    assert!(matches!(
+        binding::ParkedRead::open(&path),
+        Err(Error::Format("Parked space requires migration"))
+    ));
+    db.execute("UPDATE meta SET v=X'01' WHERE k='projection_indexes'", [])?;
+    drop(db);
+
+    let check_scopes = |s: &binding::Snapshot<'_>| -> binding::Result<()> {
+        assert!(s.projection_admitted(RELATION, mine, |_| true, |class| class != WITHHELD)?);
+        assert_eq!(s.projection_classes(RELATION, ORDERED, 0, mine)?, [GRANTED]);
+        assert_eq!(
+            s.projection_classes(RELATION, ORDERED, 0, other)?,
+            [GRANTED, WITHHELD]
+        );
+        for (scope, n) in [(mine, 1), (different, 2), (mine, 1)] {
+            assert_eq!(s.collection_len(RELATION, scope)?, n);
+            let ids = s.scoped_window_ids(RELATION, window(ORDERED), 0, Some(scope))?;
+            assert_eq!(ids.len(), n);
+            assert!(ids.iter().all(|(_, part)| *part == scope.partition));
+            let rows = s.scoped_window(RELATION, window(ORDERED), Some((scope, 0)))?;
+            assert_eq!(rows.len(), n);
+            assert!(
+                rows.iter()
+                    .all(|row| row.partition == scope.partition && row.owner == scope.owner)
+            );
+        }
+        assert_eq!(s.seek_append_position(RELATION, mine, 0)?, 10_002);
+        Ok(())
+    };
+    let check_references = |s: &binding::Snapshot<'_>| -> binding::Result<()> {
+        assert!(!s.uses_derived_labels(RELATION, mine)?);
+        assert!(s.uses_derived_labels(RELATION, different)?);
+        assert_eq!(s.collection_ids(RELATION, mine)?, [id(10_001)]);
+        let mut selected = Vec::new();
+        s.scan_selected(RELATION, Some(different), |rows| {
+            selected.extend(rows.into_iter().map(|row| row.id));
+            Ok(())
+        })?;
+        assert_eq!(selected, [id(10_002), id(10_003)]);
+        // Field 25 names row 74. Only the other owner in partition 7 has it.
+        assert!(s.collection_references(RELATION, mine, 25, RELATION, other)?);
+        for supplier in [mine, different] {
+            assert!(!s.collection_references(RELATION, mine, 25, RELATION, supplier)?);
+        }
+        Ok(())
+    };
+    let parked = binding::ParkedRead::open(&path)?;
+    let snapshot = parked.snapshot();
+    check_scopes(&snapshot)?;
+    check_references(&snapshot)?;
+    assert_eq!(snapshot.scoped_expiry(RELATION, mine, 0)?, None);
+    let reverse = Window {
+        reverse: true,
+        ..window(ORDERED)
+    };
+    assert_eq!(
+        snapshot.scoped_window_ids(RELATION, reverse, 0, Some(different))?,
+        [
+            (id(10_003), different.partition),
+            (id(10_002), different.partition)
+        ]
+    );
+    let scope = Some((different, 0));
+    let first = snapshot.scoped_ordered_page(
+        RELATION,
+        Window {
+            limit: 1,
+            ..window(ORDERED)
+        },
+        None,
+        scope,
+    )?;
+    assert_eq!(first.len(), 1);
+    let next = snapshot.scoped_ordered_page(RELATION, window(ORDERED), Some(&first[0].1), scope)?;
+    assert_eq!(next.len(), 1);
+    assert_eq!([first[0].2.id, next[0].2.id], [id(10_002), id(10_003)]);
+    drop(parked);
+
+    let version = || {
+        Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT v FROM meta WHERE k='projection_indexes'", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(version(), [1]);
+    let store = Store::open(&path)?;
+    assert_eq!(version(), [2]);
+    let db = Connection::open(&path).unwrap();
+    let sql: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name=?",
+            [format!("{table}_x17_scoped")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql.contains("v_x17, owner, part,")
+            && sql.contains("expiry")
+            && !sql.contains("WHERE part=0"),
+        "{sql}"
+    );
+    drop(db);
+    drop(store);
+    // A previous deployment may have added another partial index while
+    // leaving the current metadata version intact.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(&format!(
+        "DROP INDEX {table}_admit_exist;
+         CREATE INDEX {table}_admit_exist ON {table} (owner, exist) WHERE part=0;"
+    ))
+    .unwrap();
+    drop(db);
+    let parked = binding::ParkedRead::open(&path)?;
+    check_scopes(&parked.snapshot())?;
+    check_references(&parked.snapshot())?;
+    drop(parked);
+    let store = Store::open(&path)?;
+    store.read(check_references)?;
+    let (_, work) = store.read_counted(check_scopes)?;
+    assert!(
+        work.rows_read < 60 && work.read_steps < 2000 && work.read_sorts == 0,
+        "{work:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn projection_seeks_skip_sibling_classes_after_a_store_upgrade() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("upgrade");
@@ -3000,11 +3235,11 @@ fn projection_seeks_skip_sibling_classes_after_a_store_upgrade() {
         .read(|s| {
             assert!(s.projection_admitted(
                 RELATION,
-                &id(99),
+                binding::RowScope::space(id(99)),
                 |_| true,
                 |class| class != WITHHELD
             )?);
-            s.projection_classes(RELATION, ORDERED, 0, &id(99))
+            s.projection_classes(RELATION, ORDERED, 0, binding::RowScope::space(id(99)))
         })
         .unwrap();
     assert_eq!(classes, [GRANTED]);

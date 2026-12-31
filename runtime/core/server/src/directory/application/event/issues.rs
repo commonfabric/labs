@@ -604,6 +604,7 @@ impl Live {
                         changed = true;
                         self.publish_for(&own.writer, [target.instance])?;
                         let source = Scan {
+                            request: follow.as_ref().and_then(|f| f.request),
                             writer: own.writer.clone(),
                             personal: follow.as_ref().is_none_or(|f| f.personal),
                             handler: target.handler,
@@ -629,15 +630,26 @@ impl Live {
             }
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
+            let at = now();
+            #[cfg(test)]
+            let at = self.application.issue_time.unwrap_or(at);
             let admitted = readable
                 && same
                 && follow.as_ref().is_none_or(|f| f.personal)
                 && (target.handler == ISSUE_SCAN
                     || peer.is_some_and(|p| {
-                        p.access(&self).is_some_and(Role::can_read)
-                            && p.verified.live(now()).is_ok()
+                        p.access(&self).is_some_and(Role::can_read) && p.verified.live(at).is_ok()
                     }))
                 && self.core.role(actor).is_some_and(Role::can_read);
+            // Loading another instance's exports needs a session. Only an
+            // unrestricted scan can be admitted without one (VIEW-90).
+            let detached;
+            let peer = if admitted && peer.is_none() {
+                detached = Peer::detached(actor)?;
+                Some(&*detached)
+            } else {
+                peer
+            };
             // A handler can change itself and another instance in the
             // same batch. Order their first scans as well as later ones.
             if pending.iter().any(|other| {
@@ -792,6 +804,7 @@ impl Live {
                 fired.evaluated(target.instance, depth);
             }
             let source = Scan {
+                request: follow.as_ref().and_then(|f| f.request),
                 writer: scan.writer.clone(),
                 personal: follow.as_ref().is_none_or(|f| f.personal),
                 handler: target.handler,
@@ -1216,6 +1229,7 @@ impl Live {
             all.merge(changed);
         }
         let scan = Scan {
+            request: None,
             writer: writer.clone(),
             personal: current,
             handler: if writer.session.is_some() {
@@ -1571,6 +1585,7 @@ impl Live {
             live.publish_response(instance)?;
             let writer = RuleWriter::new(actor, Some(peer));
             let scan = Scan {
+                request: None,
                 handler: if writer.session.is_some() {
                     RESTRICTED_SCAN
                 } else {
@@ -3093,6 +3108,35 @@ impl Live {
 }
 
 impl Response {
+    /// An agent's answer is another step of the request that started the
+    /// run. Both the request and its depth come from the matched marker.
+    pub(super) fn continuation(
+        &self,
+        writer: &RuleWriter,
+        overlay: &EventOverlay,
+    ) -> HostResult<(u64, Vec<u8>)> {
+        let [(_, row)] = &overlay.upserts[..] else {
+            return Err("Missing agent marker".into());
+        };
+        let Some(Stored::Int(depth)) = row.fields.get(&4) else {
+            return Err("Missing agent depth".into());
+        };
+        let [scan] = &overlay.rule_firings[..] else {
+            return Err("Missing agent scan".into());
+        };
+        let follow = restore::Follow {
+            request: Some(self.request.request_id),
+            presses: vec![],
+            immediate: true,
+            changed: true,
+            personal: true,
+            inputs: Default::default(),
+            depth: u32::try_from(*depth)?.saturating_add(1),
+        };
+        let queued = DeferredScan::after(writer, follow);
+        Ok((scan.ingress, rmp_serde::to_vec_named(&queued)?))
+    }
+
     pub(super) fn finish_agent(
         &self,
         live: &Live,
