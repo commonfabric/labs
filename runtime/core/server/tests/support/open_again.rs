@@ -13,7 +13,7 @@ const PAGE: &str = r#"
 import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
 type Shown = {[UI]:JSX.Element};
 const Card = pattern<{text:string},Shown>((s:PatternState<{text:string}>)=>({[UI]:<p>{s.text}</p>}));
-type State = {title:Default<string,"first title">; cards:Default<{card:InstanceRef<Shown>}[],[]>};
+type State = {selected?:InstanceRef<Shown>; title:Default<string,"first title">; cards:Default<{card:InstanceRef<Shown>}[],[]>};
 const add = handler<{text:string},State>(({text},s)=>{const card:InstanceRef<Shown> = Card({text}); s.cards.push({card});});
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s),
@@ -22,7 +22,12 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
 
 fn page(version: &str, shown: &str) -> String {
-    PAGE.replace("VERSION", version).replace("SHOWN", shown)
+    let source = PAGE.replace("VERSION", version).replace("SHOWN", shown);
+    if shown == SELECTED {
+        source
+    } else {
+        source.replace("selected?:InstanceRef<Shown>; ", "")
+    }
 }
 
 fn subscribe_again(
@@ -49,9 +54,10 @@ async fn first(tab: &mut Socket, title: &str, request: Vec<u8>) -> FirstMessage 
 }
 
 const CARDS: &str = "{s.cards.map(row=><section>{row.card}</section>)}";
+const SELECTED: &str = "{s.selected}{s.cards.map(row=><section>{row.card}</section>)}";
 
 /// Opens the page of the root, and then of another instance. The queue of the
-/// space draws the first, and also the second unless the page shows instances.
+/// space draws the first, and also the second unless it binds a card.
 async fn two_pages(server: &Server, shown: &str) -> (Socket, Space, PlanLock, Vec<Page>) {
     let source = page("one", shown);
     let modules = [("main.tsx", source.as_str())];
@@ -109,7 +115,7 @@ impl Page {
 /// the same identifier.
 #[tokio::test]
 async fn an_open_view_is_sent_again_on_the_same_identifier() {
-    for shown in ["", CARDS] {
+    for shown in ["", CARDS, SELECTED] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let (_, _, _, pages) = two_pages(&server, shown).await;
@@ -129,12 +135,12 @@ async fn an_open_view_is_sent_again_on_the_same_identifier() {
 async fn a_save_lets_an_open_view_subscribe_again() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (mut owner, space, lock, mut pages) = two_pages(&server, CARDS).await;
+    let (mut owner, space, lock, mut pages) = two_pages(&server, SELECTED).await;
     for page in &mut pages {
         page.again(20, true).await;
     }
     let options = options(4, Condition::ExpectedRevision(1));
-    let next = page("two", CARDS);
+    let next = page("two", SELECTED);
     let (saved, _) = save_next(&mut owner, space, &next, &lock, options).await;
     assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
     let [mut root, mut other]: [Page; 2] = pages.try_into().ok().unwrap();

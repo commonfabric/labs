@@ -307,7 +307,6 @@ pub struct Verified {
     /// Whether the browser can show that a sub-pattern is not drawn.
     pub(crate) failed_parts: bool,
     pub(crate) list_reason: bool,
-    pub(crate) parts: bool,
     pub(crate) tab_list_changes: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
@@ -433,7 +432,6 @@ pub(crate) fn direct(
         views: Default::default(),
         failed_parts: false,
         list_reason: false,
-        parts: false,
         tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,
@@ -652,7 +650,6 @@ pub(crate) fn verify_delegated(
         views: Default::default(),
         failed_parts: false,
         list_reason: false,
-        parts: false,
         tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,

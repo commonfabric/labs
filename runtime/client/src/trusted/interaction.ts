@@ -1047,14 +1047,12 @@ export const understoodFeatures = [
 /** A feature a session of this client can list as understood. */
 export type Feature = typeof understoodFeatures[number];
 
-/**
- * A live page can subscribe to the instances it shows. A renderer of a
- * single delivery needs their drawings in that delivery, even with a core.
- */
+/** The page opens each instance it shows on its own subscription. */
 export const pageFeatures = ["base", "presence", "parts"] as const;
 
 /** Features that change what the server sends and that a browser core reads. */
 const coreFeatures: readonly Feature[] = [
+  "parts",
   "mount-reuse",
   "compact-views",
   "failed-parts",

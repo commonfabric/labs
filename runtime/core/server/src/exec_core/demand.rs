@@ -20,9 +20,6 @@ pub(super) struct Demand {
     /// Whether the page shows instances and opens them itself (CLIENT-41).
     pub opens_parts: bool,
     pub captures: BTreeSet<RelationId>,
-    // Dynamic providers in the last successfully released projection.
-    pub applied: BTreeMap<Id, PlanHash>,
-    pub member_interfaces: BTreeSet<InterfaceId>,
     pub slots: BTreeSet<views::Slot>,
     pub projected_editors: BTreeMap<InputId, ProjectedEditor>,
     pub display_views: BTreeSet<ViewId>,
@@ -116,40 +113,6 @@ pub(super) fn checked_destinations(plan: &ExecutablePlan) -> bool {
                     | SinkClass::BlobSource
             )
         })
-}
-
-/// Returns whether `plan` shows an instance that a row of its own names. Such an
-/// instance can have any plan, and the browser does not get it. The plans of the
-/// items of a `Members` input are installed with the page, so the browser draws
-/// those items itself.
-///
-/// `window::mounts_instances` asks a wider question: whether the page can mount
-/// any instance. It also counts these items and a pattern that a value chooses,
-/// whose plans the browser does get.
-pub(crate) fn shows_members(plan: &ExecutablePlan) -> bool {
-    member_places(plan).any(|items| !items)
-}
-
-/// Returns whether `plan` shows the items of a `Members` input.
-fn shows_items(plan: &ExecutablePlan) -> bool {
-    member_places(plan).any(|items| items)
-}
-
-/// Returns for each template that shows an instance whether that is an item of a
-/// `Members` input.
-fn member_places(plan: &ExecutablePlan) -> impl Iterator<Item = bool> {
-    let templates = plan.templates.values();
-    let templates = templates.filter(|t| client::projected::member_holes(t).next().is_some());
-    templates.map(|template| {
-        let view = template.view;
-        let inputs = dependencies(plan, [ViewInput::View { view }]);
-        inputs.iter().any(|input| {
-            let ViewInput::Members { collection, .. } = input else {
-                return false;
-            };
-            matches!(collection, CollectionSource::Binding { .. })
-        })
-    })
 }
 
 /// A row can select a declaration from the page, including one bound
@@ -561,14 +524,12 @@ impl Demand {
         subscription: BrowserSubscription,
         policy: &BrowserPolicy,
         directory: bool,
-        opens_parts: bool,
     ) -> HostResult<Self> {
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
         let relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
         let mut slots = BTreeSet::from([(subscription.view, 0)]);
         let mut mounted = BTreeSet::from([subscription.view]);
-        let mut member_interfaces = BTreeSet::new();
         let mut projected_editors = BTreeMap::new();
         let mut display_views = BTreeSet::new();
         let mut session_editors = BTreeMap::<ViewId, BTreeMap<FieldId, FieldUse>>::new();
@@ -700,15 +661,10 @@ impl Demand {
                             }
                         }
                     }
-                    TemplateNode::MemberView { interface, .. } => {
+                    TemplateNode::MemberView { .. } => {
                         // A reference that the person may not read leaves its
                         // own place empty.
                         display_views.insert(template.view);
-                        // The page needs nothing of an instance that it opens
-                        // itself.
-                        if !opens_parts {
-                            member_interfaces.insert(*interface);
-                        }
                     }
                     TemplateNode::Guest { .. }
                     | TemplateNode::Text { .. }
@@ -801,22 +757,9 @@ impl Demand {
             .collect();
         // Keep the checked text for a page that loses an input hold.
         remote.extend(text_properties.keys());
-        // A member's plan is selected by the released occurrence. Check
-        // potential providers here without authorizing them as mounted.
-        let providers = if member_interfaces.is_empty() {
-            BTreeSet::new()
-        } else {
-            assets.part_hashes(assets.installed_plans().filter_map(|(&hash, asset)| {
-                let plan = asset.installed.verified();
-                member_interfaces
-                    .iter()
-                    .any(|id| plan.interface.provides.contains_key(id))
-                    .then_some(hash)
-            }))?
-        };
         // Only the server has the values and the plans of the instances that
         // references name, and can resolve a wish that the page leaves to a part.
-        let parts = || drawn.iter().chain(&providers);
+        let parts = || drawn.iter();
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];
             asset.parts.keep_field
@@ -836,28 +779,18 @@ impl Demand {
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
         let part = |hash: &PlanHash| assets.entries[hash].installed.verified().executable();
         let placed = drawn_parts(assets, &verified, places)?;
-        // The browser draws the items of a `Members` input, and it does not do that
-        // on a page whose children the server draws. A page that opens its instances
-        // itself opens these items too.
-        let shows_items = !opens_parts
-            && (shows_items(plan) || placed.keys().any(|(hash, _)| shows_items(part(hash))));
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
         let shows = |plan: &ExecutablePlan| {
             let mut templates = plan.templates.values();
-            if opens_parts {
-                templates.any(|t| client::projected::member_holes(t).next().is_some())
-            } else {
-                shows_members(plan)
-            }
+            templates.any(|t| client::projected::member_holes(t).next().is_some())
         };
-        let shows_members =
+        let opens_parts =
             shows(plan) || parts().any(|hash| shows(&assets.entries[hash].installed.verified()));
         let shows_in_parts = placed
             .iter()
             .any(|((hash, _), views)| part(hash).shows_member_exports(views.iter().copied()));
-        let reads_in_parts = shows_in_parts && !shows_items && !keeps_field;
-        let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
-            || (looks_up_in_parts || shows_members || reads_in_parts) && !keeps_field
+        let reads_in_parts = shows_in_parts && !keeps_field;
+        let project_children = (looks_up_in_parts || opens_parts || reads_in_parts) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 needs_mounted_window(assets, plan, &child)
@@ -872,15 +805,9 @@ impl Demand {
                 ),
             );
         let shows_in_page = plan.shows_member_exports(mounted.iter().copied());
-        // The browser draws a page whose instances the server cannot draw because
-        // a part keeps a field. The values of other instances are missing there.
-        // A page that opens its instances itself needs no drawing for them.
-        let reads_exports =
-            shows_in_page && !shows_items && (opens_parts || !shows_members || project_children);
-        let reads_members = reads_exports || reads_in_parts;
+        let reads_members = shows_in_page || reads_in_parts;
         let shows_exports =
             shows_in_page || shows_in_parts || shows_declared_instance(plan, &mounted, policy);
-        let opens_parts = opens_parts && shows_members;
         let projected_only = finished(
             plan,
             opens_parts || project_children,
@@ -935,8 +862,6 @@ impl Demand {
             project_children,
             opens_parts,
             captures,
-            applied: BTreeMap::new(),
-            member_interfaces,
             slots,
             mounted,
             deferred: BTreeMap::new(),

@@ -14,7 +14,7 @@ import { bindWasmCore } from "../src/worker/mod.ts";
 import { chrome, root, run, unitOnly, withShell } from "./browser.ts";
 
 describe("installed members", { ignore: unitOnly }, () => {
-  it("mounts an open member and keeps its provider on a window refresh", async () => {
+  it("keeps the provider on its own subscription across a window refresh", async () => {
     const dir = await Deno.makeTempDir();
     try {
       await Deno.mkdir(join(dir, "public"));
@@ -63,40 +63,64 @@ describe("installed members", { ignore: unitOnly }, () => {
               change.kind === "Mount" &&
               change.templateKey.planHash === provider
             ),
-          ).toBe(true);
+          ).toBe(false);
+          expect(new TextDecoder().decode(filled)).toContain(providerId);
           const core = bindWasmCore(
             (await WebAssembly.instantiate(wasm, {})).exports,
           );
-          const next = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
-          socket.onmessage = (message) =>
-            next.resolve(new Uint8Array(message.data));
-          socket.onclose = () =>
-            next.reject(new Error("Window request closed"));
-          socket.send(
-            encodeMessage({
-              kind: "window",
-              subId: sub.subId,
-              requestId: 2,
-              window: { ...sub.window, count: 1 },
-            }),
-          );
-          const refreshed = await next.promise;
-          for (const bytes of [filled, refreshed]) {
+          const receive = () => {
+            const next = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+            socket.onmessage = (message) =>
+              next.resolve(new Uint8Array(message.data));
+            socket.onclose = () =>
+              next.reject(new Error("Subscription closed"));
+            return next.promise;
+          };
+          const deliver = async (bytes: Uint8Array<ArrayBuffer>) => {
             const message = decodeServerMessage(bytes);
             if (message.kind !== "first" && message.kind !== "frame") {
-              throw new Error("Expected delivery");
+              throw new Error("Expected delivery, got " + message.kind);
             }
-            expect(message.identifiers.slice(-64).toHex()).toBe(
-              providerId + provider,
-            );
             browserCoreCodec.decodeDelivery(
               readCoreReply(await core.deliver(bytes)),
               message.seq,
             );
-            browserCoreCodec.decodeChanges(
+            return browserCoreCodec.decodeChanges(
               readCoreReply(await core.tick(Date.now())),
             );
-          }
+          };
+          await deliver(filled);
+          const part = receive();
+          socket.send(encodeMessage({
+            ...sub,
+            subId: 2,
+            requestId: 2,
+            instance: providerId,
+            view: 0,
+            page: "public",
+          }));
+          const opened = await deliver(await part);
+          expect(opened.changes.some((change) =>
+            change.kind === "Mount" &&
+            change.templateKey.planHash === provider
+          )).toBe(true);
+
+          const refreshed = receive();
+          socket.send(
+            encodeMessage({
+              kind: "window",
+              subId: sub.subId,
+              requestId: 3,
+              window: { ...sub.window, count: 1 },
+            }),
+          );
+          const changed = await deliver(await refreshed);
+          expect(
+            changed.changes.some((change) =>
+              change.kind === "Mount" &&
+              change.templateKey.planHash === provider
+            ),
+          ).toBe(false);
         } finally {
           socket.close();
         }
@@ -117,8 +141,7 @@ describe("installed members", { ignore: unitOnly }, () => {
           await page.goto("http://" + address + "/?viewer=0");
           await page.locator('body[data-ready="true"]').waitFor();
 
-          // Only the provider template contains a button.
-          await page.locator("main button").waitFor();
+          await page.locator("main cf-part button").first().waitFor();
         });
       }, { ROW_FIXTURE_SERVER: server });
     } finally {

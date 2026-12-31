@@ -21,6 +21,25 @@ const events: RenderEvent[] = [];
 let review: unknown;
 const renderer = new Renderer(document, root, {
   components: componentBindings,
+  // The harness opens each provider in a renderer of its own. Keep its
+  // address at the place that received it in the outer page.
+  parts: {
+    show(anchor, _parent, _path, value) {
+      if (!(value instanceof Uint8Array) || !anchor.parentNode) return;
+      const part = document.createElement("cf-part");
+      part.setAttribute("address", new TextDecoder().decode(value.subarray(1)));
+      anchor.parentNode.insertBefore(part, anchor);
+      return () => {
+        part.parentNode?.removeChild(part);
+        return false;
+      };
+    },
+    destination: () => undefined,
+    crosses: () => false,
+    withheld: () => false,
+    title() {},
+    removing() {},
+  },
   onEvent: (event) => events.push(event),
   onReview: ({ templateHash, node, disclosed }) => (event) => {
     review = { templateHash, node, disclosed, inputs: event.payload ?? {} };

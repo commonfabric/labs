@@ -101,7 +101,7 @@ impl Server {
                 formats: vec![1],
                 profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
             }),
-            understands: vec!["base".into()],
+            understands: vec!["base".into(), "parts".into()],
             requires: vec!["base".into()],
             client_nonce,
             keys: vec![],

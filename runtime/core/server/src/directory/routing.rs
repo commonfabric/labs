@@ -14550,7 +14550,7 @@ const rename = handler<void,MixedState>((_,s)=>{s.title="Named";});
 export const MixedNote = pattern((s: PatternState<MixedState>) => ({
     title: s.title,
     rename: rename(s),
-    [UI]: <section><cf-code-editor $value={s.body} />{s.items.map((row) => <div>{row.item}</div>)}</section>
+    [UI]: <section><cf-code-editor $value={s.body} />{s.items.map((row) => <div>{row.item.title}{row.item}</div>)}</section>
 }));
 "#;
 
@@ -14562,7 +14562,7 @@ const rename = handler<void,HostState>((_,s)=>{s.title="Named";});
 export const Host = pattern((s: PatternState<HostState>) => ({
     title: s.title,
     rename: rename(s),
-    [UI]: <section>{s.items.map((row) => <div>{row.item}</div>)}</section>
+    [UI]: <section>{s.items.map((row) => <div>{row.item.title}{row.item}</div>)}</section>
 }));
 "#;
 
@@ -15102,7 +15102,7 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
     }
 
     #[test]
-    fn directory_delivered_member_view_supports_one_shot_reads() -> HostResult<()> {
+    fn a_page_reading_a_member_export_supports_one_shot_reads() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, mut peer, mut output) = connect(&host);
         Arc::get_mut(&mut peer).unwrap().engine = true;

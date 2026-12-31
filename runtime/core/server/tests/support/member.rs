@@ -197,7 +197,9 @@ pub fn plans() -> [ExecutablePlan; 2] {
         Hole {
             field: COUNT,
             ty: HANDLE,
-            sink: SinkClass::Text,
+            sink: SinkClass::ComponentProperty {
+                property: "member".into(),
+            },
         },
     );
     parent.handlers.get_mut(&HANDLER).unwrap().bound = false;

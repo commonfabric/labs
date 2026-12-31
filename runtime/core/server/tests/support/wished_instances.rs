@@ -670,35 +670,28 @@ fn drawn(finds: &str) -> String {
     wide(finds).replace("</ol>", next)
 }
 
-/// The levels of a window count from the page. The place of a card that is too
-/// deep says so, and the cards around it are drawn.
+/// Each subscription starts a new read. The page opens at most 16 levels.
 #[tokio::test]
 async fn cards_inside_each_other_are_drawn_to_the_same_level() {
     let mut cards = Cards::of(&[], wide).await;
     let (_, a, lock) = cards.chain(0, "a", MOST + 2, drawn).await;
     let (_, page) = Tab::open(&cards.server, "windows", a[MOST + 1], &lock).await;
-    for level in 1..=MOST {
-        assert_eq!(
-            times(&page, &read(&[("a", level)])),
-            MOST + 1 - level,
-            "{level}"
-        );
-    }
-    assert_eq!(times(&page, NOT_DRAWN), 1);
+    assert_eq!(times(&page, &read(&[("a", MOST)])), 3);
+    assert_eq!(times(&page, &read(&[("a", MOST + 1)])), 0);
+    assert_eq!(times(&page, &read(&[("a", 1)])), 17);
+    assert_eq!(times(&page, NOT_DRAWN), 0);
 }
 
-/// What a window reads in another space ends at the same level of the page.
+/// Each instance has its own depth for reads into another space.
 #[tokio::test]
 async fn a_window_reads_another_space_to_the_same_level() {
     let mut cards = Cards::of(&[], wide).await;
     cards.chain(0, "b", 12, wide).await;
     let (_, a, lock) = cards.chain(1, "a", 10, drawn).await;
     let (_, page) = Tab::open(&cards.server, "windows", a[9], &lock).await;
-    // The deeper a window is, the fewer cards it reads here, so that all of them
-    // end at the same card there.
     assert_eq!(times(&page, &read(&[("a", 10), ("b", MOST - 10)])), 1);
-    assert_eq!(times(&page, &read(&[("a", 1), ("b", MOST - 10)])), 10);
-    assert_eq!(times(&page, &"b".repeat(MOST - 9)), 0);
+    assert_eq!(times(&page, &read(&[("a", 9), ("b", MOST - 9)])), 1);
+    assert_eq!(times(&page, &read(&[("a", 1), ("b", 12)])), 5);
     assert_eq!(times(&page, NOT_DRAWN), 0);
 }
 

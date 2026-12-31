@@ -68,9 +68,9 @@ async fn a_part_that_cannot_be_drawn_leaves_the_rest_of_the_page() {
                 .replace("INSTANCES", places);
             let lock = pattern(&mut owner, space, &source, n).await;
             let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
-            // Without instances the browser composes the page when
-            // `Stored` needs a per-user field with no default.
-            let writer = !field.is_empty() || scope == "PerSpace";
+            // The browser composes the page when `Stored` needs a
+            // per-user field with no default, even beside a list of cards.
+            let writer = scope == "PerSpace";
             pages.push((format!("{scope} {field}"), app, lock, writer));
         }
     }

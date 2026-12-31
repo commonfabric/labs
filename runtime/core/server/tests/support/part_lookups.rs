@@ -466,6 +466,10 @@ pub(super) struct Tab {
     pub(super) first: Vec<u8>,
     /// Every message about the page, one after the other.
     received: Vec<u8>,
+    delivered: u64,
+    subscription: u32,
+    pub(super) missing: usize,
+    pub(super) viewless: usize,
 }
 
 impl Tab {
@@ -537,6 +541,10 @@ impl Tab {
             browser: Default::default(),
             first: vec![],
             received: vec![],
+            delivered: 0,
+            subscription: 100,
+            missing: 0,
+            viewless: 0,
         };
         let view = lock.views.active["entry#Page.[UI]"];
         let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
@@ -547,8 +555,61 @@ impl Tab {
         }
         assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
         tab.first = reply.encode().unwrap();
-        let render = tab.paint(&tab.first.clone());
+        let mut render = tab.paint(&tab.first.clone());
+        tab.open_parts(&mut render, branch).await;
         Ok((tab, render))
+    }
+
+    /// Opens the addresses in a drawing, as separate subscriptions on this session.
+    async fn open_parts(&mut self, render: &mut Vec<u8>, branch: Option<u64>) {
+        use commonfabric_core_exec::client::views::Opening;
+        let mut pending: Vec<_> = socket::part_addresses(render)
+            .into_iter()
+            .map(|part| (1, part))
+            .collect();
+        while let Some((depth, (opening, space, instance))) = pending.pop() {
+            if depth > 16 {
+                continue;
+            }
+            self.subscription += 1;
+            let choice = if opening == Opening::Public {
+                Choice::Public
+            } else {
+                Choice::Private
+            };
+            let options = ReadOptions {
+                page: Some(choice),
+                ..Default::default()
+            };
+            let ClientMessage::Subscribe(mut part) =
+                ClientMessage::decode(&subscription(space, instance, 0)).unwrap()
+            else {
+                panic!()
+            };
+            part.sub_id = self.subscription;
+            part.request_id = self.subscription;
+            let bytes = part.encode_scoped(&options, branch).unwrap();
+            match open_view(&mut self.socket, bytes).await {
+                ServerMessage::First(first) => {
+                    assert_eq!(first.sub_id, self.subscription);
+                    let bytes = ServerMessage::First(first).encode().unwrap();
+                    let shown = self.paint(&bytes);
+                    pending.extend(
+                        socket::part_addresses(&shown)
+                            .into_iter()
+                            .map(|part| (depth + 1, part)),
+                    );
+                    render.extend(shown);
+                }
+                ServerMessage::Refusal(r)
+                    if matches!(r.reason, Refusal::NotFound | Refusal::Refused) =>
+                {
+                    self.missing += 1
+                }
+                ServerMessage::Refusal(r) if r.reason == Refusal::NoView => self.viewless += 1,
+                reply => panic!("{reply:?}"),
+            }
+        }
     }
 
     /// Whether a message had the text, painted or not.
@@ -558,7 +619,12 @@ impl Tab {
 
     pub(super) fn paint(&mut self, message: &[u8]) -> Vec<u8> {
         self.received.extend(message);
-        socket::paint(&mut self.browser, message)
+        // The core counts deliveries. The socket also counts refusals,
+        // for example when the preceding instance has no view.
+        self.delivered += 1;
+        let mut delivery = message.to_vec();
+        delivery[10..18].copy_from_slice(&self.delivered.to_le_bytes());
+        socket::paint(&mut self.browser, &delivery)
     }
 
     /// Waits until the open page has painted each text, and returns what it
@@ -576,6 +642,7 @@ impl Tab {
                 other => panic!("{page}: {other:?} before a view with {texts:?}"),
             };
             render = self.paint(&message);
+            self.open_parts(&mut render, None).await;
             texts.retain(|text| !paints(&render, text));
         }
         render
@@ -817,13 +884,14 @@ async fn a_page_names_a_created_instance_that_has_no_view() {
         let title = Argument::Text(name.into());
         call(&mut owner, app, name, n, vec![("name", title)]).await;
     }
-    let (_, render) = Tab::open(&server, "the page", app, &lock).await;
+    let (tab, render) = Tab::open(&server, "the page", app, &lock).await;
+    assert_eq!(tab.viewless, 1);
     let texts = [
         "plain",
         "drawn",
         "This page does not exist, or you cannot open it.",
     ];
-    assert_eq!(texts.map(|text| times(&render, text)), [1, 2, 1]);
+    assert_eq!(texts.map(|text| times(&render, text)), [1, 2, 0]);
 }
 
 /// The root of the space offers a motto that only one person may read. A page and its

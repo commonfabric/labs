@@ -157,7 +157,7 @@ pub fn page(
         params: vec![],
         window: Default::default(),
     };
-    let demand = Demand::new(assets, plan, subscription, &policy, false, false)?;
+    let demand = Demand::new(assets, plan, subscription, &policy, false)?;
     let facts = Facts {
         plan,
         policy: &policy,
@@ -201,7 +201,13 @@ pub fn page(
         }
     }
     Ok(Page {
-        finished: finished(plan, demand.project_children, demand.reads_members, false).collect(),
+        finished: finished(
+            plan,
+            demand.opens_parts || demand.project_children,
+            demand.reads_members,
+            false,
+        )
+        .collect(),
         joined: demand.join_responses
             || demand
                 .mounted

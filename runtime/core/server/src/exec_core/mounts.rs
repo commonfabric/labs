@@ -143,18 +143,6 @@ impl Leaves {
     }
 }
 
-pub(crate) struct Member {
-    pub hash: PlanHash,
-    pub world: World,
-    /// The labels, session and display ceiling of the instance, if it has labels
-    /// of its own. Otherwise its values use the label dictionary of the page.
-    pub context: Option<(
-        LabelDictionary,
-        commonfabric_core_exec::cfc::Session,
-        Clearance,
-    )>,
-}
-
 /// The most windows that one subscription draws in its slots.
 const MAX_WINDOWS: usize = 65_536;
 
@@ -313,7 +301,6 @@ pub(crate) trait Source {
         None
     }
     fn assets(&mut self, hash: PlanHash) -> Option<Arc<PlanAssets>>;
-    fn member(&mut self, id: Id, labels: &mut LabelDictionary, trail: &Trail) -> Option<Member>;
     /// Finds the program of the pattern that a reference names. The world of the
     /// instance `id` knows the reference by `number`.
     fn program(&mut self, id: [u8; 32], number: SubPlanUseId) -> Option<Arc<Program>>;
@@ -333,17 +320,12 @@ pub(crate) trait Source {
     ) -> Option<()>;
     fn observe(&mut self, id: [u8; 32]);
     fn membership(&mut self) {}
-    /// Takes the end of the current period that `view` of a child plan reads. A
-    /// member reports its own periods.
+    /// Takes the end of the current period that a sub-pattern reads.
     fn expires(&mut self, plan: &ExecutablePlan, view: ViewId);
     fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image);
-    fn deliver(
-        &mut self,
-        assets: &PlanAssets,
-        instance: Id,
-        hash: PlanHash,
-        member: bool,
-    ) -> Option<()>;
+    fn deliver(&mut self, _: &PlanAssets, _: PlanHash) -> Option<()> {
+        Some(())
+    }
     fn places(&mut self) -> &mut Places;
     /// Whether the viewer's page can show why a list has no rows.
     fn list_reasons(&self) -> bool;
@@ -363,11 +345,6 @@ impl<'a> Roster<'a> {
             open,
             session: OnceCell::new(),
         }
-    }
-
-    /// The same members, for patterns with another label dictionary.
-    fn unread(&self) -> Self {
-        Self::new(self.open)
     }
 
     fn session(&self, labels: &LabelDictionary) -> Option<&Session> {
@@ -446,7 +423,7 @@ fn walk(
         let def = &host.templates[&template];
         for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
             match node {
-                TemplateNode::MemberView { member, .. } if source.opens_parts() => {
+                TemplateNode::MemberView { member, .. } => {
                     let field = def.holes[member].field;
                     let value = row.field(field).ok()?;
                     if let Some(part) = part(source, value, selection.clone(), labels) {
@@ -492,15 +469,11 @@ fn walk(
                 let (plan, view) = (Some(host.hash()), Some(request.view));
                 report(plan, view, "part", "mount", &failure);
             }
-            let named = match node {
-                // An output that the page reads as a value shows nothing, as
-                // any value that is not available (LANG-92).
-                TemplateNode::Application { sub_plan, .. } => {
-                    places.names_parts && !host.interface.ref_outputs.contains_key(sub_plan)
-                }
-                _ => true,
-            };
-            if named {
+            // A missing scalar output leaves its place empty (LANG-92).
+            if let TemplateNode::Application { sub_plan, .. } = node
+                && places.names_parts
+                && !host.interface.ref_outputs.contains_key(sub_plan)
+            {
                 places.leave(views::Undrawn {
                     parent,
                     template,
@@ -645,53 +618,11 @@ fn mount(
     let mut place = None;
     let mut state = part_state::Rows::new();
     let mut selection = Cow::Borrowed(selection);
-    let def = &host.templates[&template];
-    let mut context = None;
     let next;
-    let mut looks_up = false;
-    let mut member_parts = SharedParts::default();
+    let looks_up;
     let mut unshared = None;
     let nested;
     let (hash, instance, view, world, assets) = match node {
-        TemplateNode::MemberView {
-            member,
-            interface,
-            view,
-        } => {
-            let value = row.field(def.holes[member].field).ok()?;
-            if value.reason().is_some() {
-                return Some(());
-            }
-            if *value.value == Value::Undefined {
-                // Only an optional reference can be absent. The person may not
-                // read any other, and its place says that it shows nothing.
-                let ty = host.types.get(def.holes[member].ty.0 as usize)?;
-                return matches!(ty, TypeDef::Optional { .. }).then_some(());
-            }
-            let id = projected::member(value)?;
-            // The page is read again when a failed member changes.
-            source.observe(*id.as_bytes());
-            next = trail.enter(*id.as_bytes());
-            let member = source.member(id, labels, next.as_ref()?)?;
-            let hash = member.hash;
-            context = member.context;
-            let contract = host.interface.requires.get(interface)?;
-            let query = contract.queries.get(&ExportQueryId(view.0))?;
-            let assets = source.assets(hash)?;
-            let asset = assets.entries.get(&hash)?;
-            let provider = asset.installed.verified();
-            // The view of an instance reads nothing through the page's interface,
-            // which can ask for more than the instance gives.
-            if !query.parameters.is_empty() {
-                return None;
-            }
-            if query.name.current.index_key() != b"[UI]" {
-                return None;
-            }
-            let view = web_view(&provider).or(provider.interface.delegate_mount)?;
-            nested = &mut member_parts;
-            (hash, id, view, member.world, assets)
-        }
         TemplateNode::Application { sub_plan, bindings } => {
             let site = &host.sub_plans[sub_plan];
             let mut captures = site.bindings.clone();
@@ -1006,31 +937,18 @@ fn mount(
         }
         _ => return None,
     };
-    let own_labels = context.is_some();
-    let (labels, session, display) = match &mut context {
-        Some((dictionary, reader, ceiling)) => (dictionary, &*reader, &*ceiling),
-        None => (&mut *labels, eval.session, display),
-    };
-    let own;
-    let roster = if own_labels {
-        own = roster.unread();
-        &own
-    } else {
-        roster
-    };
     let verified = assets.entries.get(&hash)?.installed.verified();
     if verified.reads_membership() {
         source.membership();
     }
-    // The session of an instance with labels of its own already has the members.
-    let session = if verified.reads_space_members() && !own_labels {
+    let session = if verified.reads_space_members() {
         roster.session(labels)?
     } else {
-        session
+        eval.session
     };
     let bindings = Default::default();
     let authority = Default::default();
-    let mut child = Evaluator::new(
+    let child = Evaluator::new(
         &verified,
         &world,
         session,
@@ -1047,23 +965,8 @@ fn mount(
         params: vec![],
         window: Default::default(),
     };
-    let member = matches!(node, TemplateNode::MemberView { .. });
-    if !member {
-        source.expires(&verified, view);
-    }
+    source.expires(&verified, view);
     let dynamic = matches!(node,TemplateNode::Application{sub_plan,..} if host.interface.ref_sites.contains_key(sub_plan));
-    let arrays;
-    if member {
-        arrays = crate::exec_core::Provider::arrays(
-            &child,
-            &assets,
-            instance,
-            labels,
-            child.plan().views.values(),
-        )
-        .ok()?;
-        child.query_bindings = Some(&arrays);
-    }
     let single_capture = matches!(node, TemplateNode::Application {sub_plan,bindings}
         if matches!(host.sub_plans[sub_plan].target,SubPlanTarget::Plan{..})
             && host.sub_plans[sub_plan].bindings.len()+bindings.len()==1);
@@ -1136,8 +1039,8 @@ fn mount(
         });
         return Some(());
     }
-    if member || dynamic {
-        source.deliver(&assets, instance, hash, member)?;
+    if dynamic {
+        source.deliver(&assets, hash)?;
     }
     let ordinal = source.places().push(views::Mount {
         parent,
@@ -1590,7 +1493,6 @@ pub(super) struct Windows<'a, 'b, 's> {
     pub read: &'a projection::Read<'b>,
     pub demand: &'a mut Demand,
     pub worlds: &'a mut Worlds,
-    pub applied: &'a mut BTreeMap<Id, PlanHash>,
     pub places: Places,
 }
 
@@ -1707,9 +1609,6 @@ impl Source for EditorSource<'_, '_> {
     fn assets(&mut self, _: PlanHash) -> Option<Arc<PlanAssets>> {
         Some(self.host.assets.clone())
     }
-    fn member(&mut self, _: Id, _: &mut LabelDictionary, _: &Trail) -> Option<Member> {
-        None
-    }
     fn program(&mut self, _: [u8; 32], _: SubPlanUseId) -> Option<Arc<Program>> {
         None
     }
@@ -1728,9 +1627,6 @@ impl Source for EditorSource<'_, '_> {
     fn observe(&mut self, _: [u8; 32]) {}
     fn expires(&mut self, _: &ExecutablePlan, _: ViewId) {}
     fn release(&mut self, _: &ExecutablePlan, _: &mut views::Image) {}
-    fn deliver(&mut self, _: &PlanAssets, _: Id, _: PlanHash, _: bool) -> Option<()> {
-        Some(())
-    }
     fn places(&mut self) -> &mut Places {
         &mut self.places
     }
@@ -1875,79 +1771,6 @@ impl Source for Windows<'_, '_, '_> {
         self.demand.expiry.include(expiry);
     }
 
-    fn member(&mut self, id: Id, _: &mut LabelDictionary, trail: &Trail) -> Option<Member> {
-        let read = self.read;
-        let visible = |id| read.roots.sees(read.actor, read.store, read.labels, id);
-        if !visible(id) {
-            return None;
-        }
-        let row = read.host.resolve_root(read.store, id.as_bytes()).ok()?;
-        let verified = read.assets.installed_plan(row.plan)?.installed.verified();
-        let policy = read
-            .host
-            .policy(
-                *id.as_bytes(),
-                &verified,
-                read.labels,
-                read.actor,
-                read.policy.time.saturating_mul(1000).try_into().ok()?,
-                read.policy.access.limit.as_ref(),
-            )
-            .ok()?;
-        let source = columns::Source::Store(read.store);
-        let mut guard = self
-            .worlds
-            .project(
-                &verified,
-                read.host.viewer(read.actor, policy.instance, source),
-                &policy,
-                read.labels,
-                read.root,
-                None,
-            )
-            .ok()?;
-        read.host
-            .compose_inputs(
-                &mut guard,
-                read.actor,
-                read.session,
-                &policy,
-                read.labels,
-                source,
-                &visible,
-                Some(self.demand),
-                None,
-                &trail.restart(*id.as_bytes()),
-            )
-            .ok()?;
-        read.roots
-            .check_local(read.actor, read.labels, guard.classes.keys().copied())
-            .ok()?;
-        self.demand
-            .expiry
-            .include(ProviderExpiry::plan(&verified, policy.time));
-        self.demand.expiry.include(guard.next_expiry(policy.time));
-        let (mut world, mut labels) = guard.into_parts();
-        let (session, display) = policy.session(read.session, 0, &labels).ok()?;
-        let homes = read.roots.attach(read.actor, &verified, &mut world);
-        homes.track(
-            read.roots,
-            read.actor,
-            &verified,
-            &policy,
-            self.demand,
-            true,
-        );
-        homes
-            .bind(&verified, &mut world, &session, read.identity, &mut labels)
-            .ok()?;
-        Some(Member {
-            hash: row.plan,
-            world,
-            context: Some((labels, session, display)),
-        })
-    }
-
     fn program(&mut self, id: [u8; 32], number: SubPlanUseId) -> Option<Arc<Program>> {
         self.observe(id);
         let host = self.read.host;
@@ -2036,23 +1859,6 @@ impl Source for Windows<'_, '_, '_> {
         );
     }
 
-    fn deliver(
-        &mut self,
-        _: &PlanAssets,
-        instance: Id,
-        hash: PlanHash,
-        member: bool,
-    ) -> Option<()> {
-        if member
-            && self
-                .applied
-                .insert(instance, hash)
-                .is_some_and(|old| old != hash)
-        {
-            return None;
-        }
-        Some(())
-    }
     fn places(&mut self) -> &mut Places {
         &mut self.places
     }
@@ -2127,10 +1933,6 @@ mod tests {
             Some(self.assets.clone())
         }
 
-        fn member(&mut self, _: Id, _: &mut LabelDictionary, _: &Trail) -> Option<Member> {
-            None
-        }
-
         fn program(&mut self, _: [u8; 32], _: SubPlanUseId) -> Option<Arc<Program>> {
             None
         }
@@ -2157,10 +1959,6 @@ mod tests {
         fn expires(&mut self, _: &ExecutablePlan, _: ViewId) {}
 
         fn release(&mut self, _: &ExecutablePlan, _: &mut views::Image) {}
-
-        fn deliver(&mut self, _: &PlanAssets, _: Id, _: PlanHash, _: bool) -> Option<()> {
-            Some(())
-        }
 
         fn places(&mut self) -> &mut Places {
             &mut self.places

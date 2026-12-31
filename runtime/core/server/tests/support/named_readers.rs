@@ -246,9 +246,9 @@ export const Page = pattern((s: PatternState<State>) => ({[UI]: <div>SHOWN</div>
     let server = Server::start(dir.path(), 99).await;
     let (mut ana, space) = space_for_all(&server).await;
     let board = board();
-    let lock = pattern(&mut ana, space, &board, 30).await;
+    let board_lock = pattern(&mut ana, space, &board, 30).await;
     let name = [("name", text("Board"))];
-    let board = instance(&mut ana, space, &lock, 31, &name).await;
+    let board = instance(&mut ana, space, &board_lock, 31, &name).await;
     let lock = pattern(&mut ana, space, PASSING, 52).await;
     let input = [("board", Value::Ref(board.1))];
     let passing = instance(&mut ana, space, &lock, 53, &input).await;
@@ -267,7 +267,17 @@ export const Page = pattern((s: PatternState<State>) => ({[UI]: <div>SHOWN</div>
             let ServerMessage::First(first) = open(&server, who, app, &lock).await else {
                 panic!("{who} {shown}")
             };
-            // A drawn instance has its values outside of the rows of the page.
+            let first = if shown == "{s.board}" {
+                assert_eq!(socket::part_rows(&first), [board.1]);
+                assert!(!holds(&first.rows, "hidden"));
+                let ServerMessage::First(board) = open(&server, who, board, &board_lock).await
+                else {
+                    panic!("Missing board for {who}")
+                };
+                board
+            } else {
+                first
+            };
             let mounts = first.dictionaries.identifiers;
             let found = [first.rows, first.support_rows, mounts].concat();
             assert!(holds(&found, "Board"), "{who} {shown}");

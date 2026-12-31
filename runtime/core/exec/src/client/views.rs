@@ -22,7 +22,6 @@ pub struct Output {
     pub reason: Option<UnavailableReason>,
     pub rows: Vec<Row>,
     pub support: crate::runtime::RowTable<Row>,
-    pub(super) members: crate::runtime::RowTable<Row>,
 }
 
 impl Output {
@@ -1113,13 +1112,6 @@ fn pack_output(
         support: Default::default(),
         existence: portable(labels, &existence)?,
         rows,
-        members: Default::default(),
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let packed = {
-        let mut packed = packed;
-        member::project(evaluator, id, &output.rows, &mut packed, labels, display)?;
-        packed
     };
     Ok(packed)
 }
@@ -1530,8 +1522,7 @@ pub fn check(
     check_output(evaluator, request, display, image, labels, false).map(drop)
 }
 
-/// Checks a directory window whose member handles are consumed by the
-/// composition resolver, independently of the rendered child sinks.
+/// Checks a directory window before the server releases addresses for its parts.
 pub fn check_window(
     evaluator: Evaluator,
     request: &BrowserSubscription,
@@ -1590,7 +1581,7 @@ fn check_output(
 ) -> Result<render::Scene, Refusal> {
     let plan = evaluator.plan();
     let mut delivered = restore(plan, image, labels)?;
-    // A member reference selects an installed provider. It has already
+    // A member reference names a separate subscription. It has already
     // passed both read checks in pack. Exclude it from the display projection
     // only when no template can also write the column to a DOM destination.
     if directory {
@@ -1668,7 +1659,7 @@ pub fn walk(
         &mut read,
         &mut |template, hole, _, v| {
             // Walking selects regions and lists only. A wrapped member is
-            // resolved separately against its provider, never as a selector.
+            // released separately as an address, never as a selector.
             if matches!(*v.value, Value::Some(_))
                 && projected::sites(&plan.templates[&template].root)
                     .iter()
@@ -1698,13 +1689,6 @@ pub fn diff(old: &Image, next: &Image) -> Changes {
         let remaining = after.iter().map(|r| r.id).collect::<PlanSet<_>>();
         let before_output = old.get(&id);
         let after_output = next.get(&id);
-        let members = diff_support(
-            before_output.map(|o| &o.members),
-            after_output.map(|o| &o.members),
-        );
-        if !members.is_empty() {
-            result.insert((id.0, id.1 | MEMBER), members);
-        }
         let mut edits = diff_support(
             before_output.map(|o| &o.support),
             after_output.map(|o| &o.support),
@@ -1803,29 +1787,10 @@ fn diff_support(
     edits
 }
 
-// Window ordinals are bounded by the template table. The high bit selects
-// support owned by the provider rather than a relation in the parent plan.
-const MEMBER: u32 = 1 << 31;
-
 pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal> {
     for (&view, edits) in changes {
-        let output = image.entry((view.0, view.1 & !MEMBER)).or_default();
-        let support_rows = if view.1 & MEMBER == 0 {
-            &mut output.support
-        } else {
-            if edits.iter().any(|edit| {
-                !matches!(
-                    edit,
-                    Edit::Update {
-                        support: Some(_),
-                        ..
-                    }
-                )
-            }) {
-                return Err(Refusal::InvalidInput);
-            }
-            &mut output.members
-        };
+        let output = image.entry(view).or_default();
+        let support_rows = &mut output.support;
         let rows = &mut output.rows;
         let mut order = crate::map_vec(&*rows, |r| r.id);
         // Track positions independently of the payloads so taking a row

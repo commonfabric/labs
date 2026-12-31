@@ -210,7 +210,7 @@ async fn exercise(kind: Call) {
     if kind == Call::Unreviewed {
         require_press(&mut plans[1]);
     }
-    let [parent, child] = plans.each_ref().map(|p| executable_hash(p).unwrap());
+    let [parent, _] = plans.each_ref().map(|p| executable_hash(p).unwrap());
     let paths = plans.each_ref().map(|p| {
         commonfabric_core_verify::verify_plan(p).unwrap();
         let path = dir
@@ -234,13 +234,12 @@ async fn exercise(kind: Call) {
     fs::write(dir.path().join("spaces/parking.json"), parking).unwrap();
     let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
     let (mut sender, first) = connect_root(addr, parent, 1).await;
-    let mut expected = 1u32.to_le_bytes().to_vec();
-    expected.extend(child.0);
-    expected.extend([1u32, 7, 1, 0].into_iter().flat_map(u32::to_le_bytes));
-    expected.extend(1u32.to_le_bytes());
-    expected.extend(child_id.as_bytes());
-    expected.extend(child.0);
-    assert!(first.dictionaries.identifiers.ends_with(&expected));
+    assert_eq!(socket::part_rows(&first), [*child_id.as_bytes()]);
+    use commonfabric_core_abi::resolve::released_mounts;
+    assert_eq!(
+        released_mounts(&first.dictionaries.identifiers, false),
+        Some(vec![])
+    );
     sender
         .send(Message::Binary(
             ClientMessage::Window(WindowMessage {
@@ -260,7 +259,10 @@ async fn exercise(kind: Call) {
     let ServerMessage::Frame(refresh) = receive(&mut sender).await else {
         panic!("Expected window refresh")
     };
-    assert!(refresh.dictionaries.identifiers.ends_with(&expected));
+    assert_eq!(
+        released_mounts(&refresh.dictionaries.identifiers, true),
+        Some(vec![])
+    );
     let (mut peer, initial) = socket::subscription(
         socket::authenticate(addr, 1, 2).await,
         installed::id(1).to_vec(),

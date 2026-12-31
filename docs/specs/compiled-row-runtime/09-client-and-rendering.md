@@ -761,8 +761,8 @@ instance of the sub-pattern's template per item.
   the labels of the reference. A person who may read it gets it even when
   the instance is deleted or they may not read the instance. A place with
   no readable address shows "This page does not exist, or you cannot open it." An absent optional
-  reference leaves its place empty. Sessions without `parts` receive
-  same-space mounts in the enclosing view.
+  reference leaves its place empty. The enclosing delivery holds windows and
+  notices of failure only for applied sub-patterns.
   If the instance's pattern shows who is present, opening it tells the readers
   of its space that the page has the reference. The page then opens it without
   asking only if those readers may read everything that selected the place: the
@@ -2935,6 +2935,9 @@ run in a native application in place of a browser.
   each other end in links. Only the near places of 200 open. Tab opens a
   distant place and the next Tab enters it. An arriving part preserves a
   draft and its caret. A shown editor writes to its own instance.
+  A same-space part has an address in the page and a drawing on its own
+  subscription, on the main branch and on a fork. An engine that omits
+  `parts` receives `update-required`.
 - **T-CLIENT-41. Drawings.** The verifier and the renderer accept and refuse the
   same literals, and the renderer the same computed values. A refused value
   removes its attribute, and the other attributes and shapes keep theirs. A

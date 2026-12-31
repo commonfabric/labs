@@ -293,7 +293,6 @@ impl Window {
                     assert_eq!(a.positions, b.positions);
                     assert_eq!(a.classes, b.classes);
                     assert_eq!(a.plans, b.plans);
-                    assert_eq!(a.providers, b.providers);
                     assert_eq!(a.missing_requests, b.missing_requests);
                 }
             }
@@ -462,7 +461,6 @@ pub(crate) struct Rendered {
     pub classes: Vec<(u32, commonfabric_core_kernel::Label)>,
     pub rows: Vec<client::ConfirmedRow>,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
-    pub providers: BTreeMap<[u8; 32], PlanHash>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -595,14 +593,12 @@ pub(crate) fn retain_requests(
     });
 }
 
-/// Whether the templates of `plan` mount an instance: its view, or a pattern
-/// that a value chooses. `PlanAssets::mounts_instances` also looks at the parts.
-pub(crate) fn mounts_instances(plan: &ExecutablePlan) -> bool {
+/// Whether a template applies a pattern that a value chooses.
+pub(crate) fn applies_dynamic_pattern(plan: &ExecutablePlan) -> bool {
     plan.templates.values().any(|template| {
         client::projected::sites(&template.root)
             .into_iter()
             .any(|site| match site {
-                TemplateNode::MemberView { .. } => true,
                 TemplateNode::Application { sub_plan, .. } => matches!(
                     plan.sub_plans[sub_plan].target,
                     SubPlanTarget::Reference { .. }
@@ -636,13 +632,12 @@ pub(crate) fn addresses_only(plan: &ExecutablePlan) -> bool {
 }
 
 impl DeliveryKind {
-    /// Chooses how to deliver a view. `mounts_instances` says whether the page
-    /// or one of its parts can mount an instance that the page names.
+    /// A dynamic application can need a plan installed after the queue opened.
     pub(crate) fn select(
         plan: &ExecutablePlan,
         request: &SubscribeMessage,
         projected: &BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
-        mounts_instances: bool,
+        applies_dynamic_pattern: bool,
         part_lookups: &[Lookup],
     ) -> Self {
         use commonfabric_core_ir::plan::SinkClass;
@@ -704,15 +699,17 @@ impl DeliveryKind {
             }
             return Self::Indexed;
         }
-        // Member views and row-embedded instance export reads without
-        // collaborative editors resolve dynamic provider bindings in a live
-        // directory window, including providers created after the queue
-        // installed its plans and cross-space handles. Roots with collaborative
-        // editors stay on the queue session so editor streams stay attached
-        // while member views resolve through `mounts::Windows`. The directory
-        // evaluates a whole view after each change, so a page that names an
-        // instance and never mounts or reads it stays on the queue session too.
-        let member_view = mounts_instances
+        // An instance input can be bound by the installed plan's lock.
+        // The directory resolves that binding, even when the page only
+        // needs the address. A wish and a reference in a row need no lock.
+        let bound = plan.inputs.values().any(|input| {
+            input.wish.is_none()
+                && commonfabric_core_exec::space_instance::instance_interface(plan, input).is_some()
+        }) && plan
+            .templates
+            .values()
+            .any(|template| client::projected::member_holes(template).next().is_some());
+        let dynamic = (applies_dynamic_pattern || bound)
             && plan.interface.requires.values().any(|contract| {
                 contract
                     .queries
@@ -720,7 +717,7 @@ impl DeliveryKind {
                     .any(|query| query.name.current.index_key() == b"[UI]")
             });
         let instance = part_lookups.iter().any(|lookup| lookup.instance);
-        if (member_view || instance || plan.reads_member_exports()) && !shared_editors {
+        if (dynamic || instance || plan.reads_member_exports()) && !shared_editors {
             Self::Directory
         } else {
             Self::Session

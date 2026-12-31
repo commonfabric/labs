@@ -175,7 +175,8 @@ named features.
   page that does not list it receives the refusal of the whole view instead,
   because a list without rows would look empty. A server that opens a view of
   another server for a page does not list it either.
-  The optional `parts` feature says that the page opens the instances it shows
+  An engine session must support `parts` or the server replies
+  `update-required`. A row session needs no such feature. The page opens the instances it shows
   with subscriptions of their own. The server then sends the address of each
   instance and draws none of them (CLIENT-41).
   With `tab-list-changes`, the outcome of an event also states what the

@@ -152,7 +152,6 @@ impl BrowserBindings {
                 .selection
                 .directory
                 .is_some(),
-            self.roots.sessions.get(&actor.id).is_some_and(|s| s.parts),
         )?;
         let inputs = demand.mounted.iter().map(|id| &plan.views[id].inputs);
         let inputs = inputs.flat_map(|inputs| inputs.iter().cloned());

@@ -21,9 +21,7 @@ pub(super) use context::Edit;
 mod event;
 pub(super) use event::calls::{Answer, Delivered, Delivery, SentCalls};
 pub(crate) mod exports;
-mod member;
 pub(crate) mod owner_readers;
-pub(super) use member::Members;
 mod root;
 pub(super) use root::event_reads_home;
 mod selected;
@@ -558,16 +556,16 @@ impl Worker {
         request: &crate::protocol::SubscribeMessage,
     ) -> crate::exec_core::window::DeliveryKind {
         // A page whose parts cannot be read gets the route that serves both kinds.
-        let mounts_instances = self
+        let applies_dynamic_pattern = self
             .assets(store, installed.hash)
             .ok()
-            .and_then(|assets| assets.mounts_instances(installed.hash))
+            .and_then(|assets| assets.applies_dynamic_pattern(installed.hash))
             .unwrap_or(true);
         crate::exec_core::window::DeliveryKind::select(
             &installed.plan,
             request,
             installed.plan.windows(),
-            mounts_instances,
+            applies_dynamic_pattern,
             installed.plan.parts.composed(),
         )
     }
@@ -1413,9 +1411,7 @@ impl Live {
         // page. It records a dependency when the choice of opening needs
         // the target's audience. Reading every provider here would also
         // subscribe this page to every change of every card.
-        if matches!(execution.capture, Some(Capture::Window(_)))
-            && peer.verified.parts
-            && installed.plan.addresses_only()
+        if matches!(execution.capture, Some(Capture::Window(_))) && installed.plan.addresses_only()
         {
             current.handles.clear();
         }

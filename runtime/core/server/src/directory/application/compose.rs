@@ -2242,6 +2242,7 @@ impl Trail {
     }
 
     /// Starts at `instance`, the last of this trail, as on its own page.
+    #[cfg(test)]
     pub fn restart(&self, instance: [u8; 32]) -> Self {
         Self {
             levels: vec![instance],

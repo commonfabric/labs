@@ -863,6 +863,49 @@ impl Harness {
         self.viewers.len() - 1
     }
 
+    /// Asks for the page of an instance under the reader's own access.
+    pub async fn open_part(&mut self, instance: [u8; 32], signer: u8) -> Result<usize, Refusal> {
+        let mut socket = authenticate_url(format!("ws://{}/ws", self.addr), signer).await;
+        let ClientMessage::Subscribe(request) = subscribe(
+            key(SPACE).did().digest().to_vec(),
+            instance.to_vec(),
+            false,
+            0,
+        ) else {
+            unreachable!()
+        };
+        let options = ReadOptions {
+            page: Some(Choice::Public),
+            ..Default::default()
+        };
+        let bytes = request.encode_read(&options).unwrap();
+        loop {
+            socket
+                .send(Message::Binary(bytes.clone().into()))
+                .await
+                .unwrap();
+            match receive(&mut socket).await {
+                ServerMessage::First(first) => {
+                    self.viewers.push(Viewer::start(socket, first, signer));
+                    return Ok(self.viewers.len() - 1);
+                }
+                ServerMessage::Refusal(RefusalMessage {
+                    reason: Refusal::Busy { retry_after_ms },
+                    ..
+                }) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into()))
+                        .await
+                }
+                ServerMessage::Refusal(message) => return Err(message.reason),
+                reply => panic!("Expected first delivery, got {reply:?}"),
+            }
+        }
+    }
+
+    pub fn provider(&self, name: &str) -> [u8; 32] {
+        self.providers[name].0
+    }
+
     pub(super) async fn start(dir: tempfile::TempDir, plan: CompiledPlan, signers: &[u8]) -> Self {
         Self::start_with_policy(dir, plan, signers, None).await
     }

@@ -193,6 +193,7 @@ impl Server {
     }
     async fn reader(&self) -> (Socket, Control) {
         let (mut s, mut m) = self.challenge().await;
+        m.understands.push("parts".into());
         m.kind = ClientKind::Engine(CoreSupport {
             formats: vec![1],
             profiles: vec![BOOTSTRAP_EXECUTION_PROFILE.0],
@@ -323,12 +324,22 @@ async fn t_conn_2_negotiates_features_and_engine_support_independently_of_builds
         );
         assert!(matches!(s.next().await, Some(Ok(Message::Close(_)))));
     }
+    let (mut old, mut open) = server.challenge().await;
+    open.kind = ClientKind::Engine(CoreSupport {
+        formats: vec![1],
+        profiles: vec![BOOTSTRAP_EXECUTION_PROFILE.0],
+    });
+    open.understands.retain(|f| f != "parts");
+    assert!(
+        matches!(exchange(&mut old, open).await,Control::Refused{reason:Refused::UpdateRequired,features,..} if features == ["parts"])
+    );
     for (formats, profile, ok) in [
         (vec![2], BOOTSTRAP_EXECUTION_PROFILE.0, false),
         (vec![1], [0; 32], false),
         (vec![1], BOOTSTRAP_EXECUTION_PROFILE.0, true),
     ] {
         let (mut s, mut m) = server.challenge().await;
+        m.understands.push("parts".into());
         m.kind = ClientKind::Engine(CoreSupport {
             formats,
             profiles: vec![profile],
@@ -415,6 +426,7 @@ async fn t_conn_3_retires_only_incompatible_sessions() {
     let server = Server::start().await;
     let (mut old, _) = server.reader().await;
     let (mut kept, mut m) = server.challenge().await;
+    m.understands.push("parts".into());
     m.kind = ClientKind::Engine(CoreSupport {
         formats: vec![1],
         profiles: vec![BOOTSTRAP_EXECUTION_PROFILE.0],
@@ -966,6 +978,7 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
                 "acts-for-write-bound",
                 "lock-edits",
                 "d52-compact",
+                "parts",
                 "first-view",
                 "held-plans",
                 "editor-occurrence",

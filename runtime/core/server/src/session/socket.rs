@@ -292,7 +292,7 @@ fn authenticate(
             (lease.list_reason, "list-reason"),
             (lease.tab_list_changes, session::TAB_LIST_CHANGES),
             (lease.release_session, session::RELEASE_SESSION),
-            (lease.parts, session::PARTS),
+            (lease.engine, session::PARTS),
         ] {
             if enabled && !offers.iter().any(|s| s == name) {
                 offers.push(name.into());
@@ -1134,7 +1134,6 @@ pub(crate) fn register(
     };
     verified.failed_parts = lease.failed_parts;
     verified.list_reason = lease.list_reason;
-    verified.parts = lease.parts;
     verified.tab_list_changes = lease.tab_list_changes;
     verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction

@@ -1041,9 +1041,9 @@ ends.
   view is available. A member whose pattern the reader does not know is
   listed, quoted, and shown through that minimum.
 - **LANG-84.** A member of a collection of instances is placed in JSX as a
-  value, as `{member}` inside an element. That mounts the member's own view
-  there. The reference can name an instance in any space on any server
-  (CLIENT-41). A member that cannot be drawn leaves the rest of the page
+  value, as `{member}` inside an element. The page opens a subscription to
+  the member's own view there. The reference can name an instance in any
+  space on any server (CLIENT-41). A member that cannot be drawn leaves the rest of the page
   as it is, with a message or link in its place. The form holds inside an item
   of the reader's own sub-pattern, beside the reader's own elements, as in a
   chat message that frames a body of a kind the chat does not name. A

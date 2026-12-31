@@ -218,8 +218,9 @@ async fn a_page_that_reconnects_shows_what_changed_in_an_instance_on_it() {
         press(&mut app, 1, "Note").await;
         app.reconnect(0).await;
         for viewer in 0..2 {
-            let text = format!("{shown}NotePollPoll");
-            assert_eq!(app.view(viewer).one("nav").text, text, "viewer {viewer}");
+            assert_eq!(app.view(viewer).one("nav").text, "NotePoll");
+            let note = app.watch_provider("Note", viewer as u8 + 1).await;
+            assert_eq!(app.view(note).one("strong").text, shown);
         }
     }
     app.shutdown().await;

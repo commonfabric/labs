@@ -490,8 +490,7 @@ async fn unreadable_instance_label(source: &str) {
     pair.stop().await;
 }
 
-/// A viewer who may not read a reference sees the rest of the page, also in a
-/// session without the feature.
+/// A viewer who cannot read the address sees the rest of the page.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreadable_reference_leaves_its_place_empty() {
     let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
@@ -504,19 +503,6 @@ async fn an_unreadable_reference_leaves_its_place_empty() {
         let expected = marked([(Opening::Private, &near)]);
         assert_eq!(pair.parts(OWNER).await, expected, "{source}");
         assert_eq!(pair.parts(READER).await, [], "{source}");
-        for (viewer, windows, undrawn) in [(OWNER, 1, 0), (READER, 0, 1)] {
-            let mut tab = tab(&pair.consumer, viewer, &["base"]).await;
-            let at = (pair.home.space(), pair.home.row());
-            let first = first(subscribe(&mut tab, at, Ok(pair.page())).await);
-            let ids = &first.dictionaries.identifiers;
-            let drawn = mount_delivery(ids, false).unwrap();
-            assert_eq!(drawn.windows.len(), windows, "{viewer} {source}");
-            // The list of the empty places starts with a mark.
-            let mark = (u32::MAX - 3).to_le_bytes();
-            let at = ids.windows(4).position(|bytes| bytes == mark);
-            let places = at.map_or(0, |at| ids[at + 4]);
-            assert_eq!(places, undrawn, "{viewer} {source}");
-        }
     }
     drop(owner);
     pair.stop().await;

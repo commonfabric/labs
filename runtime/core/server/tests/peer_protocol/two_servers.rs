@@ -308,7 +308,7 @@ impl Pair {
         session
     }
 
-    /// Opens the home's page as a browser does, and expects the views of
+    /// Opens the home's page as a browser does, and expects the addresses of
     /// `instances`, and no other, in its first screen.
     pub(super) async fn draws(&self, instances: &[&Address]) {
         let mut session = self.open_page().await;
@@ -318,15 +318,21 @@ impl Pair {
                 ServerMessage::First(mut first) => {
                     first.seq = 1;
                     paint(&mut Core::default(), &ServerMessage::First(first.clone()));
-                    let tables = first.dictionaries.identifiers;
-                    let drawn = mount_delivery(&tables, false).unwrap();
-                    assert_eq!(drawn.windows.len(), instances.len());
-                    for instance in instances {
-                        let Some(Entity::Row(row)) = instance.entity() else {
-                            panic!("{instance}")
-                        };
-                        assert!(drawn.ids.contains(row), "No view of {instance}");
-                    }
+                    let drawn = mount_delivery(&first.dictionaries.identifiers, false).unwrap();
+                    assert!(drawn.windows.is_empty());
+                    let mut addresses = socket::part_rows(&first);
+                    let mut expected = instances
+                        .iter()
+                        .map(|address| {
+                            let Some(Entity::Row(row)) = address.entity() else {
+                                panic!("{address}")
+                            };
+                            *row
+                        })
+                        .collect::<Vec<_>>();
+                    addresses.sort();
+                    expected.sort();
+                    assert_eq!(addresses, expected);
                     return;
                 }
                 ServerMessage::Refusal(refusal) => panic!("No page: {:?}", refusal.reason),
@@ -883,7 +889,7 @@ async fn a_board_that_draws_a_profile_of_another_space_arrives() {
     let mut owner = pair.consumer.client(OWNER).await;
     let near = pair.consumer.install(&mut owner, 40, DRAWN).await;
     show(&mut owner, &pair.home.instance, &near.instance, 50).await;
-    pair.draws(&[]).await;
+    pair.draws(&[&near.instance]).await;
     drop(owner);
     pair.stop().await;
 }
@@ -896,7 +902,7 @@ async fn a_board_that_draws_a_profile_of_another_server_arrives() {
     pair.draws(&[]).await;
     let mut session = pair.session(OWNER).await;
     pair.add(&mut session, 1).await;
-    pair.draws(&[]).await;
+    pair.draws(&[&pair.profile.instance]).await;
     pair.stop().await;
 }
 
@@ -914,14 +920,14 @@ async fn a_board_outlives_an_instance_that_it_draws() {
     pair.draws(&[&removed, &kept]).await;
     let blank = pair.neighbor(&mut owner, 54, BLANK).await;
     show(&mut owner, home, &blank, 56).await;
-    pair.draws(&[&removed, &kept]).await;
+    pair.draws(&[&removed, &kept, &blank]).await;
     let Some(Entity::Row(row)) = removed.entity() else {
         panic!("{removed}")
     };
     let args = json!({"instance": hex::encode(row)});
     let remove = format!("{}/remove", pair.home.base);
     call(&mut owner, &remove, args, 52).await;
-    pair.draws(&[&kept]).await;
+    pair.draws(&[&removed, &kept, &blank]).await;
     drop(owner);
     pair.stop().await;
 }
@@ -948,12 +954,12 @@ async fn boards_that_draw_each_other_end_somewhere() {
     let mut owner = pair.consumer.client(OWNER).await;
     let home = &pair.home.instance;
     show(&mut owner, home, home, 40).await;
-    pair.draws(&[]).await;
+    pair.draws(&[home]).await;
     let other = pair.neighbor(&mut owner, 44, DRAWING).await;
     show(&mut owner, home, &other, 50).await;
     show(&mut owner, &other, home, 51).await;
     show(&mut owner, &other, &other, 52).await;
-    pair.draws(&[&other]).await;
+    pair.draws(&[home, &other]).await;
     drop(owner);
     pair.stop().await;
 }
@@ -970,7 +976,43 @@ async fn a_board_shows_the_source_of_its_card_once_it_reopens() {
     let name = pair.profile.name().to_owned();
     pair.consumer.gate.seal(&name);
     pair.consumer.spaces.evict_space(&name).await.unwrap();
-    let mut session = pair.open_page().await;
+    pair.draws(&[&card]).await;
+    let target = Installed {
+        base: pair.home.base.clone(),
+        instance: card,
+    };
+    let evidence = pair.consumer.evidence(OWNER);
+    let mut session = pair
+        .consumer
+        .session(&evidence, OWNER, &browser(), &target)
+        .await;
+    use commonfabric_core_server::protocol::{Choice, ReadOptions, SubscribeMessage, ViewWindow};
+    let request = SubscribeMessage {
+        sub_id: 1,
+        request_id: 9,
+        space: target.space().to_vec(),
+        instance: target.row().to_vec(),
+        view: 0,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+        session_values: vec![],
+    };
+    session
+        .send(
+            request
+                .encode_read(&ReadOptions {
+                    page: Some(Choice::Public),
+                    ..Default::default()
+                })
+                .unwrap(),
+        )
+        .await;
     let mut page = Page::default();
     page.wait(&mut session, "syncing").await;
     pair.consumer.gate.open(&name, 1);
@@ -1032,13 +1074,13 @@ async fn a_board_with_editors_draws_the_instances_that_it_lists() {
     let far = pair.consumer.install(&mut owner, 40, DRAWN).await;
     show(&mut owner, home, &far.instance, 50).await;
     show(&mut owner, home, home, 51).await;
-    pair.draws(&[]).await;
+    pair.draws(&[&far.instance, home]).await;
     let other = pair.neighbor(&mut owner, 44, DRAWN).await;
     show(&mut owner, home, &other, 52).await;
-    pair.draws(&[&other]).await;
+    pair.draws(&[&far.instance, home, &other]).await;
     let same = pair.neighbor(&mut owner, 46, WRITING).await;
     show(&mut owner, home, &same, 53).await;
-    pair.draws(&[&other, &same]).await;
+    pair.draws(&[&far.instance, home, &other, &same]).await;
     drop(owner);
     pair.stop().await;
 }
@@ -1060,7 +1102,7 @@ async fn a_root_draws_the_instances_that_it_lists() {
         let card = pair.neighbor(&mut owner, n + 4, DRAWN).await;
         show(&mut owner, home, &pair.profile.instance, n + 6).await;
         show(&mut owner, home, &card, n + 7).await;
-        pair.draws(&[&card]).await;
+        pair.draws(&[&pair.profile.instance, &card]).await;
     }
     drop(owner);
     pair.stop().await;

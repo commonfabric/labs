@@ -116,7 +116,9 @@ mod list;
 
 fn slots() {
     let (plan, first) = list::list();
-    let verified = verify_plan(&plan).unwrap();
+    use commonfabric_core_verify::verify_plan_with_imports;
+    let imports = list::imports(&first);
+    let verified = verify_plan_with_imports(&plan, &imports.iter().collect::<Vec<_>>()).unwrap();
     let release = Release {
         plan: &verified,
         policy: &first.policy,

@@ -271,7 +271,7 @@ pub(super) fn promote_counted(
     Ok(work)
 }
 
-pub(super) type Output = (views::Image, BTreeMap<Id, PlanHash>, Option<mounts::Places>);
+pub(super) type Output = (views::Image, Option<mounts::Places>);
 
 pub(super) struct Hydration<'a, 'plan> {
     pub worlds: &'a mut Worlds,

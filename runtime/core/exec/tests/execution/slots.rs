@@ -5,7 +5,6 @@ use commonfabric_core_exec::{
     InstalledPlan, Reference,
     eval::{OutputRow, QueryBindings, QueryOutput},
     render::{ChildKey, ChildSnapshot, Command, Composition, Snapshot},
-    runtime::QueryOrder,
 };
 use commonfabric_core_ir::identity::Id;
 
@@ -207,7 +206,6 @@ impl QueryBindings for Provider {
 struct Library {
     entries: BTreeMap<Id, (InstalledPlan, Provider)>,
     world: World,
-    text: Datum,
 }
 
 fn member(kind: u8) -> Id {
@@ -222,11 +220,6 @@ impl Snapshot for Library {
         Some(InputId(if field == BOUND { 1 } else { field.0 }))
     }
 
-    // The third instance supplies no state. The reader owns its minimum.
-    fn has_member(&self, instance: Id) -> bool {
-        instance != member(3)
-    }
-
     fn child(
         &self,
         key: &ChildKey,
@@ -234,11 +227,7 @@ impl Snapshot for Library {
         _: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<ChildSnapshot<'_>, Refusal> {
         let instance = match key {
-            ChildKey::Member {
-                interface: CONTRACT,
-                instance,
-            } => *instance,
-            ChildKey::Application {
+            ChildKey {
                 owner,
                 target: SubPlanTarget::Plan { .. },
                 ..
@@ -261,173 +250,71 @@ impl Snapshot for Library {
             view: VIEW,
         })
     }
-    fn minimum(
-        &self,
-        interface: InterfaceId,
-        instance: Id,
-    ) -> Result<(ExportFieldId, Datum), Refusal> {
-        assert_eq!((interface, instance), (CONTRACT, member(3)));
-        Ok((ExportFieldId(1), self.text.clone()))
-    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn mixed_members_keep_child_events_through_moves_and_use_only_declared_minimum_text() {
-    let mut labels = LabelDictionary::new();
-    let viewer = session(&labels, "reader", 0);
-    let identity = SpaceIdentity::new(&[6; 32]);
-    let plan = parent();
-    let verified = verify_plan(&plan).unwrap();
-    let mut data = world(&labels);
-    let mut entries = BTreeMap::new();
-    let mut rows = Vec::new();
-    for kind in 1..=3 {
-        let id = member(kind);
-        rows.push(insert_ordered(
-            &mut data,
-            ITEMS,
-            &identity,
-            &labels,
-            kind.into(),
-            [(KEY, Value::Reference(Reference::Handle(id)))],
-        ));
-        let fields = [KEY, COUNT].map(|field| {
-            (
-                field.0,
-                Datum::new(Value::Int(kind.into()), labels.public()),
-            )
-        });
-        let provider = Provider(QueryOutput {
-            rows: vec![OutputRow {
-                id,
-                record: Datum::new(Value::Record(fields.into()), labels.public()),
-                order: std::rc::Rc::new(QueryOrder::Ordinal(0)),
-            }],
-            existence: labels.public(),
-            cursors: Default::default(),
-        });
-        entries.insert(id, (child(kind), provider));
-    }
-    let mut library = Library {
-        entries,
-        world: world(&labels),
-        text: Datum::new(Value::Text("third".into()), labels.public()),
+fn a_press_in_a_listed_part_names_its_own_subscription() {
+    use commonfabric_core_store::schema::Value as Stored;
+
+    let mut plan = parent();
+    let item = plan.templates.get_mut(&TemplateId(1)).unwrap();
+    item.holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::ComponentProperty {
+        property: "member".into(),
     };
-    let mut composition = Composition::default();
-    let refresh =
-        |scene: &mut Composition, data: &World, library: &Library, labels: &mut LabelDictionary| {
-            scene.refresh(
-                &Evaluator::new(
-                    &verified,
-                    data,
-                    &viewer,
-                    &identity,
-                    &Default::default(),
-                    &Default::default(),
-                ),
-                &request(&verified, viewer.clone()),
-                library,
-                labels,
-                &mut Default::default(),
-                65536,
-            )
-        };
-    let batch = refresh(&mut composition, &data, &library, &mut labels).unwrap();
-    let mut mounts = BTreeMap::new();
-    for command in &batch.commands {
-        if let Command::MountSlot {
-            instance,
-            plan,
-            parent,
-            key: ChildKey::Member { instance: key, .. },
-            ..
-        } = command
-        {
-            assert_eq!(parent.slot, 0);
-            assert_eq!(*plan, library.entries[key].0.verified().hash());
-            mounts.insert(*key, *instance);
-        }
-    }
-    assert_eq!(mounts.len(), 2);
+    let mut first = baseline(&plan);
+    first.rows.clear();
+    let id = member(1);
+    let mut image = views::Image::new();
+    image.entry((VIEW, 0)).or_default().rows.push(views::Row {
+        id,
+        label: Label::default(),
+        fields: [(
+            KEY.0,
+            views::Field {
+                wrapped: false,
+                reason: None,
+                value: Some(Stored::Ref(*id.as_bytes())),
+                labels: vec![Label::default()],
+                references: Default::default(),
+            },
+        )]
+        .into(),
+    });
+    image.insert((VIEW, 1), image[&(VIEW, 0)].clone());
+    let part = views::PartAddress {
+        opening: views::Opening::Public,
+        address: "cf://host/did:key:z/cfrow1:00".into(),
+    };
+    views::release_parts(&mut image, &[((VIEW, id, KEY), part.clone())].into());
+    let mut core = BrowserCore::default();
+    core.first_with_views(
+        first,
+        vec![],
+        vec![],
+        views::diff(&Default::default(), &image),
+    )
+    .unwrap();
+    let page = core.tick_composed(0.).unwrap();
+    assert!(page.children.is_empty());
     assert!(
-        batch
-            .commands
-            .iter()
-            .any(|c| matches!(c, Command::Minimum { text:Some(text),.. } if text == &library.text))
+        page.changes.iter().any(|change| matches!(change,
+        Change::SetHole { value, .. } if matches!(&*value.value,
+            Value::Opaque(bytes) if views::PartAddress::decode(&bytes.0).as_ref() == Some(&part)))),
+        "{:?}",
+        page.changes
     );
-    data.row_order.get_mut(&rows[1]).unwrap().0 = 0;
-    let moved = refresh(&mut composition, &data, &library, &mut labels).unwrap();
-    assert!(matches!(
-        moved.commands.as_slice(),
-        [Command::Render(Change::ListMove { .. })]
-    ));
-    for kind in 1..=2 {
-        let id = member(kind);
-        let child = library.entries[&id].0.verified();
-        let painted = InstanceRef::Explicit(mounts[&id]);
-        let (key, plan, template, row) = composition.mounted(&painted).unwrap();
-        assert_eq!(plan, child.hash());
-        let TemplateNode::Element { events, .. } = &child.executable().templates[&template].root
-        else {
-            unreachable!()
-        };
-        let binding = &events[&"click".into()];
-        assert_eq!(
-            key,
-            &ChildKey::Member {
-                interface: CONTRACT,
-                instance: id
-            }
-        );
-        let EventBindingTarget::Handler { handler } = binding.target else {
-            unreachable!()
-        };
-        let EventArgument::Column { field } = binding.arguments[&KEY] else {
-            unreachable!()
-        };
-        let value = row.unwrap().field(field).unwrap().clone();
-        assert_eq!(*value.value, Value::Int(kind.into()));
-        let args = Datum::new(Value::Record([(KEY.0, value)].into()), labels.public());
-        let edits = Evaluator::new(
-            &child,
-            &library.world,
-            &viewer,
-            &identity,
-            &Default::default(),
-            &Default::default(),
-        )
-        .handler(handler, vec![args], 1, &mut labels, 65536)
-        .unwrap();
-        assert_eq!(edits.len(), 1);
-    }
-    library.text.label = labels
-        .intern(Label {
-            confidentiality: vec![vec![Atom::User("another".into())]],
-            integrity: vec![],
-        })
-        .unwrap();
-    // The member that the reader may not see leaves its own place (CLIENT-41).
-    let refused = refresh(&mut composition, &data, &library, &mut labels).unwrap();
-    let [
-        Command::Minimum {
-            parent: cleared,
-            text: None,
-        },
-        Command::Minimum {
-            parent,
-            text: Some(text),
-        },
-    ] = refused.commands.as_slice()
-    else {
-        panic!("{:?}", refused.commands)
-    };
-    assert_eq!(cleared, parent);
-    assert_eq!(
-        *text.value,
-        Value::Text("This page does not exist, or you cannot open it.".into())
-    );
-    let again = refresh(&mut composition, &data, &library, &mut labels).unwrap();
-    assert_eq!(again.commands, []);
+    let mut provider = fixture();
+    provider.header.lineage = LineageId([1; 32]);
+    let mut second = baseline(&provider);
+    second.sequence = 2;
+    second.subscription.id = 2;
+    second.subscription.instance = id.as_bytes().to_vec();
+    core.first(second).unwrap();
+    let button = hole(&core.tick_composed(1.).unwrap().roots, 1);
+    let event = core.submit(click(button), 2.).unwrap().event.unwrap();
+    assert_eq!(event.subscription, 2);
+    assert_eq!(event.instance.as_slice(), id.as_bytes());
 }
 
 #[test]
@@ -440,7 +327,6 @@ fn once_and_per_row_applications_bind_the_site_and_current_owner() {
     let mut library = Library {
         entries: Default::default(),
         world: world(&labels),
-        text: Datum::new(Value::Undefined, labels.public()),
     };
     let mut owners = BTreeSet::new();
     for kind in 1..=2 {
@@ -535,7 +421,7 @@ fn once_and_per_row_applications_bind_the_site_and_current_owner() {
         .iter()
         .filter_map(|command| match command {
             Command::MountSlot {
-                key: ChildKey::Application { owner, .. },
+                key: ChildKey { owner, .. },
                 ..
             } => Some(*owner),
             _ => None,
@@ -589,7 +475,6 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
     let mut library = Library {
         entries: Default::default(),
         world: world(&labels),
-        text: Datum::new(Value::Undefined, labels.public()),
     };
     let mut expected = BTreeMap::new();
     plan.types[MEMBER.0 as usize] = TypeDef::Reference {
@@ -699,10 +584,9 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
         .iter()
         .filter_map(|command| match command {
             Command::MountSlot {
-                key:
-                    ChildKey::Application {
-                        owner: Some(owner), ..
-                    },
+                key: ChildKey {
+                    owner: Some(owner), ..
+                },
                 plan,
                 ..
             } => Some((*owner, *plan)),
@@ -889,122 +773,6 @@ fn local_child_gesture_checks_the_ancestor_selector_before_repaint() {
     let event = core.submit(click(sibling), 3000.).unwrap().event.unwrap();
     assert_eq!(event.plan, hash);
     assert_eq!(*event.arguments[&KEY.0].value, Value::Int(7));
-}
-
-#[test]
-fn members_binding_mounts_heterogeneous_instances_and_a_minimum() {
-    let mut plan = parent();
-    let ty = plan_type(
-        &mut plan,
-        TypeDef::Reference {
-            kind: RefKind::Members {
-                interface: CONTRACT,
-            },
-        },
-    );
-    plan.inputs.insert(
-        INPUT,
-        InputDef {
-            wish: None,
-            scope: None,
-            ty,
-            kind: InputKind::Reference {
-                reads: Default::default(),
-                writes: Default::default(),
-            },
-            default: None,
-            requires_integrity: None,
-        },
-    );
-    let mut body = PureBody::new(vec![MEMBER]);
-    let row = body.add(
-        ITEM,
-        Operation::RecordNew {
-            fields: vec![RecordEntry {
-                field: KEY.0,
-                value: ValueId(0),
-            }],
-        },
-    );
-    let function = body.finish(&mut plan, ITEM, row);
-    let query = plan.queries.get_mut(&QueryId(1)).unwrap();
-    query.nodes = vec![
-        QueryNode {
-            row_type: MEMBER,
-            operator: Operator::Input {
-                input: INPUT,
-                arguments: Default::default(),
-            },
-        },
-        QueryNode {
-            row_type: ITEM,
-            operator: Operator::Map {
-                from: edge(0, MEMBER),
-                function,
-                sub_key: None,
-            },
-        },
-    ];
-    query.inputs = [ViewInput::Binding { input: INPUT }].into();
-    query.output = edge(1, ITEM);
-    plan.views.get_mut(&VIEW).unwrap().inputs = query.inputs.clone();
-    let verified = verify_plan(&plan).unwrap();
-    let mut labels = LabelDictionary::new();
-    let viewer = session(&labels, "reader", 0);
-    let mut entries = BTreeMap::new();
-    let mut rows = vec![];
-    for kind in 1..=3 {
-        let id = member(kind);
-        rows.push(OutputRow {
-            id,
-            record: Datum::new(Value::Reference(Reference::Handle(id)), labels.public()),
-            order: std::rc::Rc::new(QueryOrder::Ordinal(kind.into())),
-        });
-        entries.insert(
-            id,
-            (
-                child(kind),
-                Provider(QueryOutput {
-                    rows: vec![],
-                    existence: labels.public(),
-                    cursors: Default::default(),
-                }),
-            ),
-        );
-    }
-    let library = Library {
-        entries,
-        world: world(&labels),
-        text: Datum::new(Value::Text("fallback".into()), labels.public()),
-    };
-    let batch = Composition::default()
-        .refresh(
-            &Evaluator::new(
-                &verified,
-                &world(&labels),
-                &viewer,
-                &SpaceIdentity::new(&[6; 32]),
-                &[(INPUT, rows)].into(),
-                &Default::default(),
-            ),
-            &request(&verified, viewer.clone()),
-            &library,
-            &mut labels,
-            &mut Default::default(),
-            65536,
-        )
-        .unwrap();
-    assert_eq!(
-        batch
-            .commands
-            .iter()
-            .filter(|c| matches!(c, Command::MountSlot { .. }))
-            .count(),
-        2
-    );
-    assert!(batch.commands.iter().any(
-        |c| matches!(c, Command::Minimum { text: Some(value), .. } if *value == library.text)
-    ));
 }
 
 #[test]
@@ -1475,12 +1243,10 @@ fn a_painted_template_is_located_below_the_patterns_of_its_own_instance() {
         row: Id::from_bytes([row; 32]),
         slot,
     };
-    // The page applies two patterns. The first one contains a third view: a
-    // pattern that it applies, or an instance that it shows.
-    for (selection, inner) in [
-        (Selection::Forwarded, vec![step(1, 0), step(3, 0)]),
-        (Selection::Member, vec![]),
-    ] {
+    // The first sub-pattern applies another pattern in its own row.
+    let inner = vec![step(1, 0), step(3, 0)];
+    let selection = Selection::Forwarded;
+    {
         let mut core = BrowserCore::default();
         core.first(nested_delivery(selection)).unwrap();
         let batch = core.tick_composed(0.).unwrap();
@@ -1573,17 +1339,16 @@ fn a_child_that_is_installed_on_its_own_is_located_in_its_own_instance() {
     assert_eq!(shown, [(false, 4, 1), (true, 9, 0), (true, 9, 0)]);
 }
 
-/// T-CLIENT-40. The text stands in the slot only while no window does.
+/// A sub-pattern without a drawing keeps its place.
 #[test]
-fn a_member_without_a_window_shows_a_text_until_it_has_one() {
-    // The second window shows a member, the third one a part of the page.
+fn an_application_without_a_window_shows_a_text_until_it_has_one() {
     for window in [1, 2] {
         shows_a_text_without(window);
     }
 }
 
 fn shows_a_text_without(window: usize) {
-    let mut first = nested_delivery(Selection::Member);
+    let mut first = nested_delivery(Selection::Forwarded);
     let drawn = first.policy.clone();
     let place = first.policy.mounts.as_mut().unwrap().remove(window);
     first.policy.undrawn.push(views::Undrawn {
@@ -1658,36 +1423,35 @@ fn shows_a_text_without(window: usize) {
 /// reference is one to a pattern.
 #[test]
 fn a_reference_that_expires_takes_the_text_of_its_slot_along() {
-    for selection in [Selection::Member, Selection::Dynamic] {
-        let mut first = nested_delivery(selection);
-        let window = first.policy.mounts.as_mut().unwrap().remove(1);
-        first.policy.undrawn.push(views::Undrawn {
-            parent: window.parent,
-            template: window.template,
-            row: window.row,
-            slot: window.slot,
-        });
-        let mut core = BrowserCore::default();
-        core.first(first).unwrap();
-        let shown = core.tick_composed(2000.).unwrap().children;
-        let text = Value::Text("This page does not exist, or you cannot open it.".into());
-        let slot = shown.iter().find_map(|command| match command {
-            Command::Minimum {
-                parent,
-                text: Some(shown),
-            } if *shown.value == text => Some(parent),
-            _ => None,
-        });
-        let slot = slot.expect("the text of the slot");
-        let after = core.tick_composed(3000.).unwrap().children;
-        assert!(
-            after.iter().any(|command| matches!(
-                command,
-                Command::Minimum { parent, text: None } if parent == slot
-            )),
-            "{after:?}"
-        );
-    }
+    let selection = Selection::Dynamic;
+    let mut first = nested_delivery(selection);
+    let window = first.policy.mounts.as_mut().unwrap().remove(1);
+    first.policy.undrawn.push(views::Undrawn {
+        parent: window.parent,
+        template: window.template,
+        row: window.row,
+        slot: window.slot,
+    });
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let shown = core.tick_composed(2000.).unwrap().children;
+    let text = Value::Text("This page does not exist, or you cannot open it.".into());
+    let slot = shown.iter().find_map(|command| match command {
+        Command::Minimum {
+            parent,
+            text: Some(shown),
+        } if *shown.value == text => Some(parent),
+        _ => None,
+    });
+    let slot = slot.expect("the text of the slot");
+    let after = core.tick_composed(3000.).unwrap().children;
+    assert!(
+        after.iter().any(|command| matches!(
+            command,
+            Command::Minimum { parent, text: None } if parent == slot
+        )),
+        "{after:?}"
+    );
 }
 
 #[test]
@@ -1856,7 +1620,7 @@ fn malformed_nested_mounts_are_refused() {
     for (selection, expected) in [
         (Selection::Region, Refusal::Missing),
         (Selection::RegionList, Refusal::Missing),
-        (Selection::Member, Refusal::Refused),
+        (Selection::Member, Refusal::InvalidInput),
         (Selection::Forwarded, Refusal::Missing),
         (Selection::Dynamic, Refusal::Missing),
     ] {
@@ -1866,7 +1630,7 @@ fn malformed_nested_mounts_are_refused() {
             Selection::Region | Selection::RegionArms | Selection::RegionList => {
                 mount.row = Id::from_bytes([9; 32])
             }
-            Selection::Member => mount.instance = Id::from_bytes([9; 32]),
+            Selection::Member => {}
             Selection::Forwarded => mount.parent = 2,
             Selection::Dynamic => mount.slot = 2,
         }
@@ -2095,11 +1859,6 @@ fn nested_list_ignores_the_root_room_with_the_same_query_id() {
 #[test]
 fn nested_expiry_across_list_items() {
     nested_expiry(Selection::RegionList);
-}
-
-#[test]
-fn nested_expiry_of_member_reference() {
-    nested_expiry(Selection::Member);
 }
 
 #[test]

@@ -106,8 +106,13 @@ impl Desk {
 
     /// Checks what a tab that opens now shows in the place of the card.
     async fn opens_with(&self, step: &str, expected: &str) {
-        let (_, first) = self.tab(step).await;
-        assert_eq!(card(&first), [expected], "{step}");
+        let (tab, first) = self.tab(step).await;
+        if expected == UNDRAWN {
+            assert_eq!(tab.missing, 1);
+            assert!(card(&first).is_empty());
+        } else {
+            assert_eq!(card(&first), [expected], "{step}");
+        }
     }
 }
 
@@ -232,7 +237,11 @@ async fn a_text_editor_does_not_change_which_instances_a_page_draws() {
         pages.push((lock, apps));
     }
     drop(owner);
-    let sends_ann = |tab: &Tab| tab.first.windows(32).any(|part| part == ann.1);
+    let sends_ann = |tab: &Tab| {
+        socket::part_addresses(&tab.first)
+            .iter()
+            .any(|part| part.2 == ann.1)
+    };
     let mut known = false;
     for (lock, apps) in &pages {
         let url = format!("ws://{}/ws", server.addr);
@@ -259,14 +268,15 @@ async fn a_text_editor_does_not_change_which_instances_a_page_draws() {
                 let (tab, first) = Tab::show(socket, page, *app, lock).await;
                 assert!(paints(&first, "set"), "{viewer} {page}");
                 cards.extend(card(&first));
+                cards.extend(std::iter::repeat_n(UNDRAWN, tab.missing));
                 sent |= sends_ann(&tab);
             }
             seen.push((viewer, page, cards, sent));
         }
     }
     let expected = [
-        (1, "an editor", vec!["Ann", UNDRAWN], true),
-        (1, "no editor", vec!["Ann", UNDRAWN], true),
+        (1, "an editor", vec!["Ann", "Cleo"], true),
+        (1, "no editor", vec!["Ann", "Cleo"], true),
         (2, "an editor", vec![UNDRAWN, UNDRAWN], true),
         (2, "no editor", vec![UNDRAWN, UNDRAWN], true),
     ];

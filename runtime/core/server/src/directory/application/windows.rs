@@ -41,7 +41,6 @@ pub(super) struct Windows {
     root: root::Readings,
     pub expiry: ProviderExpiry,
     time: u64,
-    pub providers: BTreeMap<[u8; 32], PlanHash>,
 }
 
 impl Windows {
@@ -237,7 +236,7 @@ impl mounts::Source for DirectoryWindows<'_> {
     }
 
     fn opens_parts(&self) -> bool {
-        self.peer.verified.parts
+        true
     }
 
     fn draws_applications(&self) -> bool {
@@ -267,55 +266,6 @@ impl mounts::Source for DirectoryWindows<'_> {
 
     fn assets(&mut self, hash: PlanHash) -> Option<Arc<PlanAssets>> {
         self.windows.assets(self.live, hash)
-    }
-
-    fn member(
-        &mut self,
-        id: Id,
-        labels: &mut LabelDictionary,
-        trail: &Trail,
-    ) -> Option<mounts::Member> {
-        let (live, peer) = (self.live, self.peer);
-        // The instance's row decides which plan it runs. The set at hand can
-        // hold that plan only as a sub-pattern of this page.
-        let mut installed =
-            live.instance_with_asset(peer, *id.as_bytes(), self.windows.branch, |hash| {
-                self.windows.assets.get(&hash)?.entries.get(&hash)
-            })?;
-        let hash = installed.hash;
-        let assets = self.windows.assets(live, hash)?;
-        let asset = assets.entries.get(&hash)?;
-        installed.ui = Some(Ui::load(
-            live.core.store(),
-            &installed.plan,
-            hash,
-            *id.as_bytes(),
-        )?);
-        let mut execution = live.execution();
-        execution.member_asset = Some(asset);
-        execution.capture = Some(Capture::Member);
-        // Its values are those of its own page, whichever page draws it.
-        let trail = trail.restart(*id.as_bytes());
-        let projection = {
-            let limit = peer.limit(live);
-            execution.composed(
-                peer,
-                &installed,
-                labels,
-                &trail,
-                ProjectionFor::View(limit.as_ref()),
-            )?
-        };
-        self.windows.dependencies.extend(projection.dependencies);
-        self.windows.expiry.include(projection.provider_expiry);
-        self.windows.add_origins(*id.as_bytes(), projection.origins);
-
-        *labels = projection.labels;
-        Some(mounts::Member {
-            hash,
-            world: projection.world,
-            context: None,
-        })
     }
 
     fn program(&mut self, id: [u8; 32], number: SubPlanUseId) -> Option<Arc<Program>> {
@@ -427,16 +377,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         self.live
             .release_links(self.peer, plan, image, &mut self.windows.dependencies);
     }
-    fn deliver(
-        &mut self,
-        assets: &PlanAssets,
-        instance: Id,
-        hash: PlanHash,
-        member: bool,
-    ) -> Option<()> {
-        if member {
-            self.windows.providers.insert(*instance.as_bytes(), hash);
-        }
+    fn deliver(&mut self, assets: &PlanAssets, hash: PlanHash) -> Option<()> {
         for h in assets.delivery_hashes([hash]).ok()? {
             let asset = &assets.entries[&h];
             if let std::collections::btree_map::Entry::Vacant(entry) = self.windows.plans.entry(h) {

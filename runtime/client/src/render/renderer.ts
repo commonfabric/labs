@@ -450,7 +450,10 @@ export interface RendererOptions {
   readonly files?: FileSession | ((subId: number) => FileSession | undefined);
 
   /** Opens and closes instance references at their template slots. */
-  readonly parts?: Parts;
+  readonly parts?: Pick<
+    Parts,
+    "show" | "destination" | "crosses" | "title" | "removing" | "withheld"
+  >;
 
   /** Identifies the page even when a part draws its root first. */
   readonly isPage?: (subId: number) => boolean;
@@ -1189,7 +1192,8 @@ export class Renderer {
     const slots = blueprint.slots.map(({ path, member }): Slot => {
       const anchor = atPath(fragment, path);
       const parts = this.#options.parts;
-      if (member !== undefined && parts) {
+      // A first screen keeps the anchor. The live page opens the address.
+      if (member !== undefined) {
         let remove: (() => boolean) | undefined;
         cleanups.push(() => remove?.());
         holes.set(member, [{
@@ -1197,7 +1201,7 @@ export class Renderer {
           editingValue: false,
           write(value) {
             const focused = remove?.();
-            remove = parts.show(
+            remove = parts?.show(
               anchor,
               subId,
               mounted.path.length,

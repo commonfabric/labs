@@ -56,8 +56,6 @@ pub(crate) struct Provider<'a> {
     public: TimedLabel,
     inputs: BTreeMap<InputId, QueryOutput>,
     members: BTreeMap<(InterfaceId, Id, Id), Datum>,
-    handles: BTreeSet<(InterfaceId, Id)>,
-    mounted: BTreeMap<Id, (Id, PlanHash)>,
     deferred: Vec<(TypeId, Datum)>,
     /// Whether the viewer lacks an export of a member, for a view that asks.
     unavailable: BTreeMap<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
@@ -129,8 +127,6 @@ impl<'a> Provider<'a> {
             public: labels.public(),
             inputs: Default::default(),
             members: Default::default(),
-            handles: Default::default(),
-            mounted: Default::default(),
             deferred: Default::default(),
             unavailable: Default::default(),
         }
@@ -275,7 +271,6 @@ impl<'a> Provider<'a> {
                             &|id| check(classes, id),
                             &mut project,
                             text,
-                            None,
                         )?;
                     }
                 }
@@ -300,7 +295,6 @@ impl<'a> Provider<'a> {
             &mut LabelDictionary,
         ) -> binding::Result<Vec<(Id, InterfaceRow)>>,
         text: &mut MemberText<'_>,
-        mounted: Option<&BTreeSet<InterfaceId>>,
     ) -> HostResult<()> {
         let plan = self.plan;
         let TypeDef::Reference {
@@ -378,29 +372,16 @@ impl<'a> Provider<'a> {
         let tested = plan.reads_member_exports();
         for (id, row) in entries {
             let hash = PlanHash(row.plan);
-            if let Some(asset) = self.assets.entries.get(&hash) {
-                if !asset
+            if let Some(asset) = self.assets.entries.get(&hash)
+                && !asset
                     .installed
                     .verified()
                     .executable()
                     .interface
                     .provides
                     .contains_key(&interface)
-                {
-                    return Err("Incompatible member interface".into());
-                }
-                // View IDs are local. The compositor resolves the export
-                // by name and uses the minimum when the view is absent.
-                if mounted.is_some_and(|set| set.contains(&interface)) {
-                    let binding = (Id::from_bytes(row.instance), hash);
-                    if self
-                        .mounted
-                        .insert(id, binding)
-                        .is_some_and(|old| old != binding)
-                    {
-                        return Err("Conflicting member occurrence".into());
-                    }
-                }
+            {
+                return Err("Incompatible member interface".into());
             }
             let instance = Id::from_bytes(row.instance);
             check(row.existence)?;
@@ -478,7 +459,6 @@ impl<'a> Provider<'a> {
                     self.unavailable.insert(slot, status);
                 }
             }
-            self.handles.insert((interface, instance));
             self.members.insert(
                 (interface, id, instance),
                 Datum::new(Value::Record(fields), label.clone()),
@@ -516,8 +496,6 @@ impl<'a> Provider<'a> {
             public: labels.public(),
             inputs: BTreeMap::new(),
             members: BTreeMap::new(),
-            handles: BTreeSet::new(),
-            mounted: Default::default(),
             deferred: Default::default(),
             unavailable: Default::default(),
         };
@@ -585,7 +563,6 @@ impl<'a> Provider<'a> {
                         )
                         .ok()
                     },
-                    Some(&demand.member_interfaces),
                 )?;
             } else if matches!(
                 plan.types[plan.inputs[&input].ty.0 as usize],
@@ -614,66 +591,6 @@ impl<'a> Provider<'a> {
             }
         }
         Ok(provider)
-    }
-
-    // A stored optional reference can outlive its collection entry. Keep
-    // the field label but omit a handle with no provider the browser can mount.
-    pub fn resolve_handles(&self, view: ViewId, output: &mut views::Output) {
-        let plan = self.plan;
-        let TypeDef::Row { fields } = &plan.types[plan.views[&view].row_type.0 as usize] else {
-            return;
-        };
-        for (id, def) in fields {
-            let ty = match plan.types[def.ty.0 as usize] {
-                TypeDef::Optional { value } => value,
-                _ if def.optional => def.ty,
-                _ => continue,
-            };
-            let TypeDef::Reference {
-                kind: RefKind::Instance { interface },
-            } = plan.types[ty.0 as usize]
-            else {
-                continue;
-            };
-            // An inside link can name a different space. The recipient's
-            // link resolver checks it and replaces the handle with an
-            // address or withholds the destination before delivery.
-            if self.assets.provider(interface).is_some()
-                || plan.templates.values().filter(|t| t.view == view).any(|t| {
-                    t.holes
-                        .values()
-                        .any(|h| h.field == *id && h.sink == SinkClass::InsideLink)
-                })
-            {
-                continue;
-            }
-            for row in &mut output.rows {
-                if let Some(field) = row.fields.get_mut(&id.0)
-                    && let Some(Stored::Ref(bytes)) = &field.value
-                    && !self.handles.contains(&(interface, Id::from_bytes(*bytes)))
-                {
-                    field.value = None;
-                    field.wrapped = false;
-                    field.labels.truncate(1);
-                }
-            }
-        }
-    }
-
-    // Only released occurrences can introduce provider identities. Repeated
-    // occurrences share one binding even when their row IDs differ.
-    pub fn dependencies(&self, image: &views::Image) -> Result<BTreeMap<Id, PlanHash>, Refusal> {
-        let mut bindings = BTreeMap::new();
-        for row in image.values().flat_map(|output| &output.rows) {
-            if let Some(&(instance, hash)) = self.mounted.get(&row.id)
-                && bindings
-                    .insert(instance, hash)
-                    .is_some_and(|old| old != hash)
-            {
-                return Err(Refusal::Refused);
-            }
-        }
-        Ok(bindings)
     }
 
     fn target(&self, id: SubPlanUseId) -> Result<PlanHash, Refusal> {
@@ -2352,8 +2269,6 @@ mod tests {
             public: public.clone(),
             inputs: Default::default(),
             members: Default::default(),
-            handles: Default::default(),
-            mounted: Default::default(),
             deferred: Default::default(),
             unavailable: Default::default(),
         };
