@@ -73,6 +73,10 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
+    /// Runs before each try to take in an answer.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) before_answer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
     /// Gives a turn no time, so that it sends one request, records one response
     /// and runs the event of at most one.
     #[cfg(test)]
@@ -1143,6 +1147,11 @@ pub(crate) struct Shared {
     /// Limits the threads that help requests to open spaces.
     pub(super) openers: tokio::sync::Semaphore,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    /// How many deliveries of a space have failed one after the other.
+    pub(super) failed_deliveries: Mutex<BTreeMap<SpaceId, u32>>,
+    /// How often the server panicked while it took in the answer to a request.
+    /// A restart of the server forgets it.
+    pub(super) interrupted_answers: Mutex<BTreeMap<[u8; 32], u32>>,
     /// The deliveries of calls between spaces that have not finished.
     pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,
     pub(super) view_timers: Mutex<super::clock::Timers>,
@@ -1391,6 +1400,8 @@ impl Directory {
             places: super::outside::Places::new(workers),
             openers: tokio::sync::Semaphore::new(workers),
             worker_timers: Default::default(),
+            failed_deliveries: Default::default(),
+            interrupted_answers: Default::default(),
             calling: Default::default(),
             view_timers: Default::default(),
             view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
