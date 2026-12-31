@@ -601,6 +601,58 @@ async fn a_call_carries_typed_input_and_the_boards_own_data() {
     spaces.stop().await;
 }
 
+/// A view that requires its boards, so its handlers get as inputs what they
+/// read of them.
+const READING_VIEW: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{n:number;add:Verb<{by:number}>}>;
+type State = {board:Board; other:Board; saved:Default<number,5>};
+const addNext = handler<void,State>((_,s)=>{s.board.add({by:s.board.n+1});});
+const addIfOne = handler<void,State>((_,s)=>{if (s.board.n===1) s.board.add({by:1});});
+const addOther = handler<void,State>((_,s)=>{s.board.add({by:s.other.n});});
+const addSaved = handler<void,State>((_,s)=>{s.board.add({by:s.board.n+s.saved});});
+export const View = pattern((s:PatternState<State>)=>({
+    addNext:addNext(s), addIfOne:addIfOne(s), addOther:addOther(s), addSaved:addSaved(s)
+}));
+"#;
+
+/// What a handler read of the board goes back to it without a label of the
+/// view's space. The view names the same board twice, which is data of its own
+/// space.
+#[tokio::test]
+async fn a_call_carries_what_its_handler_gets_of_the_board_as_an_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = serde_json::json!({"creators": {(did(&id(1))): 3}});
+    fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (_, board, _) = installed(&server, 10, BOARD, &[]).await;
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&board.0),
+        hex::encode(board.1)
+    );
+    let address = Value::text(&address.as_str().into());
+    let inputs = [("View.board", address.clone()), ("View.other", address)];
+    let (_, view, _) = installed(&server, 11, READING_VIEW, &inputs).await;
+    let mut owner = server.connect(1).await;
+    let count = export(&described(&mut owner, board).await, "n").id;
+    for (nonce, (name, expected, n)) in (20..).zip([
+        ("addNext", None, 1.0f64),
+        ("addIfOne", None, 2.0),
+        ("addOther", Some(ReasonClass::Policy), 2.0),
+        ("addSaved", Some(ReasonClass::Policy), 2.0),
+    ]) {
+        let event = unit_event(&mut owner, view, name, nonce).await;
+        let called = reply(&mut owner, event).await;
+        assert_eq!(refused(&called), expected, "{name}: {called:?}");
+        let shown = read_rows(&mut owner, board, count).await;
+        assert_value(&shown, Value::Number(n.to_bits()));
+    }
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn a_call_carries_a_structured_argument() {
     let item = "{items:{name:string;n:number}[]}";
@@ -1073,6 +1125,14 @@ const addAsOwner = handler<RequiresOwner<void>,State>((_,{board})=>{
 });
 "#;
 
+/// A handler that returns to the board what it reads of it.
+const DOUBLE: &str = r#"
+const double = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.add({by:board.n});
+});
+"#;
+
 /// The view's space gives a person the right to read the page. Whether the
 /// person may write is a question for the board, since a press writes nothing
 /// beside the view.
@@ -1086,6 +1146,7 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
                 "<button onClick={send(s)}>Send</button>",
                 &format!(
                     "<button onClick={{send(s)}}>Send</button>{button}
+                     <button onClick={{double(s)}}>Double</button>
                      <button onClick={{save(s)}}>Save</button>
                      <button onClick={{addAndSave(s)}}>Both</button>
                      <button onClick={{addAndLog(s)}}>Log</button>
@@ -1093,7 +1154,7 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
                      <button onClick={{reset(s)}}>Reset</button>"
                 ),
             )
-            .replacen(saving, &format!("{NOT_FOR_READERS}{saving}"), 1)
+            .replacen(saving, &format!("{DOUBLE}{NOT_FOR_READERS}{saving}"), 1)
             .replace("type Default,", "type Default,type RequiresOwner,")
             .replace(
                 "type State = {",
@@ -1114,6 +1175,10 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
         assert_eq!(refused(&called), None, "{called:?}");
         assert!(shows(&frame, "Sent"), "{frame:?}");
         spaces.count(7.0).await;
+        let press = spaces.press("double");
+        let called = reply(&mut page, press).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(14.0).await;
 
         // These can change what is saved beside the view, or are for its owner.
         for (name, needed) in [
@@ -1144,7 +1209,7 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
                 "{called:?}"
             );
         }
-        spaces.count(7.0).await;
+        spaces.count(14.0).await;
         spaces.stop().await;
     }
 }
@@ -2179,6 +2244,71 @@ async fn a_call_keeps_a_label_of_the_view_that_equals_the_boards() {
     spaces.stop().await;
 }
 
+/// A row that the handler does not read can hold a label that equals the
+/// board's. The call then keeps that label, also if the handler changes
+/// something of the session as well.
+#[tokio::test]
+async fn a_call_keeps_the_boards_label_if_a_row_of_the_view_has_it() {
+    let view = VIEW
+        .replace(
+            "type Default,",
+            "type Default,type PerSession,type Confidential,type AnyOf,type CurrentPrincipal,",
+        )
+        .replace(
+            "saved:Default<number,5>};",
+            r#"saved:Default<number,5>;note:PerSession<Confidential<Default<string,"">,readonly [User<CurrentPrincipal>]>>;
+                log:Confidential<Default<{n:number}[],[]>,Readers>};
+                type User<S> = {type:"https://commonfabric.org/cfc/atom/User"; subject:S};
+                type Readers = readonly [AnyOf<readonly [User<"OWNER">,User<CurrentPrincipal>]>];"#,
+        )
+        .replace(
+            "const reset =",
+            r#"const addSum = handler<void,State>((_,s)=>{
+                if (s.board===undefined) throw new Error("Not connected.");
+                s.board.add({by:s.board.n+s.saved});
+            });
+            const addSumAndNote = handler<void,State>((_,s)=>{
+                const {board}=s;
+                if (board===undefined) throw new Error("Not connected.");
+                s.note="Sent";
+                board.add({by:board.n+s.saved});
+            });
+            const logShown = handler<void,State>((_,s)=>{
+                if (s.board===undefined) throw new Error("Not connected.");
+                s.log.push({n:s.board.n});
+            });
+            const reset ="#,
+        )
+        .replace(
+            "reset:reset(s),",
+            "reset:reset(s),addSum:addSum(s),addSumAndNote:addSumAndNote(s),logShown:logShown(s),",
+        )
+        .replace("OWNER", &did(&id(1)));
+    let mut spaces = Spaces::new(&view).await;
+    spaces.restart(Spaces::open_view).await;
+    for (name, n) in [("addSum", 5.0), ("addSumAndNote", 15.0)] {
+        let event = spaces.exported(name, []);
+        let called = reply(&mut spaces.owner, event).await;
+        assert_eq!(refused(&called), None, "{name}: {called:?}");
+        spaces.count(n).await;
+    }
+    // Person 2 stores the row. Its readers are now 1 and 2, like the
+    // board's. For person 1 the declaration alone names only person 1.
+    let logged = spaces.verb("logShown", []).await;
+    assert_eq!(refused(&logged), None, "{logged:?}");
+    for name in ["addSum", "addSumAndNote"] {
+        let event = spaces.exported(name, []);
+        let called = reply(&mut spaces.owner, event).await;
+        assert_eq!(
+            refused(&called),
+            Some(ReasonClass::Policy),
+            "{name}: {called:?}"
+        );
+    }
+    spaces.count(15.0).await;
+    spaces.stop().await;
+}
+
 /// The event of a button has the value alone. The view's own source shows that
 /// the value comes from stored data.
 #[tokio::test]
@@ -3003,6 +3133,75 @@ async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
     assert_eq!(refused(&called), None, "{called:?}");
     let state = settled(&mut spaces, &event).await;
     assert!(matches!(state, SettledState::Found(_)), "{state:?}");
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+/// CLIENT-53. The call of a press waits for a closed space. The browser cannot tell
+/// what else that press calls, so the next one names it, and is answered `busy` as
+/// long as the call waits. The server keeps what the first press left in the tab. If
+/// that is nothing, it cannot tell, and the page sends the second one again.
+#[tokio::test]
+async fn a_press_is_busy_while_an_earlier_one_waits_for_another_space() {
+    for leaves_a_value in [true, false] {
+        press_behind_a_call(leaves_a_value).await;
+    }
+}
+
+async fn press_behind_a_call(leaves_a_value: bool) {
+    use super::gesture::{Harness, click};
+    let left = if leaves_a_value { "s.asked=1;" } else { "" };
+    let source = VIEW
+        .replace("type Default,", "type Default,type PerSession,")
+        .replace(
+            "type State = {",
+            r#"type SlipState = {seen:Default<string,"">;mark:PerSession<Default<string,"none">>};
+            const take = handler<void,SlipState>((_,s)=>{s.seen=`${s.seen}${s.mark} `;s.mark="taken";});
+            const Slip = pattern((s:PatternState<SlipState>)=>({take:take(s),[UI]:<p>{s.seen}</p>}));
+            type State = {slip?:InstanceRef<{take:Verb<void>}>;asked:PerSession<Default<number,0>>;"#,
+        )
+        .replace(
+            "const reset =",
+            "const make = handler<void,State>((_,s)=>{const slip:InstanceRef<{take:Verb<void>}>=Slip({});s.slip=slip;});
+            const press = handler<void,State>((_,s)=>{if (s.slip) s.slip.take();});
+            const reset =",
+        )
+        .replace("reset:reset(s),", "reset:reset(s), make:make(s),")
+        .replace(
+            "[UI]:<div>",
+            "[UI]:<div>{s.slip}<button onClick={press(s)}>Take</button>",
+        )
+        .replace(
+            "addOne = handler<void,State>((_,{board})=>{",
+            "addOne = handler<void,State>((_,s)=>{const {board}=s;LEFT",
+        )
+        .replace("LEFT", left);
+    let mut spaces = Spaces::new(&source).await;
+    let made = spaces.verb("make", []).await;
+    assert_eq!(refused(&made), None, "{made:?}");
+    let (mut spaces, [file, aside]) = close_the_board(spaces).await;
+    let view = spaces.view_lock.views.active["entry#View.[UI]"];
+    let addr = spaces.server.as_ref().unwrap().addr;
+    let mut tab = Harness::visit(addr, &[(spaces.view, view, 2)]).await;
+
+    let [call, take] = ["Handler", "Take"].map(|name| tab.submit(0, click(name)));
+    tab.send(&call).await;
+    let busy = tab.settle(take).await;
+    let answer = busy.outcome;
+    assert!(matches!(answer, Some(Outcome::Busy { .. })), "{answer:?}");
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    // This request opens the board.
+    let count = export(&spaces.board_shape, "n").id;
+    read_rows(&mut spaces.owner, spaces.board, count).await;
+    let called = tab.answer(&call).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let taken = tab.settle(busy.submission).await;
+    let outcome = taken.outcome.unwrap();
+    assert_eq!(refused(&outcome), None, "{outcome:?}");
+    assert_eq!(taken.restated.is_none(), leaves_a_value);
+    assert_eq!(tab.view(0).one("p").text, "none ");
     spaces.count(1.0).await;
     spaces.stop().await;
 }

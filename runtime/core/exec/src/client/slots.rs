@@ -255,15 +255,18 @@ impl Trees {
             .map(|context| &context.world)
     }
 
-    /// The instances that the subscriptions which `within` admits draw, each with
-    /// its plan.
+    /// The instances in the slots of the subscriptions that `within` admits, each
+    /// with its plan. This browser or the server draws them.
     pub(super) fn instances(
         &self,
         within: impl Fn(u32) -> bool,
     ) -> impl Iterator<Item = (&[u8], PlanHash)> {
         let trees = self.trees.iter().filter(move |(id, _)| within(**id));
-        let contexts = trees.flat_map(|(_, tree)| &tree.active);
-        contexts.map(|context| (context.instance.as_slice(), context.hash))
+        trees.flat_map(|(_, tree)| {
+            let active = tree.active.iter();
+            let here = active.map(|context| (context.instance.as_slice(), context.hash));
+            here.chain(tree.windows.iter().flat_map(projected::Windows::instances))
+        })
     }
 
     pub fn remove(&mut self, id: u32) {

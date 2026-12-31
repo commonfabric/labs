@@ -186,7 +186,7 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                     if row.issuer.is_some_and(|issuer| issuer != input.actor.0) {
                         authorize(store, input.actor, Role::Owner)?;
                     }
-                    let result = policy.delete(store, relation, row, &[]);
+                    let result = policy.delete(store, relation, row, Some(input.actor));
                     if !report.admit(&mut policy, start, staged, result)? {
                         continue;
                     }

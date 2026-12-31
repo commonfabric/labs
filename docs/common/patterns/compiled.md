@@ -213,8 +213,12 @@ any other test into a second call, as in
 `rows.filter((row) => row.flavor === flavor).find((row) => !row.sold)`. When a
 call has to read every row, `cf check` and `cf save` list a notice with the rule
 `LANG-126` that says why. The server loads a list whole before the lookup when
-its rows hold a reference, a record or an array, or when the same handler also
-reads the list in another way.
+its rows hold a reference or when the same handler also reads the list in
+another way. The index can handle records and arrays of plain values.
+
+If a handler starts with a partial load and calls a verb on an instance in
+another space, the server runs the handler again with all lists loaded. Even
+a row the handler skips can affect which labels the call carries.
 
 Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
 start a shared collection with public literals such as
@@ -747,6 +751,35 @@ arrive. `isSyncing(state.board.title)` is true while the value is loading and
 while its server cannot be reached. `isUnavailable` is true then too, so test
 `isSyncing` first, and show "Loading…" for a value that is on its way. Every
 other reason, such as a reader without access, leaves `isSyncing` false.
+
+A handler can read a member too, for example with
+`state.total = state.board.count`. It reads with the access of the person who
+sent the event and gets the value at that moment, so the stored copy does not
+follow later changes. If the handler reads a member that this person cannot
+read, the event is refused. Members that the handler does not read, because they
+are in another branch or because it only stores or passes the reference, do not
+matter. The same holds for the integrity that a member's type requires with
+`RequiresIntegrity`.
+
+A handler cannot read a member of a board on another server yet: the event is
+refused as unavailable and changes nothing. When the board is in another space
+on the same server, the handler can use the value, but the runtime cannot yet
+store it in a field that everyone in the handler's own space can read, unless
+everyone can read the board's space. The handler can pass the value back to a
+verb of the board, as
+[Call an instance in another space](#call-an-instance-in-another-space) says.
+
+A handler can ask `isUnavailable` about a member first. In
+`state.total = isUnavailable(state.board.count) ? 0 : state.board.count`, a
+person without access stores `0`. If only some people may know the answer, for
+example because the reference to the board is private, the handler can store what
+depends on it only in a field for these people.
+
+A handler that `once` calls runs as the creator of its instance and can read
+members at any time. Any other handler cannot read members yet when it runs
+without a live session of the person that it acts for. This is the case for the
+answer of a connector, for `onInsert(members(), handler)`, and for a call of
+`agent` or `once<PerUser<…>>` if the session of its person has ended.
 
 A provider can itself read an instance, in its own space or in another one. Such
 a chain can have 16 instances after the page. An instance beyond that, or one
@@ -2382,6 +2415,19 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 The pattern has to return the verb that `once` calls, as `send` above.
+
+A page can show the `pending`, `result` and `error` of a call, and it changes
+when the call finishes. A third argument is a key, as in
+`once(send, event, order.cake)`: the call sends its event once more for each new
+key.
+
+On some pages a press has no immediate result. It takes effect on the page when
+the server has answered. These are pages that show a call of `once` or `agent`
+with a key, because only the server can find the state for the current key, and
+pages that show a call whose result is a reference. The same holds for a page
+that embeds an instance whose page or returned values read a call, and for one
+that lists instances with `Members` when a pattern in the space that fits the
+list reads a call.
 
 Anybody who may change the row can make the call due, also a person who may only
 send events to the space. The call always runs as the creator of the instance.

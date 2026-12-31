@@ -151,8 +151,7 @@ pub struct SentToolCall {
     /// What the gate and the check of the outcome's label decided.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<SentDecision>,
-    /// The `delegate` call of the parent's run that started this run, for a
-    /// call of a child that is not a read (AGENT-55).
+    /// The parent's `delegate` call that started this child run (AGENT-55).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegate: Option<CallId>,
     /// The receipts the call supplied, by name (AGENT-15).

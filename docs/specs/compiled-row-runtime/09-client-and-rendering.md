@@ -901,6 +901,17 @@ the only source of confirmed state.
   - A view stage the server evaluates, such as a count over rows the client
     does not hold, is predicted through its operator's incremental form where
     it has one, applied to the confirmed output.
+  - The client holds the state of each `once` or `agent` call without a key that
+    a view it computes reads (LANG-136), under an identifier made from the call
+    and the row or instance that makes it. A result that the viewer may not read
+    is left out of the state, and only what shows that result is unavailable
+    (VIEW-79). A query that needs such a result to choose or order its rows
+    reads each call whose result the viewer may not read as pending. A viewer
+    who may not know that the event was sent also reads it as pending. The same
+    holds for a session that reads for a person and may read less than they do.
+    Only the server can tell which state belongs to a key, and it has the rows
+    that a result refers to. So it evaluates a view that reads a call with a
+    key, or a call whose result holds a reference.
   - Where neither applies, the hole keeps its confirmed value until the frame
     arrives.
 - **CLIENT-50.** A handler that needs a row the client does not hold is not
@@ -1266,14 +1277,15 @@ server's durable store (DATA-24).
   - If an earlier event still waits for another space, the new one is answered
     `busy`.
   - If the server does not have what an earlier event left, for example after a
-    restart, it does not run the new event. It answers `rejected` with the
-    reason `dependency` and keeps no outcome. The browser takes this answer as a
-    question. It keeps the event pending and waits for the outstanding answers.
-    Then it sends the event again with the same identifier. This message has all
-    values and names no other event. The answer to it is final. If no page is
-    left that holds the values, the first answer is final too, and the change
-    does not happen. This is the case after a reload and when the view was
-    closed.
+    restart, it does not run the new event. The same applies if it kept nothing
+    because no handler that ran for the earlier event can change a value of the
+    tab. It answers `rejected` with the reason `dependency` and keeps no outcome.
+    The browser takes this answer as a question. It keeps the event pending and
+    waits for the outstanding answers. Then it sends the event again with the
+    same identifier. This message has all values and names no other event. The
+    answer to it is final. If no page is left that holds the values, the first
+    answer is final too, and the change does not happen. This is the case after
+    a reload and when the view was closed.
 
   A new gesture waits in the core for the answer, as CLIENT-141 says, in these
   cases:

@@ -470,18 +470,30 @@ fn reads_home(plan: &ExecutablePlan) -> bool {
 }
 
 impl Execution<'_> {
-    /// The instance of another space that a handle stored here names.
+    /// Resolves a space-qualified handle from this event or from the store.
     pub(super) fn foreign_instance(
         &self,
         known: &BTreeMap<Id, ExternalInstance>,
         handle: Id,
-    ) -> Option<ExternalInstance> {
-        known.get(&handle).copied().or_else(|| {
-            self.reader
-                .borrow_mut()
-                .read(|s| s.external_instance(handle))
-                .ok()?
-        })
+    ) -> Result<Option<ExternalInstance>, ReasonClass> {
+        if let Some(target) = known.get(&handle) {
+            return Ok(Some(*target));
+        }
+        self.reader
+            .borrow_mut()
+            .read(|s| s.external_instance(handle))
+            .map_err(|_| ReasonClass::Unavailable)
+    }
+
+    /// Returns the destination only for a call that leaves this space.
+    pub(super) fn outgoing_target(
+        &self,
+        known: &BTreeMap<Id, ExternalInstance>,
+        handle: Id,
+    ) -> Result<Option<ExternalInstance>, ReasonClass> {
+        Ok(self
+            .foreign_instance(known, handle)?
+            .filter(|to| self.core.is_none_or(|core| core.space_id() != to.space)))
     }
 
     /// Lets a handler's calls take along the labels of what it read. The
@@ -492,8 +504,9 @@ impl Execution<'_> {
         handler: HandlerId,
         world: &mut World,
         labels: &mut LabelDictionary,
-    ) -> Option<()> {
-        let sends = &plan.handlers.get(&handler)?.effects.sends;
+    ) -> Result<(), ReasonClass> {
+        let definition = plan.handlers.get(&handler).ok_or(ReasonClass::Invalid)?;
+        let sends = &definition.effects.sends;
         let calls = sends.iter().filter_map(|target| match target {
             commonfabric_core_ir::plan::EventTarget::Member { interface, verb } => {
                 Some(Destination::Member(*interface, *verb))
@@ -501,13 +514,15 @@ impl Execution<'_> {
             _ => None,
         });
         let mut calls = calls.peekable();
-        calls.peek()?;
+        if calls.peek().is_none() {
+            return Ok(());
+        }
         // Every label is within a clause that nobody satisfies.
         let ceiling = labels.intern(Label {
             confidentiality: vec![vec![]],
             integrity: vec![],
         });
-        let ceiling = ceiling.ok()?;
+        let ceiling = ceiling.map_err(|_| ReasonClass::Policy)?;
         for call in calls {
             let policy = WritePolicy {
                 ceiling: ceiling.clone(),
@@ -515,7 +530,7 @@ impl Execution<'_> {
             };
             world.destinations.insert(call, policy);
         }
-        Some(())
+        Ok(())
     }
 
     /// Checks a handler's only change as a call into another space. Returns
@@ -546,12 +561,9 @@ impl Execution<'_> {
         let Some(handle) = target.instance() else {
             return Ok(None);
         };
-        let Some(to) = self.foreign_instance(known, handle) else {
+        let Some(to) = self.outgoing_target(known, handle)? else {
             return Ok(None);
         };
-        if self.core.is_some_and(|core| core.space_id() == to.space) {
-            return Ok(None);
-        }
         // A branch, a rule and an edit in the same event do not have a way to
         // wait for another space yet.
         let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
@@ -584,7 +596,6 @@ impl Execution<'_> {
             observed: &run.observations,
             called: handle,
         };
-        let space = |id| self.foreign_instance(known, id).map(|at| at.space);
         let unavailable = |_| ReasonClass::Unavailable;
         let bound = self
             .reader
@@ -615,14 +626,26 @@ impl Execution<'_> {
         // The page can also show the exports of other instances and send them.
         // Which instance an input names is data of this space, unless it is
         // the called one.
-        let stored =
-            reads.stored(space) || page.argument || !reads.session(plan).is_disjoint(&page.session);
+        let mut stored = given.stored
+            || reads.observed.stored
+            || reads.others()
+            || page.argument
+            || !reads.session(plan).is_disjoint(&page.session);
+        let mut returns_to = !reads.observed.members.is_empty();
+        for (&id, &plain) in &reads.observed.members {
+            if stored && !returns_to {
+                break;
+            }
+            let source = self.foreign_instance(known, id)?;
+            stored |= source.is_none();
+            returns_to &= plain && source.is_some_and(|at| at.space == to.space);
+        }
         let added = stored.then(|| members_label(live));
 
         // An export that goes back to its space needs no label of that space.
         // Any other label with the same readers stays.
         let mut returned = vec![];
-        if reads.returns_to(to.space, space)
+        if returns_to
             && world.references.is_empty()
             && !reads_home(plan)
             && peer.verified.write_bound().is_none()
@@ -794,15 +817,6 @@ impl Reads<'_> {
         named.len() > 1 || named.iter().any(|(_, id)| *id != self.called)
     }
 
-    /// Whether the handler read data of its own space. `space` returns the
-    /// space of an instance that is in another one.
-    fn stored(&self, space: impl Fn(Id) -> Option<SpaceId>) -> bool {
-        self.given.stored
-            || self.observed.stored
-            || self.others()
-            || self.observed.members.keys().any(|&id| space(id).is_none())
-    }
-
     /// The fields of its session that the handler read.
     fn session(&self, plan: &ExecutablePlan) -> BTreeSet<FieldUse> {
         let fields = self.observed.fields.keys();
@@ -815,16 +829,6 @@ impl Reads<'_> {
             field: *field,
         });
         fields.chain(self.given.session.iter().cloned()).collect()
-    }
-
-    /// Whether the handler read exports, all of them from `to`, and none with
-    /// a label besides that of the space.
-    fn returns_to(&self, to: SpaceId, space: impl Fn(Id) -> Option<SpaceId>) -> bool {
-        let members = &self.observed.members;
-        !members.is_empty()
-            && members
-                .iter()
-                .all(|(&id, &plain)| plain && space(id) == Some(to))
     }
 }
 
@@ -932,7 +936,7 @@ impl Live {
         let person = peer.session.principal;
         let elsewhere = |id| {
             let known = BTreeMap::new();
-            self.execution().foreign_instance(&known, id).is_some()
+            !matches!(self.execution().foreign_instance(&known, id), Ok(None))
                 || homes.external(person, Some(&peer.verified), id).is_some()
         };
         let mut sources = receivers(&installed.plan, HandlerId(event.handler)).into_iter();
@@ -943,7 +947,7 @@ impl Live {
                 Source::Event(_) => true,
                 _ => {
                     let mut reader = self.reader.borrow_mut();
-                    reader.read(|s| s.has_external_instances()).unwrap_or(false)
+                    reader.read(|s| s.has_external_instances()).unwrap_or(true)
                 }
             };
             possible
@@ -1994,6 +1998,7 @@ impl Live {
             &mut self.application,
             store,
             &report,
+            None,
             combine,
             origin,
         )?;
@@ -2046,6 +2051,61 @@ impl Shared {
             Ok(Registration::Fenced) | Err(_) => Err(ReasonClass::Unavailable),
         }
     }
+}
+
+#[test]
+fn only_a_resolved_instance_in_another_space_is_an_outgoing_target() -> HostResult<()> {
+    use crate::{
+        directory::{
+            CreationPolicy, Directory,
+            routing::tests::{connect, create_space},
+        },
+        lifecycle::Deployment,
+    };
+    use commonfabric_core_identity::SigningKey;
+
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_lease, peer, _output) = connect(&host);
+    let root = tempfile::tempdir()?;
+    let directory = Directory::open(
+        root.path(),
+        CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        },
+    )?;
+    let (space, instance) = create_space(&directory, &peer)?;
+    let mut turn = directory.shared.available(space).unwrap();
+    turn.slot.wake(&directory.shared, space)?;
+    let live = turn.slot.live.as_ref().unwrap();
+    let execution = live.execution();
+    let local = ExternalInstance {
+        space,
+        instance: Id::from_bytes(instance),
+    };
+    let other = ExternalInstance {
+        space: [7; 32],
+        ..local
+    };
+    let known = BTreeMap::from([(local.handle(), local), (other.handle(), other)]);
+    assert_eq!(execution.outgoing_target(&known, local.instance), Ok(None));
+    assert_eq!(execution.outgoing_target(&known, local.handle()), Ok(None));
+    assert_eq!(
+        execution.outgoing_target(&known, other.handle()),
+        Ok(Some(other))
+    );
+
+    // A stored address that disagrees with its handle fails to decode.
+    let db = rusqlite::Connection::open(live.core.store().path())?;
+    db.execute(
+        "INSERT INTO external_instances VALUES(?,?,?)",
+        rusqlite::params![other.handle().as_bytes(), space, instance],
+    )?;
+    assert_eq!(
+        execution.outgoing_target(&BTreeMap::new(), other.handle()),
+        Err(ReasonClass::Unavailable)
+    );
+    Ok(())
 }
 
 #[test]
