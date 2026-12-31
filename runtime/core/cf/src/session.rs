@@ -832,6 +832,11 @@ fn save(message: &Value) -> Result<Save> {
         None if check => random()?,
         _ => fixed(text(message, "event")?)?,
     };
+    let update_lock = flag(message, "update_lock")?;
+    let edits = lock_edits(message)?;
+    if !edits.is_empty() && !update_lock {
+        return Err(usage("Expected update_lock with edits").into());
+    }
     Ok(Save {
         bundle: SourceBundle {
             entry: text(message, "entry")?.to_owned(),
@@ -840,8 +845,8 @@ fn save(message: &Value) -> Result<Save> {
         },
         condition,
         check,
-        update_lock: flag(message, "update_lock")?,
-        edits: lock_edits(message)?,
+        update_lock,
+        edits,
         event_id,
     })
 }

@@ -852,9 +852,10 @@ can be sent back unchanged. The Rust client returns such text as
     takes an `address`, an `invitation` and an optional `secret`. Each takes an
     `event`. A save without a `revision` requires a new lineage. With
     `"check":true` nothing is installed, and no `event` is needed. `edits`
-    renames or gives up names of the lock, as `--rename` and `--retire` do:
-    `[{"section":SECTION,"name":OLD,"rename_to":NEW}]`, with `null` as the new
-    name to give up the old one.
+    renames or gives up names of the lock, as `--rename` and `--retire` do, and
+    needs `"update_lock":true`:
+    `[{"section":"SECTION","name":"OLD","rename_to":"NEW"}]`, with `null` as the
+    new name to give up the old one.
   - `outcome` takes the same `event` to look up a journaled result, and `replay`
     sends the journaled request again. `probe` looks up a result without
     recording it here. `pending` lists the events with no recorded result, and

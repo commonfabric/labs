@@ -3722,6 +3722,14 @@ export default pattern((s: PatternState<{ title: PerSpace<Default<string, "">> }
     save["id"] = json!(10);
     save["edits"] = json!(edits);
     save["event"] = json!(hex::encode([8; 32]));
+    save["update_lock"] = json!(false);
+    let refused = session.fail(save.clone());
+    assert_eq!(
+        (&refused["status"], &refused["journaled"]),
+        (&json!("usage"), &json!(false))
+    );
+    save["id"] = json!(11);
+    save["update_lock"] = json!(true);
     let saved = session.ask(save);
     assert_eq!(saved["status"], "committed", "{saved}");
     assert_eq!(saved["lock"], predicted["lock"]);
