@@ -821,7 +821,7 @@ impl Read<'_, '_> {
             }
         ) || !e.world.references.is_empty()
             || read.grouped.is_some()
-            || def.scope != Scope::PerSpace
+            || !mount.supports(def.scope)
             || plan.queries[&id].row_set_mode != RowSetMode::Strict
             || plan.interface.listing_reads.contains_key(&id)
             || source.relation().lineage != plan.header.lineage

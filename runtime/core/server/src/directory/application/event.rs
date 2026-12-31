@@ -3959,7 +3959,12 @@ impl Execution<'_> {
                     dictionary: &mut commonfabric_core_kernel::LabelDictionary| {
             use commonfabric_core_exec::{Refusal, runtime::SeekResult};
             use commonfabric_core_store::schema::Index;
-            if recompute && plan.relations[&range.relation].scope == Scope::PerSpace {
+            if recompute
+                && matches!(
+                    plan.relations[&range.relation].scope,
+                    Scope::PerSpace | Scope::PerUser
+                )
+            {
                 return Ok(Some(range.recompute(&world, limit)));
             }
             let Some(ids) = seeks.get(&(range.relation, range.index)) else {
@@ -3980,6 +3985,7 @@ impl Execution<'_> {
                         .map(Some)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let scope = super::row_scope(instance, actor, plan.relations[&relation].scope);
             let mut result = SeekResult::default();
             let mut mapped = BTreeMap::new();
             for &id in ids {
@@ -4016,12 +4022,15 @@ impl Execution<'_> {
                                 reverse: false,
                                 limit: limit as u32,
                             },
-                            Some((&instance, policy.time as i64)),
+                            Some((scope, policy.time as i64)),
                         )
                     })
                     .map_err(|_| Refusal::InvalidInput)?;
                 for row in rows {
-                    if row.visibility.get(&index) != Some(&class) {
+                    if row.owner != scope.owner
+                        || row.partition != scope.partition
+                        || row.visibility.get(&index) != Some(&class)
+                    {
                         return Err(Refusal::Refused);
                     }
                     selected.push(client::ConfirmedRow {
@@ -4064,6 +4073,10 @@ impl Execution<'_> {
                 let order = page.row_order.get(k);
                 if let Some(p) = order {
                     loaded.row_order.insert(k.clone(), p.clone());
+                }
+                if let Some(partition) = page.partitions.get(k) {
+                    loaded.partitions.insert(k.clone(), partition.clone());
+                    result.partitions.insert(k.clone(), partition.clone());
                 }
                 loaded.rows.insert(k.clone(), v.clone());
                 result.rows.push((k.clone(), v.clone(), order.map(|p| p.0)));
@@ -4340,6 +4353,12 @@ impl Execution<'_> {
             }
         }
         let fetched = fetched.into_inner();
+        world.partitions.extend(
+            fetched
+                .partitions
+                .iter()
+                .map(|(k, p)| (k.clone(), p.clone())),
+        );
         world
             .rows
             .extend(fetched.rows.iter().map(|(k, v)| (k.clone(), v.clone())));

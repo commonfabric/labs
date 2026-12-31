@@ -91,7 +91,9 @@ pub(crate) use rows::{
     BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
     release_blob, retain_blob, retain_existing,
 };
-pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, TextNumbers, Window};
+pub use rows::{
+    ReferenceLabels, Row, RowLabels, RowScope, ScanBatch, ScanHeader, TextNumbers, Window,
+};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
 pub use source_event::{CreatedUpgrade, SourceInstall};
 
@@ -912,29 +914,38 @@ impl Store {
     // Only mark the catalog ready once every index is durable. A restart
     // skips completed indexes. Each build gets its own bounded WAL turn.
     fn ensure_projection_indexes(&mut self) -> Result<()> {
-        if !self
-            .db
-            .query(
-                "SELECT 1 FROM meta WHERE k='projection_indexes'",
-                [],
-                |_| Ok(()),
-            )?
-            .is_empty()
-        {
+        if projection_indexes_ready(&self.db)? {
             return Ok(());
         }
+        let old = self
+            .db
+            .query(
+                "SELECT name, instr(sql, 'expiry') > 0 FROM sqlite_schema
+             WHERE type='index' AND sql LIKE '%WHERE part=0%'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .into_iter()
+            .collect();
         let indexes = self
             .catalog
             .schemas
             .iter()
-            .flat_map(|(&key, schema)| rows::projection_indexes(key, schema))
+            .flat_map(|(&key, schema)| rows::projection_upgrade(key, schema, &old))
             .collect::<Vec<_>>();
-        for ddl in indexes {
-            self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&ddl))?;
+        for (ddl, fallback) in indexes {
+            match self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&ddl)) {
+                // The covering payload can exceed a WAL turn. The same
+                // ordered seek also works with a table fetch per result.
+                Err(Error::WalBudgetExceeded) if let Some(keys) = fallback => {
+                    self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&keys))?;
+                }
+                result => result?,
+            }
         }
         self.transact(|db, _| {
             db.execute(
-                "INSERT INTO meta (k,v) VALUES ('projection_indexes', X'01')",
+                "INSERT OR REPLACE INTO meta (k,v) VALUES ('projection_indexes', X'02')",
                 [],
             )?;
             Ok(())
@@ -1021,7 +1032,7 @@ impl Store {
             {
                 db.batch(crate::schema::PLAN_HEADER_INDEX)?;
                 db.execute(
-                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'01')",
+                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'02')",
                     [],
                 )?;
             }
@@ -2258,9 +2269,21 @@ fn plan_headers_ready(db: &Database) -> Result<bool> {
     Ok(!ready.is_empty())
 }
 
+/// A writer can add a partial index while leaving the marker intact.
+fn projection_indexes_ready(db: &Database) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM meta WHERE k='projection_indexes' AND v=X'02'
+             AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index' AND sql LIKE '%WHERE part=0%')",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
 /// Legacy sparse heads can write a verified position during validation.
-/// Parked reads neither interpret blob counts nor issue invitations.
-/// Promotion checks both formats under the writer lock.
+/// A parked snapshot can read older formats that require no writes.
+/// Promotion checks every format under the writer lock.
 fn current_metadata(db: &Database, parked_read: bool) -> Result<bool> {
     if db
         .query(
@@ -2276,20 +2299,20 @@ fn current_metadata(db: &Database, parked_read: bool) -> Result<bool> {
         "SELECT v FROM meta WHERE k='format'
          AND coalesce((SELECT v IS X'01' FROM meta WHERE k='wide_blob_counts'), ?1)
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
-         AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes')
+         AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes'
+                     AND (v=X'02' OR (?1 AND v=X'01')))
          AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='narrow_invitations')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='invitations'
                      AND (?1 OR sql NOT LIKE '%role IN (1,2)%'))
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
-              ('publications','release_statements','follows','standing_follows','upgrade_records','follow_log'))=6",
+              ('sender_rows','file_refs','event_provenance','publications','release_statements',
+               'follows','standing_follows','upgrade_records','follow_log'))=9",
         [parked_read],
         |row| row.get::<_, Vec<u8>>(0),
     )?;
     Ok(ready.as_slice() == [FORMAT]
+        && (parked_read || projection_indexes_ready(db)?)
         && db.query("PRAGMA auto_vacuum", [], |row| row.get::<_, i32>(0))? == [2]
         && crate::log::meta(db, "batch")? == crate::log::meta(db, "complete_log_positions")?)
 }
