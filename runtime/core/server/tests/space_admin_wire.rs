@@ -7189,6 +7189,8 @@ mod absent_instances;
 mod edited_roles;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/event_calls.rs"]
+mod event_calls;
 #[path = "support/failed_parts.rs"]
 mod failed_parts;
 #[path = "support/given_records.rs"]

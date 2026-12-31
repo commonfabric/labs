@@ -139,6 +139,10 @@ pub struct OutboxRequest {
     pub expires_at_ms: i64,
     pub response_target: EventTarget,
     pub response_role: Option<Role>,
+
+    /// The plan of the receiver, if a handler that the event calls in another
+    /// instance makes the request.
+    pub response_plan: Option<[u8; 32]>,
 }
 
 /// A page or a rule reads the answer from the row that asks. Exactly those
@@ -275,6 +279,7 @@ impl OutboxCheck<'_> {
                             integrity: sink.integrity.clone(),
                         },
                         response_role: request.response_role,
+                        plan: request.response_plan,
                         instance: request.response_target.instance,
                         handler: request.response_target.handler,
                         owning_row: request.response_target.owning_row,
