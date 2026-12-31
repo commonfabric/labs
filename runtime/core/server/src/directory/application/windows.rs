@@ -248,6 +248,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         self.live
             .instance_plan(self.peer, id, self.windows.branch)?
             .part_lock(self.live.core.store())
+            .ok()?
     }
 
     fn choice(&self, subscription: u32) -> Choice {

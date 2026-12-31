@@ -505,15 +505,17 @@ impl InstancePlan {
         (!linked).then(|| self.plan.clone())
     }
 
-    /// The lock that names the fields of the page and of its parts.
+    /// The lock that names the fields of the page and of its parts. `None` if
+    /// the space holds no lock for the plan.
     pub(super) fn part_lock(
         &self,
         store: &commonfabric_core_store::binding::Store,
-    ) -> Option<PlanLock> {
+    ) -> crate::HostResult<Option<PlanLock>> {
         let Some(bytes) = &self.lock else {
-            return crate::exec_core::install::installed_lock(store, self.hash).ok()?;
+            return crate::exec_core::install::installed_lock(store, self.hash);
         };
-        PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
+        let lock = PlanLock::parse(std::str::from_utf8(bytes)?);
+        Ok(Some(lock.map_err(|_| "Invalid installed lock")?))
     }
 
     pub fn describe(

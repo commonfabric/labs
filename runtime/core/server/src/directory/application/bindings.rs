@@ -304,26 +304,31 @@ fn slots(
 
 /// The columns of the session fields that the parts of a page keep. A browser
 /// that draws the parts reads and writes the fields there.
-fn part_sessions(
+pub(in crate::directory) fn part_sessions(
     installed: &InstancePlan,
     assets: &crate::http::PlanAssets,
     store: &commonfabric_core_store::binding::Store,
-) -> Option<PlanTable<PlanHash, PlanTable<InputId, FieldUse>>> {
-    let lock = std::cell::LazyCell::new(|| installed.part_lock(store));
-    let mut sessions = PlanTable::new();
-    for hash in assets.part_hashes([installed.hash]).ok()? {
-        let part = assets.entries.get(&hash)?.installed.verified();
+) -> HostResult<PlanTable<PlanHash, PlanTable<InputId, FieldUse>>> {
+    let mut parts = vec![];
+    for hash in assets.part_hashes([installed.hash])? {
+        let part = assets.entries.get(&hash).ok_or("Missing part")?;
+        let part = part.installed.verified();
         let mut relations = part.relations.values();
-        if hash != installed.hash
-            && relations.any(|r| r.scope == Scope::PerSession)
-            && let Some(lock) = &*lock
-        {
+        if hash != installed.hash && relations.any(|r| r.scope == Scope::PerSession) {
+            parts.push((hash, part));
+        }
+    }
+    let mut sessions = PlanTable::new();
+    if !parts.is_empty()
+        && let Some(lock) = installed.part_lock(store)?
+    {
+        for (hash, part) in parts {
             let mut fields = PlanTable::new();
-            crate::exec_core::cursor::session_inputs(&part, lock, &mut fields).ok()?;
+            crate::exec_core::cursor::session_inputs(&part, &lock, &mut fields)?;
             sessions.insert(hash, fields);
         }
     }
-    Some(sessions)
+    Ok(sessions)
 }
 
 /// Outside links require a checked projection even on a branch. Local
@@ -1631,7 +1636,16 @@ impl Subscription {
             && slots != Slots::Drawn
             && let Some(assets) = assets
         {
-            policy.children = part_sessions(installed, assets, live.core.store())?;
+            // Without the columns the browser cannot draw the parts that keep
+            // a session field. It still shows the rest of the page.
+            policy.children = part_sessions(installed, assets, live.core.store())
+                .inspect_err(|error| {
+                    let id = Id::from_bytes(policy.instance);
+                    let what = "The session fields of its parts cannot be read";
+                    live.application
+                        .report_once(id, installed.hash, what, error);
+                })
+                .unwrap_or_default();
         }
         if browser
             && project
