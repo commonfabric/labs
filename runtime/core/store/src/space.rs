@@ -34,7 +34,7 @@ pub use crate::schema::admin::Surface;
 use commonfabric_core_kernel::trusted::interaction::{Act, ActRefusal, permits};
 
 /// Only the verb compared with the signed terms can supply a mutation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Permitted<'a> {
     space: SpaceId,
     verb: SpaceVerb<'a>,
@@ -388,6 +388,17 @@ impl Writer<'_> {
         })
     }
 
+    /// Records the limits with which the scan `ingress` runs.
+    pub fn record_scan_limits(&self, ingress: u64, name: &[u8; 32], limits: &[u8]) -> Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO scan_limits VALUES(?,?,?)",
+                params![ingress as i64, name, limits],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Attaches IDENT-16 provenance in a batch plane writer, including
     /// ordinary pattern events. The event's principal identifies the issuer.
     pub fn record_provenance(&self, ingress: u64, proof: &Provenance) -> Result<()> {
@@ -462,41 +473,14 @@ impl SpaceTransaction<'_, '_> {
     /// Grants or revokes a role on behalf of a reviewed owner.
     pub fn set_member(&self, allowed: Permitted<'_>) -> Result<()> {
         let evidence = self.reviewed(allowed)?;
-        let (subject, role) = match allowed.verb {
-            SpaceVerb::Grant(subject, role) => (subject, Some(role)),
-            SpaceVerb::Revoke(subject) => (subject, None),
-            _ => return Err(Error::Format("Membership change required")),
-        };
-        if invitations::records::own_role(self.writer.db(), self.actor())? != Some(Role::Owner) {
-            return Err(Error::Format("Owner required"));
-        }
-        self.writer.change_member(
-            Some(self.actor()),
-            subject,
-            role,
-            if role.is_some() {
-                Cause::Grant
-            } else {
-                Cause::Revoke
-            },
-            Some(evidence),
-            None,
-        )
+        self.writer.require_owner(self.actor())?;
+        self.writer
+            .set_reviewed_member(self.actor(), allowed, evidence, None)
     }
 
     /// Removes only the caller's own grant.
     pub fn leave(&self) -> Result<()> {
-        if invitations::records::own_role(self.writer.db(), self.actor())?.is_none() {
-            return Err(Error::Format("Missing personal entry"));
-        }
-        self.writer.change_member(
-            Some(self.actor()),
-            Subject::Principal(self.actor()),
-            None,
-            Cause::Leave,
-            None,
-            None,
-        )
+        self.writer.leave(self.actor(), None)
     }
 
     /// Issues reviewed terms with the client's digest for an open invitation.
@@ -599,6 +583,99 @@ impl SpaceTransaction<'_, '_> {
     pub fn record_admin(&self, change: AdminChange) -> Result<()> {
         self.writer
             .record_admin(self.positions.batch, self.actor(), change)
+    }
+}
+
+/// Membership effects of an application event. The template's consumed
+/// claim and the changes share the event's transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandlerChange {
+    Reviewed(Permitted<'static>, Evidence),
+    Leave,
+}
+
+impl Writer<'_> {
+    /// Applies an admitted space call in the batch that wrote the handler's rows.
+    pub fn apply_membership(
+        &self,
+        actor: PrincipalId,
+        batch: u64,
+        changes: &[(commonfabric_core_ir::plan::PlanHash, HandlerChange)],
+    ) -> Result<()> {
+        // The caller acts under the role held before any of this event's
+        // writes, even when one of them changes the caller's own role.
+        if changes
+            .iter()
+            .any(|(_, c)| matches!(c, HandlerChange::Reviewed(..)))
+        {
+            self.require_owner(actor)?;
+        }
+        for &(plan, change) in changes {
+            let plan = plan.0;
+            match change {
+                HandlerChange::Leave => self.leave(actor, Some(plan)),
+                HandlerChange::Reviewed(allowed, evidence) => {
+                    genesis::check_space(self.db(), allowed.space)?;
+                    match allowed.verb {
+                        SpaceVerb::Delete(_) => {
+                            self.record_admin(batch, actor, AdminChange::Delete)
+                        }
+                        _ => self.set_reviewed_member(actor, allowed, evidence, Some(plan)),
+                    }
+                }
+            }?;
+        }
+        Ok(())
+    }
+
+    fn require_owner(&self, actor: PrincipalId) -> Result<()> {
+        if invitations::records::own_role(self.db(), actor)? != Some(Role::Owner) {
+            return Err(Error::Format("Owner required"));
+        }
+        Ok(())
+    }
+
+    fn set_reviewed_member(
+        &self,
+        actor: PrincipalId,
+        allowed: Permitted<'_>,
+        evidence: Evidence,
+        pattern: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let (subject, role) = match allowed.verb {
+            SpaceVerb::Grant(subject, role) => (subject, Some(role)),
+            SpaceVerb::Revoke(subject) => (subject, None),
+            _ => return Err(Error::Format("Membership change required")),
+        };
+        self.change_member(
+            Some(actor),
+            subject,
+            role,
+            if role.is_some() {
+                Cause::Grant
+            } else {
+                Cause::Revoke
+            },
+            Some(evidence),
+            None,
+            pattern,
+        )
+    }
+
+    /// Removes only the caller's own grant.
+    fn leave(&self, actor: PrincipalId, pattern: Option<[u8; 32]>) -> Result<()> {
+        if invitations::records::own_role(self.db(), actor)?.is_none() {
+            return Err(Error::Format("Missing personal entry"));
+        }
+        self.change_member(
+            Some(actor),
+            Subject::Principal(actor),
+            None,
+            Cause::Leave,
+            None,
+            None,
+            pattern,
+        )
     }
 }
 

@@ -3907,7 +3907,7 @@ async fn agent_56_a_call_leaves_the_deployment_only_where_the_conversation_flows
     assert_eq!(
         outcomes[2].record.outcome.disposition,
         Disposition::Refused {
-            class: Class::new("destination").unwrap()
+            class: Class::label()
         }
     );
     let destinations: Vec<Verdict> = world

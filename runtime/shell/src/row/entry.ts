@@ -573,6 +573,11 @@ async function browserRuntime(
       return;
     }
     ending = true;
+    const entered = pattern?.gesturesEntered();
+    if (entered) {
+      await entered;
+      if (stopped) return;
+    }
     release();
     try {
       if (!await session.end(message, claimUpdate)) {
@@ -955,6 +960,7 @@ async function browserRuntime(
                 onWithdrawn(code) {
                   if (code === "unknown") {
                     // The next session opens the address again.
+                    panels?.frame?.withdrawn().catch(report);
                     refusedOn = primary;
                     closePattern()?.catch(report);
                     return;

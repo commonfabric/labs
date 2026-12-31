@@ -211,7 +211,7 @@
               },
               {
                 "pointer": "/body/record/outcome/disposition/class",
-                "equals": "destination"
+                "equals": "label"
               }
             ]
           }

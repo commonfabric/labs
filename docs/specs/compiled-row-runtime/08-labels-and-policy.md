@@ -280,6 +280,27 @@ Checks run in four places:
 - **LABEL-73.** Every path that writes passes the same admission: a
   handler's write, a statement, a rule's write, a migration, an undo, and a
   merge.
+- **LABEL-130.** A declaration of readers can name the acting principal
+  (`CurrentPrincipal`). At a read, that is whoever reads. So a write stores
+  the clause bound to the principal of its event: in the label of the field,
+  and, where the declaration is on a collection, in the existence label of
+  the row and in the label of each of its fields. Every later reader is
+  checked against the stored clause (§8.12.5). The principal is the one of
+  LABEL-24 and LABEL-99. For the values given at an installation it is
+  whoever installs. A default in a pattern's source has no writer and gets
+  no clause, and neither does a field that each principal has for itself. A
+  role in the clause is stored with the members it has at the write. The
+  clause is added after the event is admitted, so it does not limit the
+  other writes of the event. This requirement is proposed, and is a row of
+  [Rulings needed](#rulings-needed).
+- **LABEL-131.** A write that replaces a value in such a place does not
+  depend on the label of that value, if everybody who may know the row may
+  also know what decided the event. Otherwise the label of the replaced
+  value counts as something that decided the event, because the person who
+  stored the value finds it gone (§8.12.5). A write to a collaborative text
+  always depends on it: the edit says how long the text before it was, and
+  the field keeps its edits (LABEL-95). This requirement is proposed, and is
+  part of the same row as LABEL-130.
 - **LABEL-74.** A check that lacks an input it needs refuses. This holds
   for a missing baseline in a comparison of declared labels, a missing set
   of members, a grant lookup that names no resource or no grantee, a
@@ -332,7 +353,9 @@ Checks run in four places:
 - **LABEL-112.** An event from a session that acts for a principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) adds no
   `AuthoredBy` for that principal, to a field or to a file it uploads. It
-  does attest that a row represents the principal. What the delegate writes
+  can attest that a row represents the principal. A session adds no claim
+  about the acting principal to a value that carries another person's
+  authorship unchanged (LABEL-116). What the delegate writes
   to a field that declares authorship carries
   `AuthoredFor { principal, delegate }` (§4.9.6), minted by the server from
   the authenticated delegation. The atom states that the
@@ -478,7 +501,11 @@ the meaning. In summary:
   its position, an element of a list made with `concat`, `with`, `toSpliced`,
   or `toSorted`, a value of a `Map`, the result of an arm or of a loop, an
   argument and a result of a call, a value held in a local, and a value that
-  an instance reads from the output of another one. What led to the choice
+  an instance reads from the output of another one. A minimum, maximum,
+  distinct value or group key keeps only the evidence common to all sources
+  of that equal value. A change of stored encoding, such as replacing negative
+  zero with positive zero, computes a new value. A record rebuilt from its
+  fields is new, and each field keeps its own evidence. What led to the choice
   adds its confidentiality and takes no integrity away (§8.9.2): the
   condition, the position, and the branch label. A text that Ada wrote is
   therefore Ada's wherever a pattern shows it, stores it from a firing
@@ -1379,6 +1406,18 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   `AuthoredFor`, which meets a requirement for `authored-for` and none for
   `authored-by`. Each can replace what the other wrote.
 
+- **T-LABEL-46. Who has a value in a private place.** A list and a field
+  declare the acting principal as their reader, and the values that people
+  store have no label of their own. One person, their agent and a second
+  person each add a row and write the field. Each person and their agent
+  read their own rows, and the field while they wrote it last. A person whom
+  the declaration also names by a role reads all of it. The same holds after
+  a restart, for a value given at the installation, and for one that a
+  handler gives to a new instance. A shared field that the same event writes
+  stays readable to everyone. A private fact cannot decide that another
+  person's value is replaced. The evaluator and the reference interpreter
+  store the same labels.
+
 ## Interfaces to other modules
 
 - [Pattern language](02-pattern-language.md) gives authors the types that
@@ -1475,7 +1514,7 @@ correspondence procedure, which is where its text and its proof belong.
 | Following a link | Following a link is the person's act. The label kernel decides from the URL's labels and from who entered it whether the person is sent it. No surface of the host reviews it, and nothing is opened with no gesture (LABEL-109). |
 | The acting principal of a firing that a person's write caused | An event issued once in the space scope runs as the creator of the instance. One in the user scope runs as its user, and an agent's run as the person whose event began the chain that made it due. Each is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). [specs#165](https://github.com/commonfabric/specs/pull/165) states the rule. |
 | Point space membership in labels, and zero-round-trip signed interactions with speculative burst overlays | Space membership generates the `HasRole` point fact per cached `(principal, space)` pair from published space roles before fixed-point evaluation (LABEL-110, §4.9.3, §18.4.5). Discrete events, installing saves, and reviewed gestures sign the session anchor with no pre-flight server nonce, reconstructing the labeled action render slice and recomputing current-value disclosure digests at commit (CLIENT-65, CLIENT-72, pending `commonfabric/specs` filing for compact template-slice reconstruction), and burst micro-frames reflect only non-reviewed, side-effect-free checked overlays that revert if unsealed by their deadline (LABEL-111, CLIENT-113 to CLIENT-116). |
-| Deletion with no evidence of a gesture | A session of the principal's own key, with no delegation and no scope, deletes with no evidence a space in which no other subject has an entry of any role (a `sender` in a home space excepted), which has no publication, and to which no invitation is active ([SPACE-26](21-spaces-and-membership.md#the-end-of-a-space)). Every other `delete` needs evidence (SPACE-18). §3.6.2 lets an owner delete a space and names no gesture for it. |
+| Deleting a space | An owner supplies evidence of a gesture even for an empty space ([SPACE-18](21-spaces-and-membership.md#the-space-instance)). §3.6.2 lets an owner delete a space and names no gesture for it. |
 | What a delegate writes for a principal | It carries `AuthoredFor { principal, delegate }` and never `AuthoredBy` the principal. Either atom meets a requirement for `authored-for` the principal, and only `AuthoredBy` meets one for `authored-by`. An event that no session sent carries neither, and attests no representation (LABEL-108, LABEL-112, §4.9.6, [specs#160](https://github.com/commonfabric/specs/pull/160)). |
 | Which keys name principals and spaces | D30 settles IDENT-1 and IDENT-23. The runtime accepts only ML-DSA-65 identifiers and signatures. |
 | The acting principal of a device or profile | A device represents the issuer. A profile acts as itself. Its writes name the profile (IDENT-9, IDENT-11, IDENT-12). |
@@ -1507,6 +1546,7 @@ proposed.
 | --- | --- |
 | Labels on rows and columns in place of paths in a document | The envelope of §4.6.4 is defined over paths |
 | The label of a test for a row's presence | LABEL-80 gives an absent result the existence label the relation declares. The specification's rule on existence labels has to confirm that this is the label, and say what a relation declares. |
+| A declaration of readers that names the acting principal | LABEL-130 stores it bound to the principal of the event, and LABEL-131 says when the label of a replaced value counts. The specification has to state both ([specs#173](https://github.com/commonfabric/specs/pull/173), open). Whether the ruling that every write carries the existence label of a row that the same event creates covers this clause has to be confirmed. As built it does not: an event that adds a private row can also write a shared field. |
 | A strict read and a withheld row outside its window | Whether a strict read is refused for a withheld row that no window of the result would show is not stated, and the answer decides what a refusal reveals |
 | What each row mode reveals | §8.17 has to state, for each mode, what a less-cleared viewer learns and who may declare the mode on which data |
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |

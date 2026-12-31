@@ -29,6 +29,7 @@ pub use crate::schema::admin::InvitationId;
 pub enum InvitationRole {
     Reader,
     Writer,
+    Owner,
 }
 
 impl TryFrom<Role> for InvitationRole {
@@ -38,7 +39,8 @@ impl TryFrom<Role> for InvitationRole {
         match role {
             Role::Reader => Ok(Self::Reader),
             Role::Writer => Ok(Self::Writer),
-            Role::Sender | Role::Owner => Err(Error::Format("Invalid invitation role")),
+            Role::Owner => Ok(Self::Owner),
+            Role::Sender => Err(Error::Format("Invalid invitation role")),
         }
     }
 }
@@ -48,6 +50,7 @@ impl From<InvitationRole> for Role {
         match role {
             InvitationRole::Reader => Role::Reader,
             InvitationRole::Writer => Role::Writer,
+            InvitationRole::Owner => Role::Owner,
         }
     }
 }
@@ -241,7 +244,6 @@ pub(crate) fn issue(
     settings: Settings,
     now_ms: i64,
 ) -> Result<()> {
-    // RULING-PENDING(SHARE-3)
     let role = InvitationRole::try_from(params.role)?;
     let reviewed = Review {
         role: params.role,
@@ -427,6 +429,7 @@ pub(crate) fn redeem(
             crate::members::Cause::Redemption(id),
             None,
             Some(event),
+            None,
         )?;
         Ok(Redeemed { role, root })
     })

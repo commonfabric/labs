@@ -805,7 +805,7 @@ pub(crate) fn derive(
                     effects.reads.relations.insert(relation);
                     effects.reads.fields.insert(FieldUse {
                         relation,
-                        field: ExecutablePlan::REPLY,
+                        field: plan.response_field(*rule).expect("request rule"),
                     });
                 }
                 Operation::SendVerb { reference, .. } => {
@@ -816,6 +816,9 @@ pub(crate) fn derive(
                 Operation::InstanceCreate { sub_plan, .. }
                 | Operation::InstanceCreateRef { sub_plan, .. } => {
                     effects.creates_instances.insert(*sub_plan);
+                }
+                Operation::Space { action, .. } => {
+                    effects.sends.insert(EventTarget::Space { action: *action });
                 }
                 Operation::SendMember {
                     interface, verb, ..

@@ -335,9 +335,7 @@ async fn a_refresh_sends_the_draft_back_to_the_tab() {
     let [queue, directory] = compare(BOARD, 1, Press::Refresh, true).await;
     queue.commits();
     assert!(contains(&queue.frames[0].deltas[0].delta, "Draft"));
-    directory.refuses(ReasonClass::NotFound);
-    assert_eq!(queue.rows, directory.rows);
-    assert!(directory.frames[0].deltas.is_empty());
+    assert_eq!(queue, directory);
 }
 
 #[tokio::test]
@@ -350,9 +348,7 @@ async fn a_later_press_names_an_earlier_commit() {
         );
     let [queue, directory] = compare(&source, 1, Press::Dependent, true).await;
     queue.commits();
-    directory.refuses(ReasonClass::Invalid);
-    assert!(directory.frames[0].deltas.is_empty());
-    assert_ne!(queue.rows, directory.rows);
+    assert_eq!(queue, directory);
 }
 
 async fn fork(
@@ -479,9 +475,7 @@ export const Topics = pattern((s: PatternState<Note>)=>({
 "#;
     let [queue, directory] = compare(source, 1, Press::Edit, true).await;
     queue.commits();
-    directory.refuses(ReasonClass::NotFound);
-    assert!(directory.frames[0].deltas.is_empty());
-    assert_ne!(queue.rows, directory.rows);
+    assert_eq!(queue, directory);
 }
 
 #[tokio::test]

@@ -378,7 +378,11 @@ fn fields(
     let claimed = lease.claims > 0;
     let report = lease.report.as_ref();
     let result = lease.result.as_deref();
-    let result = result.and_then(|result| std::str::from_utf8(result).ok());
+    let result = result.and_then(|bytes| {
+        commonfabric_core_exec::space_instance::requests::failure(bytes)
+            .map(|(_, message)| message)
+            .or_else(|| std::str::from_utf8(bytes).ok())
+    });
     let inputs = if names_instance {
         match &instance {
             Some(label) => (json(json!(task.inputs)), label.clone()),

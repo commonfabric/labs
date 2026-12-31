@@ -67,6 +67,15 @@ impl SignedPage {
     }
 
     pub fn sign(&self, press: Press<'_>) -> wire::Signed {
+        self.sign_acts(press, vec![])
+    }
+
+    /// Signs the ordered acts that the control showed with its disclosures.
+    pub fn sign_acts(
+        &self,
+        press: Press<'_>,
+        acts: Vec<commonfabric_core_kernel::trusted::interaction::Act>,
+    ) -> wire::Signed {
         let Press {
             plan,
             hash,
@@ -104,10 +113,12 @@ impl SignedPage {
             .as_millis() as u64;
         let created = created.saturating_add_signed(self.clock_ms);
         let template_hash = commonfabric_core_ir::plan::template_hash(template).unwrap();
-        let pairs: Vec<_> = shown
+        let mut pairs: Vec<_> = shown
             .iter()
             .map(|(hole, text)| (hole.0.to_string(), *text))
             .collect();
+        // The gesture orders names as UTF-8 strings, including "10" before "9".
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let pairs = serde_json::to_vec(&pairs).unwrap();
         let mut user_inputs = json!({});
         if let Some(text) = typed {
@@ -189,7 +200,7 @@ impl SignedPage {
             snapshot_digest: snapshot_digest(&shown, sha256).unwrap(),
             discloses_digest: discloses_digest(&shown, sha256).unwrap(),
             inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
-            acts: vec![],
+            acts,
         };
         let supplied = sends
             .map(|text| (0, Value::Record([(0, Value::text(&text.into()))].into())))

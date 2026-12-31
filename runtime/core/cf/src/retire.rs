@@ -1,6 +1,4 @@
-//! Retires an identity with nobody present: deletes each space the home
-//! space lists that nobody else can read, then the home space (SPACE-24,
-//! SPACE-26).
+//! Retires an identity with a confirmed deletion for each space, Home last.
 
 use commonfabric_core_client::{
     Address, Client, ClientError, Entity, Failure, Read, Result, TypedEdit, TypedValue, at,
@@ -82,13 +80,13 @@ async fn listed(client: &Client, home: &Address) -> Result<Vec<Address>> {
     Ok(unique)
 }
 
-/// Deletes every space the home space lists that nobody else can read, then
-/// the home space. The server decides which spaces those are (SPACE-26): it
-/// refuses to delete one that another subject can read, and the command
-/// keeps it, as it keeps each one the principal does not own and each one
-/// on another server. Any other failure stops the run with the home space
-/// in place.
-pub async fn run(client: &mut Client, confirm: &str) -> Result<Value> {
+/// Asks about each owned space. The server checks at commit that nobody
+/// else has access. A canceled review leaves Home in place.
+pub async fn run(
+    client: &mut Client,
+    confirm: &str,
+    review: commonfabric_core_client::Confirmation<'_>,
+) -> Result<Value> {
     if confirm != client.principal().as_str() {
         return Err(usage("Expected --confirm with the principal's DID").into());
     }
@@ -107,10 +105,13 @@ pub async fn run(client: &mut Client, confirm: &str) -> Result<Value> {
             None => missing.push(address),
             Some(false) => kept.push(json!({"space": address, "reason": "not-owner"})),
             Some(true) => {
-                let reply = client.delete_unshared(&space, random()?).await?.json;
+                let reply = client
+                    .delete_unshared(&space, random()?, review)
+                    .await?
+                    .json;
                 match (reply["status"].as_str(), reply["class"].as_str()) {
                     (Some("committed"), _) => deleted.push(address),
-                    (Some("refused"), Some("evidence")) => {
+                    (Some("refused"), Some("guard")) => {
                         kept.push(json!({"space": address, "reason": "read-by-others"}))
                     }
                     _ => return Err(Failure(reply).into()),
@@ -118,7 +119,7 @@ pub async fn run(client: &mut Client, confirm: &str) -> Result<Value> {
             }
         }
     }
-    let reply = client.delete_unshared(&home, random()?).await?.json;
+    let reply = client.delete_unshared(&home, random()?, review).await?.json;
     if reply["status"] != "committed" {
         return Err(Failure(reply).into());
     }

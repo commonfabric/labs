@@ -359,7 +359,9 @@ impl<'a> Provider<'a> {
                     labels,
                 )
                 .ok_or("Member order unavailable")?;
-                value.label = labels.join_ids(&value.label, &class)?;
+                let by = labels.observed(&class)?;
+                value.label = labels
+                    .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))?;
                 existence = labels.join_ids(&existence, &value.label)?;
                 if !labels.can_access_id(evaluator.session.clearance(), &existence)? {
                     return Err("Member order unavailable".into());
@@ -447,7 +449,9 @@ impl<'a> Provider<'a> {
                         withhold();
                         continue;
                     };
-                    value.label = labels.join_ids(&value.label, &class)?;
+                    let by = labels.observed(&class)?;
+                    value.label = labels
+                        .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))?;
                     fields.insert(field.0, value);
                     continue;
                 }
@@ -1072,26 +1076,10 @@ impl BrowserBindings {
             known.borrow_mut().insert(id, class != 0);
             Ok(class != 0)
         };
-        // A session with a read grant also reads what its other person may.
-        let granted = self.roots.has_read_grant(actor);
-        let limit = self.roots.limit(actor);
-        let own = move |labels: &LabelStore| {
-            crate::describe::clearance_at(actor.principal, labels, time, limit.as_ref())
-        };
-        let admits = move |label: &Label, labels: &LabelStore| {
-            FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
-                (granted || own(labels).allows(&shape))
-                    && self
-                        .roots
-                        .check_shapes(actor, labels, std::iter::once(Some(&shape)))
-                        .is_ok()
-            })
-        };
-        let person = subject(self.roots.current_person(actor));
         Reach {
             visible,
             protected: Box::new(protected),
-            reader: crate::resolve::PathReader::new(person, Box::new(admits)),
+            reader: self.roots.path_reader(actor, time),
             labels,
             time,
         }
