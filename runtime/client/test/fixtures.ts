@@ -6,6 +6,7 @@ import {
   type Hole,
   type InstanceId,
   type InstanceRef,
+  type ListKey,
   type ListRef,
   type MountParent,
   Renderer,
@@ -100,8 +101,8 @@ export const mount = (
 export function insert(
   list: ListRef,
   item: InstanceId,
-  key: string,
-  before?: string,
+  key: ListKey,
+  before?: ListKey,
   templateId = 2,
 ): Change[] {
   return [
