@@ -341,7 +341,6 @@ pub use catalog::Follow;
 pub use layout::sharded_path;
 mod engine;
 pub(crate) use engine::EngineWorlds;
-mod federation;
 mod fence;
 mod gesture;
 mod left;

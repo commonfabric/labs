@@ -297,6 +297,7 @@ impl Operation {
                     visit(owner);
                 }
             }
+            Space { subject, .. } => subject.iter_mut().for_each(visit),
             MyRole { viewer, reference } => {
                 visit(viewer);
                 if let Some(reference) = reference {
@@ -1164,6 +1165,7 @@ tagged! {
         109 => Issue { [rule: RuleId, event: ValueId, key: ValueId] owner: Option<ValueId> },
         // The stored response to the request a demand rule's query computes for these rows.
         110 => Request { [rule: RuleId] arguments: Vec<ValueId>, owner: Option<ValueId> },
+        111 => Space { action: SpaceAction, subject: Option<ValueId> },
     } operands([0u32; 4])
 }
 
@@ -1278,11 +1280,24 @@ record! {
 }
 
 tagged! {
+    #[derive(Copy, Ord, PartialOrd)]
+    SpaceAction {
+        0 => GiveReader,
+        1 => GiveWriter,
+        2 => GiveOwner,
+        3 => Take,
+        4 => Leave,
+        5 => Delete,
+    }
+}
+
+tagged! {
     #[derive(Ord, PartialOrd)]
     EventTarget {
         0 => Handler { handler: HandlerId },
         1 => Member { interface: InterfaceId, verb: VerbId },
         2 => VerbParameter { parameter: ParameterId },
+        3 => Space { action: SpaceAction },
     }
 }
 

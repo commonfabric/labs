@@ -77,6 +77,34 @@ pub(crate) enum Mutation {
     Lease(PrincipalId, Key, leases::Step, i64),
 }
 
+impl BatchRecord {
+    /// The rows that a space verb wrote directly, such as the singleton
+    /// changed by rebinding an input. The sequencer records the rows of a
+    /// handler in `prior_rows`, but these writes are in the space record.
+    pub fn space_row_keys(&self) -> Result<Vec<crate::sequencer::RowKey>> {
+        let Some(PlaneRecord::Space { record, .. }) = self.plane_records.last() else {
+            return Ok(Vec::new());
+        };
+        verify(self)?;
+        let changes: Changes = rmp_serde::from_slice(record)
+            .map_err(|_| Error::Format("Invalid space replay record"))?;
+        Ok(changes
+            .mutations
+            .into_iter()
+            .filter_map(|change| {
+                let Mutation::Row(lineage, relation, row) = change else {
+                    return None;
+                };
+                let key = crate::schema::RelationKey {
+                    lineage: LineageId(lineage),
+                    relation: commonfabric_core_ir::plan::RelationId(relation),
+                };
+                Some((key, row.id))
+            })
+            .collect())
+    }
+}
+
 impl Snapshot<'_> {
     /// Only a verified creation without this input establishes absence.
     /// A missing or trimmed record cannot stand in for that creation.

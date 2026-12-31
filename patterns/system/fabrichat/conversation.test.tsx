@@ -86,10 +86,8 @@ export const roster =
       ben.lacks(button("Join participants", room)),
       // Only the group's owner sees the controls for access and moderation.
       ada.sees(field("Rename group", room).count, 1),
-      ada.sees(
-        control("p", "", room).all.textContent,
-        (texts) => texts.some((text) => text === "Manage access in Members."),
-      ),
+      ada.sees(control("cf-person-input", "", room).count, 1),
+      ben.lacks(control("cf-person-input", "", room)),
       ben.lacks(field("Rename group", room)),
     ];
   });

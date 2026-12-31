@@ -2462,33 +2462,42 @@ async fn press_template(press: Press) -> Result<FrameMessage, wire::Reason> {
     press_template_in(dir.path(), press).await
 }
 
-/// Presses as `press_template` does, with the server's files in `dir`.
-async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wire::Reason> {
+/// Deploys a page with known initial bindings and a pinned lineage.
+async fn install_page(
+    dir: &Path,
+    source: &str,
+    validity_ms: u64,
+) -> (
+    Server,
+    Socket,
+    Space,
+    [u8; 32],
+    Box<commonfabric_core_compiler::CompiledPlan>,
+) {
     use call::Value;
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         source::{LockMode, SaveResult, SourceBundle, SourceMessage},
-        space::arguments,
     };
     use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
-    use commonfabric_core_ir::plan::decode_executable;
     use serde_json::json;
 
     let entry = "main.tsx".to_owned();
-    let modules = std::collections::BTreeMap::from([(entry.clone(), press.source.to_owned())]);
-    let CompileResponse::Analyzed {
-        executable: Some(compiled),
-        ..
-    } = compile_in_process(&CompileRequest {
+    let modules = std::collections::BTreeMap::from([(entry.clone(), source.to_owned())]);
+    let response = compile_in_process(&CompileRequest {
         entry: entry.clone(),
         modules: modules.clone(),
         lock: None,
         lock_mode: commonfabric_core_compiler::LockMode::Init,
         edits: Default::default(),
         limits: Default::default(),
-    })
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
     else {
-        panic!("Expected an executable")
+        panic!("{response:?}")
     };
     let hash = compiled.plan_hash;
     // Pin the lineage before startup so the saved plan has the configured hash.
@@ -2497,15 +2506,10 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
         modules,
         lock: Some(compiled.updated_lock.to_json().unwrap().into_bytes()),
     };
-    let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    let verb =
-        |name| compiled.updated_lock.exports.active[&format!("verb:{}.{name}", compiled.root)];
-    let template = plan.templates.values().next().unwrap();
-
     let settings = json!({"creators":{did(&id(1)):2}});
     fs::write(dir.join("creation.json"), settings.to_string()).unwrap();
     let config = SessionConfig {
-        render_validity_ms: press.validity_ms,
+        render_validity_ms: validity_ms,
         ..Default::default()
     };
     let server = Server::start_with(dir, 99, config).await;
@@ -2540,12 +2544,32 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
             let input = format!("input:{}.{name}", compiled.root);
             (input, Value::Array(both.clone().into()))
         };
-        let inputs = match press.source {
+        let inputs = match source {
             FOR_A_ROLE => vec![list("bakers"), list("everybody")],
+            MEMBERSHIP => vec![(
+                format!("input:{}.ben", compiled.root),
+                Value::text(&did(&id(4)).as_str().into()),
+            )],
             _ => vec![],
         };
         instantiate_with(&mut owner, target, &lock, &inputs).await
     };
+    (server, owner, target, instance, compiled)
+}
+
+/// Presses as `press_template` does, with the server's files in `dir`.
+async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wire::Reason> {
+    use call::Value;
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_ir::plan::decode_executable;
+    let (server, mut owner, target, instance, compiled) =
+        install_page(dir, press.source, press.validity_ms).await;
+    let hash = compiled.plan_hash;
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let verb =
+        |name| compiled.updated_lock.exports.active[&format!("verb:{}.{name}", compiled.root)];
+    let template = plan.templates.values().next().unwrap();
+
     let send = |n: u8, name, values: &[(u32, Value)]| EventMessage {
         handler: verb(name),
         instance: instance.to_vec(),
@@ -2786,5 +2810,168 @@ async fn damaged_space_defers_a_signed_event_without_interrupting_the_same_sessi
     );
     Described::decode(&exchange(&mut socket, describe(11, good, 5)).await).unwrap();
     drop(socket);
+    server.stop().await;
+}
+
+const MEMBERSHIP: &str = r#"
+import {pattern,handler,space,UI,type Default,type Principal,type PatternState} from "@commonfabric/pattern-language";
+type State = {ben:Principal; roster:Default<string,"empty">};
+const invite = handler<void,State>((_,s)=>{s.roster="invited"; space().give(s.ben,"writer");});
+const mismatch = handler<void,State>((_,s)=>{s.roster="mismatch"; space().give(s.ben,"owner");});
+const remove = handler<void,State>((_,s)=>{s.roster="removed"; space().take(s.ben);});
+const depart = handler<void,State>((_,s)=>{s.roster="departed"; space().leave();});
+export default pattern((s:PatternState<State>)=>{
+    const act={act:"give",role:"writer",space:"here",subject:s.ben} as const;
+    const removal={act:"take",space:"here",subject:s.ben} as const;
+    return {roster:s.roster, depart:depart(s), [UI]:<div data-ui-pattern="Family" data-ui-event-integrity="Family">
+      <button data-ui-action="Invite" discloses={[act]} onClick={invite(s)}><cf-access value={act}/></button>
+      <button data-ui-action="Mismatch" discloses={[act]} onClick={mismatch(s)}><cf-access value={act}/></button>
+      <button data-ui-action="Remove" discloses={[removal]} onClick={remove(s)}><cf-access value={removal}/></button>
+    </div>};
+});
+"#;
+
+/// A signed control changes both the roster and the actual readers in one turn.
+#[tokio::test]
+async fn a_membership_press_commits_the_shown_role_and_the_roster_together() {
+    use commonfabric_core_ir::plan::{EventBindingTarget, SinkClass, decode_executable};
+    use commonfabric_core_kernel::trusted::interaction::Act;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut owner, target, instance, compiled) =
+        install_page(dir.path(), MEMBERSHIP, 60_000).await;
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let template = plan
+        .templates
+        .values()
+        .find(|t| t.has_reviewed_event())
+        .unwrap();
+    let view = compiled.updated_lock.views.active[&format!("{}.roster", compiled.root)];
+    commit(
+        &mut owner,
+        target,
+        41,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    let ben = did(&id(4));
+    for (signer, node, committed, member, expected) in [
+        (2, 0, false, false, "empty"),
+        (1, 1, false, false, "empty"),
+        (1, 0, true, true, "invited"),
+        (1, 2, true, false, "removed"),
+        (1, 0, true, true, "invited"),
+    ] {
+        let (browser, session) = signed_socket_as(&server, signer).await;
+        let (browser, first) = socket::subscription(
+            browser,
+            target.0.to_vec(),
+            instance.to_vec(),
+            true,
+            template.view.0,
+        )
+        .await;
+        let mut page = press::SignedPage {
+            socket: browser,
+            session,
+            first,
+            signer,
+            space: 10,
+            clock_ms: 0,
+        };
+        let sites = template.reviewed_sites();
+        let EventBindingTarget::Reviewed { discloses, .. } = &sites[&node].event.target else {
+            panic!()
+        };
+        let shown: Vec<_> = discloses
+            .iter()
+            .map(|h| {
+                let SinkClass::ComponentProperty { property } = &template.holes[h].sink else {
+                    panic!()
+                };
+                match property.index_key() {
+                    b"accessAct" if node == 2 => "take",
+                    b"accessAct" => "give",
+                    b"accessRole" => "writer",
+                    b"accessSubject" => ben.as_str(),
+                    b"accessSpace" => "here",
+                    _ => panic!(),
+                }
+            })
+            .collect();
+        let verb = if node == 2 {
+            SpaceVerb::Revoke(person(4))
+        } else {
+            SpaceVerb::Grant(person(4), Role::Writer)
+        };
+        let signed = page.sign_acts(
+            press::Press {
+                plan: &plan,
+                hash: compiled.plan_hash,
+                template,
+                node,
+                shown: &shown,
+                typed: None,
+                sends: None,
+                sequence: 1,
+            },
+            vec![Act {
+                space: target.0,
+                verb: verb.id() as u32,
+                terms: verb.arguments(),
+            }],
+        );
+        let reply = exchange(&mut page.socket, signed.encode().unwrap()).await;
+        let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
+        assert_eq!(
+            matches!(&frame.outcomes[0].kind, Outcome::Committed { .. }),
+            committed,
+            "{frame:?}"
+        );
+        let check = async |signer, expected: &str, allowed| {
+            let mut tab = server.connect(signer).await;
+            let response = exchange(&mut tab, subscription(target.0, instance, view)).await;
+            let result = ServerMessage::decode(&response).unwrap();
+            if allowed {
+                let ServerMessage::First(first) = result else {
+                    panic!("{result:?}")
+                };
+                let bytes: Vec<_> = expected.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                assert!(first.rows.windows(bytes.len()).any(|v| v == bytes));
+            } else {
+                assert!(matches!(result, ServerMessage::Refusal(_)), "{result:?}");
+            }
+        };
+        check(1, expected, true).await;
+        check(4, expected, member).await;
+    }
+    subscribe(&mut owner, (target.0, instance), view).await;
+    let mut ben = server.connect(4).await;
+    subscribe(&mut ben, (target.0, instance), view).await;
+    let leave = EventMessage {
+        handler: compiled.updated_lock.exports.active[&format!("verb:{}.depart", compiled.root)],
+        instance: instance.to_vec(),
+        ..event(
+            target,
+            51,
+            SpaceVerbId::Leave,
+            SpaceVerb::Leave.arguments(),
+            None,
+        )
+    };
+    assert_committed(&invoke(&mut ben, leave).await);
+    let reply = exchange(&mut ben, subscription(target.0, instance, view)).await;
+    assert!(matches!(
+        ServerMessage::decode(&reply).unwrap(),
+        ServerMessage::Refusal(_)
+    ));
+    let (update, _) = FrameMessage::decode_batch(&receive(&mut owner).await).unwrap();
+    let change = update.deltas.iter().find(|d| d.sub_id == view).unwrap();
+    let departed: Vec<_> = "departed"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(change.delta.windows(departed.len()).any(|v| v == departed));
+    let shown = subscribe(&mut server.connect(1).await, (target.0, instance), view).await;
+    assert!(shown.rows.windows(departed.len()).any(|v| v == departed));
     server.stop().await;
 }

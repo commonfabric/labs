@@ -13,7 +13,7 @@ use std::{
 };
 
 use harness_kit::{
-    binary::{self, Connection, Place, SUBJECT, SURFACE},
+    binary::{self, Connection, Place, SUBJECT},
     driver::{Captures, Setup},
     endpoint::{Endpoint, EndpointScript},
     expect::Export,
@@ -555,11 +555,6 @@ pub fn positions(events: &[Value]) -> Vec<u64> {
         .iter()
         .map(|event| event["position"].as_u64().unwrap())
         .collect()
-}
-
-/// The kit's surface and subject, as a configuration names them.
-pub fn kit_commands() -> Value {
-    json!({ SURFACE: [SUBJECT] })
 }
 
 /// Stores `key` as the key of `owner` for the gateway `kit`.

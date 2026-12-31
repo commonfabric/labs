@@ -1028,6 +1028,8 @@ async function askSpace(
   if (space.kind !== "found" && space.kind !== "notFound") {
     throw new Error("Space unavailable");
   }
+  // A former member can no longer resolve ~space. As in membershipTarget.me,
+  // notFound ends the listing, while an unavailable deployment leaves it alone.
   const instance = space.kind === "found" ? space.entity : "";
   const target = membershipTarget(
     driver,
@@ -1037,6 +1039,29 @@ async function askSpace(
     instance,
   );
   return { instance, target, entry: instance ? await target.me() : undefined };
+}
+
+/**
+ * A pattern can commit a leave without a shell proposal. Confirm that the
+ * listed membership ended before removing it from Home. A view can also
+ * close for reasons that have nothing to do with membership.
+ */
+export async function reconcileMembership(
+  connect: Connect,
+  home: PersonalDirectory,
+  did: string,
+) {
+  if (did === home.principal) return false;
+  const saved = (await home.spaces()).find((s) => s.did === did);
+  if (!saved) return false;
+  const { instance, entry } = await askSpace(connect, home, did);
+  if (entry?.membershipId === saved.membershipId) return false;
+  await endLeave(
+    home,
+    { did, instance, membershipId: saved.membershipId },
+    entry,
+  );
+  return true;
 }
 
 /** Returns every interrupted action that gives up this same membership. */

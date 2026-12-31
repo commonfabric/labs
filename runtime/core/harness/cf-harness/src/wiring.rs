@@ -174,6 +174,41 @@ impl Clock for SystemClock {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_misspelled_skills_provider_is_a_configuration_error() {
+        use harness_kit::{scenario::kit_base_profile, temp::TempDir};
+        use harness_records::ProfileChoice;
+        let root = TempDir::new("skills").unwrap();
+        let path = root.path().join("skills.json");
+        assert!(crate::run::profile_file(&path).is_err());
+        let mut profile = kit_base_profile().unwrap();
+        profile.skills = vec!["bread".into()];
+        profile.providers = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "skills",
+                "source": {"built_in": {"provider": "misspelled-skills"}},
+                "trust": "mediator",
+                "tools": ["read_skill_resource"],
+                "required": true
+            }))
+            .unwrap(),
+        ];
+        crate::private::write(&path, &serde_json::to_vec(&profile).unwrap()).unwrap();
+        let ProfileChoice::Inline(profile) = crate::run::profile_file(&path).unwrap() else {
+            panic!("expected an inline profile")
+        };
+        let providers = ConfiguredProviders {
+            home: root.path().join("home"),
+            work: root.path().join("work"),
+            scripts: BTreeMap::new(),
+        };
+        let Err(problem) = providers.provider(&profile.providers[0]) else {
+            panic!("accepted a misspelled provider")
+        };
+        assert_eq!(problem.class, Class::configuration());
+        assert!(problem.message.contains("misspelled-skills"));
+    }
+
     #[tokio::test]
     async fn system_clock_active_time_is_monotonic_and_wakes() {
         let clock = SystemClock;

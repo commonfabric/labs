@@ -168,6 +168,9 @@ impl Watched {
         }
     }
 
+    /// RULING-PENDING(XSPACE-22) A change pushes the watched exports and
+    /// their labels together. The consumer needs no further read for the values.
+    ///
     /// Encodes `exports` as this watch's next image, or returns `None` when
     /// the consumer already has the same one. Fails if it is too large.
     fn image(&mut self, watch_id: u64, cut: Cut, exports: Exports) -> Result<Option<Vec<u8>>, ()> {

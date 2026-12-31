@@ -414,6 +414,15 @@ impl Session {
     /// Reads updates of the followed view until one shows `name`. Returns the
     /// other texts that it showed first.
     pub async fn shows(&mut self, name: &str) -> Vec<String> {
+        self.shows_with_labels(name).await.0
+    }
+
+    /// Returns the labels delivered with the matching text and the texts
+    /// that preceded it.
+    pub async fn shows_with_labels(
+        &mut self,
+        name: &str,
+    ) -> (Vec<String>, Vec<commonfabric_core_kernel::Label>) {
         let mut before = vec![];
         loop {
             let (rows, delta) = match self.next().await {
@@ -431,7 +440,7 @@ impl Session {
                     if let Some(Value::Text(bytes)) = &field.value {
                         let text = String::from_utf8(bytes.clone()).unwrap();
                         if text == name {
-                            return before;
+                            return (before, field.labels.clone());
                         }
                         before.push(text);
                     }

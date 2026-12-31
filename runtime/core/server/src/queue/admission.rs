@@ -37,6 +37,7 @@ pub type BatchEnd = Box<dyn Fn(&EventMessage) -> bool + Send>;
 
 /// A fresh event with the session identity and sequencer-assigned inputs.
 pub struct AdmittedRequest {
+    pub(crate) scan: Option<Box<commonfabric_core_store::sequencer::RuleFiring>>,
     pub(crate) rule: Option<commonfabric_core_ir::plan::RuleId>,
     pub session: ActingSession,
     pub message: EventMessage,
@@ -74,6 +75,7 @@ impl AdmittedRequest {
         };
         Ok(Self {
             rule: None,
+            scan: None,
             signer: None,
             signature: None,
             session,
@@ -153,7 +155,7 @@ impl AdmissionState {
 }
 
 /// Resolves the wire invocation site to its canonical retry scope.
-pub(super) fn event_target(event: &EventMessage) -> Option<EventTarget> {
+pub(crate) fn event_target(event: &EventMessage) -> Option<EventTarget> {
     let owning_row = match &event.owning_row {
         Some(bytes) if bytes.len() == 32 => Some(bytes.as_slice().try_into().ok()?),
         Some(bytes) => {
