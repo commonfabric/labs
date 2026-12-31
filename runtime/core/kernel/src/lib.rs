@@ -5,6 +5,8 @@
 #[cfg(any(feature = "serde", test, not(target_arch = "wasm32")))]
 use serde::{Deserialize, Serialize};
 
+mod caveat;
+pub use caveat::{PROMPT_INFLUENCE, PROMPT_RISK};
 pub mod clearance;
 mod command;
 pub mod decisions;
@@ -42,7 +44,7 @@ pub use dictionary::{
     KernelFault, LabelClass, LabelDictionary, LabelId, LedBy, MemoPosition, Observed,
     PrincipalClaim, TimedLabel, Trace,
 };
-pub use factored::{ExchangeUnit, FactoredLabel};
+pub use factored::{ExchangeUnit, FactoredLabel, validate_clauses};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
 // RULING-PENDING(LABEL-102)
 #[cfg(not(target_arch = "wasm32"))]
@@ -95,6 +97,11 @@ pub enum Atom {
     /// Opaque commitment supplied by the releasing host (CLIENT-89).
     Redacted {
         digest: [u8; 32],
+    },
+    /// A use constraint with the reference of its source entry (§4.1).
+    Caveat {
+        kind: String,
+        source: [u8; 32],
     },
 }
 

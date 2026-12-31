@@ -379,6 +379,7 @@ export type AttributionValue = string;
 
 export type Atom =
   | { "user": string }
+  | { "caveat": { "kind": string; "source": Array<number> } }
   | { "service": string }
   | { "displayable_to_user": string }
   | { "expires": number }

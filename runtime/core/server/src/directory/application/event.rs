@@ -960,9 +960,10 @@ impl Live {
             });
             return Ok((self, Some(Outcome::Rejected { reason }), None));
         }
-        if let Err(reason) = statement::read(&message.statement) {
-            return Ok((self, Some(Outcome::Rejected { reason }), None));
-        }
+        let stated = match statement::read(&message.statement) {
+            Ok(stated) => stated,
+            Err(reason) => return Ok((self, Some(Outcome::Rejected { reason }), None)),
+        };
         let controls = ui.and_then(|_| {
             let id = branch.unwrap_or(0);
             self.application
@@ -1097,7 +1098,7 @@ impl Live {
             )?);
         }
         let home = installed.plan.reads_home();
-        let bound = peer.verified.write_bound();
+        let bound = statement::write_floor(peer.verified.write_bound(), stated.as_ref());
         let direct_prompt = !editor
             && !peer.session.acts_for
             && bound.is_none()
@@ -1112,11 +1113,12 @@ impl Live {
                 });
         let mut argument_class = self.application.public;
         let mut capture_class = None;
-        if branch.is_none()
-            && (home || direct_prompt || !certificates.is_empty() || bound.is_some())
+        // Replay uses the label on the logged argument, including on a branch.
+        if bound.is_some()
+            || (branch.is_none() && (home || direct_prompt || !certificates.is_empty()))
         {
             let (mut store, resume) = self.core.pause_rows()?;
-            if home {
+            if home && branch.is_none() {
                 self.application
                     .homes
                     .prepare_labels(actor, Some(&peer.verified), &mut store)?;

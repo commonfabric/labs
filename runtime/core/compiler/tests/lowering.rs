@@ -8980,6 +8980,77 @@ fn t_lang_25_and_t_client_25_principal_labels_and_controls() {
 }
 
 #[test]
+fn a_fixed_caveat_prevents_a_flow_to_an_uncaveated_field_at_compile_time() {
+    let source = SECRET.replace("atom/User';subject:'alice'", "atom/Caveat';kind:'prompt-injection-risk-unscreened';source:'cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a'");
+    refused(&request(&source), "D18");
+}
+
+#[test]
+fn a_connector_and_a_standing_share_declare_the_same_caveat() {
+    use commonfabric_core_ir::plan::atom_kind;
+    let source = r#"
+    import {pattern, handler, type PatternState, type PerSpace, type PerUser,
+        type CurrentPrincipal, type Confidential, type WriteAuthorizedBy,
+        type AuthoredForCurrentUser, type Default} from '@commonfabric/pattern-language';
+    type Risk = {type:"https://commonfabric.org/cfc/atom/Caveat";kind:"prompt-injection-risk-unscreened";source:"cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"};
+    type Owner = {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal};
+    type Text = Default<string, "">;
+    type State = {
+        mail: PerUser<Confidential<Text, readonly [Owner, Risk]>>;
+        sheet: PerSpace<Confidential<AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof publish>>, readonly [Risk]>>;
+    };
+    const publish = handler<{text:string},State>(({text},s)=>{s.sheet=text;});
+    export const App = pattern((s:PatternState<State>)=>({
+        publish:publish(s), mail:s.mail, summary:"Subject: " + s.sheet
+    }));
+    "#;
+    let (compiled, plan) = accepted(&request(source));
+    let canonical = source.replace(
+        "prompt-injection-risk-unscreened",
+        commonfabric_core_kernel::PROMPT_RISK,
+    );
+    let mut with_uri = request(&canonical);
+    with_uri.lock = Some(compiled.updated_lock.clone());
+    with_uri.lock_mode = LockMode::Check;
+    assert_eq!(accepted(&with_uri).0.plan_hash, compiled.plan_hash);
+    let other = source.replace("cfrow1:2a", "cfrow1:2b");
+    assert_ne!(accepted(&request(&other)).0.plan_hash, compiled.plan_hash);
+    let mut owner = false;
+    let mut delegated = false;
+    for policy in plan.policies.values() {
+        let clauses = &policy.confidentiality.clauses;
+        if clauses.iter().any(|c| {
+            c.alternatives
+                .iter()
+                .any(|a| a.caveat() == Some((commonfabric_core_kernel::PROMPT_RISK, [42; 32])))
+        }) {
+            owner |= clauses
+                .iter()
+                .any(|c| c.alternatives.iter().any(|a| a.kind == atom_kind::USER));
+            delegated |= policy
+                .authorship
+                .as_ref()
+                .is_some_and(|a| a.kind == atom_kind::AUTHORED_FOR);
+        }
+    }
+    assert!(owner && delegated);
+    let mixed = source
+        .replace(
+            "type CurrentPrincipal,",
+            "type AnyOf, type CurrentPrincipal,",
+        )
+        .replace(
+            "readonly [Owner, Risk]",
+            "readonly [AnyOf<readonly [Owner, Risk]>]",
+        );
+    refused(&request(&mixed), "PLAN-50");
+    refused(
+        &request(&source.replace("prompt-injection-risk-unscreened", "")),
+        "PLAN-50",
+    );
+}
+
+#[test]
 fn a_field_can_accept_what_a_delegate_writes_for_its_principal() {
     use commonfabric_core_ir::plan::*;
     let src = r#"

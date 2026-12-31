@@ -835,7 +835,8 @@ impl Run {
             && mode != EnforcementMode::Disabled
         {
             let entry = &self.live.profile().providers[self.live.providers[*place].entry];
-            if enforcing(mode) && !labels::within(&head.conversation, &self.live.profile().ceiling)
+            if enforcing(mode)
+                && !labels::observable(&head.conversation, &self.live.profile().ceiling)
             {
                 return self
                     .refuse(prepared, Shown::refused(LoopClass::Ceiling.into(), NO_FLOW))
@@ -1570,7 +1571,7 @@ impl Run {
 
         let within = assigned
             .as_ref()
-            .is_some_and(|label| labels::within(label, &ceiling));
+            .is_some_and(|label| labels::observable(label, &ceiling));
         #[cfg(feature = "faults")]
         let within = within || self.has(crate::config::Defect::LabelCheckSkipped);
         if mode != EnforcementMode::Disabled {
@@ -1660,7 +1661,7 @@ impl Run {
                 hidden[i] = true;
                 continue;
             }
-            let within = labels::within(&part.label, &ceiling);
+            let within = labels::observable(&part.label, &ceiling);
             hidden[i] = !within && enforcing(mode);
             if mode != EnforcementMode::Disabled {
                 let verdict = if within {

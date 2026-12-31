@@ -90,6 +90,10 @@ fn resolve(
                     current = true;
                     continue;
                 }
+                atom_kind::CAVEAT => a
+                    .caveat()
+                    .and_then(|(kind, source)| Atom::caveat(kind, source))
+                    .ok_or_else(unavailable)?,
                 atom_kind::USER => Atom::User(principal(a)?),
                 atom_kind::SERVICE => Atom::Service(principal(a)?),
                 atom_kind::DISPLAYABLE_TO_USER => Atom::DisplayableToUser(principal(a)?),

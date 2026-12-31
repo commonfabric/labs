@@ -248,6 +248,13 @@ impl Engine {
                 proposal = Some(args);
             }
             None
+        } else if matches!(
+            name,
+            "fabric_save" | "fabric_instantiate" | "fabric_name" | "fabric_bind" | "fabric_remove"
+        ) && !read.0.fits_unlabeled_action()
+        {
+            // These operations carry the verified reader bound alone.
+            return Ok(Some(failed(Class::label(), false, &read)));
         } else if name == "fabric_save" {
             let base = space(&self.target)?;
             self.aim_at(call, name, id).await?;
@@ -666,6 +673,38 @@ mod tests {
             ..Default::default()
         };
         outcome(reply, &Label::default(), save, None)
+    }
+
+    #[test]
+    fn pending_and_refused_operations_keep_the_caveat_of_their_inputs() {
+        let mut read = Label::default();
+        read.0.confidentiality.push(vec![
+            Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap(),
+        ]);
+        let joined = views::join(&read, &Label::default());
+        assert_eq!(joined, read);
+        assert_eq!(views::join(&joined, &read), read);
+        assert!(!joined.0.fits_unlabeled_action());
+        for outcome in [
+            pending(PendingOn::Provider, &joined),
+            failed(Class::label(), false, &joined),
+        ] {
+            assert_eq!(outcome.label.as_ref(), Some(&read));
+            assert!(outcome.view.is_none());
+        }
+        let refused = outcome(
+            LabeledOutcome {
+                json: json!({"status":"refused","class":"policy"}),
+                detail_label: Some(joined.0),
+                ..Default::default()
+            },
+            &Label::default(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(refused.disposition, Disposition::Refused { .. }));
+        assert_eq!(refused.label, Some(read));
     }
 
     #[test]
