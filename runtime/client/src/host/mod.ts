@@ -6,6 +6,7 @@ export {
 } from "./kept-plans.ts";
 export { binaryRecords, recordBytes } from "./records.ts";
 export type {
+  GestureWait,
   HostCoreCodec,
   RenderBatch,
   SubmitResult,

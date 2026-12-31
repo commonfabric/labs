@@ -43,6 +43,8 @@ mod shown_tab_lists;
 mod tab_lists;
 #[path = "gesture_delivery/updated_pattern.rs"]
 mod updated_pattern;
+#[path = "gesture_delivery/waiting_press.rs"]
+mod waiting_press;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;

@@ -200,10 +200,11 @@ mod tests {
     }
 
     fn check_of(access: Checked) -> Option<Check> {
-        match access.unwrap() {
-            Access::Allowed => None,
+        let access = access.unwrap();
+        assert!(!matches!(access, Access::Unknown(_)), "{access:?}");
+        match access {
             Access::Refused(denied) => Some(denied.check()),
-            Access::Unknown(space) => panic!("no answer about {space:?}"),
+            _ => None,
         }
     }
 
