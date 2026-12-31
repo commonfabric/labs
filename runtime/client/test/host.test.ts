@@ -3196,6 +3196,39 @@ describe("host", () => {
       expect(f.transport.events().slice(4)).toEqual([event("d")]);
     });
 
+    it("names a press that waits for the stored row of its item", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({
+        event: event("plant"),
+        changes: item("provisional", 2, "Tulip"),
+      });
+      expect(f.host.unentered).toEqual([]);
+      f.pressItem(2, { subId: 1, event: event("choose"), changes: [] });
+      f.submit({ event: event("water"), changes: [] });
+      const waiting = f.host.unentered;
+      expect(waiting.map(({ event }) => event.subId)).toEqual([1, 1]);
+      expect(waiting[0]?.view.instance).toBe(event("choose").instance);
+      await f.host.close();
+      expect(f.host.unentered).toEqual(waiting);
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual([id("plant")]);
+    });
+
+    it("names no press after its event was made", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({
+        event: event("plant"),
+        changes: item("provisional", 2, "Tulip"),
+      });
+      f.pressItem(2, { subId: 1, event: event("choose"), changes: [] });
+      f.transport.receive(frame(2n, [committed("plant")]));
+      expect(f.host.unentered).toEqual([]);
+      await f.host.close();
+      expect(f.host.unentered).toEqual([]);
+    });
+
     it("waits for the stored row of a predicted item before entering its press", async () => {
       const f = fixture(undefined, { requiresStoredOwner: true });
       f.show();
@@ -4070,6 +4103,98 @@ describe("host", () => {
       } finally {
         worker.close();
       }
+    });
+
+    it("waits until the gestures made behind a busy core are events", async () => {
+      const f = fixture();
+      f.show();
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      const delivery = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => delivery.promise);
+      f.transport.receive(frame(2n));
+      f.submit({ event: event("a"), changes: [] });
+      const entered = f.host.gesturesEntered();
+      f.submit({ event: event("b"), changes: [] });
+      expect(f.transport.events()).toEqual([]);
+      delivery.resolve(success());
+      await entered;
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual([id("a"), id("b")]);
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      await f.host.close();
+    });
+
+    it("does not wait for work of the core that no gesture made", async () => {
+      const f = fixture();
+      f.show();
+      const delivery = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => delivery.promise);
+      f.transport.receive(frame(2n));
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      expect(f.host.unentered).toEqual([]);
+      delivery.resolve(success());
+      await f.host.close();
+    });
+
+    it("names a gesture and does not wait for it while the core loads", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      const loaded = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => loaded.promise);
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+      f.submit({ event: event("a"), changes: [] });
+      expect(f.host.gesturesEntered()).toBe(undefined);
+      expect(f.host.unentered).toHaveLength(1);
+      expect(f.transport.events()).toEqual([]);
+      const closed = f.host.close();
+      expect(f.host.unentered).toHaveLength(1);
+      loaded.resolve(success());
+      await closed;
+    });
+
+    it("waits for the gesture that the core is turning into an event", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("a"), changes: [] });
+      expect(f.submissions).toHaveLength(1);
+      const entered = f.host.gesturesEntered();
+      // The core can take as long as it needs.
+      f.scheduler.advance(60_000);
+      expect(f.transport.events()).toEqual([]);
+      expect(f.host.unentered).toHaveLength(1);
+      f.committedReply.resolve();
+      await entered;
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual([id("a")]);
+      expect(f.host.unentered).toEqual([]);
+      await f.host.close();
+    });
+
+    it("stops waiting for a gesture when it closes", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("a"), changes: [] });
+      const entered = f.host.gesturesEntered();
+      expect(entered).toBeInstanceOf(Promise);
+      const closed = f.host.close();
+      await entered;
+      expect(f.transport.events()).toEqual([]);
+      await closed;
+    });
+
+    it("stops waiting for a gesture when the core fails", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("a"), changes: [] });
+      const entered = f.host.gesturesEntered();
+      expect(entered).toBeInstanceOf(Promise);
+      const failure = new Error("Browser core worker failed");
+      f.committedReply.reject(failure);
+      await entered;
+      expect(f.errors).toEqual([failure]);
+      expect(f.transport.events()).toEqual([]);
+      expect(f.host.unentered).toHaveLength(1);
+      await f.host.close();
     });
 
     it("unsubscribes a caller-owned core after its in-flight delivery settles", async () => {

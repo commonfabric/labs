@@ -302,6 +302,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
                 ("bindings", "record"),
                 ("root", "bool"),
                 ("initial?", "bytes"),
+                ("purpose?", "enum"),
             ],
             Bind => &[
                 ("instance", "bytes"),

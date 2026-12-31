@@ -55,6 +55,8 @@ import { refusingCore } from "../../client/test/refusing-core.fixture.ts";
 import { rowLocation } from "../src/row/location.ts";
 import {
   installBuild,
+  installWorkerHold,
+  releaseWorker,
   seedCounter,
   withDirectory,
 } from "./row-shell-directory.ts";
@@ -68,7 +70,7 @@ interface HostPage {
   mount(id: string, address: string, wasm?: string): Promise<void>;
   failure(id: string, address: string): Promise<string>;
   restyle(id: string): void;
-  settled(): Promise<void>;
+  settled(id?: string): Promise<void>;
   close(id: string): Promise<void>;
   readable(path: string): Promise<number | string>;
   errors: string[];
@@ -131,6 +133,8 @@ globalThis.host = {
     mount.ended.then((end) => {
       const reason = end.message?.reason;
       element.dataset.lost = end.unconfirmed?.map((a) => a.label).join() ?? "";
+      element.dataset.sent = end.unconfirmed?.filter((a) => a.clientEventId)
+        .map((a) => a.label).join() ?? "";
       element.dataset.ended = end.kind + (reason ? " " + reason : "");
     });
   },
@@ -143,7 +147,7 @@ globalThis.host = {
     }
   },
   restyle: (id) => mounts.get(id).setTheme({colorScheme:"light",density:"spacious",colors:{text:"#654321"}}),
-  settled: async () => { await Promise.all([...mounts.values()].map(m => m.whenSettled())); },
+  settled: async (id) => { await Promise.all((id ? [mounts.get(id)] : [...mounts.values()]).map(m => m.whenSettled())); },
   close: (id) => mounts.get(id).close(),
   async readable(path) {
     try {
@@ -900,6 +904,57 @@ async function drive(page: Page) {
         await mount("first");
         await counter("first", 8).waitFor();
 
+        // It also names the action that the worker had not yet handed back.
+        // The mount waits for the worker only after its first answer.
+        await page.evaluate(() => host.settled("first"));
+        await page.evaluate(installWorkerHold);
+        await page.evaluate("worker.held = []");
+        await counter("first", 8).click();
+        for (const session of sessions.filter((s) => s.open)) {
+          session.page.send(Buffer.from(encodeControl({
+            kind: "closing",
+            reason: "protocol",
+          })));
+          session.page.close();
+        }
+        await page.evaluate(releaseWorker);
+        await endedAs("first", "ended protocol");
+        expect(await unconfirmed()).toBe("8");
+        // The worker did hand it back, so it became an action.
+        expect(await page.locator("#first").getAttribute("data-sent"))
+          .toBe("8");
+        await mount("first");
+        await counter("first", 8).waitFor();
+
+        // It does not wait for a worker that never loads. It names a click
+        // that needs it, and also when the host closes the mount.
+        const abandon = async (clicks: boolean, end: "protocol" | "closed") => {
+          await page.evaluate(() => host.close("first"));
+          await page.evaluate("worker.held = []");
+          await mount("first");
+          await counter("first", 8).waitFor();
+          if (clicks) await counter("first", 8).click();
+          if (end === "closed") await page.evaluate(() => host.close("first"));
+          else {
+            for (const session of sessions.filter((s) => s.open)) {
+              session.page.send(Buffer.from(encodeControl({
+                kind: "closing",
+                reason: end,
+              })));
+              session.page.close();
+            }
+          }
+          await endedAs("first", end === "closed" ? end : "ended " + end);
+          expect(await page.locator("#first").innerHTML()).toBe("");
+          return await unconfirmed();
+        };
+        expect(await abandon(false, "protocol")).toBe("");
+        expect(await abandon(true, "protocol")).toBe("8");
+        expect(await abandon(true, "closed")).toBe("8");
+        await page.evaluate("worker.held = undefined");
+        await mount("first");
+        await counter("first", 8).waitFor();
+
         // After a refusal for an unknown reason the view is gone, and its
         // session stays. The next session draws the view again. It has the
         // action whose answer was lost, and the one made before the refusal.
@@ -974,6 +1029,76 @@ async function drive(page: Page) {
         ).toEqual([false, true, false, true]);
         network.onWithheld = network.unexplained = undefined;
 
+        // A mount that the host closes names the action that had no answer, and
+        // nothing when no action waits.
+        await page.evaluate(() => host.close("first"));
+        await endedAs("first", "closed");
+        expect(await unconfirmed()).toBe("");
+        const act = async (count: number) => {
+          await mount("first");
+          await counter("first", count).waitFor();
+          const { promise, resolve } = Promise.withResolvers<void>();
+          network.onUnanswered = resolve;
+          await counter("first", count).click();
+          await promise;
+          network.onUnanswered = undefined;
+        };
+        await act(11);
+        await page.evaluate(() => host.close("first"));
+        await endedAs("first", "closed");
+        expect(await unconfirmed()).toBe("11");
+
+        // It also names an action made without a connection.
+        await mount("first");
+        await counter("first", 12).waitFor();
+        network.down = true;
+        for (const session of sessions.filter((s) => s.open)) {
+          session.page.close();
+        }
+        await heard(false);
+        await page.evaluate(watchPress);
+        await counter("first", 12).click();
+        await page.evaluate("press");
+        await page.evaluate(() => host.close("first"));
+        await endedAs("first", "closed");
+        expect(await unconfirmed()).toBe("12");
+        network.down = false;
+
+        // So does a mount that fails, here because its element left the page
+        // while the mount opened the address again.
+        await act(12);
+        const parted = delegation(owner, did, deployment.identity, 3_400_000n);
+        network.withheld = detached(parted);
+        // The server's answer about the action never comes.
+        network.answered = new Promise(() => {});
+        const unavailable = Promise.withResolvers<void>();
+        network.onUnavailable = () => {
+          network.withheld = undefined;
+          unavailable.resolve();
+        };
+        await page.evaluate((s) => host.renew(s), parted);
+        await unavailable.promise;
+        await page.evaluate(async () => {
+          const element = document.getElementById("first")!;
+          const { nextSibling, parentNode } = element;
+          element.remove();
+          if (!element.dataset.ended) {
+            await new Promise((resolve) =>
+              new MutationObserver(resolve).observe(element, {
+                attributeFilter: ["data-ended"],
+              })
+            );
+          }
+          parentNode!.insertBefore(element, nextSibling);
+        });
+        await endedAs("first", "failed");
+        expect(await unconfirmed()).toBe("12");
+        await page.evaluate(() => host.errors.splice(0));
+        network.answered = network.onUnavailable = undefined;
+        network.unavailable = 0;
+        await mount("first");
+        await counter("first", 13).waitFor();
+
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
         await endedAs("first", "ended authority");
@@ -987,7 +1112,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 11).waitFor();
+        await counter("third", 13).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);
@@ -1031,6 +1156,31 @@ async function drive(page: Page) {
   } finally {
     await Promise.all([listed.shutdown(), unlisted.shutdown()]);
   }
+}
+
+/**
+ * Runs in the page. The page's global `press` resolves when the page has read
+ * the worker's answer to the next press.
+ */
+function watchPress() {
+  const post = Worker.prototype.postMessage;
+  const press = new Promise((resolve) => {
+    Worker.prototype.postMessage = function (
+      this: Worker,
+      message: { id?: number; entry?: string },
+      transfer?: Transferable[] | StructuredSerializeOptions,
+    ) {
+      const options = Array.isArray(transfer) ? { transfer } : transfer;
+      if (message.entry === "submit") {
+        Worker.prototype.postMessage = post;
+        this.addEventListener("message", ({ data }) => {
+          if (data.id === message.id) setTimeout(resolve);
+        });
+      }
+      post.call(this, message, options);
+    };
+  });
+  Object.assign(globalThis, { press });
 }
 
 // Playwright's stable Chrome channel on headless Linux images.
@@ -1127,12 +1277,12 @@ async function exerciseShell(
 }
 
 /** Where the installed pattern is drawn, and which pattern it is. */
-type Surface = "host" | "shell" | "links" | "refusal";
+type Surface = "host" | "shell" | "links" | "refusal" | "rows";
 
 /** Installs the pattern and the exact script that speaks the v1 port protocol. */
 async function compiledGuest(page: Page, surface: Surface = "host") {
   const links = surface === "links";
-  const plain = links || surface === "refusal";
+  const plain = links || surface === "refusal" || surface === "rows";
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
   const listed = hostServer();
@@ -1156,7 +1306,13 @@ async function compiledGuest(page: Page, surface: Surface = "host") {
           [
             "main.tsx",
             encode(
-              links ? linkPattern : surface === "refusal" ? refusalPattern : `
+              links
+                ? linkPattern
+                : surface === "refusal"
+                ? refusalPattern
+                : surface === "rows"
+                ? rowsPattern
+                : `
 import { guest, handler, pattern, UI, type Default, type Presence } from "@commonfabric/pattern-language";
 interface State { count: Default<number,0>; cursor:Presence<number> }
 interface Contract { inputs: {count:number}; verbs:{increment:{by:number}}; presence:{cursor:number}; self:{}; participants:{} }
@@ -1271,6 +1427,10 @@ addEventListener("message",function listen(event) {
         }
         if (surface === "refusal") {
           await exerciseRefusal(page, address);
+          return;
+        }
+        if (surface === "rows") {
+          await exerciseNewRow(page, address, url);
           return;
         }
         if (links) {
@@ -1743,4 +1903,100 @@ describe("refused action", () => {
     },
     () => chrome((page) => compiledGuest(page, "refusal")),
   );
+});
+
+const rowsPattern = await Deno.readTextFile(
+  new URL("./chosen-row.fixture.tsx", import.meta.url),
+);
+
+/** Closes a mount while a press in a new row waits for the row's identifier. */
+async function exerciseNewRow(page: Page, address: string, server: string) {
+  let silent = false;
+  let refuses = false;
+  let connection: WebSocketRoute | undefined;
+  const socket = new URL("/ws", server);
+  socket.protocol = "ws:";
+  await page.routeWebSocket(socket.href, (route) => {
+    connection = route;
+    const upstream = route.connectToServer();
+    upstream.onMessage((message) => {
+      if (silent) return;
+      const bytes = new Uint8Array(message as Buffer);
+      const reply = refuses && hasRoute(bytes[5])
+        ? decodeServerMessage(bytes)
+        : undefined;
+      const asked = reply?.kind === "first"
+        ? reply
+        : reply?.kind === "frame"
+        ? reply.deltas.find((d) => d.requestId)
+        : undefined;
+      if (!reply || !("seq" in reply) || !asked?.requestId) {
+        route.send(message);
+        return;
+      }
+      refuses = false;
+      route.send(Buffer.from(encodeMessage({
+        kind: "refusal",
+        seq: reply.seq,
+        subId: asked.subId,
+        requestId: asked.requestId,
+        reason: "refused",
+      })));
+    });
+    route.onClose(() => upstream.close());
+  });
+  const first = page.locator("#first");
+  const press = (name: string) =>
+    first.getByRole("button", { name, exact: true }).click();
+  const mount = () => page.evaluate((a) => host.mount("first", a), address);
+  const close = async () => {
+    await page.evaluate(() => host.close("first"));
+    await page.locator("#first[data-ended=closed]").waitFor({
+      state: "attached",
+    });
+    return await first.getAttribute("data-lost");
+  };
+
+  await mount();
+  await press("Plant");
+  await press("Choose");
+  await first.getByRole("button", { name: "Choose", pressed: true }).waitFor();
+  await page.evaluate(() => host.settled());
+  expect(await close()).toBe("");
+
+  await mount();
+  await first.getByRole("button", { name: "Choose" }).waitFor();
+  silent = true;
+  await press("Plant");
+  await first.getByRole("button", { name: "Choose" }).nth(1).click();
+  await press("Water");
+  expect(await close()).toBe("Plant,Choose,Water");
+  expect(await first.getAttribute("data-sent")).toBe("Plant");
+  expect(await page.evaluate(() => host.errors)).toEqual([]);
+
+  // The next session refuses the view, and the page opens the address again.
+  // The mount still names the presses that waited in the refused view.
+  silent = false;
+  await mount();
+  const chooses = first.getByRole("button", { name: "Choose" });
+  await chooses.nth(1).waitFor();
+  silent = true;
+  await press("Plant");
+  await chooses.nth(2).click();
+  await press("Water");
+  silent = false;
+  refuses = true;
+  await connection!.close();
+  await page.waitForFunction(() => host.errors.length > 0);
+  await chooses.nth(2).waitFor();
+  await page.evaluate(() => host.settled());
+  expect(refuses).toBe(false);
+  expect(await close()).toBe("Choose,Water");
+  expect(await first.getAttribute("data-sent")).toBe("");
+}
+
+describe("press in a new row", () => {
+  it("is named when the host closes the mount before the server answers", {
+    ignore: noChrome,
+  }, () => chrome((page) => compiledGuest(page, "rows")));
 });

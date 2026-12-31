@@ -47,8 +47,8 @@ it is embedded. Plan 12, change 1 repairs this.
 | `server/src/directory/application/event.rs`: `system_admits`, `proposes`; `event/calls.rs`: `receive_call` | proposals | hash, the `delegate` argument | the label names the agent (1); delete (3, 4) |
 | `event.rs` (three places), `directory/engine.rs`: `supplied.contains` | proposals | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
 | `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | proposals | hash | delete (4) |
-| `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home, profile, proposals | lineage, `Home.owner`, `Home.profileRoot` | default roots as data (6) |
-| `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` (6) |
+| `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home and Profile | signed source, lineage and named inputs | the deployment declares the default roots |
+| `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` |
 | `runtime/shell/src/row/directory.ts`, `entry.ts`; `addProfile` in `connection.ts`; `cf/src/retire.rs` | Home | about 15 names of verbs and outputs | plan 10, change 4 |
 | The space instance; the root of a new space | a reserved lineage; a lineage that somebody chose | lineage | nothing: the first is infrastructure without an author, the second is data |
 
@@ -172,7 +172,6 @@ it cannot be reached. The other questions work.
 | 3. Remove the proposals pattern | 2 | +60, −2,300 | Remove those of T-EFFECT-18 and `an_earlier_release_of_the_proposals_keeps_their_rules`. Add one with a pattern under another name that takes questions | The JSON is gone |
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |
 | 5. An approval in a dialog is evidence | nothing | +40, −5 | `exec/tests/dialogs_agents.rs` checks the signer, call, replay and limits. A field that asks for the person's own words refuses model text after approval. | nothing |
-| 6. Default roots are data | last, after everything else in this plan | +250, −400 | A deployment with a different Home, whose owner input has another name | nothing |
 
 1. **Home takes questions.** Add `asks.tsx`, the entries with the link, and
    Home's `[TITLE]`, which `panels.ts` reads. Add `cf-author` to `runtime/ui`,
@@ -199,11 +198,6 @@ it cannot be reached. The other questions work.
    call's row. The model stays its source. The verified approval goes to
    `stage` as evidence of its own, bound to that row. Its limits apply to
    the call.
-6. **Default roots are data.** The signed description lists, for each purpose
-   ("home", "profile"), a source, a lineage and the inputs to bind, each to a
-   constant or to "the creator" (`principal_input` in the lock marks inputs that
-   hold a person). One function in the server creates the root, and
-   `installHome`, `ensurePersonalRoot` and `cf` call it.
 
 ## Stored data, running clients and cost
 
