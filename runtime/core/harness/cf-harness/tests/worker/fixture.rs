@@ -73,6 +73,7 @@ pub struct Pattern {
     pub author: Option<u8>,
     pub response: Option<Label>,
     trigger: Option<Label>,
+    pub pressed: bool,
     /// The deployment signs the queue's plan as its own request pattern.
     pub connector: bool,
     /// The queue gets another plan after its description was read.
@@ -101,6 +102,7 @@ impl Pattern {
             author: Some(1),
             response: None,
             trigger: None,
+            pressed: false,
             connector: true,
             replaced: false,
             space: Label::default(),
@@ -262,16 +264,27 @@ impl Pattern {
             fields.insert(9, Data::Bool(true));
         }
         if self.trigger.is_some() {
-            let authored = Label {
-                integrity: vec![IntegrityAtom::AuthoredBy {
+            let author = if self.pressed {
+                IntegrityAtom::PromptSlotBound(Box::new(commonfabric_core_kernel::CommandCapture {
+                    kernel_name: "bakery.test".into(),
+                    subject: did(self.requester),
+                    surface: "bakery".into(),
+                    event_id: "press".into(),
+                    value_digest: harness_records::Digest::of(PROMPT.as_bytes()).to_bytes(),
+                }))
+            } else {
+                IntegrityAtom::AuthoredBy {
                     sender: did(self.requester),
                     message_id: None,
-                }],
+                }
+            };
+            let authored = Label {
+                integrity: vec![author],
                 ..Default::default()
             };
             let text = |s: &str| Data::text(&s.into());
             fields = [
-                (0, principal(2)),
+                (0, fields.remove(&0).unwrap()),
                 (1, fields.remove(&1).unwrap()),
                 (3, text("{}")),
                 (4, seconds(self.until)),

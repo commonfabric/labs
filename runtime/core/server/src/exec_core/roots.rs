@@ -1,7 +1,7 @@
 //! Publishes committed root images to readers of the same principal.
 
 use super::*;
-use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish, wish::Root as _};
+use commonfabric_core_exec::{Datum, Refusal, RowKey, VerifiedPlan, World, wish, wish::Root as _};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
@@ -619,7 +619,7 @@ enum SnapshotRows {
     },
     Resident {
         root: Arc<image::Root>,
-        reader: Reader,
+        reader: Box<Reader>,
         relations: BTreeSet<RelationId>,
         // The plan's defaults and the root's bound values for singletons that
         // have no row yet.
@@ -693,6 +693,7 @@ fn reads_with<'a>(
 ) -> BTreeSet<RelationId> {
     let inputs = &plan.views[&id].inputs;
     let mut reads = demand::collections(plan, inputs.iter().cloned());
+    reads.extend(calls::read_by(plan, id));
     for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
         if let ViewInput::Binding { input } = dependency {
             let columns = instances.clone().filter_map(|inputs| inputs.get(&input));
@@ -844,6 +845,53 @@ pub(crate) struct Snapshot {
     rows: SnapshotRows,
 }
 
+/// Whether `row` belongs to the dynamic Home of `person` that `policy` names.
+fn of_home(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    policy: &BrowserPolicy,
+    person: PrincipalId,
+    row: &image::Row,
+) -> bool {
+    let scope = plan.relations[&relation].scope;
+    if calls::caller(plan, relation).is_some() {
+        return calls::belongs(scope, row, &policy.instance, person);
+    }
+    let partition = match scope {
+        Scope::PerSpace => 0,
+        _ => policy.partition,
+    };
+    row.owner == crate::directory::application::owner(policy.instance, person.0, scope)
+        && row.partition == partition
+}
+
+/// A session can know that a call was made without being able to read its
+/// result. Keep the distinction when a wish uses the session's view of a root.
+fn unread_calls(
+    plan: &ExecutablePlan,
+    rows: &[ConfirmedRow],
+    outside: &BTreeSet<u32>,
+) -> BTreeMap<RowKey, bool> {
+    if outside.is_empty() || !calls::any(plan) {
+        return BTreeMap::new();
+    }
+    let states = rows
+        .iter()
+        .filter(|r| calls::caller(plan, r.relation).is_some())
+        .map(|ConfirmedRow { relation, row }| {
+            let id = Id::from_bytes(row.id);
+            (
+                RowKey {
+                    relation: *relation,
+                    id,
+                },
+                calls::classes(row),
+            )
+        });
+    let states = BTreeMap::from_iter(states);
+    calls::unread(states.iter(), outside)
+}
+
 /// A dynamic Home has no configured installation to bind its reader policies.
 /// Keep those class numbers local to this snapshot, beyond the row classes.
 fn dynamic_classes(
@@ -913,19 +961,14 @@ impl Snapshot {
             if def.scope == Scope::PerSession {
                 continue;
             }
-            let owner = crate::directory::application::owner(policy.instance, id, def.scope);
-            let partition = if def.scope == Scope::PerSpace {
-                0
-            } else {
-                policy.partition
-            };
             let source = image
                 .sequenced()
                 .relation(key(plan, relation))
                 .ok_or("Missing Home relation")?;
             for slot in source.slots() {
-                let header = source.row_header(slot).ok_or("Missing Home row")?;
-                if header.owner == owner && header.partition == partition {
+                let header =
+                    calls::header(plan, relation, source, slot).ok_or("Missing Home row")?;
+                if of_home(plan, relation, &policy, actor, &header) {
                     rows.push(confirmed_row(
                         relation,
                         source.unindexed_row(slot).ok_or("Unreadable Home row")?,
@@ -1016,25 +1059,16 @@ impl Snapshot {
             if key.lineage != plan.header.lineage {
                 continue;
             }
-            let Some(def) = plan.relations.get(&key.relation) else {
+            if !plan.relations.contains_key(&key.relation) {
                 continue;
-            };
-            let owner = crate::directory::application::owner(instance, space, def.scope);
+            }
             let Some(source) = image.relation(key) else {
                 continue;
             };
             let row = source
                 .slot(&id)
                 .and_then(|slot| source.unindexed_row(slot))
-                .filter(|r| {
-                    r.owner == owner
-                        && r.partition
-                            == if def.scope == Scope::PerSpace {
-                                0
-                            } else {
-                                policy.partition
-                            }
-                });
+                .filter(|row| of_home(plan, key.relation, &policy, PrincipalId(space), row));
             if let Some(index) = rows
                 .iter()
                 .position(|e| e.relation == key.relation && e.row.id == id)
@@ -1196,9 +1230,11 @@ impl Snapshot {
             .transpose()
             .map_err(|_| Refusal::Refused)?;
         let mut classes = BTreeMap::from([(0, labels.public())]);
+        let mut outside = BTreeSet::new();
         for (&id, label) in &self.classes {
             let mut shape = FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Refused)?;
             if !admits(&shape) {
+                outside.insert(id);
                 shape = crate::directory::application::nobody()
                     .try_into()
                     .map_err(|_| Refusal::Refused)?;
@@ -1216,8 +1252,13 @@ impl Snapshot {
                 defaults,
                 ..
             } => {
-                let mut rows = world::rows(root, &plan, reader.clone(), relations.iter().copied())
-                    .map_err(|_| Refusal::Refused)?;
+                let mut rows = world::rows(
+                    root,
+                    &plan,
+                    reader.as_ref().clone(),
+                    relations.iter().copied(),
+                )
+                .map_err(|_| Refusal::Refused)?;
                 rows.extend(defaults.iter().cloned());
                 if let Some((directory, _)) = &inputs {
                     directory
@@ -1227,12 +1268,14 @@ impl Snapshot {
                 rows
             }
         };
+        let unread = unread_calls(&plan, &rows, &outside);
         let mut world = client::materialize(&policy, &plan, rows, labels, &classes)?;
         if let Some((directory, reader)) = &inputs {
             directory
                 .apply_references(&plan, *reader, &mut world, labels)
                 .map_err(|_| Refusal::Refused)?;
         }
+        world.unread_states = unread.into();
         Ok(world)
     }
 }
@@ -1547,6 +1590,32 @@ impl Roots {
             && auth.admits_space(&self.roles)
             && role(actor.principal, &self.roles).is_some_and(Role::can_read))
         .then_some(actor.principal)
+    }
+
+    /// Checks the rows of `projection` against the limits of the session. A
+    /// state of a call outside them is no reason to refuse the other rows. The
+    /// evaluations of this session do not find it.
+    pub(super) fn check_projection(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        projection: &mut world::Projection,
+    ) -> HostResult<()> {
+        projection.world.unread_states = Default::default();
+        if !self.has_read_grant(actor) {
+            return Ok(());
+        }
+        self.check_local(actor, labels, projection.row_classes().into_iter())?;
+        let states = projection.states.values();
+        let used: BTreeSet<_> = states.flat_map(|c| [c.existence, c.output]).collect();
+        let outside: BTreeSet<_> = (used.into_iter())
+            .filter(|&id| {
+                self.check_local(actor, labels, std::iter::once(id))
+                    .is_err()
+            })
+            .collect();
+        projection.world.unread_states = calls::unread(projection.states.iter(), &outside).into();
+        Ok(())
     }
 
     pub(super) fn check_shapes<'a>(
@@ -1977,7 +2046,7 @@ impl BrowserBindings {
             }
             let rows = SnapshotRows::Resident {
                 root: root.clone(),
-                reader,
+                reader: Box::new(reader),
                 relations: relations.clone(),
                 defaults,
                 classes: counts,
@@ -2090,6 +2159,67 @@ fn local_admission(
         let via_person = delegated.as_ref().is_some_and(|c| c.allows(shape));
         Ok(own || via_person)
     }
+}
+
+/// A session reads for a person whose Home has a call with a label outside the
+/// session's limit. Other rows keep their own labels.
+#[test]
+fn a_home_distinguishes_a_withheld_call_from_a_withheld_result() {
+    let plan = super::tests::compile(
+        r#"
+import { handler, once, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface State { name: Default<string, "">; told: Default<number, 0> }
+const tell = handler<{ by: number }, State>(({ by }, s) => { s.told += by; });
+export default pattern((s: PatternState<State>) => {
+  const telling = tell(s);
+  const call = once(telling, s.name === "" ? undefined : { by: 1 });
+  return { name: s.name, pending: call.pending, telling };
+});
+"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("home.plan");
+    std::fs::write(&path, &plan.plan_bytes).unwrap();
+    let assets = Arc::new(PlanAssets::load(&[path]).unwrap());
+    let hash = PlanHash(plan.plan_hash);
+    let (calls, others): (Vec<_>, Vec<_>) = {
+        let plan = assets.entries[&hash].installed.verified();
+        let relations = plan.relations.keys().copied();
+        relations.partition(|&id| calls::caller(&plan, id).is_some())
+    };
+    let [call] = calls[..] else {
+        panic!("{calls:?}")
+    };
+    let row = |relation, existence, field, class| {
+        let mut row = image::Row {
+            id: [relation as u8; 32],
+            ..Default::default()
+        };
+        row.labels.existence = existence;
+        row.fields.insert(field, Stored::Bool(true));
+        row.field_labels.insert(field, class);
+        ConfirmedRow {
+            relation: RelationId(relation),
+            row,
+        }
+    };
+    let plan = assets.entries[&hash].installed.verified();
+    let rows = [row(call.0, 1, 11, 2), row(others[0].0, 0, 1, 3)];
+    let key = RowKey {
+        relation: call,
+        id: Id::from_bytes([call.0 as u8; 32]),
+    };
+    let limited = |outside: &[u32]| unread_calls(&plan, &rows, &outside.iter().copied().collect());
+    for (outside, known) in [
+        (&[2][..], true),
+        (&[1], false),
+        (&[1, 2], false),
+        (&[2, 3], true),
+    ] {
+        assert_eq!(limited(outside), [(key.clone(), known)].into());
+    }
+    assert!(limited(&[]).is_empty());
+    assert!(limited(&[3]).is_empty());
 }
 
 #[test]

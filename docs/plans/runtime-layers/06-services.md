@@ -58,7 +58,9 @@ later, as with every API that stores under the one account of the deployment. It
 receives only public data. A release that lets one person read a confidential
 value does not make it public.
 
-The harness asks the kernel with `may_send` too. Gateways are deployment
+The harness uses `Recipient::may_leave` unless checks are disabled. It
+checks the recipient with `may_send` before considering a stated release
+and the authority for an outside change. Gateways are deployment
 services. Tool endpoints and native tools declare their recipients. Sites
 and the open web count as everyone. Plan 2 adds `Unknown` to its
 answers. With `Unknown`, nothing is sent until that space has answered.
