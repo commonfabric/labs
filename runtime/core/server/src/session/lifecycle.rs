@@ -428,6 +428,7 @@ impl Deployment {
             body["system_patterns"] = json!({
                 "publisher":self.key.did().as_str(),
                 "space":self.key.did().as_str(),
+                "default_roots":crate::directory::system::defaults::description(self.key.did().as_str()),
                 "home_root":HOME_ROOT.compiled.updated_lock.lineage,
                 "profile_root":PROFILE_ROOT.compiled.updated_lock.lineage,
                 "proposals":PROPOSALS.compiled.updated_lock.lineage,
