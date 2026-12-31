@@ -1070,6 +1070,21 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
     }
 }
 
+pub(crate) fn row_scope(
+    instance: [u8; 32],
+    actor: commonfabric_core_store::events::PrincipalId,
+    scope: Scope,
+) -> commonfabric_core_store::binding::RowScope {
+    commonfabric_core_store::binding::RowScope {
+        owner: owner(instance, actor.0, scope),
+        partition: if scope == Scope::PerSpace {
+            0
+        } else {
+            crate::exec_core::partition(actor)
+        },
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// The rows that this thread decoded from the image of a space.
@@ -1101,6 +1116,7 @@ struct Execution<'a> {
     /// The daily number of the space, if the event would exceed it.
     over_day: std::cell::Cell<Option<u32>>,
     render_positions: Option<Positions>,
+    creation: Option<(&'a compose::Child, &'a [FactoredLabel])>,
     member_asset: Option<&'a Arc<PlanAsset>>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
     capture: Option<Capture>,
@@ -1363,6 +1379,7 @@ impl Live {
             over_rate: Default::default(),
             over_day: Default::default(),
             render_positions: None,
+            creation: None,
             member_asset: None,
             windows: None,
             capture: None,
@@ -1549,7 +1566,7 @@ impl Execution<'_> {
             .then_some(person)
         });
         let principal = actor.0;
-        let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
+        let partition = crate::exec_core::partition(actor);
         let mut reader = self.reader.borrow_mut();
         let publication = match &self.capture {
             Some(Capture::Window(publication)) => publication.as_ref(),
@@ -1559,6 +1576,15 @@ impl Execution<'_> {
             .read(|s| Ok(subscription::PublicationRead::load(s, publication)))
             .ok()??;
         let mut rows = vec![];
+        let creation = self
+            .creation
+            .filter(|(child, _)| child.id().as_bytes() == &instance);
+        let initial = match creation {
+            Some((child, staged)) => {
+                Some(child.initial(self.live?, actor, &mut store, staged, &mut rows)?)
+            }
+            None => None,
+        };
         // One time decides which rows have expired, at the load and after it.
         let time = reader.snapshot_time().unwrap_or_else(|| now() / 1000);
         // Headless verbs address the same storage as the mounted template.
@@ -1944,6 +1970,15 @@ impl Execution<'_> {
                     named,
                     ui.and_then(|u| u.inputs.as_deref()),
                 )?;
+                // Configured rows can carry author IDs in place of directory owners.
+                if configured
+                    && load
+                        .seeks
+                        .iter()
+                        .any(|(r, _)| plan.relations[r].scope == Scope::PerUser)
+                {
+                    return None;
+                }
                 // A grant for another space can acquire a Home fallback
                 // after loading. Keep the row labels for that clearance check.
                 if (!load.seeks.is_empty() || load.search.is_some())
@@ -1976,7 +2011,9 @@ impl Execution<'_> {
             let bindings = reader
                 .read(|snapshot| {
                     let id = Id::from_bytes(instance);
-                    let mut bindings = if let Some(child) = snapshot.instance(id)? {
+                    let mut bindings = if let Some(initial) = initial {
+                        initial
+                    } else if let Some(child) = snapshot.instance(id)? {
                         let bindings = snapshot.authenticated_bindings(child)?;
                         if let Some(live) = self.live {
                             live.with_space_engine(|engine| {
@@ -2047,6 +2084,10 @@ impl Execution<'_> {
                         {
                             restricted.insert(relation, readers);
                         }
+                        // The event supplies all rows owned by a new instance.
+                        if creation.is_some() && collection.is_none() {
+                            continue;
+                        }
                         // A collection bound from another instance is
                         // loaded for every request.
                         if let Some(loaded) = &loaded
@@ -2084,6 +2125,7 @@ impl Execution<'_> {
                                 continue;
                             }
                             if loaded.seeks.iter().any(|(r, _)| *r == relation) {
+                                let scope = row_scope(instance, actor, def.scope);
                                 for &(r, index) in &loaded.seeks {
                                     if r == relation {
                                         let classes = snapshot.projection_classes(
@@ -2092,13 +2134,13 @@ impl Execution<'_> {
                                                 index.0,
                                             ),
                                             time as i64,
-                                            &instance,
+                                            scope,
                                         )?;
                                         seeks.insert((r, index), classes);
                                     }
                                 }
                                 let position =
-                                    snapshot.seek_append_position(key, &instance, time as i64)?;
+                                    snapshot.seek_append_position(key, scope, time as i64)?;
                                 append_positions.insert(relation, position);
                                 continue;
                             }
@@ -2345,7 +2387,8 @@ impl Execution<'_> {
         if matches!(
             self.capture,
             Some(Capture::Provider | Capture::Member | Capture::Root)
-        ) {
+        ) || creation.is_some()
+        {
             // The actor can read this instance through another one before they
             // open it. Resolve the same policy classes on this read snapshot
             // alone. The reader gets portable labels, and no class number.
@@ -2443,7 +2486,12 @@ impl Execution<'_> {
                 };
                 if !reader
                     .read(|s| {
-                        viewer.projection_admitted(s, key, &instance, &plan.relations[&relation])
+                        viewer.projection_admitted(
+                            s,
+                            key,
+                            row_scope(instance, actor, plan.relations[&relation].scope),
+                            &plan.relations[&relation],
+                        )
                     })
                     .ok()?
                 {
@@ -2455,6 +2503,7 @@ impl Execution<'_> {
         let mut withheld_membership = Vec::new();
         for (key, window) in pending_windows {
             let relation = window.relation;
+            let scope = row_scope(instance, actor, plan.relations[&relation].scope);
             let peer = peer?;
             let viewer = cursor::Viewer {
                 store: &store,
@@ -2467,7 +2516,8 @@ impl Execution<'_> {
             let selected = reader
                 .read(|snapshot| {
                     if configured {
-                        if let Some(prefix) = prefix
+                        if plan.relations[&relation].scope == Scope::PerSpace
+                            && let Some(prefix) = prefix
                             && let Some(found) = self.application.pages.borrow().public_page(
                                 snapshot,
                                 key,
@@ -2483,7 +2533,7 @@ impl Execution<'_> {
                     if !viewer.projection_admitted(
                         snapshot,
                         key,
-                        &instance,
+                        scope,
                         &plan.relations[&relation],
                     )? {
                         // A grant outside this space requires actor clearance only
@@ -2500,7 +2550,7 @@ impl Execution<'_> {
                             key,
                             &window,
                             time as i64,
-                            &instance,
+                            scope,
                             &prefix,
                         )?
                     {
@@ -2509,7 +2559,7 @@ impl Execution<'_> {
                                 key,
                                 first.grouped,
                                 time as i64,
-                                &instance,
+                                scope,
                             )? {
                                 grouped_labels.push((relation, id));
                             }
@@ -2521,7 +2571,7 @@ impl Execution<'_> {
                     // evaluator observe a withheld membership without
                     // decoding any row from the withheld class.
                     if let Some(class) =
-                        viewer.withheld_membership(snapshot, key, &instance, time as i64)?
+                        viewer.withheld_membership(snapshot, key, scope, time as i64)?
                     {
                         withheld_membership.push((relation, class));
                         return Ok(Some(vec![]));

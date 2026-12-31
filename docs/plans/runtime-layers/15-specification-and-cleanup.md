@@ -55,7 +55,7 @@ are written when their plan starts.
 | 2 | specs#161, one option to choose | Only the person concerned may read the answer that they may not read a value | 1.5 for `isRefused` |
 | 3 | specs#157, as it is | A release removes a clause only if it covers every alternative | 3.2 |
 | 4 | specs#158, as it is | A press on a declared control publishes what the control showed, without an endorsement. The audience of a field without readers is the members of its space, and a member of X may lift `Space(X)` | 3.2, 3.4 |
-| 5 | A: specs#173, open | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit. A declaration that names the acting person is bound at the write. Still to add: a space fits another one if everybody who reads the second reads the first (plan 2) | 2.5, 2.5b, 13.1 |
+| 5 | A: specs#173, open | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit. A declaration that names the acting person is bound at the write. Still to add: a space fits another one if everybody who reads the second reads the first (plan 2) | 2.5, 13.1 |
 | 6 | specs#166, amended | One statement for every service, not only models. Typed text has the readers of its field | 6.2a, 6.5, 6.6 |
 | 7 | E | A refused list withholds its place and not the page (§8.17.2) | 1.6 |
 | 8 | specs#50, one sentence | The runtime names no second author for an unchanged value | 4.3 |
@@ -105,8 +105,8 @@ already forbids needs neither a ruling nor a marker.
    | 10.4 | CLIENT-73, CLIENT-126 | A declared control in the pattern suffices, without a surface of the shell |
    | 11.6 | LABEL-103 | The template belongs to the handler's plan. No deployment policy admits it |
 
-   REPLICA-38 stays until specs#143 says whether a device may keep rows; nothing
-   is built.
+   REPLICA-38 follows the owner's ruling of December 31, 2026. [Keep the rows in
+   the browser](../client-row-store.md) builds it.
 5. This change has landed. "Today" describes the result.
 6. **The repeated check becomes a test, if the measurement says so.** First
    measure, with a local build that returns after the first loop of

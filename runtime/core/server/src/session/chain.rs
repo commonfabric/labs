@@ -126,13 +126,12 @@ impl Policy {
                 .is_some_and(|grant| revoked(&grant.issuer, grant.id, &grant.delegate))
     }
 
-    fn accepts(&self, link: &Delegation) -> bool {
+    fn exceeded_lifetime_limit(&self, link: &Delegation) -> Option<u64> {
         let cap = match link.kind {
             Kind::Represents => self.represents_ms,
             Kind::ActsFor => self.acts_for_ms,
         };
-        link.expires
-            .is_none_or(|end| end.saturating_sub(link.not_before) <= cap)
+        (link.expires?.saturating_sub(link.not_before) > cap).then_some(cap)
     }
 }
 
@@ -571,7 +570,10 @@ pub(crate) fn verify_delegated(
             }
             .map_err(|_| invalid)?;
             policy
-                .filter(|p| p.accepts(&link) && server.is_some_and(|s| link.holds_on(s)))
+                .filter(|p| {
+                    p.exceeded_lifetime_limit(&link).is_none()
+                        && server.is_some_and(|s| link.holds_on(s))
+                })
                 .map(|_| link)
                 .ok_or(invalid)
         })
@@ -933,7 +935,15 @@ impl Verified {
     }
 
     pub(crate) fn accepts(&self, link: &Delegation) -> bool {
-        self.policy.as_ref().is_some_and(|p| p.accepts(link))
+        self.delegation_limit(link)
+            .is_ok_and(|limit| limit.is_none())
+    }
+
+    /// Returns the cap in milliseconds if the link exceeds it. A server
+    /// without a delegation policy accepts no link.
+    pub(crate) fn delegation_limit(&self, link: &Delegation) -> Result<Option<u64>, ReasonClass> {
+        let policy = self.policy.as_ref().ok_or(ReasonClass::Policy)?;
+        Ok(policy.exceeded_lifetime_limit(link))
     }
 
     /// What an answer tells this session of the lists of its tab.

@@ -2515,6 +2515,176 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// One "Save" changes a field that everyone reads and one that only its owner
+/// reads. The value that was private before decides neither.
+#[tokio::test]
+async fn a_handler_changes_a_public_and_a_private_field_of_an_existing_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Confidential,type Default,type Principal,type UserRole,UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [UserRole<"owner">]>;
+type State = {owner:Principal;draft:Private<Default<string,"draft price">>;tags:Private<Default<string[],[]>>;items:Default<{title:string;price:Private<string>}[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"first title",price:"first price"});});
+const keep = handler<void,State>((_,s)=>{
+    s.tags=[s.draft];
+    for(const item of s.items) item.price=s.draft;
+});
+const save = handler<void,State>((_,s)=>{
+    for(const item of s.items) { item.title="second title"; item.price="second price"; }
+});
+const reversed = handler<void,State>((_,s)=>{
+    for(const item of s.items) { item.price="third price"; item.title="third title"; }
+});
+const compared = handler<void,State>((_,s)=>{
+    for(const item of s.items) if(item.price!=="nothing") item.title="compared title";
+});
+const extended = handler<void,State>((_,s)=>{
+    for(const item of s.items) { item.title="extended title"; item.price+=" and more"; }
+});
+const tagged = handler<void,State>((_,s)=>{
+    s.tags=[...s.tags,"more"];
+    for(const item of s.items) item.title="tagged title";
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), keep:keep(s), save:save(s), reversed:reversed(s), compared:compared(s), extended:extended(s), tagged:tagged(s), prices:s.items.map(item=>({price:item.price})),
+    titles:s.items.map(item=>({title:item.title})), [UI]: <p>{s.items.length}</p>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let role = [("owner", text(&did(&id(1))))];
+    let app = instance(&mut owner, target, &page, 2, &role).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+    // This value brings its own label.
+    invoke_unit(&mut owner, app, "keep", 6).await;
+    let titles = page.views.active["entry#Page.titles"];
+    let prices = page.views.active["entry#Page.prices"];
+    let mut reader = server.connect(2).await;
+    for (verb, nonce, order) in [("save", 7, "second"), ("reversed", 9, "third")] {
+        invoke_unit(&mut owner, app, verb, nonce).await;
+        let shown = rows(&mut reader, app, titles, None).await;
+        assert!(holds(&shown, &format!("{order} title")), "{verb}");
+        let price = format!("{order} price");
+        assert!(
+            holds(&rows(&mut owner, app, prices, None).await, &price),
+            "{verb}"
+        );
+        let reply = exchange(&mut reader, subscription(app.0, app.1, prices)).await;
+        assert!(!holds(&reply, &price), "{verb}");
+        invoke_unit(&mut owner, app, "keep", nonce + 1).await;
+    }
+    // The old price is private here, and these handlers read it.
+    for (verb, nonce) in [("compared", 11), ("extended", 12), ("tagged", 13)] {
+        let event = unit_event(&mut owner, app, verb, nonce).await;
+        let reply = invoke(&mut owner, event).await;
+        let class = refused(&reply.replies[0].kind);
+        assert_eq!(class, Some(ReasonClass::Policy), "{verb}");
+        let shown = rows(&mut reader, app, titles, None).await;
+        assert!(holds(&shown, "third title"), "{verb}");
+    }
+    server.stop().await;
+}
+
+/// A public decision can replace a private value with declared readers.
+/// A private decision, a list limit and a text edit retain their checks.
+#[tokio::test]
+async fn a_replaced_text_or_value_of_another_person_limits_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut ana, space, 10, grant).await;
+    let source = r#"
+import {handler, pattern, UI, type Confidential, type CurrentPrincipal, type Default,
+    type MaxConfidentiality, type PatternState, type PerUser, type Text}
+    from "@commonfabric/pattern-language";
+type Person<P> = {type: "https://commonfabric.org/cfc/atom/User"; subject: P};
+type Mine = readonly [Person<CurrentPrincipal>];
+type Notes = Default<{note: string}[], []>;
+type State = {
+    mine: PerUser<Confidential<Default<string, "my own">, Mine>>;
+    declared: Default<{note: Confidential<string, Mine>}[], []>;
+    limited: MaxConfidentiality<Notes, Mine>;
+    body: Confidential<Default<Text, "">, readonly [Person<"ANA">]>;
+    title: Default<string, "first title">;
+};
+const fill = handler<void, State>((_, s) => {
+    s.declared.push({note: "new"});
+    s.limited.push({note: "new"});
+});
+const keepDeclared = handler<void, State>((_, s) => { for (const i of s.declared) i.note = s.mine; });
+const keepLimited = handler<void, State>((_, s) => { for (const i of s.limited) i.note = s.mine; });
+const keepText = handler<void, State>((_, s) => { s.body = s.mine; });
+const replaceDeclared = handler<void, State>((_, s) => { for (const i of s.declared) i.note = "new owner"; });
+const wipeLimited = handler<void, State>((_, s) => { for (const i of s.limited) i.note = ""; });
+const rewrite = handler<void, State>((_, s) => { s.body = "new"; s.title = "with the text"; });
+const rename = handler<void, State>((_, s) => { s.title = "second title"; });
+export const Page = pattern((s: PatternState<State>) => ({
+    fill: fill(s), keepDeclared: keepDeclared(s), keepLimited: keepLimited(s), keepText: keepText(s),
+    replaceDeclared: replaceDeclared(s), wipeLimited: wipeLimited(s),
+    rewrite: rewrite(s), rename: rename(s), title: s.title,
+    inDeclared: s.declared.map(i => ({note: i.note})),
+    inLimited: s.limited.map(i => ({note: i.note})), [UI]: <p>{s.title}</p>
+}));
+"#
+    .replace("ANA", &did(&id(1)));
+    let page = pattern(&mut ana, space, &source, 1).await;
+    let app = instance(&mut ana, space, &page, 2, &[]).await;
+    for (verb, nonce) in [
+        ("fill", 3),
+        ("keepDeclared", 4),
+        ("keepLimited", 5),
+        ("keepText", 6),
+        ("rename", 7),
+    ] {
+        invoke_unit(&mut ana, app, verb, nonce).await;
+    }
+    let mut ben = server.connect(2).await;
+    for (verb, nonce, list) in [
+        ("keepDeclared", 11, "inDeclared"),
+        // The list limit resolves to Ben here. Ana still sees her note,
+        // whether Ben tries to replace it with his own or with a constant.
+        ("keepLimited", 15, "inLimited"),
+        ("wipeLimited", 12, "inLimited"),
+    ] {
+        let event = unit_event(&mut ben, app, verb, nonce).await;
+        let reply = invoke(&mut ben, event).await;
+        let written = match &reply.replies[0].kind {
+            Outcome::Committed { .. } => true,
+            Outcome::Receipt(r) => matches!(r.disposition, Disposition::Committed { .. }),
+            _ => false,
+        };
+        assert!(!written, "{verb}: {reply:?}");
+        let list = page.views.active[&format!("entry#Page.{list}")];
+        let kept = rows(&mut ana, app, list, None).await;
+        assert!(holds(&kept, "my own"), "{verb}");
+    }
+    invoke_unit(&mut ben, app, "replaceDeclared", 14).await;
+    let list = page.views.active["entry#Page.inDeclared"];
+    // The declaration now names Ben as the reader of the new value.
+    assert!(holds(&rows(&mut ben, app, list, None).await, "new owner"));
+    assert!(matches!(
+        read(&mut ana, app, list, vec![], None).await,
+        ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::NotFound,
+            ..
+        })
+    ));
+    let event = unit_event(&mut ana, app, "rewrite", 13).await;
+    let reply = invoke(&mut ana, event).await;
+    let class = refused(&reply.replies[0].kind);
+    assert_eq!(class, Some(ReasonClass::Policy), "{reply:?}");
+    let title = page.views.active["entry#Page.title"];
+    assert!(holds(
+        &rows(&mut ben, app, title, None).await,
+        "second title"
+    ));
+    server.stop().await;
+}
+
 /// A rule runs for a person who has no session, and an event on a branch stores
 /// no value for a person or a session. A new row can have only the default
 /// there.
@@ -9273,6 +9443,542 @@ export const List = pattern((s:PatternState<State>)=>{
     timeout(LIMIT, sent).await.expect("the rule sent its event");
 }
 
+/// XSPACE-56. A handler reads another instance as the person who sent the
+/// event, also when a handler of a third instance asked for it.
+#[tokio::test]
+async fn a_handler_reads_the_current_members_of_an_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={count:number;items:{title:string}[]};
+type State={board:InstanceRef<Board>;count:Default<number,0>;titles:Default<string,"">;first:Default<string,"">};
+const copy=handler<{},State>((_,s)=>{s.count=s.board.count;});
+const join=handler<{},State>((_,s)=>{
+    let titles="";
+    for(const item of s.board.items) titles+=item.title;
+    s.titles=titles;
+});
+const start=handler<{},State>((_,s)=>{s.first=s.board.items.slice(0,1).at(0)?.title ?? "none";});
+export const Page=pattern((s:PatternState<State>)=>({
+    copy:copy(s), join:join(s), start:start(s),
+    [UI]:<p>{`${s.count}/${s.titles}/${s.first}`}</p>
+}));
+"#;
+    let caller = r#"
+import {pattern,handler,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type State={reader:InstanceRef<{copy:Verb<{}>}>};
+const send=handler<{},State>((_,s)=>{s.reader.copy({});});
+export const Page=pattern((s:PatternState<State>)=>({send:send(s)}));
+"#;
+    let lock = pattern(&mut owner, space, COUNTED, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    let lock = pattern(&mut owner, space, caller, 5).await;
+    let inputs = [("reader", Value::Ref(app.1))];
+    let sender = instance(&mut owner, space, &lock, 6, &inputs).await;
+    for (n, (target, verb, expected)) in (7..).zip([
+        (app, "start", "0//none"),
+        (board, "add", "0//none"),
+        (app, "copy", "1//none"),
+        (app, "join", "1/a/none"),
+        (app, "start", "1/a/a"),
+        (board, "add", "1/a/a"),
+        (app, "join", "1/aa/a"),
+        (sender, "send", "2/aa/a"),
+    ]) {
+        invoke_unit(&mut owner, target, verb, n).await;
+        shows(open(&server, 1, app, &page).await, expected);
+    }
+    server.stop().await;
+}
+
+/// VIEW-84. Only another person can read the note. A handler runs if it does
+/// not get to a read of the note, also if it stores the reference (XSPACE-56).
+#[tokio::test]
+async fn a_handler_needs_only_the_members_that_it_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let board = r#"
+import {pattern,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Reader=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"READER"}];
+type State={text:Confidential<Default<string,"open">,Reader>;count:Default<number,3>};
+type Board={note:Confidential<string,Reader>;count:number};
+export const Page=pattern((s:PatternState<State>):Board=>({note:s.text, count:s.count}));
+"#
+    .replace("READER", &did(&id(2)));
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={note:string;count:number};
+type State={board:InstanceRef<Board>;count:Default<number,0>;kept:Default<{board:InstanceRef<Board>}[],[]>};
+const touch=handler<{},State>((_,s)=>{s.count+=1;});
+const keep=handler<{},State>((_,s)=>{s.kept.push({board:s.board});});
+const copy=handler<{},State>((_,s)=>{s.count=s.board.count;});
+const either=handler<{},State>((_,s)=>{if(s.count>5) s.count=s.board.note.length; else s.count+=4;});
+const check=handler<{},State>((_,s)=>{if(s.board.note==="open") s.count=0;});
+export const Page=pattern((s:PatternState<State>)=>({
+    touch:touch(s), keep:keep(s), copy:copy(s), either:either(s), check:check(s),
+    [UI]:<p>{`${s.count}/${s.kept.length}`}</p>
+}));
+"#;
+    let lock = pattern(&mut owner, space, &board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    let steps = [
+        ("touch", "1/0"),
+        ("keep", "1/1"),
+        ("copy", "3/1"),
+        ("either", "7/1"),
+    ];
+    for (n, (verb, expected)) in (5..).zip(steps) {
+        invoke_unit(&mut owner, app, verb, n).await;
+        shows(open(&server, 1, app, &page).await, expected);
+    }
+    for (n, verb) in [(9, "either"), (10, "check")] {
+        let event = unit_event(&mut owner, app, verb, n).await;
+        let reply = invoke(&mut owner, event).await;
+        assert_eq!(
+            refusal_reason(&reply).class(),
+            ReasonClass::NotFound,
+            "{verb}"
+        );
+    }
+    shows(open(&server, 1, app, &page).await, "7/1");
+    server.stop().await;
+}
+
+/// Shows what a handler can do with a value of another space on the same
+/// server, whose audience is the members of that space. It can use the value
+/// and return it, but not store it where the members of its own space read it.
+#[tokio::test]
+async fn a_handler_reads_an_instance_of_another_space() {
+    let (_dir, server, mut owner, [near, other, _]) = three_spaces().await;
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type State={board:InstanceRef<{count:number}>;count:Default<number,0>};
+const read=handler<{},State>((_,s)=>s.board.count);
+const copy=handler<{},State>((_,s)=>{s.count=s.board.count;});
+export const Page=pattern((s:PatternState<State>)=>({read:read(s), copy:copy(s), count:s.count}));
+"#;
+    let lock = pattern(&mut owner, other, COUNTED, 1).await;
+    let board = instance(&mut owner, other, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, near, reader, 3).await;
+    let inputs = [("board", address(&server, board))];
+    let app = instance(&mut owner, near, &lock, 4, &inputs).await;
+    for (n, count) in [(5, 1f64), (7, 2f64)] {
+        invoke_unit(&mut owner, board, "add", n).await;
+        let read = unit_event(&mut owner, app, "read", n + 1).await;
+        let reply = invoke(&mut owner, read).await;
+        assert_eq!(result(&reply), &Value::Number(count.to_bits()));
+    }
+    let copy = unit_event(&mut owner, app, "copy", 9).await;
+    let reply = invoke(&mut owner, copy).await;
+    assert_eq!(refusal_reason(&reply).class(), ReasonClass::Policy);
+    server.stop().await;
+}
+
+/// VIEW-90. A handler that `once` calls runs as the creator of its instance.
+/// It reads the member although the creator has no session.
+#[tokio::test]
+async fn a_once_call_reads_a_member_while_its_creator_is_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 1, grant).await;
+    let copier = r#"
+import {pattern,handler,once,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type State={board:InstanceRef<{count:number}>;asked:Default<{name:string}[],[]>;last:Default<number,0>};
+const ask=handler<{},State>((_,s)=>{s.asked.push({name:"fig"});});
+const copy=handler<{name:string},State>((_,s)=>{s.last=s.board.count;});
+export const Page=pattern((s:PatternState<State>)=>{
+    const send=copy(s);
+    return {ask:ask(s), send, sent:s.asked.map(row=>({pending:once(send,{name:row.name}).pending})),
+        [UI]:<p>{`last ${s.last}`}</p>};
+});
+"#;
+    let lock = pattern(&mut owner, space, COUNTED, 2).await;
+    let board = instance(&mut owner, space, &lock, 3, &[]).await;
+    let page = pattern(&mut owner, space, copier, 4).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 5, &inputs).await;
+    drop(owner);
+    let mut writer = server.connect(2).await;
+    for (target, verb, n) in [(board, "add", 6), (board, "add", 7), (app, "ask", 8)] {
+        invoke_unit(&mut writer, target, verb, n).await;
+    }
+    let copied = async {
+        while !matches!(open(&server, 2, app, &page).await,
+            ServerMessage::First(first) if contains_value(&first.rows, text("last 2")))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), copied)
+        .await
+        .unwrap();
+    server.stop().await;
+}
+
+/// A handler that calls a verb of another instance is refused for the reason
+/// that the person would get for calling the verb. Only another person can
+/// read the note.
+#[tokio::test]
+async fn a_forwarded_call_is_refused_as_a_direct_call_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let board = r#"
+import {pattern,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Reader=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"READER"}];
+type State={text:Confidential<Default<string,"open">,Reader>};
+type Board={note:Confidential<string,Reader>};
+export const Page=pattern((s:PatternState<State>):Board=>({note:s.text}));
+"#
+    .replace("READER", &did(&id(2)));
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type State={board:InstanceRef<{note:string}>;count:Default<number,0>};
+const check=handler<{},State>((_,s)=>{if(s.board.note==="open") s.count=1;});
+const stop=handler<{},State>((_,s)=>{s.count=2;if(s.count===2) throw new Error("no");});
+const touch=handler<{},State>((_,s)=>{s.count+=1;});
+export const Page=pattern((s:PatternState<State>)=>({
+    check:check(s), stop:stop(s), touch:touch(s), [UI]:<p>{`${s.count}`}</p>
+}));
+"#;
+    let caller = r#"
+import {pattern,handler,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type State={reader:InstanceRef<{check:Verb<{}>;stop:Verb<{}>;touch:Verb<{}>}>};
+const check=handler<{},State>((_,s)=>{s.reader.check({});});
+const stop=handler<{},State>((_,s)=>{s.reader.stop({});});
+const touch=handler<{},State>((_,s)=>{s.reader.touch({});});
+export const Page=pattern((s:PatternState<State>)=>({check:check(s), stop:stop(s), touch:touch(s)}));
+"#;
+    let lock = pattern(&mut owner, space, &board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    let lock = pattern(&mut owner, space, caller, 5).await;
+    let inputs = [("reader", Value::Ref(app.1))];
+    let sender = instance(&mut owner, space, &lock, 6, &inputs).await;
+    let no = call::Detail::Handler("no".encode_utf16().collect());
+    for (n, target, verb, class, detail) in [
+        (7, app, "check", ReasonClass::NotFound, None),
+        (8, sender, "check", ReasonClass::NotFound, None),
+        (9, app, "stop", ReasonClass::Handler, Some(&no)),
+        (10, sender, "stop", ReasonClass::Handler, Some(&no)),
+    ] {
+        let event = unit_event(&mut owner, target, verb, n).await;
+        let reply = invoke(&mut owner, event).await;
+        let reason = refusal_reason(&reply);
+        assert_eq!((reason.class(), reason.detail()), (class, detail), "{n}");
+        shows(open(&server, 1, app, &page).await, "0");
+    }
+    invoke_unit(&mut owner, sender, "touch", 11).await;
+    shows(open(&server, 1, app, &page).await, "1");
+    server.stop().await;
+}
+
+/// CORE-102. Each loop fits on its own. A send and the loop it calls
+/// cannot both spend the whole event budget.
+#[tokio::test]
+async fn a_forwarded_call_spends_only_the_remaining_fuel() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let counter = r#"
+import {pattern,handler,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+type State={total:Default<number,0>};
+const count=handler<{},State>((_,s)=>{
+    let n=0;
+    for (let i=0;i<10000;i++) n=n+1;
+    s.total=n;
+});
+export const Page=pattern((s:PatternState<State>)=>({count:count(s),[UI]:<p>{`${s.total}`}</p>}));
+"#;
+    let caller = r#"
+import {pattern,handler,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type State={counter:InstanceRef<{count:Verb<{}>}>};
+const count=handler<{},State>((_,s)=>{
+    let n=0;
+    for (let i=0;i<10000;i++) n=n+1;
+    if(n===10000) s.counter.count({});
+});
+export const Page=pattern((s:PatternState<State>)=>({count:count(s)}));
+"#;
+    let page = pattern(&mut owner, space, counter, 1).await;
+    let app = instance(&mut owner, space, &page, 2, &[]).await;
+    let lock = pattern(&mut owner, space, caller, 3).await;
+    let sender = instance(
+        &mut owner,
+        space,
+        &lock,
+        4,
+        &[("counter", Value::Ref(app.1))],
+    )
+    .await;
+    let event = unit_event(&mut owner, sender, "count", 5).await;
+    assert_eq!(
+        refusal(&invoke(&mut owner, event).await),
+        ReasonClass::Budget
+    );
+    shows(open(&server, 1, app, &page).await, "0");
+    invoke_unit(&mut owner, app, "count", 6).await;
+    shows(open(&server, 1, app, &page).await, "10000");
+    server.stop().await;
+}
+
+/// CALL-16. The sender learns of a forwarded call what it would learn of a
+/// direct one. Only another person can read the notes.
+#[tokio::test]
+async fn a_forwarded_call_is_answered_as_a_direct_call_when_its_caller_cannot_read_the_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 1, grant).await;
+    let mut reader = server.connect(2).await;
+    let notes = r#"
+import {pattern,handler,type Confidential,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+type Reader=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"READER"}];
+type State={
+    notes:Default<{text:Confidential<string,Reader>}[],[]>;
+    count:Confidential<Default<number,0>,Reader>;
+};
+const open=handler<{},State>((_,s)=>{s.notes.push({text:"open"});});
+const stop=handler<{},State>((_,s)=>{s.notes.push({text:"stop"});});
+const check=handler<{},State>((_,s)=>{
+    for (const note of s.notes) if (note.text==="stop") throw new Error("no");
+});
+const mark=handler<{},State>((_,s)=>{
+    for (const note of s.notes) if (note.text==="open") s.count=s.count+1;
+});
+export const Page=pattern((s:PatternState<State>)=>({
+    open:open(s), stop:stop(s), check:check(s), mark:mark(s), [UI]:<p>{`${s.count}`}</p>
+}));
+"#
+    .replace("READER", &did(&id(2)));
+    let caller = r#"
+import {pattern,handler,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type State={notes:InstanceRef<{check:Verb<{}>;mark:Verb<{}>}>};
+const check=handler<{},State>((_,s)=>{s.notes.check({});});
+const mark=handler<{},State>((_,s)=>{s.notes.mark({});});
+export const Page=pattern((s:PatternState<State>)=>({check:check(s), mark:mark(s)}));
+"#;
+    let page = pattern(&mut owner, space, &notes, 2).await;
+    let app = instance(&mut owner, space, &page, 3, &[]).await;
+    let lock = pattern(&mut owner, space, caller, 4).await;
+    let inputs = [("notes", Value::Ref(app.1))];
+    let sender = instance(&mut owner, space, &lock, 5, &inputs).await;
+    let mut nonces = 6..;
+    for note in ["open", "stop"] {
+        invoke_unit(&mut owner, app, note, nonces.next().unwrap()).await;
+        if note == "open" {
+            for target in [app, sender] {
+                let event = unit_event(&mut reader, target, "check", nonces.next().unwrap()).await;
+                let reply = invoke(&mut reader, event).await;
+                let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
+                    panic!("{reply:?}")
+                };
+                assert!(matches!(receipt.disposition, Disposition::Committed { .. }));
+                let observed = receipt.observation.as_ref().unwrap();
+                let reader = commonfabric_core_kernel::Atom::User(did(&id(2)));
+                assert!(
+                    observed.label.confidentiality.contains(&vec![reader]),
+                    "{observed:?}"
+                );
+            }
+        }
+        for (target, verb) in [
+            (app, "check"),
+            (sender, "check"),
+            (app, "mark"),
+            (sender, "mark"),
+        ] {
+            let event = unit_event(&mut owner, target, verb, nonces.next().unwrap()).await;
+            let reply = invoke(&mut owner, event).await;
+            let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
+                panic!("{note} {verb}: {reply:?}")
+            };
+            let seen = &receipt.disposition;
+            assert_eq!(seen, &Disposition::Undisclosed, "{note} {verb}");
+        }
+        shows(open(&server, 2, app, &page).await, "0");
+    }
+    let no = call::Detail::Handler("no".encode_utf16().collect());
+    for target in [app, sender] {
+        let event = unit_event(&mut reader, target, "check", nonces.next().unwrap()).await;
+        let reply = invoke(&mut reader, event).await;
+        let reason = refusal_reason(&reply);
+        assert_eq!(
+            (reason.class(), reason.detail()),
+            (ReasonClass::Handler, Some(&no))
+        );
+    }
+    server.stop().await;
+}
+
+/// LABEL-93. Only a reviewed score carries what the reader requires.
+#[tokio::test]
+async fn a_handler_runs_over_a_member_with_the_integrity_that_it_requires() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let board = r#"
+import {pattern,handler,type AddIntegrity,type Default,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+type State={score:WriteAuthorizedBy<AddIntegrity<Default<number,3>,"review">,typeof review>};
+const review=handler<{},State>((_,s)=>{s.score=5;});
+export const Page=pattern((s:PatternState<State>)=>({review:review(s), score:s.score}));
+"#;
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState,type RequiresIntegrity,UI} from "@commonfabric/pattern-language";
+type State={board:InstanceRef<{score:RequiresIntegrity<number,["review"]>}>;count:Default<number,0>};
+const copy=handler<{},State>((_,s)=>{s.count=s.board.score;});
+export const Page=pattern((s:PatternState<State>)=>({copy:copy(s), [UI]:<p>{`${s.count}`}</p>}));
+"#;
+    let caller = r#"
+import {pattern,handler,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type State={reader:InstanceRef<{copy:Verb<{}>}>};
+const send=handler<{},State>((_,s)=>{s.reader.copy({});});
+export const Page=pattern((s:PatternState<State>)=>({send:send(s)}));
+"#;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let direct = instance(&mut owner, space, &page, 4, &inputs).await;
+    let through = instance(&mut owner, space, &page, 5, &inputs).await;
+    let lock = pattern(&mut owner, space, caller, 6).await;
+    let inputs = [("reader", Value::Ref(through.1))];
+    let sender = instance(&mut owner, space, &lock, 7, &inputs).await;
+    for (n, app, target, verb) in [(8, direct, direct, "copy"), (9, through, sender, "send")] {
+        let event = unit_event(&mut owner, target, verb, n).await;
+        let reply = invoke(&mut owner, event).await;
+        assert_eq!(
+            refusal_reason(&reply).class(),
+            ReasonClass::NotFound,
+            "{verb}"
+        );
+        shows(open(&server, 1, app, &page).await, "0");
+    }
+    invoke_unit(&mut owner, board, "review", 10).await;
+    for (n, app, target, verb) in [(11, direct, direct, "copy"), (12, through, sender, "send")] {
+        invoke_unit(&mut owner, target, verb, n).await;
+        shows(open(&server, 1, app, &page).await, "5");
+    }
+    server.stop().await;
+}
+
+/// LABEL-93. A stored `null` is a value, so it needs the integrity that the
+/// reader requires.
+#[tokio::test]
+async fn a_handler_runs_over_a_stored_null_only_with_the_integrity_that_it_requires() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let board = r#"
+import {pattern,handler,type AddIntegrity,type Default,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+type Reviewed<T>=WriteAuthorizedBy<AddIntegrity<T,"review">,typeof review>;
+type State={score:Reviewed<Default<number|null,null>>};
+const review=handler<{},State>((_,s)=>{s.score=null;});
+export const Page=pattern((s:PatternState<State>)=>({review:review(s), score:s.score}));
+"#;
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState,type RequiresIntegrity,UI} from "@commonfabric/pattern-language";
+type Board={score:RequiresIntegrity<number|null,["review"]>};
+type State={board:InstanceRef<Board>;seen:Default<string,"nothing">};
+const copy=handler<{},State>((_,s)=>{s.seen=s.board.score===null?"null":"number";});
+export const Page=pattern((s:PatternState<State>)=>({copy:copy(s), [UI]:<p>{s.seen}</p>}));
+"#;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    let copy = unit_event(&mut owner, app, "copy", 5).await;
+    let reply = invoke(&mut owner, copy).await;
+    assert_eq!(refusal_reason(&reply).class(), ReasonClass::NotFound);
+    shows(open(&server, 1, app, &page).await, "nothing");
+    invoke_unit(&mut owner, board, "review", 6).await;
+    invoke_unit(&mut owner, app, "copy", 7).await;
+    shows(open(&server, 1, app, &page).await, "null");
+    server.stop().await;
+}
+
+/// XSPACE-56. A failed member stops only the handlers that read it.
+#[tokio::test]
+async fn a_handler_runs_beside_a_member_that_its_provider_cannot_compute() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let board = r#"
+import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State={count:Default<number,3>};
+const small=(n:number):number=>{if(n>2) throw new Error("large"); return n;};
+export const Page=pattern((s:PatternState<State>)=>({
+    count:s.count, small:small(s.count), pair:{good:s.count, bad:small(s.count)}
+}));
+"#;
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={count:number;small:number;pair:{good:number;bad:number}};
+type State={board:InstanceRef<Board>;seen:Default<string,"nothing">};
+const count=handler<{},State>((_,s)=>{s.seen=`count ${s.board.count}`;});
+const small=handler<{},State>((_,s)=>{s.seen=`small ${s.board.small}`;});
+const good=handler<{},State>((_,s)=>{s.seen=`good ${s.board.pair.good}`;});
+const bad=handler<{},State>((_,s)=>{s.seen=`bad ${s.board.pair.bad}`;});
+export const Page=pattern((s:PatternState<State>)=>({
+    count:count(s), small:small(s), good:good(s), bad:bad(s), [UI]:<p>{s.seen}</p>
+}));
+"#;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    invoke_unit(&mut owner, app, "count", 5).await;
+    let mut seen = Vec::new();
+    for (n, verb) in (6..).zip(["small", "good", "bad"]) {
+        let event = unit_event(&mut owner, app, verb, n).await;
+        let reply = invoke(&mut owner, event).await;
+        seen.push((verb, refusal_reason(&reply).class()));
+    }
+    // A handler does not read a record of which a part failed.
+    assert_eq!(
+        seen,
+        ["small", "good", "bad"].map(|verb| (verb, ReasonClass::NotFound))
+    );
+    shows(open(&server, 1, app, &page).await, "count 3");
+    server.stop().await;
+}
+
+fn refusal_reason(frame: &FrameMessage) -> &call::Reason {
+    match &frame.replies[0].kind {
+        Outcome::Rejected { reason } => reason,
+        Outcome::Receipt(receipt) => match &receipt.disposition {
+            Disposition::Refused { reason } => reason,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+const COUNTED: &str = r#"
+import {pattern,handler,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State={rows:Default<{title:string}[],[]>};
+const add=handler<{},State>((_,s)=>{s.rows.push({title:"a"});});
+export const Page=pattern((s:PatternState<State>)=>({
+    add:add(s), count:s.rows.length, items:s.rows.map(row=>({title:row.title}))
+}));
+"#;
+
 /// Declares an input for each kind of content that a caller can bind.
 const SHAPES: &str = r#"
 import {pattern,handler,type PatternState,type InstanceRef,type Principal,type Vector,UI} from "@commonfabric/pattern-language";
@@ -13603,8 +14309,18 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
         // refused one, depends on the other space. With the card there,
         // the choice sees no role and makes no call.
         ("near", "choice", "empty | empty+hidden | empty+hidden"),
-        ("other space", "title", "empty | empty | empty+hidden"),
-        ("other space", "role", "empty | empty | empty+hidden"),
+        // A sender cannot read either member. The handler can store the
+        // fallback it chose with isUnavailable, even for a limited session.
+        (
+            "other space",
+            "title",
+            "withheld | withheld | withheld+hidden",
+        ),
+        (
+            "other space",
+            "role",
+            "withheld | withheld | withheld+hidden",
+        ),
         (
             "other space",
             "call",

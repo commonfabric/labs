@@ -1647,7 +1647,10 @@ pub(crate) fn wished_handles(
 /// without the image.
 fn loads_alone(plan: &ExecutablePlan, relation: RelationId, input: bool) -> bool {
     !input
-        && plan.relations[&relation].scope == Scope::PerSpace
+        && matches!(
+            plan.relations[&relation].scope,
+            Scope::PerSpace | Scope::PerUser
+        )
         && plan.interface.field_scopes.is_empty()
         && !collaborative::enabled(plan)
 }

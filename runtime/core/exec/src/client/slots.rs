@@ -647,6 +647,7 @@ impl render::Snapshot for Library<'_> {
             instance,
             site,
             owner,
+            named,
             target,
         } = key;
         let hash = match target {
@@ -780,7 +781,7 @@ impl render::Snapshot for Library<'_> {
             }
         }
         let passed = |id: &InputId| inputs.contains_key(id) || world.inputs.contains_key(id);
-        let left_out = crate::eval::left_out(plan, passed).map(|id| (id, collection));
+        let left_out = crate::eval::left_out(plan, *named, passed).map(|id| (id, collection));
         world.left_out = left_out.collect();
         apply_session(
             &mut world,
@@ -865,6 +866,7 @@ impl render::Snapshot for Library<'_> {
         let mut visible = None;
         let mut failed = PlanSet::new();
         let replay = Replay {
+            through: u64::MAX,
             request: self.subscription,
             local: self.state,
             plan: &verified,

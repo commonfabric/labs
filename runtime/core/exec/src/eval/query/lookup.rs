@@ -416,7 +416,11 @@ impl Read<'_, '_> {
     ) -> Option<Rows> {
         let e = self.evaluator;
         if query.row_set_mode != RowSetMode::Strict
-            || e.plan().relations[&relation].scope != Scope::PerSpace
+            || !(e.plan().relations[&relation].scope == Scope::PerSpace
+                || e.mounted.is_some_and(|m| {
+                    m.supports(e.plan().relations[&relation].scope)
+                        && m.access.source.relation().relation == relation
+                }))
             || self.counts.observations.is_some()
             || e.derivations.is_some()
             || !self.unavailable.is_empty()

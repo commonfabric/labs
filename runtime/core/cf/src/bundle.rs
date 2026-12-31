@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use commonfabric_core_compiler::{MAX_MODULE_BYTES, collect_modules};
+use commonfabric_core_compiler::{Diagnostic, MAX_MODULE_BYTES, collect_modules};
 use commonfabric_core_ir::bundle::SourceManifest;
 
 use commonfabric_core_client::{Failure, Result, SourceBundle, invalid_bundle, usage};
@@ -45,15 +45,9 @@ pub fn bundle(entry: &Path, root: Option<&Path>, lock: Option<Vec<u8>>) -> Resul
             .read_to_string(&mut text)?;
         Ok(Some(text))
     })
-    .map_err(|error| {
-        let mut diagnostic = json!(error);
-        diagnostic["code"] = json!(error.rule);
-        Failure(json!({"status":"rejected","class":"invalid","diagnostics":[diagnostic]}))
-    })?;
+    .map_err(|error| rejected(vec![error]))?;
     commonfabric_core_compiler::collect_guest_files(&root, &entry, &mut modules, |_| true)
-        .map_err(|error| {
-            Failure(json!({"status":"rejected","class":"invalid","diagnostics":[error]}))
-        })?;
+        .map_err(|error| rejected(vec![error]))?;
     SourceManifest::from_sources(&entry, &modules, lock.as_deref())
         .map_err(|e| invalid_bundle(&entry, e))?;
     Ok(SourceBundle {
@@ -61,6 +55,18 @@ pub fn bundle(entry: &Path, root: Option<&Path>, lock: Option<Vec<u8>>) -> Resul
         modules,
         lock,
     })
+}
+
+/// A source that the compiler refuses, with the reasons.
+pub fn rejected(errors: Vec<Diagnostic>) -> Failure {
+    let diagnostics = errors.into_iter().map(|error| {
+        let mut diagnostic = json!(error);
+        diagnostic["code"] = json!(error.rule);
+        diagnostic
+    });
+    Failure(json!({
+        "status":"rejected","class":"invalid","diagnostics":diagnostics.collect::<Vec<_>>()
+    }))
 }
 
 #[cfg(test)]

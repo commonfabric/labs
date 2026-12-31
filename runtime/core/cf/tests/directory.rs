@@ -1210,11 +1210,13 @@ fn a_delegation_that_the_home_does_not_record_leaves_no_file() {
     assert!(!s.dir.path().join("agent.link").exists());
     assert_eq!(s.ok(&["create", "--home"])["address"], **home);
     let end = (now() + 40 * 86_400_000).to_string();
-    let refused = s.run(1, &[&issue[..], &["--expires", &end]].concat(), 25);
-    let message = refused["message"].as_str().unwrap();
-    for part in ["40.0 days", "`acts_for_ms`", "30 days", "--expires"] {
-        assert!(message.contains(part), "{message}");
-    }
+    let refused = s.run(1, &[&issue[..], &["--expires", &end]].concat(), 28);
+    assert_eq!(refused["class"], "budget");
+    assert_eq!(
+        refused["detail"]["Limit"]["limit"],
+        "delegation-lifetime-ms"
+    );
+    assert_eq!(refused["detail"]["Limit"]["value"], 30_u64 * 86_400_000);
     assert!(!s.dir.path().join("agent.link").exists());
     s.ok(&issue);
     s.run(2, &["members", home, "--delegation", "agent.link"], 0);
@@ -3630,6 +3632,107 @@ impl Relay {
             self.origin.trim_start_matches("ws://"),
         )
     }
+}
+
+#[test]
+fn a_session_predicts_the_lock_of_a_save_that_renames_a_field() {
+    let s = Server::start();
+    let mut session = Session::start(&s, &s.origin, &[]);
+    let source = r#"import { type Default, pattern, type PatternState, type PerSpace } from "@commonfabric/pattern-language";
+export default pattern((s: PatternState<{ title: PerSpace<Default<string, "">> }>) => ({ shown: s.title }));
+"#;
+    let created = session.ask(json!({"id":1,"op":"create","event":hex::encode([1; 32])}));
+    let first = session.ask(json!({
+        "id":2,"op":"save","space":created["address"],"entry":"main.tsx",
+        "modules":{"main.tsx":source},"event":hex::encode([2; 32])
+    }));
+    assert_eq!(first["status"], "committed", "{first}");
+
+    let mut next = json!({
+        "id":3,"op":"next_lock","entry":"main.tsx","lock":first["lock"],
+        "modules":{"main.tsx":source.replace("title", "heading")}
+    });
+    let refused = session.fail(next.clone());
+    assert_eq!(
+        (&refused["status"], &refused["diagnostics"][0]["code"]),
+        (&json!("rejected"), &json!("PLAN-11"))
+    );
+
+    // Every name in the lock that is made from the field's name moves with it.
+    let lock: Value = serde_json::from_str(first["lock"].as_str().unwrap()).unwrap();
+    let sections = lock
+        .as_object()
+        .unwrap()
+        .iter()
+        .flat_map(|(section, value)| {
+            let nested = value.as_object().into_iter().flatten();
+            std::iter::once((section.clone(), value.clone())).chain(
+                nested.map(move |(name, value)| (format!("{section}/{name}"), value.clone())),
+            )
+        });
+    let edits: Vec<_> = sections
+        .flat_map(|(section, value)| {
+            let names = value["active"].as_object().cloned().unwrap_or_default();
+            names.into_iter().filter(|(name, _)| name.contains("title")).map(move |(name, _)| {
+                json!({"section":section,"name":name,"rename_to":name.replace("title", "heading")})
+            })
+        })
+        .collect();
+    assert!(!edits.is_empty(), "{lock}");
+    next["id"] = json!(4);
+    next["edits"] = json!(edits);
+    let predicted = session.ask(next.clone());
+    assert_eq!(predicted["status"], "compiled", "{predicted}");
+
+    // A name without its `rename_to` is not taken for one that is given up.
+    next["id"] = json!(5);
+    next["edits"] = json!([{"section":"exports","name":"title"}]);
+    assert_eq!(session.fail(next.clone())["status"], "usage");
+    next["id"] = json!(6);
+    next["edits"] = json!([{"section":"exports","name":"title","rename_to":""}]);
+    assert_eq!(session.fail(next.clone())["status"], "usage");
+
+    // Only the installed source tells which sites a lock numbers by their order.
+    let mut numbered = lock.clone();
+    numbered["derivedSites"]["active"]["entry#default/request/0"] = json!(1);
+    next["id"] = json!(7);
+    next["edits"] = json!([]);
+    next["lock"] = json!(numbered.to_string());
+    let refused = session.fail(next.clone());
+    assert_eq!(refused["status"], "usage", "{refused}");
+    assert!(
+        refused.to_string().contains("numbered by their order"),
+        "{refused}"
+    );
+    next["lock"] = first["lock"].clone();
+
+    next["id"] = json!(8);
+    next["modules"] = json!({"main.tsx":"export const a = 1;\n"});
+    assert_eq!(
+        session.fail(next.clone())["diagnostics"][0]["code"],
+        "PLAN-4"
+    );
+
+    let mut save = json!({
+        "id":9,"op":"save","space":created["address"],"entry":"main.tsx",
+        "modules":{"main.tsx":source.replace("title", "heading")},"lock":first["lock"],
+        "revision":1,"update_lock":true,"event":hex::encode([7; 32])
+    });
+    assert_eq!(session.ask(save.clone())["status"], "rejected");
+    save["id"] = json!(10);
+    save["edits"] = json!(edits);
+    save["event"] = json!(hex::encode([8; 32]));
+    save["update_lock"] = json!(false);
+    let refused = session.fail(save.clone());
+    assert_eq!(
+        (&refused["status"], &refused["journaled"]),
+        (&json!("usage"), &json!(false))
+    );
+    save["id"] = json!(11);
+    save["update_lock"] = json!(true);
+    let saved = session.ask(save);
+    assert_eq!(saved["status"], "committed", "{saved}");
+    assert_eq!(saved["lock"], predicted["lock"]);
 }
 
 #[test]

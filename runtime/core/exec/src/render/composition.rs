@@ -23,6 +23,9 @@ pub struct ChildKey {
     pub instance: Vec<u8>,
     pub site: SiteId,
     pub owner: Option<Id>,
+    /// Whether the site names the plan directly. A pattern reference also
+    /// resolves to a plan by the time the snapshot supplies the inputs.
+    pub named: bool,
     pub target: SubPlanTarget,
 }
 
@@ -506,6 +509,7 @@ impl<'a> Frame<'a> {
             ChildKey {
                 instance: request.instance.clone(),
                 site: sub.site,
+                named: matches!(sub.target, SubPlanTarget::Plan { .. }),
                 owner,
                 target,
             }

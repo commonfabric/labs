@@ -61,7 +61,7 @@ export const Page = pattern((s: PatternState<State>) => ({
 const BOARD: &str = r#"
 import {
     handler, pattern, type Confidential, type Default, type InstanceRef, type PatternState,
-    type Verb,
+    type RequiresOwner, type Verb,
 } from "@commonfabric/pattern-language";
 type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
 type Words = Verb<{text: string}>;
@@ -75,11 +75,26 @@ type State = {
     b: InstanceRef<Shelf>;
     target: InstanceRef<Noting>;
     marks: Default<{text: string}[], []>;
-    slips: Default<{slip: InstanceRef<Noting>}[], []>;
+    slips: Default<{slip: InstanceRef<Written>}[], []>;
 };
-type SlipState = {lines: Default<{text: string}[], []>};
-const line = handler<{text: string}, SlipState>(({text}, s) => { s.lines.push({text}); });
-const Slip = pattern((s: PatternState<SlipState>) => ({note: line(s)}));
+interface Written { note: Words; sign: Words; fail: Words; shown: string }
+type SlipState = {lines: Default<{text: string}[], []>; prefix: Default<string, "">};
+const line = handler<{text: string}, SlipState>(({text}, s) => {
+    const row = s.lines.find(line => line.text === "start");
+    if (row !== undefined) row.text = "edited";
+    s.lines.push({text: s.prefix + text});
+});
+const sign = handler<RequiresOwner<{text: string}>, SlipState>(({text}, s) => {
+    s.lines.push({text});
+});
+const fail = handler<{text: string}, SlipState>(({text}, s) => {
+    s.lines.push({text});
+    throw new Error("The slip is full.");
+});
+const Slip = pattern((s: PatternState<SlipState>) => ({
+    note: line(s), sign: sign(s), fail: fail(s),
+    shown: s.lines.map(row => row.text).join(", "),
+}));
 const several = handler<void, State>((_, s) => {
     s.a.note({text: "one"});
     s.marks.push({text: "marked"});
@@ -95,15 +110,32 @@ const note = handler<{text: string}, State>(({text}, s) => {
     s.marks.push({text: `${text} after ${s.marks.length}`});
 });
 const make = handler<void, State>((_, s) => {
-    const first: InstanceRef<Noting> = Slip({});
-    const second: InstanceRef<Noting> = Slip({});
+    const first: InstanceRef<Written> = Slip({});
+    const second: InstanceRef<Written> = Slip({});
     s.slips.push({slip: first});
     s.slips.push({slip: second});
 });
 const fresh = handler<void, State>((_, s) => {
-    const slip: InstanceRef<Noting> = Slip({});
+    const slip: InstanceRef<Written> = Slip({prefix: "a ", lines: [{text: "start"}]});
     s.slips.push({slip});
     slip.note({text: "fresh"});
+    slip.note({text: "second"});
+});
+const freshFail = handler<void, State>((_, s) => {
+    const slip: InstanceRef<Written> = Slip({});
+    s.slips.push({slip});
+    slip.note({text: "first"});
+    slip.fail({text: "fail"});
+});
+const freshSign = handler<void, State>((_, s) => {
+    const slip: InstanceRef<Written> = Slip({});
+    s.slips.push({slip});
+    slip.sign({text: "signed"});
+});
+const freshRelay = handler<{text: string}, State>(({text}, s) => {
+    const slip: InstanceRef<Written> = Slip({});
+    s.slips.push({slip});
+    slip.note({text});
 });
 const every = handler<void, State>((_, s) => {
     for (const row of s.slips) row.slip.note({text: "every"});
@@ -133,6 +165,8 @@ const relayNote = handler<{text: string}, State>(({text}, s) => { s.a.note({text
 const relayKeep = handler<{text: string}, State>(({text}, s) => { s.a.keep({text}); });
 export const Page = pattern((s: PatternState<State>) => ({
     several: several(s), chain: chain(s), back: back(s), note: note(s), make: make(s), fresh: fresh(s),
+    freshFail: freshFail(s), freshSign: freshSign(s), freshRelay: freshRelay(s),
+    slips: `[${s.slips.map(row => row.slip.shown).join(" / ")}]`,
     every: every(s), closed: closed(s), failing: failing(s), endless: endless(s),
     chosenNote: chosenNote(s),
     chosenKeep: chosenKeep(s), relayNote: relayNote(s), relayKeep: relayKeep(s),
@@ -346,6 +380,25 @@ async fn a_called_verb_calls_another_instance_and_its_caller() {
         .await;
     shelves
         .shows(OTHER, shelves.board, "marks", "[before, back after 1]")
+        .await;
+    shelves.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_instance_runs_with_its_inputs_and_keeps_each_call() {
+    let mut shelves = Shelves::new().await;
+    shelves.commits("fresh").await;
+    shelves
+        .shows(OTHER, shelves.board, "slips", "[edited, a fresh, a second]")
+        .await;
+    shelves.commits("every").await;
+    shelves
+        .shows(
+            OTHER,
+            shelves.board,
+            "slips",
+            "[edited, a fresh, a second, a every]",
+        )
         .await;
     shelves.server.stop().await;
 }
@@ -629,15 +682,25 @@ async fn an_event_stores_nothing_if_one_call_fails() {
         (OTHER, "closed", ReasonClass::Role(Role::Owner)),
         (OWNER, "failing", ReasonClass::Handler),
         (OWNER, "endless", ReasonClass::Budget),
-        // The new instance is not stored yet, so nothing can run its verb.
-        (OWNER, "fresh", ReasonClass::Unsupported(Unsupported::Call)),
+        (OTHER, "freshSign", ReasonClass::Role(Role::Owner)),
+        (OWNER, "freshFail", ReasonClass::Handler),
     ] {
         let reply = shelves.call(caller, verb).await;
         let refusal = refused(&reply.outcomes[0].kind);
         assert_eq!(refusal, Some(class), "{verb}: {reply:?}");
         shelves.unchanged().await;
+        shelves.shows(OWNER, shelves.board, "slips", "[]").await;
     }
     shelves.server.stop().await;
+    let path = instance_bindings::database(shelves.dir.path(), shelves.space.0);
+    let store = commonfabric_core_store::binding::Store::open(path).unwrap();
+    let owners = store
+        .read(|s| {
+            let board = s.instance(Id::from_bytes(shelves.board.1))?.unwrap();
+            s.instance_owners(board.lineage)
+        })
+        .unwrap();
+    assert_eq!(owners, vec![shelves.board.1]);
 }
 
 /// A person who may not know of one receiver gets the answer for an instance that
@@ -702,6 +765,8 @@ async fn what_a_bounded_agent_states_and_chooses_keeps_its_bound_in_the_called_i
     let chosen = || ("to", Argument::Handle(shelves.b.1));
     let policy = Some(ReasonClass::Policy);
     for (scope, verb, argument, class) in [
+        (None, "freshRelay", stated(), None),
+        (Some(&bounded), "freshRelay", stated(), policy),
         (None, "relayNote", stated(), None),
         (Some(&bounded), "relayNote", stated(), policy),
         (Some(&bounded), "relayKeep", stated(), None),
@@ -720,6 +785,9 @@ async fn what_a_bounded_agent_states_and_chooses_keeps_its_bound_in_the_called_i
             part_lookups::verb_reply(&mut agent, shelves.board, verb, n, vec![argument]).await;
         assert_eq!(refused(&reply.outcomes[0].kind), class, "{verb}: {reply:?}");
     }
+    shelves
+        .shows(OTHER, shelves.board, "slips", "[stated]")
+        .await;
     shelves.shows(OTHER, shelves.a, "notes", "[stated]").await;
     shelves.shows(OWNER, shelves.a, "secret", "stated").await;
     shelves.hides(OTHER, shelves.a, "secret").await;
@@ -822,6 +890,7 @@ const make = handler<void, State>((_, s) => {
     const second: InstanceRef<Asking> = Box({wish: "oat"});
     s.boxes.push({box: first});
     s.boxes.push({box: second});
+    first.ask({text: "plum"});
     s.news = "made";
 });
 const change = handler<void, State>((_, s) => {
@@ -847,10 +916,10 @@ async fn what_called_and_new_instances_store_in_a_private_place_belongs_to_the_p
     let writer = SpaceVerb::Grant(person(OTHER), Role::Writer);
     commit(&mut owner, space, 13, writer).await;
     for (n, author, reader, verb, asked, wishes) in [
-        (21, OTHER, OWNER, "make", "[0, 0]", "[rye, oat]"),
-        (22, OTHER, OWNER, "change", "[1, 1]", "[spelt, spelt]"),
+        (21, OTHER, OWNER, "make", "[1, 0]", "[plum, oat]"),
+        (22, OTHER, OWNER, "change", "[2, 1]", "[spelt, spelt]"),
         // Whoever stores a value last has it.
-        (23, OWNER, OTHER, "change", "[2, 2]", "[spelt, spelt]"),
+        (23, OWNER, OTHER, "change", "[3, 2]", "[spelt, spelt]"),
     ] {
         let mut author = server.connect(author).await;
         let mut reader = server.connect(reader).await;

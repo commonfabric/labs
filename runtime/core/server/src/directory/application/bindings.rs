@@ -2163,6 +2163,7 @@ fn merge_classes(tables: &mut Dictionaries, next: &Dictionaries) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonfabric_core_store::binding::RowScope;
 
     #[test]
     fn prediction_requires_the_reference_to_have_a_released_destination() {
@@ -2643,7 +2644,17 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
             let prefix = cursor::prefix(&plan, window, &policy, &inputs, &viewer);
             let page = prefix.as_ref().and_then(|prefix| {
                 store
-                    .read(|s| cursor::window_rows(s, &viewer, key, window, 0, &instance, prefix))
+                    .read(|s| {
+                        cursor::window_rows(
+                            s,
+                            &viewer,
+                            key,
+                            window,
+                            0,
+                            RowScope::space(instance),
+                            prefix,
+                        )
+                    })
                     .unwrap()
             });
             let scan = || store.read(|s| s.scan_relation(key)).unwrap();
@@ -2849,7 +2860,17 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,room:Default
                 let window = load.windows.get(&relation).expect(name);
                 let prefix = cursor::prefix(&plan, window, &policy, &inputs, &viewer).expect(name);
                 let page = store
-                    .read(|s| cursor::window_rows(s, &viewer, key, window, 0, &instance, &prefix))
+                    .read(|s| {
+                        cursor::window_rows(
+                            s,
+                            &viewer,
+                            key,
+                            window,
+                            0,
+                            RowScope::space(instance),
+                            &prefix,
+                        )
+                    })
                     .unwrap();
                 let shared = store
                     .read(|s| cursor::configured_window(s, key, window, 0, &prefix))
