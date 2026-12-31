@@ -1506,6 +1506,19 @@ impl Machine<'_, '_, '_> {
         let lent = self.lent(relation);
         let plan = lent.map_or(self.plan, Lent::plan);
         let world = lent.map_or(self.environment.world, Lent::rules);
+        // A personal field's declaration protects the stored value and the
+        // receipt. It says nothing about the event's other writes.
+        if let Some(field) = field
+            && !plan.shared_place(relation, Some(field))
+        {
+            let declared = world
+                .field_labels
+                .get(&(relation, field))
+                .ok_or_else(Failure::policy_unavailable)?;
+            self.observe(declared)?;
+            *label = self.labels.declare(label, declared)?;
+            return Ok(());
+        }
         let mut bind_collection = true;
         if let Some(row) = row
             && let Some(collection) = plan.stored_readers(relation, None).next()

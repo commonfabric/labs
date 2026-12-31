@@ -81,10 +81,11 @@ field's declared label joined with the relation's existence label. Under CFC
 §8.12.4.1, an overwrite is checked against the declared floor only, never
 against the previous value's integrity. So a replacement may drop the previous
 value's evidence if the field declares no floor. The stored replacement carries
-the attempted integrity alongside admission confidentiality. A fault discards
-the whole batch. `Run::apply_rows` advances an in-memory snapshot for a
-subsequent event. The host owns transaction delivery, including dispatch of
-staged sent events.
+the attempted integrity alongside admission confidentiality. A personal field
+adds its declared readers to the stored value and the observation of the run,
+independently of the label on the old value. A fault discards the whole batch.
+`Run::apply_rows` advances an in-memory snapshot for a subsequent event. The
+host owns transaction delivery, including dispatch of staged sent events.
 
 Direct queries recompute from the snapshot and the overlay. The reference
 evaluates scans, array bindings, reference lookups, point reads, filters, maps,

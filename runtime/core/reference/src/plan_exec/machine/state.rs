@@ -841,6 +841,18 @@ impl Machine<'_, '_, '_> {
     ) -> Step<TimedLabel> {
         let world = self.environment.world;
         let plan = self.plan;
+        // A personal field's declaration protects the stored value and the
+        // receipt. It says nothing about the event's other writes.
+        if let Some(field) = field
+            && !plan.shared_place(relation, Some(field))
+        {
+            let declared = world
+                .field_labels
+                .get(&(relation, field))
+                .ok_or(RunFault::PolicyUnavailable)?;
+            self.observe(declared)?;
+            return Ok(self.labels.declare(&label, declared)?);
+        }
         let mut bind_collection = true;
         if let Some(row) = row
             && let Some(collection) = plan.stored_readers(relation, None).next()

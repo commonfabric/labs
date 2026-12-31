@@ -225,21 +225,6 @@ impl ReasonClass {
         }
     }
 
-    /// The class that a durable record states for this one.
-    ///
-    /// A release reads all stored refusals when it opens a space, and a class
-    /// that it does not know keeps the space closed. If a deployed release does
-    /// not start, the release before it runs again on the same data. A class can
-    /// therefore enter a record only after a release that reads it has run. The
-    /// plan `docs/plans/runtime-layers/01-reasons.md` says when these three can.
-    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-    pub fn recorded(self) -> Self {
-        match self {
-            Self::Role(_) | Self::Session(_) | Self::Unsupported(_) => Self::Policy,
-            known => known,
-        }
-    }
-
     /// Why a person who has `role` may not do an act that needs `required`.
     /// Only a person who may read the space learns that it has such an act
     /// (DATA-61).
@@ -324,10 +309,12 @@ pub enum Limit {
     ValueDepth = 8,
     /// Paid requests of a space in a day (EFFECT-87).
     DailyCalls = 9,
+    /// Maximum lifetime of this kind of delegation, in milliseconds (IDENT-8).
+    DelegationLifetimeMs = 10,
 }
 
 impl Limit {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::EventBytes,
         Self::Fuel,
         Self::CommitPages,
@@ -338,6 +325,7 @@ impl Limit {
         Self::CallDepth,
         Self::ValueDepth,
         Self::DailyCalls,
+        Self::DelegationLifetimeMs,
     ];
 
     /// The static identifier used by text presentation surfaces.
@@ -353,6 +341,7 @@ impl Limit {
             Self::CallDepth => "call-depth",
             Self::ValueDepth => "value-depth",
             Self::DailyCalls => "daily-calls",
+            Self::DelegationLifetimeMs => "delegation-lifetime-ms",
         }
     }
 }
