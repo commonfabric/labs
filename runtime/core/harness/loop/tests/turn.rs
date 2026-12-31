@@ -5296,6 +5296,40 @@ async fn tool_1_a_provider_that_describes_other_tools_when_it_is_opened_again_re
 }
 
 #[tokio::test]
+async fn run_5_a_session_cannot_change_its_skill_owner_on_restore() {
+    let mut world = World::new(profile(), vec![look()]);
+    let issuer = |name: &str| Some(name.to_owned());
+    *world.kit.issuer.lock().unwrap() = issuer("did:ana");
+    let session = world.open("one").await;
+    assert_eq!(*world.kit.bound.lock().unwrap(), ["did:ana"]);
+
+    world.restart(None);
+    for other in [issuer("did:ben"), None] {
+        *world.kit.issuer.lock().unwrap() = other;
+        let refused = world.harness.restore(&session, None).await.unwrap_err();
+        assert_eq!(refused.field.as_deref(), Some("skill_owner"));
+        assert!(world.harness.delegation_issuers(&session).is_err());
+    }
+    *world.kit.issuer.lock().unwrap() = issuer("did:ana");
+    world.harness.restore(&session, None).await.unwrap();
+    assert_eq!(*world.kit.bound.lock().unwrap(), ["did:ana", "did:ana"]);
+}
+
+#[tokio::test]
+async fn run_5_a_session_opened_without_a_person_gains_no_skill_catalog_on_restore() {
+    let mut world = World::new(profile(), vec![look()]);
+    let session = world.open("one").await;
+    world.restart(None);
+    *world.kit.issuer.lock().unwrap() = Some("did:ana".into());
+    world.harness.restore(&session, None).await.unwrap();
+    assert_eq!(
+        world.harness.delegation_issuers(&session).unwrap(),
+        ["did:ana"]
+    );
+    assert!(world.kit.bound.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn tool_1_a_provider_that_does_not_open_again_refuses_the_restore_and_ends_no_run() {
     let mut optional = profile();
     optional.providers[0].required = false;

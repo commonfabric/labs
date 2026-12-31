@@ -342,7 +342,7 @@ impl Assembled {
     /// A child without a delegation keeps the person it inherited at
     /// opening. This identity selects a skill catalog only. A typed
     /// command still needs its own evidence and a live delegation.
-    fn bind_skills(&self, inherited: Option<&str>) -> Option<String> {
+    fn skill_owner(&self, inherited: Option<&str>) -> Option<String> {
         let issuers = self
             .providers
             .iter()
@@ -353,10 +353,15 @@ impl Assembled {
             1 => *issuers.first()?,
             _ => return None,
         };
-        for opened in &self.providers {
-            opened.provider.bind_person(person);
-        }
         Some(person.to_owned())
+    }
+
+    fn bind_skills(&self, person: Option<&str>) {
+        if let Some(person) = person {
+            for opened in &self.providers {
+                opened.provider.bind_person(person);
+            }
+        }
     }
 
     /// Restore a child's catalog even when its parent has not reopened.
@@ -371,7 +376,7 @@ impl Assembled {
             .parent
             .as_ref()
             .and(snapshot.skill_owner.as_deref());
-        self.bind_skills(inherited)
+        self.skill_owner(inherited)
     }
 
     async fn close(&self) {
@@ -600,8 +605,10 @@ impl Harness {
         let inherited = parent_live
             .as_ref()
             .and_then(|p| p.snapshot.skill_owner.as_deref());
+        let skill_owner = assembled.skill_owner(inherited);
+        assembled.bind_skills(skill_owner.as_deref());
         let snapshot = Snapshot {
-            skill_owner: assembled.bind_skills(inherited),
+            skill_owner,
             prompt_from_request: request.prompt_confidentiality.is_some(),
             schema: Stamp::current(),
             session: request.session.clone(),
@@ -986,6 +993,7 @@ impl Harness {
             assembled.close().await;
             return Err(self.refuse_restore(session, field).await);
         }
+        assembled.bind_skills(person.as_deref());
         let providers: Vec<Arc<dyn Provider>> = assembled
             .providers
             .iter()

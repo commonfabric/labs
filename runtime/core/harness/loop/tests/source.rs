@@ -184,6 +184,7 @@ fn t_agent_1_the_source_holds_no_tool_name() {
         "default_label",
         "owes",
         "credential",
+        "skill_owner",
         "model",
         "tools",
         "network",

@@ -358,6 +358,8 @@ pub struct Invoked {
 /// shares, as a tool endpoint outside the harness would hold it.
 #[derive(Default)]
 pub struct Kit {
+    pub issuer: Mutex<Option<String>>,
+    pub bound: Mutex<Vec<String>>,
     pub sinks: Mutex<HashMap<String, harness_records::Sink>>,
     pub tools: Mutex<Vec<KitTool>>,
     pub invoked: Mutex<Vec<Invoked>>,
@@ -420,9 +422,17 @@ impl Kit {
     }
 }
 
-struct KitInstance(Arc<Kit>);
+struct KitInstance(Arc<Kit>, Option<String>);
 
 impl Provider for KitInstance {
+    fn delegation_issuer(&self) -> Option<&str> {
+        self.1.as_deref()
+    }
+
+    fn bind_person(&self, issuer: &str) {
+        self.0.bound.lock().unwrap().push(issuer.to_owned());
+    }
+
     fn open<'a>(
         &'a self,
         opening: Opening<'a>,
@@ -668,7 +678,8 @@ impl Providers for Config {
             detail: None,
         })?;
         kit.instances.fetch_add(1, Ordering::SeqCst);
-        Ok(Arc::new(KitInstance(kit.clone())))
+        let issuer = kit.issuer.lock().unwrap().clone();
+        Ok(Arc::new(KitInstance(kit.clone(), issuer)))
     }
 }
 
