@@ -5,9 +5,6 @@ runtime decides what. The plans in this folder bring the code and the
 specifications in line with it. They come from reading the code. Nothing in them
 has been measured or run unless a plan says so.
 
-Change 7.6 has landed. The deployment signs the declarations of its default
-roots for Home and Profile.
-
 | Plan | What a person notices |
 | --- | --- |
 | [1. Reasons](01-reasons.md) | "You were signed out" in place of "not allowed by the space's policy". One value that cannot be shown leaves the rest of the page |
@@ -134,7 +131,6 @@ only a part of the change needs it.
 | 5.2 | Compare the two implementations | [labs#10959](https://github.com/commonfabric/labs/pull/10959) |  |  |
 | 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
-| 7.7 | A name beside a text comes from the label | 7.1 |  |  |
 
 One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2. `state.rs`: 4.7, then 1.3.
@@ -167,8 +163,7 @@ One after the other, because they edit the same file: `event.rs`: 5.4a,
 | 2.5 | A write keeps the label of its value | 2.3a, 2.5b, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 4.2, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | 5.4a, branch `claude/child-session-state-66b773` |  | A tab open before reloads |
-| 5.5 | Collaborative text in the directory | 5.2 |  |  |
-| 5.6 | Cost of the directory's path | 5.4a, 5.5 |  |  |
+| 5.6 | Cost of the directory's path | 5.4a |  |  |
 | 9.2 | Several calls, calls with writes | 5.4a; signed acts: 10.2 |  | Deliver waiting rows before 9.3b |
 | 10.3 | Handlers call the space | 10.2, 5.4a; 9.2 for another space | B |  |
 | 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |

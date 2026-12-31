@@ -5,6 +5,7 @@
 
 import {
   anchorsOf,
+  type AuthoredForCurrentUser,
   type Default,
   type FieldAnchors,
   handler,
@@ -43,6 +44,9 @@ interface Comment {
   /** Posted text with surrounding whitespace removed. */
   body: string;
 
+  /** The label of this mark names the writer where a post carries authorship. */
+  posted?: AuthoredForCurrentUser<boolean>;
+
   /** Whether the discussion still needs attention. */
   status: "open" | "resolved";
 
@@ -63,6 +67,9 @@ interface Reply {
 
   /** Posted text with surrounding whitespace removed. */
   body: string;
+
+  /** The label of this mark names the writer where a post carries authorship. */
+  posted?: AuthoredForCurrentUser<boolean>;
 
   /** Handler clock at posting time. */
   createdAt: number;
@@ -296,6 +303,7 @@ const addComment = handler<
     authorName: state.displayName.trim() || "Guest",
     quote: state.selectionFrom < state.selectionTo ? "" : quote.trim(),
     body: text,
+    posted: true,
     status: "open",
     createdAt: time,
   });
@@ -329,6 +337,7 @@ const replyToComment = handler<
     author: issuer,
     authorName: state.displayName.trim() || "Guest",
     body: text,
+    posted: true,
     createdAt: time,
   });
   if (state.replyTarget === id) {
@@ -508,7 +517,20 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                 <article style="padding:14px;border-radius:12px;background-color:white;box-shadow:0 2px 6px #dde8e6">
                   <div style="display:flex;flex-direction:column;gap:8px">
                     <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap">
-                      <strong>{comment.authorName}</strong>
+                      <span>
+                        <cf-author
+                          role="note"
+                          aria-label="Comment posted by"
+                          $value={comment.posted ?? false}
+                        />{" "}
+                        <small
+                          role="note"
+                          aria-label="Nickname"
+                          style="display:inline-block"
+                        >
+                          Nickname: {comment.authorName}
+                        </small>
+                      </span>
                       <span
                         data-pending-output={`thread ${comment.id}`}
                         aria-live="polite"
@@ -535,7 +557,18 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                       state.replies.filter((row) => row.comment.id === focused)
                         .map((row) => (
                           <div style="margin-left:10px;border-left:2px solid #e1ebec;padding-left:12px">
-                            <strong>{row.authorName}</strong>
+                            <cf-author
+                              role="note"
+                              aria-label="Reply posted by"
+                              $value={row.posted ?? false}
+                            />{" "}
+                            <small
+                              role="note"
+                              aria-label="Nickname"
+                              style="display:inline-block"
+                            >
+                              Nickname: {row.authorName}
+                            </small>
                             <div style="white-space:pre-wrap">{row.body}</div>
                           </div>
                         ))}

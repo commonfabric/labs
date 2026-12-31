@@ -236,12 +236,26 @@ describe("ci capabilities", () => {
     /** How WebKit itself is installed. */
     const download = [...bound, "npx", "-y", pinned, "install", "webkit"];
 
-    /** Opens the capability where the first `failures` runs of `failing` fail. */
-    const openWith = (failing: string, failures: number) => {
+    /** How the size of what `apt-get` fetched so far is asked for. */
+    const size = ["du", "--summarize", "--bytes", "/var/cache/apt/archives"];
+
+    /**
+     * Opens the capability where the first `failures` runs of `failing` fail.
+     * `sizes` are the answers about what `apt-get` fetched, before the first
+     * try and after each that fails. The last one stays.
+     */
+    const openWith = (failing: string, failures: number, sizes = [4096]) => {
       const { context, ran, where, showing } = machine(false);
+      let asked = 0;
       const opened = webkit.open({
         ...context,
         exec: async (command, args, options) => {
+          if (args[0] === "du") {
+            expect([command, ...args]).toEqual(["sudo", ...size]);
+            return `${sizes[Math.min(asked++, sizes.length - 1)]}\t${
+              size[3]
+            }\n`;
+          }
           await context.exec(command, args, options);
           if (command === failing && failures-- > 0) throw new Error("stalled");
           return "";
@@ -268,12 +282,30 @@ describe("ci capabilities", () => {
       expect(second.ran).toEqual([libraries, download, download, download]);
     });
 
+    it("goes on for as long as each try leaves more packages for the next", async () => {
+      const slow = openWith("sudo", 5, [1, 2, 3, 4, 5, 6]);
+      await slow.opened;
+      expect(slow.ran).toEqual([...Array(6).fill(libraries), download]);
+    });
+
+    it("counts only the tries in a row that fetch nothing", async () => {
+      const { opened, ran } = openWith("sudo", 99, [1, 1, 1, 2, 2, 2, 2]);
+      await expect(opened).rejects.toThrow("could not install the libraries");
+      expect(ran).toEqual(Array(6).fill(libraries));
+    });
+
+    it("throws where the size of what was fetched cannot be read", async () => {
+      const { opened, ran } = openWith("none", 0, [NaN]);
+      await expect(opened).rejects.toThrow("`du` printed no size");
+      expect(ran).toEqual([]);
+    });
+
     it("throws where a command fails three times, and says what it could not install", async () => {
       const first = openWith("sudo", 3);
       await expect(first.opened).rejects.toThrow(
         "could not install the libraries of WebKit: each of 3 tries failed " +
-          "or took more than 240s, and what they said is in the log above: " +
-          "stalled",
+          "or took more than 240s and fetched nothing that the next one could " +
+          "use, and what they said is in the log above: stalled",
       );
       expect(first.ran).toEqual([libraries, libraries, libraries]);
       const second = openWith("timeout", 3);
