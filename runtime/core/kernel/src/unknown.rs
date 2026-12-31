@@ -93,7 +93,8 @@ mod tests {
                 "name": "name", "body": vec![7; body],
             }))
         };
-        assert_eq!(read(508).ok(), atom(508));
+        let kept = read(508).unwrap();
+        assert_eq!((kept.name(), kept.body()), ("name", &[7; 508][..]));
         assert!(read(509).unwrap_err().to_string().contains("512 bytes"));
     }
 
@@ -104,10 +105,15 @@ mod tests {
         };
         let label = Label {
             confidentiality: vec![vec![Atom::User("ada".into()), atom("a")]],
-            integrity: vec![IntegrityAtom::PolicyCertified {
-                policy_id: "p".into(),
-                enforcer: Some(atom("b")),
-            }],
+            integrity: vec![
+                IntegrityAtom::PolicyCertified {
+                    policy_id: "p".into(),
+                    enforcer: Some(atom("b")),
+                },
+                IntegrityAtom::RuntimeImage {
+                    image_hash: "i".into(),
+                },
+            ],
         };
         assert_eq!(label.unknown_bytes(), 2 * 3);
     }
