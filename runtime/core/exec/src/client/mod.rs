@@ -477,12 +477,16 @@ struct Pending {
     handler: Option<HandlerId>,
     confirmed_mixed: Option<HandlerId>,
     remote_reset: Option<(crate::RowKey, FieldId)>,
+    /// Whether the server draws the event's instance. It then keeps the session
+    /// fields of the instance on this connection.
+    projected: bool,
     /// The handler of the event's own instance that the event runs, also if this
     /// browser cannot run it.
     runs: Option<HandlerId>,
     /// The session fields that the handler can write.
     session_writes: PlanKeys<FieldUse>,
     /// Whether the handler can change anything in the tab, also only its lists.
+    /// Always true for a part that the server draws, whose inputs are not here.
     changes_tab: bool,
     /// Whether this browser knows what the handler does to the tab. It ran the
     /// handler to its end without needing a value only the server knows.
@@ -1520,7 +1524,7 @@ impl BrowserCore {
                         overlay.doubt(&entry);
                     }
                     let changes_tab = entry.changes_tab || !entry.session_writes.is_empty();
-                    if !entry.known && changes_tab {
+                    if !entry.known && changes_tab && !entry.projected {
                         if answers.contains(&entry.id) {
                             // Replaying on the new baseline can count this press
                             // twice. Keep the tab as it was before it (CLIENT-144).
@@ -2609,7 +2613,8 @@ impl BrowserCore {
             let stated =
                 tab_lists::payload(verified.executable(), lists.clone(), &mut self.labels)?;
             if !preview {
-                let own = handler.or(remote.filter(|_| !projected));
+                let runs = handler.or(remote);
+                let own = runs.filter(|_| !projected);
                 self.pending.push(Pending {
                     footprint,
                     id: event_id.clone(),
@@ -2625,12 +2630,13 @@ impl BrowserCore {
                     remote_reset: remote
                         .filter(|_| !projected)
                         .and_then(|id| session_reset(&verified, id, &world, &fields, &self.labels)),
-                    runs: own,
+                    projected,
+                    runs,
                     session_writes: own
                         .map(|id| session_writes(&verified, &verified.handlers[&id]))
                         .unwrap_or_default(),
-                    changes_tab: own.is_some_and(|id| {
-                        writes_session(&verified, &verified.handlers[&id], &world)
+                    changes_tab: runs.is_some_and(|id| {
+                        projected || writes_session(&verified, &verified.handlers[&id], &world)
                     }),
                     known,
                     calls,

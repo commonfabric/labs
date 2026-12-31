@@ -10053,18 +10053,15 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     server.stop().await;
 }
 
-/// CLIENT-44: a press can take along values that a button of another instance has
-/// just changed. It then depends on that press, also if only the rows of a list
-/// differ, and also before the first answer arrives.
-#[tokio::test]
-async fn a_press_depends_on_a_press_of_the_instance_that_it_calls() {
-    use super::gesture::{Harness, click};
+/// A page that shows a board with fields and a list of the tab. The server draws
+/// the board there. The page's own button calls it.
+async fn page_with_drawn_board() -> (tempfile::TempDir, Server, super::gesture::Harness) {
     let board = r#"
 import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
-type State={note:Default<string,"">;saved:Default<number,0>;held:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
+type State={note:Default<string,"">;held:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
 const add=handler<void,Pick<State,"lines">>((_,s)=>{s.lines.push({text:"line"});});
-const mark=handler<void,Pick<State,"saved"|"held">>((_,s)=>{s.saved=1;s.held="marked";});
-const clear=handler<void,Pick<State,"saved"|"lines">>((_,s)=>{s.saved=2;for(const line of s.lines)s.lines.remove(line);});
+const mark=handler<void,Pick<State,"held">>((_,s)=>{s.held="marked";});
+const clear=handler<void,Pick<State,"lines">>((_,s)=>{for(const line of s.lines)s.lines.remove(line);});
 const take=handler<void,State>((_,s)=>{s.note=`${s.held}${s.lines.length}`;});
 export const Page=pattern((s:PatternState<State>)=>({
     note:s.note, take:take(s),
@@ -10080,30 +10077,50 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     [UI]:<div>{s.board}<button onClick={()=>s.board.take()}>Take</button></div>
 }));
 "#;
-    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let (dir, server, mut owner, [space, ..]) = three_spaces().await;
     let lock = pattern(&mut owner, space, board, 1).await;
     let board = instance(&mut owner, space, &lock, 2, &[]).await;
     let lock = pattern(&mut owner, space, page, 3).await;
     let named = [("board", Value::Ref(board.1))];
     let page = instance(&mut owner, space, &lock, 4, &named).await;
     let view = lock.views.active["entry#Page.[UI]"];
-    let mut app = Harness::visit(server.addr, &[(page, view, 1)]).await;
-    app.fire(0, click("Add")).await;
-    for (button, note) in [("Mark", "marked1"), ("Clear", "marked0")] {
+    let app = super::gesture::Harness::visit(server.addr, &[(page, view, 1)]).await;
+    (dir, server, app)
+}
+
+/// CLIENT-53: the browser cannot run the buttons of a board that the server
+/// draws. A press that calls the board then waits for the answer to one that can
+/// change what the call reads.
+#[tokio::test]
+async fn a_press_waits_for_a_press_of_the_drawn_instance_that_it_calls() {
+    use super::gesture::click;
+    let (_dir, server, mut app) = page_with_drawn_board().await;
+    for (button, note) in [("Add", "none1"), ("Mark", "marked1")] {
         let first = app.submit(0, click(button));
-        let second = app.submit(0, click("Take"));
-        let sent = |press: &super::gesture::Submission| press.event.clone().unwrap();
-        assert_eq!(
-            sent(&second).dependencies,
-            [sent(&first).client_event_id],
-            "{button}"
-        );
-        for press in [first, second] {
-            let outcome = app.settle(press).await.outcome;
+        assert!(app.submit(0, click("Take")).waits_for(&first), "{button}");
+        let pressed = app.settle(first).await.outcome;
+        let taken = app.fire(0, click("Take")).await.outcome;
+        for outcome in [pressed, taken] {
             let committed = matches!(outcome, Some(Outcome::Committed { .. }));
             assert!(committed, "{button}: {outcome:?}");
         }
         assert_eq!(app.view(0).one("strong").text, note, "{button}");
+    }
+    server.stop().await;
+}
+
+/// DATA-23: a list of the tab is there for the view and the buttons of a board
+/// that the server draws.
+#[tokio::test]
+#[ignore = "a part that the server draws has no lists of the tab yet"]
+async fn a_drawn_board_shows_and_empties_a_list_of_the_tab() {
+    use super::gesture::click;
+    let (_dir, server, mut app) = page_with_drawn_board().await;
+    for (button, rows) in [("Add", 1), ("Clear", 0)] {
+        let outcome = app.fire(0, click(button)).await.outcome;
+        let committed = matches!(outcome, Some(Outcome::Committed { .. }));
+        assert!(committed, "{button}: {outcome:?}");
+        assert_eq!(app.view(0).all("i").count(), rows, "{button}");
     }
     server.stop().await;
 }

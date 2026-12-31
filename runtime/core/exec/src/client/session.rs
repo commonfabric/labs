@@ -631,6 +631,10 @@ impl BrowserCore {
                 instances.insert(&shown.instance, shown.plan);
             }
         }
+        // A part that the server draws can show an instance that is neither.
+        for event in earlier() {
+            instances.entry(&event.instance).or_insert(event.plan);
+        }
         let mut awaited = PlanSet::new();
         for (instance, plan) in instances {
             let hash = &plan;

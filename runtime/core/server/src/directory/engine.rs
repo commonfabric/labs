@@ -1355,21 +1355,9 @@ pub(super) fn invocation(
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(installed.hash, &installed.plan, handler)
         || installed.plan.interface.opened_handlers.contains(&handler)
-        || depends_elsewhere(live, peer, event)
         || live.calls_elsewhere(peer, event, instance, &installed)
         || live.writes_elsewhere(peer, event, instance, &installed))
     .then_some(Invocation::Action)
-}
-
-/// Whether the event builds on an earlier press of another instance, because it
-/// brings values that this press changed. The queue finds an earlier event only
-/// in the instance of the later one.
-fn depends_elsewhere(live: &Live, peer: &Peer, event: &crate::protocol::EventMessage) -> bool {
-    let ids = peer.ids.lock().unwrap();
-    event.dependencies.iter().any(|id| {
-        ids.predecessor(live.core.space_id(), id)
-            .is_some_and(|earlier| earlier.instance.as_slice() != event.instance)
-    })
 }
 
 /// Notes the session rows of the members that a frame changed for `session`.
@@ -2754,13 +2742,16 @@ impl Engine {
                             // A frame that also ends subscriptions decodes
                             // only as a batch.
                             Err(_) => {
-                                if let Ok((frame, _)) =
+                                if let Ok((frame, ended)) =
                                     crate::protocol::FrameMessage::decode_batch(&bytes)
                                 {
                                     peer.log_refusals(&self.id, &frame);
                                     let mut ids = peer.ids.lock().unwrap();
                                     let frame = ServerMessage::Frame(frame);
                                     ids.batch(self.id, &frame, &[]);
+                                    for end in ended {
+                                        ids.end(self.id, end.sub_id);
+                                    }
                                     let id = client.session.acting.id;
                                     note_members(
                                         &self.id,
