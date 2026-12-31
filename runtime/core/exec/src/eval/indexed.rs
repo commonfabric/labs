@@ -6,6 +6,8 @@ mod first;
 pub mod groups;
 
 use crate::Refusal;
+#[cfg(not(target_arch = "wasm32"))]
+use commonfabric_core_store::binding::RowScope;
 use commonfabric_core_store::{
     image::{Cursor, RelationImage, Row},
     schema::{Index, RelationKey, Value},
@@ -96,11 +98,13 @@ impl WindowRead<'_> {
                         limit,
                     },
                     self.now,
-                    mount.owner.as_ref(),
+                    mount.scope,
                 )
                 .ok()?
                 .into_iter()
-                .map(|(id, part)| (part == 0).then_some(id))
+                .map(|(id, part)| {
+                    (part == mount.scope.map_or(0, |scope| scope.partition)).then_some(id)
+                })
                 .collect(),
         }
     }
@@ -718,7 +722,7 @@ impl SortedWindow {
         &self,
         snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
         key: RelationKey,
-        owner: &[u8; 32],
+        scope: RowScope,
         time: i64,
         prefix: &[Option<Value>],
         allows: impl Fn(u32) -> bool,
@@ -729,7 +733,7 @@ impl SortedWindow {
         if key.relation != self.relation || prefix.len() != self.tests.len() {
             return Ok(None);
         }
-        let classes = snapshot.projection_classes(key, self.index, time, owner)?;
+        let classes = snapshot.projection_classes(key, self.index, time, scope)?;
         if classes.iter().any(|&class| !allows(class)) {
             return Ok(None);
         }
@@ -738,7 +742,7 @@ impl SortedWindow {
                 relation: key,
                 ordered: self.index,
                 grouped: first.grouped,
-                owner,
+                scope,
                 time,
             };
             // Subtraction ties NaN with every rank even without an outer sort.
@@ -763,7 +767,7 @@ impl SortedWindow {
                     reverse: false,
                     limit,
                 },
-                Some((owner, time)),
+                Some((scope, time)),
             )
         };
         // The comparator observes the order labels even for a one-row slice.
@@ -807,7 +811,7 @@ impl SortedWindow {
                             limit: 1,
                         },
                         after,
-                        Some((owner, time)),
+                        Some((scope, time)),
                     )
                     .map(|mut rows| rows.pop())
             };
@@ -871,8 +875,8 @@ impl SortedWindow {
             }
             for row in batch {
                 if row.visibility.get(&self.index) != Some(&class)
-                    || row.owner != *owner
-                    || row.partition != 0
+                    || row.owner != scope.owner
+                    || row.partition != scope.partition
                     || row.expiry.is_some_and(|t| t.0 < time)
                     || !allows(row.labels.existence)
                     || !allows(row.labels.derived)
@@ -924,7 +928,7 @@ pub fn sorted_window_for(
     }
     let relation = read.relation;
     let definition = plan.relations.get(&relation)?;
-    if definition.scope != Scope::PerSpace
+    if !matches!(definition.scope, Scope::PerSpace | Scope::PerUser)
         || query.row_set_mode != RowSetMode::Strict
         || !plain_columns(plan, definition)
     {
@@ -1037,7 +1041,7 @@ pub fn sorted_window_for(
 pub struct InstanceIndex<'a> {
     snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
     relation: RelationKey,
-    owner: [u8; 32],
+    scope: RowScope,
     prefix: std::cell::OnceCell<PublicPrefix>,
 }
 
@@ -1046,12 +1050,12 @@ impl<'a> InstanceIndex<'a> {
     pub fn new(
         snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
         relation: RelationKey,
-        owner: [u8; 32],
+        scope: RowScope,
     ) -> Self {
         Self {
             snapshot,
             relation,
-            owner,
+            scope,
             prefix: Default::default(),
         }
     }
@@ -1074,33 +1078,45 @@ pub(super) struct PublicPrefix {
 pub(crate) struct Mount<'a> {
     pub(super) query: QueryId,
     pub(super) access: Access<'a>,
-    owner: Option<[u8; 32]>,
+    scope: Option<RowScope>,
     // A page cannot fall back to an in-memory scan. Charge for the full
     // source even when only its selected candidates are resident.
     pub(super) page_bound: Option<usize>,
     pub(super) prefix: Option<&'a std::cell::OnceCell<PublicPrefix>>,
-    pub(super) target: Option<(commonfabric_core_verify::ReferenceLookup, [u8; 32])>,
+    pub(super) target: Option<(commonfabric_core_verify::ReferenceLookup, RowScope)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Mount<'_> {
+    // A loaded image and an unscoped index can contain many principals.
+    pub(super) fn supports(&self, scope: Scope) -> bool {
+        match scope {
+            Scope::PerSpace => self.scope.is_none_or(|s| s.partition == 0),
+            Scope::PerUser => {
+                matches!(self.access.source, Source::Sqlite(..))
+                    && self.scope.is_some_and(|s| s.partition != 0)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn target(self) -> Option<(commonfabric_core_verify::ReferenceLookup, Self)> {
-        let (lookup, owner) = self.target?;
+        let (lookup, scope) = self.target?;
         let Source::Sqlite(snapshot, mut key) = self.access.source else {
             return None;
         };
         key.relation = lookup.target;
         let mut target = self;
         target.access.source = Source::Sqlite(snapshot, key);
-        target.owner = Some(owner);
+        target.scope = Some(scope);
         target.target = None;
         Some((lookup, target))
     }
 
     pub(super) fn classes(&self, index: Index, now: i64) -> Option<Vec<u32>> {
-        match (self.access.source, self.owner) {
-            (Source::Sqlite(snapshot, relation), Some(owner)) => snapshot
-                .projection_classes(relation, index, now, &owner)
+        match (self.access.source, self.scope) {
+            (Source::Sqlite(snapshot, relation), Some(scope)) => snapshot
+                .projection_classes(relation, index, now, scope)
                 .ok(),
             (source, None) => source.classes(index, now).ok(),
             _ => None,
@@ -1118,7 +1134,7 @@ impl Evaluator<'_> {
         bound: usize,
     ) -> Option<Evaluator<'a>> {
         let mut mounted = self.mounted?;
-        mounted.owner?;
+        mounted.scope?;
         mounted.page_bound = Some(bound);
         Some(Evaluator {
             world,
@@ -1127,8 +1143,8 @@ impl Evaluator<'_> {
         })
     }
 
-    /// The host must supply the same owner and snapshot used to project
-    /// this per-space collection. Only the verified prefix can use the index.
+    /// The host must supply the same scope and snapshot used to project
+    /// this collection. Only the verified prefix can use the index.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_instance_prefix<'a>(
         &'a self,
@@ -1145,7 +1161,7 @@ impl Evaluator<'_> {
                     classes,
                 },
                 prefix: Some(&index.prefix),
-                owner: Some(index.owner),
+                scope: Some(index.scope),
                 page_bound: None,
                 target: None,
             }),
@@ -1157,16 +1173,16 @@ impl Evaluator<'_> {
     /// Mounts both sides of a reference filter from the same snapshot when
     /// possible. Otherwise the query reads that same scoped world.
     /// The class table must cover every label on the hydrated rows.
-    /// Supply an owner only for complete per-space collections whose decoded
-    /// references all resolve to live rows. Borrowed collections may have
-    /// different owners.
+    /// Supply a scope only for complete per-space or per-user collections
+    /// whose decoded references all resolve to live rows. A borrowed
+    /// collection uses its supplier's scope.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_instance_lookup<'a>(
         &'a self,
         query: QueryId,
         snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
         classes: &'a BTreeMap<u32, TimedLabel>,
-        owner: impl Fn(RelationId) -> Option<[u8; 32]>,
+        scope: impl Fn(RelationId) -> Option<RowScope>,
     ) -> Evaluator<'a> {
         let plan = self.plan();
         let mounted = commonfabric_core_verify::reference_lookup(plan, query).and_then(|lookup| {
@@ -1181,9 +1197,9 @@ impl Evaluator<'_> {
                     classes,
                 },
                 prefix: None,
-                owner: Some(owner(lookup.relation)?),
+                scope: Some(scope(lookup.relation)?),
                 page_bound: None,
-                target: Some((lookup, owner(lookup.target)?)),
+                target: Some((lookup, scope(lookup.target)?)),
             })
         });
         Evaluator {
@@ -1224,7 +1240,7 @@ impl Evaluator<'_> {
                 mounted: Some(Mount {
                     query: id,
                     access,
-                    owner: None,
+                    scope: None,
                     prefix: None,
                     page_bound: None,
                     target: None,
