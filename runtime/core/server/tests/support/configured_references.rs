@@ -2,7 +2,9 @@
 //! over, and that an instance stores (DATA-72).
 
 use super::{
-    instance_bindings::{fork_now, instance, open_view, pattern, save_next, upgrade, upgrade_on},
+    instance_bindings::{
+        fork_now, instance, open_view, pattern, root_instance, save_next, upgrade, upgrade_on,
+    },
     part_lookups::{Tab, call, send, send_on, times},
     *,
 };
@@ -10,6 +12,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{identity::Id, plan::RelationId};
 use commonfabric_core_protocol::{administration::LockEdit, argument::Argument};
 use commonfabric_core_store::{binding::Store, schema::RelationKey};
+use std::collections::{BTreeMap, BTreeSet};
 
 const TYPES: &str = r#"
 import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
@@ -129,7 +132,33 @@ impl Room {
         let installer = pattern(&mut owner, space, &source(INSTALLER), 2).await;
         let lock = pattern(&mut owner, space, &source(CHAT), 3).await;
         let app = instance(&mut owner, space, &lock, 4, &[]).await;
-        let mut teams = [app; 2];
+        Self::furnished(dir, server, owner, space, (app, lock), installer, team).await
+    }
+
+    /// A room whose chat is the root of the space, with this source. A second
+    /// person can write there.
+    async fn with_root(chat: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let modules = [("main.tsx", chat)];
+        let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
+        let app = root_instance(&mut owner, space, &lock, 4).await;
+        let source = |text: &str| format!("{TYPES}{text}");
+        let team = pattern(&mut owner, space, &source(TEAM), 2).await;
+        let installer = pattern(&mut owner, space, &source(INSTALLER), 3).await;
+        Self::furnished(dir, server, owner, space, (app, lock), installer, team).await
+    }
+
+    async fn furnished(
+        dir: tempfile::TempDir,
+        server: Server,
+        mut owner: Socket,
+        space: Space,
+        chat: (Space, PlanLock),
+        installer: PlanLock,
+        team: PlanLock,
+    ) -> Self {
+        let mut teams = [space; 2];
         for (n, name) in ["Reds", "Blues"].into_iter().enumerate() {
             let name = Value::text(&name.into());
             teams[n] = instance(&mut owner, space, &team, 5 + n as u8, &[("name", name)]).await;
@@ -139,7 +168,7 @@ impl Room {
             server,
             owner,
             space,
-            chat: (app, lock),
+            chat,
             installer,
             team,
             teams,
@@ -222,6 +251,14 @@ impl Room {
             ("to", Argument::Text(to.into())),
         ];
         call(&mut self.owner, app, "rename", n, arguments).await;
+    }
+
+    /// Presses a button of an open page of the chat. Returns whether that ran.
+    async fn press(&mut self, tab: &mut Tab, button: &str) -> bool {
+        let n = self.next();
+        let (app, lock) = &self.chat;
+        let outcome = tab.press(&mut self.owner, *app, lock, button, n).await;
+        matches!(outcome, Outcome::Committed { .. })
     }
 
     async fn remove(&mut self, app: Space) {
@@ -1552,5 +1589,225 @@ async fn an_older_chat_keeps_an_offer_and_a_later_field_that_it_does_not_write()
         assert_eq!(written.fields[field], other.fields[field], "{name}");
         let labels = [written, other].map(|row| row.field_labels.get(field));
         assert_eq!(labels[0], labels[1], "{name}");
+    }
+}
+
+/// Keeps patterns in a list and beside a number, and compares and copies them.
+const SHELF: &str = r#"
+interface Entry {name:string;kind:Kind;used:Default<number,0>}
+type State = {count:Default<number,0>;chosen?:Kind;other?:Kind;body:Default<Text,"">;entries:Default<Entry[],[]>};
+const install = handler<Offered,State>(({name,kind},s)=>{ s.entries.push({name,kind}); s.chosen = kind; });
+const rename = handler<Names,State>(({from,to},s)=>{
+    const entry = s.entries.find(e=>e.name===from);
+    if (entry!==undefined) entry.name = to;
+});
+const add = handler<void,State>((_,s)=>{ s.count = s.count+1; });
+const use = handler<void,State>((_,s)=>{
+    const entry = s.entries.find(e=>e.name==="one");
+    if (entry!==undefined) entry.used = entry.used+1;
+});
+const drop = handler<void,State>((_,s)=>{
+    const entry = s.entries.find(e=>e.name==="two");
+    if (entry!==undefined) s.entries.remove(entry);
+});
+const copy = handler<void,State>((_,s)=>{ s.other = s.chosen; });
+const match = handler<void,State>((_,s)=>{ if (s.entries.some(e=>e.kind===s.chosen)) s.count = 100; });
+const look = handler<void,State>((_,s)=>{ if (s.chosen!==undefined) s.count = 100; });
+const same = handler<void,State>((_,s)=>{ if (s.entries.some(e=>e.kind===e.kind)) s.count = 100; });
+const clear = handler<void,State>((_,s)=>{ s.chosen = undefined; });
+export const Page = pattern((s:PatternState<State>)=>({
+    install:install(s), rename:rename(s), names:s.entries.map(e=>({name:e.name})),
+    [UI]:<main>EDITOR<p>{`${s.count} added`}</p><i>{s.chosen===undefined ? "none" : "a pattern"}</i>
+        <ul>{s.entries.map(e=><li>{`${e.name}: ${e.used}`}DRAWN</li>)}</ul>
+        <button onClick={add(s)}>add</button><button onClick={use(s)}>use</button>
+        <button onClick={drop(s)}>drop</button><button onClick={copy(s)}>copy</button>
+        <button onClick={match(s)}>match</button><button onClick={clear(s)}>clear</button>
+        <button onClick={look(s)}>look</button><button onClick={same(s)}>same</button></main>
+}));
+"#;
+
+/// Opens the shelf as the root of its space, with this in its page.
+async fn shelf(types: &str, source: &str, editor: &str, drawn: &str) -> Room {
+    let types = changed(
+        types,
+        &[("type Default,", "type Default,type Text,isUnavailable,")],
+    );
+    let shelf = changed(source, &[("EDITOR", editor), ("DRAWN", drawn)]);
+    Room::with_root(&format!("{types}{shelf}export default Page;")).await
+}
+
+/// The pattern that each entry has, by the name of the entry, and the one that is
+/// chosen. Each is with the label that it is stored with.
+async fn kept(room: Room) -> (Room, BTreeMap<String, (Value, u32)>) {
+    let ((_, app), lock) = &room.chat;
+    let path = sharded_path(&room.dir.path().join("directory/data"), room.space.0);
+    let (app, lock) = (Id::from_bytes(*app), lock.clone());
+    room.server.stop().await;
+    let store = Store::open(path.join("space.sqlite")).unwrap();
+    let lineage = store.read(|s| s.instance(app)).unwrap().unwrap().lineage;
+    let mut found = BTreeMap::new();
+    for (relation, name, pattern) in [
+        ("Page/PerSpace", None, "chosen"),
+        ("Page.entries", Some("name"), "kind"),
+    ] {
+        let relation = RelationId(lock.relations.active[&format!("entry#{relation}")]);
+        let fields = &lock.fields[&relation.0].active;
+        for row in store
+            .read(|s| s.scan_relation(RelationKey { lineage, relation }))
+            .unwrap()
+        {
+            let name = match name.map(|name| &row.fields[&fields[name]]) {
+                Some(Value::Text(name)) => String::from_utf8(name.clone()).unwrap(),
+                _ => pattern.into(),
+            };
+            if let Some(value) = row.fields.get(&fields[pattern]) {
+                let label = row.field_labels.get(&fields[pattern]);
+                found.insert(name, (value.clone(), *label.unwrap_or(&row.labels.derived)));
+            }
+        }
+    }
+    drop(store);
+    let server = Server::start(room.dir.path(), 99).await;
+    let owner = server.connect(1).await;
+    (
+        Room {
+            server,
+            owner,
+            ..room
+        },
+        found,
+    )
+}
+
+#[tokio::test]
+async fn a_page_keeps_a_pattern_that_it_cannot_show() {
+    for (editor, drawn) in [
+        ("", ""),
+        ("", "<e.kind/>"),
+        ("<cf-code-editor $value={s.body}/>", ""),
+        (
+            "",
+            r#"<b>{isUnavailable(e.kind) ? "unavailable" : "readable"}</b>"#,
+        ),
+        (
+            "<b>{`${s.entries.filter(e=>e.kind===s.chosen).length} chosen`}</b>",
+            "",
+        ),
+    ] {
+        let title = format!("{editor}{drawn}");
+        let mut room = shelf(TYPES, SHELF, editor, drawn).await;
+        let (app, lock) = room.chat.clone();
+        let installer = room.installer(room.teams).await;
+        let (mut open, first) = Tab::open(&room.server, &title, app, &lock).await;
+        assert_eq!(times(&first, "none"), 1, "{title}");
+        for name in ["one", "two", "three"] {
+            room.offer(installer, name, false).await;
+            open.follow(&title, vec![&format!("{name}: 0")]).await;
+        }
+        let shown = [
+            "0 added",
+            "one: 0",
+            "two: 0",
+            "three: 0",
+            "none",
+            "a pattern",
+        ];
+        assert_eq!(room.page(&shown).await, [1, 1, 1, 1, 0, 0], "{title}");
+        let unavailable = 3 * usize::from(drawn.contains("isUnavailable"));
+        let kinds = room.page(&["unavailable", "readable"]).await;
+        assert_eq!(kinds, [unavailable, 0], "{title}");
+        let answer = ["0 chosen", "1 chosen", "3 chosen"];
+        assert_eq!(room.page(&answer).await, [0; 3], "{title}");
+        assert_eq!(room.page_of(2, &shown).await, [1, 1, 1, 1, 0, 0], "{title}");
+        let (mut room, mut before) = kept(room).await;
+        assert_eq!(before.len(), 4, "{title}: {before:?}");
+
+        let (mut tab, _) = Tab::open(&room.server, &title, app, &lock).await;
+        // Only an event that needs the pattern itself is refused.
+        for (button, runs) in [
+            ("add", true),
+            ("use", true),
+            ("drop", true),
+            ("copy", false),
+            ("match", false),
+            ("look", false),
+            ("same", false),
+        ] {
+            assert_eq!(
+                room.press(&mut tab, button).await,
+                runs,
+                "{title}: {button}"
+            );
+        }
+        let shown = [
+            "1 added",
+            "one: 1",
+            "two: ",
+            "three: 0",
+            "none",
+            "a pattern",
+        ];
+        assert_eq!(room.page(&shown).await, [1, 1, 0, 1, 0, 0], "{title}");
+        let (mut room, after) = kept(room).await;
+        assert!(before.remove("two").is_some(), "{title}: {before:?}");
+        assert_eq!(after, before, "{title}");
+
+        let (mut tab, _) = Tab::open(&room.server, &title, app, &lock).await;
+        assert!(room.press(&mut tab, "clear").await, "{title}");
+        let shown = ["1 added", "one: 1", "none"];
+        assert_eq!(room.page(&shown).await, [1; 3], "{title}");
+        room.server.stop().await;
+    }
+}
+
+/// The label of such a value stays too. Someone who may not read the value gets as
+/// much of the page as they get if the page can show it.
+#[tokio::test]
+async fn a_page_keeps_the_label_of_a_pattern_that_it_cannot_show() {
+    let source = changed(
+        SHELF,
+        &[
+            (
+                "kind:Kind;used",
+                "kind:Confidential<Kind,Owner>;secret:Confidential<Default<number,0>,Owner>;used",
+            ),
+            // The secret decides which pattern is kept, so its label is stored.
+            (
+                "const add =",
+                r#"const seal = handler<void,State>((_,s)=>{
+                    const entry = s.entries.find(e=>e.name==="one");
+                    if (entry!==undefined) entry.kind = entry.secret===0 ? entry.kind : entry.kind;
+                });
+                const add ="#,
+            ),
+            ("install:install(s),", "install:install(s), seal:seal(s),"),
+            // What everyone sees cannot depend on the private pattern.
+            ("if (s.entries.some(e=>e.kind===s.chosen)) ", ""),
+            ("if (s.entries.some(e=>e.kind===e.kind)) ", ""),
+        ],
+    );
+    let types = private_types();
+    for drawn in ["<e.kind/>", ""] {
+        let mut room = shelf(&types, &source, "", drawn).await;
+        let (app, lock) = room.chat.clone();
+        let installer = room.installer(room.teams).await;
+        room.offer(installer, "one", false).await;
+        let n = room.next();
+        call(&mut room.owner, app, "seal", n, vec![]).await;
+        let (mut room, before) = kept(room).await;
+        let labels: BTreeSet<_> = before.values().map(|(_, label)| label).collect();
+        assert_eq!(labels.len(), 2, "{before:?}");
+        let (mut tab, _) = Tab::open(&room.server, "the shelf", app, &lock).await;
+        assert!(room.press(&mut tab, "use").await);
+        assert_eq!(room.page(&["one: 1"]).await, [1]);
+        let url = format!("ws://{}/ws", room.server.addr);
+        let other = socket::authenticate_url(url, 2).await;
+        match Tab::attempt(other, app, &lock).await {
+            Ok((_, page)) => assert_eq!((drawn, times(&page, "one: 1")), ("", 1)),
+            Err(reason) => assert_eq!((drawn, reason), ("<e.kind/>", Refusal::Refused)),
+        }
+        let (room, after) = kept(room).await;
+        assert_eq!(after, before);
+        room.server.stop().await;
     }
 }

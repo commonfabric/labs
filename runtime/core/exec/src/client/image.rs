@@ -999,6 +999,14 @@ pub(super) fn decode(
             },
             S::Ref(id),
         ) => Value::Reference(Reference::Handle(parse_id(&id))),
+        // Only the directory resolves a pattern reference (DATA-72). For
+        // everything else the value is unavailable, and the row is not.
+        (
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { .. },
+            },
+            S::Ref(_),
+        ) => Value::Reason(UnavailableReason::Error),
         (TypeDef::Reference { kind }, S::Ref(id)) => {
             let (RefKind::Writable { field, row_type } | RefKind::FieldRef { field, row_type }) =
                 kind

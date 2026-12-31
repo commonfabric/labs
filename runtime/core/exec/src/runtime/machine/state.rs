@@ -324,10 +324,14 @@ impl Machine<'_, '_, '_> {
         Ok(self.row(key).is_some())
     }
 
-    /// Reads the field from the current overlay.
+    /// Reads the field from the current overlay. A handler is refused where it has
+    /// a reason, since an answer such as that of a comparison would be wrong.
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let stored = self.overlay.reads.stored;
         let value = self.read_stored_field(key, field, link)?;
+        if value.failed() {
+            return Err(Failure::read_refused());
+        }
         let supplied = self
             .supplied
             .is_some_and(|inputs| inputs.contains_key(&(key.clone(), field)));

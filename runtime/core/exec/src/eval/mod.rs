@@ -631,7 +631,16 @@ impl<'a> Evaluator<'a> {
             .iter()
             .chain(definition.state.values().filter_map(|id| {
                 let (key, field) = self.world.inputs.get(id)?;
-                self.world.rows.get(key)?.fields.get(field)
+                let value = self.world.rows.get(key)?.fields.get(field)?;
+                // A handler can replace a value that it cannot read. It is
+                // refused where it reads the field.
+                let named = matches!(
+                    self.plan().types[self.plan().inputs[id].ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Writable { .. }
+                    }
+                );
+                (!named || !value.failed()).then_some(value)
             }))
         {
             require_available(input, labels)?;

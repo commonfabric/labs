@@ -441,6 +441,14 @@ impl Edits {
                     row.field_labels.insert(field.0, row.labels.existence);
                     continue;
                 }
+                // This run could not read the stored value. It keeps it with its
+                // label, because a handler cannot write a reason.
+                if matches!(*value.value, Value::Reason(_))
+                    && let Some(stored) = prior.remove(&field.0)
+                {
+                    row.fields.insert(field.0, stored);
+                    continue;
+                }
                 // Stage ordinary columns first. Each text edit consumes its
                 // predecessor's string, including a row created in this run.
                 let value = if edits.contains(&(&row_key, *field)) {
