@@ -12,6 +12,7 @@ import { maxOf } from "@commonfabric/collections/math";
 
 import {
   chrome,
+  type ConsoleMessage,
   packagedAssets,
   type Page,
   withServer,
@@ -278,11 +279,19 @@ async function fill(page: Page, name: string, text: string) {
 
 /** Opens a page and returns when its parts appeared. */
 async function open(page: Page, url: string): Promise<Load> {
+  let redrawn = false;
+  const listen = (message: ConsoleMessage) => {
+    redrawn ||= message.text().includes("was drawn again");
+  };
+  page.on("console", listen);
   await page.goto("about:blank");
   await page.goto(url);
   // The shell can show a notice before the pattern's first view has arrived.
   await page.waitForFunction(() => document.querySelector("main *"));
   await quiet(page);
+  page.off("console", listen);
+  // Both come from one build here, so their first screens must be equal.
+  if (redrawn) throw new Error("The browser core drew another first screen");
   return summarizeLoad(await observed(page));
 }
 

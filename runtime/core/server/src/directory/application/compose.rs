@@ -219,12 +219,24 @@ impl Worker {
     /// Tells the operator, once, that an instance fails for those that refer to
     /// it. They show it as unavailable, which does not say why.
     fn unreadable(&self, id: Id, plan: PlanHash, reason: impl std::fmt::Display) {
+        let what = "The instances that refer to it cannot read it";
+        self.report_once(id, plan, what, reason);
+    }
+
+    /// Tells the operator what fails in an instance, once for as long as the
+    /// space is open.
+    pub(super) fn report_once(
+        &self,
+        id: Id,
+        plan: PlanHash,
+        what: &'static str,
+        reason: impl std::fmt::Display,
+    ) {
         // Nothing is wrong with an instance whose reader has left.
-        if !binding::is_unwanted() && self.unreadable.borrow_mut().insert((id, plan)) {
+        if !binding::is_unwanted() && self.unreadable.borrow_mut().insert((id, plan, what)) {
             let [id, plan] = [id.as_bytes(), &plan.0].map(|bytes| crate::auth::hex(bytes));
             let instance = format!("Instance {id} with plan {plan}");
-            let error = format!("The instances that refer to it cannot read it: {reason}");
-            crate::auth::log_error(&instance, error);
+            crate::auth::log_error(&instance, format!("{what}: {reason}"));
         }
     }
 }

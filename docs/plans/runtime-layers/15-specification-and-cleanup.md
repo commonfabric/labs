@@ -107,11 +107,6 @@ already forbids needs neither a ruling nor a marker.
 
    REPLICA-38 stays until specs#143 says whether a device may keep rows; nothing
    is built.
-4. **Postponed: citations.** 60 of the 116 requirements of module 08 say what a
-   label means. Each names its section, and the pull request lists them. One
-   without a section goes into a table "No section yet" at the end, with the
-   pull request that will say it, or "none". No specs pull request is opened for
-   a requirement alone, and no code waits for this.
 5. This change has landed. "Today" describes the result.
 6. **The repeated check becomes a test, if the measurement says so.** First
    measure, with a local build that returns after the first loop of
