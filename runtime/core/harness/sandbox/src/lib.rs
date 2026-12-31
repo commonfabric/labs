@@ -25,7 +25,7 @@ use serde_json::Value;
 use driver::Driver;
 use mounts::Mounts;
 use runtime::Runtime;
-use tools::{Request, refused};
+use tools::Request;
 
 fn config(message: &str) -> Fault {
     Fault {
@@ -280,9 +280,9 @@ impl Provider for Sandbox {
                     if flight.stop.is_canceled() {
                         return Err(fault("Sandbox call canceled."));
                     }
-                    let Some(request) = Request::new(&tool, &input, &context, &driver.mounts)
-                    else {
-                        return Ok(None);
+                    let request = match Request::new(&tool, &input, &context, &driver.mounts) {
+                        Ok(request) => request,
+                        Err(reason) => return Ok(Err(reason)),
                     };
                     driver.run(request, context, &tool, &flight.stop).await
                 };
@@ -299,10 +299,8 @@ impl Provider for Sandbox {
             .await
             .map_err(fault)??;
             match result {
-                Some(output) => output.outcome(call).await,
-                None => Ok(refused(
-                    "The path or terminal is unavailable under this profile.",
-                )),
+                Ok(output) => output.outcome(call).await,
+                Err(reason) => Ok(reason.outcome()),
             }
         })
     }

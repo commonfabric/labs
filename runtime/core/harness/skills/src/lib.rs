@@ -4,7 +4,7 @@
 //! Two entries of the built-in `skills` provider let a model find skills on
 //! a public registry. The entry with a `registry` searches it and acquires
 //! from it, under the destination check. The entry with the same `acquired`
-//! store lists and reads what the session acquired, and sends nothing.
+//! store lists and reads what the person acquired, and sends nothing.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 pub use store::sweep;
 use store::{Record, Resource, Store};
@@ -73,8 +73,8 @@ pub fn provider(
     })
 }
 
-/// The acquired skills a session reads: its own, and in a child those of
-/// the session that started it.
+/// The sessions that can read receipts without a person, and the guest
+/// path of the public content.
 struct Acquired {
     store: Store,
     sessions: Vec<SessionId>,
@@ -82,21 +82,24 @@ struct Acquired {
 }
 
 impl Acquired {
-    /// The newest acquisition of each skill, by the registry's name for it.
-    /// A session's own acquisitions replace its parent's. The flag says that
-    /// some record cannot be read.
-    fn skills(&self) -> (BTreeMap<String, Record>, bool) {
+    /// The latest readable acquisition of each skill. A version above
+    /// the ceiling cannot displace a version the reader can see.
+    fn skills(&self, person: Option<&str>, ceiling: &Label) -> (BTreeMap<String, Record>, bool) {
+        let Ok((records, unreadable)) = self.store.catalog(&self.sessions, person) else {
+            return (BTreeMap::new(), true);
+        };
         let mut skills = BTreeMap::new();
-        let mut unreadable = false;
-        for session in self.sessions.iter().rev() {
-            let Ok((records, missing)) = self.store.records(session) else {
-                unreadable = true;
-                continue;
-            };
-            unreadable |= missing > 0;
-            skills.extend(records.into_iter().map(|r| (r.id.clone(), r)));
+        for record in records {
+            let label = record.label.as_ref().unwrap_or(&self.store.mount_label);
+            if commonfabric_core_kernel::within_ceiling(&label.0, &ceiling.0) {
+                skills.insert(record.id.clone(), record);
+            }
         }
         (skills, unreadable)
+    }
+
+    fn summary(&self, record: &Record) -> Value {
+        record.summary(self.store.guest(record, self.guest.as_deref()))
     }
 }
 
@@ -110,7 +113,7 @@ fn ingested(record: &Record, path: &str, digest: &Digest, default: &Label) -> Op
         final_url: url,
     };
     origin.value_digest = digest.clone();
-    harness_loop::ingest(&origin, Some(default))
+    harness_loop::ingest(&origin, Some(record.label.as_ref().unwrap_or(default)))
 }
 
 /// A provider with one registry per opening. The operator's approvals are
@@ -124,6 +127,7 @@ pub struct Skills {
     registry: Mutex<Option<Arc<Registry>>>,
     store: Option<Store>,
     acquired: Mutex<Option<Arc<Acquired>>>,
+    person: OnceLock<String>,
     scripts: Scripts,
 }
 
@@ -292,6 +296,7 @@ impl Skills {
             label,
             store,
             acquired: Default::default(),
+            person: OnceLock::new(),
             tools: entry.tools.clone(),
             registry: Default::default(),
             scripts: Default::default(),
@@ -301,23 +306,36 @@ impl Skills {
     /// The outcome of a call. Its label is that of the acquired text in it,
     /// if there is any.
     async fn perform(&self, registry: &Registry, call: Call<'_>) -> ToolOutcome {
-        if !self.tools.contains(call.tool) || call.canceled.is_canceled() {
+        if !self.tools.contains(call.tool) {
             return refused();
         }
+        if call.canceled.is_canceled() {
+            return ToolOutcome::of(Disposition::Failed {
+                class: Class::interrupted(),
+                correctable: false,
+            });
+        }
+        let person = self.person.get().map(String::as_str);
         let acquired = self.acquired.lock().unwrap().clone();
         if call.tool.as_str() == "list_skills" {
             let mut catalog = registry.catalog();
             let mut labels = Vec::new();
             if let Some(acquired) = &acquired {
-                let (skills, unreadable) = acquired.skills();
+                let (skills, unreadable) = acquired.skills(person, &call.context.ceiling);
                 for record in skills.values() {
-                    if record.invocation == Invocation::Explicit {
-                        continue;
+                    if record.invocation != Invocation::Explicit {
+                        catalog["skills"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(acquired.summary(record));
                     }
-                    let summary = record.summary(acquired.guest.as_deref());
-                    catalog["skills"].as_array_mut().unwrap().push(summary);
                     let digest = &record.files["SKILL.md"];
-                    labels.push(ingested(record, "SKILL.md", digest, &self.label));
+                    labels.push(ingested(
+                        record,
+                        "SKILL.md",
+                        digest,
+                        &acquired.store.mount_label,
+                    ));
                 }
                 if unreadable {
                     catalog["diagnostics"]
@@ -330,13 +348,16 @@ impl Skills {
         }
         let (Some(name), Some(path)) = (call.input["skill"].as_str(), call.input["path"].as_str())
         else {
-            return refused();
+            return ToolOutcome::of(Disposition::Failed {
+                class: Class::invalid(),
+                correctable: true,
+            });
         };
         // Only a registry's name for a skill holds a slash.
         if name.contains('/')
             && let Some(acquired) = &acquired
         {
-            let (skills, unreadable) = acquired.skills();
+            let (skills, unreadable) = acquired.skills(person, &call.context.ceiling);
             let Some(record) = skills.get(name) else {
                 if unreadable {
                     return ToolOutcome::of(Disposition::Failed {
@@ -346,21 +367,27 @@ impl Skills {
                 }
                 return missing();
             };
+            let limit = record.label.as_ref().unwrap_or(&acquired.store.mount_label);
+            // Even the disposition can reveal which version was selected.
+            let governed = |mut out: ToolOutcome| {
+                out.view = Some(ModelView::default());
+                labeled(out, vec![Some(limit.clone())])
+            };
             if call.tool.as_str() != "read_skill_resource" {
-                return refused();
+                return governed(refused());
             }
             if !record.invocation.accepts(name, &call.context.evidence) {
-                return missing();
+                return governed(missing());
             }
             return match acquired.store.resource(record, path) {
-                Resource::Missing => missing(),
-                Resource::Changed => ToolOutcome::of(Disposition::Refused {
+                Resource::Missing => governed(missing()),
+                Resource::Changed => governed(ToolOutcome::of(Disposition::Refused {
                     class: Class::new("changed").unwrap(),
-                }),
+                })),
                 Resource::Bytes(bytes) => {
                     let digest = Digest::of(&bytes);
-                    let summary = record.summary(acquired.guest.as_deref());
-                    let label = ingested(record, path, &digest, &self.label);
+                    let summary = acquired.summary(record);
+                    let label = ingested(record, path, &digest, &acquired.store.mount_label);
                     labeled(
                         resource(call.input, summary, path, &bytes, &digest, false),
                         vec![label],
@@ -432,7 +459,7 @@ impl Provider for Skills {
                         &store.content(),
                         &store.root,
                         opening.profile,
-                        &self.label,
+                        &store.mount_label,
                     )?,
                     sessions: std::iter::once(opening.session)
                         .chain(opening.parent.map(|parent| &parent.session))
@@ -446,6 +473,12 @@ impl Provider for Skills {
             *self.registry.lock().unwrap() = Some(Arc::new(registry));
             Ok(self.tools.iter().filter_map(descriptor).collect())
         })
+    }
+
+    fn bind_person(&self, issuer: &str) {
+        self.person
+            .set(issuer.to_owned())
+            .expect("The session binds its person once");
     }
 
     fn health(&self) -> BoxFuture<'_, Health> {

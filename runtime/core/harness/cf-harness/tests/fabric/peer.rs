@@ -259,6 +259,7 @@ impl Peer {
                 let entity = match parse_strict(&r.address).unwrap().entity().unwrap() {
                     Entity::SpaceInstance => ADMIN,
                     Entity::Row(id) => *id,
+                    Entity::Root => SHOP,
                     _ => panic!("Unexpected instance"),
                 };
                 ResolvedMessage {

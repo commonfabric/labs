@@ -1,6 +1,7 @@
 //! The registry's client and the store, against a server on this machine.
 
 use super::{
+    Acquired,
     acquire::Acquisition,
     provider,
     remote::{Fetched, Id, Refusal, Remote, Services, blob_id, clean},
@@ -458,6 +459,8 @@ fn record(text: &str) -> (Record, BTreeMap<String, Vec<u8>>) {
         directory: "bread".into(),
         source: url.clone(),
         acquired_ms: 1,
+        person: None,
+        label: None,
         origin: StatedOrigin {
             origin: IngestSource::UrlFetch {
                 url: url.clone(),
@@ -504,7 +507,7 @@ fn a_store_detects_changed_content_and_a_new_acquisition_replaces_it() {
 }
 
 #[test]
-fn a_store_holds_one_label_and_a_plain_name() {
+fn a_store_accepts_multiple_labels_and_a_plain_name() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
     let private: Label =
@@ -513,7 +516,7 @@ fn a_store_holds_one_label_and_a_plain_name() {
     let public = Label::default();
     let new = |name: &str, label: &Label| Store::new(&home, &home, name, label);
     assert!(new("public", &public).is_ok());
-    assert!(new("public", &private).is_err());
+    assert!(new("public", &private).is_ok());
     assert!(new("private", &private).is_ok());
     // The entry's label cannot vouch for what a registry sent.
     let vouched: Label = serde_json::from_value(
@@ -524,6 +527,61 @@ fn a_store_holds_one_label_and_a_plain_name() {
     for name in ["", "..", "a/b", "A", ".hidden"] {
         assert!(new(name, &private).is_err(), "{name:?}");
     }
+}
+
+#[test]
+fn a_private_version_cannot_displace_the_public_version_for_a_public_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let public = Label::default();
+    let private: Label =
+        serde_json::from_value(json!({"confidentiality":[[{"user":"ana"}]],"integrity":[]}))
+            .unwrap();
+    let store = Store::new(&home, &home, "bread", &public).unwrap();
+    let (mut first, files) = record(NOTE);
+    first.person = Some("ana".into());
+    first.label = Some(public.clone());
+    store
+        .publish(&"one".into(), &Digest::of(b"public"), &first, &files)
+        .unwrap();
+    let (mut next, files) = record("Private recipe");
+    next.person = first.person.clone();
+    next.label = Some(private.clone());
+    next.acquired_ms += 1;
+    store
+        .publish(&"two".into(), &Digest::of(b"private"), &next, &files)
+        .unwrap();
+    let reader = Acquired {
+        store,
+        sessions: vec!["three".into()],
+        guest: None,
+    };
+    let selected = |limit| {
+        reader
+            .skills(Some("ana"), limit)
+            .0
+            .remove(&first.id)
+            .unwrap()
+    };
+    assert_eq!(selected(&public), first);
+    assert_eq!(selected(&private), next);
+    sweep(&home, &home, |_| Ok(false)).unwrap();
+    assert!(!reader.store.intact(&first));
+    assert!(!reader.store.intact(&next));
+}
+
+#[test]
+fn a_lost_mount_label_cannot_make_an_existing_store_public() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let open = || Store::new(&home, &home, "bread", &Label::default());
+    let store = open().unwrap();
+    let (receipt, files) = record(NOTE);
+    store
+        .publish(&"one".into(), &Digest::of(b"call"), &receipt, &files)
+        .unwrap();
+    fs::remove_file(store.root.join("label.json")).unwrap();
+    assert!(open().is_err());
 }
 
 #[test]
@@ -662,7 +720,7 @@ async fn acquire_as(
 }
 
 #[tokio::test]
-async fn an_acquisition_is_made_once_within_the_stores_label_and_count() {
+async fn an_acquisition_is_made_once_and_keeps_the_conversations_limits() {
     let registry = Registry::start().await;
     registry.repository(&[("bread/SKILL.md", NOTE.as_bytes())]);
     let temp = tempfile::tempdir().unwrap();
@@ -674,16 +732,18 @@ async fn an_acquisition_is_made_once_within_the_stores_label_and_count() {
     let private: Label =
         serde_json::from_value(json!({"confidentiality":[[{"user":"ada"}]],"integrity":[]}))
             .unwrap();
-    assert_eq!(
-        acquire_as(&provider, "0", &private).await,
-        Err("store-label")
-    );
-    assert_eq!(asked(), 0);
+    acquire_as(&provider, "private", &private).await.unwrap();
+    let store = Store::new(&home, &home, "public", &public).unwrap();
+    let record = store
+        .record(&"one".into(), &Digest::of(b"private"))
+        .unwrap();
+    assert_eq!(record.label, Some(private));
+    assert!(!store.directory(&record).starts_with(store.content()));
     let first = acquire_as(&provider, "0", &public).await.unwrap();
     let after = asked();
     assert_eq!(acquire_as(&provider, "0", &public).await.unwrap(), first);
     assert_eq!(asked(), after);
-    for call in 1..PER_SESSION {
+    for call in 2..PER_SESSION {
         acquire_as(&provider, &call.to_string(), &public)
             .await
             .unwrap();
@@ -982,6 +1042,66 @@ async fn a_child_reads_its_parents_skills_and_a_damaged_record_is_reported() {
 }
 
 #[tokio::test]
+async fn a_second_conversation_for_the_person_reads_the_skill_with_its_private_origin() {
+    let registry = Registry::start().await;
+    registry.repository(&[("bread/SKILL.md", NOTE.as_bytes())]);
+    let place = Place::new();
+    let private: Label =
+        serde_json::from_value(json!({"confidentiality":[[{"user":"ana"}]],"integrity":[]}))
+            .unwrap();
+    let mut entry = registry.entry();
+    entry["default_label"] = json!(private);
+    let finder = place.open(&entry, "one", None).await;
+    finder.bind_person("ana");
+    let id = "baker/skills/bread";
+    let kept = called(&finder, "acquire_skill", json!({"id": id})).await;
+    assert_eq!(kept["disposition"]["state"], "ok");
+    let digest = kept["view"]["fields"]["digest"].as_str().unwrap();
+    assert!(
+        !place
+            .home
+            .join("acquired-skills/public/content")
+            .join(digest)
+            .exists()
+    );
+    let reader = place.open(&place.reader(), "two", None).await;
+    reader.bind_person("ana");
+    let mut read = Made::new("read_skill_resource", json!({"skill":id,"path":"SKILL.md"}));
+    read.context.session = "two".into();
+    let hidden = reader.invoke(read.call()).await.unwrap();
+    assert!(hidden.view.is_none());
+    read.context.ceiling = private.clone();
+    let text = reader.invoke(read.call()).await.unwrap();
+    assert!(
+        serde_json::to_value(text.view).unwrap()["text"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("bread")
+    );
+    let label = text.label.unwrap();
+    assert_eq!(label.0.confidentiality, private.0.confidentiality);
+    assert!(!commonfabric_core_kernel::within_ceiling(
+        &label.0,
+        &Label::default().0
+    ));
+    // A parent session ID alone cannot authorize a different or
+    // ambiguous child to see a person-tagged private skill.
+    let ambiguous = place.open(&place.reader(), "helper", Some("one")).await;
+    read.context.session = "helper".into();
+    assert!(ambiguous.invoke(read.call()).await.unwrap().view.is_none());
+    let other = place.open(&place.reader(), "three", Some("one")).await;
+    other.bind_person("ben");
+    read.context.session = "three".into();
+    let hidden = other.invoke(read.call()).await.unwrap();
+    assert!(hidden.view.is_none());
+    let invalid = called(&reader, "read_skill_resource", json!({"skill":id})).await;
+    assert_eq!(
+        invalid["disposition"],
+        json!({"state":"failed","class":"invalid","correctable":true})
+    );
+}
+
+#[tokio::test]
 async fn a_closed_or_canceled_provider_does_no_work() {
     let registry = Registry::start().await;
     let place = Place::new();
@@ -1013,7 +1133,10 @@ async fn a_closed_or_canceled_provider_does_no_work() {
         made.canceled.cancel();
         let canceled = opened.invoke(made.call()).await.unwrap();
         let canceled = serde_json::to_value(canceled).unwrap();
-        assert_ne!(canceled["disposition"]["state"], "ok");
+        assert_eq!(
+            canceled["disposition"],
+            json!({"state":"failed","class":"interrupted","correctable":false})
+        );
         opened.cancel(&"call".into()).await;
         opened.close().await;
         assert!(!opened.health().await.reachable);

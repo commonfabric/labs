@@ -9,19 +9,17 @@ use crate::{
     store::{PER_SESSION, Record, Store},
 };
 use commonfabric_core_fetch::Reach;
-use commonfabric_core_kernel::within_ceiling;
 use harness_loop::{BoxFuture, Call, Fault, Opening, Provider};
 use harness_records::{
-    CallId, Class, Content, DescribedTool, Destination, Digest, Disposition, EffectClass,
-    EnforcementMode, Health, IngestSource, Label, ModelView, ProviderEntry, ProviderSource,
-    Resource, RunsIn, Span, StatedOrigin, ToolDescriptor, ToolEffect, ToolName, ToolOutcome,
-    TrustKind,
+    CallId, Class, Content, DescribedTool, Destination, Digest, Disposition, EffectClass, Health,
+    IngestSource, Label, ModelView, ProviderEntry, ProviderSource, Resource, RunsIn, Span,
+    StatedOrigin, ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     path::Path,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -43,7 +41,6 @@ struct Settings {
 /// What opening the provider for a session settled.
 struct Opened {
     guest: Option<String>,
-    enforced: bool,
 }
 
 /// One session's access to a skill registry (TOOL-31).
@@ -51,6 +48,7 @@ pub(crate) struct Acquisition {
     remote: Remote,
     store: Store,
     label: Label,
+    person: OnceLock<String>,
     tools: Vec<ToolName>,
     opened: Mutex<Option<Opened>>,
 }
@@ -222,6 +220,7 @@ impl Acquisition {
                 reach,
             },
             label,
+            person: OnceLock::new(),
             tools: entry.tools.clone(),
             opened: Mutex::new(None),
         })
@@ -248,20 +247,8 @@ impl Acquisition {
         if let Some(record) = self.store.record(session, &key) {
             return Ok(self.acquired(session, &key, &record));
         }
-        // What the session chose to acquire can depend on everything it
-        // read, and the store shows it under the store's own label.
-        let enforced = self
-            .opened
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_none_or(|o| o.enforced);
-        if enforced && !within_ceiling(&call.context.conversation.0, &self.label.0) {
-            return Err(Refusal::new(
-                "store-label",
-                "The conversation is more confidential than the store of acquired skills.",
-            ));
-        }
+        let mut label = self.label.clone();
+        harness_loop::include_inputs(&mut label, &call.context.conversation);
         let (records, unreadable) = self.store.records(session).map_err(kept)?;
         if records.len() + unreadable >= PER_SESSION {
             return Err(Refusal::new(
@@ -283,6 +270,8 @@ impl Acquisition {
         let digest = Digest::of(&listed);
         let record = Record {
             id: id.to_string(),
+            person: self.person.get().cloned(),
+            label: Some(label),
             name: fetched.name,
             description: fetched.description,
             invocation: fetched.invocation,
@@ -320,19 +309,14 @@ impl Acquisition {
             fields["disable-model-invocation"] = json!(true);
             fields
         } else {
-            record.summary(guest.as_deref())
+            record.summary(self.store.guest(record, guest.as_deref()))
         };
         fields["files"] = json!(record.files.keys().collect::<Vec<_>>());
         let mut outcome = shown(Disposition::Ok, None, fields);
         outcome.origin = Some(record.origin.clone());
         outcome.resources = vec![Resource {
             kind: "acquired-skill".into(),
-            locator: self
-                .store
-                .content()
-                .join(record.digest.as_str())
-                .display()
-                .to_string(),
+            locator: self.store.directory(record).display().to_string(),
             retention: "Until the harness removes the last session that acquired it.".into(),
             removal: format!(
                 "Remove session {session}. Its record of this call is {}.",
@@ -365,14 +349,17 @@ impl Provider for Acquisition {
                 &self.store.content(),
                 &self.store.root,
                 opening.profile,
-                &self.label,
+                &self.store.mount_label,
             )?;
-            *self.opened.lock().unwrap() = Some(Opened {
-                guest,
-                enforced: opening.profile.enforcement != EnforcementMode::Disabled,
-            });
+            *self.opened.lock().unwrap() = Some(Opened { guest });
             Ok(self.tools.iter().filter_map(described).collect())
         })
+    }
+
+    fn bind_person(&self, issuer: &str) {
+        self.person
+            .set(issuer.to_owned())
+            .expect("The session binds its person once");
     }
 
     fn health(&self) -> BoxFuture<'_, Health> {

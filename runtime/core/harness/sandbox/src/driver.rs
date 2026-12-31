@@ -23,7 +23,7 @@ use super::{
     cfc, fault,
     mounts::Mounts,
     runtime::Runtime,
-    tools::{Output, Request},
+    tools::{Output, Refusal, Request},
 };
 
 const CONTROL: Duration = Duration::from_secs(15);
@@ -44,6 +44,28 @@ pub(super) struct Driver {
     scratch: TempDir,
     terminals: BTreeMap<String, Terminal>,
     sequence: u64,
+}
+
+/// An exec result is a snapshot. Background processes can still write
+/// after it. Pasta also puts init in a private PID namespace.
+pub(super) fn terminal_refusal(
+    mode: EnforcementMode,
+    pasta: bool,
+    count: usize,
+    exists: bool,
+) -> Option<Refusal> {
+    if pasta
+        || matches!(
+            mode,
+            EnforcementMode::EnforceExplicit | EnforcementMode::EnforceStrict
+        )
+    {
+        Some(Refusal::Terminal)
+    } else if !exists && count >= 8 {
+        Some(Refusal::Limit)
+    } else {
+        None
+    }
 }
 
 impl Driver {
@@ -294,7 +316,7 @@ impl Driver {
         call: CallContext,
         tool: &str,
         stop: &Canceled,
-    ) -> Result<Option<Output>, Fault> {
+    ) -> Result<Result<Output, Refusal>, Fault> {
         // Mounts and earlier terminal inputs are known only here. Check the
         // complete label before starting a container or modifying its state.
         if let Some(terminal) = request
@@ -305,24 +327,20 @@ impl Driver {
             harness_loop::include_inputs(&mut request.label, &terminal.inputs);
         }
         if !cfc::admits(&request.label, &call.ceiling, self.release.as_ref()) {
-            return Ok(None);
+            return Ok(Err(Refusal::Label));
         }
         self.sequence += 1;
         let (dir, id, cwd) = if let Some(name) = &request.terminal {
-            // An exec result is a snapshot. Background processes can still
-            // write after it. Pasta also puts init in a private PID namespace.
-            if self.runtime.pasta.is_some()
-                || matches!(
-                    self.mode,
-                    EnforcementMode::EnforceExplicit | EnforcementMode::EnforceStrict
-                )
-            {
-                return Ok(None);
+            let exists = self.terminals.contains_key(name);
+            if let Some(reason) = terminal_refusal(
+                self.mode,
+                self.runtime.pasta.is_some(),
+                self.terminals.len(),
+                exists,
+            ) {
+                return Ok(Err(reason));
             }
-            if !self.terminals.contains_key(name) {
-                if self.terminals.len() >= 8 {
-                    return Ok(None);
-                }
+            if !exists {
                 let terminal = self.start(stop).await?;
                 self.terminals.insert(name.clone(), terminal);
             }
@@ -377,9 +395,9 @@ impl Driver {
         // Even a diagnostic session must not publish bytes or a file
         // from a persistent guest without its public attestation.
         if request.terminal.is_some() && result.as_ref().is_ok_and(|out| out.label.is_none()) {
-            return Ok(None);
+            return Ok(Err(Refusal::Attestation));
         }
-        result.map(Some)
+        result.map(Ok)
     }
 }
 

@@ -265,7 +265,13 @@ says that the effect of each such call is unknown.
 
 ## A Fabric provider
 
-A profile reaches one instance of a deployment through the built-in `fabric`
+`fabric_instances` lists the instances visible to the person, one space at a
+time. Pass the `more` handle to continue. An unrestricted delegation uses the
+target, Home and the spaces and profiles Home lists. Each row has an `instance`
+handle and a `made_by_agent` field. The handle selects the space for
+`fabric_name`, `fabric_bind` and `fabric_remove`.
+
+A profile starts at one instance of a deployment through the built-in `fabric`
 provider. `cf dev --agent` writes such an entry for the root of the local home,
 and it goes in the profile's `providers`:
 
@@ -295,7 +301,10 @@ and it goes in the profile's `providers`:
 bounds what the session reads. To read the person's own data, or anything in a
 space that not everyone can read, its confidentiality names that person. The
 local home is such a space. The entry can also allow the target's own exports by
-name. The harness reads these settings from the profile alone.
+name. To list instances, add `fabric_instances` to `tools`. To let the agent
+manage them, also allow the operations the person wants it to use, such as
+`fabric_name`, `fabric_bind` or `fabric_remove`. The harness reads these
+settings from the profile alone.
 
 ## Who may give a command
 
@@ -684,10 +693,11 @@ A search sends its query to the registry, and an acquisition tells GitHub which
 skill it wants, so a session that has read private data can do neither. It can
 still read the skills it has.
 
-`acquired` names a store in the harness's home. Both entries and the mount carry
-the store's label, which the first use fixes. A sandbox sees the content of the
-whole store, including skills that other sessions acquired. Give profiles that
-must not share it stores with different names.
+`acquired` names a store in the harness's home. Sessions in the same work root
+that authenticate the same single delegation issuer share the catalog. The
+registry label and the limits of the conversation that selected a skill stay
+with it. Only public acquisitions appear on the public sandbox mount. Other
+skills are available through `read_skill_resource` within the session's ceiling.
 
 `acquire_skill` needs a person's direct command in the turn. It resolves the
 default branch of the skill's repository to a commit and downloads the skill's
@@ -712,8 +722,8 @@ approved scripts outside the sandbox, refuses acquired skills. A command in the
 sandbox names an interpreter, since files are kept without their executable bit:
 `sh /skills/acquired/<digest>/scripts/bake.sh`.
 
-A session keeps up to 32 acquisitions, for later turns and after a restart. A
-child whose profile has the second entry with the same store reads them too.
+A session keeps up to 32 acquisitions, for later turns and after a restart.
+Receipts without an authenticated person stay with the session and its children.
 Closing a session does not remove them. Without `retention` in
 `configuration.json` they stay. With it, a harness that runs with the same
 `work_root` removes a session's records with the session (see

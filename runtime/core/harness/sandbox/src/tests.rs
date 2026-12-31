@@ -217,10 +217,39 @@ async fn a_sandbox_never_receives_an_input_above_the_run_bound() {
         })
         .await
         .unwrap();
+    assert_eq!(result, tools::Refusal::Label.outcome());
+}
+
+#[test]
+fn sandbox_refusals_identify_the_failed_check() {
+    use harness_records::EnforcementMode::{EnforceStrict, Observe};
+    use tools::Refusal;
+    let terminal = driver::terminal_refusal(EnforceStrict, false, 0, false).unwrap();
+    let limit = driver::terminal_refusal(Observe, false, 8, false).unwrap();
+    assert!(driver::terminal_refusal(Observe, false, 8, true).is_none());
+    assert!(driver::terminal_refusal(Observe, false, 7, false).is_none());
     assert!(matches!(
-        result.disposition,
-        harness_records::Disposition::Refused { .. }
+        driver::terminal_refusal(Observe, true, 0, false),
+        Some(Refusal::Terminal)
     ));
+    for (reason, class, detail) in [
+        (Refusal::Path, "invalid", "path"),
+        (Refusal::Command, "invalid", "command"),
+        (Refusal::TerminalName, "invalid", "terminal name"),
+        (terminal, "unsupported", "named terminals"),
+        (limit, "limit", "eight"),
+        (Refusal::Label, "label", "input label"),
+        (Refusal::Attestation, "evidence", "attest"),
+    ] {
+        let value = serde_json::to_value(reason.outcome()).unwrap();
+        assert_eq!(value["disposition"]["class"], class);
+        assert!(
+            value["view"]["text"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(detail)
+        );
+    }
 }
 
 #[test]
@@ -249,4 +278,33 @@ fn a_mounted_label_must_fit_both_the_session_and_the_network_destination() {
         Some(&context.ceiling)
     ));
     assert!(cfc::admits(&request.label, &context.ceiling, None));
+}
+
+#[test]
+fn a_rejected_sandbox_request_identifies_the_input_before_any_process_starts() {
+    use tools::Refusal;
+    let (root, profile) = fixture();
+    let context: harness_records::CallContext =
+        serde_json::from_str(include_str!("../../records/examples/CallContext.read.json")).unwrap();
+    let mounts = Mounts::open(&profile, &root.path().join("work"), &[]).unwrap();
+    let request = |tool, input: serde_json::Value| Request::new(tool, &input, &context, &mounts);
+    for input in [json!({}), json!({"command":"echo\0pwd"})] {
+        assert!(matches!(request("bash", input), Err(Refusal::Command)));
+    }
+    for name in ["", ".shell", "a/b", "too-long-for-a-terminal-name-of-32"] {
+        assert!(matches!(
+            request("bash", json!({"command":"pwd","terminal":name})),
+            Err(Refusal::TerminalName)
+        ));
+    }
+    let terminal = request("bash", json!({"command":"pwd","terminal":"shell.1"})).unwrap();
+    assert_eq!(terminal.terminal.as_deref(), Some("shell.1"));
+    for path in ["/outside", "/workspace/../other"] {
+        assert!(matches!(
+            request("read_file", json!({"path":path})),
+            Err(Refusal::Path)
+        ));
+    }
+    let file = request("read_file", json!({"path":"/workspace/notes.txt"})).unwrap();
+    assert_eq!(file.args.last().unwrap(), "/workspace/notes.txt");
 }

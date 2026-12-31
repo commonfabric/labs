@@ -232,6 +232,10 @@ pub struct ParentRef {
 /// the configuration that bears authority still agrees with it (RUN-5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Snapshot {
+    /// The authenticated person whose acquired skills this session can
+    /// read, inherited by a child without a delegation of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_owner: Option<String>,
     /// The caller supplied the profile's prompt label at session open.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prompt_from_request: bool,
