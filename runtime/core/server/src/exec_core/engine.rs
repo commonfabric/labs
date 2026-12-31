@@ -1127,6 +1127,14 @@ impl ExecSpaceCore {
                 let plan = asset.installed.verified();
                 let mut required = BTreeSet::from([relation.relation]);
                 demand::include_targets(&plan, &mut required);
+                // A viewer's collection covers only that person's partition.
+                // The same restriction applies to referenced collections.
+                if required
+                    .iter()
+                    .any(|id| plan.relations[id].scope != Scope::PerSpace)
+                {
+                    continue;
+                }
                 // A page can run an earlier version of the table's plan.
                 if store.read(|s| {
                     Ok(required
