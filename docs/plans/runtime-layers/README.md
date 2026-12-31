@@ -86,7 +86,7 @@ only a part of the change needs it.
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 1.7 | Undo rows whose labels name people from an input |  |  | A branch event still cannot create an instance, send to another instance or store a new pattern reference |
+| 1.7 | Undo rows whose labels name people from an input |  |  | A branch event still cannot create an instance or store a new pattern reference |
 | 1.1c | Keep the delegation lifetime cap on retry | Every rollback build reads `delegation-lifetime-ms` |  | A retry returns `budget` without the cap |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
 | 2.2 | Data of a space carries the clause | 2.1 |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
@@ -123,7 +123,6 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 2.5 | A write keeps the label of its value | 2.3a, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.4, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | branch `claude/child-session-state-66b773` |  | A tab open before reloads |
-| 5.4c | Calls on a branch | nothing |  | A rehearsal still refuses a press that calls another instance |
 | 5.4d | What a failed call shows | nothing | A new one | A press that writes a public value and calls a verb that depends on a private one is refused |
 | 5.6 | Cost of the directory's path | nothing |  |  |
 | 9.2 | Several calls, calls with writes |  |  | Deliver waiting rows before 9.3b |

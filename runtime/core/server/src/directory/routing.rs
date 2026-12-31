@@ -21481,20 +21481,14 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 let branched = Some(branch);
                 (live, _, _) =
                     live.application_event(author, &message, &shared.policy, &effects, branched)?;
-                let (application, generation) = (&mut live.application, live.generation);
-                let report = live
-                    .core
-                    .merge_branch(merger.session, branch, now, |input| match input {
-                        Replay::Event(store, event) => application.replay(
-                            &live.notes,
-                            store,
-                            merger,
-                            event,
-                            (branch, generation),
-                            &shared.policy,
-                        ),
-                        _ => panic!("The branch has one event"),
-                    })
+                let mut merge = live.core.begin_merge(merger.session, branch, now).unwrap();
+                while let Some(step) = merge.next(&mut live.core).unwrap() {
+                    assert!(matches!(step.input(&mut live.core), Ok(Replay::Event(..))));
+                    let result = live.replay(merger, &step, branch, &shared.policy);
+                    step.record(&mut live.core, result).unwrap();
+                }
+                let report = merge
+                    .finish(&mut live.core, commonfabric_core_store::schema::Value::Unit)
                     .unwrap();
                 let [(_, EventOutcome::Invocation { applied: true, .. })] = &report.outcomes[..]
                 else {

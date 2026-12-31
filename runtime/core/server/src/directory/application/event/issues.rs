@@ -3009,7 +3009,7 @@ pub(super) fn stage_replay(
     store: &mut Store,
     writer: RuleWriter,
     source: &QueuedEvent,
-    instance: [u8; 32],
+    (instance, hash): ([u8; 32], PlanHash),
     overlay: &mut EventOverlay,
 ) -> binding::Result<()> {
     let missing = || binding::Error::Format("Missing ingress for a replayed rule");
@@ -3023,7 +3023,7 @@ pub(super) fn stage_replay(
     let target = EventTarget {
         instance,
         handler: if limited { RESTRICTED_SCAN } else { ISSUE_SCAN },
-        owning_row: Some(source.plan_hash),
+        owning_row: Some(hash.0),
     };
     let next = held.reserve_internal(actor, target).ok_or_else(missing)?;
     if let Some(limits) = writer.limits {

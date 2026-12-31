@@ -642,36 +642,32 @@ impl Live {
                     .directory
                     .upgrade()
                     .ok_or(ReasonClass::Guard)?;
-                let result = self.core.merge_branch_event(
-                    session,
-                    id,
-                    time,
-                    |report| merge_value(&report.outcomes),
-                    |input| match input {
-                        Replay::Apply(core, event) => directory.replay_apply(
-                            core,
-                            &mut releases,
-                            peer,
-                            event,
-                            self.instance,
-                            id,
-                        ),
-                        Replay::Save(save) => {
-                            super::source::replay(save, compiled, peer, &mut previous)
-                        }
-                        Replay::Event(store, e) => {
-                            let policy = &directory.policy;
-                            self.application.replay(
-                                &self.notes,
-                                store,
+                let result = (|| {
+                    let mut merge = self.core.begin_merge(session, id, time)?;
+                    while let Some(step) = merge.next(&mut self.core)? {
+                        let result = match step.input(&mut self.core) {
+                            Ok(Replay::Apply(core, event)) => directory.replay_apply(
+                                core,
+                                &mut releases,
                                 peer,
-                                e,
-                                (id, self.generation),
-                                policy,
-                            )
-                        }
-                    },
-                );
+                                event,
+                                self.instance,
+                                id,
+                            ),
+                            Ok(Replay::Save(save)) => {
+                                super::source::replay(save, compiled, peer, &mut previous)
+                            }
+                            Ok(Replay::Removed) => Ok(EventOutcome::Accepted(vec![])),
+                            Ok(Replay::Event(..)) => {
+                                self.replay(peer, &step, id, &directory.policy)
+                            }
+                            Err(error) => Err(error),
+                        };
+                        step.record(&mut self.core, result)?;
+                    }
+                    let value = merge_value(&merge.report().outcomes);
+                    merge.finish(&mut self.core, value)
+                })();
                 // Each replayed release commits independently of later steps.
                 // Checkpoint even a committed prefix before leaving the turn.
                 if !releases.is_empty() {

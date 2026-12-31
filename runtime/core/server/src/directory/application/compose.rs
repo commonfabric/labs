@@ -2446,7 +2446,7 @@ impl Trail {
 /// rows and reads as the person who sent the event (CALL-15).
 pub(super) enum ProjectionFor<'a> {
     View(Option<&'a ReadLimit>),
-    Handler(Option<[u8; 32]>),
+    Handler(PrincipalId, Option<[u8; 32]>),
 }
 
 impl Execution<'_> {
@@ -2535,14 +2535,14 @@ impl Execution<'_> {
         trail: &Trail,
         purpose: ProjectionFor<'_>,
     ) -> Option<Projection> {
-        let (skip, written, limit) = match purpose {
-            ProjectionFor::View(limit) => (true, None, limit),
-            ProjectionFor::Handler(written) => (false, written, None),
+        let (actor, skip, written, limit) = match purpose {
+            ProjectionFor::View(limit) => (peer.session.principal, true, None, limit),
+            ProjectionFor::Handler(actor, written) => (actor, false, written, None),
         };
         #[cfg(feature = "measure")]
         COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut current = self.project_with(
-            peer.session.principal,
+            actor,
             Some(peer),
             *trail.levels.last()?,
             installed,
