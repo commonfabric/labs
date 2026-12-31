@@ -11,7 +11,7 @@ fn private() -> Label {
     }
 }
 
-fn agent_credentials() -> (Delegation, Scope) {
+pub(super) fn agent_credentials() -> (Delegation, Scope) {
     let start = now() - 1000;
     let link = Delegation::issue(
         &key(1),
@@ -98,6 +98,10 @@ async fn t_ident_16() {
     .await;
     let mut bounded = agent(&server, true).await;
     let refused = invoke(&mut bounded, title(&app, 10, "publish")).await;
+    assert_eq!(
+        receipt(&refused).observation.as_ref().unwrap().label,
+        private()
+    );
     assert!(
         matches!(&receipt(&refused).disposition,Disposition::Refused{reason} if reason.class()==ReasonClass::Policy),
         "{refused:?}"
@@ -215,13 +219,7 @@ async fn t_call_15() {
     let SettledState::Found(hidden) = Settled::decode(&bytes).unwrap().state else {
         panic!()
     };
-    assert!(matches!(
-        hidden.disposition,
-        Disposition::Committed {
-            result: Shown::Withheld,
-            ..
-        }
-    ));
+    assert!(matches!(hidden.disposition, Disposition::Undisclosed));
     assert!(hidden.observation.is_none());
     let bytes = exchange(&mut viewer, query).await;
     assert!(!bytes.windows(atom.len()).any(|b| b == atom));
@@ -229,7 +227,7 @@ async fn t_call_15() {
         panic!()
     };
     assert!(hidden.observation.is_none());
-    assert!(matches!(hidden.disposition,Disposition::Refused{reason} if reason.detail().is_none()));
+    assert!(matches!(hidden.disposition, Disposition::Undisclosed));
     server.stop().await;
 }
 
@@ -1214,11 +1212,21 @@ pub(super) fn read_grant(space: u8, restricted: bool) -> Vec<u8> {
     read_grant_for(&[space], restricted)
 }
 
+/// Lets the second person read `spaces` for the first.
 pub(super) fn read_grant_for(spaces: &[u8], restricted: bool) -> Vec<u8> {
+    read_grant_to(2, spaces, restricted.then(Vec::new))
+}
+
+/// Lets `reader` read `spaces` for the first person.
+pub(super) fn read_grant_to(
+    reader: u8,
+    spaces: &[u8],
+    reads: Option<Vec<commonfabric_core_identity::MlDsa65Did>>,
+) -> Vec<u8> {
     use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
     ReadDelegation::issue(
         &key(1),
-        key(2).did().clone(),
+        key(reader).did().clone(),
         Some(key(99).did().clone()),
         ReadsFor,
         Scope {
@@ -1226,7 +1234,7 @@ pub(super) fn read_grant_for(spaces: &[u8], restricted: bool) -> Vec<u8> {
             role: Ceiling::Reader,
             further: false,
             verbs: Covered::Only(vec![]),
-            reads: restricted.then(Vec::new),
+            reads,
         },
         now() - 1000,
         Some(now() + 60000),
@@ -1458,11 +1466,12 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
                 .values()
                 .find(|v| v.name.current.index_key() == name.as_bytes())
                 .unwrap();
-            let seeks = commonfabric_core_exec::eval::indexed::handler_seeks(
+            let seeks = commonfabric_core_exec::eval::indexed::handler_reads(
                 &plan,
                 &plan.handlers[&verb.handler],
             )
-            .unwrap();
+            .unwrap()
+            .seeks;
             assert!(seeks.iter().any(|(r, _)| *r == relation.relation), "{name}");
         }
         let key = lock.fields[&number].active["key"];
@@ -1521,11 +1530,10 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
         "{hidden:?}"
     );
     let count = unit_event(&mut bounded, app, "count", 10).await;
-    let denied = invoke(&mut bounded, count).await;
+    let hidden = invoke(&mut bounded, count).await;
     assert!(
-        matches!(&denied.replies[0].kind,
-        Outcome::Rejected { reason } if reason.class() == ReasonClass::NotFound),
-        "{denied:?}"
+        matches!(receipt(&hidden).disposition, Disposition::Undisclosed),
+        "{hidden:?}"
     );
     server.stop().await;
 }

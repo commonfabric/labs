@@ -205,6 +205,7 @@ impl Directory {
             user: "ada",
             grant: GRANT,
             facts: &[],
+            limit: None,
             now: 0,
             required: &BTreeMap::new(),
         };

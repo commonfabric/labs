@@ -43,6 +43,18 @@ pub struct PromptSlotBound {
     pub label: Label,
 }
 
+impl Label {
+    /// The live loop and replay admit a caveated capture only as quoted data.
+    pub fn fits_prompt_slot(&self, role: PromptSlotRole, ceiling: &Label) -> bool {
+        match role {
+            PromptSlotRole::Quote => self.within_observation(ceiling),
+            PromptSlotRole::DirectCommand | PromptSlotRole::Context => {
+                !self.has_caveat() && can_write(self, ceiling)
+            }
+        }
+    }
+}
+
 /// RULING-PENDING(LABEL-101) Checks a presented record against the host's
 /// independent capture for the requested role, origin, subject and bytes.
 /// The destination sets the confidentiality ceiling and the reader supplies
@@ -67,7 +79,7 @@ pub fn verify_prompt_slot_bound(
         && slot.slot_digest != [0; 32]
         && slot.value_digest != [0; 32]
         && slot.snapshot_digest != Some([0; 32])
-        && can_write(&presented.label, destination)
+        && presented.label.fits_prompt_slot(required_role, destination)
         && integrity_satisfies_floor(
             &presented.label.integrity,
             floor,
@@ -129,6 +141,26 @@ mod tests {
             }
             assert!(!check(role, &Label::default(), "ada"));
             assert!(!check(role, &record.label, "bea"));
+        }
+    }
+
+    #[test]
+    fn a_matching_command_capture_cannot_authorize_caveated_text() {
+        for role in [DirectCommand, Context, Quote] {
+            let mut record = bound(role);
+            let ceiling = record.label.clone();
+            record.label.confidentiality.push(vec![Atom::Caveat {
+                kind: crate::PROMPT_RISK.into(),
+                source: [42; 32],
+            }]);
+            assert_eq!(
+                verify_prompt_slot_bound(&record, Some(&record), role, &ceiling, &[]),
+                role == Quote
+            );
+            assert_eq!(
+                verify_prompt_slot_bound(&record, Some(&record), role, &record.label, &[]),
+                role == Quote
+            );
         }
     }
 

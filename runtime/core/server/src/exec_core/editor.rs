@@ -1,7 +1,8 @@
-//! Resolves an editor against its live subscription on the space writer.
+//! Finds the text of an editor in the plan of the instance that its address
+//! names, on the space writer.
 
 use super::*;
-use commonfabric_core_abi::collaborative::{Editor, Update};
+use commonfabric_core_abi::collaborative::{Editor, End, Update};
 use commonfabric_core_exec::runtime::collaborative::may_read_text;
 use commonfabric_core_store::sequencer::text::{self as history, Field};
 
@@ -14,58 +15,260 @@ impl Demand {
         inputs: &BTreeMap<InputId, FieldUse>,
         row: &mut ConfirmedRow,
     ) {
-        for (view, holes) in &plan.interface.text_editors {
-            if !self.mounted.contains(view) {
-                continue;
-            }
-            for input in holes.values() {
-                if let Some(binding) = inputs.get(input)
-                    && row.relation == binding.relation
-                    && let Some(value) = row.row.fields.get_mut(&binding.field.0)
-                {
-                    *value = Stored::Text(vec![]);
-                }
+        for (template, _, input) in plan.shared_editors() {
+            if self.mounted.contains(&plan.templates[&template].view)
+                && let Some(binding) = inputs.get(&input)
+                && row.relation == binding.relation
+                && let Some(value) = row.row.fields.get_mut(&binding.field.0)
+            {
+                *value = Stored::Text(vec![]);
+                row.row.field_labels.remove(&binding.field.0);
             }
         }
+    }
+}
+
+/// The input that an address names in its plan. An address without an
+/// occurrence names an editor of the view's own template, unless an editor of
+/// another template of the view has the same number. The client that sent it
+/// cannot tell the two apart, and what a person types in one of them would be
+/// stored in the field of the other.
+fn addressed(plan: &ExecutablePlan, editor: &Editor) -> Option<InputId> {
+    let (view, hole) = (ViewId(editor.view), HoleId(editor.hole));
+    let in_view = |id: &TemplateId| plan.templates.get(id).is_some_and(|t| t.view == view);
+    let template = match &editor.at {
+        Some(at) => Some(TemplateId(at.template)).filter(in_view)?,
+        None => {
+            let shared = (plan.interface.region_editors.iter())
+                .any(|(id, holes)| holes.contains_key(&hole) && in_view(id));
+            if shared {
+                return None;
+            }
+            plan.views.get(&view)?.template?
+        }
+    };
+    plan.shared_editor(template, hole)
+}
+
+impl ExecSpaceCore {
+    pub(crate) fn editor_input(
+        &self,
+        actor: ActingSession,
+        editor: &Editor,
+        hash: PlanHash,
+        instance: &[u8],
+    ) -> Option<InputId> {
+        self.bindings.editor_input(actor, editor, hash, instance)
     }
 }
 
 impl BrowserBindings {
-    fn demand_for(&self, actor: ActingSession, editor: Editor) -> Option<&Demand> {
-        self.event_demands(actor)?.get(&editor.sub_id)
-    }
-
-    /// The input that an editor's address names, or nothing if it names no
-    /// editor of the subscription's plan, or more than one.
+    /// The input of the editor that an address names in `instance`, which runs
+    /// the plan `hash`. As for a press, the page does not have to show the
+    /// instance that an occurrence names: the reader's and the writer's checks
+    /// of that instance decide.
     pub(super) fn editor_input(
         &self,
         actor: ActingSession,
-        editor: Editor,
+        editor: &Editor,
         hash: PlanHash,
         instance: &[u8],
     ) -> Option<InputId> {
-        let demand = self.demand_for(actor, editor)?;
-        let view = ViewId(editor.view);
-        if demand.subscription.instance != instance
-            || demand.subscription.plan != hash
-            || !demand.mounted.contains(&view)
+        if let Some(at) = &editor.at {
+            if at.space != self.roots.space || at.instance != instance {
+                return None;
+            }
+            if !at.path.is_empty() {
+                let part = self.assets.entries.get(&PlanHash(at.plan))?;
+                return addressed(&part.installed.verified(), editor);
+            }
+            if at.plan != hash.0 {
+                return None;
+            }
+        } else {
+            let demand = self.event_demands(actor)?.get(&editor.sub_id)?;
+            if demand.subscription.instance != instance
+                || demand.subscription.plan != hash
+                || !demand.mounted.contains(&ViewId(editor.view))
+            {
+                return None;
+            }
+        }
+        addressed(&self.assets.root(hash)?.installed.verified(), editor)
+    }
+
+    /// A child hash and an input alone cannot identify whose text this is.
+    /// Each enclosing occurrence has to belong to the current projection.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn part_editor(
+        &self,
+        actor: ActingSession,
+        editor: &Editor,
+        input: InputId,
+        eval: &Evaluator,
+        viewer: &commonfabric_core_kernel::Clearance,
+        dictionary: &mut commonfabric_core_kernel::LabelDictionary,
+        labels: &LabelStore,
+        snapshot: &binding::Snapshot<'_>,
+    ) -> Option<mounts::Applied> {
+        let at = editor.at.as_ref()?;
+        let request = &self.event_demands(actor)?.get(&editor.sub_id)?.subscription;
+        if request.instance != at.instance || request.plan != eval.plan().hash() {
+            return None;
+        }
+        let image = mounts::window(eval, request, viewer, dictionary).ok()?;
+        let mut source = mounts::EditorSource {
+            host: self,
+            actor,
+            snapshot,
+            labels,
+            places: Default::default(),
+        };
+        let session = |_: &commonfabric_core_kernel::LabelDictionary| Some(eval.session.clone());
+        let part = mounts::review_path(
+            &mut source,
+            eval,
+            request,
+            viewer,
+            &image,
+            dictionary,
+            &mounts::Roster::new(&session),
+            &at.path,
+        )?;
+        let row = &part.world.inputs.get(&input)?.0;
+        if part.plan.verified().hash().0 != at.plan
+            || !part.state.contains_key(row)
+            || part.plan.verified().relations[&row.relation].scope == Scope::PerSession
         {
             return None;
         }
-        let plan = self.assets.root(hash)?.installed.verified();
-        let hole = HoleId(editor.hole);
-        let input = *plan.interface.text_editors.get(&view)?.get(&hole)?;
-        // An address names a view and a hole, but no template. A conditional
-        // part counts its holes from zero under the view of the page around it,
-        // so an editor there can have the address of this one. Serve neither:
-        // what a person types in one would be stored in the field of the other.
-        let shared = (plan.interface.region_editors.iter())
-            .any(|(id, holes)| holes.contains_key(&hole) && plan.templates[id].view == view);
-        (!shared).then_some(input)
+        Some(part)
+    }
+
+    /// Finds the text that an address names, before any of its rows is loaded.
+    /// Only a person who may see the instance learns more about an address
+    /// than that no text is there.
+    fn place_editor(
+        &self,
+        store: &Store,
+        labels: &LabelStore,
+        actor: ActingSession,
+        editor: &Editor,
+    ) -> HostResult<Result<Place, End>> {
+        let (instance, plan) = match &editor.at {
+            Some(at) => match self.resolve_root(store, &at.instance) {
+                Ok(row) => (at.instance, row.plan),
+                Err(_) => return Ok(Err(End::Withheld)),
+            },
+            None => {
+                let Some(demand) =
+                    (self.event_demands(actor)).and_then(|demands| demands.get(&editor.sub_id))
+                else {
+                    return Ok(Err(End::Changed));
+                };
+                let shown = &demand.subscription;
+                (shown.instance.as_slice().try_into()?, shown.plan)
+            }
+        };
+        let id = Id::from_bytes(instance);
+        if !self.roots.can_read(actor) || !self.roots.sees(actor, store, labels, id) {
+            return Ok(Err(End::Withheld));
+        }
+        let Some(input) = self.editor_input(actor, editor, plan, &instance) else {
+            let nested = editor.at.as_ref().is_some_and(|at| !at.path.is_empty());
+            return Ok(Err(if nested {
+                End::Unsupported
+            } else {
+                End::Changed
+            }));
+        };
+        Ok(Ok(Place {
+            instance,
+            plan,
+            input,
+        }))
     }
 }
 
+impl mounts::Applied {
+    /// The mapper reads and stages a row. Only the sparse state and the edit
+    /// history go to disk. No row of the child's relation belongs to the page.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seed_editor(
+        &mut self,
+        overlay: &OverlayView,
+        result: &mut EventOverlay,
+        history: &collaborative::History,
+        labels: &LabelStore,
+        dictionary: &mut commonfabric_core_kernel::LabelDictionary,
+        input: InputId,
+        actor: PrincipalId,
+    ) -> HostResult<commonfabric_core_store::sequencer::PartEdit> {
+        use commonfabric_core_exec::runtime::collaborative::durable;
+        use commonfabric_core_store::{instances::Labeled, sequencer::OwnedWrite};
+        let plan = self.plan.verified();
+        let address = self.world.inputs[&input].clone();
+        let field = collaborative::field(&plan, &address);
+        let at = &self.state[&address.0];
+        let column = FieldUse {
+            relation: address.0.relation,
+            field: address.1,
+        };
+        self.world.text.insert(
+            address.clone(),
+            durable::load(overlay.durable_snapshot(), field, true)?,
+        );
+        history.restore_part(&plan, &mut self.world);
+        let datum = &self.world.rows[&address.0].fields[&address.1];
+        let Value::Text(value) = &*datum.value else {
+            return Err("Expected text".into());
+        };
+        let class = labels
+            .find_class(dictionary.resolve(&datum.label)?)
+            .ok_or("Missing text class")?;
+        let initial = Labeled {
+            value: Stored::Text(value.index_key().to_vec()),
+            label: class,
+        };
+        let principal =
+            (plan.relations[&address.0.relation].scope == Scope::PerUser).then_some(actor.0);
+        let partition = if principal.is_some() {
+            partition(actor)
+        } else {
+            0
+        };
+        let mut edit = commonfabric_core_store::sequencer::PartEdit {
+            field,
+            instance: at.instance,
+            principal,
+            write: OwnedWrite {
+                site: at.column(&column),
+                lineage: at.lineage,
+                owner: at.owner,
+                value: initial,
+            },
+        };
+        if let Some(value) = overlay.part_text(&edit) {
+            edit.write.value = value.clone();
+        }
+        result.upserts.push((
+            field.relation,
+            at.text_seed(field, partition, &edit.write.value),
+        ));
+        result.parts.insert((at.instance, partition));
+        Ok(edit)
+    }
+}
+
+/// The text of an editor: an input of an instance and the plan that it runs.
+struct Place {
+    instance: [u8; 32],
+    plan: PlanHash,
+    input: InputId,
+}
+
 /// The current address and permitted steps for one subscriber.
+#[derive(Clone)]
 pub(crate) struct Stream {
     pub field: Field,
     pub version: u64,
@@ -81,42 +284,53 @@ pub(crate) struct Cursor<'a> {
 }
 
 impl ExecSpaceCore {
+    /// Loads the row of the text that an address names. A subscription on this
+    /// writer has loaded the rows of its own instance, but not those of an
+    /// instance that its page shows.
+    pub(crate) fn load_editor(
+        &mut self,
+        store: &Store,
+        labels: &LabelStore,
+        actor: ActingSession,
+        editor: &Editor,
+    ) -> HostResult<()> {
+        if editor.at.is_none() {
+            return Ok(());
+        }
+        let host = &self.bindings;
+        let Ok(place) = host.place_editor(store, labels, actor, editor)? else {
+            return Ok(());
+        };
+        let inputs = &host.installations[&place.instance].inputs;
+        let relations = inputs.values().map(|field| field.relation).collect();
+        self.load_relations(store, place.plan, relations)
+    }
+
     /// RULING-PENDING(LABEL-95) Check the current field before consulting
     /// its version. A withheld history step requires a fresh baseline.
     pub(crate) fn editor_stream(
         &self,
         read: CoreRead,
         actor: ActingSession,
-        editor: Editor,
+        editor: &Editor,
         cursor: Cursor<'_>,
-    ) -> HostResult<Stream> {
+    ) -> HostResult<Result<Stream, End>> {
         let host = &self.bindings;
-        let demand = host
-            .demand_for(actor, editor)
-            .ok_or("Missing subscription")?;
-        let hash = demand.subscription.plan;
-        let input = host
-            .editor_input(actor, editor, hash, &demand.subscription.instance)
-            .ok_or("Unknown editor")?;
+        let place = host.place_editor(read.store(), read.labels, actor, editor)?;
+        let (instance, hash, input) = match place {
+            Ok(place) => (place.instance, place.plan, place.input),
+            Err(end) => return Ok(Err(end)),
+        };
         let verified = self.assets.entries[&hash].installed.verified();
         let plan = verified.executable();
         let policy = host.policy(
-            demand.subscription.instance.as_slice().try_into()?,
+            instance,
             plan,
             read.labels,
             actor,
             policy_time(read.sequencer)?,
+            host.roots.limit(actor).as_ref(),
         )?;
-        if !host.roots.can_read(actor)
-            || !host.roots.sees(
-                actor,
-                read.store(),
-                read.labels,
-                Id::from_bytes(policy.instance),
-            )
-        {
-            return Err("Text unavailable".into());
-        }
         let projection = &mut *read.worlds.project(
             &verified,
             host.viewer(
@@ -129,15 +343,49 @@ impl ExecSpaceCore {
             host.root.as_ref().ok_or("Missing image")?,
             None,
         )?;
-        host.roots
-            .check_local(actor, read.labels, projection.classes.keys().copied())?;
+        let classes = projection.classes.keys().copied();
+        if (host.roots.check_local(actor, read.labels, classes)).is_err() {
+            return Ok(Err(End::Withheld));
+        }
         let dictionary = &mut projection.dictionary;
-        let (_, viewer) =
-            checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+        let (session, viewer) = checked(policy.session(&host.browser(actor), 0, dictionary))?;
         let mut reader = read.sequencer.store().reader()?;
+        let part;
+        let child;
+        let (plan, world) = if editor.at.as_ref().is_some_and(|at| !at.path.is_empty()) {
+            let (bindings, authority) = Default::default();
+            let page = Evaluator::new(
+                &verified,
+                &projection.world,
+                &session,
+                host.identity.as_ref().ok_or("Missing mint")?,
+                &bindings,
+                &authority,
+            );
+            let found = read.sequencer.store().read_accounted(|s| {
+                Ok(host.part_editor(
+                    actor,
+                    editor,
+                    input,
+                    &page,
+                    &viewer,
+                    dictionary,
+                    read.labels,
+                    s,
+                ))
+            })?;
+            let Some(found) = found else {
+                return Ok(Err(End::Unsupported));
+            };
+            part = found;
+            child = part.plan.verified();
+            (child.executable(), &part.world)
+        } else {
+            (plan, &projection.world)
+        };
         EditorProjection {
             labels: read.labels,
-            world: &projection.world,
+            world,
             dictionary,
             viewer: &viewer,
             plan,
@@ -145,7 +393,6 @@ impl ExecSpaceCore {
             hash,
             principal: actor.principal,
             generation: read.sequencer.durable().generation,
-            auth: host.roots.sessions.get(&actor.id),
         }
         .read(
             &mut reader,
@@ -175,7 +422,6 @@ pub(crate) struct EditorProjection<'a> {
     pub hash: PlanHash,
     pub principal: PrincipalId,
     pub generation: u64,
-    pub auth: Option<&'a crate::lifecycle::chain::Verified>,
 }
 
 impl EditorProjection<'_> {
@@ -183,7 +429,7 @@ impl EditorProjection<'_> {
         self,
         reader: &mut binding::Reader,
         input: InputId,
-        editor: Editor,
+        editor: &Editor,
         cursor: Cursor<'_>,
         lookup: impl FnOnce(
             &binding::Snapshot<'_>,
@@ -191,7 +437,7 @@ impl EditorProjection<'_> {
             Retry,
         )
             -> binding::Result<Option<commonfabric_core_store::log::LoggedEvent>>,
-    ) -> HostResult<Stream> {
+    ) -> HostResult<Result<Stream, End>> {
         let Self {
             labels,
             world,
@@ -202,10 +448,9 @@ impl EditorProjection<'_> {
             hash,
             principal,
             generation,
-            auth,
         } = self;
         if !world.may_receive_presence(dictionary, viewer, input) {
-            return Err("Text withheld".into());
+            return Ok(Err(End::Withheld));
         }
         let (row, column) = &world.inputs[&input];
         let field = collaborative::field(plan, &world.inputs[&input]);
@@ -249,6 +494,18 @@ impl EditorProjection<'_> {
                         .and_then(|a| Submission::decode(&a.value))
                     && submitted.editor.view == editor.view
                     && submitted.editor.hole == editor.hole
+                    && submitted
+                        .editor
+                        .at
+                        .as_ref()
+                        .map(|a| &a.path)
+                        .filter(|p| !p.is_empty())
+                        == editor
+                            .at
+                            .as_ref()
+                            .map(|a| &a.path)
+                            .filter(|p| !p.is_empty())
+                    && addressed(plan, &submitted.editor) == Some(input)
                     && let EventOutcome::Invocation { receipt, .. } = event.outcome
                     && let Disposition::Committed {
                         result: Shown::Value(Stored::Int(n)),
@@ -267,9 +524,6 @@ impl EditorProjection<'_> {
                         return false;
                     };
                     may_read_text(dictionary, viewer, &mark)
-                        && auth.is_none_or(|auth| {
-                            portable_class(labels, e.label).is_ok_and(|l| auth.admits_label(&l))
-                        })
                 })
             });
             Ok((version, edits, ack))
@@ -296,11 +550,11 @@ impl EditorProjection<'_> {
                 })
                 .collect(),
         };
-        Ok(Stream {
+        Ok(Ok(Stream {
             field,
             version,
             len,
             updates,
-        })
+        }))
     }
 }

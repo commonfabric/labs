@@ -42,6 +42,10 @@ export function relay(
   history?: HistorySession,
 ) {
   const transport = new WebSocketRowTransport(upstream);
+  // The welcome and its bearer token stay here. The page needs to know
+  // whether a frame can refer to a child on this particular connection.
+  const mountReuse = () =>
+    transport.welcome?.offers?.includes("mount-reuse") === true;
   const queued: Uint8Array[] = [];
   let waiting = 0;
   const cookie = "row=" + crypto.randomUUID();
@@ -119,7 +123,7 @@ export function relay(
       if (!peer || closed) return peer?.close();
       reconnect().then(
         () => {
-          peer?.control({ reset: true });
+          peer?.control({ reset: true, mountReuse: mountReuse() });
           peer?.resume();
         },
         () => peer?.close(),
@@ -161,7 +165,7 @@ export function relay(
       held.length = 0;
       heldBytes = 0;
     }
-    peer?.control(result);
+    peer?.control({ ...result, mountReuse: mountReuse() });
   }
   function control(message: string) {
     if (!history) return false;
@@ -180,6 +184,7 @@ export function relay(
   }
   return {
     cookie,
+    mountReuse,
     connect(request: Request, socket: Duplex) {
       const headers = request.headers;
       if (
@@ -392,6 +397,7 @@ async function handler(
         generation,
         live,
         history: !!history,
+        mountReuse: session.mountReuse(),
         viewer,
         viewers,
         localEditors: planHash === root ? plans[0].localEditors : undefined,

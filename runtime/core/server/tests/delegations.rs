@@ -149,6 +149,16 @@ fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
     assert!(verify_open(&key(99), &request, b"nonce", Some(&policy), 10).is_ok());
     refused(&request, 9);
     refused(&request, 120010);
+    for (kind, cap) in [
+        (Kind::Represents, policy.represents_ms),
+        (Kind::ActsFor, policy.acts_for_ms),
+    ] {
+        let at_limit = issue(1, 2, kind, Scope::ALL, 10, Some(10 + cap));
+        let over = issue(1, 2, kind, Scope::ALL, 10, Some(11 + cap));
+        let exact = open(2, &[at_limit], None, b"nonce");
+        assert!(verify_open(&key(99), &exact, b"nonce", Some(&policy), 10).is_ok());
+        refused(&open(2, &[over], None, b"nonce"), 10);
+    }
     let control = issue(1, 2, Kind::Represents, Scope::ALL, 10, None);
     let session = verify_open(
         &key(99),
@@ -159,13 +169,8 @@ fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
     )
     .unwrap();
     assert_eq!(session.principal(), &did(1));
-    for link in [
-        issue(1, 2, Kind::Represents, Scope::ALL, 10, Some(120011)),
-        issue(1, 2, Kind::ActsFor, Scope::ALL, 10, Some(60011)),
-        issue(1, 3, Kind::Represents, Scope::ALL, 10, Some(100)),
-    ] {
-        refused(&open(2, &[link], None, b"nonce"), 10);
-    }
+    let other = issue(1, 3, Kind::Represents, Scope::ALL, 10, Some(100));
+    refused(&open(2, &[other], None, b"nonce"), 10);
     let mut bad = request.clone();
     bad.chain[0][20] ^= 1;
     refused(&bad, 10);
@@ -489,7 +494,7 @@ fn t_ident_5_no_reviewed_action_even_for_an_owner() {
         }),
         Err(ReasonClass::Evidence)
     );
-    for export in ["grant", "delete", "invite", "revoke-delegation"] {
+    for export in ["grant", "delete", "invite"] {
         assert_eq!(
             action(Event {
                 export,

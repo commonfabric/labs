@@ -2,7 +2,7 @@
 
 use super::sites::{self, Owner, Site};
 use super::*;
-use crate::frontend::Origin;
+use crate::frontend::{Origin, called, member_of};
 
 /// The authoring functions that make a request in a pattern body.
 const REQUESTS: [&str; 9] = [
@@ -191,6 +191,113 @@ pub(super) fn order(patterns: &Map<String, Pattern>, selected: &str) -> Result<V
     Ok(sequence)
 }
 
+/// What `e` in a pattern's body reads: its whole state for `Some("")`, or the
+/// field of the state with this name. `parameter` is the one of the body, with
+/// the file that declares it.
+fn state_field<'a>(
+    graph: &Graph<'a, '_>,
+    parameter: (&str, &BindingPattern<'a>),
+    file: &str,
+    e: &Expression<'a>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 64 {
+        return None;
+    }
+    let field = |pattern, symbol| {
+        let path = sites::path_in(pattern, symbol)?;
+        Some(path.strip_prefix('.').unwrap_or_default().to_owned())
+    };
+    if let Some((object, name)) = member_of(e) {
+        let whole = state_field(graph, parameter, file, object, depth + 1)?;
+        return whole.is_empty().then(|| name.to_owned());
+    }
+    let Expression::Identifier(id) = e.get_inner_expression() else {
+        return None;
+    };
+    let key = graph.symbol(file, id)?;
+    let (file, symbol) = &key;
+    // Each file numbers its symbols from the start.
+    if file == parameter.0
+        && let Some(field) = field(parameter.1, *symbol)
+    {
+        return Some(field);
+    }
+    if let Some(value) = graph.initializer(&key) {
+        return state_field(graph, parameter, file, value, depth + 1);
+    }
+    // `const { mine } = s`
+    let from = graph.sources[file.as_str()].taken.get(symbol);
+    let from = from.filter(|v| !v.each && v.kind == VariableDeclarationKind::Const)?;
+    let whole = state_field(graph, parameter, file, from.value, depth + 1)?;
+    let name = field(from.pattern, *symbol)?;
+    whole.is_empty().then_some(name)
+}
+
+/// The lists that `source` takes from instances which can be absent, as
+/// `topic.items`. Each needs a name, by which the server supplies it.
+fn lists_of_optional_instances<'a>(
+    graph: &mut Graph<'a, '_>,
+    state: &Fields,
+    parameter: (&str, &BindingPattern<'a>),
+    (file, source): (&str, &'a Expression<'a>),
+) -> Result<Vec<String>> {
+    let mut found = vec![];
+    let mut pending = vec![(file.to_owned(), source)];
+    while let Some((file, e)) = pending.pop() {
+        // A name can stand for a list more than once, also in itself.
+        graph.budget.charge(&file, 1)?;
+        if let Some((object, list)) = member_of(e) {
+            if let Some(name) = state_field(graph, parameter, &file, object, 0)
+                && let Some(field) = state.get(&name)
+                && let Ty::Optional(instance) = &field.ty
+                && let Ty::Instance(instance) = &**instance
+                && schema::wish(field).is_none()
+                && let Some(field) = instance.fields().and_then(|fields| fields.get(list))
+                && matches!(field.ty.present(), Ty::Array(..))
+            {
+                found.push(format!("{name}.{list}"));
+            }
+            continue;
+        }
+        if let Some(call) = called(e) {
+            // `a.concat(b)` and `Array.from(b)` take the rows of an argument.
+            let arguments = call.arguments.iter().filter_map(|a| a.as_expression());
+            pending.extend(arguments.map(|argument| (file.clone(), argument)));
+            if let Some(member) = call.callee.as_member_expression() {
+                pending.push((file, member.object()));
+            }
+            continue;
+        }
+        match e.get_inner_expression() {
+            Expression::Identifier(id) => {
+                if let Some(key) = graph.symbol(&file, id)
+                    && let Some(init) = graph.initializer(&key)
+                {
+                    pending.push((key.0, init));
+                }
+            }
+            Expression::ArrayExpression(items) => {
+                for item in &items.elements {
+                    if let ArrayExpressionElement::SpreadElement(spread) = item {
+                        pending.push((file.clone(), &spread.argument));
+                    }
+                }
+            }
+            Expression::ConditionalExpression(choice) => {
+                pending.push((file.clone(), &choice.consequent));
+                pending.push((file, &choice.alternate));
+            }
+            Expression::LogicalExpression(either) => {
+                pending.push((file.clone(), &either.left));
+                pending.push((file, &either.right));
+            }
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
 pub(super) fn declarations<'a>(
     graph: &mut Graph<'a, '_>,
     mut owners: PatternHandlers,
@@ -265,6 +372,7 @@ pub(super) fn declarations<'a>(
         let mut delegate = None;
         let mut regions = Map::new();
         let mut lists = Map::new();
+        let mut named = Set::new();
         for prop in &record.properties {
             let p = match prop {
                 ObjectPropertyKind::ObjectProperty(p) => p,
@@ -356,6 +464,7 @@ pub(super) fn declarations<'a>(
                 decl.templates.push(path.clone());
                 let span = value.span();
                 let mut list_index = 0;
+                let mut listed = vec![];
                 for ((module, start, end), (call, method, _)) in graph
                     .facts
                     .calls
@@ -363,8 +472,9 @@ pub(super) fn declarations<'a>(
                 {
                     let place = (module.clone(), *start, *end);
                     if matches!(method,Ty::Method(_,name) if name=="map")
-                        && let Some(Ty::Array(item, _)) = graph.facts.expressions.get(&place)
-                        && (matches!(&**item, Ty::View)
+                        && let Some(Ty::Array(item, _)) =
+                            graph.facts.expressions.get(&place).map(Ty::present)
+                        && (matches!(&*item, Ty::View)
                             || item.nullable_view()
                             || graph.facts.shown.contains(&place))
                     {
@@ -373,6 +483,7 @@ pub(super) fn declarations<'a>(
                         decl.views.push(list.clone());
                         decl.templates.push(list.clone());
                         if let Some(member) = call.callee.as_member_expression() {
+                            listed.push((module.clone(), member.object()));
                             let mut source = member.object().get_inner_expression();
                             for _ in 0..64 {
                                 let Expression::Identifier(id) = source else {
@@ -417,6 +528,17 @@ pub(super) fn declarations<'a>(
                                 "PLAN-61",
                                 "give each presentation its own list",
                             ));
+                        }
+                    }
+                }
+                if let Some(parameter) = body.params.items.first() {
+                    let parameter = (body_file.as_str(), &parameter.pattern);
+                    for (module, source) in &listed {
+                        let source = (module.as_str(), *source);
+                        for name in lists_of_optional_instances(graph, &state, parameter, source)? {
+                            if named.insert(name.clone()) {
+                                decl.exports.push(format!("member:{root}.{name}"));
+                            }
                         }
                     }
                 }
@@ -854,8 +976,10 @@ pub(super) fn declarations<'a>(
                     };
                     let target = path(graph, &target.0, declaration);
                     let arguments = site.arguments.as_slice();
+                    // The entry holds only the pattern, and each place has its
+                    // inputs in the plan, so all places share the entry.
                     let site = format!("{name}/instance:{target}");
-                    if fresh {
+                    if !decl.derived_sites.contains(&site) {
                         decl.derived_sites.push(site.clone());
                     }
                     let inputs = match ty {
@@ -1183,8 +1307,8 @@ pub(super) fn output_policies(
 }
 
 impl<'a> Lower<'a, '_> {
-    /// Removes each application that has an entry in `pending`. No code used the
-    /// others.
+    /// Removes each application whose site has an entry in `pending`. No code
+    /// used the others.
     pub(super) fn drop_used_applications(&mut self) {
         let sites = &self.lock.derived_sites.active;
         self.applications
@@ -1302,13 +1426,19 @@ impl<'a> Lower<'a, '_> {
         let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&path]);
         // A title is a projection of the same child. Its captures must not
         // replace the bindings of an already mounted application.
-        self.pending.entry(sub_plan).or_insert(PendingUse {
+        let used = self.pending.entry(sub_plan).or_insert_with(|| PendingUse {
             site,
             mode: SubPlanMode::Once,
             target: app.target,
-            bindings: captures,
+            bindings: captures.clone(),
             element: None,
+            stored: vec![],
         });
+        // Several places in a handler can share the entry. If their inputs
+        // differ, it has none, as for an instance that a handler creates.
+        if !title && used.bindings != captures {
+            used.bindings.clear();
+        }
         let ty = self.scalar(&Ty::Record(app.inputs.into()))?;
         self.separate(&f.file, values.values().map(|value| &value.trace))?;
         let input = self.value_record(f, ty, &values.into_values().collect::<Vec<_>>());
@@ -1582,6 +1712,7 @@ impl<'a> Lower<'a, '_> {
                 bindings: Map::new(),
                 mode: SubPlanMode::Once,
                 element: None,
+                stored: vec![],
             },
         );
         if let Some(remaining) = remaining {

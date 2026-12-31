@@ -6,14 +6,14 @@ use commonfabric_core_exec::{
     Datum, Refusal, Value,
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
-        ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, RowEdit,
-        SessionFields, Settlement, TabLists, TabValues, tab_lists::TabRow,
+        ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, Provenance,
+        RowEdit, SessionFields, Settlement, TabLists, TabValues, tab_lists::TabRow,
     },
     render::{Change, InstanceRef},
     subs::ViewWindow,
 };
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_protocol::MAX_SESSION_VALUES;
+use commonfabric_core_protocol::{MAX_SESSION_VALUES, place, statement};
 use commonfabric_core_store::{
     image,
     schema::projection::{AllocationCause, Place},
@@ -70,6 +70,10 @@ impl Core {
                 read.u64()?;
                 return collaborative::map(read);
             }
+            if bytes[wire::HEADER.len()..].starts_with(&(u64::MAX - 2).to_le_bytes()) {
+                read.u64()?;
+                return self.locate(read);
+            }
             // A reserved non-finite prefix distinguishes a reviewed preview
             // from a committing gesture, even for a zero host clock.
             let preview = bytes[wire::HEADER.len()..].starts_with(&(u64::MAX - 1).to_le_bytes());
@@ -113,9 +117,14 @@ impl Core {
                     Refusal::Refused | Refusal::Missing => {
                         let mut output = Writer::success();
                         let mut batch = commonfabric_core_exec::render::RenderBatch::default();
-                        batch
-                            .changes
-                            .push(commonfabric_core_exec::render::Change::Refused { event: None });
+                        batch.changes.push(Change::Refused {
+                            event: None,
+                            reason: outcome::Reason::new(if error == Refusal::Missing {
+                                outcome::ReasonClass::NotFound
+                            } else {
+                                outcome::ReasonClass::Policy
+                            }),
+                        });
                         render::plain(&mut output, &batch)?;
                         output.byte(0)?;
                         Ok(output)
@@ -220,24 +229,41 @@ impl Core {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
         }
         if fragment == 0x47 {
+            // A number names one view, whose session goes on.
+            let ended = read.remaining().is_empty();
+            let resumed = if ended {
+                self.browser.resume_session()
+            } else {
+                Vec::from_iter(self.browser.resume_view(read.u32()?))
+            };
             read.finish()?;
             let mut edits = Vec::new();
-            for (sub, values) in self.browser.resume_session() {
-                edits.push((sub, resumed_values(values)?));
+            for (sub, values) in resumed {
+                let values = resumed_values(values)?;
+                let fields = self.browser.stated_fields(&values);
+                let provenance = statement::Provenance {
+                    fields,
+                    ..Default::default()
+                };
+                let values = session_values(&values, &Default::default())?;
+                edits.push((sub, values, provenance.encode()?));
             }
-            self.browser.reconnect();
+            if ended {
+                self.browser.reconnect();
+            }
             let mut output = Writer::success();
             if !edits.is_empty() {
                 count(&mut output, edits.len())?;
-                for (sub, values) in &edits {
+                for (sub, values, provenance) in &edits {
                     output.u32(*sub)?;
                     blob_out(&mut output, values)?;
+                    blob_out(&mut output, provenance)?;
                 }
             }
             return Ok(output);
         }
         let tag = match fragment {
-            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 => fragment & 15,
+            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 | 0x65 | 0x75 => fragment & 15,
             0..=3 | 8..=12 => return Err(Error::Encoding),
             // An opaque kind consumes neither a delivery ordinal nor an acknowledgment.
             _ => return Ok(Writer::success()),
@@ -334,6 +360,11 @@ impl Core {
                 }
             }
             5 => {
+                let recovered = if matches!(fragment, 0x65 | 0x75) {
+                    Some(list(&mut read, boolean)?)
+                } else {
+                    None
+                };
                 let plans = plans(blob(&mut read)?)?;
                 let mut identifiers = Reader::payload(blob(&mut read)?);
                 let bindings = if identifiers.remaining().starts_with(&MIXED_FRAME) {
@@ -374,8 +405,8 @@ impl Core {
                                     projected.push((subscription, views::read(read)?));
                                     continue;
                                 }
-                                4 => {
-                                    session.push(views::read_session(read)?);
+                                tag @ (4 | 5) => {
+                                    session.push(views::read_session(tag, read)?);
                                     continue;
                                 }
                                 0 => RowEdit::Put(Box::new(row(read)?)),
@@ -429,7 +460,9 @@ impl Core {
                         Response::decode(Some(id.clone()), blob(read)?).ok_or(Error::Encoding)?;
                     let outcome = match response {
                         Response::Busy { .. } => Outcome::Busy,
-                        Response::Rejected { .. } => Outcome::Refused,
+                        Response::Rejected { reason } => Outcome::Refused(reason),
+                        // The event may have taken effect, so it refuses no other.
+                        Response::Unknown => Outcome::Undisclosed,
                         Response::Settled(receipt) => match receipt.disposition {
                             Disposition::Committed { minted, .. } => {
                                 allocations = minted
@@ -442,7 +475,7 @@ impl Core {
                                     .collect();
                                 Outcome::Committed
                             }
-                            Disposition::Refused { .. } => Outcome::Refused,
+                            Disposition::Refused { reason } => Outcome::Refused(reason),
                             Disposition::Fault => Outcome::Fault,
                             Disposition::PlanChanged => Outcome::PlanChanged,
                             Disposition::Undisclosed => Outcome::Undisclosed,
@@ -456,7 +489,7 @@ impl Core {
                 })?;
                 read.finish_message()?;
                 self.browser
-                    .frame_with_views(
+                    .frame_from_host(
                         Frame {
                             sequence,
                             plans,
@@ -465,6 +498,7 @@ impl Core {
                         },
                         labels(label_bytes)?,
                         projected,
+                        recovered.as_deref(),
                     )
                     .map_err(refusal)?;
             }
@@ -473,10 +507,16 @@ impl Core {
                 let reason = read.byte()?;
                 // Not-found has distinct codes for directory and subscription requests.
                 let busy = reason == 1;
-                if busy {
-                    read.u32()?;
-                } else if reason != 0 && reason != 2 + u8::from(sub != 0) {
-                    return Err(Error::Encoding);
+                match reason {
+                    1 => {
+                        read.u32()?;
+                    }
+                    2 | 3 if reason != 2 + u8::from(sub != 0) => return Err(Error::Encoding),
+                    // A bound and its value.
+                    4 => {
+                        read.take(9)?;
+                    }
+                    _ => {}
                 }
                 read.finish_message()?;
                 self.browser
@@ -569,7 +609,7 @@ use evidence::decode as decode_binary;
 // Only the trusted host marks a negotiated live frame. Match both tables
 // before allowing a reference to allocate a copy of a confirmed window.
 fn reusable_subscription(fragment: u8, table: &[u8], deltas: &[u8]) -> Option<u32> {
-    if fragment != 0x55
+    if !matches!(fragment, 0x55 | 0x75)
         || !table.starts_with(&1u32.to_le_bytes())
         || deltas.get(..8)? != table.get(..8)?
         || deltas.get(8..12)? != [0; 4]
@@ -583,7 +623,8 @@ fn reusable_subscription(fragment: u8, table: &[u8], deltas: &[u8]) -> Option<u3
 fn compact_windows_require_one_matching_negotiated_live_delta() {
     let table = [1u32, 7, 0].map(u32::to_le_bytes).concat();
     assert_eq!(reusable_subscription(0x55, &table, &table), Some(7));
-    for tag in [5, 0x25] {
+    assert_eq!(reusable_subscription(0x75, &table, &table), Some(7));
+    for tag in [5, 0x25, 0x65] {
         assert_eq!(reusable_subscription(tag, &table, &table), None);
     }
     for header in [[2u32, 7, 0], [1, 8, 0], [1, 7, 2]] {
@@ -690,6 +731,7 @@ fn read_policy(
     } else {
         None
     };
+    use commonfabric_core_exec::runtime::MemberSubject;
     let space_members = if read.remaining().starts_with(&(u32::MAX - 2).to_le_bytes()) {
         read.u32()?;
         list(read, |r| {
@@ -697,8 +739,9 @@ fn read_policy(
                 id: id_from_bytes(&r.fixed()?),
                 role: read_role(r)?,
                 subject: match r.byte()? {
-                    0 => None,
-                    1 => Some(r.fixed()?),
+                    0 => MemberSubject::Everyone,
+                    1 => MemberSubject::Principal(r.fixed()?),
+                    2 => MemberSubject::Group(read_text(r)?),
                     _ => return Err(Error::Encoding),
                 },
             })
@@ -744,7 +787,7 @@ fn read_policy(
                 instance: id_from_bytes(&r.fixed()?),
                 plan: PlanHash(r.fixed()?),
                 view: ViewId(r.u32()?),
-                changes: views::read(r)?,
+                changes: views::read(r)?.into(),
             };
             record(r.remaining().len());
             Ok(mount)
@@ -784,8 +827,10 @@ fn guest_write(bytes: &[u8]) -> Result<Writer> {
 
     fn label(read: &mut Reader) -> Result<Label> {
         let label: Label = decode_binary(read)?;
+        commonfabric_core_kernel::validate_clauses(&label.confidentiality)
+            .map_err(|_| Error::Encoding)?;
         for clause in &label.confidentiality {
-            if !matches!(clause.as_slice(), [Atom::Expires(_)])
+            if !matches!(clause.as_slice(), [Atom::Expires(_) | Atom::Caveat { .. }])
                 && (clause.is_empty()
                     || !clause
                         .iter()
@@ -805,6 +850,33 @@ fn guest_write(bytes: &[u8]) -> Result<Writer> {
     let mut out = Writer::success();
     out.byte(Guest::can_write(&observed, &destination, requires_integrity).into())?;
     Ok(out)
+}
+
+#[test]
+fn a_guest_write_checks_caveat_encoding_on_both_sides() {
+    use commonfabric_core_kernel::{Atom, Label, PROMPT_RISK};
+    let request = |source: &str, target: &str| {
+        let mut bytes = Writer::payload();
+        bytes.bytes(wire::HEADER).unwrap();
+        for kind in [source, target] {
+            let label = Label {
+                confidentiality: vec![vec![Atom::Caveat {
+                    kind: kind.into(),
+                    source: [42; 32],
+                }]],
+                ..Default::default()
+            };
+            evidence::encode(&mut bytes, &label).unwrap();
+        }
+        bytes.byte(0).unwrap();
+        guest_write(&bytes.finish())
+    };
+    assert!(request(PROMPT_RISK, PROMPT_RISK).is_ok());
+    assert!(matches!(request("", PROMPT_RISK), Err(Error::Encoding)));
+    assert!(matches!(
+        request(PROMPT_RISK, "short"),
+        Err(Error::Encoding)
+    ));
 }
 
 fn labels(bytes: &[u8]) -> Result<Vec<(u32, commonfabric_core_kernel::Label)>> {
@@ -1041,9 +1113,11 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     }
     output.byte(0)?; // Evidence.
     // Tag 1 carries the executable the client used to bind this gesture.
-    output.u32(1)?;
+    output.u32(2)?;
     output.byte(1)?;
     blob_out(&mut output, &event.plan.0)?;
+    output.byte(statement::FIELD)?;
+    blob_out(&mut output, &stated(&event.provenance)?)?;
     let mut bytes = output.finish();
     let body = wire::HEADER.len() + 1 + 4;
     let length = (bytes.len() - body) as u32;
@@ -1051,9 +1125,50 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encodes the values that a new session gets. One that the message cannot hold
+/// Encodes what the page states about an event. The host adds the number of the
+/// delivery, because it numbers the deliveries to this core itself.
+fn stated(page: &Provenance) -> Result<Vec<u8>> {
+    let handle = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).ok();
+    let control = page.control.as_ref().and_then(|control| {
+        // A press on a control inside more patterns than that says nothing
+        // about its place.
+        if control.path.len() > place::MAX_PATH {
+            return None;
+        }
+        let steps = control.path.iter().map(|step| place::Step {
+            template: step.template.0,
+            row: *step.row.as_bytes(),
+            slot: step.slot,
+        });
+        Some(statement::Control {
+            sub_id: control.subscription,
+            node: control.node,
+            at: place::Occurrence {
+                space: handle(&control.space)?,
+                instance: handle(&control.instance)?,
+                path: steps.collect(),
+                plan: control.plan.0,
+                template: control.template.0,
+                row: control.row.map(|row| *row.as_bytes()),
+                mount: control.mount,
+            },
+        })
+    });
+    statement::Statement {
+        delivery: None,
+        control,
+        provenance: statement::Provenance {
+            trigger: page.trigger.clone(),
+            arguments: page.arguments.clone(),
+            fields: page.fields.clone(),
+        },
+    }
+    .encode()
+}
+
+/// Selects the values that a subscription gets. One that the message cannot hold
 /// stays in this tab alone.
-fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
+fn resumed_values(values: SessionFields) -> Result<SessionFields> {
     let encode = |values: &SessionFields| session_values(values, &Default::default());
     let mut room = MAX_SESSION_VALUES;
     let mut kept = SessionFields::new();
@@ -1067,7 +1182,7 @@ fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
             kept.insert(slot, value);
         }
     }
-    encode(&kept)
+    Ok(kept)
 }
 
 /// Encodes the values of a tab that an event carries. The lists follow the
@@ -1564,6 +1679,25 @@ impl Core {
         Some(write.finish())
     }
 
+    /// Replaces predicted row names with stored IDs before the host checks
+    /// references and logs the arguments and tab values for replay.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resolve_rows(
+        arguments: &[u8],
+        session: &[u8],
+        created: &NewRows,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let argument = Self::decode_arguments(arguments, &label, created, true)?;
+        let Value::Record(fields) = &*argument.value else {
+            return None;
+        };
+        let values = Self::tab_values(session, &label, created)?;
+        let mut writer = Writer::payload();
+        output_record(&mut writer, fields, &Causes::new()).ok()?;
+        Some((writer.finish(), tab_values(&values, &Causes::new()).ok()?))
+    }
+
     /// Decodes the tab's fields and lists that an event carries, with the
     /// host-supplied label. Each field and each list occurs once.
     pub fn tab_values(
@@ -1713,11 +1847,11 @@ mod tests {
 
     /// Returns a page that has just refused more plans than it can hold.
     fn overfull() -> Core {
-        let plan = |i: u8| PlanBytes {
-            hash: PlanHash([i; 32]),
+        let plan = |i: u16| PlanBytes {
+            hash: PlanHash(i.to_le_bytes().repeat(16).try_into().unwrap()),
             bytes: vec![],
         };
-        let (core, refused) = opened(PlanHash([0; 32]), (0..33).map(plan).collect());
+        let (core, refused) = opened(PlanHash([0; 32]), (0..257).map(plan).collect());
         assert_eq!(refused, Some(Refusal::Limit));
         core
     }
@@ -1753,7 +1887,7 @@ mod tests {
         let mut core = overfull();
         assert_eq!(
             core.page_reply(Err(Error::Limit)),
-            Writer::error("limit_exceeded", "plans 32")
+            Writer::error("limit_exceeded", "plans 256")
         );
         assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
     }
@@ -1831,14 +1965,18 @@ mod tests {
             owning_row: None,
             arguments: PlanTable::new(),
             dependencies: vec![vec![0xdd]],
+            provenance: Default::default(),
         })
         .unwrap();
         let mut expected = vec![
-            0x43, 0x52, 0x41, 0x42, 1, 3, 91, 0, 0, 0, 1, 0, 0, 0, 0xaa, 1, 0, 0, 0, 0xbb, 1, 0, 0,
-            0, 0xcc, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0x5e, 0x40, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xdd, 0, 1, 0, 0, 0, 1, 32, 0, 0, 0,
+            0x43, 0x52, 0x41, 0x42, 1, 3, 121, 0, 0, 0, 1, 0, 0, 0, 0xaa, 1, 0, 0, 0, 0xbb, 1, 0,
+            0, 0, 0xcc, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0x5e, 0x40, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xdd, 0, 2, 0, 0, 0, 1, 32, 0, 0, 0,
         ];
         expected.extend([0x12; 32]);
+        // Nothing is known about the control or the values.
+        expected.extend([12, 25, 0, 0, 0]);
+        expected.extend([0; 25]);
         assert_eq!(bytes, expected);
     }
 
@@ -1916,6 +2054,78 @@ mod tests {
         assert!(resolved.is_none());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_predicted_row_resolves_in_arguments_and_tab_values_together() {
+        use commonfabric_core_exec::{Reference, RowKey, client::Creation};
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let row = |id| RowKey {
+            relation: RelationId(3),
+            id: id_from_bytes(&[id; 32]),
+        };
+        let place = Some(Place::new([4; 32]));
+        let cause = AllocationCause {
+            event: vec![1],
+            creation: Creation {
+                site: SiteId([5; 32]),
+                ordinal: 0,
+                place,
+            },
+        };
+        let causes = Causes::from([(row(6).id, cause)]);
+        let encode = |owner: RowKey| {
+            let field = Datum::new(
+                Value::Reference(Reference::Field {
+                    row: owner.clone(),
+                    field: FieldId(2),
+                    writable: true,
+                }),
+                label.clone(),
+            );
+            let mut arguments = Writer::payload();
+            output_record(&mut arguments, &[(0, field.clone())].into(), &causes).unwrap();
+            let values = TabValues {
+                fields: [((owner, FieldId(7)), field.clone())].into(),
+                lists: [(
+                    RelationId(8),
+                    vec![TabRow {
+                        id: row(9).id,
+                        fields: [(FieldId(1), field)].into(),
+                    }],
+                )]
+                .into(),
+            };
+            (arguments.finish(), values)
+        };
+        let (arguments, mut values) = encode(row(6));
+        let tab = tab_values(&values, &causes).unwrap();
+        let mut rows = NewRows::default();
+        assert_eq!(Core::resolve_rows(&arguments, &tab, &rows), None);
+        rows.insert(
+            &[1],
+            vec![outcome::Minted {
+                site: [5; 32],
+                ordinal: 1,
+                place,
+                id: [10; 32],
+            }],
+        );
+        let (stored, expected) = encode(row(10));
+        let resolved = Core::resolve_rows(&arguments, &tab, &rows).unwrap();
+        assert_eq!(resolved.0, stored);
+        assert_eq!(
+            Core::tab_values(&resolved.1, &label, &NewRows::default()),
+            Some(expected)
+        );
+
+        // The two names now denote the same field. Neither value may win.
+        values
+            .fields
+            .insert((row(10), FieldId(7)), Datum::new(Value::Null, label));
+        let duplicate = tab_values(&values, &causes).unwrap();
+        assert_eq!(Core::resolve_rows(&arguments, &duplicate, &rows), None);
+    }
+
     #[test]
     fn outbound_provisional_owner_and_nested_reference_use_the_same_cause() {
         use commonfabric_core_exec::{Reference, RowKey, client::Creation};
@@ -1953,6 +2163,7 @@ mod tests {
             owning_row: Some(provisional),
             arguments: [(0, nested)].into(),
             dependencies: vec![vec![0x44]],
+            provenance: Default::default(),
         };
         let bytes = event_message(&event).unwrap();
         assert_eq!(bytes, event_message(&event).unwrap());
@@ -2047,8 +2258,63 @@ mod tests {
         );
     }
 
+    fn refused_request(sub: u32, reason: u8, detail: &[u8]) -> Vec<u8> {
+        let mut request = b"CRAB\x01\x06".to_vec();
+        request.extend((21 + detail.len() as u32).to_le_bytes());
+        request.extend(1u64.to_le_bytes());
+        request.extend(sub.to_le_bytes());
+        request.extend(1u32.to_le_bytes());
+        request.push(reason);
+        request.extend(detail);
+        request.extend([0; 4]);
+        request
+    }
+
+    /// A mounted view can be refused at a limit, or for a plan that the server
+    /// cannot run. The host says which.
     #[test]
-    fn accepts_a_row_client_refusal_and_releases_once() {
+    fn accepts_each_refusal_reason() {
+        let limit = [1, 0, 0, 0, 1, 0, 0, 0, 0];
+        let retry = 250u32.to_le_bytes();
+        for (sub, reason, detail) in [
+            (7, 0, &[][..]),
+            (7, 1, &retry),
+            (0, 2, &[]),
+            (7, 3, &[]),
+            (7, 4, &limit),
+            (7, 5, &[]),
+            (7, 6, &[]),
+            (7, 7, &[]),
+        ] {
+            let reply = Core::default().deliver(&refused_request(sub, reason, detail));
+            assert_eq!(reply, b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0");
+        }
+    }
+
+    #[test]
+    fn a_malformed_refusal_leaves_the_delivery_number_free() {
+        let mut core = Core::default();
+        // A busy reply carries its delay. A limit carries its kind and value.
+        // The two missing-target codes belong to different requests.
+        for (sub, code, detail) in [
+            (7, 1, &[0; 3][..]),
+            (7, 2, &[]),
+            (0, 3, &[]),
+            (7, 4, &[0; 8]),
+        ] {
+            let reply = core.deliver(&refused_request(sub, code, detail));
+            assert_eq!(reply[5], 1, "subscription {sub}, reason {code}");
+        }
+        let mut missing = refused_request(7, 5, &[]);
+        missing[22..26].fill(0);
+        assert_eq!(core.deliver(&missing)[5], 1);
+        assert_eq!(core.deliver(&refused_request(7, 5, &[]))[5], 0);
+        // A reason that this build does not know is whole without a detail.
+        assert_eq!(Core::default().deliver(&refused_request(7, 8, &[]))[5], 0);
+    }
+
+    #[test]
+    fn a_refused_subscription_ends_once_with_its_id() {
         let mut core = Core::default();
         let request = [
             0x43, 0x52, 0x41, 0x42, 1, 6, 21, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0,
@@ -2061,12 +2327,31 @@ mod tests {
         let tick = b"CRAB\x01\0\0\0\0\0\0\0\0";
         assert_eq!(
             core.tick(tick),
-            b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x08\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
+            b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x11\x07\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
         );
         assert_eq!(core.deliver(&request)[5], 1);
         assert_eq!(
             core.tick(tick),
             b"CRAB\x01\0\0\0\0\0\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
         );
+    }
+
+    #[test]
+    fn t_conn_19_an_unknown_reason_refuses_only_its_subscription() {
+        let refuse = |reason| {
+            let mut core = Core::default();
+            let mut request =
+                *b"CRAB\x01\x06\x15\0\0\0\x01\0\0\0\0\0\0\0\x07\0\0\0\x01\0\0\0\0\0\0\0\0";
+            request[26] = reason;
+            let delivered = core.deliver(&request);
+            (delivered, core.tick(b"CRAB\x01\0\0\0\0\0\0\0\0"))
+        };
+        let refused = refuse(0);
+        assert_eq!(refused.0[5], 0);
+        for unknown in [8, 200, 255] {
+            assert_eq!(refuse(unknown), refused);
+        }
+        // This reason is for a request that names no subscription.
+        assert_eq!(refuse(2).0[5], 1);
     }
 }

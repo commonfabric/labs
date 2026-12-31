@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 
+import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 import { forwardActivation } from "@commonfabric/ui-handles";
 
@@ -9,6 +10,7 @@ import {
   type Change,
   componentBindings,
   decodeClientMessage,
+  decodeServerMessage,
   encodeMessage,
   type EventArgument,
   type EventMessage,
@@ -23,6 +25,10 @@ import {
 } from "../../src/mod.ts";
 import type { RenderBatch, SubmitResult } from "../../src/host/core-codec.ts";
 import type { RowTransportListener } from "../../src/host/transport.ts";
+import { KeptPlans } from "../../src/host/kept-plans.ts";
+import { EngineSession } from "../../src/driver/engine.ts";
+import { writePlanTable } from "../../src/protocol/plan-table.ts";
+import { signedSocket } from "../session.fixture.ts";
 import { readEnvelope } from "../../src/protocol/binary.ts";
 import { ReviewLabels, snapshotDigest } from "../../src/trusted/interaction.ts";
 import { gesturePayload } from "../../src/trusted/review.ts";
@@ -228,6 +234,12 @@ interface PageOptions {
 
   /** The price in the page's URL, which the page keeps in step with its own. */
   readonly linked?: string;
+
+  /** Reads the first delivery as a session does, before the host gets it. */
+  readonly receive?: (first: Bytes) => Bytes;
+
+  /** The table of plans in the first delivery. */
+  readonly plans?: Bytes;
 }
 
 /**
@@ -250,6 +262,8 @@ async function page(
     withPending,
     drawn,
     linked,
+    receive = (first) => first,
+    plans = none,
   }: PageOptions = {},
 ) {
   const { document, root } = testDom();
@@ -404,7 +418,7 @@ async function page(
     kind: "Mount",
     instance: 1,
     templateKey: key(1, plan),
-    parent: { kind: "root" },
+    parent: { kind: "root", subId: 1 },
   };
   let templates = screen;
   let changes: Change[] = [
@@ -429,6 +443,9 @@ async function page(
 
   /** The gestures that the core has taken, in order. */
   const taken: unknown[] = [];
+
+  /** The tables of plans that the core has been given. */
+  const given: Bytes[] = [];
 
   /**
    * The type of each event that passed `submit()`, and whether its element was
@@ -494,6 +511,10 @@ async function page(
     },
     core: {
       deliver(bytes) {
+        if (readEnvelope(bytes).kind === 4) {
+          const message = decodeServerMessage(bytes);
+          if (message.kind === "first") given.push(message.plans);
+        }
         // A new session has no values of its own to return.
         const taken = reply(
           readEnvelope(bytes).kind === endSession ? undefined : { changes: [] },
@@ -505,6 +526,7 @@ async function page(
         const event: EventMessage = {
           kind: "event",
           clientEventId: eventId(events + 1),
+          statement: new Uint8Array(25),
           space: elsewhere ? row : plan,
           instance: row,
           handler: 1,
@@ -531,6 +553,8 @@ async function page(
         taken.push(payload?.value ?? payload?.message ?? "press");
         return none;
       },
+      encodeLocate: () => none,
+      decodeLocate: () => [],
       decodeSubmit: batch,
       decodeChanges: batch,
       encodeDelivery: (bytes) => bytes,
@@ -633,7 +657,7 @@ async function page(
       w.u32(batches.push(take()) - 1);
       list = w.finish();
     }
-    listener!.receive(encodeMessage({
+    listener!.receive(receive(encodeMessage({
       kind: "first",
       changes: list,
       seq,
@@ -643,7 +667,8 @@ async function page(
       rows: view,
       supportRows: none,
       ...tables,
-    }));
+      plans,
+    })));
     paint();
   };
   first({ 0: "", 1: "$10" });
@@ -658,6 +683,7 @@ async function page(
     host,
     sent,
     taken,
+    given,
     submitted,
     refusals,
     made,
@@ -761,6 +787,7 @@ async function page(
     unrelated() {
       host.submit({
         instance: 1,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: {},
@@ -1312,12 +1339,23 @@ describe("a press on a reviewed control", () => {
     expect(f.refusals).toEqual([]);
   });
 
-  it("is refused after a first one whose failure has no message", async () => {
+  it("keeps the server fault of the first press", async () => {
     await using f = await page([1]);
     await f.press();
     await f.press();
     f.deliver({ 1: "$20" }, [
       { kind: "fault", clientEventId: eventId(1), generation: 1n },
+    ]);
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("is refused when the server did not disclose the first outcome", async () => {
+    await using f = await page([1]);
+    await f.press();
+    await f.press();
+    f.deliver({ 1: "$20" }, [
+      { kind: "undisclosed", clientEventId: eventId(1), generation: 1n },
     ]);
     expect(f.sent).toHaveLength(1);
     expect(f.refusals).toHaveLength(1);
@@ -1540,6 +1578,7 @@ describe("a press on a reviewed control", () => {
     f.addRow("Bob");
     f.host.submit({
       instance: 1,
+      subId: 1,
       bindingIndex: 0,
       eventType: "click",
       handles: {},
@@ -1581,6 +1620,19 @@ describe("a press on a reviewed control", () => {
     expect([...f.made]).toEqual([[eventId(1), 1000], [eventId(2), 1000]]);
   });
 
+  for (const confirmed of [false, true]) {
+    const how = confirmed ? "with" : "without";
+    it(`names the delivery that the person saw, ${how} a confirmation`, async () => {
+      await using f = await page([0], "input", { confirmed });
+      const pressed = f.press();
+      // The page shows the second delivery before the press is sent.
+      f.deliver({ 1: "$11" });
+      await pressed;
+      const statement = f.sent[0].statement!.slice();
+      expect(new DataView(statement.buffer).getBigUint64(0, true)).toBe(1n);
+    });
+  }
+
   describe("on the server's drawing", () => {
     const pages = {
       "a button": { press: "press", options: {} },
@@ -1602,6 +1654,8 @@ describe("a press on a reviewed control", () => {
         await f.render();
         expect(f.taken).toEqual([press]);
         expect(f.sent).toHaveLength(1);
+        const statement = f.sent[0].statement!.slice();
+        expect(new DataView(statement.buffer).getBigUint64(0, true)).toBe(1n);
         f.expectSigned(f.sent[0], { 1: "$10" });
         expect(f.refusals).toEqual([]);
       });
@@ -1617,6 +1671,44 @@ describe("a press on a reviewed control", () => {
         f.expectSigned(f.sent[0], { 1: "$10" });
       });
     }
+
+    it("waits for a core that gets its plans from the browser's storage", async () => {
+      const bytes = Uint8Array.of(1, 2, 3);
+      const hash = sha256(bytes).toHex();
+      const whole = writePlanTable(new Map([[hash, bytes]]));
+      const scope = {};
+      const reader = { server: "server", principal: "viewer", space: plan };
+      const owner = { keys: ["link"], holds: () => true };
+      await new KeptPlans(scope, reader, owner).keep(whole);
+      const kept = new KeptPlans(scope, reader, owner);
+      await kept.loaded;
+      const session = new EngineSession(signedSocket(), {
+        fill: (table) => kept.fill(table),
+        refused() {},
+      });
+
+      await using f = await page([1], "input", {
+        drawn: "$10",
+        plans: writePlanTable(new Map([[hash, none]])),
+        receive(first) {
+          const message = decodeServerMessage(first);
+          if (message.kind !== "first") throw new Error("Expected a baseline");
+          const read = session.receive(message, first);
+          if (read?.kind !== "first") throw new Error("Expected a baseline");
+          return encodeMessage(read);
+        },
+      });
+      await f.press();
+
+      // The core has the plans before it has a gesture.
+      expect(f.given).toEqual([whole]);
+      expect(f.taken).toEqual([]);
+      await f.render();
+      expect(f.taken).toEqual(["press"]);
+      expect(f.sent).toHaveLength(1);
+      f.expectSigned(f.sent[0], { 1: "$10" });
+      expect(f.refusals).toEqual([]);
+    });
 
     it("is refused if the core draws the same values again", async () => {
       await using f = await page([1], "input", { drawn: "$10" });

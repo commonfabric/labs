@@ -29,8 +29,6 @@ pub mod render;
 pub mod requests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod roles;
-#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
-pub mod rules;
 pub mod runtime;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod scalar;
@@ -199,8 +197,6 @@ mod browser_fixture;
 #[path = "../../tests/recompute/mod.rs"]
 mod recompute;
 
-pub mod mirror;
-pub mod remote;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod space_instance;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]

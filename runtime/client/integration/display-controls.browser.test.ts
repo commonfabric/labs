@@ -18,6 +18,8 @@ const tags = [
   "cf-heading",
   "cf-text",
   "cf-separator",
+  "cf-progress",
+  "cf-hover-reveal",
   "cf-chip",
   "cf-list-item",
   "cf-keybind",
@@ -83,6 +85,16 @@ describe("display controls in a native view", { ignore: unitOnly }, () => {
           ).toBe("horizontal");
           expect(await page.locator("cf-chip .chip-label").textContent())
             .toContain("Alice");
+          const progress = page.locator("cf-progress");
+          expect(await progress.getAttribute("aria-valuemax")).toBe("4");
+          expect(await progress.getAttribute("aria-valuenow")).toBe("0");
+          const reveal = page.locator("cf-hover-reveal");
+          expect(await reveal.getAttribute("revealed")).toBeNull();
+          expect(
+            await reveal.locator('[slot="actions"]').evaluate((node) =>
+              node.assignedSlot?.getAttribute("name")
+            ),
+          ).toBe("actions");
 
           await commitGesture(
             live,
@@ -90,12 +102,15 @@ describe("display controls in a native view", { ignore: unitOnly }, () => {
           );
           await page.getByText("Taps: 1").waitFor();
           await page.locator('cf-text[tone="success"]').waitFor();
+          await page.locator('cf-progress[aria-valuenow="1"]').waitFor();
+          expect(await progress.getAttribute("aria-valuetext")).toBe("25%");
 
           await commitGesture(
             live,
             () => page.locator("cf-chip .chip-remove").click(),
           );
           await page.getByText("Removals: 1").waitFor();
+          await page.locator("cf-hover-reveal[revealed]").waitFor();
           expect(await page.getByText("Taps: 1").count()).toBe(1);
 
           await commitGesture(

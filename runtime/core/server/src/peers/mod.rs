@@ -1,67 +1,173 @@
-//! Authenticated, multiplexed RPC between pinned native server principals.
-//! The host owns space routing, admission, clocks and the single writer.
+//! A pinned link for following a publication. The follower reads the list of
+//! releases, then asks for the material it needs on the same connection.
 
-mod client;
-mod federation;
-pub mod membership;
-pub mod topology;
-pub mod watch;
-pub use federation::Control;
-mod node;
 mod wire;
 
-pub(crate) use client::WeakPeer;
-pub use client::{Peer, Pending, RemoteMirror};
-pub use node::{
-    Access, Incoming, Notice, Publication, Query, Reply, Request, RevocationLease,
-    RevocationMirror, Revoked,
+use std::{io::Write, net::TcpStream, sync::Mutex, time::Duration};
+
+use commonfabric_core_abi::material::{MaterialRequest, MaterialResponse};
+use commonfabric_core_identity::{MlDsa65Did, SigningKey};
+
+use self::{
+    Failure::Refusal,
+    wire::{Frame, Kind, Traffic, fields, fixed, pack},
 };
-pub use wire::Kind;
 
-use commonfabric_core_exec::remote::{Failure, Missing};
+type Key = [u8; 32];
+type Outcome<T> = Result<T, Failure>;
 
-commonfabric_core_store::fence_mldsa65!(Identity);
+#[derive(Debug)]
+pub(crate) enum Failure {
+    Refusal,
+    Unavailable(Missing),
+}
+
+#[derive(Debug)]
+pub(crate) enum Missing {
+    Unreachable,
+}
 
 fn disconnected<T>(_: T) -> Failure {
     Failure::Unavailable(Missing::Unreachable)
 }
 
 fn invalid<T>(_: T) -> Failure {
-    Failure::Refusal
+    Refusal
 }
 
-/// Topology errors mark a mounted input Unavailable(Error). They are
-/// distinct from the authority denying a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PeerError {
-    Refusal,
-    Unavailable(Missing),
-    TopologyError,
+pub(crate) enum Request {
+    Releases {
+        source: Key,
+        lineage: Key,
+        proof: Vec<u8>,
+    },
+    Material(MaterialRequest),
 }
-pub type PeerResult<T> = Result<T, PeerError>;
 
-impl From<Failure> for PeerError {
-    fn from(error: Failure) -> Self {
-        match error {
-            Failure::Refusal => Self::Refusal,
-            Failure::Unavailable(m) => Self::Unavailable(m),
-        }
+pub(crate) enum Reply {
+    Releases(Vec<u8>),
+    Material(MaterialResponse),
+}
+
+struct Connection {
+    stream: TcpStream,
+    send: Traffic,
+    receive: Traffic,
+    timeout: Duration,
+}
+
+impl Connection {
+    fn write(&mut self, frame: Frame) -> Outcome<()> {
+        let mut bytes = Vec::new();
+        self.send.seal(&frame, &mut bytes)?;
+        self.stream.write_all(&bytes).map_err(disconnected)
+    }
+
+    fn read(&mut self) -> Outcome<Frame> {
+        self.receive.receive(&mut self.stream, self.timeout)
     }
 }
 
-impl From<commonfabric_core_ir::plan::UnavailableReason> for PeerError {
-    fn from(_: commonfabric_core_ir::plan::UnavailableReason) -> Self {
-        Self::TopologyError
-    }
+pub(crate) struct Peer {
+    remote: MlDsa65Did,
+    connection: Mutex<Connection>,
+    // The directory can interrupt a blocked read until this link closes.
+    _done: tokio::sync::oneshot::Sender<()>,
 }
 
-// Single-stage executor APIs only distinguish unavailable bindings from denials.
-impl From<PeerError> for Failure {
-    fn from(error: PeerError) -> Self {
-        match error {
-            PeerError::Refusal => Self::Refusal,
-            PeerError::Unavailable(m) => Self::Unavailable(m),
-            PeerError::TopologyError => Self::Unavailable(Missing::Binding),
+impl Peer {
+    pub(crate) fn open(
+        mut stream: TcpStream,
+        key: &SigningKey,
+        remote: MlDsa65Did,
+        secret: &Key,
+        timeout: Duration,
+        done: tokio::sync::oneshot::Sender<()>,
+    ) -> Outcome<Self> {
+        stream.set_nodelay(true).map_err(disconnected)?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(disconnected)?;
+        let (send, receive) = wire::authenticate(&mut stream, key, &remote, secret, timeout)?;
+        Ok(Self {
+            remote,
+            connection: Mutex::new(Connection {
+                stream,
+                send,
+                receive,
+                timeout,
+            }),
+            _done: done,
+        })
+    }
+
+    pub(crate) fn remote(&self) -> &MlDsa65Did {
+        &self.remote
+    }
+
+    /// Only the follower initiates a request, with one outstanding at a time.
+    fn request(&self, kind: Kind, body: Vec<u8>) -> Outcome<Vec<u8>> {
+        let mut link = self.connection.lock().unwrap();
+        let id = link.send.next()?;
+        link.write(Frame {
+            kind,
+            reply: false,
+            id,
+            body,
+        })?;
+        let answer = link.read()?;
+        if !answer.reply || answer.kind != kind || answer.id != id {
+            return Err(Refusal);
         }
+        wire::unpack_response(&answer.body)
+    }
+
+    pub(crate) fn releases(&self, source: Key, lineage: Key, proof: &[u8]) -> Outcome<Vec<u8>> {
+        self.request(Kind::Releases, pack(&[&source, &lineage, proof])?)
+    }
+
+    pub(crate) fn material(&self, req: &MaterialRequest) -> Outcome<Vec<u8>> {
+        let bytes = self.request(Kind::Material, req.encode().ok_or(Refusal)?)?;
+        req.decode_response(&bytes)
+            .and_then(|r| r.material)
+            .ok_or(Refusal)
+    }
+
+    /// The source authorizes each request separately, including each read
+    /// after the release list.
+    pub(crate) fn serve(&self, handle: impl FnOnce(Request) -> Option<Reply>) -> Outcome<()> {
+        let mut link = self.connection.lock().unwrap();
+        let Frame {
+            kind,
+            reply,
+            id,
+            body,
+        } = link.read()?;
+        if reply {
+            return Err(Refusal);
+        }
+        let request = match kind {
+            Kind::Releases => {
+                let [source, lineage, proof] = fields(&body)?;
+                Request::Releases {
+                    source: fixed(source)?,
+                    lineage: fixed(lineage)?,
+                    proof: proof.to_vec(),
+                }
+            }
+            Kind::Material => Request::Material(MaterialRequest::decode(&body).ok_or(Refusal)?),
+            Kind::Hello | Kind::Proof => return Err(Refusal),
+        };
+        let answer = match (kind, handle(request)) {
+            (Kind::Releases, Some(Reply::Releases(bytes))) => Ok(bytes),
+            (Kind::Material, Some(Reply::Material(response))) => response.encode().ok_or(Refusal),
+            _ => Err(Refusal),
+        };
+        link.write(Frame {
+            kind,
+            reply: true,
+            id,
+            body: wire::response(answer)?,
+        })
     }
 }

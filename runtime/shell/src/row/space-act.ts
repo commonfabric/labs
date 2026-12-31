@@ -43,7 +43,13 @@ import {
   resumeRun,
   stepId,
 } from "./leave.ts";
-import { committed, reviewMembership, reviewRows } from "./members.ts";
+import {
+  committed,
+  creationError,
+  installed as checkInstallation,
+  reviewMembership,
+  reviewRows,
+} from "./members.ts";
 import {
   type Connect,
   directoryFor,
@@ -524,6 +530,41 @@ async function roomProposal(
   };
 }
 
+/**
+ * Whether the plan at the end of `succession` is what the space's server made
+ * from the source of `plan` (LIFE-99). View 8 lists the replacements, each as
+ * the old plan, the new one and a byte, which is two if the server compiled the
+ * new plan from the source of the old one.
+ */
+export function isRecompiled(succession: string, plan: string): boolean {
+  let same = false;
+  for (let at = 0; at < succession.length; at += 130) {
+    const old = succession.slice(at, at + 64);
+    same = (same || old === plan) &&
+      succession.slice(at + 128, at + 130) === "02";
+  }
+  return same;
+}
+
+/**
+ * Whether the space runs `plan`, or what its server made from the same source.
+ * Returns nothing if `lineage` is not installed.
+ */
+export async function runs(
+  connection: DeviceConnection,
+  lineage: string,
+  plan: string,
+): Promise<boolean | undefined> {
+  let result: boolean | undefined;
+  for await (const field of catalog(connection, 8)) {
+    if (field(1) !== lineage) continue;
+    const succession = field(6);
+    result = field(2) === plan ||
+      typeof succession === "string" && isRecompiled(succession, plan);
+  }
+  return result;
+}
+
 async function install(
   connect: Connect,
   room: Room,
@@ -534,12 +575,9 @@ async function install(
   const { driver } = connection;
   const { lineage, release, planHash } = room;
   const source = localSpace(room.source);
-  let installed = false;
-  for await (const field of catalog(connection, 8)) {
-    if (field(1) !== lineage) continue;
-    if (planHash && field(2) !== planHash) throw new Error("Room plan changed");
-    installed = true;
-  }
+  const running = await runs(connection, lineage, planHash);
+  if (planHash && running === false) throw new Error("Room plan changed");
+  const installed = running !== undefined;
   if (!installed && release) {
     let follows = false;
     for await (const field of catalog(connection, 17)) {
@@ -585,9 +623,7 @@ async function install(
       condition: { kind: "first" },
       clientEventId: id("save"),
     });
-    if (result.kind !== "accepted" || result.outcome.kind !== "committed") {
-      throw new Error("Room installation refused");
-    }
+    checkInstallation(result);
   }
   const address = rootAddress(did);
   const current = await driver.resolve(address);
@@ -619,7 +655,9 @@ async function install(
   }
   const root = await resolve(connect, address);
   if (
-    root.api.lineage !== lineage || (planHash && root.api.planHash !== planHash)
+    root.api.lineage !== lineage ||
+    (planHash && root.api.planHash !== planHash &&
+      !await runs(connection, lineage, planHash))
   ) {
     throw new Error("Room root changed");
   }
@@ -636,7 +674,8 @@ async function members(connection: DeviceConnection) {
     if (subject?.kind !== "bytes" || role?.kind !== "enum") {
       throw new Error("Invalid membership");
     }
-    result.set(membershipSubject(subject.value), roles[role.value]);
+    const name = membershipSubject(subject.value);
+    if (name !== undefined) result.set(name, roles[role.value]);
   }
   return result;
 }
@@ -700,10 +739,15 @@ async function driveRoom(
           requestId: connection.nextRequest(),
           genesis: room.genesis,
         });
-        if (
-          response.kind !== "created" || response.result.kind !== "created" ||
-          response.result.space !== room.genesis.space
-        ) throw new Error("Creation refused");
+        if (response.kind !== "created") {
+          throw new Error("Unexpected creation reply");
+        }
+        if (response.result.kind !== "created") {
+          throw creationError(response.result.kind);
+        }
+        if (response.result.space !== room.genesis.space) {
+          throw new Error("Unexpected space");
+        }
       },
       install: (id) => install(connect, room, did, id),
       async remaining() {
@@ -984,6 +1028,8 @@ async function askSpace(
   if (space.kind !== "found" && space.kind !== "notFound") {
     throw new Error("Space unavailable");
   }
+  // A former member can no longer resolve ~space. As in membershipTarget.me,
+  // notFound ends the listing, while an unavailable deployment leaves it alone.
   const instance = space.kind === "found" ? space.entity : "";
   const target = membershipTarget(
     driver,
@@ -993,6 +1039,29 @@ async function askSpace(
     instance,
   );
   return { instance, target, entry: instance ? await target.me() : undefined };
+}
+
+/**
+ * A pattern can commit a leave without a shell proposal. Confirm that the
+ * listed membership ended before removing it from Home. A view can also
+ * close for reasons that have nothing to do with membership.
+ */
+export async function reconcileMembership(
+  connect: Connect,
+  home: PersonalDirectory,
+  did: string,
+) {
+  if (did === home.principal) return false;
+  const saved = (await home.spaces()).find((s) => s.did === did);
+  if (!saved) return false;
+  const { instance, entry } = await askSpace(connect, home, did);
+  if (entry?.membershipId === saved.membershipId) return false;
+  await endLeave(
+    home,
+    { did, instance, membershipId: saved.membershipId },
+    entry,
+  );
+  return true;
 }
 
 /** Returns every interrupted action that gives up this same membership. */

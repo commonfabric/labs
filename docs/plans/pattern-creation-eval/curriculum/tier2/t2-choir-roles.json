@@ -134,6 +134,6 @@
       }
     ],
     "changes": [],
-    "notes": "Enable sender_role and grant Caleb the sender role. Use RequiresOwner for both lock transitions and cancellation. AdmitsSender also admits higher roles, so check the submitting principal. While the program is locked, call the availability verb directly as Noah and Hannah. Require both attempts to fail without a record or receipt, then verify Caleb can submit. Test refusals through direct calls as well as myRole-guided views. The stranger has no membership."
+    "notes": "Grant Caleb the sender role. Use RequiresOwner for both lock transitions and cancellation. AdmitsSender also admits higher roles, so check the submitting principal. While the program is locked, call the availability verb directly as Noah and Hannah. Require both attempts to fail without a record or receipt, then verify Caleb can submit. Test refusals through direct calls as well as myRole-guided views. The stranger has no membership."
   }
 }

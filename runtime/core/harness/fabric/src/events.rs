@@ -102,9 +102,12 @@ pub(super) fn outcome(
         Some("withheld") => view.text.push(Span::Text(
             "The action was taken. Its result is unavailable.".into(),
         )),
-        Some("undisclosed") => view
-            .text
-            .push(Span::Text("The action was received.".into())),
+        // The text is the same whether the event was applied or refused (CALL-16).
+        Some("undisclosed") => view.text.push(Span::Text(
+            "The action was received. Its outcome is not shown to you, because it depends on \
+             data outside your access. Do not send it again."
+                .into(),
+        )),
         Some("refused" | "rejected") => {
             let class = Class::new(raw["class"].as_str().ok_or("Missing refusal class")?)?;
             out.disposition = if raw["status"] == "rejected" && !save {
@@ -122,8 +125,8 @@ pub(super) fn outcome(
             }
             .cloned();
         }
-        Some("fault") => out = failed(Class::fault(), false, bound),
-        Some("plan-changed") => out = failed(Class::plan_changed(), false, bound),
+        Some("fault") => out = failed(Class::fault(), false, &label),
+        Some("plan-changed") => out = failed(Class::plan_changed(), false, &label),
         _ => return Err("Unrecognized server outcome".into()),
     }
     view.field_referents = out.view.take().unwrap_or_default().field_referents;
@@ -233,6 +236,8 @@ impl Engine {
             return Err(client::usage("Unknown tool").into());
         }
         let mut proposal = None;
+        let read = self.with_references(call.context.conversation.clone(), call.references);
+        let limits = &readers::stated(&read);
         self.client.submit_through(None)?;
         if entry.is_some() {
             // The call was sent before. A second time, it goes as it went.
@@ -243,6 +248,13 @@ impl Engine {
                 proposal = Some(args);
             }
             None
+        } else if matches!(
+            name,
+            "fabric_save" | "fabric_instantiate" | "fabric_name" | "fabric_bind" | "fabric_remove"
+        ) && !read.0.fits_unlabeled_action()
+        {
+            // These operations carry the verified reader bound alone.
+            return Ok(Some(failed(Class::label(), false, &read)));
         } else if name == "fabric_save" {
             let base = space(&self.target)?;
             self.aim_at(call, name, id).await?;
@@ -311,7 +323,13 @@ impl Engine {
             self.aim_at(call, name, id).await?;
             Some(
                 self.client
-                    .call_pinned(&export(&base, verb)?, args, id, self.catalog.space_plan)
+                    .call_pinned(
+                        &export(&base, verb)?,
+                        args,
+                        id,
+                        self.catalog.space_plan,
+                        limits,
+                    )
                     .await,
             )
         } else {
@@ -392,14 +410,14 @@ impl Engine {
                 self.aim(call, &inbox).await?;
                 Some(
                     self.client
-                        .call_pinned(&export(&inbox, "propose")?, offer, id, plan)
+                        .call_pinned(&export(&inbox, "propose")?, offer, id, plan, limits)
                         .await,
                 )
             } else {
                 self.aim(call, &address).await?;
                 Some(
                     self.client
-                        .call_pinned(&export(&address, &e.name)?, args, id, plan)
+                        .call_pinned(&export(&address, &e.name)?, args, id, plan, limits)
                         .await,
                 )
             }
@@ -655,6 +673,38 @@ mod tests {
             ..Default::default()
         };
         outcome(reply, &Label::default(), save, None)
+    }
+
+    #[test]
+    fn pending_and_refused_operations_keep_the_caveat_of_their_inputs() {
+        let mut read = Label::default();
+        read.0.confidentiality.push(vec![
+            Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap(),
+        ]);
+        let joined = views::join(&read, &Label::default());
+        assert_eq!(joined, read);
+        assert_eq!(views::join(&joined, &read), read);
+        assert!(!joined.0.fits_unlabeled_action());
+        for outcome in [
+            pending(PendingOn::Provider, &joined),
+            failed(Class::label(), false, &joined),
+        ] {
+            assert_eq!(outcome.label.as_ref(), Some(&read));
+            assert!(outcome.view.is_none());
+        }
+        let refused = outcome(
+            LabeledOutcome {
+                json: json!({"status":"refused","class":"policy"}),
+                detail_label: Some(joined.0),
+                ..Default::default()
+            },
+            &Label::default(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(refused.disposition, Disposition::Refused { .. }));
+        assert_eq!(refused.label, Some(read));
     }
 
     #[test]

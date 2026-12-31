@@ -4,9 +4,32 @@ import { button, control, test } from "@commonfabric/pattern-language/test";
 
 import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { Home } from "./main.tsx";
+import { ResourceFixture } from "./resources.fixture.tsx";
+
+/** Only the Home owner registers and reads the resources reference. */
+export const resources = test("offers resources only to the owner", (t) => {
+  const owner = t.owner("Owner");
+  const guest = t.writer("Guest");
+  const home = Home({ owner });
+  const first = ResourceFixture({ status: "fresh" });
+  const second = ResourceFixture({ status: "stale" });
+  return [
+    owner.sees(home.resources, undefined),
+    owner.sends(home.setResources, { provider: first }),
+    owner.sees(home.resources, first),
+    guest.sees(home.resources, undefined),
+    guest.sends(home.setResources, { provider: second }).refused("role"),
+    guest.sends(home.setResources, {}).refused("role"),
+    owner.sees(home.resources, first),
+    owner.sends(home.setResources, { provider: second }),
+    owner.sees(home.resources, second),
+    owner.sends(home.setResources, {}),
+    owner.sees(home.resources, undefined),
+  ];
+});
 
 export const agentRequests =
-  test("shows the owner one active notice until completion", (t) => {
+  test("shows only the owner the progress of a run", (t) => {
     const owner = t.owner("Owner");
     const visitor = t.writer("Visitor");
     const home = Home({ owner });
@@ -24,26 +47,25 @@ export const agentRequests =
         status: "pending",
       }),
       owner.presses(control("tab", "Agent runs", home)),
-      owner.sees(home.agentNotices, [{
-        queue: "queue",
-        space: "origin",
-        requestId: "job",
-      }]),
+      owner.sees(home.agentRuns, [{ requestId: "job", status: "pending" }]),
+      owner.sees(home.agentNotices, []),
       visitor.lacks(control("tab", "Agent runs", home)),
+      visitor.sees(home.agentNotices, []),
+      visitor.sees(home.agentRuns, []),
       owner.sends(home.announceAgent, {
         queue: "queue",
         space: "origin",
         requestId: "job",
         status: "claimed",
       }),
-      owner.sees(home.agentNotices, [{ requestId: "job" }]),
+      owner.sees(home.agentRuns, [{ requestId: "job", status: "claimed" }]),
+      owner.sees(home.agentNotices, []),
       owner.sends(home.announceAgent, {
         queue: "queue",
         space: "origin",
         requestId: "job",
         status: "completed",
       }),
-      owner.sees(home.agentNotices, []),
       owner.sees(home.agentRuns, [{
         queue: "queue",
         space: "origin",
@@ -53,12 +75,35 @@ export const agentRequests =
     ];
   });
 
+export const installedNotice =
+  test("clears an installed notice when its run ends", (t) => {
+    const owner = t.owner("Owner");
+    const home = Home({
+      owner,
+      agentNotices: [{ requestId: "job", space: "origin", queue: "queue" }],
+    });
+    return [
+      owner.sees(home.agentNotices, [{ requestId: "job" }]),
+      owner.sends(home.announceAgent, {
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "completed",
+      }),
+      owner.sees(home.agentNotices, []),
+      owner.sees(home.agentRuns, [{ requestId: "job", status: "completed" }]),
+    ];
+  });
+
 /** A canceled run stays findable until the requester removes its request. */
 export const agentRemoval =
   test("lists a canceled run until its request is removed", (t) => {
     const owner = t.owner("Owner");
     const visitor = t.writer("Visitor");
-    const home = Home({ owner });
+    const home = Home({
+      owner,
+      agentNotices: [{ requestId: "job", space: "origin", queue: "initial" }],
+    });
     return [
       owner.sends(home.announceAgent, {
         queue: "queue",
@@ -67,13 +112,13 @@ export const agentRemoval =
         status: "claimed",
       }),
       owner.sees(home.agentRuns, [{ status: "claimed" }]),
+      owner.sees(home.agentNotices, [{ requestId: "job", queue: "queue" }]),
       owner.sends(home.announceAgent, {
         queue: "queue",
         space: "origin",
         requestId: "job",
         status: "canceled",
       }),
-      owner.sees(home.agentNotices, []),
       owner.sends(home.announceAgent, {
         queue: "queue",
         space: "origin",
@@ -81,6 +126,7 @@ export const agentRemoval =
         status: "claimed",
       }),
       owner.sees(home.agentRuns, [{ queue: "queue", status: "canceled" }]),
+      owner.sees(home.agentNotices, []),
       visitor.sends(home.announceAgent, {
         queue: "queue",
         space: "origin",

@@ -65,7 +65,7 @@ Value::Outbound(Follow, Box<Datum>) // exec/src/runtime/value.rs, like `Trusted`
 | --- | --- | --- |
 | Everyone may read the address | `Public` | An ordinary link, whoever put the address together |
 | This person may not lift one of its limits (`may_lift`, plan 3) | `Denied` | The text of the link and the reason |
-| A person typed or pasted the address, and nothing changed it (the mark `cf:direct-event`, plan 4) | `Typed` | An ordinary link |
+| The address keeps the mark of text a person typed or pasted (`cf:direct-event`, plan 4). Only `trim`, `trimStart` and `trimEnd` may change the text and keep that mark (LABEL-120) | `Typed` | An ordinary link |
 | Anything else | `Shown` | The link, and its address |
 
 `mailto:` and `tel:` are not part of this table. They open a program on the
@@ -115,7 +115,7 @@ link from a private address shows it and opens; it does not open while the
 address is covered, transparent, clipped or 100 ms old; no host is looked up
 before the click; "Show all"; `xn--`, `%E2%80%AE` and `user@host`; a literal
 chosen by a private value is shown; a private value in a Markdown link is
-visible; one test in the guide's four places. _A person notices:_ links with
+visible; one test in the guide's five places. _A person notices:_ links with
 private data open. +500 −400. Depends on the first commit of change 3 of
 plan 1, on changes 1 and 2 of plan 2, and on changes 2 and 3 of plan 3.
 
