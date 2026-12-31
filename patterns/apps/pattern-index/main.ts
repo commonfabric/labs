@@ -256,6 +256,10 @@ function card(row: Entry) {
     space: row.space,
     lineage: row.lineage,
     publisher: row.publisher,
+
+    // The authenticated sender. A client that knows the publisher's principal
+    // compares the two, which the index cannot.
+    sharer: row.sharer,
     number: row.history.length + 1,
     name: row.name,
     description: row.description,

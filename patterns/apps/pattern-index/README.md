@@ -48,7 +48,7 @@ cf call "$index/share" '{"space":"did:peer:…","lineage":"…","publisher":"did
 | View           | Gives                                                                                                                                                                          |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `publications` | Every listing that is not hidden, oldest first: `space`, `lineage`, `publisher`, `release`, `history`, `name`, `tags`. These are exactly the fields a verifying reader accepts |
-| `cards`        | The same listings with what a card shows: release number, description, declared parents, `featured`, and the day shared. Featured listings first                               |
+| `cards`        | The same listings with what a card shows: release number, description, declared parents, the `sharer`, `featured`, and the day shared. Featured listings first                 |
 | `matches`      | A text search over names, tags and descriptions, as cards. Its parameter is the text                                                                                           |
 | `status`       | For one `{space, lineage}`: its release number, and whether it is hidden (with the reason) or featured                                                                         |
 
@@ -69,9 +69,9 @@ from `status`.
 - **That the sharer is the publisher.** A pattern cannot compare a sender with
   an identifier written as text, so `publisher` is the sharer's word. The
   statements prove that this publisher made the releases. They do not prove that
-  the publisher wrote the name, tags or description. A card can show the sharing
-  principal beside the publisher once a reader accepts a principal in that
-  place.
+  the publisher wrote the name, tags or description. `cards` gives the
+  authenticated `sharer` beside `publisher`, and a client that shows card text
+  compares the two.
 - **The statements.** A handler cannot verify a signature or read another space.
   Readers verify.
 - **Who fills it.** The index holds at most 5,000 listings and has no limit for
