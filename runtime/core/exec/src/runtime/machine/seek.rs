@@ -58,6 +58,13 @@ impl Machine<'_, '_, '_> {
         let (found, labels) = if let Some(result) = fetched {
             let mut found = vec![];
             for (k, row, position) in result.rows {
+                if k.relation != relation
+                    || (self.plan.relations[&relation].scope != Scope::PerSpace
+                        && result.partitions.get(&k).map(Vec::as_slice)
+                            != Some(self.environment.session.partition()))
+                {
+                    return Err(Failure::read_refused());
+                }
                 found.push((position.is_none(), position.unwrap_or(0), k.clone()));
                 if let Some(p) = position {
                     self.overlay.fetched_order.insert(k.clone(), p);

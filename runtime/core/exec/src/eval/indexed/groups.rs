@@ -4,7 +4,7 @@
 use super::*;
 use commonfabric_core_store::{
     binding::{
-        Error, Result, Row as Stored, Snapshot,
+        Error, Result, Row as Stored, RowScope, Snapshot,
         groups::{Entry, Groups, Occurrence, Range},
     },
     sequencer::change_floor,
@@ -29,7 +29,7 @@ pub struct FirstRows {
 
 #[derive(Default)]
 struct Derived {
-    source: Option<(RelationKey, [u8; 32], Index, Index, u32)>,
+    source: Option<(RelationKey, RowScope, Index, Index, u32)>,
     epoch: Option<u64>,
     time: i64,
     position: u64,
@@ -119,7 +119,7 @@ impl Derived {
 }
 
 struct Read<'a> {
-    indexes: Groups<'a>,
+    indexes: Groups,
     classes: &'a [u32],
     snapshot: &'a Snapshot<'a>,
 }
@@ -282,10 +282,10 @@ impl Read<'_> {
     /// Only a departure of a witness, or an arrival, can change a group.
     fn update(&self, state: &mut Derived) -> Result<()> {
         let mut dirty = BTreeSet::new();
-        let (relation, owner) = (self.indexes.relation, self.indexes.owner);
+        let (relation, owner) = (self.indexes.relation, self.indexes.scope.owner);
         for id in self
             .snapshot
-            .changed_rows(relation, owner, state.position)?
+            .changed_rows(relation, &owner, state.position)?
         {
             if let Some(group) = state.witnesses.get(&id) {
                 dirty.insert(group.clone());
@@ -314,7 +314,7 @@ impl Read<'_> {
         let head = snapshot.image_positions()?;
         let source = Some((
             self.indexes.relation,
-            *self.indexes.owner,
+            self.indexes.scope,
             self.indexes.grouped,
             self.indexes.ordered,
             snapshot.layout_version()?,
@@ -333,8 +333,11 @@ impl Read<'_> {
             if state.position != head.space_position {
                 self.update(&mut state)?;
                 state.position = head.space_position;
-                state.expiry =
-                    snapshot.next_expiry(self.indexes.relation, now.saturating_sub(1))?;
+                state.expiry = snapshot.scoped_expiry(
+                    self.indexes.relation,
+                    self.indexes.scope,
+                    now.saturating_sub(1),
+                )?;
             }
             state.epoch = epoch;
             state.time = now;
@@ -352,7 +355,11 @@ impl Read<'_> {
                 position: head.space_position,
                 generation: head.generation,
                 classes: self.classes.to_vec(),
-                expiry: snapshot.next_expiry(self.indexes.relation, now.saturating_sub(1))?,
+                expiry: snapshot.scoped_expiry(
+                    self.indexes.relation,
+                    self.indexes.scope,
+                    now.saturating_sub(1),
+                )?,
                 ..Default::default()
             };
             snapshot.record_combined_build();
@@ -372,14 +379,14 @@ impl FirstRows {
     pub(super) fn rows(
         &self,
         snapshot: &Snapshot<'_>,
-        indexes: Groups<'_>,
+        indexes: Groups,
         order_classes: &[u32],
         count: usize,
         allows: impl Fn(u32) -> bool,
     ) -> Result<Option<Vec<Stored>>> {
         let key = indexes.relation;
         let classes =
-            snapshot.projection_classes(key, self.grouped, indexes.time, indexes.owner)?;
+            snapshot.projection_classes(key, self.grouped, indexes.time, indexes.scope)?;
         if classes.iter().any(|&id| !allows(id)) {
             return Ok(None);
         }
@@ -391,7 +398,7 @@ impl FirstRows {
     pub fn readable(
         &self,
         snapshot: &Snapshot<'_>,
-        indexes: Groups<'_>,
+        indexes: Groups,
         order_classes: &[u32],
         classes: &[u32],
         count: usize,
@@ -405,14 +412,19 @@ impl FirstRows {
             classes,
             snapshot,
         };
-        let ids = read.select(&self.demand, order_classes, count)?;
+        // Incremental demand tracks the shared space position only.
+        let ids = if read.indexes.scope.partition == 0 {
+            read.select(&self.demand, order_classes, count)?
+        } else {
+            read.select(&Demand::default(), order_classes, count)?
+        };
         let mut rows = Vec::new();
         for (i, id) in ids.into_iter().enumerate() {
             let mut row = snapshot
                 .get(key, &id)?
                 .ok_or(Error::Format("Missing group winner"))?;
-            if row.owner != *read.indexes.owner
-                || row.partition != 0
+            if row.owner != read.indexes.scope.owner
+                || row.partition != read.indexes.scope.partition
                 || row.expiry.is_some_and(|t| t.0 < read.indexes.time)
                 || !row
                     .visibility

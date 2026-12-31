@@ -156,6 +156,20 @@ impl Layout {
             .map_err(|_| ReasonClass::Invalid)
     }
 
+    /// A table that the creating event itself installs.
+    pub(super) fn new_table(
+        relation: RelationKey,
+        plan: &ExecutablePlan,
+    ) -> std::result::Result<Self, ReasonClass> {
+        let indexes = Snapshot::creation_indexes(plan, relation.relation)
+            .map_err(|_| ReasonClass::Invalid)?;
+        Ok(Self {
+            indexes,
+            relation,
+            later: None,
+        })
+    }
+
     /// The fields of `row` whose value the table does not keep. A default is no
     /// loss, because the writer reads it there anyway.
     pub fn dropped(&self, row: &Row) -> impl Iterator<Item = FieldId> {
