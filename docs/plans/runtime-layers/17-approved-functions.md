@@ -168,7 +168,7 @@ which rules that list has to declare:
 ```tsx
 // Shown for illustration only.
 export const tally = (
-  votes: RequiresIntegrity<Vote[], WholeList<typeof signal>>,
+  votes: RequiresIntegrity<Vote[], readonly [WholeList<typeof signal>]>,
 ) => /* … */;
 ```
 
@@ -278,9 +278,11 @@ This plan comes from reading the code. Nothing in it was run.
 CFC has what these changes need. §8.9.3 gives every computed value this
 evidence, and §5.3.5 says what it may release and that a policy can require
 evidence about the input. A parameter states its requirement as §8.8 and §8.10.3
-say, and a function whose input does not meet it is not run (§8.10). §8.5.6 has
-the claim that a list is complete, and a filtered list loses it (§8.5.5). In the
-runtime specification, LABEL-126 and LANG-27 say that no server gives evidence
-about a function, and LABEL-116 says what the evidence covers. LABEL-92 says
-that a value above the reader's clearance is withheld at the read, which stays
-true outside an approved function.
+say, and a function whose input does not meet it is not run (§8.10). The
+requirement is part of the source that the identity of the function names, so
+the calling page cannot change it. §8.5.6 has the claim that a list is complete,
+and a filtered list loses it (§8.5.5). In the runtime specification, LABEL-126
+and LANG-27 say that no server gives evidence about a function, and LABEL-116
+says what the evidence covers. LABEL-92 says that a value above the reader's
+clearance is withheld at the read, which stays true outside an approved
+function.
