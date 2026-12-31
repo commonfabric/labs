@@ -633,7 +633,8 @@ Each test runs through
   part of what the control shows, with a field that does not declare a command,
   with a request that a later event or the answer of the first run starts, with
   a second request that the same press starts, and with a run for another person
-  makes no changing call. A command that one instance stores
+  cannot change anything outside the fabric. It can still change a row
+  that the server permits it to write. A command that one instance stores
   and that a rule of another instance reads after a later event, in the same
   space and in another space, is background for its run. The evidence arrives
   unchanged at another server that reads the text.

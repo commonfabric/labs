@@ -273,7 +273,21 @@ impl Live {
             .map(|tool| OfferedTool {
                 name: tool.descriptor.name.clone(),
                 description: tool.descriptor.description.clone(),
-                input_schema: tool.descriptor.input_schema.clone(),
+                input_schema: {
+                    let mut schema = tool.descriptor.input_schema.clone();
+                    if matches!(tool.source, Source::Provider(_)) && tool.descriptor.offers_release() {
+                        schema["properties"]["cf_release"] = serde_json::json!({
+                            "type": "object", "additionalProperties": false,
+                            "required": ["command", "reason"],
+                            "properties": {
+                                "command": {"type": "integer", "minimum": 1},
+                                "reason": {"type": "string", "minLength": 1}
+                            },
+                            "description": "To share private information, give the number of the direct command asking for this, starting at 1 in this turn, and why it asks for this transfer."
+                        });
+                    }
+                    schema
+                },
             })
             .collect()
     }

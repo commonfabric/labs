@@ -371,7 +371,11 @@ impl Records {
                     }
                 }
                 EventBody::Decision(d) => {
-                    self.decision(d, event.schema.revision)?;
+                    // A tool's release belongs to the descriptor under which
+                    // the call ran. Reconcile it at the paired outcome.
+                    if !matches!(d.subject, Subject::Call(_)) || d.check == Check::Ceiling {
+                        self.decision(d, event.schema.revision, None)?;
+                    }
                     if let Subject::ModelRequest(id) = &d.subject {
                         require(
                             d.check == Check::Destination
@@ -438,10 +442,18 @@ impl Records {
                             "AUD-3: incorrect effect",
                         )?;
                     }
-                    if !self.described_call(out, event, input, batch, closed)? {
+                    let (beside, tool) = self.described_call(out, event, input, batch, closed)?;
+                    if !beside {
                         batch = event.position;
                     }
-                    self.outcome(out, event, &decisions, conversation, input, &disclosed)?;
+                    self.outcome(
+                        out,
+                        event,
+                        &decisions,
+                        conversation,
+                        (input, tool),
+                        &disclosed,
+                    )?;
                     if let Some(returned) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) {
                         resources.extend(returned.resources.iter().map(|r| (&record.call, r)));
                     }
@@ -577,144 +589,12 @@ impl Records {
         )
     }
 
-    /// Recompute the clearance of the entire response from the catalog
-    /// and the context at dispatch. A reason string alone proves nothing.
-    fn sink_gate(&self, call: &CallId, d: &Decision) -> Result<bool> {
-        use write_reason as reason;
-        let profile = &self.snapshot.profile;
-        let observed = profile.enforcement == EnforcementMode::Observe;
-        let Some(sent) = compared(d, LabelRole::Conversation) else {
-            require(
-                d.warning.is_none() && matches!(d.reason.as_deref(), None | Some(reason::DIRECT)),
-                "AUD-3: unsupported write reason",
-            )?;
-            require(
-                d.reason.is_none() || profile.enforcement == EnforcementMode::EnforceExplicit,
-                "AUD-2: reason of another mode",
-            )?;
-            return Ok(false);
-        };
-        require(
-            profile.enforcement == EnforcementMode::EnforceExplicit || observed,
-            "AUD-3: wrong sink mode",
-        )?;
-        let (message, labels, name) = self
-            .events
-            .iter()
-            .find_map(|e| {
-                let EventBody::ModelMessage(m) = &e.body else {
-                    return None;
-                };
-                let c = m.calls.iter().find(|c| &c.call == call)?;
-                Some((m, e.labels.as_ref()?, &c.tool))
-            })
-            .ok_or("AUD-3: missing response")?;
-        require(
-            self.snapshot
-                .command(name)
-                .is_some_and(|(t, s)| t.effect == ToolEffect::Change && s.is_some())
-                && within(&labels.conversation, sent)
-                && profile.prompt_confidentiality.as_ref().is_none_or(|c| {
-                    kernel::within_ceiling(
-                        &kernel::Label {
-                            confidentiality: c.0.clone(),
-                            integrity: vec![],
-                        },
-                        &sent.0,
-                    )
-                }),
-            "AUD-3: incorrect write label",
-        )?;
-        let mut fits = true;
-        let mut declared = true;
-        for c in &message.calls {
-            if self.snapshot.loop_read(&c.tool) {
-                continue;
-            }
-            match self.snapshot.command(&c.tool) {
-                Some((t, _)) if t.effect == ToolEffect::Read => (),
-                Some((t, Some(s))) if t.effect == ToolEffect::Change && s.integrity.is_empty() => {
-                    fits &= kernel::within_ceiling(
-                        &sent.0,
-                        &kernel::Label {
-                            confidentiality: s.confidentiality.0.clone(),
-                            integrity: vec![],
-                        },
-                    );
-                }
-                _ => declared = false,
-            }
-        }
-        let mut known = !labels.label_assumed && profile.prompt_confidentiality.is_some();
-        if known {
-            // A reference position can carry an input that was never
-            // displayed to the model. Check that source independently.
-            let (ordinal, raw) = self
-                .events
-                .iter()
-                .find_map(|event| {
-                    if let EventBody::ToolCallOutcome(out) = &event.body
-                        && &out.record.call == call
-                    {
-                        Some((out.record.ordinal as usize, out.raw.as_ref()?))
-                    } else {
-                        None
-                    }
-                })
-                .ok_or("AUD-3: missing command inputs")?;
-            let input = message
-                .raw
-                .as_ref()
-                .and_then(|r| r.inputs.get(ordinal))
-                .ok_or("AUD-3: missing model input")?;
-            let mut passed = Vec::new();
-            crate::references::resolved(
-                &self.handles.entries,
-                &self.value(input)?,
-                &self.value(&raw.input)?,
-                &mut passed,
-            )?;
-            known = passed.iter().all(|entry| {
-                entry
-                    .held
-                    .as_ref()
-                    .map_or(entry.referent.label.is_some(), |h| !h.label_assumed)
-            });
-        }
-        if self.snapshot.parent.is_none() || self.grant.is_some() {
-            let mut integrity = Vec::new();
-            if known {
-                integrity = self
-                    .bindings(call)?
-                    .into_iter()
-                    .map(|e| kernel::IntegrityAtom::PromptSlotInfluence(Box::new(e.influence.0)))
-                    .collect();
-            }
-            require(
-                sent.0.integrity == integrity,
-                "AUD-3: incorrect write influence",
-            )?;
-        }
-        let expected = if !declared {
-            reason::DIRECT
-        } else if !known {
-            reason::UNKNOWN
-        } else if !fits {
-            reason::EXCEEDS
-        } else if observed {
-            reason::OBSERVED
-        } else {
-            reason::FITS
-        };
-        require(
-            d.reason.as_deref() == Some(expected)
-                && d.warning.as_deref() == observed.then_some(reason::WARNING),
-            "AUD-3: incorrect write verdict",
-        )?;
-        Ok(known && declared && fits)
-    }
-
-    fn decision(&self, d: &Decision, revision: u32) -> Result<()> {
+    pub(super) fn decision(
+        &self,
+        d: &Decision,
+        revision: u32,
+        release: Option<usize>,
+    ) -> Result<()> {
         let mode = self.snapshot.profile.enforcement;
         let basis = d.raw.as_ref().ok_or("AH-CFC-16: missing decision basis")?;
         require(
@@ -722,11 +602,12 @@ impl Records {
             "AUD-2: decision under disabled",
         )?;
         require(
-            d.check == Check::Gate || d.reason.is_none() && d.warning.is_none(),
+            d.reason.is_none() && d.warning.is_none(),
             "AUD-2: reason of another check",
         )?;
         require(
-            (d.check == Check::Destination && revision >= 8) == basis.recipient.is_some()
+            ((matches!(d.check, Check::Gate | Check::Destination) && revision >= 8)
+                == basis.recipient.is_some())
                 && (self.snapshot.schema.revision <= 8 || revision >= 8),
             "AGENT-56: inconsistent recipient",
         )?;
@@ -748,38 +629,36 @@ impl Records {
             )?;
         }
         let allowed = match d.check {
-            Check::Gate => {
-                let Subject::Call(call) = &d.subject else {
-                    return Err("AUD-3: gate without a call");
-                };
+            Check::Gate | Check::Destination => {
+                let changes = d.check == Check::Gate;
+                let sent = compared(d, LabelRole::Conversation);
+                let model = matches!(d.subject, Subject::ModelRequest(_));
                 require(
-                    self.snapshot.parent.is_some() && self.grant.is_none()
-                        || basis
-                            .evidence
-                            .iter()
-                            .eq(self.bindings(call)?.iter().filter(|e| {
-                                e.influence.0.role == kernel::PromptSlotRole::DirectCommand
-                            })),
-                    "AGENT-30: unbound authority",
+                    matches!(d.subject, Subject::Call(_))
+                        || (model && !changes && basis.evidence.is_empty()),
+                    "AUD-3: gate without a call",
                 )?;
-                if !basis.evidence.is_empty() {
-                    require(
-                        basis.labels.is_empty() && d.reason.is_none() && d.warning.is_none(),
-                        "AUD-3: mixed gate authority",
-                    )?;
-                    true
-                } else {
-                    self.sink_gate(call, d)?
-                }
-            }
-            Check::Destination => {
-                let sent = compared(d, LabelRole::Conversation)
-                    .ok_or("AGENT-56: missing outgoing label")?;
                 match basis.recipient {
-                    Some(to) => kernel::Recipient::from(to).may_send(&sent.0),
-                    None => {
-                        compared(d, LabelRole::Destination).is_some_and(|dest| within(sent, dest))
+                    Some(to) => {
+                        let result =
+                            Leaving { to, changes }.may_leave(sent, &basis.evidence, release);
+                        if !model && let Err(check) = &result {
+                            let class = if *check == kernel::Check::Integrity {
+                                Class::evidence()
+                            } else {
+                                Class::label()
+                            };
+                            require(
+                                d.class.as_ref() == Some(&class),
+                                "AUD-21: verdict disagrees with basis",
+                            )?;
+                        }
+                        result.is_ok()
                     }
+                    None if changes => return Err("AGENT-56: missing recipient"),
+                    None => sent.is_some_and(|input| {
+                        compared(d, LabelRole::Destination).is_some_and(|dest| within(input, dest))
+                    }),
                 }
             }
             Check::Ceiling => {
@@ -914,6 +793,22 @@ mod tests {
             }),
         };
         let decisions = vec![
+            Decision {
+                check: Check::Destination,
+                subject: Subject::Call(id.clone()),
+                verdict: Verdict::Allowed,
+                class: None,
+                reason: None,
+                warning: None,
+                raw: Some(DecisionBasis {
+                    recipient: Some(Recipient::Everyone),
+                    labels: vec![ComparedLabel {
+                        role: LabelRole::Conversation,
+                        label: public.clone(),
+                    }],
+                    ..Default::default()
+                }),
+            },
             check(Subject::Call(id.clone()), public.clone(), Verdict::Allowed),
             check(
                 Subject::OutcomePart {
@@ -969,16 +864,17 @@ mod tests {
             unreachable!()
         };
         for d in decisions {
-            records.decision(d, event.schema.revision)?;
+            records.decision(d, event.schema.revision, None)?;
         }
         let input = Content::Inline(json!({}));
-        assert!(records.described_call(call, event, &input, 0, true)?);
+        let (beside, tool) = records.described_call(call, event, &input, 0, true)?;
+        assert!(beside);
         records.outcome(
             call,
             event,
             &decisions.iter().collect::<Vec<_>>(),
             &Label::default(),
-            &input,
+            (&input, tool),
             &BTreeSet::new(),
         )?;
         records.handles(None, &BTreeSet::new())
@@ -1052,14 +948,14 @@ mod tests {
         let (mut records, checks) = read();
         replay_read(&records, &checks).unwrap();
         let mut changed = checks.clone();
-        changed[1].verdict = Verdict::Allowed;
+        changed[2].verdict = Verdict::Allowed;
         assert_eq!(
             replay_read(&records, &changed),
             Err("AUD-21: verdict disagrees with basis")
         );
         let mut changed = checks.clone();
-        changed[1].raw.as_mut().unwrap().labels[1].label =
-            changed[1].raw.as_ref().unwrap().labels[0].label.clone();
+        changed[2].raw.as_mut().unwrap().labels[1].label =
+            changed[2].raw.as_ref().unwrap().labels[0].label.clone();
         assert_eq!(
             replay_read(&records, &changed),
             Err("AGENT-26: substituted ceiling")
@@ -1074,6 +970,49 @@ mod tests {
         assert_eq!(
             replay_read(&records, &checks),
             Err("AGENT-27: missing part handle")
+        );
+    }
+
+    #[test]
+    fn a_file_transfers_only_its_mount_and_an_invalid_command_transfers_none() {
+        use crate::outcomes::sandbox_mounts;
+        let (mut records, _) = read();
+        let profile = &mut records.snapshot.profile;
+        profile.working_directory = "/work".into();
+        profile.mounts = ["/work", "/work/private"]
+            .map(|path| Mount {
+                source: path.into(),
+                target: path.into(),
+                writable: false,
+                label: Some(Label(kernel::Label {
+                    confidentiality: vec![vec![kernel::Atom::User(path.into())]],
+                    ..Default::default()
+                })),
+            })
+            .into();
+        let selected = |input| sandbox_mounts(profile, &input, false);
+        assert_eq!(
+            selected(json!({"path":"private/note"})),
+            &profile.mounts[1..]
+        );
+        assert_eq!(selected(json!({"path":"note"})), &profile.mounts[..1]);
+        assert_eq!(selected(json!({"command":"pwd"})), &profile.mounts[..]);
+        assert!(selected(json!({"command":"bad\0command"})).is_empty());
+        assert!(selected(json!({"command":"pwd","terminal":"../bad"})).is_empty());
+        assert!(selected(json!({"path":"../note"})).is_empty());
+    }
+
+    #[test]
+    fn a_prepared_call_without_a_result_still_needs_its_destination_check() {
+        let (mut records, checks) = read();
+        let EventBody::ToolCallOutcome(out) = &mut records.events[0].body else {
+            unreachable!()
+        };
+        out.record.decisions.remove(0);
+        out.raw.as_mut().unwrap().outcome = None;
+        assert_eq!(
+            replay_read(&records, &checks[1..]),
+            Err("AGENT-56: missing destination check")
         );
     }
 
@@ -1151,15 +1090,20 @@ mod tests {
                 ..Default::default()
             }),
         };
-        records.decision(&decision, 8).unwrap();
+        records.decision(&decision, 8, None).unwrap();
         decision.raw.as_mut().unwrap().recipient = Some(Recipient::Everyone);
         assert_eq!(
-            records.decision(&decision, 8),
+            records.decision(&decision, 8, None),
             Err("AUD-21: verdict disagrees with basis")
         );
         decision.verdict = Verdict::Refused;
-        decision.class = Some(Class::new("destination").unwrap());
-        records.decision(&decision, 8).unwrap();
+        decision.class = Some(Class::evidence());
+        assert_eq!(
+            records.decision(&decision, 8, None),
+            Err("AUD-21: verdict disagrees with basis")
+        );
+        decision.class = Some(Class::label());
+        records.decision(&decision, 8, None).unwrap();
 
         decision.raw.as_mut().unwrap().recipient = None;
         decision.raw.as_mut().unwrap().labels.push(ComparedLabel {
@@ -1168,15 +1112,15 @@ mod tests {
         });
         for revision in [7, 8, 9] {
             assert_eq!(
-                records.decision(&decision, revision),
+                records.decision(&decision, revision, None),
                 Err("AGENT-56: inconsistent recipient")
             );
         }
         records.snapshot.schema.revision = 8;
-        records.decision(&decision, 7).unwrap();
+        records.decision(&decision, 7, None).unwrap();
         decision.raw.as_mut().unwrap().labels[1].label = private;
         assert_eq!(
-            records.decision(&decision, 7),
+            records.decision(&decision, 7, None),
             Err("AUD-21: verdict disagrees with basis")
         );
     }

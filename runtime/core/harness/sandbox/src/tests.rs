@@ -198,55 +198,38 @@ async fn agent_18_a_call_canceled_before_the_driver_runs_returns_a_fault() {
 }
 
 #[tokio::test]
-async fn a_sandbox_never_receives_an_input_above_the_run_bound() {
+async fn a_network_call_reports_its_conversation_to_the_gate() {
     let (_root, sandbox) = opened().await;
     let mut context: harness_records::CallContext =
         serde_json::from_str(include_str!("../../records/examples/CallContext.read.json")).unwrap();
     context.conversation = std::mem::take(&mut context.ceiling);
-    let result = sandbox
-        .invoke(Call {
-            observations: None,
-            ifc: None,
-            context: &context,
-            tool: &ToolName::new("bash").unwrap(),
-            input: &json!({"command":"pwd"}),
-            references: &[],
-            canceled: &Canceled::new(),
-            files: &Unused,
-            progress: &Unused,
-        })
+    let inputs = sandbox
+        .call_inputs(
+            &ToolName::new("bash").unwrap(),
+            &json!({"command":"pwd"}),
+            &context,
+        )
         .await
         .unwrap();
-    assert!(matches!(
-        result.disposition,
-        harness_records::Disposition::Refused { .. }
-    ));
+    assert_eq!(inputs, Some(context.conversation));
 }
 
 #[test]
-fn a_mounted_label_must_fit_both_the_session_and_the_network_destination() {
+fn a_shell_reports_mounted_labels_to_the_network_gate() {
     let (root, mut profile) = fixture();
     let context: harness_records::CallContext =
         serde_json::from_str(include_str!("../../records/examples/CallContext.read.json")).unwrap();
     profile.mounts[0].label = Some(context.ceiling.clone());
     let mounts = Mounts::open(&profile, &root.path().join("work"), &[]).unwrap();
     let request = Request::new("bash", &json!({"command":"pwd"}), &context, &mounts).unwrap();
-    let public = Label::default();
     assert!(context.conversation.is_public());
-    assert!(!cfc::admits(
-        &request.label,
-        &context.ceiling,
-        Some(&public)
-    ));
-    assert!(!cfc::admits(
-        &request.label,
-        &public,
-        Some(&context.ceiling)
-    ));
-    assert!(cfc::admits(
-        &request.label,
-        &context.ceiling,
-        Some(&context.ceiling)
-    ));
-    assert!(cfc::admits(&request.label, &context.ceiling, None));
+    assert_eq!(request.label, context.ceiling);
+    let gate = harness_records::Leaving {
+        to: harness_records::Recipient::Everyone,
+        changes: true,
+    };
+    assert_eq!(
+        gate.may_leave(Some(&request.label), &[], None),
+        Err(commonfabric_core_kernel::Check::Readers)
+    );
 }

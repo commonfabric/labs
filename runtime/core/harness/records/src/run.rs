@@ -794,13 +794,3 @@ pub struct TerminalReport {
     #[serde(default, skip_serializing_if = "ReportedSources::is_empty")]
     pub sources: ReportedSources,
 }
-
-/// Policy codes shared by the command gate and independent replay.
-pub mod write_reason {
-    pub const FITS: &str = "cfc_enforce_explicit_write_fits_sink";
-    pub const EXCEEDS: &str = "cfc_enforce_explicit_write_exceeds_sink";
-    pub const UNKNOWN: &str = "cfc_enforce_explicit_write_label_unknown";
-    pub const DIRECT: &str = "cfc_enforce_explicit_requires_direct_command";
-    pub const OBSERVED: &str = "cfc_observe_write_fits_sink";
-    pub const WARNING: &str = "enforce-strict would refuse this write without a direct command.";
-}

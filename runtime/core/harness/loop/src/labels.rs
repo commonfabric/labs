@@ -40,11 +40,6 @@ pub(crate) fn accepts_role(value: &Label, role: PromptRole) -> bool {
     !value.0.has_caveat() || role == PromptRole::Quote
 }
 
-/// Checks the recipient before a tool call or model request is sent.
-pub(crate) fn may_send(value: &Label, to: harness_records::Recipient) -> bool {
-    kernel::Recipient::from(to).may_send(&value.0)
-}
-
 pub(crate) fn join(a: &Label, b: &Label) -> Label {
     a.join(b)
 }
@@ -114,9 +109,9 @@ pub(crate) fn role(label: &Label, stated: PromptRole, accepted: bool) -> PromptR
     }
 }
 
-/// Every verified prompt slot contributes provenance to a complete write.
-/// Command authority is checked separately.
-pub(crate) fn write_label(
+/// The inputs sent to a labeled endpoint or inherited by a child.
+/// A complete report includes the provenance of every verified slot.
+pub(crate) fn inputs(
     conversation: &Label,
     prompt: Option<&harness_records::Confidentiality>,
     assumed: bool,
@@ -137,60 +132,6 @@ pub(crate) fn write_label(
     harness_records::WriteLabel {
         label,
         complete: (!known).then_some(false),
-    }
-}
-
-#[derive(PartialEq, Eq)]
-pub(crate) enum SinkVerdict {
-    Fits,
-    Exceeds,
-    Unknown,
-    None,
-}
-
-/// Clearance under every writing ceiling is clearance under their meet.
-/// A missing sink or integrity floor takes precedence over a partial result.
-pub(crate) fn batch<'a>(
-    input: &harness_records::WriteLabel,
-    rows: impl Iterator<
-        Item = Option<(
-            &'a harness_records::ToolDescriptor,
-            Option<&'a harness_records::Sink>,
-        )>,
-    >,
-) -> SinkVerdict {
-    use harness_records::ToolEffect;
-    let mut fits = true;
-    let mut writes = false;
-    for row in rows {
-        let Some((tool, sink)) = row else {
-            return SinkVerdict::None;
-        };
-        if tool.effect == ToolEffect::Read {
-            continue;
-        }
-        let Some(sink) =
-            sink.filter(|s| tool.effect == ToolEffect::Change && s.integrity.is_empty())
-        else {
-            return SinkVerdict::None;
-        };
-        writes = true;
-        fits &= within(
-            &input.label,
-            &Label(kernel::Label {
-                confidentiality: sink.confidentiality.0.clone(),
-                integrity: Vec::new(),
-            }),
-        );
-    }
-    if !writes {
-        SinkVerdict::None
-    } else if input.complete == Some(false) {
-        SinkVerdict::Unknown
-    } else if fits {
-        SinkVerdict::Fits
-    } else {
-        SinkVerdict::Exceeds
     }
 }
 
@@ -218,7 +159,7 @@ mod tests {
         assert!(observable(&label, &Label::default()));
         assert!(!within(&label, &Label::default()));
         assert!(within(&label, &source));
-        assert_eq!(write_label(&label, None, false, &[]).label, source);
+        assert_eq!(inputs(&label, None, false, &[]).label, source);
     }
 
     #[test]

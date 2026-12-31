@@ -152,6 +152,31 @@ pub struct ToolDescriptor {
     pub view_bytes: Option<u64>,
 }
 
+impl ToolDescriptor {
+    /// The loop owns this argument only on closed objects where the
+    /// provider cannot accept it. The provider receives its own schema.
+    pub fn offers_release(&self) -> bool {
+        let schema = &self.input_schema;
+        schema["type"] == "object"
+            && schema["additionalProperties"] == false
+            && schema["properties"]
+                .as_object()
+                .is_some_and(|p| !p.contains_key("cf_release"))
+    }
+
+    /// The one-based direct command selected by the model for this call.
+    pub fn release(&self, input: &Value) -> Option<usize> {
+        self.offers_release().then_some(())?;
+        let release = input.get("cf_release")?.as_object()?;
+        if release.len() != 2 || release.get("reason")?.as_str()?.trim().is_empty() {
+            return None;
+        }
+        usize::try_from(release.get("command")?.as_u64()?)
+            .ok()?
+            .checked_sub(1)
+    }
+}
+
 /// The context of a call: everything of the session a provider is given
 /// (TOOL-5). The signal that a call is canceled travels beside it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

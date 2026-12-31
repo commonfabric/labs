@@ -9,6 +9,26 @@ use commonfabric_core_kernel as kernel;
 use harness_records::*;
 use std::collections::BTreeSet;
 
+/// The provider starts no process for a malformed command or a path
+/// outside the recorded table. A valid shell can read every mount.
+pub(super) fn sandbox_mounts<'a>(
+    profile: &'a SnapshotProfile,
+    input: &serde_json::Value,
+    change: bool,
+) -> &'a [Mount] {
+    if input.get("command").is_some() {
+        return if Mount::valid_shell(input) {
+            &profile.mounts
+        } else {
+            &[]
+        };
+    }
+    input["path"]
+        .as_str()
+        .and_then(|path| Mount::file(&profile.mounts, &profile.working_directory, path, change))
+        .map_or(&[], |(mount, _)| std::slice::from_ref(mount))
+}
+
 /// An outcome whose view the model was shown, with the label it was shown
 /// under. The loop mints a handle for each referent of such an outcome.
 fn visible(event: &Event) -> Option<(&ToolOutcome, Option<&Label>)> {
@@ -124,14 +144,14 @@ impl Records {
     /// calls together, up to the first that is no read, before it records
     /// any of their outcomes. An export does not show the restart, so this
     /// holds for every run that did not complete.
-    pub(super) fn described_call(
-        &self,
-        out: &ToolCallOutcome,
+    pub(super) fn described_call<'a>(
+        &'a self,
+        out: &'a ToolCallOutcome,
         event: &Event,
         input: &Content,
         batch: u64,
         closed: bool,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<&'a ToolDescriptor>)> {
         let record = &out.record;
         let described: Vec<_> = self.described(record, event).collect();
         let replaced = described
@@ -154,8 +174,13 @@ impl Records {
             .collect();
         let beside = record.effect.is_none_or(|e| e == EffectClass::Read)
             && (closed || descriptors.iter().any(|d| concurrent_read(d)));
-        if record.provider.is_none() {
-            return Ok(beside);
+        if record.provider.is_none()
+            && !record
+                .decisions
+                .iter()
+                .any(|d| matches!(d.check, Check::Gate | Check::Destination))
+        {
+            return Ok((beside, descriptors.first().copied()));
         }
         let usable = described
             .iter()
@@ -184,13 +209,13 @@ impl Records {
                 crate::references::positions(descriptor, &self.handles.entries, &written, &sent)
             });
             if found.is_ok() {
-                return Ok(beside);
+                return Ok((beside, Some(descriptor)));
             }
             if age == usable {
                 checked = found;
             }
         }
-        checked.map(|()| beside)
+        checked.map(|()| (beside, None))
     }
 
     pub(super) fn outcome(
@@ -199,7 +224,7 @@ impl Records {
         event: &Event,
         decisions: &[&Decision],
         conversation: &Label,
-        input: &Content,
+        (input, descriptor): (&Content, Option<&ToolDescriptor>),
         disclosed: &BTreeSet<&CallId>,
     ) -> Result<()> {
         let record = &out.record;
@@ -208,8 +233,18 @@ impl Records {
             .as_ref()
             .and_then(|labels| labels.event.as_ref());
         let raw = out.raw.as_ref().ok_or("AUD-9: missing raw outcome")?;
-        let written = self.value(input)?;
+        let mut written = self.value(input)?;
         let sent = self.value(&raw.input)?;
+        let release = descriptor.and_then(|tool| tool.release(&written));
+        for d in decisions
+            .iter()
+            .filter(|d| matches!(d.check, Check::Gate | Check::Destination))
+        {
+            self.decision(d, event.schema.revision, release)?;
+        }
+        if sent.get("cf_release").is_none() && release.is_some() {
+            written.as_object_mut().unwrap().remove("cf_release");
+        }
         let mut passed = Vec::new();
         crate::references::resolved(&self.handles.entries, &written, &sent, &mut passed)?;
         for entry in &passed {
@@ -241,54 +276,95 @@ impl Records {
                 .copied()
                 .find(|d| d.check == check && matches!(d.subject, Subject::Call(_)))
         };
-        if checked && record.effect.is_some_and(|e| e != EffectClass::Read) {
-            let gate = find(Check::Gate).ok_or("AUD-3: missing gate")?;
-            if matches!(
-                gate.reason.as_deref(),
-                Some(write_reason::FITS | write_reason::OBSERVED)
-            ) {
-                let sent =
-                    compared(gate, LabelRole::Conversation).ok_or("AUD-3: missing input label")?;
+        let outgoing = find(Check::Gate).or_else(|| find(Check::Destination));
+        let profile = &self.snapshot.profile;
+        let entry = descriptor.and_then(|tool| {
+            profile.providers.iter().find(|p| {
+                record.provider.as_ref().is_none_or(|name| name == &p.name)
+                    && p.tools.contains(&tool.name)
+            })
+        });
+        let leaving =
+            entry.and_then(|e| e.leaving(record.effect?, descriptor?.runs_in, &profile.network));
+        let selection = entry.is_some_and(
+            |e| matches!(&e.source,ProviderSource::BuiltIn {provider,..} if provider=="browsing"),
+        ) && record.tool == "browser_passage";
+        require(
+            !checked
+                || selection
+                || leaving.is_none()
+                || (event.schema.revision <= 7
+                    && self.snapshot.schema.revision <= 8
+                    && entry.is_some_and(|e| e.destination.is_none()))
+                || outgoing.is_some(),
+            "AGENT-56: missing destination check",
+        )?;
+        if let Some(d) = outgoing {
+            require(
+                decisions
+                    .iter()
+                    .filter(|other| matches!(other.check, Check::Gate | Check::Destination))
+                    .count()
+                    == 1,
+                "AGENT-56: duplicate destination check",
+            )?;
+            let basis = d.raw.as_ref().ok_or("AH-CFC-16: missing decision basis")?;
+            if (d.check == Check::Gate || !basis.evidence.is_empty())
+                && (self.snapshot.parent.is_none() || self.grant.is_some())
+            {
+                let granted = self.snapshot.parent.is_none()
+                    || d.check != Check::Gate
+                    || leaving
+                        .is_some_and(|target| self.snapshot.grants_change(&record.tool, target));
                 require(
-                    record.effect == Some(EffectClass::Change)
-                        && passed.iter().all(|e| {
-                            e.held
-                                .as_ref()
-                                .map(|h| &h.label)
-                                .or(e.referent.label.as_ref())
-                                .is_some_and(|l| kernel::within_ceiling(&l.0, &sent.0))
-                        }),
-                    "AUD-3: unaccounted write input",
+                    basis
+                        .evidence
+                        .iter()
+                        .eq(self.bindings(&record.call)?.iter().filter(|e| {
+                            granted && e.influence.0.role == kernel::PromptSlotRole::DirectCommand
+                        })),
+                    "AGENT-30: unbound authority",
                 )?;
             }
-        }
-        if let Some(d) = find(Check::Destination) {
-            // A refusal before dispatch names the tool but has no provider.
-            let recipient = self
-                .snapshot
-                .providers
-                .iter()
-                .zip(&self.snapshot.profile.providers)
-                .find(|(p, entry)| {
-                    record.provider.as_ref().is_none_or(|name| name == &p.name)
-                        && p.tools.iter().any(|t| {
-                            t.name.as_str() == record.tool && entry.tools.contains(&t.name)
-                        })
-                })
-                .and_then(|(_, entry)| entry.recipient());
             require(
                 (event.schema.revision <= 7 && self.snapshot.schema.revision <= 8)
-                    || recipient.is_some() && d.raw.as_ref().and_then(|b| b.recipient) == recipient,
+                    || leaving.is_some_and(|target| {
+                        target.changes == (d.check == Check::Gate)
+                            && d.raw.as_ref().and_then(|b| b.recipient) == Some(target.to)
+                    }),
                 "AGENT-56: substituted recipient",
             )?;
+            let inputs = passed.iter().map(|e| {
+                e.held
+                    .as_ref()
+                    .map(|v| &v.label)
+                    .or(e.referent.label.as_ref())
+            });
+            let label = compared(d, LabelRole::Conversation);
             require(
-                compared(d, LabelRole::Conversation).is_some_and(|sent| {
-                    kernel::within_ceiling(&conversation.0, &sent.0)
-                        && passed
-                            .iter()
-                            .filter_map(|e| e.held.as_ref().map(|v| &v.label))
-                            .all(|v| kernel::within_ceiling(&v.0, &sent.0))
-                }),
+                if let Some(sent) = label {
+                    let covered = |label: &Label| kernel::within_ceiling(&label.0, &sent.0);
+                    let mounts = if descriptor.is_some_and(|tool| tool.runs_in == RunsIn::Sandbox) {
+                        sandbox_mounts(
+                            profile,
+                            &written,
+                            record.effect == Some(EffectClass::Change),
+                        )
+                    } else {
+                        &[]
+                    };
+                    covered(conversation)
+                        && profile
+                            .prompt_confidentiality
+                            .as_ref()
+                            .is_none_or(|prompt| covered(&prompt.label()))
+                        && mounts.iter().filter_map(|m| m.label.as_ref()).all(covered)
+                        && inputs
+                            .into_iter()
+                            .all(|l| l.is_some_and(|l| kernel::within_ceiling(&l.0, &sent.0)))
+                } else {
+                    inputs.into_iter().any(|l| l.is_none())
+                },
                 "AGENT-56: outgoing label",
             )?;
         }
@@ -347,8 +423,6 @@ impl Records {
                 .find(|p| p.name == *provider)
                 .ok_or("AGENT-29: unknown provider")?;
             trust = entry.trust;
-            let selection = matches!(&entry.source,ProviderSource::BuiltIn {provider,..} if provider=="browsing")
-                && record.tool == "browser_passage";
             if selection {
                 require(
                     returned.origin.is_none()
@@ -359,16 +433,6 @@ impl Records {
                     "BD34: inconsistent reference label",
                 )?;
             }
-            require(
-                !checked
-                    || selection
-                    || entry.recipient().is_none()
-                    || (event.schema.revision <= 7
-                        && self.snapshot.schema.revision <= 8
-                        && entry.destination.is_none())
-                    || find(Check::Destination).is_some(),
-                "AGENT-56: missing destination check",
-            )?;
             require(
                 !enforcing(self.snapshot.profile.enforcement)
                     || record.effect == Some(EffectClass::Read)

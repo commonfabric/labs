@@ -328,12 +328,19 @@ impl Snapshot {
         true
     }
 
-    /// Configured local reads do not contribute a writing sink.
-    pub fn loop_read(&self, name: &str) -> bool {
-        let offered = &self.profile.loop_tools;
-        offered.iter().any(|tool| {
-            tool.name() == name && tool.descriptor(offered).effect == crate::ToolEffect::Read
-        })
+    /// A child may change an outside destination only with a tool that
+    /// could make that change when the parent started the child. A new
+    /// description cannot expand the grant (AGENT-55).
+    pub fn grants_change(&self, name: &str, target: crate::Leaving) -> bool {
+        let Some((tool, _)) = self.command(name) else {
+            return false;
+        };
+        self.tools.contains(&tool.name)
+            && self.profile.providers.iter().any(|entry| {
+                entry.tools.contains(&tool.name)
+                    && entry.leaving(tool.effect.widest(), tool.runs_in, &self.profile.network)
+                        == Some(target)
+            })
     }
 
     /// The catalog row from the provider whose entry lists this name.
@@ -363,8 +370,12 @@ mod tests {
     #[test]
     fn forwarding_a_tool_input_outside_the_deployment_changes_its_recipient() {
         let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
-        assert!(session.loop_read("finish"));
-        assert!(!session.loop_read("save_note"));
+        let outside = crate::Leaving {
+            to: Recipient::Everyone,
+            changes: true,
+        };
+        assert!(!session.grants_change("finish", outside));
+        assert!(!session.grants_change("list_flavors", outside));
         assert!(session.command("finish").is_none());
         assert_eq!(
             session.command("save_note").unwrap().0.name.as_str(),

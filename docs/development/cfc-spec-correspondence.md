@@ -330,8 +330,8 @@ declaration is fixed for the run, including a run that starts without one.
 Under `runtime/core/harness/`, `loop/src/session.rs` checks the recorded
 declaration on restore. `cf-harness/src/service.rs` checks each new turn and
 in-flight message before a retry can return a stored turn. The prompt label,
-observations and held inputs still go through the write gate in
-`loop/src/calls.rs`.
+observations and held inputs go through `Recipient::may_leave` in
+`runtime/core/kernel/src/denied.rs` for outgoing calls and audit replay.
 
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by

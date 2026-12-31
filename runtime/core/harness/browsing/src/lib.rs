@@ -16,8 +16,8 @@ use std::{
 use commonfabric_core_kernel::{join_labels, within_ceiling};
 use harness_loop::{BoxFuture, Call, Canceled, Fault, Opening, Provider};
 use harness_records::{
-    Boundary, CallId, Class, Content, DescribedTool, Disposition, EffectClass, EnforcementMode,
-    Health, Label, LoopClass, ProviderEntry, SessionId, SnapshotProfile, ToolName, ToolOutcome,
+    Boundary, CallId, Class, Content, DescribedTool, Disposition, EffectClass, Health, Label,
+    LoopClass, ProviderEntry, SessionId, SnapshotProfile, ToolName, ToolOutcome,
 };
 use serde_json::Value;
 use tokio::{sync::Mutex as AsyncMutex, time::timeout};
@@ -98,8 +98,6 @@ impl Browsing {
         };
         if call.context.session != session.id
             || call.context.ceiling != session.ceiling
-            || !within_ceiling(&call.context.conversation.0, &session.ceiling.0)
-            || !within_ceiling(&self.policy.page.0, &session.ceiling.0)
             || !self.policy.tools.contains(call.tool)
         {
             return Ok(refused(Class::authority()));
@@ -107,19 +105,12 @@ impl Browsing {
         if call.tool.as_str() == "browser_passage" {
             return passage::select(&self.policy, session, call);
         }
-        let change = self.effect_of(call.tool, call.input) != EffectClass::Read;
-        if change && call.context.evidence.is_empty() {
-            return Ok(refused(Class::evidence()));
-        }
         let mut sent = call.context.conversation.clone();
         for reference in call.references {
             let Some(held) = &reference.held else {
                 return Ok(refused(Class::invalid()));
             };
             sent = Label(join_labels(&sent.0, &held.label.0));
-        }
-        if !commonfabric_core_kernel::Recipient::Everyone.may_send(&sent.0) {
-            return Ok(refused(LoopClass::Destination.into()));
         }
         let mut slot = self.page.lock().await;
         let now = SystemTime::now()
@@ -211,13 +202,10 @@ impl Provider for Browsing {
         Box::pin(async move {
             if Policy::parse(opening.entry)? != self.policy
                 || self.closed.is_canceled()
-                || !matches!(
-                    opening.profile.enforcement,
-                    EnforcementMode::EnforceExplicit | EnforcementMode::EnforceStrict
-                )
+                || opening.profile.enforcement == harness_records::EnforcementMode::Disabled
             {
                 return Err(configuration(
-                    "Browsing requires an enforcing profile and a fixed binding.",
+                    "Browsing requires a fixed binding and an active gate.",
                 ));
             }
             let png_limit = png_limit(opening.profile);
