@@ -1024,6 +1024,36 @@ export const Poll = pattern((s:PatternState<State>)=>({count:s.people.length}));
 }
 
 #[test]
+fn owner_invitation_link_grants_membership_management() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let instance = created["space_instance"].as_str().unwrap();
+    let secret = hex::encode([7; 32]);
+    let expires = (now() + 60000).to_string();
+    let args = [
+        "invite",
+        space,
+        "owner",
+        "--expires",
+        &expires,
+        "--secret",
+        &secret,
+        "--uses",
+        "2",
+        "--confirm-stdin",
+    ];
+    let (issued, review) = s.run_with_stderr(1, &args, 0);
+    assert!(review.contains("owner"));
+    let id = issued["invitation"].as_str().unwrap();
+    let preview = s.run(2, &["preview", instance, id, "--secret", &secret], 0);
+    assert_eq!(preview["preview"]["role"], "owner");
+    s.run(2, &["redeem", instance, id, "--secret", &secret], 0);
+    s.run(2, &["withdraw", space, id], 0);
+    s.run(2, &args, 0);
+}
+
+#[test]
 fn invitation_previews_display_the_issuers_claims() {
     let s = Server::start();
     let created = s.ok(&["create"]);

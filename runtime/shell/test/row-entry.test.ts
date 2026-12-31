@@ -401,10 +401,12 @@ describe("Shipped row shell", () => {
         await page.getByText("Enter a positive invitation lifetime in minutes.")
           .waitFor();
         await minutes.fill("1.000123");
+        await page.getByLabel("Role", { exact: true }).selectOption("3");
         await page.getByLabel("Space name", { exact: true }).fill("Bakery");
         await page.getByLabel("Inviter name", { exact: true }).fill("Zoë");
         await inviteLink.click();
         const review = await page.getByRole("dialog").innerText();
+        expect(review).toContain("owner");
         expect(review).toContain("Bakery");
         expect(review).toContain("Zoë");
         await page.getByRole("dialog").getByRole("button", { name: "Cancel" })

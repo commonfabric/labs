@@ -28,6 +28,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+#[derive(Default)]
 pub(in crate::directory) struct Ui {
     pub(super) inputs: Option<Vec<[u32; 3]>>,
     pub(super) edits: std::cell::RefCell<Controls>,
@@ -42,22 +43,27 @@ impl Ui {
         hash: PlanHash,
         instance: [u8; 32],
     ) -> Option<Self> {
-        let lineage = plan.header.lineage;
-        let configured = install::is_configured(store, lineage, instance).ok()?;
-        let inputs = if configured {
-            Some(if plan.inputs.is_empty() {
-                Vec::new()
-            } else {
-                install::local_bindings(store, plan, hash).ok()?.inputs
-            })
-        } else {
-            None
+        Some(
+            Self::installed(store, plan, hash, instance)
+                .ok()?
+                .unwrap_or_default(),
+        )
+    }
+
+    /// A row subscription only needs controls when the lineage has an installation.
+    pub(super) fn installed(
+        store: &Store,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+        instance: [u8; 32],
+    ) -> HostResult<Option<Self>> {
+        let Some(descriptor) = store.installation(plan.header.lineage)? else {
+            return Ok(None);
         };
-        Some(Self {
-            inputs,
-            edits: Default::default(),
-            returned: Default::default(),
-        })
+        Ok(Some(Self {
+            inputs: install::ui_inputs(store, &descriptor, plan, hash, instance)?,
+            ..Default::default()
+        }))
     }
 
     pub(super) fn supplied(&self, store: &Store, actor: PrincipalId) -> Option<u32> {

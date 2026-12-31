@@ -1225,7 +1225,12 @@ fn a_lost_session_answer_is_checked_with_current_access() {
             policy: &first.policy,
             session: &first.session,
         };
-        assert_eq!(release.may_hold(&result).unwrap(), viewer && display);
+        let decision = release.may_hold(&result);
+        if viewer && display {
+            decision.unwrap();
+        } else {
+            assert!(matches!(decision, Err(Refusal::Denied(_))));
+        }
     }
 }
 

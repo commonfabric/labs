@@ -163,6 +163,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_replay_seed_reproduces_the_plan_installed_by_the_core() {
+        let first = generated_plan(101);
+        let frame = install_frame(&first).unwrap();
+        assert_eq!(frame, install_frame(&generated_plan(101)).unwrap());
+        assert_ne!(frame, install_frame(&generated_plan(102)).unwrap());
+        let installed = Core::default().install(&frame);
+        assert_eq!(&installed[..10], b"CRAB\x01\0\x01\0\0\0");
+        assert_eq!(&installed[10..], &executable_hash(&first).unwrap().0);
+    }
+
+    #[test]
     fn hand_written_plan_encodes_canonically_and_evaluates_a_batch() {
         let plan = sample_plan();
         let bytes = encode_executable(&plan).unwrap();
