@@ -439,6 +439,7 @@ impl Live {
                 &queued,
                 &self.application.effects,
                 preview,
+                now() as i64,
                 Some(prefix),
             )
         })
@@ -699,6 +700,7 @@ impl Live {
                         &queued,
                         &self.application.effects,
                         true,
+                        now() as i64,
                         Some(&prefix),
                     )
                 })?;
@@ -1435,6 +1437,7 @@ impl Live {
                             &queued,
                             registry,
                             false,
+                            now() as i64,
                             Some(&prefix),
                         )
                     })?
@@ -2817,9 +2820,20 @@ impl Execution<'_> {
     ) -> Result<Prepared, ReasonClass> {
         let time = event.admitted_at_seconds();
         binding::Reader::with_snapshot(self.reader, time, || {
+            // A rule's logical time can be ahead of the clock. Both reads
+            // must give its requests the same expiry.
+            let request_time = now() as i64;
             let prepare = |execution: &Self, full| {
                 execution.prepare(
-                    input, installed, instance, handler, event, registry, full, None,
+                    input,
+                    installed,
+                    instance,
+                    handler,
+                    event,
+                    registry,
+                    full,
+                    request_time,
+                    None,
                 )
             };
             if !super::cursor::check_loads() {
@@ -3143,6 +3157,7 @@ impl Execution<'_> {
         event: &QueuedEvent,
         registry: &Registry,
         full: bool,
+        request_time: i64,
         prefix: Option<&Prefix>,
     ) -> Result<Prepared, ReasonClass> {
         let plan = &installed.plan;
@@ -3341,7 +3356,15 @@ impl Execution<'_> {
             });
             if !full && edited_index(edited, &projection.seeks, filters) {
                 return self.prepare(
-                    input, installed, instance, handler, event, registry, true, prefix,
+                    input,
+                    installed,
+                    instance,
+                    handler,
+                    event,
+                    registry,
+                    true,
+                    request_time,
+                    prefix,
                 );
             }
             if !projection.borrowed.is_empty() || !projection.external_fields.is_empty() {
@@ -4261,7 +4284,15 @@ impl Execution<'_> {
         // any effects, with fresh allocation counters and the same ingress.
         if !full && !world.append_fits(&run.changes) {
             return self.prepare(
-                input, installed, instance, handler, event, registry, true, prefix,
+                input,
+                installed,
+                instance,
+                handler,
+                event,
+                registry,
+                true,
+                request_time,
+                prefix,
             );
         }
         let refuse_foreign_files = |run: &Run,
@@ -4944,7 +4975,7 @@ impl Execution<'_> {
                         // Connectors compare this with the clock.
                         expires_at_ms: event
                             .admitted_at_ms
-                            .min(now() as i64)
+                            .min(request_time)
                             .checked_add(service.lifetime.as_millis() as i64)
                             .ok_or(ReasonClass::Invalid)?,
                         response_role,
@@ -6578,6 +6609,14 @@ impl Live {
                     plan,
                     &mut prepared.0,
                 )?;
+            }
+            if staged && reply.target.owning_row.is_some() {
+                let writer = self
+                    .application
+                    .response_writer
+                    .as_ref()
+                    .ok_or("Missing agent writer")?;
+                prepared.2.agent_scan = Some(reply.continuation(writer, &prepared.0)?);
             }
             let others = prepared.2.others().map(|(id, _)| *id).collect::<Vec<_>>();
             for (target, plan) in prepared.2.others() {

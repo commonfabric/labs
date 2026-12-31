@@ -4038,6 +4038,8 @@ pub(super) struct Effects {
     pub writer: Option<commonfabric_core_store::space::Provenance>,
     /// Who created `child` for the person, if no session takes part.
     pub creator_delegate: Option<PrincipalId>,
+    /// The scan that continues an agent's chain when its answer commits.
+    pub agent_scan: Option<(u64, Vec<u8>)>,
     pub issue_result: Option<(
         Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
@@ -4223,6 +4225,9 @@ impl Effects {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
+        if let Some((ingress, scan)) = &self.agent_scan {
+            writer.keep_scan(*ingress, scan)?;
+        }
         if self.space_changes.is_empty()
             && self.external.is_empty()
             && self.flags.is_empty()

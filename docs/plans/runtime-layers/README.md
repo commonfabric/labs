@@ -63,7 +63,6 @@ These give people the most:
 | 5.1 | Unfolding and filtering work in a list that they may only read | nothing |
 | 12.1 | A trusted button in a sub-pattern works. Today it is refused | nothing |
 | 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 12.1 |
-| 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 12.1; specs#157, specs#158 |
 | 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.1, 3.4 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.1, 3.2, 8.2, 10.2 |
@@ -112,7 +111,6 @@ only a part of the change needs it.
 | --- | --- | --- | --- | --- |
 | 5.1 | A role belongs to a write |  |  | The test of labs#11113 stays green |
 | 12.1 | A press names where the control was drawn |  |  |  |
-| 9.3a | Work that waits in its own space needs no open page | [labs#11154](https://github.com/commonfabric/labs/pull/11154), [labs#11168](https://github.com/commonfabric/labs/pull/11168) |  | A call into another space still ends with the session of an agent until 9.3b |
 | 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | Built. Rows whose label names the people of an input still refuse an undo, and an event on a branch cannot create an instance |
 | 1.1b | The log states `role`, `session` and `unsupported` | a release that reads them, on every deployment |  | An event that is sent again gets `policy` in their place |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
@@ -185,7 +183,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
 | 3.7 | Guest frames | 3.5 |  | In Safari a hostile guest can still look up a host name, until 3.9 |
 | 6.6 | The caller limits the result | 6.5, [labs#11075](https://github.com/commonfabric/labs/pull/11075), 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |
 | 5.7 | Remove the queue's implementation | 5.2 to 5.6 with 5.4b, within 10% |  | Before it, every integration test of a page with the setting of 5.2 |
-| 9.3b | Calls that no open page makes | 9.2, 9.3a |  |  |
+| 9.3b | Calls that no open page makes | 9.2 |  |  |
 | 9.4 | References and vectors as arguments | 9.2 |  |  |
 | 2.6 | An author can name the readers of another space | 2.4, 2.5 |  |  |
 | 13.11 | A handler leaves rows out too | 13.3 | E | Decide first which label the handler's writes have |
