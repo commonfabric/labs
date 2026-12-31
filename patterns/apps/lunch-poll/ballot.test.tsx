@@ -26,11 +26,17 @@ export const roster =
       ben.presses(button("Join poll", poll)).refused("handler"),
       ben.sees(poll.joined, false),
       ada.presses(button("Join poll", poll)),
-      ben.sees(control("li", "", poll).all.textContent, ["Alex"]),
+      ben.sees(control("li", "", poll).all.textContent, ["Nickname: Alex"]),
       ben.sees(control("button", "", poll).all.textContent, ["Join poll"]),
       ben.sends(poll.join, { name: "Alex" }),
-      ada.sees(control("li", "", poll).all.textContent, ["Alex", "Alex"]),
-      ben.sees(control("li", "", poll).all.textContent, ["Alex", "Alex"]),
+      ada.sees(control("li", "", poll).all.textContent, [
+        "Nickname: Alex",
+        "Nickname: Alex",
+      ]),
+      ben.sees(control("li", "", poll).all.textContent, [
+        "Nickname: Alex",
+        "Nickname: Alex",
+      ]),
       ben.lacks(button("Join poll", poll)),
       ada.sees(
         poll.people,
@@ -84,7 +90,7 @@ export const votes = test("tallies and ranks each voter separately", (t) => {
       ({ read }) => ({ option: read(poll.options)[0], color: "green" }),
     ),
     ben.sees(control("li", "", poll).all.textContent, [
-      "Ada",
+      "Nickname: Ada",
       "Tea: 1 green, 0 yellow, 0 red",
     ]),
     ben.sends(poll.join, { name: "Ben" }),
@@ -98,14 +104,14 @@ export const votes = test("tallies and ranks each voter separately", (t) => {
       ({ read }) => ({ option: read(poll.options)[1], color: "red" }),
     ),
     ada.sees(control("li", "", poll).all.textContent, [
-      "Ada",
-      "Ben",
+      "Nickname: Ada",
+      "Nickname: Ben",
       "Tea: 1 green, 1 yellow, 0 red",
       "Soup: 0 green, 0 yellow, 1 red",
     ]),
     ben.sees(control("li", "", poll).all.textContent, [
-      "Ada",
-      "Ben",
+      "Nickname: Ada",
+      "Nickname: Ben",
       "Tea: 1 green, 1 yellow, 0 red",
       "Soup: 0 green, 0 yellow, 1 red",
     ]),
@@ -122,8 +128,8 @@ export const votes = test("tallies and ranks each voter separately", (t) => {
       ({ read }) => ({ option: read(poll.options)[0] }),
     ),
     ada.sees(control("li", "", poll).all.textContent, [
-      "Ada",
-      "Ben",
+      "Nickname: Ada",
+      "Nickname: Ben",
       "Tea: 1 green, 0 yellow, 0 red",
       "Soup: 0 green, 0 yellow, 1 red",
     ]),
@@ -173,8 +179,8 @@ export const winner =
       ),
       ada.sees(control("p", "", poll).textContent, "Top choice: Soup"),
       ada.sees(control("li", "", poll).all.textContent, [
-        "Ada",
-        "Ben",
+        "Nickname: Ada",
+        "Nickname: Ben",
         "Soup: 1 green, 0 yellow, 0 red",
         "Tea: 1 green, 0 yellow, 1 red",
       ]),
@@ -242,8 +248,8 @@ export const removal =
       ada.sees(field("Option title", poll).value, "Rice"),
       ben.sees(control("h2", "", poll).all.textContent, ["Tea"]),
       ben.sees(control("li", "", poll).all.textContent, [
-        "Ada",
-        "Ben",
+        "Nickname: Ada",
+        "Nickname: Ben",
         "Tea: 0 green, 0 yellow, 1 red",
       ]),
       ada.sees(poll.votes, (rows) => rows.length === 1),
@@ -314,8 +320,8 @@ export const reset =
       ada.presses(button("Cancel reset", poll)),
       ada.lacks(button("Confirm reset", poll)),
       ada.sees(control("li", "", poll).all.textContent, [
-        "Ada",
-        "Ben",
+        "Nickname: Ada",
+        "Nickname: Ben",
         "Tea: 1 green, 0 yellow, 1 red",
       ]),
       ben.sends(poll.reset, undefined).refused("handler"),
@@ -323,8 +329,8 @@ export const reset =
       ada.sees(control("p", "", poll).count, 0),
       ben.sees(control("p", "", poll).count, 0),
       ben.sees(control("li", "", poll).all.textContent, [
-        "Ada",
-        "Ben",
+        "Nickname: Ada",
+        "Nickname: Ben",
         "Tea: 0 green, 0 yellow, 0 red",
       ]),
     ];

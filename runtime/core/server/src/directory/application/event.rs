@@ -5025,7 +5025,8 @@ impl Execution<'_> {
                 let ran: Vec<_> = ran.into_iter().filter_map(|e| own.made(e)).collect();
                 for (index, part) in participants.iter_mut().enumerate() {
                     if index != at {
-                        part.learn(&ran, &labels);
+                        part.learn(&ran, &mut labels)
+                            .map_err(|_| ReasonClass::Policy)?;
                     }
                 }
                 made.extend(ran);

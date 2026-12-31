@@ -887,6 +887,7 @@ impl Store {
             copied: None,
         };
         if store.checkpointer.is_some() {
+            crate::invitations::records::widen_roles(&mut store)?;
             store.ensure_projection_indexes()?;
         }
         store.open_members()?;
@@ -896,6 +897,16 @@ impl Store {
             .unwrap()
             .insert(store.path.clone(), Arc::downgrade(&store.readers));
         Ok((store, head))
+    }
+
+    /// Runs one schema migration step with the same WAL headroom and
+    /// passive checkpoints as other bulk writes. A reader can keep its
+    /// snapshot while the log has room for the next step.
+    pub(crate) fn migration_batch(&mut self, sql: &str) -> Result<u64> {
+        self.transact_bounded(COMMIT_PAGES, |db, _| {
+            db.batch(sql)?;
+            db.run(|conn| Ok(conn.changes()))
+        })
     }
 
     // Only mark the catalog ready once every index is durable. A restart
@@ -2248,9 +2259,9 @@ fn plan_headers_ready(db: &Database) -> Result<bool> {
 }
 
 /// Legacy sparse heads can write a verified position during validation.
-/// A parked reader never interprets reference counts. Promotion to a
-/// writer checks their format under the writer lock.
-fn current_metadata(db: &Database, allow_narrow_counts: bool) -> Result<bool> {
+/// Parked reads neither interpret blob counts nor issue invitations.
+/// Promotion checks both formats under the writer lock.
+fn current_metadata(db: &Database, parked_read: bool) -> Result<bool> {
     if db
         .query(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'",
@@ -2266,13 +2277,16 @@ fn current_metadata(db: &Database, allow_narrow_counts: bool) -> Result<bool> {
          AND coalesce((SELECT v IS X'01' FROM meta WHERE k='wide_blob_counts'), ?1)
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
          AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes')
+         AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='narrow_invitations')
+         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='invitations'
+                     AND (?1 OR sql NOT LIKE '%role IN (1,2)%'))
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
               ('publications','release_statements','follows','standing_follows','upgrade_records','follow_log'))=6",
-        [allow_narrow_counts],
+        [parked_read],
         |row| row.get::<_, Vec<u8>>(0),
     )?;
     Ok(ready.as_slice() == [FORMAT]

@@ -115,7 +115,7 @@ impl Participant<'_> {
 
     /// Applies what other instances changed in lists that this one shares with
     /// them. Otherwise it would compute its next change from older rows.
-    pub fn learn(&mut self, made: &[Made], labels: &LabelDictionary) {
+    pub fn learn(&mut self, made: &[Made], labels: &mut LabelDictionary) -> HostResult<()> {
         let plan = self.installed.plan.clone();
         let mut known = vec![];
         for made in made {
@@ -131,7 +131,7 @@ impl Participant<'_> {
             match &mut entry.change {
                 Change::Set(_, field, _) if !relation.fields.contains_key(field) => continue,
                 Change::Set(_, field, value) => {
-                    self.adopt(&plan, relation, (*field, value), made, labels);
+                    self.adopt(&plan, relation, (*field, value), made, labels)?;
                 }
                 Change::Create(_, row) => {
                     row.fields.retain(|id, _| relation.fields.contains_key(id));
@@ -139,7 +139,7 @@ impl Participant<'_> {
                         texts.retain(|(id, ..)| relation.fields.contains_key(id));
                     }
                     for (id, value) in row.fields.iter_mut() {
-                        self.adopt(&plan, relation, (*id, value), made, labels);
+                        self.adopt(&plan, relation, (*id, value), made, labels)?;
                     }
                     for (&id, field) in &relation.fields {
                         if row.fields.contains_key(&id) {
@@ -167,6 +167,7 @@ impl Participant<'_> {
             &known,
             &self.policy.partition.to_le_bytes(),
         );
+        Ok(())
     }
 
     /// Gives a pattern reference of another instance the number that it has here.
@@ -176,8 +177,8 @@ impl Participant<'_> {
         relation: &RelationDef,
         (field, value): (FieldId, &mut Datum),
         made: &Made,
-        labels: &LabelDictionary,
-    ) {
+        labels: &mut LabelDictionary,
+    ) -> HostResult<()> {
         let (
             Some(origin),
             TypeDef::Reference {
@@ -188,7 +189,7 @@ impl Participant<'_> {
             &plan.types[relation.fields[&field].ty.ty.0 as usize],
         )
         else {
-            return;
+            return Ok(());
         };
         let name = (origin.lineage, origin.hash);
         let origin = pattern::Origin {
@@ -201,12 +202,20 @@ impl Participant<'_> {
             *interface,
             content(value),
             (number, name),
-        );
-        let Some(reference) = reference else { return };
+            labels,
+        )?;
+        let Some(reference) = reference else {
+            return Ok(());
+        };
         *value = match &*value.value {
-            Value::Some(_) => Datum::new(Value::Some(reference), value.label.clone()),
+            Value::Some(old) if *old != reference => {
+                let by = labels.observed(&value.label)?;
+                Datum::new(Value::Some(reference), labels.computed(&by))
+            }
+            Value::Some(_) => return Ok(()),
             _ => reference,
         };
+        Ok(())
     }
 }
 
@@ -432,7 +441,8 @@ impl Execution<'_> {
             Some(at) => at,
             None => {
                 let mut participant = self.receiver(calls, (live, peer), id, owner, labels)?;
-                participant.learn(sent.made, labels);
+                let learned = participant.learn(sent.made, labels);
+                learned.map_err(|_| ReasonClass::Policy)?;
                 participants.push(participant);
                 participants.len() - 1
             }

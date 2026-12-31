@@ -43,7 +43,11 @@ impl Tasks {
     }
 
     fn insert(&mut self, id: u8, label: &TimedLabel, fields: &[(&str, &str)]) {
-        let relation = self.lock.relations.active["entry#Work.tasks"];
+        self.insert_in("entry#Work.tasks", id, label, fields);
+    }
+
+    fn insert_in(&mut self, path: &str, id: u8, label: &TimedLabel, fields: &[(&str, &str)]) {
+        let relation = self.lock.relations.active[path];
         let names = &self.lock.fields[&relation].active;
         let row = Row {
             existence: self.labels.public(),
@@ -199,6 +203,167 @@ impl Host for Requests {
     }
 
     fn unsettled(&self, _: Asked, _: bool) {}
+}
+
+const SEARCH: &str = r#"
+import {embed, nearest, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Task { text: string }
+interface State { tasks: Task[] }
+export const Work = pattern((s: PatternState<State>) => {
+  const q = embed({sink: "encoder", text: "needle"});
+  const hits = q.result === undefined ? [] :
+    nearest(s.tasks, task => embed({sink: "encoder", text: task.text}).result, q.result).slice(0, 1);
+  return {hit: hits.map(hit => hit.row.text).join(",")};
+});
+"#;
+
+fn search_tasks(source: &str) -> (Tasks, Rc<Requests>) {
+    use commonfabric_core_exec::{outbox::Recipient, runtime::EmbeddingBinding};
+    let mut tasks = Tasks::new(source);
+    let requests = Rc::new(Requests::default());
+    tasks.world.requests = Some(requests.clone());
+    tasks.world.embeddings.insert(
+        "encoder".into(),
+        EmbeddingBinding {
+            model: [7; 32],
+            dimension: 2,
+            recipient: Recipient::Service,
+            response: tasks.labels.public(),
+        },
+    );
+    (tasks, requests)
+}
+
+#[test]
+fn only_the_searched_list_asks_even_when_another_list_has_the_same_fields() {
+    for row in ["Task", "{text: string}"] {
+        let source = SEARCH.replace(
+            "tasks: Task[]",
+            &format!("archive: {row}[]; tasks: {row}[]"),
+        );
+        let (mut tasks, requests) = search_tasks(&source);
+        let public = tasks.labels.public();
+        tasks.insert(1, &public, &[("text", "needle")]);
+        tasks.insert_in("entry#Work.archive", 2, &public, &[("text", "unrelated")]);
+        let verified = verify_plan(&tasks.plan).unwrap();
+        let alice = session(&tasks.labels, "alice", 1);
+        let (bindings, authority) = Default::default();
+        let eval = Evaluator::new(
+            &verified,
+            &tasks.world,
+            &alice,
+            &tasks.identity,
+            &bindings,
+            &authority,
+        );
+        for key in commonfabric_core_exec::requests::row_embeddings(&tasks.plan) {
+            key.collect(&eval, &mut tasks.labels);
+        }
+        let asked = requests.0.borrow();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].embedding.as_ref().unwrap().index_key(), b"needle");
+    }
+}
+
+#[test]
+fn a_search_key_requires_a_request_host_and_observes_the_response_policy() {
+    let (mut tasks, requests) = search_tasks(SEARCH);
+    let public = tasks.labels.public();
+    tasks.insert(1, &public, &[("text", "needle")]);
+    let key = tasks.world.rows.keys().next().unwrap().clone();
+    let private = tasks
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    tasks.world.embeddings.get_mut("encoder").unwrap().response = private.clone();
+    let function = tasks
+        .plan
+        .functions
+        .iter()
+        .position(|f| {
+            f.body
+                .instructions
+                .iter()
+                .any(|i| matches!(i.operation, Operation::Request { owner: Some(_), .. }))
+        })
+        .unwrap();
+    let verified = verify_plan(&tasks.plan).unwrap();
+    let run = |world: &World, name: &str, labels: &mut LabelDictionary| {
+        let actor = session(labels, name, 1);
+        let (bindings, authority) = Default::default();
+        let eval = Evaluator::new(
+            &verified,
+            world,
+            &actor,
+            &tasks.identity,
+            &bindings,
+            &authority,
+        );
+        let argument = Datum::new(
+            Value::Reference(commonfabric_core_exec::Reference::Row(key.clone())),
+            public.clone(),
+        );
+        eval.function(FunctionId(function as u32), vec![argument], labels, 100_000)
+            .unwrap()
+            .result
+    };
+    let pending = run(&tasks.world, "alice", &mut tasks.labels).unwrap();
+    assert_eq!(pending.label, private);
+    assert_eq!(requests.0.borrow()[0].label, public);
+    assert_eq!(
+        run(&tasks.world, "bob", &mut tasks.labels)
+            .unwrap_err()
+            .fault,
+        RunFault::ReadRefused
+    );
+    assert_eq!(requests.0.borrow().len(), 1);
+    tasks.world.requests = None;
+    assert_eq!(
+        run(&tasks.world, "alice", &mut tasks.labels)
+            .unwrap_err()
+            .fault,
+        RunFault::PolicyUnavailable
+    );
+}
+
+#[test]
+fn a_large_or_refused_key_does_not_starve_later_search_rows() {
+    use commonfabric_core_exec::requests::row_embeddings;
+    let (mut tasks, requests) = search_tasks(SEARCH);
+    let public = tasks.labels.public();
+    // Each of the first two keys fits alone. The third exceeds the whole
+    // allowance even on its own. None may prevent the last row from asking.
+    for (id, len) in [(1, 1400), (2, 1400), (3, 3000), (4, 4)] {
+        let text = id.to_string().repeat(len);
+        tasks.insert(id, &public, &[("text", &text)]);
+    }
+    let keys: Vec<_> = row_embeddings(&tasks.plan).collect();
+    assert_eq!(keys.len(), 1);
+    tasks.plan.rules.get_mut(&keys[0].rule).unwrap().budget.fuel = 2000;
+    let verified = verify_plan(&tasks.plan).unwrap();
+    let alice = session(&tasks.labels, "alice", 1);
+    let (bindings, authority) = Default::default();
+    let eval = Evaluator::new(
+        &verified,
+        &tasks.world,
+        &alice,
+        &tasks.identity,
+        &bindings,
+        &authority,
+    );
+    keys[0].collect(&eval, &mut tasks.labels);
+    let asked = requests.0.borrow();
+    let texts: Vec<_> = asked
+        .iter()
+        .map(|a| a.embedding.as_ref().unwrap().index_key())
+        .collect();
+    assert_eq!(texts.len(), 3);
+    assert_eq!(texts[0], vec![b'1'; 1400]);
+    assert_eq!(texts[1], vec![b'2'; 1400]);
+    assert_eq!(texts[2], b"4444");
 }
 
 const CLASSIFY: &str = r#"

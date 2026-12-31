@@ -764,22 +764,30 @@ impl Frame {
 pub type FirstRows = BTreeMap<RelationId, Vec<PlanTable<FieldId, Datum>>>;
 
 /// Gives a reference to a pattern the number and the name that `world` knows it by.
-/// `None` if the value is no such reference.
+/// `None` if the value is no such reference. A new number makes a new value, so
+/// that does not keep the evidence about the old one.
 pub fn number_pattern(
     world: &mut World,
     interface: InterfaceId,
     value: &Datum,
     (use_id, name): (SubPlanUseId, (LineageId, PlanHash)),
-) -> Option<Datum> {
+    labels: &mut LabelDictionary,
+) -> HostResult<Option<Datum>> {
     let Value::Reference(Reference::Pattern { bindings, .. }) = &*value.value else {
-        return None;
+        return Ok(None);
     };
     let bindings = bindings.clone();
     let reference = Value::Reference(Reference::Pattern { use_id, bindings });
-    let value = Datum::new(reference, value.label.clone());
+    let label = if reference == *value.value {
+        value.label.clone()
+    } else {
+        let by = labels.observed(&value.label)?;
+        labels.computed(&by)
+    };
+    let value = Datum::new(reference, label);
     world.patterns.insert(use_id, name);
     world.configured.insert((interface, use_id), value.clone());
-    Some(value)
+    Ok(Some(value))
 }
 
 /// Separates the lists that a creating handler wrote out from the arguments
@@ -1004,9 +1012,14 @@ impl Frame {
             .ok_or("Incompatible verb")?;
         let sent =
             Arguments::required(&source.plan, *interface, *verb).ok_or("Missing contract")?;
-        let mut event =
-            commonfabric_core_exec::members::member_argument(&provider.plan, sent, received, event)
-                .map_err(|_| "Invalid verb argument")?;
+        let mut event = commonfabric_core_exec::members::member_argument(
+            &provider.plan,
+            sent,
+            received,
+            event,
+            labels,
+        )
+        .map_err(|_| "Invalid verb argument")?;
         // The sender can hold the value of an optional field as `Some`.
         event_fields(&provider.plan, export.argument_row_type, &mut event, labels)
             .map_err(|_| "Invalid verb argument")?;
@@ -1031,17 +1044,23 @@ impl Frame {
                     return Err("Expected pattern".into());
                 };
                 let number = number(*use_id, bindings, labels).ok_or("Unknown pattern")?;
-                let value = number_pattern(&mut self.world, interface, value, number);
+                let value = number_pattern(&mut self.world, interface, value, number, labels)?;
                 numbered.insert(field.0, value.ok_or("Expected pattern")?);
             }
         }
-        if !numbered.is_empty() {
+        if numbered
+            .iter()
+            .any(|(field, value)| values.get(field) != Some(value))
+        {
             let mut values = values.clone();
             values.extend(numbered);
-            event = Datum::new(Value::Record(values), event.label.clone());
+            let inputs = labels.observed(&event.label)?;
+            event = Datum::new(Value::Record(values), labels.computed(&inputs));
         }
-        let selection = labels.join_ids(&entry.label, &target.label)?;
-        event.label = labels.join_ids(&event.label, &selection)?;
+        let mut by = labels.observed(&entry.label)?;
+        labels.depend(&mut by, &target.label)?;
+        event.label =
+            labels.passed_on(&[&event.label], commonfabric_core_kernel::LedBy::Data(&by))?;
         Ok((export.handler, event))
     }
 }

@@ -66,15 +66,14 @@ export const reading =
       ),
       ben.presses(button("#1 Alpha · 0 comments", board)),
       ben.sees(control("h2", "", board).textContent, "#1 Alpha"),
-      ben.sees(control("strong", "", board).all.textContent, [
-        "1 filed",
-        "Ada",
-      ]),
+      ben.sees(control("strong", "", board).textContent, "1 filed"),
+      ben.sees(control("note", "Nickname", board).textContent, "Nickname: Ada"),
       ben.sees(
         control("p", "", board).textContent,
         "    garden notes\nline two\n",
       ),
-      ben.sees(control("small", "", board).count, 0),
+      ben.lacks(control("note", "Body edited by", board)),
+      ben.lacks(control("note", "Title edited by", board)),
       ada.sees(control("h2", "", board).count, 0),
     ];
   });

@@ -20,7 +20,7 @@ use crate::exec_core::{
 };
 #[cfg(test)]
 use commonfabric_core_kernel::Recipient;
-use commonfabric_core_kernel::{Label, ReadLimit};
+use commonfabric_core_kernel::{Label, LedBy, ReadLimit};
 use std::sync::Weak;
 
 type Space = [u8; 32];
@@ -2960,7 +2960,8 @@ pub(crate) fn passed_on(
     path: Label,
 ) -> Result<commonfabric_core_kernel::TimedLabel, commonfabric_core_kernel::KernelFault> {
     let path = labels.intern(path)?;
-    labels.observe(audience, &path)
+    let by = labels.observed(&path)?;
+    labels.passed_on(&[audience], LedBy::Data(&by))
 }
 
 pub(crate) fn unavailable_instance(
@@ -3768,7 +3769,8 @@ impl Live {
                             )? {
                                 value.occurrence = id;
                                 let label = &mut value.datum.label;
-                                *label = current.labels.observe(label, &audience)?;
+                                let by = current.labels.observed(&audience)?;
+                                *label = current.labels.passed_on(&[label], LedBy::Data(&by))?;
                                 exports.insert((id, interface, export), value);
                             }
                         }
@@ -3969,7 +3971,8 @@ impl Live {
                     }
                 };
                 let label = &mut value.datum.label;
-                *label = current.labels.observe(label, existence)?;
+                let by = current.labels.observed(existence)?;
+                *label = current.labels.passed_on(&[label], LedBy::Data(&by))?;
                 commonfabric_core_exec::eval::member::receive(
                     &mut host.world,
                     &host.session,
