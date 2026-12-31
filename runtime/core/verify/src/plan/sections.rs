@@ -158,7 +158,9 @@ impl Schema<'_> {
         }
         if !self.predecessor || writers != self.plan.interface.reviewed_writers {
             for (&id, handler) in &self.plan.handlers {
-                if handler.bound && !self.gestures(id).is_empty() {
+                if handler.bound
+                    && (!self.gestures(id).is_empty() || self.plan.reviews_membership(id))
+                {
                     writers.insert(id);
                 }
             }
@@ -218,6 +220,7 @@ impl Schema<'_> {
                 sites: template.reviewed_sites(),
                 shown: template.root.shown_holes(),
             };
+            self.access_disclosures(template, &scene.sites)?;
             self.template_node(
                 &scene,
                 &template.root,
@@ -237,7 +240,7 @@ impl Schema<'_> {
         Ok(editors)
     }
 
-    // Link release replaces the column in every row of the view. No other
+    // Releasing a link or part replaces the column in every row of the view. No other
     // consumer may see the replacement or the original destination.
     pub(super) fn display_columns(&self) -> Check<PersonInputs> {
         let mut inputs = PersonInputs::new();
@@ -260,15 +263,26 @@ impl Schema<'_> {
                 SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
             )
         };
-        for template in self.plan.templates.values() {
+        let mut members = PlanSet::new();
+        let mut addresses = PlanSet::new();
+        for (&id, template) in &self.plan.templates {
             let mut title = false;
-            for hole in template.holes.values() {
-                if display(&hole.sink) {
+            for node in template.root.sites() {
+                if let TemplateNode::MemberView { member, .. } = node {
+                    require(template.holes.contains_key(member), UnknownHole(*member))?;
+                    members.insert((id, *member));
+                }
+            }
+            for (&key, hole) in &template.holes {
+                let column = (template.view, hole.field);
+                if members.contains(&(id, key)) {
+                    // Arms of a conditional event share the element's children.
+                    require(!display(&hole.sink), InvalidTemplate)?;
+                    addresses.insert(column);
                     reserved_views.insert(template.view);
-                    require(
-                        reserved.insert((template.view, hole.field)),
-                        InvalidTemplate,
-                    )?;
+                } else if display(&hole.sink) {
+                    reserved_views.insert(template.view);
+                    require(reserved.insert(column), InvalidTemplate)?;
                     if hole.sink == SinkClass::Title {
                         require(!title, InvalidTemplate)?;
                         title = true;
@@ -276,13 +290,16 @@ impl Schema<'_> {
                 }
             }
         }
+        for column in addresses {
+            require(reserved.insert(column), InvalidTemplate)?;
+        }
         let ordinary = |view, field| require(!reserved.contains(&(view, field)), InvalidTemplate);
         for (&template_id, template) in &self.plan.templates {
             let mut shortcuts = PlanKeys::new();
             let mut paired = PlanKeys::new();
             let view = template.view;
-            for hole in template.holes.values() {
-                if !display(&hole.sink) {
+            for (&key, hole) in &template.holes {
+                if !display(&hole.sink) && !members.contains(&(template_id, key)) {
                     ordinary(view, hole.field)?;
                 }
             }
@@ -307,6 +324,7 @@ impl Schema<'_> {
                         nodes.extend(children);
                         for attr in attributes.values() {
                             if let Some(hole) = attr.hole() {
+                                require(!members.contains(&(template_id, hole)), InvalidTemplate)?;
                                 require(
                                     template
                                         .holes
@@ -345,10 +363,8 @@ impl Schema<'_> {
                         }
                         continue;
                     }
-                    TemplateNode::MemberView {
-                        member: selector, ..
-                    }
-                    | TemplateNode::Hole { hole: selector } => {
+                    TemplateNode::MemberView { .. } => continue,
+                    TemplateNode::Hole { hole: selector } => {
                         check(selector)?;
                         continue;
                     }
@@ -409,22 +425,28 @@ impl Schema<'_> {
                             )?;
                             shortcuts.insert(*handler);
                         }
-                        let text_edit = match node {
+                        // Where the event of a text control holds its text.
+                        let entered: Option<&[u8]> = match node {
                             TemplateNode::Element { tag, .. }
-                            | TemplateNode::Component { component: tag, .. } => matches!(
-                                (tag.index_key(), name.index_key()),
-                                (b"input" | b"textarea", b"input" | b"change")
+                            | TemplateNode::Component { component: tag, .. } => {
+                                match (tag.index_key(), name.index_key()) {
+                                    (b"input" | b"textarea", b"input" | b"change")
                                     | (
                                         b"cf-input" | b"cf-textarea",
-                                        b"cf-input" | b"cf-change" | b"cf-submit"
-                                    )
-                            ),
-                            _ => false,
+                                        b"cf-input" | b"cf-change" | b"cf-submit",
+                                    ) => Some(b"value"),
+                                    (b"cf-message-input", b"cf-send") => Some(b"message"),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
                         };
                         for (&field, arg) in &event.arguments {
                             let key = (*handler, field);
-                            let person = text_edit
-                                && matches!(arg, EventArgument::Payload { name } if name.index_key() == b"value");
+                            let person = matches!(
+                                arg,
+                                EventArgument::Payload { name } if Some(name.index_key()) == entered
+                            );
                             let allowed = person && inputs.get(&key).copied().unwrap_or(true);
                             inputs.insert(key, allowed);
                         }
@@ -468,6 +490,7 @@ impl Schema<'_> {
                     }
                     if let Prediction::Predict { holes } = &event.prediction {
                         for id in holes {
+                            require(!members.contains(&(template_id, *id)), InvalidTemplate)?;
                             require(
                                 template
                                     .holes
@@ -1171,7 +1194,7 @@ impl Schema<'_> {
                 )?;
                 for (&id, binding) in bindings {
                     let expected = remote.inputs.get(&id).ok_or(UnknownInput(id))?;
-                    self.import_type(self.binding(binding, row, bound)?, remote, expected.ty)?;
+                    self.export_type(self.binding(binding, row, bound)?, remote, expected.ty)?;
                 }
             }
         }
@@ -1370,6 +1393,7 @@ impl Schema<'_> {
                     && bound("author")
                     && (attr("requiredTextIntegrity").is_none() || bound("requiredTextIntegrity"))
             }
+            b"cf-author" => bound("value") && children.is_empty(),
             b"cf-cfc-render-boundary" => {
                 self.public_children(template, children)?;
                 matches!(attr("maxConfidentiality").and_then(constant), Some(Constant::Value{value:Literal::Array{elements},..}) if elements.is_empty())
@@ -1402,6 +1426,7 @@ impl Schema<'_> {
                             | b"allowLiteralText"
                             | b"requiredTextIntegrity",
                     )
+                    | (b"cf-author", b"value")
             );
             require(allowed, InvalidTemplate)?;
         }
@@ -1607,6 +1632,149 @@ impl Schema<'_> {
         )
     }
 
+    /// A membership act is one display. Every field belongs to that display
+    /// alone. A control that contains it discloses every field. A display
+    /// outside a control cannot serve as evidence for any control.
+    pub(super) fn access_disclosures(
+        &self,
+        template: &TemplateDef,
+        sites: &PlanTable<u32, ReviewedSite<'_>>,
+    ) -> Check {
+        let mut owners = PlanTable::new();
+        let mut pending = vec![(&template.root, None)];
+        while let Some((node, enclosing)) = pending.pop() {
+            let (events, children) = match node {
+                TemplateNode::Component {
+                    component,
+                    properties,
+                    children,
+                    events,
+                } if component.index_key() == b"cf-access" => {
+                    require(children.is_empty() && events.is_empty(), InvalidTemplate)?;
+                    let mut names = Vec::new();
+                    for (name, property) in properties {
+                        let (Attribute::Hole { hole } | Attribute::Named { hole, .. }) = property
+                        else {
+                            return Err(InvalidTemplate);
+                        };
+                        let slot = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
+                        let ty = self.ty(slot.ty)?;
+                        let field = name.index_key();
+                        require(
+                            matches!(ty, TypeDef::Enum { .. } | TypeDef::Union { .. })
+                                == matches!(property, Attribute::Named { .. }),
+                            InvalidTemplate,
+                        )?;
+                        let ty = match ty {
+                            TypeDef::Union { cases } => {
+                                require(
+                                    properties.len() == 7
+                                        && !matches!(field, b"accessAct" | b"accessSpace")
+                                        && cases.len() == 2
+                                        && self.ty(*cases.get(&1).ok_or(InvalidTemplate)?)?
+                                            == &TypeDef::Bool,
+                                    InvalidTemplate,
+                                )?;
+                                self.ty(*cases.get(&0).ok_or(InvalidTemplate)?)?
+                            }
+                            _ => ty,
+                        };
+                        require(
+                            matches!(&slot.sink, SinkClass::ComponentProperty { property } if property == name)
+                                && match field {
+                                    // Literal text lowers to String. The displayed
+                                    // value must be everyone or a principal when
+                                    // reconstructing the signed terms.
+                                    b"accessSubject" => match ty {
+                                        TypeDef::Principal | TypeDef::String => true,
+                                        TypeDef::Enum { cases } => {
+                                            cases.values().all(|s| s.index_key() == b"everyone")
+                                        }
+                                        _ => false,
+                                    },
+                                    b"accessMembers" | b"accessUntil" | b"accessLimit" => {
+                                        *ty == TypeDef::Number
+                                    }
+                                    b"accessAct" | b"accessRole" | b"accessSpace" => {
+                                        matches!(ty, TypeDef::String | TypeDef::Enum { .. })
+                                    }
+                                    _ => false,
+                                },
+                            InvalidTemplate,
+                        )?;
+                        names.push(field);
+                        require(owners.insert(*hole, enclosing).is_none(), InvalidTemplate)?;
+                    }
+                    names.sort_unstable();
+                    require(
+                        matches!(
+                            names.as_slice(),
+                            [
+                                b"accessAct",
+                                b"accessRole",
+                                b"accessSpace",
+                                b"accessSubject"
+                            ] | [b"accessAct", b"accessSpace", b"accessSubject"]
+                                | [b"accessAct", b"accessMembers", b"accessSpace"]
+                                | [
+                                    b"accessAct",
+                                    b"accessLimit",
+                                    b"accessRole",
+                                    b"accessSpace",
+                                    b"accessUntil"
+                                ]
+                                | [
+                                    b"accessAct",
+                                    b"accessLimit",
+                                    b"accessMembers",
+                                    b"accessRole",
+                                    b"accessSpace",
+                                    b"accessSubject",
+                                    b"accessUntil"
+                                ]
+                        ),
+                        InvalidTemplate,
+                    )?;
+                    continue;
+                }
+                TemplateNode::Element {
+                    events, children, ..
+                }
+                | TemplateNode::Component {
+                    events, children, ..
+                } => (events, children),
+                TemplateNode::Fragment { children } => {
+                    pending.extend(children.iter().map(|child| (child, enclosing)));
+                    continue;
+                }
+                _ => continue,
+            };
+            let control = events.values().find_map(|event| match event.target {
+                EventBindingTarget::Reviewed { node, .. } => Some(node),
+                _ => None,
+            });
+            pending.extend(children.iter().map(|child| (child, control.or(enclosing))));
+        }
+        for (&id, site) in sites {
+            if let EventBindingTarget::Reviewed { discloses, .. } = &site.event.target {
+                for hole in discloses {
+                    if let Some(owner) = owners.get(hole) {
+                        require(*owner == Some(id), InvalidEventBinding)?;
+                    }
+                }
+            }
+        }
+        for (hole, owner) in &owners {
+            if let Some(id) = owner {
+                require(
+                    matches!(&sites[id].event.target, EventBindingTarget::Reviewed { discloses, .. } if discloses.contains(hole)),
+                    InvalidEventBinding,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn template_node(
         &self,
         scene: &Scene<'_>,
@@ -1715,7 +1883,10 @@ impl Schema<'_> {
                     InvalidTemplate,
                 )?;
                 // No client draws this element. Stored plans can hold it.
-                self.list_attribute(tag.index_key() != b"cf-link-preview");
+                self.list_attribute(!matches!(
+                    tag.index_key(),
+                    b"cf-link-preview" | b"cf-cfc-authorship"
+                ));
                 if tag.index_key() == b"cf-file" {
                     // Progress and object locations belong exclusively to the browser host.
                     for (name, attribute) in attributes {
@@ -1805,6 +1976,7 @@ impl Schema<'_> {
                 let editor = self.editor(node);
                 let cfc = [
                     b"cf-cfc-label".as_slice(),
+                    b"cf-author",
                     b"cf-cfc-authorship",
                     b"cf-cfc-render-boundary",
                     b"cf-custody-answer",
@@ -1858,6 +2030,12 @@ impl Schema<'_> {
                         Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                             let id = *hole;
                             let hole = template.holes.get(&id).ok_or(UnknownHole(id))?;
+                            // A hole has one value at every destination. A byline
+                            // replaces its value with the author, so it cannot
+                            // also supply a control that shows the value itself.
+                            if tag.index_key() == b"cf-author" && name.index_key() == b"value" {
+                                require(!scene.shown.contains(&id), InvalidTemplate)?;
+                            }
                             if let Attribute::Named { shape, .. } = attribute {
                                 require(
                                     !native
@@ -2138,6 +2316,10 @@ impl Schema<'_> {
                                             true,
                                         )?
                                 }
+                                EventArgument::Compute { function } => self
+                                    .plan
+                                    .captured_principal(*function)
+                                    .is_some_and(|field| columns.contains(&field)),
                                 _ => false,
                             },
                             UndisclosedArgument(scene.id, *node),
@@ -2283,11 +2465,8 @@ impl Schema<'_> {
                         template.holes.get(&hole).ok_or(UnknownHole(hole))?;
                     }
                     require(
-                        effects.effects.is_empty()
-                            && effects.sends.is_empty()
-                            && effects.creates_instances.is_empty()
-                            && !effects.context.contains(&ContextValue::Random)
-                            && !effects.context.contains(&ContextValue::Time),
+                        source != EventSource::File
+                            && crate::predictable(self.plan, id, |n| self.charge(n).is_ok()),
                         EventPrediction,
                     )?;
                 }
@@ -2514,9 +2693,22 @@ impl Schema<'_> {
             EventArgument::Constant { value } => self.value_constant(*value)?,
             EventArgument::GuestRow { .. } => return Err(InvalidEventBinding),
             EventArgument::Handle { name } => {
+                let reference = match self.ty(expected.ty)? {
+                    TypeDef::Reference { .. } => true,
+                    // A handler can take a dropped row in the event's `detail`.
+                    TypeDef::Record { fields } if fields.len() == 1 => {
+                        let field = fields.values().next().expect("one field");
+                        matches!(
+                            self.ty(field.ty)?,
+                            TypeDef::Reference {
+                                kind: RefKind::RowRef { .. }
+                            }
+                        )
+                    }
+                    _ => false,
+                };
                 require(
-                    !name.index_key().is_empty()
-                        && matches!(self.ty(expected.ty)?, TypeDef::Reference { .. }),
+                    !name.index_key().is_empty() && reference,
                     InvalidReferenceOrigin,
                 )?;
                 expected.ty
@@ -2712,6 +2904,7 @@ impl Schema<'_> {
                                 | Operation::InstanceCreate { .. }
                                 | Operation::InstanceCreateRef { .. }
                                 | Operation::Send { .. }
+                                | Operation::Space { .. }
                                 | Operation::SendMember { .. }
                                 | Operation::SendVerb { .. }
                                 | Operation::Enqueue { .. }
@@ -2965,7 +3158,7 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         track u ul var video wbr
     ";
     const COMPONENTS: &str = "
-        cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
+        cf-access cf-author cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
         cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
         cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
@@ -3196,10 +3389,6 @@ fn listed_attribute(tag: &Text, name: &Text, sink: Option<&SinkClass>, native: b
     // an address.
     if key == b"src" {
         return sink == Some(&SinkClass::BlobSource);
-    }
-    // The address of a face, which nothing draws.
-    if tag.index_key() == b"cf-cfc-authorship" && key == b"avatar" {
-        return false;
     }
     if common_attribute(&key) || matches!(sink, Some(SinkClass::ComponentProperty { .. })) {
         return true;

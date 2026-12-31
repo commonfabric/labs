@@ -338,6 +338,34 @@ async fn addresses(source: &str) {
     pair.stop().await;
 }
 
+/// A page that also shows a value of each instance gets this value from the server
+/// of the page, whichever engine prepares the page. A part that keeps a field of
+/// its own does not change that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_gets_a_value_beside_the_address_of_an_instance() {
+    let named = DRAWING.replace("{row.profile}<", "{row.profile}{row.profile.name}<");
+    assert_ne!(named, DRAWING);
+    let form = with_form(&named);
+    let sources = [named.clone(), editing(&named), form.clone(), editing(&form)];
+    join_all(sources.iter().map(|source| beside_a_value(source))).await;
+}
+
+async fn beside_a_value(source: &str) {
+    let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    pair.replace_home(&mut owner, 40, source).await;
+    let near = pair.neighbor(&mut owner, 44, DRAWN).await;
+    show(&mut owner, &pair.home.instance, &near, 46).await;
+    let page = pair.first(OWNER).await;
+    assert_eq!(parts(&page), opened(&[&near]), "{source}");
+    // The server draws no instance, so the name is the value on the page.
+    let name: Vec<_> = "Ada".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut texts = page.rows.windows(name.len());
+    assert!(texts.any(|text| text == name), "{source}");
+    drop(owner);
+    pair.stop().await;
+}
+
 /// A viewer who cannot read an instance gets its address with the reference,
 /// and the server that stores it refuses the subscription.
 #[tokio::test(flavor = "multi_thread")]
@@ -631,8 +659,8 @@ fn with_form(source: &str) -> String {
     source
         .replace("type Default}", "type Default, type PerSession}")
         .replace(
-            "const make",
-            "const Form = pattern((s: PatternState<{draft: PerSession<Default<string, \"\">>}>)=>({[UI]: <i>{s.draft}</i>}));\nconst make",
+            "type State",
+            "const Form = pattern((s: PatternState<{draft: PerSession<Default<string, \"\">>}>)=>({[UI]: <i>{s.draft}</i>}));\ntype State",
         )
         .replace("<main>", "<main><Form/>")
 }
@@ -756,10 +784,19 @@ async fn a_subscription_to_the_page_of_an_instance_gets_its_view() {
     let plan = pair.plan.1.0;
     let at = ids.windows(32).position(|bytes| bytes == plan).unwrap() + 32;
     assert_eq!(ids[at..at + 4], pair.page().0.to_le_bytes());
-    // An instance without a page, and one that does not exist.
-    for instance in [row(&blank), [7; 32]] {
-        let reply = subscribe(&mut tab, (pair.home.space(), instance), Err(Choice::Public)).await;
-        assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
+    for (at, expected) in [
+        ((pair.home.space(), row(&blank)), Refusal::NoView),
+        ((pair.home.space(), [7; 32]), Refusal::NotFound),
+        (
+            (pair.profile.space(), pair.profile.row()),
+            Refusal::NotSupported,
+        ),
+    ] {
+        let reply = subscribe(&mut tab, at, Err(Choice::Public)).await;
+        assert!(
+            matches!(&reply, ServerMessage::Refusal(r) if r.reason == expected),
+            "{reply:?}"
+        );
     }
     drop(owner);
     pair.stop().await;

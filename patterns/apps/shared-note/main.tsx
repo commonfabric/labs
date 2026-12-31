@@ -5,6 +5,7 @@
 
 import {
   anchorsOf,
+  type AuthoredForCurrentUser,
   type Default,
   type FieldAnchors,
   handler,
@@ -43,6 +44,9 @@ interface Comment {
   /** Posted text with surrounding whitespace removed. */
   body: string;
 
+  /** The label of this mark names the writer where a post carries authorship. */
+  posted?: AuthoredForCurrentUser<boolean>;
+
   /** Whether the discussion still needs attention. */
   status: "open" | "resolved";
 
@@ -63,6 +67,9 @@ interface Reply {
 
   /** Posted text with surrounding whitespace removed. */
   body: string;
+
+  /** The label of this mark names the writer where a post carries authorship. */
+  posted?: AuthoredForCurrentUser<boolean>;
 
   /** Handler clock at posting time. */
   createdAt: number;
@@ -296,6 +303,7 @@ const addComment = handler<
     authorName: state.displayName.trim() || "Guest",
     quote: state.selectionFrom < state.selectionTo ? "" : quote.trim(),
     body: text,
+    posted: true,
     status: "open",
     createdAt: time,
   });
@@ -329,6 +337,7 @@ const replyToComment = handler<
     author: issuer,
     authorName: state.displayName.trim() || "Guest",
     body: text,
+    posted: true,
     createdAt: time,
   });
   if (state.replyTarget === id) {
@@ -371,6 +380,8 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
   const post = addComment(state);
   const reply = replyToComment(state);
   const select = selectReply(state);
+  const statusButton =
+    "font-size:14px;color:#16675e;background:transparent;border:0;cursor:pointer;padding:6px 10px";
   const resolve = resolveComment(state);
   const reopen = reopenComment(state);
   const remove = deleteComment(state);
@@ -400,7 +411,7 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
     prependLine: prependLine(state),
     replaceText: replaceText(state),
     [UI]: (
-      <cf-screen style="max-width:1180px;margin:0 auto;padding:16px;font-family:system-ui;color:#20364a">
+      <main style="box-sizing:border-box;height:100%;overflow:auto;max-width:1180px;margin:0 auto;padding:16px;font-family:system-ui;color:#20364a">
         <cf-hstack gap="3" align="center" wrap>
           <h1 style="font-size:18px;margin:0;color:#16675e">Shared note</h1>
           <cf-input
@@ -464,7 +475,7 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
             </cf-vstack>
           </section>
           <aside style="flex:1 1 19rem;min-width:0;padding:16px;border-radius:16px;background-color:#f0f6f5;overflow-wrap:anywhere">
-            <cf-vstack gap="3">
+            <div style="display:flex;flex-direction:column;gap:12px">
               <cf-hstack align="center" justify="between">
                 <h2 style="font-size:17px;margin:0">Comments</h2>
                 <cf-badge>{openCount} open</cf-badge>
@@ -504,13 +515,30 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
               </cf-hstack>
               {state.comments.map((comment) => (
                 <article style="padding:14px;border-radius:12px;background-color:white;box-shadow:0 2px 6px #dde8e6">
-                  <cf-vstack gap="2">
-                    <cf-hstack align="center" justify="between" wrap>
-                      <strong>{comment.authorName}</strong>
-                      {comment.status === "resolved" && (
-                        <cf-badge>Resolved</cf-badge>
-                      )}
-                    </cf-hstack>
+                  <div style="display:flex;flex-direction:column;gap:8px">
+                    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap">
+                      <span>
+                        <cf-author
+                          role="note"
+                          aria-label="Comment posted by"
+                          $value={comment.posted ?? false}
+                        />{" "}
+                        <small
+                          role="note"
+                          aria-label="Nickname"
+                          style="display:inline-block"
+                        >
+                          Nickname: {comment.authorName}
+                        </small>
+                      </span>
+                      <span
+                        data-pending-output={`thread ${comment.id}`}
+                        aria-live="polite"
+                        style="font-size:14px;color:#16675e"
+                      >
+                        {comment.status === "resolved" ? "Resolved" : "Open"}
+                      </span>
+                    </div>
                     {comment.range !== undefined && (
                       <blockquote>
                         {state.content.slice(
@@ -529,11 +557,22 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                       state.replies.filter((row) => row.comment.id === focused)
                         .map((row) => (
                           <div style="margin-left:10px;border-left:2px solid #e1ebec;padding-left:12px">
-                            <strong>{row.authorName}</strong>
+                            <cf-author
+                              role="note"
+                              aria-label="Reply posted by"
+                              $value={row.posted ?? false}
+                            />{" "}
+                            <small
+                              role="note"
+                              aria-label="Nickname"
+                              style="display:inline-block"
+                            >
+                              Nickname: {row.authorName}
+                            </small>
                             <div style="white-space:pre-wrap">{row.body}</div>
                           </div>
                         ))}
-                    <cf-hstack gap="1" align="center" wrap>
+                    <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
                       {comment.id !== focused && (
                         <cf-button
                           size="sm"
@@ -556,22 +595,26 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                       )}
                       {comment.status === "open"
                         ? (
-                          <cf-button
-                            size="sm"
-                            variant="ghost"
+                          <button
+                            type="button"
+                            style={statusButton}
+                            data-pending-group={`thread ${comment.id}`}
+                            data-pending-text="Resolved"
                             onClick={() => resolve({ id: comment.id })}
                           >
                             Resolve
-                          </cf-button>
+                          </button>
                         )
                         : (
-                          <cf-button
-                            size="sm"
-                            variant="ghost"
+                          <button
+                            type="button"
+                            style={statusButton}
+                            data-pending-group={`thread ${comment.id}`}
+                            data-pending-text="Open"
                             onClick={() => reopen({ id: comment.id })}
                           >
                             Reopen
-                          </cf-button>
+                          </button>
                         )}
                       {viewer === comment.author && (
                         <cf-button
@@ -583,7 +626,7 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                           Delete
                         </cf-button>
                       )}
-                    </cf-hstack>
+                    </div>
                     {state.replyTarget === comment.id && (
                       <cf-vstack gap="2">
                         <cf-textarea
@@ -612,13 +655,13 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                         </cf-hstack>
                       </cf-vstack>
                     )}
-                  </cf-vstack>
+                  </div>
                 </article>
               ))}
-            </cf-vstack>
+            </div>
           </aside>
         </div>
-      </cf-screen>
+      </main>
     ),
   };
 });

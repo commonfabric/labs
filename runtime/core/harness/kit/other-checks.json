@@ -182,7 +182,7 @@
   },
   {
     "id": "RUN-26",
-    "part": "The entries of the socket, with their commands, credential owners, and default labels, and the command line.",
+    "part": "Socket entries supply context with their credential owners and default labels. A typed command names the session's sole delegation issuer or the local operator. With several distinct issuers the text supplies context.",
     "check": "`tests/protocol.rs` and `tests/commands.rs` of `harness-binary`",
     "package": "H.5"
   },

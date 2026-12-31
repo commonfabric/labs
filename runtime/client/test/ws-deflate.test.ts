@@ -202,7 +202,10 @@ describe("ws-deflate", () => {
       expect(browser.writableEnded).toBe(false);
       expect(sent).toEqual([]);
       await reconnect();
-      expect(replies[1].subarray(2).toString()).toBe('{"reset":true}');
+      expect(JSON.parse(replies[1].subarray(2).toString())).toEqual({
+        reset: true,
+        mountReuse: false,
+      });
       expect(sent).toEqual(requests);
       expect(browser.writableEnded).toBe(false);
     } finally {

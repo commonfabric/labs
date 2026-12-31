@@ -670,7 +670,7 @@ impl<'a> Lower<'a, '_> {
             return Ok(self
                 .state
                 .get(&name)
-                .filter(|s| s.field.is_none() && self.plan.inputs[&s.input].wish.is_none())
+                .filter(|s| s.field.is_none())
                 .map(|_| false));
         }
         let mut inputs = Vec::new();
@@ -1202,13 +1202,11 @@ impl<'a> Lower<'a, '_> {
             return Ok(None);
         };
         let input = &self.plan.inputs[&slot.input];
-        Ok(
-            (staged && slot.field.is_none() && input.wish.is_none()).then_some(CollectionRows {
-                owned: input.default.is_some(),
-                search,
-                equality,
-            }),
-        )
+        Ok((staged && slot.field.is_none()).then_some(CollectionRows {
+            owned: input.default.is_some(),
+            search,
+            equality,
+        }))
     }
 
     /// Assigns the longest keys first so an equality can share an ordered
@@ -1318,7 +1316,7 @@ impl<'a> Lower<'a, '_> {
         let Some(slot) = self.state.get(&name) else {
             return Ok(None);
         };
-        if slot.field.is_some() || self.plan.inputs[&slot.input].wish.is_some() {
+        if slot.field.is_some() {
             return Ok(None);
         }
         let relation = slot.relation;
@@ -2012,7 +2010,7 @@ impl<'a> Lower<'a, '_> {
             }
             | ViewInput::BindingRelation { relation, .. } = input
                 && !self.plan.relations[relation].allow_skip
-                && self.plan.reply(RuleId(relation.0)).is_none()
+                && self.plan.response_field(RuleId(relation.0)).is_none()
             {
                 let name = self
                     .lock
@@ -2212,7 +2210,7 @@ impl<'a> Lower<'a, '_> {
                 rel.policies.existence,
                 rel.policies.write_ceiling != rel.policies.declared_floor,
             ));
-            if self.plan.inputs[&slot.input].wish.is_some() || slot.field.is_some() {
+            if slot.field.is_some() {
                 let input = slot.input;
                 pipe.inputs.insert(ViewInput::Binding { input });
                 return Ok(pipe.add(

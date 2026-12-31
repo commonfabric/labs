@@ -254,6 +254,25 @@ pub enum NetworkPosture {
     General {},
 }
 
+/// Who can read what a tool receives (AGENT-56).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Recipient {
+    /// Only the configured service. Later requests cannot recover the input.
+    Deployment,
+    /// Anyone who may see the input or retrieve it later.
+    Everyone,
+}
+
+impl From<Recipient> for commonfabric_core_kernel::Recipient {
+    fn from(to: Recipient) -> Self {
+        match to {
+            Recipient::Deployment => Self::Service,
+            Recipient::Everyone => Self::Everyone,
+        }
+    }
+}
+
 /// Where a tool's input goes when it leaves the deployment (AGENT-56).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -409,9 +428,8 @@ pub struct ToolEndpoint<S = SecretValue> {
     pub connect: EndpointAddress,
     /// The secret every request to the endpoint carries (TOOL-41).
     pub secret: S,
-    /// The spaces whose addresses the endpoint may be sent (TOOL-43).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub spaces: Vec<String>,
+    /// Who learns the input, including values passed by handle.
+    pub recipient: Recipient,
     /// An object of the caller's own, which is sent with every call and
     /// never read. A product's identifiers travel here (TOOL-46).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -463,6 +481,18 @@ pub struct ProviderEntry<S = SecretValue> {
     /// Where a tool's input goes, where it leaves the deployment (AGENT-56).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<Destination>,
+}
+
+impl<S> ProviderEntry<S> {
+    /// A destination outside the deployment can expose the input even
+    /// when a deployment service forwards the request (AGENT-56).
+    pub fn recipient(&self) -> Option<Recipient> {
+        match (&self.source, &self.destination) {
+            (_, Some(_)) => Some(Recipient::Everyone),
+            (ProviderSource::ToolEndpoint(endpoint), None) => Some(endpoint.recipient),
+            (_, None) => None,
+        }
+    }
 }
 
 /// The bounds an attachment is tested against before a model is shown it
@@ -564,7 +594,7 @@ impl<S> ToolEndpoint<S> {
         ToolEndpoint {
             connect: self.connect,
             secret: convert(self.secret),
-            spaces: self.spaces,
+            recipient: self.recipient,
             caller: self.caller,
         }
     }

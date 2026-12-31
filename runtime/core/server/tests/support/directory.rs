@@ -31,9 +31,7 @@ impl Revocations for Records {
 fn policy() -> CreationPolicy {
     CreationPolicy {
         creators: [(did(&id(1)), 2)].into(),
-        sender_role: true,
         invitation_lifetime_ms: 60_000,
-        invitation_by_secret: true,
         ..Default::default()
     }
 }
@@ -50,22 +48,31 @@ impl Server {
         Self::start_with(dir, server, SessionConfig::default()).await
     }
     async fn start_with(dir: &Path, server: u8, config: SessionConfig) -> Self {
-        Self::configured(
-            dir,
-            server,
-            SessionConfig {
-                delegations: Some(Policy {
-                    represents_ms: 120000,
-                    reads_for_ms: 120_000,
-                    acts_for_ms: 60000,
-                    revocations: Arc::new(Records::default()),
-                }),
-                ..config
-            },
-        )
-        .await
+        Self::configured(dir, server, Self::delegations(config)).await
     }
+
+    fn delegations(config: SessionConfig) -> SessionConfig {
+        SessionConfig {
+            delegations: Some(Policy {
+                represents_ms: 120000,
+                reads_for_ms: 120_000,
+                acts_for_ms: 60000,
+                revocations: Arc::new(Records::default()),
+            }),
+            ..config
+        }
+    }
+
     async fn configured(dir: &Path, server: u8, config: SessionConfig) -> Self {
+        Self::with_writer(dir, server, config, None).await
+    }
+
+    async fn with_writer(
+        dir: &Path,
+        server: u8,
+        config: SessionConfig,
+        force_directory: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Self {
         let public = dir.join("public");
         fs::create_dir_all(&public).unwrap();
         let auth = Auth::new(key(server), config).unwrap();
@@ -76,7 +83,7 @@ impl Server {
         let shutdown = async {
             let _ = done.await;
         };
-        let (path, policy) = if dir.join("creation.json").is_file() {
+        let (path, mut policy) = if dir.join("creation.json").is_file() {
             (
                 dir.join("spaces"),
                 serde_json::from_slice(&fs::read(dir.join("creation.json")).unwrap()).unwrap(),
@@ -84,6 +91,7 @@ impl Server {
         } else {
             (dir.join("directory"), policy())
         };
+        policy.force_directory = force_directory;
         let task = tokio::spawn(serve_directory(
             listener,
             public,
@@ -427,7 +435,17 @@ async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
     }
 }
 async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb<'_>) -> FrameMessage {
-    let m = signed(s, target, n, verb, 1).await;
+    commit_as(s, target, n, verb, 1).await
+}
+/// The same for a session of the person `signer`.
+async fn commit_as(
+    s: &mut Socket,
+    target: Space,
+    n: u8,
+    verb: SpaceVerb<'_>,
+    signer: u8,
+) -> FrameMessage {
+    let m = signed(s, target, n, verb, signer).await;
     let f = invoke(s, m).await;
     assert!(
         matches!(f.outcomes[0].kind, Outcome::Committed { .. }),

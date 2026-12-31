@@ -131,6 +131,10 @@ impl Projection<'_> {
             Change::Enqueue(target, value) => {
                 format!("Enqueue({target:?}, {:?})", self.value(value)?)
             }
+            Change::Space(action, subject) => format!(
+                "Space({action:?}, {:?})",
+                subject.as_ref().map(|s| self.value(s)).transpose()?
+            ),
             Change::SendMember(member, interface, verb, event) => format!(
                 "SendMember({:?}, {interface:?}, {verb:?}, {:?})",
                 self.value(member)?,

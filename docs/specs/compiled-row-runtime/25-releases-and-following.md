@@ -58,6 +58,10 @@ following space has none in the publisher's.
 - **FOLLOW-2.** The publisher is the principal of the session that sent
   the first `publish` for the lineage, and stays that principal until a
   hand-over (FOLLOW-6). The audience is `everyone` or `members`. With
+  `everyone`, a following space can read the publication even when its
+  owner has no role in the source. This exception to
+  [SPACE-11](21-spaces-and-membership.md#members-and-roles) covers only
+  the publication. With
   `members`, the principals that hold a role of `reader` or higher in the
   source read the publication, and no other principal does.
 - **FOLLOW-3.** A _release_ is one published version, and it is stated by a
@@ -73,7 +77,7 @@ following space has none in the publisher's.
   | Previous | The digest of the statement of the release before, or none for the first |
   | Base | The lowest release number from which this release upgrades in one event (FOLLOW-23) |
   | Publisher | The publisher's principal |
-  | Signature | By the signing key of the session that published, with that session's chain |
+  | Signature | By the publisher or its representative, with the signing key's chain |
 
   The chain holds `represents` links only
   ([IDENT-9](22-identity-and-delegation.md#representing-a-principal)), and
@@ -90,13 +94,17 @@ following space has none in the publisher's.
   installed, if a release cannot be published, or if the storage fails.
 - **FOLLOW-4.** The verb `publish` of the source's space instance takes a
   release statement and, the first time, the audience. It is admitted from
-  an owner of the source whose session's principal is the publisher and
-  whose chain has no `acts-for` link. It commits only where the statement
-  verifies (FOLLOW-8), its number and its previous digest continue the
-  publication, and its plans are the plans the source runs for the lineage
-  at that commit. Otherwise it is refused with class `guard` and records
-  nothing. What a publisher releases is therefore what the publisher's own
-  space runs, and it has passed that space's installation.
+  an owner of the source whose session's principal is the publisher.
+  Any session with that authority may deliver the publisher's signed
+  statement. At admission the source checks that each link of the signing
+  chain is live and that its scope covers the space, the owner role and
+  the verb. If the source cannot check revocation, it refuses the statement.
+  The statement commits only where it verifies (FOLLOW-8), its number and
+  its previous digest continue the publication, and its plans are the plans
+  the source runs for the lineage at that commit. Otherwise the source
+  refuses it with class `guard` and records nothing. What a publisher
+  releases is therefore what the publisher's own space runs, and it has
+  passed that space's installation.
 - **FOLLOW-5.** The source records, with each statement, the time of the
   batch that committed it. It keeps the _material_ of each release for as
   long as the publication exists: the plans, the lock, and the bundle
@@ -439,9 +447,9 @@ rows is computed, recorded, and shown, and none of it is held back.
   label, an incompatible type, and a broken consumer are refused
   (LIFE-12). An input reads nothing until it is bound, and an upgrade under a
   follow does not bind it (FOLLOW-28). A sink the release declares is found by
-  its name ([EFFECT-1](10-effects-and-agents.md)), and its ceiling and its
-  recipient are checked at every request
-  ([EFFECT-2](10-effects-and-agents.md)). A rule the release adds is
+  its name ([EFFECT-1](10-effects-and-agents.md)), and what a person may send
+  to it is checked at every request
+  ([LABEL-8](08-labels-and-policy.md)). A rule the release adds is
   checked at each firing
   ([VIEW-67](07-queries-views-and-rules.md)), with the follow in the
   place of whoever installed it: the check on the installer passes while
@@ -471,7 +479,7 @@ with that plan (FOLLOW-38).
   | --- | --- | --- | --- |
   | An instance, its rows, its state, its address, and a name bound to it | The instance's identifier | Yes | LIFE-11 |
   | A binding of an input, and an override | The instance and the input's identifier | Yes | The contract, at the upgrade ([XSPACE-37](12-across-spaces-and-servers.md#contracts-at-binding)) |
-  | A service that the pattern uses | The name in the plan (EFFECT-1) | Yes. The fields that flow into it may be more (FOLLOW-32) | The sink's ceiling and recipient, at each request (EFFECT-2) |
+  | A service that the pattern uses | The name in the plan (EFFECT-1) | Yes. The fields that flow into it may be more (FOLLOW-32) | What the person who asks may send to it, at each request (LABEL-8) |
   | A consumer bound to an export, in this space or another, and a lease on it | The export's identifier | Yes | The contract. An upgrade that breaks it is refused (LIFE-12), and a follow never upgrades the consumer |
   | A verb reference, and a delegation's scope that names a verb | The lineage and the verb's identifier or exported name | Yes | [IDENT-14](22-identity-and-delegation.md#acting-for-a-principal), at each use. A new verb is covered only by a scope of every verb |
   | A pattern reference stored anywhere | The plan's hash and its home | It makes an instance of the version the space holds | [DATA-78](05-data-model.md) |
@@ -493,14 +501,11 @@ with that plan (FOLLOW-38).
   view and the material are read from a snapshot, as the follow's issuer
   (XSPACE-4). Nothing is copied but the material of a release that is
   staged.
-- **FOLLOW-40.** Where the source is on another server, the `releases`
-  view is a mirror under a lease
-  ([XSPACE-20](12-across-spaces-and-servers.md#mirrors-and-leases)), which
-  exists while a following space on the reading server is in memory
-  (XSPACE-26). A retraction reaches a follower as a revocation reaches a
-  mirror
-  ([Revocation](12-across-spaces-and-servers.md#revocation)), and an
-  upgrade under a follow takes no freshness fence.
+- **FOLLOW-40.** Where the source is on another server, the follower
+  reads the `releases` view over a mutually pinned connection. The source
+  authorizes each request. While a following space is in memory, the
+  follower refreshes the list and learns of retractions from the source's
+  answer. It needs no signed lease or freshness fence to stage a release.
 - **FOLLOW-41.** Material is read between servers by a _material request_
   that names the source space, the lineage, and a hash, and its response
   carries the bytes or the refusal of FOLLOW-7. Both have a byte encoding
@@ -611,6 +616,12 @@ pattern to the other.
   | --- | --- | --- |
   | A delegation's scope that names a verb | It admits the paired verb, and no verb without a pair | [IDENT-14](22-identity-and-delegation.md#acting-for-a-principal), at each use |
 
+  The space may run a plan that its server compiled from that newest release
+  (LIFE-99). The map then takes effect in the same way, and the link still
+  starts at the release's plan. A space that has not installed the newest
+  release installs it first, also if its server's plan is the same as that
+  release's.
+
   A binding of an input, a consumer of an export, a name, and a stored
   pattern reference belong to an instance or name a plan of the
   deprecated lineage, and none passes. Evidence of a gesture never passes
@@ -633,7 +644,7 @@ pattern to the other.
 
   | Verb | Arguments | Admitted from | Effect |
   | --- | --- | --- | --- |
-  | `publish` | A release statement, and the audience the first time | An owner who is the publisher, with no `acts-for` link | FOLLOW-4 |
+  | `publish` | A release statement, and the audience the first time | An owner with the publisher’s signed statement, acting for that publisher | FOLLOW-4 |
   | `retract`, `deprecate`, `hand-over` | The statement | As `publish` | FOLLOW-6 |
   | `follow` | The source, the lineage, the publisher, the mode, the hold, and whether source is kept. With no lineage: the mode, the hold, and whether source is kept | An owner | FOLLOW-10, FOLLOW-55 |
   | `unfollow` | A lineage, or the standing follow | An owner | FOLLOW-11 |
@@ -655,7 +666,7 @@ claim that a follower is safe from a publisher it chose to follow.
 | Threat | What limits it | What remains |
 | --- | --- | --- |
 | A publisher turns hostile, or its key is taken | A release cannot loosen a label or break a consumer (LIFE-12). It binds no input, changes no member, and writes with no principal's integrity (FOLLOW-28, FOLLOW-34). Each release's difference in reach is recorded and shown (FOLLOW-33). A hold, `review`, `unfollow`, and FOLLOW-47. A hand-over suspends every follow (FOLLOW-12) | By the owner's ruling a release is installed whole, so a publisher is trusted for the lineage's code as an owner is. New handlers, views, verbs that admit senders, rules, and more fields into a sink all run at a follower's first occasion after the hold |
-| A release reads or sends more | A new input has no binding until an owner makes one (FOLLOW-34). A sink's ceiling and recipient are checked at every request ([EFFECT-2](10-effects-and-agents.md)). The difference is recorded and shown (FOLLOW-33) | A release may send more fields to a sink, and use another service of the deployment, within the sink's ceiling |
+| A release reads or sends more | A new input has no binding until an owner makes one (FOLLOW-34). Each request is checked against what the person may send to the sink ([LABEL-8](08-labels-and-policy.md)). The difference is recorded and shown (FOLLOW-33) | A release may send more of the fields the person can read to a sink, and use another service of the deployment |
 | A principal replays, races, or withholds the occasion | No principal sends the event. One ingress identifier for each follow, release, and revision staged against (FOLLOW-21). Any occasion serves, an owner's included | A release is installed no sooner than a space's next occasion |
 | A server forges an upgrade record | A record admits nothing: the release statement is the publisher's and the follow is the owner's (FOLLOW-29). The inspector checks both (FOLLOW-30) | A server is trusted for the spaces it holds, here as for every event in their logs. Forgery by the holding server is found afterward and not prevented |
 | The source's server forges, reorders, or hides a release | Statements are signed by the publisher and chained by digest (FOLLOW-3, FOLLOW-8). `conflict` (FOLLOW-20) | It can withhold the newest releases, which a follower cannot tell from none being published |
@@ -667,7 +678,7 @@ claim that a follower is safe from a publisher it chose to follow.
 | A publisher maps the grants of a trusted pattern onto another pattern | Only the followed publisher's map takes effect with no owner, and that publisher could put the same code in a release (FOLLOW-57). What passes is the table of FOLLOW-58 | A delegated verb of one pattern can hold for a pattern the owner has not seen |
 | An operator wakes spaces to force a release | A wake is an occasion and installs only what the space's own follow admits (FOLLOW-54) | An operator decides when the cost of a wake is paid, as it decides when a server restarts |
 | An agent hands a space to a publisher | The agent's delegation has to hold the `owner` role and the verb `follow` in its scope (IDENT-14). The follow records the delegate (FOLLOW-9), shows in the `follows` view, and is withdrawn by any owner | By the owner's ruling an agent with that scope makes a space follow any publisher, whose releases are then installed whole. An agent with the `owner` role in scope can also `save` and `apply`, as LIFE-59 lets it. Tying the follow to what the person asked for is not specified |
-| A revoked device publishes | `publish` needs a session, which a revoked chain does not open (IDENT-20) | A release published before the revocation stands until the publisher retracts it |
+| A revoked device publishes | The source checks revocation on the signing chain and the delivering session (IDENT-20, FOLLOW-4) | A release published before the revocation stands until the publisher retracts it |
 
 ## Failure modes this design rules out
 
@@ -702,13 +713,16 @@ claim that a follower is safe from a publisher it chose to follow.
   previous digest, and the lineage (FOLLOW-3, FOLLOW-6, FOLLOW-8).
 - **T-FOLLOW-2. Publishing.** An owner publishes a lineage. A `save` alone
   publishes nothing. A `publish` is refused from an owner who is not the
-  publisher, from a session with an `acts-for` link, with a statement the
+  publisher, with a statement signed only by an agent, with one the
   server would have had to sign, with plans other than those the source
   runs, and with a number or a previous digest that does not continue.
-  Two `publish` events in one batch commit one. After an upgrade of the
-  source, the material of each earlier release is still read, and `forget`
-  is refused. After a hand-over, a statement signed for the first
-  publisher is refused (FOLLOW-1, FOLLOW-2, FOLLOW-4, FOLLOW-5, FOLLOW-6).
+  An agent with the verb and owner role in scope delivers a valid
+  statement from the publisher. The same agent cannot publish a statement
+  signed by a revoked device. Two `publish` events in one batch commit one.
+  After an upgrade of the source, the material of each earlier release is
+  still read, and `forget` is refused. After a hand-over, a statement
+  signed for the first publisher is refused (FOLLOW-1, FOLLOW-2, FOLLOW-4,
+  FOLLOW-5, FOLLOW-6).
 - **T-FOLLOW-3. Who reads a publication.** With the audience `members`, a
   reader of the source reads `releases` and material, and a principal with
   no role gets a refusal equal in bytes, counts, and fuel to the refusal
@@ -823,10 +837,10 @@ claim that a follower is safe from a publisher it chose to follow.
 - **T-FOLLOW-11. Two servers.** Two processes with a socket between them
   and a stated delay. A release published on the first is staged on the
   second within the delay plus a stated bound while a following space is
-  in memory, and at the next wake otherwise. The mirror of `releases` is
-  released when the last following space parks. A material response whose
-  bytes do not hash to the request is discarded. A retraction reaches the
-  follower within the lease. Every message between the servers is
+  in memory, and at the next wake otherwise. Refreshes stop when the last
+  following space parks. A material response whose
+  bytes do not hash to the request is discarded. The next successful refresh
+  reports a retraction. Every message between the servers is
   captured: none names a following space or an instance, and for
   `everyone` none names a principal. For `members`, a request without the
   issuer's proof, and one whose proof lapsed, are refused (FOLLOW-39 to
@@ -864,7 +878,9 @@ claim that a follower is safe from a publisher it chose to follow.
   No instance is made or moved, no row changes, no input is bound, and
   the deprecated lineage takes a later release. A map that names another
   publisher's publication, and any map under the mode `review`, changes
-  nothing until an owner's `apply`. `deprecate` refuses a map with an
+  nothing until an owner's `apply`. A space whose server compiled the newest
+  release again takes the map too, and again after a restore from a backup.
+  `deprecate` refuses a map with an
   identifier that neither plan declares (FOLLOW-49, FOLLOW-50, FOLLOW-56
   to FOLLOW-58).
 - **T-FOLLOW-16. Surfaces.** Each verb and view of FOLLOW-51 and
@@ -921,7 +937,7 @@ specification. Every other row is built as proposed and marked.
 | Item | Proposed here | Alternatives |
 | --- | --- | --- |
 | What a follow conveys | FOLLOW-28: the admission of one kind of event, and no integrity | The issuer's integrity for what the upgrade writes |
-| Who reads a publication and its material | FOLLOW-7: the audience the publisher declared | Whoever may receive the plan in the source (LABEL-96) |
+| Who reads a publication and its material | FOLLOW-7: the audience the publisher declared | Whoever may read the revision in the original space (LABEL-96) |
 | What a follower's read tells the source | FOLLOW-43, under the ruling that a subscription across spaces is a flow to the source | A read that names the following space, so a publisher can count followers |
 
 ## Open questions

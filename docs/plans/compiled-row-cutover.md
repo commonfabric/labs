@@ -237,12 +237,9 @@ fixtures and agreement across Rust, the browser and the authoring tools.
   - [ ] Recheck the full board after rollout. Track the 50 ms goal and
         repeat the loopback measurement under load.
 
-- [ ] Replace the [temporary self-declaration policy](../development/EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
-      when the server can enforce the agreed trust policy for installed
-      plans. Strict mode accepts an explicitly listed plan hash or a
-      matching binding.
-      Check a confirmed FabriChat send and reload on Watershed without a
-      per-build configuration change.
+- [ ] Check a confirmed FabriChat send and reload on Watershed. The
+      [reviewed action](../development/cf.md#reviewed-pattern-actions)
+      must use the control and inputs declared in the verified template.
 - [ ] Specify explicit declassification through a trusted action with
       self-certification initially. Bind the reviewed value, source version,
       issuer, session and destination audience to one gesture. Refuse replay

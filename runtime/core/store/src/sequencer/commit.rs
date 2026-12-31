@@ -28,6 +28,7 @@ pub(super) struct PreparedBatch {
     pub(super) rows: BatchRows,
     pub(super) classes: Vec<(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)>,
     pub(super) externals: Vec<crate::instances::ExternalInstance>,
+    pub(super) part_text: Vec<super::PartEdit>,
     pub(super) owned: Vec<([u8; 32], super::OwnedWrite)>,
     pub(super) remove_owned: Vec<commonfabric_core_ir::identity::Id>,
     pub(super) handler_row_writes: usize,
@@ -50,6 +51,35 @@ pub(super) enum PlaneApplication<'a, 'slot> {
 }
 
 impl PreparedBatch {
+    const LARGE: usize = 16 * 1024 * 1024;
+
+    fn changed_fields(&self) -> impl Iterator<Item = &crate::schema::Value> {
+        self.rows
+            .changes
+            .values()
+            .flat_map(|row| row.before.iter().chain(&row.after))
+            .flat_map(|row| row.fields.values())
+    }
+
+    fn large(&self) -> bool {
+        self.changed_fields()
+            .map(crate::schema::Value::decoded_bytes)
+            .fold(0usize, usize::saturating_add)
+            >= Self::LARGE
+    }
+
+    pub(super) fn prepare_counts(
+        &self,
+        store: &mut Store,
+        epoch: u64,
+        head: &SpacePositions,
+    ) -> Result<()> {
+        if self.large() {
+            store.widen_counts(self.changed_fields(), |db| verify_head(db, epoch, head))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn text_records(&self) -> Result<Vec<PlaneRecord>> {
         self.text
             .iter()
@@ -118,9 +148,22 @@ impl PreparedBatch {
         self.write_partitions(writer)?;
         let mut partition_positions = self.positions.partition_positions.clone();
         partition_positions.insert(0, self.positions.space_position);
+        // Only row writes change search postings. Personal columns follow
+        // them in the publication list.
+        let row_count = self.rows.changes.len();
         let mut report = BatchReport {
             events_processed: self.events.len(),
-            changed: self.rows.changes.keys().copied().collect(),
+            parts: self.rows.parts.clone(),
+            changed: self
+                .rows
+                .changes
+                .keys()
+                .chain(self.rows.personal_columns.iter().filter(|key| {
+                    !self.rows.changes.contains_key(*key)
+                        && !self.rows.transient_deletes.contains(*key)
+                }))
+                .copied()
+                .collect(),
             removed: self
                 .rows
                 .changes
@@ -148,12 +191,14 @@ impl PreparedBatch {
         }
         let mut inserts = BTreeMap::new();
         let read = change_index::NamedIndexes::load(writer.db())?;
+        let large = derive.is_some() && self.large();
         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
         for ((relation, id), RowChange { before, after }) in std::mem::take(&mut self.rows.changes)
         {
-            if before.is_some() && writer.get(relation, &id)? != before {
-                return Err(Error::Format("Durable row changed outside the sequencer"));
-            }
+            let checked = before
+                .as_ref()
+                .map(|row| writer.check_row(relation, &id, row))
+                .transpose()?;
             let schema = match self.rows.schemas.entry(relation) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(load_schema(writer.db(), relation)?),
@@ -171,14 +216,12 @@ impl PreparedBatch {
                 &self.rows.sender_origins,
             )?;
             prior_rows.push(prior);
-            match after {
-                Some(row) if new => {
-                    writer.insert_new(relation, &row, inserts.entry(relation).or_default())?
-                }
-                Some(row) => writer.upsert(relation, &row)?,
-                None => {
-                    writer.delete(relation, &id)?;
-                }
+            if let Some(checked) = checked {
+                checked.apply(after.as_ref())?;
+            } else if let Some(row) = after {
+                writer.insert_new(relation, &row, inserts.entry(relation).or_default())?;
+            } else {
+                writer.delete(relation, &id)?;
             }
             report.change_index_writes +=
                 change_index::write(writer, relation, &id, &old_keys, &new_keys, &self.positions)?;
@@ -191,6 +234,30 @@ impl PreparedBatch {
             } else {
                 report.refused += 1;
             }
+        }
+        for super::PartEdit {
+            field,
+            instance,
+            principal,
+            write,
+        } in &self.part_text
+        {
+            let key = crate::instances::StateKey {
+                lineage: write.lineage,
+                site: write.site,
+                partition: principal.as_ref().map_or(&[0][..], |id| &id[..]),
+            };
+            writer.handle_state(key, write.owner, &write.value, |_, _| {
+                Ok(write.value.clone())
+            })?;
+            writer.record_part(
+                write.owner,
+                write.site,
+                write.lineage,
+                *instance,
+                field.relation.lineage,
+            )?;
+            writer.own_text(write.owner, *field)?;
         }
         for (principal, write) in &self.owned {
             let key = crate::instances::StateKey {
@@ -214,10 +281,22 @@ impl PreparedBatch {
             return Err(Error::WalBudgetExceeded);
         }
         if let Some(derive) = derive {
+            // The WAL guard runs after a one-shot plane hook. Leave room
+            // for it even when many search sites index the same text.
+            // Distinct short words have both a posting and a statistics
+            // record each, so their projection gets a smaller budget.
+            const PROJECTED: usize = 4 * 1024 * 1024;
+            writer
+                .posting_budget
+                .set(Some(if large { 0 } else { PROJECTED }));
             derive.write_indexes(writer)?;
+            writer.posting_budget.set(None);
         } else {
             // No hook wrote the postings of the changed rows.
-            unpublish_searches(writer, report.changed.iter().map(|&(key, _)| key))?;
+            unpublish_searches(
+                writer,
+                report.changed[..row_count].iter().map(|&(key, _)| key),
+            )?;
         }
         writer.space_changes.replace(settlement);
         write_without_postings(writer, || match plane {

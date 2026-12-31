@@ -1,6 +1,13 @@
 /** Membership changes for a FabriChat room. */
 
-import type { PatternState, Principal } from "@commonfabric/pattern-language";
+import {
+  type AdmitsSender,
+  handler,
+  type PatternState,
+  type Principal,
+  type RequiresOwner,
+  space,
+} from "@commonfabric/pattern-language";
 import type { Conversation } from "./rows.tsx";
 
 /** Removes the invitation along with the participant in the current room. */
@@ -34,3 +41,50 @@ export function groupInvitation(
   }
   return s.invitations.find((r) => r.subject === subject);
 }
+
+export const pickInvitee = handler<
+  { value: Principal },
+  Pick<Conversation, "invitee">
+>(({ value }, s) => {
+  s.invitee = value;
+});
+
+export const inviteMember = handler<
+  RequiresOwner<void>,
+  Pick<Conversation, "invitations" | "direct" | "invitee">
+>((_, s) => {
+  const subject = s.invitee;
+  if (subject === undefined) throw new Error("Pick a person first.");
+  const old = groupInvitation(s, subject);
+  space().give(subject, "writer");
+  if (old !== undefined) old.role = "writer";
+  else s.invitations.push({ role: "writer", subject });
+  s.invitee = undefined;
+});
+
+export const removeAccess = handler<
+  RequiresOwner<{ subject: Principal }>,
+  Pick<Conversation, "invitations" | "members" | "current">
+>((event, s) => {
+  space().take(event.subject);
+  revokeAccess(s, event.subject);
+});
+
+/** The caller can remove their own roster row even after losing write access. */
+export const leaveRoom = handler<
+  AdmitsSender<void>,
+  Pick<Conversation, "departed" | "members" | "current">
+>((_, s, { issuer }) => {
+  removeMember(s, issuer);
+  space().leave();
+  s.departed = true;
+});
+export const deleteRoom = handler<
+  RequiresOwner<void>,
+  Pick<Conversation, "deleted">
+>(
+  (_, s) => {
+    space().delete();
+    s.deleted = true;
+  },
+);

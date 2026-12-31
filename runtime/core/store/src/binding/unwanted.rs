@@ -1,10 +1,16 @@
 //! Ends a read whose answer nobody waits for any more.
 
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use rusqlite::{Connection, ffi};
 
-use super::Result;
+use super::{Error, Result};
 
 /// How many steps of a statement's program run between two questions. They
 /// take well under a millisecond, and the question costs far less than they do.
@@ -18,12 +24,15 @@ thread_local! {
 
 /// Runs `read`, and ends the statements of every [`super::Reader`] that it uses
 /// on this thread with an error once `unwanted` answers true. That includes the
-/// reads of a [`super::Store`], but not what its writer connection does.
+/// reads of a [`super::Store`], but not what its writer connection does. What
+/// ends the reads of the caller ends `read` too.
 pub fn read_unless<T>(
     unwanted: impl Fn() -> bool + Send + Sync + 'static,
     read: impl FnOnce() -> T,
 ) -> T {
-    ask(Some(Arc::new(unwanted)), read)
+    let outer = UNWANTED.with_borrow(Clone::clone);
+    let either = move || unwanted() || outer.as_ref().is_some_and(|ask| ask());
+    ask(Some(Arc::new(either)), read)
 }
 
 /// Runs `work` whether or not somebody waits for the read that needs it. For
@@ -55,6 +64,17 @@ fn ask<T>(question: Option<Question>, run: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(UNWANTED.replace(question));
     run()
+}
+
+/// Runs `read`, and ends it in the same way once a commit has set `ended`. The
+/// result is then [`Error::ReadEnded`], whatever `read` made of the errors.
+pub(super) fn read_until<T>(ended: &Arc<AtomicBool>, read: impl FnOnce() -> T) -> Result<T> {
+    let flag = ended.clone();
+    let value = read_unless(move || flag.load(Ordering::Relaxed), read);
+    if ended.load(Ordering::Relaxed) {
+        return Err(Error::ReadEnded);
+    }
+    Ok(value)
 }
 
 /// Whether the read of this thread has to end. What it has found can then have

@@ -10,6 +10,13 @@ and multi-server behavior.
 
 ## Scope
 
+Servers exchange viewer reads through [`cf-peer/1`](#messages-between-servers).
+[Following a publication](25-releases-and-following.md#across-spaces-and-servers)
+uses a separate link for releases and their material. Neither link offers
+leased query mirrors, remote stages, membership leases, commit fences or rule
+watches. The requirements for those mechanisms below apply only to a design
+that implements them. They are not capabilities a caller can request.
+
 A plan reads another space through a reference backed by a grant
 ([Data model](05-data-model.md)). The query is the same wherever the other
 space is. This module says where its rows come from and what is checked on
@@ -56,8 +63,10 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
 - **XSPACE-5.** The grant is evaluated at each read against the granting
   space's current durable state
   ([LABEL-52](08-labels-and-policy.md#grants-and-revocation)).
-- **XSPACE-6.** Every row that leaves a space passes the grant check and the
-  delivery check for the requesting viewer. This holds on every path: the
+- **XSPACE-6.** A read depends on the role of the viewer in the space
+  ([SPACE-10](21-spaces-and-membership.md#members-and-roles)) and the
+  label of the row. The source space checks the role and the kernel checks
+  the label, even for a reference on a page elsewhere. This covers the
   first rows, the target rows of a join, and the changes sent after a
   cursor.
 - **XSPACE-7.** The part of a query that runs against another space is a
@@ -85,7 +94,7 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
   run while the target is unavailable (VIEW-84), and a handler that only
   stores, passes, or compares the reference reads nothing and runs
   (DATA-14). `principalOf` over the reference reads the label of the row
-  it names, across the boundary as XSPACE-42 carries it (LANG-123).
+  it names, even across the boundary (LABEL-7, LANG-123).
 
 ### Multi-hop derivations and parked catch-up
 
@@ -111,7 +120,7 @@ cross-space queries (D51).
   consumer leaves and $A$ parks, non-rule-backed transitive demand leases
   release in reverse topological order so idle intermediate spaces park as
   well (while any chain upstream of a parked `RuleTrigger` consumer retains
-  its `rule_backed` directory registration under SERVER-62 and XSPACE-64).
+  its `rule_backed` directory registration under SERVER-62 on its own server).
   While hot, a wave originating at $C$ propagates in topological rank order
   over synchronous `DerivedExport` edges (SERVER-61), evaluating each dirty
   space against a causally consistent cut of upstream heads so a diamond
@@ -217,10 +226,16 @@ cross-space queries (D51).
 
 ### Chains, diamonds, parked rules, and membership across servers
 
-When the spaces in a derived chain, a diamond, a rule edge, or a label's
-space-membership clause live on different servers, the single-server
-mechanisms of `SERVER-61`, `SERVER-62`, `XSPACE-59`, and `LABEL-110` extend
-over authenticated peer connections as follows:
+A viewer's stream carries the path of a derivation. A path that repeats a
+space or crosses more than sixteen spaces is unavailable before the consumer
+opens another stream (XSPACE-59, XSPACE-62). A parked rule keeps its local
+dependencies under [SERVER-62](11-server-host.md). It has no registration
+on a peer.
+
+The parts of XSPACE-62 to XSPACE-65 and T-XSPACE-18 that require leased
+mirrors or peer registrations do not apply to either link. The store keeps
+the generation of an occurrence (XSPACE-64) independently of how servers
+communicate.
 
 - **XSPACE-62.** Multi-hop derived exports, wishes, and stored foreign
   references span three or more servers through chained leased mirrors and
@@ -370,9 +385,9 @@ over authenticated peer connections as follows:
   reference to the instance and an interface that names the verb. The same
   event can change the person's own session state. The runtime does not
   support a write, an effect, or a second call in it yet.
-  1. The event passes the checks of the calling space. A control needs only a
-     person who can read the page if its handler can change nothing there except
-     session state and does not require the owner (SHARE-22). The event's record
+  1. The event passes the checks of the calling space. A reader can use
+     a control unless it requires the owner. Each write needs the role for
+     its scope or the role declared by its handler (SHARE-22). The event's record
      holds the call and no outcome, so the client sees the event as admitted
      (CALL-18).
   2. The called space finds the verb through the caller's interface, as a
@@ -434,7 +449,7 @@ over authenticated peer connections as follows:
      calling space.
 
   No other clause is removed because a call crosses. That takes a declared
-  release, as within one space. Integrity crosses too (XSPACE-42).
+  release, as within one space. Integrity crosses too (LABEL-7).
 - **XSPACE-69.** The called space learns who acted, with which session key,
   when, which verb, and the argument. Its retry key is a digest that includes
   a random value, so it does not name the calling space or its position. The
@@ -456,12 +471,12 @@ over authenticated peer connections as follows:
   called space or in another one. An event that runs as the creator of its
   instance does not depend on that session (VIEW-90). An event that has the
   principal of the person, as that of an `agent` call has, has the limits of the
-  same session. As after a direct call, it runs only while that session is open
-  if its rule reads the exports of another instance, or if the session has a
-  delegation chain and was still open when the call ran. The runtime does not
-  support such an event without the session yet. A session that has all of the
-  person's access adds no limit to a call. The call then depends on the person's
-  access when it runs, and not on that session or its key.
+  same session, also after that session has ended, until an `acts-for` link of
+  it has expired or was revoked (IDENT-20). If the session had all of the
+  person's access and has ended, such an event does not run yet where its rule
+  reads the exports of another instance. A session that has all of the person's
+  access adds no limit to a call. The call then depends on the person's access
+  when it runs, and not on that session or its key.
 
   The runtime does not support these calls yet, and refuses them with a class
   the person is shown: one from a rule, a response, a branch or a replayed
@@ -516,15 +531,11 @@ commits, and they run one after the other.
   lease of XSPACE-65), and an expiry. The source evaluates with the
   principal that proof establishes, and never with a viewer the consumer
   server merely names.
-- **XSPACE-18.** Every message between servers has one specified byte
-  encoding in the `abi` crate: a lease request, a lease, a path update and
-  a path release, a topology update, a delta, a heartbeat, a release, a
-  rule watch and a rule wake, a role-membership lease request and its
-  lease, a revocation and its acknowledgment, a remote stage request and
-  its response, a fence request and its confirmation, a cross-space event,
-  and a material request and its response
+- **XSPACE-18.** The `abi` crate specifies the encoding of a viewer's
+  reads. A link for following has two requests. One reads the releases of a
+  source and lineage. The other asks for material by hash
   ([FOLLOW-41](25-releases-and-following.md#across-spaces-and-servers)).
-  A reported size is the encoded length.
+  Each has one response. A reported size is the encoded length.
 - **XSPACE-19.** A message names the source space's generation
   ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)). A
   receiver discards a message for a generation it no longer holds.
@@ -684,14 +695,25 @@ after the first ([VIEW-87](07-queries-views-and-rules.md)).
   the space, or that the check cannot follow for another reason, an upgrade
   is checked against what the provider declares for that input. A verb whose
   arguments fit at an upgrade by their numbers alone, and not by name
-  (XSPACE-38), does not stop the upgrade. The binding stays, and a call of
-  that verb has the outcome `plan-changed` until one of the two plans has the
-  names of the other. A call has the same outcome wherever its verb no longer
-  takes its arguments or returns what the caller expects. A caller without the
-  role for the verb gets the same refusal as before the upgrade. The save, and
-  a check of it, have a notice for each binding of an input in the same space,
+  (XSPACE-38), does not stop the upgrade. The binding stays, and a call of that
+  verb has the outcome `plan-changed` until one of the two plans has the names
+  of the other. A call has the same outcome wherever its verb no longer takes
+  its arguments or returns what the caller expects. A caller without the role
+  for the verb gets the same refusal as before the upgrade. The save, and a
+  check of it, have a notice for each binding of an input in the same space,
   which names both patterns and the verb. There is no notice for a caller in
-  another space, for a reference in a row, or for a save on a branch.
+  another space, for a reference in a row, or for a save on a branch. A
+  reference that a row or an event holds is no binding. Neither an upgrade nor
+  the event checks its interface. A field that the plan asks for and that such
+  an instance does not give is unavailable where the plan reads it (VIEW-79),
+  also if the plan calls the field optional and the instance has it with another
+  type. The type of a field that is itself a reference to an instance includes
+  that instance's interface. The other fields of the instance and its view are
+  not affected.
+  A binding stays stored after one of its two instances is removed, because a
+  branch from before the removal still shows that instance. An upgrade does
+  not check the binding of a removed consumer. If the provider is removed,
+  the consumer can drop the input. An input it keeps must keep its kind.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
@@ -726,9 +748,6 @@ Label identifiers are local to a space
   the header's components, each field's own label, and the labels carried
   inside a reference value. A record the receiver may not learn is redacted
   as the specification's rule on label metadata requires (§4.6.4).
-- **XSPACE-42.** Each field keeps its own integrity and provenance across
-  the boundary. They are not rebuilt from the row's label, from the
-  consumer's declarations, or from who delivered the row.
 - **XSPACE-43.** Confidentiality and integrity are checked separately. No
   value of one skips the check of the other.
 - **XSPACE-44.** A cached translation between two dictionaries is keyed by
@@ -792,7 +811,7 @@ Label identifiers are local to a space
 | A missing source reads as an empty relation | XSPACE-1, XSPACE-39 | T-XSPACE-1 | B-097 |
 | A foreign row's field is taken by position when its name is missing | XSPACE-37, XSPACE-38 | T-XSPACE-2 | B-098 |
 | A join across a boundary cannot tell an absent match from a present empty one | XSPACE-37, and the left join rule of module 07 | T-XSPACE-2 | B-099 |
-| Per-field integrity and provenance are rebuilt from the row label on import | XSPACE-42 | T-XSPACE-3 | B-100, C-149 |
+| Per-field integrity and provenance are rebuilt from the row label on import | LABEL-7 | T-XSPACE-3 | B-100, C-149 |
 | A foreign query transfers and scans the whole source for two matches | XSPACE-45 to XSPACE-48 | T-XSPACE-4 | B-101 |
 | A replaced space's label translations stay cached, and a reused identifier takes the old meaning | XSPACE-44, XSPACE-19 | T-XSPACE-5 | B-102 |
 | A public result skips the integrity check at a boundary | XSPACE-43 | T-XSPACE-5 | B-103 |
@@ -1024,8 +1043,8 @@ Label identifiers are local to a space
 - [Labels and policy](08-labels-and-policy.md) decides grants, delivery, and
   what a revocation means.
 - [Releases and following](25-releases-and-following.md) reads a
-  publication's `releases` view through a snapshot or a mirror, and reads
-  a release's material by its hash.
+  publication's `releases` view through a snapshot or a request to the
+  source, and reads a release's material by its hash.
 - [Server host](11-server-host.md) provides the connection, generations, and
   the queue cross-space events enter.
 

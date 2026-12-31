@@ -715,6 +715,9 @@ impl<'a> Checker<'a, '_> {
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Builtin(owner) if owner == "space" => {
+                    return Ok(T::Method(obj.into(), name.into()));
+                }
                 T::Builtin(owner) if owner == "Temporal" => {
                     return Temporal::named(name)
                         .map(T::Constructor)
@@ -1211,7 +1214,17 @@ impl<'a> Checker<'a, '_> {
             if let Some(w) = target {
                 self.require(&t, w, el.span())?
             }
-            types.push(t.wide());
+            let ty = match t {
+                T::Optional(item) => item.wide().optional(),
+                t => t.wide(),
+            };
+            let written = match el {
+                ArrayExpressionElement::SpreadElement(sp) => {
+                    items_of(self.source(), &in_place(&sp.argument), None)
+                }
+                _ => el.as_expression().map(in_place).unwrap_or_default(),
+            };
+            types.push((ty, written));
         }
         if let Some(T::Tuple(ts)) = expected {
             if ts.len() != types.len() {
@@ -1226,10 +1239,14 @@ impl<'a> Checker<'a, '_> {
         let mut t = ts
             .next()
             .ok_or_else(|| self.bad(a.span, "write an element type for the empty array"))?;
-        for x in ts {
-            t = self.join(t, x, a.span)?
+        for (ty, written) in ts {
+            // Entries of one type are the common case.
+            if t.0 != ty {
+                t.0 = self.join_values((t.0, &t.1), (ty, &written), a.span)?;
+            }
+            t.1 = both(t.1, written);
         }
-        Ok(t.array())
+        Ok(t.0.array())
     }
     fn equality_overlap(&mut self, l: &Ty, r: &Ty) -> Result<bool> {
         for (value, other) in [(l, r), (r, l)] {
@@ -1596,13 +1613,11 @@ impl<'a> Checker<'a, '_> {
                 if op != "??" {
                     c.narrow(&l.left, op == "&&")?
                 }
-                // An empty list has the type of the list that it stands for.
-                let empty = jsx::empty_list(&l.right);
-                let list = matches!(a.present(), T::Array(..)).then(|| a.present());
-                let expected = match (expected, &list) {
-                    (None, Some(list)) if empty && op != "&&" => Some(list),
-                    _ => expected,
-                };
+                // An empty list has the type of the list that it stands for,
+                // also inside of a record.
+                let other = a.present();
+                let typed = expected.is_none() && op != "&&" && types_a_list(&l.right, &other);
+                let expected = if typed { Some(&other) } else { expected };
                 if op != "&&" && a.present() == T::View {
                     return Err(c.error(s, WHOLE_CONDITION));
                 }
@@ -1650,7 +1665,7 @@ impl<'a> Checker<'a, '_> {
                         T::Undefined => b,
                         T::Optional(value) => {
                             let sides = [(&l.left, (*value).clone()), (&l.right, b)];
-                            c.fallback(child, sides, s)?
+                            c.fallback(child, sides, expected, s)?
                         }
                         // The fallback is never used.
                         value => value,
@@ -1681,7 +1696,9 @@ impl<'a> Checker<'a, '_> {
                     match a.present() {
                         // The left side is never truthy.
                         T::Undefined | T::Null => b,
-                        value => c.fallback(child, [(&l.left, value), (&l.right, b)], s)?,
+                        value => {
+                            c.fallback(child, [(&l.left, value), (&l.right, b)], expected, s)?
+                        }
                     }
                 } else {
                     let joined = c.join(a.wide(), b.wide(), s);
@@ -1725,15 +1742,6 @@ impl<'a> Checker<'a, '_> {
                     None => c.expr(&x.consequent, Some(&b))?,
                 };
                 c.session_guard = guard;
-                // Preserve optional members when the other arm supplies
-                // only the required fields of a wider record.
-                if let (T::Record(left), T::Record(right)) = (&a, &b)
-                    && left.len() > right.len()
-                    && c.assignable(&b, &a)?
-                    && c.assignable(&a, &b)?
-                {
-                    return Ok(a);
-                }
                 c.choice(child, [(&x.consequent, a), (&x.alternate, b)], expected, s)?
             }
             AssignmentExpression(a) => {
@@ -1886,4 +1894,31 @@ pub(crate) fn is_const(t: &TSType) -> bool {
     };
     r.type_arguments.is_none()
         && matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const")
+}
+
+/// Whether `ty` gives a type to an empty list in a literal. A literal with
+/// other fields keeps a type of its own.
+fn types_a_list(e: &Expression, ty: &T) -> bool {
+    match (e.without_parentheses(), ty.present()) {
+        (Expression::ArrayExpression(list), T::Array(element, _)) => {
+            list.elements.is_empty()
+                || list
+                    .elements
+                    .iter()
+                    .filter_map(ArrayExpressionElement::as_expression)
+                    .any(|e| types_a_list(e, &element))
+        }
+        (Expression::ObjectExpression(record), T::Record(fields) | T::Row(_, fields)) => {
+            let field = |property: &ObjectPropertyKind| match property {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    let field = fields.get(p.key.static_name()?.as_ref())?;
+                    Some(types_a_list(&p.value, &field.ty))
+                }
+                ObjectPropertyKind::SpreadProperty(_) => Some(false),
+            };
+            let found: Option<Vec<_>> = record.properties.iter().map(field).collect();
+            found.is_some_and(|found| found.contains(&true))
+        }
+        _ => false,
+    }
 }

@@ -450,7 +450,12 @@ fn from_bob() -> Clearance {
     let pattern = IntegrityPattern::RepresentsPrincipal {
         subject: "Bob".into(),
     };
-    Clearance::new(&make_principal(0, &[]), &[pattern], MemoPosition::default())
+    Clearance::new(
+        &make_principal(0, &[]),
+        &[pattern],
+        MemoPosition::default(),
+        None,
+    )
 }
 
 #[test]
@@ -476,6 +481,65 @@ fn empty_wish_requires_evidence_for_existence() {
             assert_eq!(value.unwrap_err(), Unavailable::Integrity);
         } else {
             assert!(value.is_ok());
+        }
+    }
+}
+
+/// The compiler refuses a wish for a record or a list with such a field. In a
+/// plan that another compiler wrote, the wish has no value, also where the offer
+/// has the evidence.
+#[test]
+fn a_wish_whose_field_requires_integrity_has_no_value() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 2);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let evidence = Label {
+        integrity: vec![IntegrityAtom::RepresentsPrincipal {
+            subject: "Bob".into(),
+        }],
+        ..Default::default()
+    };
+    for (list, required) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut data = world(&labels);
+        let mut plan = reader(WishSource::Home, INT);
+        require_bob(&mut plan, &mut data);
+        let floor = required.then_some(FLOOR);
+        let offer = if list {
+            let TypeDef::Row { fields } = &plan.types[ROW.0 as usize] else {
+                unreachable!()
+            };
+            let mut fields = fields.clone();
+            fields.get_mut(&KEY).unwrap().requires_integrity = floor;
+            let element = plan_type(&mut plan, TypeDef::Row { fields });
+            let ty = plan_type(&mut plan, TypeDef::Array { element });
+            plan.inputs.get_mut(&ID).unwrap().ty = ty;
+            source("count", Some((3, evidence.clone())))
+        } else {
+            let ty = profile_type(&mut plan);
+            let TypeDef::Record { fields } = &mut plan.types[ty.0 as usize] else {
+                unreachable!()
+            };
+            fields.get_mut(&0).unwrap().requires_integrity = floor;
+            let input = plan.inputs.get_mut(&ID).unwrap();
+            input.ty = ty;
+            input.wish.as_mut().unwrap().name = "profile".into();
+            offered_profile(Payload::Profile("Bob"), evidence.clone())
+        };
+        data.wishes.designate(home_space("Bob"), offer);
+        let reported = std::rc::Rc::new(std::cell::Cell::new(None));
+        let report = reported.clone();
+        data.wishes.misfit = Some(std::rc::Rc::new(move |found| report.set(found.unchecked)));
+        let verified = verify_plan(&plan).unwrap();
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        let value = evaluator.wish(ID, &mut labels);
+        if required {
+            assert_eq!(value.unwrap_err(), Unavailable::Shape, "list: {list}");
+            let field = if list { KEY.0 } else { 0 };
+            assert_eq!(reported.get(), Some(field));
+        } else {
+            assert!(value.is_ok(), "list: {list}: {value:?}");
         }
     }
 }
@@ -586,6 +650,7 @@ fn rule_events<F: FnOnce(&mut commonfabric_core_exec::wish::Sources, [u8; 32])>(
             &viewer,
             &identity,
             rule,
+            Default::default(),
             &mut labels,
         )
         .map(|sent| {

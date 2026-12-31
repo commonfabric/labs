@@ -21,8 +21,7 @@ use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan, Store},
     history::HOST,
 };
-use commonfabric_core_verify::{REFUSED, UNDECLARED};
-use serde_json::json;
+use commonfabric_core_verify::UNDECLARED;
 
 fn retitle(plan: &mut ExecutablePlan, from: &str, to: &str) {
     let before = plan.clone();
@@ -153,6 +152,7 @@ fn save_with_other_files(
         now_ms: 1,
     };
     let compiled = CompiledSave {
+        created: Default::default(),
         plans: &[SourcePlan {
             plan: &plan,
             entry: &stored.entry,
@@ -168,7 +168,7 @@ fn save_with_other_files(
         diagnostics: vec![],
     };
     let saved = space.save(session, request, || Ok(compiled)).unwrap();
-    let Kept::Saved(saved, _) = saved else {
+    let Kept::Saved { saved, .. } = saved else {
         panic!("{saved:?}")
     };
     App {
@@ -506,60 +506,6 @@ async fn a_source_that_no_longer_compiles_changes_nothing() {
     let reason = ended(&desk, &app).await.refused.unwrap();
     assert!(reason.starts_with("main.tsx:1:"), "{reason}");
     desk.withheld(&app).await;
-    desk.works(&root, 0).await;
-    desk.server.stop().await;
-}
-
-#[tokio::test]
-async fn a_server_whose_settings_name_plans_by_their_hashes_replaces_none() {
-    let source = PAGE.replace("NAME", "neighbor z");
-    let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root z")).await;
-    let app = desk.install(&source).await;
-    let source = source.replace("neighbor z", "neighbor z, second");
-    let app = save_with_older_compiler(&mut desk, app, &source).await;
-
-    REFUSED.lock().unwrap().insert(app.plan);
-    let plan = hex::encode(app.plan.0);
-    let [settings, files, moved] = ["creation.json", "directory", "spaces"];
-    for named in [
-        // The operator asks for a press before anybody adds a row to this page.
-        json!({"reviewed_actions": [{
-            "plan": plan,
-            "verb": app.lock.exports.active["verb:entry#Page.add"],
-            "template": hex::encode([2; 32]),
-            "action": "Add",
-            "purpose": "add a row",
-            "inputs": {},
-        }]}),
-        json!({"require_plan_endorsement": true, "endorsed_plans": [plan]}),
-    ] {
-        desk = desk
-            .restart_after(|dir| {
-                // A test server with settings has its files in another folder.
-                if !dir.join(moved).exists() {
-                    fs::rename(dir.join(files), dir.join(moved)).unwrap();
-                    std::os::unix::fs::symlink(moved, dir.join(files)).unwrap();
-                }
-                fs::write(dir.join(settings), named.to_string()).unwrap();
-            })
-            .await;
-        desk.withheld(&app).await;
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        desk.withheld(&app).await;
-        let last = read_copy(&desk, |space| space.recompile(lineage(&app)).unwrap());
-        assert_eq!(last, None);
-    }
-
-    // Without the settings, the next server replaces the plan.
-    desk = desk
-        .restart_after(|dir| {
-            fs::remove_file(dir.join(settings)).unwrap();
-            fs::remove_file(dir.join(files)).unwrap();
-            fs::rename(dir.join(moved), dir.join(files)).unwrap();
-        })
-        .await;
-    desk.runs_again(&app).await;
-    desk.works(&app, 0).await;
     desk.works(&root, 0).await;
     desk.server.stop().await;
 }
