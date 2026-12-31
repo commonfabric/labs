@@ -743,6 +743,17 @@ impl Runner<'_> {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));
             }
         }
+        let capture = |function, labels: &mut LabelDictionary| {
+            evaluator
+                .event_capture(
+                    function,
+                    *template,
+                    Some(row),
+                    labels,
+                    &mut Default::default(),
+                )
+                .map_err(debug)
+        };
         // A pointer also goes down and up on a native element, at its place. The
         // element's own click has that place too, and the click then toggles a
         // collapsible. A reviewed click follows on its own path.
@@ -806,15 +817,9 @@ impl Runner<'_> {
                             row.field(*field).map_err(debug)?.clone()
                         }
                         EventArgument::Constant { value } => tree.constant(*value)?,
-                        EventArgument::Compute { function } => evaluator
-                            .event_capture(
-                                *function,
-                                *template,
-                                Some(row),
-                                &mut self.labels,
-                                &mut Default::default(),
-                            )
-                            .map_err(debug)?,
+                        EventArgument::Compute { function } => {
+                            capture(*function, &mut self.labels)?
+                        }
                         EventArgument::Payload { name } => {
                             let name = text(name);
                             let next;
@@ -979,15 +984,7 @@ impl Runner<'_> {
                         space::captured_principal(&plan, *function, row, &mut self.labels)
                             .ok_or("missing disclosed principal")?
                     }
-                    EventArgument::Compute { function } => evaluator
-                        .event_capture(
-                            *function,
-                            *template,
-                            Some(row),
-                            &mut self.labels,
-                            &mut Default::default(),
-                        )
-                        .map_err(debug)?,
+                    EventArgument::Compute { function } => capture(*function, &mut self.labels)?,
                     EventArgument::Payload { name } => {
                         let sent = match (&value, payload) {
                             (Some(v), _) => Some(v),

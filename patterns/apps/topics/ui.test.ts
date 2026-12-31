@@ -177,3 +177,63 @@ export const retypedSearch =
       ada.sees(button("#2 Dinner · 0 comments").count, 1),
     ];
   });
+
+/** A nickname can match another person's name. */
+export const bylines =
+  test("the filing, edits and replies name their own writers", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const board = Topics({});
+    return [
+      ben.fills(field("Display name"), "Ada"),
+      ben.fills(field("Title"), "Lunch"),
+      ben.fills(field("Body"), "Where?"),
+      ben.presses(button("File Topic")),
+      ada.sends(board.selectTopic, { number: 1 }),
+      ben.sends(board.selectTopic, { number: 1 }),
+      ada.sees(board.topics, [{ author: "Ada" }]),
+      ada.sees(control("note", "Nickname").textContent, "Nickname: Ada"),
+      ben.sees(control("note", "Filed by").textContent, "You"),
+      ada.sees(
+        control("note", "Filed by").textContent,
+        (name) =>
+          name !== "Ada" && name !== "You" && name !== "Unknown author" &&
+          name !== "Multiple authors" && name !== "",
+      ),
+      ada.fills(field("Title"), "Dinner"),
+      ada.presses(button("Update title")),
+      ada.sees(control("note", "Title edited by").textContent, "You"),
+      ada.fills(field("Body"), "When?"),
+      ada.presses(button("Update body")),
+      ada.sees(control("note", "Body edited by").textContent, "You"),
+      ben.sees(
+        control("note", "Body edited by").textContent,
+        (name) =>
+          name !== "Ada" && name !== "You" && name !== "Unknown author" &&
+          name !== "Multiple authors" && name !== "",
+      ),
+      ben.sees(control("note", "Filed by").textContent, "You"),
+      ben.fills(field("Comment"), "Noon"),
+      ben.presses(button("Post Comment")),
+      ben.sees(control("note", "Comment posted by").textContent, "You"),
+      ada.sees(
+        control("note", "Comment posted by").textContent,
+        (name) =>
+          name !== "Ada" && name !== "You" && name !== "Unknown author" &&
+          name !== "Multiple authors" && name !== "",
+      ),
+      ben.fills(field("Link URL"), "https://example.com/menu"),
+      ben.presses(button("Add link")),
+      ben.sees(control("note", "Link posted by").textContent, "You"),
+      ada.sees(
+        control("note", "Link posted by").textContent,
+        (name) =>
+          name !== "Ada" && name !== "You" && name !== "Unknown author" &&
+          name !== "Multiple authors" && name !== "",
+      ),
+      ben.presses(button("Retract link")),
+      ben.presses(button("Retract comment")),
+      ben.sees(control("note", "Link retracted by").textContent, "You"),
+      ben.sees(control("note", "Comment retracted by").textContent, "You"),
+    ];
+  });

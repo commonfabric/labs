@@ -196,6 +196,7 @@ pub static PROFILE_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
         )]),
     )
 });
+pub(crate) mod defaults;
 mod publication;
 pub(crate) use publication::publish;
 #[cfg(feature = "measure")]

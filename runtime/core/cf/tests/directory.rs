@@ -1024,6 +1024,36 @@ export const Poll = pattern((s:PatternState<State>)=>({count:s.people.length}));
 }
 
 #[test]
+fn owner_invitation_link_grants_membership_management() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let instance = created["space_instance"].as_str().unwrap();
+    let secret = hex::encode([7; 32]);
+    let expires = (now() + 60000).to_string();
+    let args = [
+        "invite",
+        space,
+        "owner",
+        "--expires",
+        &expires,
+        "--secret",
+        &secret,
+        "--uses",
+        "2",
+        "--confirm-stdin",
+    ];
+    let (issued, review) = s.run_with_stderr(1, &args, 0);
+    assert!(review.contains("owner"));
+    let id = issued["invitation"].as_str().unwrap();
+    let preview = s.run(2, &["preview", instance, id, "--secret", &secret], 0);
+    assert_eq!(preview["preview"]["role"], "owner");
+    s.run(2, &["redeem", instance, id, "--secret", &secret], 0);
+    s.run(2, &["withdraw", space, id], 0);
+    s.run(2, &args, 0);
+}
+
+#[test]
 fn invitation_previews_display_the_issuers_claims() {
     let s = Server::start();
     let created = s.ok(&["create"]);
@@ -4853,7 +4883,15 @@ fn an_isolated_compile_runs_the_program_of_the_server_after_its_file_was_replace
 fn a_compile_past_its_deadline_is_logged_and_the_next_setup_completes() {
     let (dir, deployment) = unified_deployment();
     let s = serve_unified(dir, deployment, &[("CF_COMPILE_TIMEOUT_MS", "1")]);
-    let setup = ["home", "setup"];
+    // Use an owner-managed Home to isolate the save. A followed release
+    // also asks the server to compare its source in the background.
+    let mut lock = commonfabric_core_server::directory::system::HOME_ROOT
+        .compiled
+        .updated_lock
+        .clone();
+    lock.lineage = hex::encode([42; 32]);
+    fs::write(s.dir.path().join("custom.lock"), lock.to_json().unwrap()).unwrap();
+    let setup = ["home", "setup", "--lock", "custom.lock"];
     assert_eq!(s.run(1, &setup, 9)["status"], "fault");
     let Server {
         _process: process,
@@ -4881,6 +4919,22 @@ fn a_compile_past_its_deadline_is_logged_and_the_next_setup_completes() {
     assert_eq!(again["proposals"], home["proposals"]);
     drop(s._process);
     assert!(!s.log.iter().any(|l| l.contains("compile failed")));
+}
+
+#[test]
+fn bundled_home_resumes_after_the_proposals_save_times_out() {
+    let (dir, deployment) = unified_deployment();
+    let s = serve_unified(dir, deployment, &[("CF_COMPILE_TIMEOUT_MS", "1")]);
+    let setup = ["home", "setup"];
+    assert_eq!(s.run(1, &setup, 9)["status"], "fault");
+    drop(s._process);
+    let s = serve_unified(s.dir, s.deployment, &[]);
+    let home = s.ok(&setup);
+    assert_eq!(home["status"], "found");
+    assert!(home["proposals"].is_string());
+    let again = s.ok(&setup);
+    assert_eq!(again["instance"], home["instance"]);
+    assert_eq!(again["proposals"], home["proposals"]);
 }
 
 #[test]
@@ -5304,6 +5358,55 @@ fn read_ui_releases_only_the_requested_view_for_nested_templates() {
 }
 
 #[test]
+fn the_signed_profile_root_uses_the_installed_release() {
+    use commonfabric_core_server::directory::system::PROFILE_ROOT;
+    let s = Server::start();
+    let lock = &PROFILE_ROOT.compiled.updated_lock;
+    fs::write(s.dir.path().join("profile.lock"), lock.to_json().unwrap()).unwrap();
+    let space = s.ok(&["create", "--root", &lock.lineage]);
+    let space = space["address"].as_str().unwrap();
+    let entry =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/profile/main.tsx");
+    s.ok(&[
+        "save",
+        space,
+        entry.to_str().unwrap(),
+        "--first",
+        "--lock",
+        "profile.lock",
+    ]);
+    let instance = s.ok(&["instantiate", space, &lock.lineage, "--root"]);
+    let root = s.ok(&["resolve", &format!("{space}/~root")]);
+    assert_eq!(root["target"]["lineage"], lock.lineage);
+    assert_eq!(root["address"], instance["instance"]);
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~root/mine")])["status"],
+        "first"
+    );
+}
+
+#[test]
+fn bundled_home_checks_an_installed_plan_before_resuming() {
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+    let s = Server::start();
+    let lock = &HOME_ROOT.compiled.updated_lock;
+    let space = s.ok(&["create", "--home", "--root", &lock.lineage]);
+    let base = space["address"].as_str().unwrap();
+    write_home_update(s.dir.path());
+    fs::write(s.dir.path().join("home.lock"), lock.to_json().unwrap()).unwrap();
+    let saved = s.ok(&["save", base, "main.tsx", "--first", "--lock", "home.lock"]);
+    assert_ne!(saved["plan_hash"], hex::encode(HOME_ROOT.hash().0));
+    let failure = s.run(1, &["home", "create"], 1);
+    assert!(
+        failure
+            .to_string()
+            .contains("Installed root differs from the advertised publication"),
+        "{failure}"
+    );
+    assert_eq!(s.ok(&["follows", base])["edits"], json!([]));
+}
+
+#[test]
 fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
     use commonfabric_core_server::directory::system::{HOME_ROOT, PROPOSALS};
     let s = Server::configured(9, json!({"operators":[did(1)]}));
@@ -5339,6 +5442,12 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         .filter(|e| e["op"] == "update")
         .map(|e| &e["fields"])
         .collect();
+    // The review follow that installed the first release remains in history.
+    assert_eq!(rows.len(), 3);
+    let retired = rows.iter().find(|r| r["3"] == false).unwrap();
+    assert_eq!(retired["4"], HOME_ROOT.compiled.updated_lock.lineage);
+    assert_eq!(retired["8"], 1);
+    let rows: Vec<_> = rows.into_iter().filter(|r| r["3"] == true).collect();
     assert_eq!(rows.len(), 2);
     for pattern in [&*HOME_ROOT, &*PROPOSALS] {
         let row = rows

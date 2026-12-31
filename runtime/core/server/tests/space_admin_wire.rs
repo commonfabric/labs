@@ -976,10 +976,22 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     let secret = [88; 32];
     let by_secret = SpaceVerb::Invite(core::Invite {
         id: [12; 16],
+        role: Role::Owner,
         addressee: None,
         secret: Some(&secret),
         ..terms
     });
+    let unauthorized = event(
+        target,
+        9,
+        by_secret.id(),
+        invitation_arguments(by_secret).unwrap(),
+        None,
+    );
+    assert!(matches!(
+        &invoke(&mut guest, unauthorized).await.outcomes[0].kind,
+        Outcome::Refused { reason } if reason.class() == ReasonClass::Role(Role::Owner)
+    ));
     let challenge = nonce(&mut owner, target.0, by_secret.id()).await;
     let proof = evidence(
         1,
@@ -1042,22 +1054,22 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
         assert_eq!(&miss[18..], &bytes[18..]);
     }
     let args = invitation_arguments(SpaceVerb::Redeem([12; 16], Some(&secret))).unwrap();
-    assert!(matches!(
-        result(
-            &invoke(
-                &mut stranger,
-                event(target, 11, SpaceVerbId::Redeem, args, None)
-            )
-            .await
-        ),
-        Value::Record(_)
-    ));
+    let joined = invoke(
+        &mut stranger,
+        event(target, 11, SpaceVerbId::Redeem, args, None),
+    )
+    .await;
+    let Value::Record(fields) = result(&joined) else {
+        panic!("Expected a redemption receipt")
+    };
+    assert_eq!(fields.get(&1), Some(&Value::Enum(Role::Owner as u32)));
     assert_eq!(
         refused_preview(&server, target, [12; 16], Some(secret)).await,
         expected
     );
     let spare = SpaceVerb::Invite(core::Invite {
         id: [13; 16],
+        role: Role::Owner,
         addressee: Some(PrincipalId(id(5))),
         ..terms
     });
@@ -1072,7 +1084,7 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     );
     assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
     let withdraw = event(target, 3, SpaceVerbId::Withdraw, one([13; 16]), None);
-    assert_eq!(result(&invoke(&mut owner, withdraw).await), &Value::Unit);
+    assert_eq!(result(&invoke(&mut stranger, withdraw).await), &Value::Unit);
     assert_eq!(
         refused_preview(&server, target, [13; 16], None).await,
         expected
