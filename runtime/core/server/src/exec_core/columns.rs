@@ -32,7 +32,20 @@ pub(crate) fn fits<'a>(
     }) <= SESSION_BYTES
 }
 
-type Connections = Vec<std::sync::Weak<Mutex<SessionColumns>>>;
+type WeakColumns = std::sync::Weak<Mutex<SessionColumns>>;
+
+#[derive(Default)]
+struct Connections {
+    live: Vec<WeakColumns>,
+    /// Pending values belong to the connection until the last answer.
+    waiting: Vec<(WeakColumns, u64, WeakColumns)>,
+}
+
+impl Connections {
+    fn is_empty(&self) -> bool {
+        self.live.is_empty() && self.waiting.is_empty()
+    }
+}
 
 /// An exported call can retain values without a subscription. Keep a weak
 /// index per space so owner deletion reaches those sessions after parking.
@@ -40,18 +53,63 @@ type Connections = Vec<std::sync::Weak<Mutex<SessionColumns>>>;
 pub(crate) struct Sessions(Mutex<BTreeMap<[u8; 32], Connections>>);
 
 impl Sessions {
-    pub(crate) fn install(&self, connection: &Connection, values: SessionColumns) {
-        let Some((key, _)) = values.first_key_value() else {
+    pub(crate) fn wait(&self, connection: &Connection, first: u64, values: &Connection) {
+        let Some(space) = values
+            .lock()
+            .expect("waiting columns")
+            .keys()
+            .next()
+            .map(|k| k.0)
+        else {
             return;
+        };
+        let mut sessions = self.0.lock().expect("column sessions");
+        let entries = sessions.entry(space).or_default();
+        entries
+            .waiting
+            .retain(|(_, _, values)| values.strong_count() > 0);
+        entries
+            .waiting
+            .push((Arc::downgrade(connection), first, Arc::downgrade(values)));
+    }
+
+    pub(crate) fn install(&self, connection: &Connection, values: SessionColumns) {
+        self.apply(connection, values, None);
+    }
+
+    /// A later edit takes precedence, even if the earlier call answers last.
+    pub(crate) fn apply(
+        &self,
+        connection: &Connection,
+        values: SessionColumns,
+        call: Option<u64>,
+    ) -> bool {
+        let Some((key, _)) = values.first_key_value() else {
+            return false;
         };
         let space = key.0;
         let mut sessions = self.0.lock().expect("column sessions");
         let entries = sessions.entry(space).or_default();
         let handle = Arc::downgrade(connection);
-        if !entries.iter().any(|entry| entry.ptr_eq(&handle)) {
-            entries.push(handle);
+        if call.is_some() && !fits(connection, [&values]) {
+            return false;
+        }
+        for (owner, sequence, pending) in &entries.waiting {
+            if owner.ptr_eq(&handle)
+                && call.is_none_or(|at| *sequence < at)
+                && let Some(pending) = pending.upgrade()
+            {
+                pending
+                    .lock()
+                    .expect("waiting columns")
+                    .retain(|key, _| !values.contains_key(key));
+            }
+        }
+        if !entries.live.iter().any(|entry| entry.ptr_eq(&handle)) {
+            entries.live.push(handle);
         }
         connection.lock().expect("session columns").extend(values);
+        true
     }
 
     pub(crate) fn tracks(&self, space: [u8; 32]) -> bool {
@@ -63,7 +121,10 @@ impl Sessions {
             .lock()
             .expect("column sessions")
             .retain(|_, entries| {
-                entries.retain(|entry| entry.strong_count() > 0);
+                entries.live.retain(|entry| entry.strong_count() > 0);
+                entries
+                    .waiting
+                    .retain(|(_, _, values)| values.strong_count() > 0);
                 !entries.is_empty()
             });
     }
@@ -73,14 +134,16 @@ impl Sessions {
         let Some(entries) = sessions.get_mut(&space) else {
             return;
         };
-        entries.retain(|entry| {
+        let keep = |entry: &WeakColumns| {
             let Some(connection) = entry.upgrade() else {
                 return false;
             };
             let mut columns = connection.lock().expect("session columns");
             columns.retain(|key, _| key.0 != space || !remove(key));
             columns.keys().any(|key| key.0 == space)
-        });
+        };
+        entries.live.retain(keep);
+        entries.waiting.retain(|(_, _, values)| keep(values));
         if entries.is_empty() {
             sessions.remove(&space);
         }

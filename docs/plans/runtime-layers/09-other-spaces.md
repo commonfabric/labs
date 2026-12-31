@@ -26,18 +26,19 @@ section says what is missing to connect servers that do not know each other.
   server only, and a rule also reaches a space that is new to it.
 - The calling space commits first, and a refusal by the other space does not
   take back the rest. The pattern gets the outcome as a value and decides what
-  its list shows. Otherwise change 2 stores the caller's writes with the calls,
-  and a server that is away also blocks the person's own list.
+  its list shows.
 
 ## Today
 
 Paths start in `runtime/core/server/src/` unless they name another crate.
 `calls.rs` is `directory/application/event/calls.rs`.
 
-**Calls.** `make_call` (`calls.rs`) commits a row in `outgoing_calls`.
-`deliver_along` (`directory/calls.rs`) takes the turn of the called space,
-`receive_call` runs the verb as an event of its own, and `settle_call`
-records the outcome.
+**Calls.** `Dispatch::commit` (`calls.rs`) records one numbered row in
+`outgoing_calls` per call in the commit of the caller's writes.
+`deliver_along` (`directory/calls.rs`) takes the turn of the called space.
+`receive_call` runs the verb as an event of its own, including further
+calls up to VIEW-70. `settle_call` records each answer. A press waits for
+all its answers before changing the tab.
 
 **Reads.** From another server, `peer_protocol/` sends images of exports over
 `cf-peer/1`. An image counts for 15 seconds (`LEASE`, `consumer/images.rs`).
@@ -49,7 +50,6 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 
 | What | Where | Today | Kind |
 | --- | --- | --- | --- |
-| Two calls, or a call and a write | `outgoing`, `calls.rs` | Refused | build |
 | Call from a rule, a response or a branch | `outgoing`, `calls.rs` | `unsupported` | build |
 | Argument with a reference, file or vector | `portable`, `calls.rs` | `unsupported` | build |
 | Call of an agent or a device after a restart | `limited`, `receive_call` | `unavailable` | build |
@@ -184,25 +184,16 @@ labs#11154 and labs#11168.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 2. Several calls, and calls with writes | Signed acts: change 2 of plan 10 | +600, −250 | `support/cross_space_verbs.rs`: two boards and a write, the second refuses; a restart after each step; the same event twice; after stops at random, each call has one receipt; a person without access to the second board learns only "not found"; an act for one space is refused in another | "Order" fills both lists |
 | 3a. Work that waits in its own space | labs#11154, labs#11168 | +250, −150 | 200 new rows with an `agent` call each: the tab closes, or the server restarts, and all runs start; the same in the session of an agent, whose runs keep its limits; the person unlinks the device in between, and all runs still start; the delegation of the agent is revoked or ends in between, and the calls that wait read as `session`; the person loses access, and they read as `role` | A long list gets done with no page open |
-| 3b. Calls that no open page makes | 2, 3a | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
-| 4. References and vectors as arguments | 2 | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
-| 5. Files | 2, changes 4 and 8 of plan 3 | +450 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused; Ben copies two photos from the group into Home and leaves the group: the one that only Ben may read opens, and the ordinary one reads "Not shown to you" | Attaching works |
+| 3b. Calls that no open page makes | 3a | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
+| 4. References and vectors as arguments | nothing | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
+| 5. Files | changes 4 and 8 of plan 3 | +450 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused; Ben copies two photos from the group into Home and leaves the group: the one that only Ben may read opens, and the ordinary one reads "Not shown to you" | Attaching works |
 | 6. The statement and the decision | The ruling below, changes 1 to 4 of plan 2; the router, in another repository, changes first | +400, −300 | `peer_protocol.rs`: another receiver, presenter or space, an ended statement and a changed byte are refused with equal bytes; an owner has an owner's role | nothing yet |
-| 7. Calls to another server | 2, 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
+| 7. Calls to another server | 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
 | 8. Complete reads | 6, plan 1, changes 7 and 8 of plan 5 | +650, −400 | The reading rows of the first table; a removed reader sees nothing after the renewal; a handler does not store a value older than `LEASE` | Totals and photos work with a list on another server |
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
-| 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
+| 11. A handler creates a space | change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
 
-2. `run_event` returns `Vec<Outgoing>`. `outgoing_calls` gets an `ordinal`, also
-   in its unique key. A called verb may call on; the count of steps (VIEW-70)
-   ends a circle. Receipts stay for two days, because the clocks of two servers
-   differ. Changes to the tab still wait for the answers (`Edits`,
-   `calls.rs:71`), so a refused text is not lost. A stored value that the
-   handler passes to another space keeps the limits of its own space until
-   change 8 of plan 3, so people over there who are not in both read "Not shown
-   to you" in its place. Typed text arrives as before.
 3. _3a._ An event that waits in its own space runs without a connection: an
    `agent` run, the event of a `once` for one person, the answer of a connector.
    What makes the event due and the person that it runs as stay as they are: a
@@ -291,11 +282,12 @@ labs#11154 and labs#11168.
 
 ## Stored data, clients and cost
 
-- Waiting rows of `outgoing_calls` count as ordinal 0 when 2 is installed. A
-  server delivers them before it installs 3, or ends them. An open page needs a
+- A waiting row without an ordinal counts as ordinal 0. Deliver or end the
+  waiting calls before deploying 3b or returning to a server that understands
+  only one call per event. An open page needs a
   reload after 6, and all servers need 6 before a client does.
-- A call into another space takes three commits, as now, and a further call adds
-  none in the caller. Another server adds one round trip. Measure both with 25
+- The caller makes one commit for its writes and calls, then one for each
+  answer. Each called space commits its own event. Another server adds one round trip. Measure both with 25
   ms of delay (T-XSPACE-12), and the processor time.
 
 ## Risks

@@ -130,7 +130,6 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 5.4d | What a failed call shows | nothing | A new one | A press that writes a public value and calls a verb that depends on a private one is refused |
 | 5.4e | Calls to a new instance | nothing |  |  |
 | 5.6 | Cost of the directory's path | nothing |  |  |
-| 9.2 | Several calls, calls with writes |  |  | Deliver waiting rows before 9.3b |
 | 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |
 | 13.3 | One word leaves rows out | 1.6 | A, E |  |
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
@@ -140,7 +139,7 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 14.4 | A private map draws no background | 14.3 | specs#172 | No pattern in the repository uses `cf-map` |
 
 One after the other, because they edit the same file: `event.rs`: 5.6, then
-3.5. `calls.rs`: 9.2, 2.4, 3.5. `state.rs`: 1.4 before 2.5.
+3.5. `calls.rs`: 2.4, 3.5. `state.rs`: 1.4 before 2.5.
 
 ### Step 5
 
@@ -153,8 +152,8 @@ One after the other, because they edit the same file: `event.rs`: 5.6, then
 | 6.6 | The caller limits the result | 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |
 | 5.7 | Remove the queue's implementation | 5.4b, 5.6 within 10% |  | Before it, every integration test of a page with the setting of 5.2 |
 | 5.11 | `cf test` uses the server | 5.7 and the trial of step 0 |  | It says what a slower `cf test` shows about the server's path |
-| 9.3b | Calls that no open page makes | 9.2, 9.3a |  |  |
-| 9.4 | References and vectors as arguments | 9.2 |  |  |
+| 9.3b | Calls that no open page makes | 9.3a |  | Deliver or end waiting calls before deployment |
+| 9.4 | References and vectors as arguments | nothing |  |  |
 | 2.6 | An author can name the readers of another space | 2.4, 2.5 |  |  |
 | 13.11 | A handler leaves rows out too | 13.3 | E | Decide first which label the handler's writes have |
 | 11.9 | Drafts and "Update for Family" | 11.8, 3.4, 8.9 | D | An agent that states no limit needs a press or a statement in a shared space from here on |
@@ -170,7 +169,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 3.8 | A release through a call | 3.4, 3.6 | specs#158 |  |
-| 9.5 | Files | 9.2, 3.8 | specs#158 |  |
+| 9.5 | Files | 3.8 | specs#158 |  |
 | 5.8 | One function for the inputs | 5.7 |  |  |
 | 5.9 | Parts of pages, files and branches | 5.8 |  | Not beside 12.5 |
 | 7.3 | Remove the proposals pattern | 7.2 | specs#158 | Drop the proposals in existing Homes; none ever ran. Removes the case of this pattern in `follow/recompile.rs` (LIFE-99) |
@@ -181,7 +180,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 8.10 | `agent()` checks that the words ask for the act | 8.7, 8.9, 7.2 | F | Measure how often it asks without need |
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |
 | 11.10 | Publishing and following, and a release beside an invitation | 11.9 | D, B |  |
-| 10.4 | The sidebar shows Home | 9.2 | B | Deploy it when no Home records an unfinished join or leave |
+| 10.4 | The sidebar shows Home | nothing | B | Deploy it when no Home records an unfinished join or leave |
 | 15.6 | The repeated check becomes a test | 1.5, measurement |  | Afterwards the server no longer catches a mistake in choosing rows |
 | 4.4, 4.5 | One read; close the old way | 4.3 | specs#50 | No refusal and no leak depends on them |
 
@@ -190,10 +189,10 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 9.6 + 2.3b | The statement and the decision; membership on another server | 2.1, 2.2, 2.3a, 2.4; the router changes first | C | All servers need it before a client does. Pages reload |
-| 9.7 | Calls to another server | 9.2, 9.6 | C |  |
+| 9.7 | Calls to another server | 9.6 | C |  |
 | 9.8 | Complete reads | 9.6, 1.6, 5.7, 5.8, [labs#11186](https://github.com/commonfabric/labs/pull/11186) | C |  |
 | 9.9 | Rules that read another server | 9.8 | C |  |
-| 9.11 | A handler creates a space | 9.2 | B |  |
+| 9.11 | A handler creates a space | nothing | B |  |
 | 12.6 | Parts on another server | 9.6 | C | The page's server passes the messages on, and `connect-src 'self'` stays |
 | 16.3 to 16.9 | Groups. [Plan 16](16-groups.md) says what each needs. 16.3 can start after 2.3a, and 16.4 after 2.4 | 2.3a, 2.4, then 2.5 and 9.6 | G | Until 16.5, somebody who gets in through a group can only read |
 

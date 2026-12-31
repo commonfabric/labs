@@ -1009,7 +1009,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   sets that number when it creates the firing, and no caller supplies it. A
   firing past a stated limit is refused and recorded. A change that wakes a
   rule in another space passes its number on, so a chain through several
-  spaces has the same limit. An evaluation reads the last state of every space
+  spaces has the same limit. A chain of calls between spaces counts one step
+  per crossing. The server records the count with the call, so a restart
+  cannot start the count over. A call past the limit receives `budget`.
+  An evaluation reads the last state of every space
   that it watches. If changes of other spaces wait, it counts from the least
   number among the change it runs for, the earlier ones of the same space that
   this change replaced, and those that arrived after it.
