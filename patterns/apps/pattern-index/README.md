@@ -39,9 +39,11 @@ cf call "$index/share" '{"space":"did:peer:…","lineage":"…","publisher":"did
 - `release` is the newest statement and `history` the earlier ones from the
   first, all in hexadecimal. A later release has to continue the history the
   index already lists.
-- Every statement is a release. A verifying reader accepts no other kind, so a
-  publication that was handed over, retracted or deprecated cannot be listed
-  past that statement.
+- Send release statements only. `cf verify releases` also accepts a hand-over, a
+  retraction or a deprecation, but the reader in cfs that searches this index
+  refuses a listing that holds one. For that reader, a publication cannot be
+  listed past such a statement, and the release number on a card counts
+  statements, so it is right only for a listing of releases.
 - A listing holds at most 64 earlier statements, so the index lists a
   publication up to its release 65.
 - Whoever shares a publication first is the only one who changes or removes its
