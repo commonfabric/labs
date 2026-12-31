@@ -47,8 +47,8 @@ it is embedded. Plan 12, change 1 repairs this.
 | `server/src/directory/application/event.rs`: `system_admits`, `proposes`; `event/calls.rs`: `receive_call` | proposals | hash, the `delegate` argument | the label names the agent (1); delete (3, 4) |
 | `event.rs` (three places), `directory/engine.rs`: `supplied.contains` | proposals | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
 | `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | proposals | hash | delete (4) |
-| `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home, profile, proposals | lineage, `Home.owner`, `Home.profileRoot` | default roots as data (6) |
-| `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` (6) |
+| `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home and Profile | signed source, lineage and named inputs | the deployment declares the default roots |
+| `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` |
 | `runtime/shell/src/row/directory.ts`, `entry.ts`; `addProfile` in `connection.ts`; `cf/src/retire.rs` | Home | about 15 names of verbs and outputs | plan 10, change 4 |
 | The space instance; the root of a new space | a reserved lineage; a lineage that somebody chose | lineage | nothing: the first is infrastructure without an author, the second is data |
 
@@ -111,7 +111,12 @@ the same author. No handler copies the label into a field, and no text can
 imitate it.
 `cf-author` replaces `cf-cfc-authorship`, which compares a name that the pattern
 supplies with the label and has no control in `runtime/ui`. Any pattern can use
-it, for example beside a message. Every pattern that satisfies `Asking` can take
+it. Topics, Shared note and Lunch Poll show nicknames beside this byline.
+Profile says "entered by" beside external identities. The label identifies
+the publisher and carries no confirmation from the outside service
+([CLIENT-145](../../specs/compiled-row-runtime/09-client-and-rendering.md)).
+
+Every pattern that satisfies `Asking` can take
 questions, and gets no right by it. The harness uses the root of the person's
 own space, unless its caller names another address.
 
@@ -167,8 +172,6 @@ it cannot be reached. The other questions work.
 | 3. Remove the proposals pattern | 2 | +60, −2,300 | Remove those of T-EFFECT-18 and `an_earlier_release_of_the_proposals_keeps_their_rules`. Add one with a pattern under another name that takes questions | The JSON is gone |
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |
 | 5. An approval in a dialog is evidence | nothing | +40, −5 | `exec/tests/dialogs_agents.rs` checks the signer, call, replay and limits. A field that asks for the person's own words refuses model text after approval. | nothing |
-| 6. Default roots are data | last, after everything else in this plan | +250, −400 | A deployment with a different Home, whose owner input has another name | nothing |
-| 7. A name beside a text comes from the label | 1 | +200, −120 | The tests of the four patterns: Ben types "Ada" as a name, and everybody sees that Ben wrote the text; an identity that Ada typed in reads "entered by Ada" | "Ben", where a page now says what Ben typed |
 
 1. **Home takes questions.** Add `asks.tsx`, the entries with the link, and
    Home's `[TITLE]`, which `panels.ts` reads. Add `cf-author` to `runtime/ui`,
@@ -195,21 +198,6 @@ it cannot be reached. The other questions work.
    call's row. The model stays its source. The verified approval goes to
    `stage` as evidence of its own, bound to that row. Its limits apply to
    the call.
-6. **Default roots are data.** The signed description lists, for each purpose
-   ("home", "profile"), a source, a lineage and the inputs to bind, each to a
-   constant or to "the creator" (`principal_input` in the lock marks inputs that
-   hold a person). One function in the server creates the root, and
-   `installHome`, `ensurePersonalRoot` and `cf` call it.
-
-7. **A name beside a text comes from the label.** Topics, Shared note and Lunch
-   Poll store the name that somebody typed and draw it as the author, with
-   nothing that says who really wrote the text. They use `cf-author`, and a
-   typed name remains as a nickname beside it. The page of a profile lists
-   "External identities" (`patterns/system/profile/main.tsx`). The label of each
-   says only who published it. Nothing records whether an outside service
-   confirmed it, although the records are called `VerifiedIdentityRecord`. So
-   the page says "entered by Ada" beside each. An identity that a service
-   confirmed needs evidence from that service, and is not part of this change.
 
 ## Stored data, running clients and cost
 
@@ -235,8 +223,7 @@ it cannot be reached. The other questions work.
 
 - Remove EFFECT-54, T-EFFECT-18 and the text on tag 9 in READ-4. READ-19: the
   description says which evidence a verb accepts (plan 8, change 9). TOOL-19 and
-  T-TOOL-14: the harness asks and follows the instance. CLIENT gets a
-  requirement for `cf-author`: it draws only what the label says.
+  T-TOOL-14: the harness asks and follows the instance.
 - EFFECT-45 becomes: "Where an act needs evidence and the person has not asked
   for it, an agent prepares the act in the pattern and asks its person with a
   reference to it. The person's press on that pattern's control commits it."

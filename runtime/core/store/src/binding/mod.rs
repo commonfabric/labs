@@ -2271,8 +2271,8 @@ fn projection_indexes_ready(db: &Database) -> Result<bool> {
 }
 
 /// Legacy sparse heads can write a verified position during validation.
-/// Parked reads can skip blob counts and let SQLite choose an index.
-/// Promotion checks both formats under the writer lock.
+/// A parked snapshot can read older formats that require no writes.
+/// Promotion checks every format under the writer lock.
 fn current_metadata(db: &Database, parked_read: bool) -> Result<bool> {
     if db
         .query(
@@ -2291,11 +2291,9 @@ fn current_metadata(db: &Database, parked_read: bool) -> Result<bool> {
          AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes'
                      AND (v=X'02' OR (?1 AND v=X'01')))
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
-              ('publications','release_statements','follows','standing_follows','upgrade_records','follow_log'))=6",
+              ('sender_rows','file_refs','event_provenance','publications','release_statements',
+               'follows','standing_follows','upgrade_records','follow_log'))=9",
         [parked_read],
         |row| row.get::<_, Vec<u8>>(0),
     )?;
