@@ -12,6 +12,7 @@ import { registerComponents } from "./components.ts";
 import { editorCodec } from "./editors.ts";
 import { mountHistory } from "./history.ts";
 import { reloadForUpdate } from "./reload.ts";
+import { StoreFirst } from "./store-first.ts";
 import { selectViewer } from "./viewer.ts";
 
 const root = document.querySelector("main")!;
@@ -173,56 +174,24 @@ let listener: RowTransportListener;
 let socket: WebSocket | undefined;
 let ready = false;
 let mountReuse = config.mountReuse === true;
-const queue: Uint8Array<ArrayBuffer>[] = [];
 const counts = { deliver: 0, tick: 0, submit: 0, unsubscribe: 0 };
 const mounted = new MutationObserver(() => {
   if (!root.isConnected) closeSession();
 });
-let saving: Promise<void> | undefined;
-
-/** Messages that wait until the events among and before them are stored. */
-let held: Uint8Array<ArrayBuffer>[] = [];
-
-/**
- * Stores the events that have no answer, then sends the messages that wait for
- * this. A failure is reported, and the messages are sent without a stored copy.
- * While the store does not answer, the messages wait until the page closes.
- */
-function save() {
-  const current: Promise<void> = events.persist().then((result) => {
-    if (!result.saved) {
-      console.error("Could not save unconfirmed actions", result.error);
-    }
-    // A later event is not stored yet. The messages before it wait with it.
-    if (saving !== current) return;
-    saving = undefined;
-    release();
-  });
-  saving = current;
-}
-
-/** Sends the messages that wait, in their order. */
-function release() {
-  const messages = held;
-  held = [];
-  for (const bytes of messages) transmit(bytes);
-}
-
-/** Sends a message now, or keeps it until the socket can take it. */
-function transmit(bytes: Uint8Array<ArrayBuffer>) {
-  if (ready && socket?.readyState === WebSocket.OPEN) socket.send(bytes);
-  else if (queue.length < 256) queue.push(bytes);
-  else return false;
-  return true;
-}
+const messages = new StoreFirst({
+  store: () => events.persist(),
+  onError: (error) =>
+    console.error("Could not save unconfirmed actions", error),
+  transmit(bytes) {
+    if (!ready || socket?.readyState !== WebSocket.OPEN) return false;
+    socket.send(bytes);
+    return true;
+  },
+});
 
 /** Keeps unconfirmed events retryable across a tab reload. */
 const closeSession = async () => {
-  // The page can end before the store answers. The server then has the events.
-  const stored = saving;
-  saving = undefined;
-  release();
-  await Promise.all([host.close(), stored]);
+  await Promise.all([messages.close(), host.close()]);
 };
 
 function createHost(options: ConstructorParameters<typeof BrowserHost>[0]) {
@@ -369,8 +338,8 @@ export const host = createHost({
         warn(error);
       } finally {
         if (live.readyState === WebSocket.OPEN) {
-          for (const bytes of queue.splice(0)) live.send(bytes);
           ready = true;
+          messages.opened();
         }
       }
     };
@@ -383,7 +352,7 @@ export const host = createHost({
         }
         if (control.reset) {
           // The host sends the events of the ended session again.
-          held = [];
+          messages.drop();
           listener.connected(false);
           listener.connected(true);
         } else toolbar?.receive(event.data);
@@ -445,15 +414,8 @@ export const host = createHost({
       listener = target;
       return () => socket?.close();
     },
-    send(bytes) {
-      // A pagehide callback may never get another IndexedDB task, so an event
-      // is stored before it is sent.
-      if (bytes[5] === 3) save();
-      if (!saving) return transmit(bytes);
-      if (held.length + queue.length >= 256) return false;
-      held.push(bytes);
-      return true;
-    },
+    // A pagehide callback may never get another IndexedDB task.
+    send: (bytes) => messages.send(bytes, bytes[5] === 3),
     close() {
       socket?.close();
     },
