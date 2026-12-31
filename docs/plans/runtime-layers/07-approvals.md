@@ -114,7 +114,7 @@ supplies with the label and has no control in `runtime/ui`. Any pattern can use
 it. Topics, Shared note and Lunch Poll show nicknames beside this byline.
 Profile says "entered by" beside external identities. The label identifies
 the publisher and carries no confirmation from the outside service
-([CLIENT-144](../../specs/compiled-row-runtime/09-client-and-rendering.md)).
+([CLIENT-145](../../specs/compiled-row-runtime/09-client-and-rendering.md)).
 
 Every pattern that satisfies `Asking` can take
 questions, and gets no right by it. The harness uses the root of the person's

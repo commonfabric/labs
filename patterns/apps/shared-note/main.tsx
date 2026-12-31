@@ -42,7 +42,10 @@ interface Comment {
   quote: string;
 
   /** Posted text with surrounding whitespace removed. */
-  body: AuthoredForCurrentUser<string>;
+  body: string;
+
+  /** The label of this mark names the writer where a post carries authorship. */
+  posted?: AuthoredForCurrentUser<boolean>;
 
   /** Whether the discussion still needs attention. */
   status: "open" | "resolved";
@@ -63,7 +66,10 @@ interface Reply {
   authorName: string;
 
   /** Posted text with surrounding whitespace removed. */
-  body: AuthoredForCurrentUser<string>;
+  body: string;
+
+  /** The label of this mark names the writer where a post carries authorship. */
+  posted?: AuthoredForCurrentUser<boolean>;
 
   /** Handler clock at posting time. */
   createdAt: number;
@@ -297,6 +303,7 @@ const addComment = handler<
     authorName: state.displayName.trim() || "Guest",
     quote: state.selectionFrom < state.selectionTo ? "" : quote.trim(),
     body: text,
+    posted: true,
     status: "open",
     createdAt: time,
   });
@@ -330,6 +337,7 @@ const replyToComment = handler<
     author: issuer,
     authorName: state.displayName.trim() || "Guest",
     body: text,
+    posted: true,
     createdAt: time,
   });
   if (state.replyTarget === id) {
@@ -511,7 +519,7 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                         <cf-author
                           role="note"
                           aria-label="Comment posted by"
-                          $value={comment.body}
+                          $value={comment.posted ?? false}
                         />{" "}
                         <small
                           role="note"
@@ -546,7 +554,7 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                             <cf-author
                               role="note"
                               aria-label="Reply posted by"
-                              $value={row.body}
+                              $value={row.posted ?? false}
                             />{" "}
                             <small
                               role="note"

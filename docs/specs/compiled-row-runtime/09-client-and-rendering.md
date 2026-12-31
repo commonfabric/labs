@@ -1425,7 +1425,7 @@ the server and in the browser.
   `src` holds text, and the renderer never writes one. A picture elsewhere
   is shown as an outside link, or stored first by the person who adds its
   address to a file control.
-- **CLIENT-144.** For a value the viewer may see, `cf-author` draws only
+- **CLIENT-145.** For a value the viewer may see, `cf-author` draws only
   the authorship in the integrity label of its bound `$value`. The core
   renders `AuthoredBy` as the sender and `AuthoredFor` as the principal's
   agent ("You" and "Your agent" for the viewer). It renders "Unknown author"

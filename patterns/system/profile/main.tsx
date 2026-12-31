@@ -65,7 +65,9 @@ export interface VerifiedIdentityRecord {
 interface StoredVerifiedIdentity {
   principal: RepresentsCurrentUser<Principal>;
   type: string;
-  value: AuthoredForCurrentUser<string>;
+  value: string;
+  /** The time of publication carries authorship where the writer recorded it. */
+  publishedAt?: AuthoredForCurrentUser<number>;
   verifiedAt: string;
 }
 
@@ -174,7 +176,7 @@ function validateVerifiedAt(verifiedAt: string): void {
 const publishVerifiedIdentity = handler<
   RequiresOwner<{ type: string; value: string; verifiedAt: string }>,
   Identities
->(({ type, value, verifiedAt }, state, { issuer }) => {
+>(({ type, value, verifiedAt }, state, { issuer, time }) => {
   validateIdentity(type, value);
   validateVerifiedAt(verifiedAt);
   for (const r of state.verifiedIdentities.slice()) {
@@ -183,7 +185,13 @@ const publishVerifiedIdentity = handler<
       principalOf(r.principal, "represents-principal") === r.principal
     ) state.verifiedIdentities.remove(r);
   }
-  state.verifiedIdentities.push({ principal: issuer, type, value, verifiedAt });
+  state.verifiedIdentities.push({
+    principal: issuer,
+    type,
+    value,
+    verifiedAt,
+    publishedAt: time,
+  });
 });
 
 /** Revokes only the calling owner's attested rows for this canonical key. */
@@ -222,19 +230,19 @@ export const Profile = pattern(
   (state: PatternState<ProfileState>, { viewer }) => {
     const me = viewer;
     const record = current(state.records);
-    const verifiedIdentities = state
+    const published = state
       .verifiedIdentities
       .filter((r) =>
         record !== undefined &&
         principalOf(r.principal, "represents-principal") === r.principal &&
         r.principal === record.principal
-      )
-      .map((r): VerifiedIdentityRecord => ({
-        principal: r.principal,
-        type: r.type,
-        value: r.value,
-        verifiedAt: r.verifiedAt,
-      }));
+      );
+    const verifiedIdentities = published.map((r): VerifiedIdentityRecord => ({
+      principal: r.principal,
+      type: r.type,
+      value: r.value,
+      verifiedAt: r.verifiedAt,
+    }));
     const save = rename(state);
     const owner = myRole() === "owner";
     return {
@@ -269,18 +277,21 @@ export const Profile = pattern(
             )}
           {verifiedIdentities.length > 0 && (
             <ul aria-label="External identities">
-              {verifiedIdentities.map((identity) => (
+              {published.map((identity) => (
                 <li>
                   <strong style="display:inline-block">{identity.type}</strong>
                   {" "}
                   <span style="display:inline-block">{identity.value}</span>
                   {" "}
-                  entered by{" "}
-                  <cf-author
-                    role="note"
-                    aria-label="Entered by"
-                    $value={identity.value}
-                  />
+                  entered by {identity.publishedAt === undefined
+                    ? <cf-principal value={identity.principal} />
+                    : (
+                      <cf-author
+                        role="note"
+                        aria-label="Entered by"
+                        $value={identity.publishedAt}
+                      />
+                    )}
                 </li>
               ))}
             </ul>
