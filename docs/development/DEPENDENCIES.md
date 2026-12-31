@@ -160,15 +160,16 @@ this one, such as infra and web-weaver, should change with it.
 ### Rust toolchain
 
 `runtime/core/rust-toolchain.toml` is the canonical pin.
-`runtime/client/integration/native/rust-toolchain.toml` repeats it, because
-that crate is a workspace of its own. CI installs the pinned toolchain by
-running `rustup toolchain install` in `runtime/core`
-(`tasks/ci-capabilities.ts`), so the two files must name the same toolchain.
+`runtime/client/integration/native/rust-toolchain.toml` and
+`base/ci/test/cargo/fixture/rust-toolchain.toml` repeat it, because each of them
+belongs to a workspace of its own. CI runs every Cargo build with the toolchain
+that `runtime/core` pins (`tasks/ci-capabilities.ts`), so the three files must
+name the same toolchain.
 The pin takes effect only when rustup's `cargo` and `rustc` come first on
 `PATH`. A Rust installed by another package manager, such as Homebrew's `rust`
 formula, ignores the file.
 
-To bump the toolchain, change both files. Then run the checks and tests that
+To bump the toolchain, change all three files. Then run the checks and tests that
 `tasks/test-topology/cargo.ts` lists, at least `cargo fmt` and the three clippy
 runs, locally. Each release adds lints, and CI rejects every warning.
 

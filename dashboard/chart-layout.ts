@@ -14,6 +14,18 @@ export const BOTTOM_CHART_RULES =
   `.tile.bottom-chart{display:flex;flex-direction:column}
   a.tile.link.bottom-chart{display:flex}
   .tile.bottom-chart .chart{margin-top:auto}`;
+/**
+ * The rows of the performance history pages. A benchmark's name takes as many
+ * lines as it needs, and a job's name is cut to one line.
+ */
+export const HISTORY_ROW_RULES =
+  `.brow,.crow{display:flex;align-items:center;gap:18px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:8px 14px}
+  .bspark,.cspark{flex:0 0 42%;min-width:0;position:relative}
+  .bspark>div,.bspark>svg,.cspark>div,.cspark>svg{margin-top:0!important}
+  .bmeta,.cmeta{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
+  .bname,.cname{font-size:13px;color:var(--text-secondary)}
+  .bname{overflow-wrap:anywhere}
+  .cname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}`;
 /** The rows of a list of events in a tile, such as the recent commits. */
 export const EVENT_ROW_RULES = `.ev{display:flex;align-items:center;gap:11px;padding:6px 0;font-size:13px}.ev+.ev{border-top:1px solid var(--divider)}
   .ev .t{color:var(--text-muted);min-width:54px;flex:none}

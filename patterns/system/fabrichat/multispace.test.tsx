@@ -1,10 +1,10 @@
-import { mockFile, test } from "@commonfabric/pattern-language/test";
+import { control, mockFile, test } from "@commonfabric/pattern-language/test";
 
 import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { FabriChat } from "./main.tsx";
 
 export const moderation =
-  test("only an owner can record a grant or a revocation", (t) => {
+  test("the owner sees a removal for a participant and the room deletion", (t) => {
     const ada = t.owner("Ada");
     const bea = t.writer("Bea");
     const room = FabriChat({
@@ -14,37 +14,9 @@ export const moderation =
     return [
       ada.sees(room.role, "owner"),
       bea.sees(room.role, "writer"),
-      bea.sends(
-        room.granted,
-        ({ read }) => ({
-          role: "writer",
-          subject: read(room.participants)[0].actor,
-        }),
-      ).refused("policy"),
-      ada.sends(
-        room.granted,
-        ({ read }) => ({
-          role: "writer",
-          subject: read(room.participants)[0].actor,
-        }),
-      ),
-      ada.sees(room.invitations, 1),
-      bea.sends(
-        room.revoked,
-        ({ read }) => ({
-          role: "writer",
-          subject: read(room.participants)[0].actor,
-        }),
-      ).refused("policy"),
-      ada.sends(
-        room.revoked,
-        ({ read }) => ({
-          role: "writer",
-          subject: read(room.participants)[0].actor,
-        }),
-      ),
-      ada.sees(room.invitations, 0),
-      bea.sends(room.obliterate, { confirm: true }).refused("policy"),
+      ada.sees(control("cf-access", "", room).count, 2),
+      bea.lacks(control("cf-access", "", room)),
+      bea.sends(room.obliterate, { confirm: true }).refused("role"),
     ];
   });
 
@@ -74,6 +46,33 @@ export const review =
         "policy",
       ),
       ada.sees(room.title, "Design studio"),
+    ];
+  });
+
+/** The name at creation needs no press. Only a confirmed rename replaces it. */
+export const naming =
+  test("a room shows its first name until an owner renames it", (t) => {
+    const ada = t.owner("Ada");
+    const bea = t.writer("Bea");
+    const room = FabriChat({ attachments: [], firstTitle: "Street gardens" });
+    return [
+      bea.sees(room.title, "Street gardens"),
+      bea.sees(control("h2", "", room).all.textContent, [
+        " FabriChat",
+        "Street gardens",
+      ]),
+      ada.reviews(
+        room.retitle,
+        { detail: { value: "Herb gardens" } },
+        "RenameRoom",
+        "FabriChat",
+        ["FabriChat"],
+      ),
+      bea.sees(room.title, "Herb gardens"),
+      bea.sees(control("h2", "", room).all.textContent, [
+        " FabriChat",
+        "Herb gardens",
+      ]),
     ];
   });
 

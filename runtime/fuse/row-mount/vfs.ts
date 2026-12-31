@@ -22,7 +22,13 @@ import { utf8Compare } from "@commonfabric/text/utf8";
 
 import { parseDid } from "../../client/src/identity/mod.ts";
 import { journal, type Write } from "./journal.ts";
-import { MountError, MountSession, type RowPeer } from "./peer.ts";
+import {
+  MountError,
+  MountSession,
+  type RowPeer,
+  viewError,
+  ViewRefused,
+} from "./peer.ts";
 import { argumentsFor, json, visible } from "./values.ts";
 
 interface Target {
@@ -50,6 +56,10 @@ const errors = {
   evidence: "EACCES",
   budget: "EAGAIN",
   unavailable: "EAGAIN",
+  role: "EACCES",
+  session: "EACCES",
+  unsupported: "ENOTSUP",
+  unknown: "EACCES",
 } as const satisfies Record<ReasonClass, MountError["code"]>;
 
 function checkOutcome(result: EventOutcome) {
@@ -60,6 +70,7 @@ function checkOutcome(result: EventOutcome) {
     case "refused":
       throw new MountError(errors[result.reason.class], result);
     case "fault":
+    case "unknown":
       throw new MountError("EIO", result);
     case "undisclosed":
       throw new MountError("EACCES", result);
@@ -163,9 +174,14 @@ export class RowMountVfs {
   >();
   readonly #recovered = new Map<string, { did: string; result: unknown }>();
   readonly #unsettled = new Map<string, Pending>();
+
+  /**
+   * Unsettled events that this session answered in a way that this client does
+   * not know. It does not send them again in this session (CONN-28).
+   */
+  readonly #unclear = new Set<string>();
   readonly #outcomes = new Map<bigint, Map<string, EventOutcome>>();
   readonly #views = new Map<string, Promise<View>>();
-  readonly #denied = new Set<string>();
   readonly #seeds = new Map<string, Promise<number>>();
   #session: MountSession;
   #opening?: Promise<void>;
@@ -201,13 +217,16 @@ export class RowMountVfs {
       const { event, path } = pending;
       const did = path.split("/")[1];
       try {
-        this.#check(did);
+        this.#session.check();
         if (event.kind === "save") {
           await this.#settle(pending);
           continue;
         }
-        const state = await this.#session.outcome(event);
-        this.#check(did);
+        const state = this.#unclear.has(id)
+          ? { kind: "unknown" } as const
+          : await this.#session.outcome(event);
+        this.#session.check();
+        if (state.kind === "unknown") this.#unclear.add(id);
         if (state.kind === "found") {
           const receipt = { ...state.outcome, clientEventId: id };
           this.#record(pending, receipt);
@@ -236,7 +255,7 @@ export class RowMountVfs {
       throw new MountError("EACCES");
     }
     this.#session.close();
-    this.#denied.clear();
+    this.#unclear.clear();
     this.#bootstrap = peer.bootstrap;
     this.#session = new MountSession(peer, () => this.#reset());
   }
@@ -409,7 +428,8 @@ export class RowMountVfs {
     const { event } = pending;
     const did = pending.path.split("/")[1];
     await this.#ensureConnected();
-    this.#check(did);
+    this.#session.check();
+    if (this.#unclear.has(id)) throw new MountError("EIO");
     if (event.kind === "save") return await this.#settle(pending);
     const found = await this.#session.resolve(
       this.#address(did, event.instance),
@@ -417,7 +437,7 @@ export class RowMountVfs {
     if (found.entity !== event.instance || found.space !== event.space) {
       throw new MountError("EACCES");
     }
-    this.#check(did);
+    this.#session.check();
     if (this.#unsettled.get(id) !== pending) throw new MountError("ENOENT");
     return await this.#settle(pending);
   }
@@ -440,12 +460,16 @@ export class RowMountVfs {
   }
 
   async #ensureConnected() {
-    if (!this.#session.disconnected || !this.#options.reopen || this.#closed) {
-      return;
-    }
+    if (
+      !this.#session.disconnected || this.#session.early ||
+      !this.#options.reopen || this.#closed
+    ) return;
     this.#opening ??= this.#options.reopen().then((peer) =>
       this.reconnect(peer)
-    ).finally(() => {
+    ).catch((error) => {
+      if (error instanceof MountError) this.#session.refuse(error);
+      throw error;
+    }).finally(() => {
       this.#opening = undefined;
     });
     await this.#opening;
@@ -509,7 +533,8 @@ export class RowMountVfs {
 
   #record({ event, path, handle }: Pending, response: EventOutcome) {
     if (event.kind !== "event") throw new MountError("EIO");
-    if (response.kind !== "busy") this.#finish(event.clientEventId);
+    if (response.kind === "unknown") this.#unclear.add(event.clientEventId);
+    else if (response.kind !== "busy") this.#finish(event.clientEventId);
     const receipts = this.#outcomes.get(handle) ??
       new Map<string, EventOutcome>();
     receipts.set(event.instance + path, response);
@@ -525,19 +550,8 @@ export class RowMountVfs {
     });
   }
 
-  #check(did: string) {
-    this.#session.check();
-    if (this.#denied.has(did)) throw new MountError("EACCES");
-  }
-
-  #deny(did: string) {
-    this.#denied.add(did);
-    this.#outcomes.clear();
-    this.#options.invalidate?.("/" + did);
-  }
-
   async #target(did: string, name?: string) {
-    this.#check(did);
+    this.#session.check();
     const digest = parseDid(did)?.toHex();
     if (!digest || !this.#options.spaces.includes(did)) {
       throw new MountError("ENOENT");
@@ -587,23 +601,26 @@ export class RowMountVfs {
     ) throw new MountError("EIO");
     if (!name) return found;
     if (found.target.kind !== "instance") throw new MountError("ENOENT");
-    if (
-      bootstrap && bootstrap.instanceId === found.entity &&
-      !this.#seeds.has(did)
-    ) {
+    if (bootstrap && bootstrap.instanceId === found.entity) {
       // The native socket releases an interface only while this root has live demand.
-      this.#seeds.set(
-        did,
-        this.#session.subscribe({
+      let seed = this.#seeds.get(did);
+      if (!seed) {
+        seed = this.#session.subscribe({
           space: digest,
           instance: found.entity,
           view: bootstrap.rootViewId,
         }, (m) => {
-          if (m.kind === "refusal") this.#deny(did);
-        }, 1),
-      );
+          if (m.kind === "refusal") this.#seeds.delete(did);
+        }, 1);
+        this.#seeds.set(did, seed);
+      }
+      try {
+        await seed;
+      } catch (error) {
+        if (this.#seeds.get(did) === seed) this.#seeds.delete(did);
+        throw error;
+      }
     }
-    await this.#seeds.get(did);
     const description = await this.#session.describe(digest, found.entity);
     if (
       description.planHash !== found.target.plan ||
@@ -640,32 +657,43 @@ export class RowMountVfs {
       const session = this.#session;
       const subscriptions = new Set<number>();
       const reset = () => {
-        this.#views.delete(key);
+        if (this.#views.get(key) === ready) this.#views.delete(key);
         for (const id of subscriptions) session.unsubscribe(id);
         view.error = new MountError("EAGAIN");
         this.#options.invalidate?.(path);
       };
       // One live window per page. A change can move the next boundary, so
       // discard a paged image as a unit before exposing any mixed positions.
-      const load = async () => {
+      const load = async (canRestart: boolean): Promise<View> => {
         let cursor: Bytes = new Uint8Array();
         let position: string | undefined;
         let paged = false;
         do {
           const after = cursor;
           cursor = new Uint8Array();
+          let restart = false;
           let initial = true;
           await session.subscribe(
             { space: target.space, instance: target.instance, view: entry.id },
             (message, id) => {
               subscriptions.add(id);
               if (message.kind === "refusal") {
+                // A continuation can lose its cursor. Restart at the first
+                // page once, since even earlier pages can have moved.
+                if (
+                  initial && after.length && canRestart &&
+                  message.reason === "refused" &&
+                  (!message.code || message.code === "not-found")
+                ) {
+                  restart = true;
+                  return;
+                }
                 reset();
-                // A page after a row that is gone is refused too. If it was
-                // the access that ended, the first page says so on reloading.
-                if (message.reason === "refused" && !after.length) {
-                  this.#deny(did);
-                  view.error = new MountError("EACCES");
+                if (
+                  !after.length || message.reason === "refused" &&
+                    message.code && message.code !== "not-found"
+                ) {
+                  view.error = viewError(message);
                 }
                 return;
               }
@@ -699,7 +727,7 @@ export class RowMountVfs {
                   ) ?? packet.edits.findLast((e) =>
                     e.kind === "update"
                   );
-                  if (!last || view.rows.has(last.id)) {
+                  if (!last || after.length && view.rows.has(last.id)) {
                     throw new MountError("EIO");
                   }
                   cursor = Uint8Array.fromHex(last.id);
@@ -714,12 +742,19 @@ export class RowMountVfs {
             },
             pageSize,
             after,
-          );
+          ).catch((error) => {
+            if (!restart || !(error instanceof ViewRefused)) throw error;
+          });
           if (view.error) throw view.error;
+          if (restart) {
+            for (const id of subscriptions) session.unsubscribe(id);
+            subscriptions.clear();
+            return load(false);
+          }
         } while (cursor.length);
         return view;
       };
-      ready = load().catch((error) => {
+      ready = load(true).catch((error) => {
         // A refusal has an error already, which depends on the page.
         const cause = view.error ?? error;
         reset();
@@ -728,7 +763,7 @@ export class RowMountVfs {
       this.#views.set(key, ready);
     }
     const view = await ready;
-    this.#check(did);
+    this.#session.check();
     if (view.error) throw view.error;
     return view;
   }
@@ -769,7 +804,6 @@ export class RowMountVfs {
     session.check();
     const result = await this.#lookup(path);
     session.check();
-    if (path !== "/") this.#check(path.split("/")[1]);
     return result;
   }
 
@@ -804,8 +838,12 @@ export class RowMountVfs {
           e.name === "names" && e.kind === "view"
         );
         if (entry) {
-          const view = await this.#view(did, prefix, admin, entry);
-          for (const row of view.rows.values()) {
+          const view = await this.#view(did, prefix, admin, entry).catch(
+            (error) => {
+              if (!(error instanceof ViewRefused)) throw error;
+            },
+          );
+          for (const row of view?.rows.values() ?? []) {
             const value = [...row.fields.values()].find((c) =>
               c.field.name === "name"
             )?.value;

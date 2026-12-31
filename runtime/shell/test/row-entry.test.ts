@@ -136,7 +136,8 @@ async function inject(page: Page, url: string, keep: boolean) {
         `<body><script>ran.push("inline")</script>
         <script src="${foreign}/foreign.js"></script>
         <script src="data:text/javascript,ran.push('data')"></script>
-        <img src="data:," onerror="ran.push('handler')">`,
+        <img src="data:," onerror="ran.push('handler')">
+        <img src="${foreign}/face.png"><video src="${foreign}/clip.mp4"></video>`,
       ),
     });
   });
@@ -231,7 +232,13 @@ describe("Shipped row shell", () => {
           const { refused, ...injected } = await inject(page, url, true);
           expect(injected).toEqual({ ran: [], base: url, requests: [] });
           expect(new Set(refused)).toEqual(
-            new Set(["script-src-elem", "script-src-attr", "base-uri"]),
+            new Set([
+              "script-src-elem",
+              "script-src-attr",
+              "base-uri",
+              "img-src",
+              "media-src",
+            ]),
           );
         });
         // The same markup runs on a page with no policy.
@@ -336,6 +343,12 @@ describe("Shipped row shell", () => {
             const start = preview
               ? page.getByRole("button", { name: "Preview invitation" })
               : join;
+            // A server that cannot be reached leaves the invitation open.
+            const description = server.url + "/.well-known/cf-server";
+            await page.route(description, (route) => route.abort());
+            await start.click();
+            await page.getByText(/^Invitation unavailable/).waitFor();
+            await page.unroute(description);
             await start.click();
             expect(page.url()).toBe(server.url + "/join");
             await page.getByLabel("Identity key file").setInputFiles(path);
@@ -388,10 +401,12 @@ describe("Shipped row shell", () => {
         await page.getByText("Enter a positive invitation lifetime in minutes.")
           .waitFor();
         await minutes.fill("1.000123");
+        await page.getByLabel("Role", { exact: true }).selectOption("3");
         await page.getByLabel("Space name", { exact: true }).fill("Bakery");
         await page.getByLabel("Inviter name", { exact: true }).fill("Zoë");
         await inviteLink.click();
         const review = await page.getByRole("dialog").innerText();
+        expect(review).toContain("owner");
         expect(review).toContain("Bakery");
         expect(review).toContain("Zoë");
         await page.getByRole("dialog").getByRole("button", { name: "Cancel" })
@@ -565,6 +580,61 @@ describe("Shipped row shell", () => {
     );
   });
 
+  for (const signedIn of [false, true]) {
+    const when = signedIn ? "on a signed-in device" : "at sign-in";
+
+    it(`loads the newest build on \`Reconnect\` ${when}, where the server returns an older page (CONN-21, CONN-25)`, async () => {
+      const seed = crypto.getRandomValues(new Uint8Array(32));
+      const owner = new SigningKey(seed);
+      await withDirectory(
+        owner,
+        owner.did,
+        async (server, _, dir) => {
+          const key = dirname(dir) + "/identity.key";
+          await Deno.writeFile(key, seed, { mode: 0o600 });
+          await chrome(async (page) => {
+            let refuses = !signedIn;
+            await page.routeWebSocket(/\/ws$/, (socket) => {
+              const upstream = socket.connectToServer();
+              upstream.onMessage((bytes) => {
+                if (!refuses || typeof bytes === "string" || bytes[5] !== 15) {
+                  return socket.send(bytes);
+                }
+                socket.send(Buffer.from(encodeControl({
+                  kind: "refused",
+                  reason: "update-required",
+                  features: [],
+                })));
+                socket.close();
+              });
+            });
+            const file = page.getByLabel("Identity key file");
+            const updated = page.getByText("Replacement running");
+            await page.goto(server.url);
+            if (signedIn) {
+              await file.setInputFiles(key);
+              await page.locator(".row-shell").waitFor();
+              refuses = true;
+            }
+            // The new build keeps the older build's page.
+            await replacement(dir);
+            if (signedIn) await page.reload();
+            else await file.setInputFiles(key);
+            await updated.waitFor();
+
+            await page.reload();
+            if (!signedIn) await file.setInputFiles(key);
+            await page.getByText("This page needs another version").waitFor();
+            await page.getByRole("button", { name: "Reconnect" }).click();
+            await updated.waitFor();
+          });
+        },
+        install,
+        true,
+      );
+    });
+  }
+
   for (
     const end of [
       { kind: "refused", reason: "update-required", features: [] },
@@ -671,7 +741,9 @@ describe("Shipped row shell", () => {
                   });
                 });
                 await page.goto(location);
-                await page.getByText("Address not found").waitFor();
+                await page.getByText(
+                  "This page does not exist, or you cannot open it.",
+                ).waitFor();
                 expect(
                   await page.getByRole("link", { name: "History" }).count(),
                 )

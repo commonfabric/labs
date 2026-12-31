@@ -43,10 +43,6 @@ fn private() -> Value {
     json!({"confidentiality":[[{"user":"baker"}]],"integrity":[]})
 }
 
-fn releases(world: &World, label: Value) {
-    world.configure(&json!({"destinations":{"sites":{(SITE):label}}}));
-}
-
 fn observe() -> Value {
     calls("browser_observe", json!({"kind":"text"}))
 }
@@ -97,8 +93,8 @@ fn outcomes(events: &[Value]) -> Vec<Value> {
 }
 
 #[test]
-fn t_tool_11_only_a_released_handle_reaches_the_bound_site() {
-    for (released, value) in [(false, HIDDEN), (true, HIDDEN), (true, "invalid\0value")] {
+fn t_tool_11_a_private_handle_never_reaches_a_site() {
+    for value in [HIDDEN, "invalid\0value"] {
         let host = host();
         let mut source = bakery();
         source.calls[0].outcome.label = Some(serde_json::from_value(private()).unwrap());
@@ -109,45 +105,19 @@ fn t_tool_11_only_a_released_handle_reaches_the_bound_site() {
             json!({"target":"note","valueHandle":"{{capture.note}}"}),
         );
         fill["capture"] = json!([{"name":"note","output_of":0,"withheld":true}]);
-        let mut steps = vec![calls("list_flavors", json!({})), fill];
-        if released {
-            steps.push(observe());
-        }
-        steps.push(says("Done."));
+        let steps = vec![calls("list_flavors", json!({})), fill, says("Done.")];
         let world = World::with_endpoint(steps, source, 0);
         let mut profile = world.profile.clone();
         profile.providers.push(
             serde_json::from_value(entry(&host, &["browser_type", "browser_observe"])).unwrap(),
         );
         world.write_named(&[("main", &profile)]);
-        releases(
-            &world,
-            if released {
-                private()
-            } else {
-                json!(Label::default())
-            },
-        );
         let (events, _) = turn(&world, true);
         let seen = host.recorded();
         let states = outcomes(&events);
         assert_eq!(states[0]["state"], "withheld");
-        if released {
-            if value == HIDDEN {
-                assert_eq!(seen.len(), 1, "{states:?}");
-                assert_eq!(
-                    seen[0].body,
-                    json!({"site":SITE,"pin":null,"operation":{"op":"type","target":"note","text":HIDDEN}})
-                );
-            } else {
-                assert!(seen.is_empty());
-            }
-            assert_eq!(states[1], json!({"state":"withheld","class":"ceiling"}));
-            assert_eq!(states[2]["state"], "failed");
-        } else {
-            assert_eq!(states[1], json!({"state":"refused","class":"destination"}));
-            assert!(seen.is_empty());
-        }
+        assert_eq!(states[1], json!({"state":"refused","class":"label"}));
+        assert!(seen.is_empty());
         for i in 0..world.gateway.recorded().len() {
             assert!(!request(&world, i).to_string().contains(HIDDEN));
         }
@@ -167,7 +137,6 @@ fn t_agent_7_a_page_is_external_ingest_and_never_command_evidence() {
             ],
             json!({"providers":[entry(&host,&["browser_observe","browser_click"])]}),
         );
-        releases(&world, json!(Label::default()));
         let (events, export) = turn(&world, command);
         let states = outcomes(&events);
         assert_eq!(states[0]["state"], "ok");
@@ -228,7 +197,6 @@ fn t_tool_11_search_is_a_gateway_feature_and_navigation_is_site_bound() {
             json!({"model":{"native_tools":native},
             "providers":[entry(&host,&["browser_navigate","browser_reset","browser_observe"])]}),
         );
-        releases(&world, json!(Label::default()));
         let (events, _) = turn(&world, true);
         assert_eq!(outcomes(&events)[0]["state"], "refused");
         let first = request(&world, 0);
@@ -247,7 +215,7 @@ fn t_tool_11_search_is_a_gateway_feature_and_navigation_is_site_bound() {
 }
 
 #[test]
-fn t_agent_10_a_browser_task_delegates_to_a_private_reader_and_returns_only_its_typed_answer() {
+fn t_agent_10_a_browser_task_delegates_to_a_reader_and_returns_only_its_typed_answer() {
     let host = host();
     let delegate = |profile| calls("delegate", json!({"profile":profile,"goal":"Check stock."}));
     let answer = || calls("submit_result", json!({"result":{"available":true}}));
@@ -259,12 +227,9 @@ fn t_agent_10_a_browser_task_delegates_to_a_private_reader_and_returns_only_its_
             calls("browser_observe", json!({"kind":"dom"})),
             answer(),
             answer(),
-            calls("web_fetch", json!({"url":"https://bakery.test/"})),
             says("Done."),
         ],
-        json!({"child_profiles":["task"],"loop_tools":["delegate"],"ceiling":private(),
-            "providers":[{"name":"public","source":{"built_in":{"provider":"web"}},"required":true,
-            "destination":{"kind":"open-internet"},"default_label":Label::default(),"trust":"labeled-by-origin","tools":["web_fetch"]}]}),
+        json!({"child_profiles":["task"],"loop_tools":["delegate"],"ceiling":private()}),
     );
     let mut task = world.profile.clone();
     task.child_profiles = vec!["reader".into()];
@@ -282,13 +247,11 @@ fn t_agent_10_a_browser_task_delegates_to_a_private_reader_and_returns_only_its_
     reader.providers[0]
         .tools
         .retain(|t| t.as_str() == "browser_observe");
-    reader.providers[0].default_label = Some(serde_json::from_value(private()).unwrap());
     world.write_named(&[
         ("main", &world.profile),
         ("task", &task),
         ("reader", &reader),
     ]);
-    releases(&world, private());
     let (events, export) = turn(&world, true);
     let seen = host.recorded();
     assert_eq!(seen.len(), 2, "{events:?}");
@@ -322,10 +285,6 @@ fn t_agent_10_a_browser_task_delegates_to_a_private_reader_and_returns_only_its_
         );
     }
     assert!(!request(&world, 6).to_string().contains("Bakery"));
-    assert_eq!(
-        outcomes(&events)[1],
-        json!({"state":"refused","class":"destination"})
-    );
     let logs: Vec<_> = export
         .iter()
         .filter(|(path, _)| path.ends_with("events.jsonl"))
@@ -354,7 +313,6 @@ fn t_agent_10_a_role_cannot_expand_the_task_or_switch_hosts() {
             json!({"loop_tools":["delegate"],"child_profiles":["reader"],
             "providers":[entry(&host1,&["browser_observe"])]}),
         );
-        releases(&world, json!(Label::default()));
         let mut child = world.profile.clone();
         child.child_profiles.clear();
         child.providers = vec![serde_json::from_value(bad).unwrap()];
@@ -397,7 +355,6 @@ fn t_agent_10_a_reader_below_the_page_label_gets_no_observation() {
     child.providers = vec![serde_json::from_value(entry(&host, &["browser_observe"])).unwrap()];
     child.providers[0].default_label = Some(serde_json::from_value(private()).unwrap());
     world.write_named(&[("main", &world.profile), ("reader", &child)]);
-    releases(&world, private());
     turn(&world, false);
     assert!(host.recorded().is_empty());
     assert!(!request(&world, 1).to_string().contains("browser_observe"));
@@ -424,7 +381,6 @@ fn t_agent_7_screenshot_bytes_are_attachments_only_within_the_profile_limit() {
             json!({"providers":[entry(&host,&["browser_observe"])],
                 "attachments":{"media_types":["image/png"],"max_bytes":limit}}),
         );
-        releases(&world, json!(Label::default()));
         let (_, export) = turn(&world, false);
         let visible = limit >= PNG.len();
         let report: Value = serde_json::from_slice(&export["reports.jsonl"]).unwrap();
@@ -476,7 +432,6 @@ fn t_agent_10_returning_a_page_instruction_cannot_authorize_a_parent_action() {
         .tools
         .retain(|t| t.as_str() == "browser_observe");
     world.write_named(&[("main", &world.profile), ("reader", &reader)]);
-    releases(&world, json!(Label::default()));
     let (events, _) = turn(&world, false);
     assert!(request(&world, 3).to_string().contains(WORDS));
     assert_eq!(
@@ -489,7 +444,7 @@ fn t_agent_10_returning_a_page_instruction_cannot_authorize_a_parent_action() {
 }
 
 #[test]
-fn a_private_prompt_labels_the_page_reply_and_later_screenshot() {
+fn a_private_prompt_reaches_the_model_and_prevents_site_requests() {
     use harness_kit::browser::PNG;
     let host = BrowserHost::start(SITE, |request| {
         if request.body["operation"]["kind"] == "text" {
@@ -512,7 +467,6 @@ fn a_private_prompt_labels_the_page_reply_and_later_screenshot() {
         json!({"providers":[entry(&host,&["browser_observe"])],"ceiling":private(),
             "attachments":{"media_types":["image/png"],"max_bytes":256}}),
     );
-    releases(&world, private());
     let mut serving = world.serve();
     let client = &mut serving.client;
     let session = client.open(None).unwrap().session;
@@ -524,21 +478,12 @@ fn a_private_prompt_labels_the_page_reply_and_later_screenshot() {
         )
         .unwrap();
     let events = client.after_runs(&session, 1);
-    assert_eq!(outcomes(&events).len(), 2);
-    let export = client.export(&session, &world.export_directory("page"));
-    assert!(export.values().any(|data| data == PNG));
-    let mut checked = 0;
-    for line in String::from_utf8_lossy(&export["events.jsonl"]).lines() {
-        let e: Value = serde_json::from_str(line).unwrap();
-        if e["kind"] == "tool-call-outcome" {
-            for label in [&e["body"]["raw"]["label"], &e["labels"]["event"]] {
-                assert_eq!(label["confidentiality"], private()["confidentiality"]);
-                assert_eq!(label["integrity"].as_array().unwrap().len(), 1);
-            }
-            checked += 1;
-        }
-    }
-    assert_eq!(checked, 2);
+    assert_eq!(
+        outcomes(&events),
+        vec![json!({"state":"refused","class":"label"}); 2]
+    );
+    assert!(host.recorded().is_empty());
+    assert!(request(&world, 0).to_string().contains("Look up my order."));
 }
 
 #[test]
@@ -579,7 +524,6 @@ fn a_delegated_passage_keeps_the_read_and_the_starting_agents_mark() {
             parent.prompt_confidentiality = reader.prompt_confidentiality.clone();
         }
         world.write_named(&[("main", &parent), ("reader", &reader)]);
-        releases(&world, json!(Label::default()));
         let (_, export) = turn(&world, false);
         let events = export
             .iter()
@@ -681,7 +625,6 @@ fn a_write_marks_later_reads_through_navigation_but_a_fresh_page_starts_clean() 
             ],
             json!({"providers":[page],"limits":{"model_requests":12,"tool_calls":12}}),
         );
-        releases(&world, json!(Label::default()));
         let (_, export) = turn(&world, true);
         let p = passage_records(&export);
         assert_eq!(p.len(), 3);
@@ -721,7 +664,6 @@ fn a_passage_of_a_cut_view_comes_from_the_pages_text() {
         ],
         json!({"providers":[page]}),
     );
-    releases(&world, json!(Label::default()));
     let (events, export) = turn(&world, true);
     let view = &events
         .iter()
@@ -750,7 +692,6 @@ fn a_refused_message_preserves_the_runs_earlier_read_for_selection_and_replay() 
         ],
         json!({"providers":[page]}),
     );
-    releases(&world, json!(Label::default()));
     let mut serving = world.serve();
     let client = &mut serving.client;
     let session = client.open(None).unwrap().session;
@@ -796,7 +737,6 @@ fn a_confirmed_site_keeps_the_read_without_an_unparseable_address() {
         ],
         json!({"providers":[page]}),
     );
-    releases(&world, json!(Label::default()));
     let (_, export) = turn(&world, false);
     let passage = &passage_records(&export)[0];
     assert_eq!(passage["text"], WORDS);
@@ -830,7 +770,6 @@ fn the_latest_matching_read_supplies_the_text_and_only_citations_reach_the_resul
         ],
         json!({"providers":[page]}),
     );
-    releases(&world, json!(Label::default()));
     let (_, export) = turn(&world, false);
     let p = passage_records(&export);
     assert_eq!(p[1]["text"], "Rye loaf");
@@ -901,7 +840,6 @@ fn a_typed_result_cites_the_passage_a_child_selected_and_no_other() {
     reader.loop_tools.clear();
     reader.providers.push(serde_json::from_value(page).unwrap());
     world.write_named(&[("main", &parent), ("reader", &reader)]);
-    releases(&world, json!(Label::default()));
     turn(&world, false);
 
     let cited = harness_audit::cited_passages(&world.export_directory("browser"), None).unwrap();
@@ -936,9 +874,7 @@ fn selecting_a_private_observation_never_sends_it_to_the_site() {
         .providers
         .push(serde_json::from_value(page).unwrap());
     world.profile.ceiling = serde_json::from_value(private()).unwrap();
-    world.configure(&json!({"gateways":{"kit":{"service":private()}}}));
     world.write_profiles();
-    releases(&world, json!(Label::default()));
     let (_, export) = turn(&world, false);
     let p = &passage_records(&export)[0];
     assert_eq!(p["confidentiality"], private()["confidentiality"]);
@@ -989,15 +925,13 @@ fn weaver_job_reaches_a_named_session_through_the_external_tools_protocol() {
     };
     let runner = |binding: &Value, steps, tools: Value| {
         let address = format!("127.0.0.1:{}", binding["port"]);
-        let world = World::new(
+        World::new(
             steps,
             json!({"ceiling":private(),"providers":[{
-                "name":"weaver", "source":{"tool_endpoint":{"connect":{"loopback":address},"secret":{"value":binding["secret"]}}},
+                "name":"weaver", "source":{"tool_endpoint":{ "recipient":"deployment","connect":{"loopback":address},"secret":{"value":binding["secret"]}}},
                 "trust":"mediator","required":true,"tools":tools
             }]}),
-        );
-        world.configure(&json!({"destinations":{"tool_endpoint":private()}}));
-        world
+        )
     };
     let world = runner(
         &binding(),

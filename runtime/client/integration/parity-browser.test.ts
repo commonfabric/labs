@@ -7,7 +7,6 @@ import type { Page } from "playwright-core";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { roomRows } from "../scripts/bench-chat.ts";
 import { compile, install, tools } from "../bench/bench-install.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
@@ -16,6 +15,7 @@ import type { SeedRow } from "../scripts/fabrichat-browser.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
 import {
   bindFixture,
+  checkAuthor,
   chrome,
   root,
   run,
@@ -52,7 +52,7 @@ async function open(
       if (message.kind === "frame") {
         for (const outcome of message.outcomes) {
           if (outcome.kind !== "committed") {
-            errors.push(JSON.stringify(outcome));
+            errors.push(Deno.inspect(outcome));
           }
         }
       }
@@ -356,16 +356,16 @@ describe("parity-browser", { ignore: unitOnly }, () => {
         const article = page.locator("article");
         await article.getByText("Which seeds should we bring?", exact)
           .waitFor();
-        await article.getByText("Alice", exact).waitFor();
+        await checkAuthor(article, "Filed by", "Alice", alice, viewer);
       };
       for (const viewer of viewers) await read(viewer);
       await bob.input("Display name").fill("Bob");
       await bob.input("Comment").fill("I can bring basil.");
       await bob.click("Post Comment");
-      const reply = async ({ page }: Viewer) => {
-        const comments = page.locator("article ol li");
+      const reply = async (viewer: Viewer) => {
+        const comments = viewer.page.locator("article ol li");
         await comments.getByText("I can bring basil.", exact).waitFor();
-        expect(await comments.locator("strong").innerText()).toBe("Bob");
+        await checkAuthor(comments, "Comment posted by", "Bob", bob, viewer);
       };
       for (const viewer of viewers) await reply(viewer);
       await alice.reload();
@@ -409,10 +409,16 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       await alice.input("Title").fill("New beta");
       await alice.click("Update title");
       await inbound(bob, "#2 New beta").waitFor();
-      await article(alice).getByText("Title edited by Alice", exact).waitFor();
+      await article(alice).getByText(
+        "Title edited by You Nickname: Alice",
+        exact,
+      )
+        .waitFor();
       await alice.input("Body").fill("Blue sky");
       await alice.click("Update body");
-      await article(alice).getByText(/^Body edited by Alice at [0-9]+$/)
+      await article(alice).getByText(
+        /^Body edited by You Nickname: Alice at [0-9]+$/,
+      )
         .waitFor();
       await article(alice).getByText("Blue sky", exact).waitFor();
       await bob.commit(() => inbound(bob, "#2 New beta").click());
@@ -433,11 +439,20 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       expect(await alice.input("Comment").inputValue()).toBe("");
       await alice.click("Retract link");
       await link.waitFor({ state: "detached" });
-      await article(bob).getByText("Link retracted by Alice", exact).waitFor();
+      const retracted = (what: string) =>
+        checkAuthor(
+          article(bob).locator("small").filter({
+            hasText: `${what} retracted by`,
+          }).first(),
+          `${what} retracted by`,
+          "Alice",
+          alice,
+          bob,
+        );
+      await retracted("Link");
       await alice.click("Retract comment");
       await comment.waitFor({ state: "detached" });
-      await article(bob).getByText("Comment retracted by Alice", exact)
-        .waitFor();
+      await retracted("Comment");
       await alice.click("Unmention #1");
       await card(bob, /^#1 Alpha/);
       await article(bob).getByRole("heading", { name: "#1 Alpha" }).waitFor();
@@ -591,7 +606,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
     }
   });
 
-  it("delivers a FabriChat message in a new room and restores it on reload", async () => {
+  it("delivers a FabriChat message with a shared piece in an empty room", async () => {
     const dir = await Deno.makeTempDir();
     try {
       const bin = testBinDir();
@@ -613,16 +628,22 @@ describe("parity-browser", { ignore: unitOnly }, () => {
         bin,
         join(system, "profile/main.tsx"),
       );
+      const piece = await compile(
+        join(dir, "poll"),
+        bin,
+        join(system, "fabrichat/poll.fixture.tsx"),
+      );
       const space = await install(
         join(dir, "test"),
         join(bin, "commonfabric-row-server"),
         0,
         assets,
         app,
-        roomRows(false).filter((row) => row.relation === "cards"),
+        [],
         2,
         home,
         profile,
+        piece,
       );
       await space.seed((url) =>
         chrome(async (page) => {
@@ -643,8 +664,14 @@ describe("parity-browser", { ignore: unitOnly }, () => {
               .waitFor();
             await room(page);
           }
-          // LANG-54. The per-message Preview receives the optional card
-          // through a computed capture on both clients.
+          for (const { page } of [alice, bob]) {
+            await page.getByText("No pieces shared yet.", exact).waitFor();
+            await page.getByText("Share a piece", exact).click();
+          }
+          expect(await peer.getByText("Share · Best day?", exact).count())
+            .toBe(0);
+          await alice.click("Share · Best day?");
+          await peer.locator("nav").getByText("Best day?", exact).waitFor();
           await alice.page.getByText("＋ Attach a piece", exact).click();
           await alice.page.getByRole("button", {
             name: "Best day?",
@@ -671,13 +698,15 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await alice.click("Send");
           expect(await alice.page.getByRole("dialog").count()).toBe(0);
           const message = async (page: Page, author: string) => {
-            const article = page.locator("article");
+            const article = page.locator("cf-vscroll article");
             await article.getByText(text, exact).waitFor();
             expect(await article.locator("strong").innerText()).toBe(author);
-            const preview = page.getByText("Saturday or Sunday", exact);
+            const preview = page.getByRole("button", {
+              name: "Toggle pin · Best day?",
+            });
             await preview.waitFor();
-            expect(await preview.locator("..").locator("strong").innerText())
-              .toBe("Best day?");
+            await page.locator("cf-vscroll").getByText("Best day?", exact)
+              .waitFor();
           };
           await message(bob.page, "Member 1");
           await message(alice.page, "You");
@@ -685,19 +714,27 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await bob.reload();
           await room(bob.page);
           await message(bob.page, "Member 1");
+          await bob.click("Toggle pin · Best day?");
+          // Read the saved title from the provider again in both sessions.
+          await Promise.all([alice.reload(), bob.reload()]);
+          for (const { page } of [alice, bob]) {
+            await page.locator("nav").getByText("Poll · Pinned", exact)
+              .waitFor();
+          }
           const next = "Also bring a watering can.";
           await alice.commit(() => draft.fill(next));
           await alice.commit(() => draft.press("Control+Enter"));
-          await bob.page.locator("article").getByText(next, exact).waitFor();
+          await bob.page.locator("cf-vscroll article").getByText(next, exact)
+            .waitFor();
           expect(await alice.page.getByRole("dialog").count()).toBe(0);
-          expect(await bob.page.locator("article").count()).toBe(2);
+          expect(await bob.page.locator("cf-vscroll article").count()).toBe(2);
           const last = (name: string) =>
             alice.page.getByRole("button", { name, exact: true }).last();
           await alice.commit(() => last("Edit").click());
           const revision = "Also bring a hose.";
           await alice.commit(() => draft.fill(revision));
           await alice.click("Save");
-          const edited = bob.page.locator("article").last();
+          const edited = bob.page.locator("cf-vscroll article").last();
           await edited.getByText(revision, exact).waitFor();
           expect(await edited.locator("small").innerText()).toContain(
             "(edited)",
@@ -717,7 +754,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await drawer.waitFor({ state: "detached" });
           await alice.commit(() => last("Delete").click());
           await alice.click("Delete message and keep author name");
-          const removed = bob.page.locator("article").last();
+          const removed = bob.page.locator("cf-vscroll article").last();
           await removed.getByText("Message deleted", exact).waitFor();
           expect(await removed.locator("strong").innerText()).toBe("Member 1");
           await alice.commit(() => last("Obliterate").click());
@@ -730,7 +767,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           });
           expect(await removed.locator("strong").innerText()).toBe("");
           // The remaining live message has a card. Its deletion replaces the
-          // region around the mounted preview on both clients.
+          // region around the preview on both clients.
           await bob.click("Quote");
           const composer = bob.page.locator("footer");
           await composer.getByText("Replying to " + text).waitFor();
@@ -738,16 +775,21 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await alice.click("Delete message and keep author name");
           await composer.getByText("Replying to Message deleted").waitFor();
           for (const { page } of [alice, bob]) {
-            await page.locator("article").first()
+            await page.locator("cf-vscroll article").first()
               .getByText("Message deleted", exact).waitFor();
-            await page.getByText("Saturday or Sunday", exact).waitFor({
+            await page.getByText("Toggle pin · Poll · Pinned", exact).waitFor({
               state: "detached",
             });
           }
+          await alice.click("Remove · Poll · Pinned");
+          await peer.getByText("No pieces shared yet.", exact).waitFor();
           const question = "Who has the ladder?";
           await alice.commit(() => draft.fill(question));
           await alice.click("Send");
-          await bob.page.locator("article").last().getByText(question, exact)
+          await bob.page.locator("cf-vscroll article").last().getByText(
+            question,
+            exact,
+          )
             .waitFor();
           await bob.commit(() =>
             bob.page.getByRole("button", { name: "Quote", exact: true }).last()
@@ -757,16 +799,41 @@ describe("parity-browser", { ignore: unitOnly }, () => {
             bob.page.locator("footer cf-textarea textarea").fill("I do.")
           );
           await bob.click("Send");
-          const answer = alice.page.locator("article").last();
+          const answer = alice.page.locator("cf-vscroll article").last();
           await answer.getByText("I do.", exact).waitFor();
           expect(await answer.locator("strong").innerText()).toBe("Member 2");
           expect(await answer.locator("blockquote").innerText()).toBe(question);
           await alice.commit(() => last("Delete").click());
           await alice.click("Delete message and keep author name");
           for (const viewer of [alice.page, bob.page]) {
-            await viewer.locator("article").last().locator("blockquote")
+            await viewer.locator("cf-vscroll article").last().locator(
+              "blockquote",
+            )
               .getByText("Message deleted", exact).waitFor();
           }
+          const note = alice.input("New shared note");
+          await alice.page.getByText("Share a piece", exact).click();
+          await note.fill("Garden notes");
+          await alice.commit(() => note.press("Enter"));
+          await peer.locator("nav").getByText("Garden notes", exact).waitFor();
+          await alice.page.getByText("＋ Attach a piece", exact).click();
+          await alice.click("Garden notes");
+          await alice.click("Send");
+          await bob.click("Toggle pin · Garden notes");
+          await alice.page.locator("nav").getByText("Note · Pinned", exact)
+            .waitFor();
+          await peer.locator("cf-vscroll").getByText("Pin changes · 1", exact)
+            .waitFor();
+          await bob.reload();
+          await peer.locator("cf-vscroll").getByText("Pin changes · 1", exact)
+            .waitFor();
+          await alice.click("Toggle pin · Garden notes");
+          await peer.locator("cf-vscroll").getByText("Pin changes · 2", exact)
+            .waitFor();
+          await alice.click("Remove · Garden notes");
+          await peer.locator("cf-vscroll").getByText("Piece removed", exact)
+            .waitFor();
+          await peer.getByText("No pieces shared yet.", exact).waitFor();
           await Promise.all([page.close(), peer.close()]);
           expect(errors).toEqual([]);
         })

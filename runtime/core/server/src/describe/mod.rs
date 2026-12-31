@@ -10,10 +10,10 @@ use commonfabric_core_abi::describe::{
 use commonfabric_core_exec::roles::Role;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::events::PrincipalId;
-use commonfabric_core_verify::upgrade::Arguments;
+use commonfabric_core_verify::{Operand, upgrade::Arguments};
 pub(crate) use delivery::Delivery;
 pub use space::{ROW, ReferencedRow};
-pub(crate) use space::{clearance, clearance_at, visible, visible_in};
+pub(crate) use space::{clearance, clearance_at, visible_in};
 
 fn name(text: &Text) -> Option<String> {
     String::from_utf16(&text.to_utf16()).ok()
@@ -502,16 +502,8 @@ pub(crate) fn describe_plan(
         if handler.exported_verb != Some(id) {
             continue;
         }
-        let required = verb_role(plan, v.handler);
-        let mut requirements = vec![
-            match required {
-                Role::Sender => "sender",
-                Role::Owner => "owner",
-                Role::Writer => "writer",
-                Role::Reader => "reader",
-            }
-            .into(),
-        ];
+        let required = verb_role(plan, v.handler).unwrap_or(Role::Reader);
+        let mut requirements = vec![required.name().into()];
         if let Some(policy) = v.caller_requirements {
             requirements.push(format!("policy({})", policy.0));
         }
@@ -522,7 +514,6 @@ pub(crate) fn describe_plan(
                 }
             }
         }
-        // SHARE-14 defaults every verb without an explicit role to writer.
         let callable = if access < required {
             Callable::DoesNotMeet
         } else if requirements.len() > 1 {
@@ -627,18 +618,21 @@ pub(crate) fn describe_plan(
                 )
             })
             .collect();
-        let expr = commonfabric_core_verify::row_lookup(plan, query)?;
+        let expr = commonfabric_core_verify::declared_lookup(plan, query)?;
         let mut expression = export.name.clone();
-        if let Some(eq) = expr.equality {
-            let source = match eq.argument {
+        if let Some(test) = expr.filter.tests.first() {
+            let Operand::Argument { argument, member } = &test.value else {
+                return None;
+            };
+            let source = match argument {
                 QueryArgument::Constant { id } => format!("constant({})", id.0),
                 QueryArgument::Parameter { id } => format!("parameter({})", id.0),
                 _ => return None,
             };
-            let member = eq.member.map_or_else(String::new, |n| format!(".{n}"));
+            let member = member.map_or_else(String::new, |n| format!(".{n}"));
             expression.push_str(&format!(
                 " filter(field({}) === {source}{member})",
-                eq.field.0
+                test.field.0
             ));
         }
         if let Some((field, direction)) = expr.sort {
@@ -673,16 +667,7 @@ pub(crate) fn describe_plan(
     })
 }
 
-/// The checked interface declares the minimum role for each handler.
-pub(crate) fn verb_role(plan: &ExecutablePlan, handler: HandlerId) -> Role {
-    if plan.interface.owner_handlers.contains(&handler) {
-        Role::Owner
-    } else if plan.interface.sender_handlers.contains(&handler) {
-        Role::Sender
-    } else {
-        Role::Writer
-    }
-}
+pub(crate) use commonfabric_core_exec::space_instance::declared_role as verb_role;
 
 /// CALL-8. Returns the arguments of an event for the verb `id` of `previous`
 /// under the numbers of `current`, if `current` takes them.

@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, Recipient, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
@@ -321,26 +321,47 @@ impl Row {
     /// Estimates decoded field storage and the identity and order entries
     /// of a cached row. Shared payloads are charged to each occurrence.
     fn estimated_bytes(&self) -> usize {
-        fn bytes(value: &Datum) -> usize {
-            let extra = match &*value.value {
-                super::Value::Text(t)
-                | super::Value::Principal(t)
-                | super::Value::Trusted(_, t) => t.index_key().len(),
-                super::Value::Bytes(b) | super::Value::Opaque(b) => b.0.len(),
-                super::Value::Blob(b) => 104 + b.media_type.len(),
-                super::Value::Vector { components, .. } => components.len() * 4,
-                _ => 0,
-            };
-            std::mem::size_of::<Datum>()
-                + std::mem::size_of::<super::Value>()
-                + extra
-                + value.children().map(bytes).sum::<usize>()
-        }
-        256 + self.fields.values().map(bytes).sum::<usize>()
+        256 + self.fields.values().map(datum_bytes).sum::<usize>()
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn datum_bytes(value: &Datum) -> usize {
+    let extra = match &*value.value {
+        super::Value::Text(t) | super::Value::Principal(t) | super::Value::Trusted(_, t) => {
+            t.index_key().len()
+        }
+        super::Value::Bytes(b) | super::Value::Opaque(b) => b.0.len(),
+        super::Value::Blob(b) => 104 + b.media_type.len(),
+        super::Value::Vector { components, .. } => components.len() * 4,
+        _ => 0,
+    };
+    std::mem::size_of::<Datum>()
+        + std::mem::size_of::<super::Value>()
+        + extra
+        + value.children().map(datum_bytes).sum::<usize>()
+}
+
 impl World {
+    /// Finds a row that a reference names. It can be one that another instance
+    /// gave this reader.
+    pub(crate) fn referenced(&self, session: &crate::cfc::Session, key: &RowKey) -> Option<&Row> {
+        self.lookup_reference(session, key).ok().flatten()
+    }
+
+    /// Only the reader of a pending reference may learn that it is syncing.
+    /// A refused reference looks like an absent row.
+    pub(crate) fn lookup_reference(
+        &self,
+        session: &crate::cfc::Session,
+        key: &RowKey,
+    ) -> Result<Option<&Row>, &TimedLabel> {
+        let Some(read) = self.references.get(key) else {
+            return Ok(self.rows.get(key));
+        };
+        read.lookup(session)
+    }
+
     /// Returns whether a display may show the existence and all contents of each row.
     pub fn visible(&self, display: &Clearance, labels: &mut LabelDictionary) -> bool {
         self.rows.values().all(|row| {
@@ -351,15 +372,26 @@ impl World {
                     .all(|field| crate::cfc::readable(field, display, labels) == Ok(true))
         })
     }
+
+    /// Whether the reader does not get some member of another instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lacks_member(&self) -> bool {
+        let mut members = self.member_unavailable.values();
+        let mut queries = self.member_queries.values().flat_map(PlanTable::values);
+        members.any(|status| !matches!(*status.value, crate::Value::Bool(false)))
+            || queries.any(Result::is_err)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl World {
-    /// Estimated size of the decoded rows, text history and indexes after evaluation.
+    /// Estimated size of the decoded rows, text history, indexes after evaluation,
+    /// and values of other instances.
     pub fn projection_bytes(&mut self) -> usize {
         use super::collaborative::{Address, TextState};
 
         self.rows.decoded_bytes()
+            + self.member_values.values().map(datum_bytes).sum::<usize>()
             + self.text.len() * size_of::<(Address, TextState)>()
             + self.text.values().map(TextState::heap_bytes).sum::<usize>()
             + self.positions.len() * size_of::<(Address, Address)>()
@@ -374,7 +406,9 @@ impl World {
 pub struct EmbeddingBinding {
     pub model: [u8; 32],
     pub dimension: usize,
-    pub ceiling: TimedLabel,
+    pub recipient: Recipient,
+
+    /// What an answer of the service carries as evidence.
     pub response: TimedLabel,
 }
 
@@ -418,6 +452,9 @@ impl ListingOmission {
 /// A read-only projection scoped to one reader and one invocation snapshot.
 #[derive(Clone)]
 pub struct ReferenceRead {
+    /// The handle that supplied a projected row. Its membership snapshot
+    /// can arrive after the fields of the row.
+    pub(crate) provider: Option<Id>,
     pub(crate) members: Option<super::MemberSnapshot>,
     pub(crate) role: Option<commonfabric_core_store::schema::Role>,
     reader: Text,
@@ -429,6 +466,7 @@ impl ReferenceRead {
         Self {
             reader,
             outcome,
+            provider: None,
             role: None,
             members: None,
         }
@@ -446,13 +484,20 @@ impl ReferenceRead {
 
     /// A result cannot be reused by a different reader.
     pub fn get(&self, session: &crate::cfc::Session) -> Result<&Row, UnavailableReason> {
+        self.lookup(session)
+            .map_err(|_| UnavailableReason::Syncing)?
+            .ok_or(UnavailableReason::Refused)
+    }
+
+    fn lookup(&self, session: &crate::cfc::Session) -> Result<Option<&Row>, &TimedLabel> {
         if !session.is_reader(&self.reader) {
-            return Err(UnavailableReason::Refused);
+            return Ok(None);
         }
-        self.outcome.as_ref().map_err(|fault| match fault.reason {
-            crate::availability::Reason::Syncing => UnavailableReason::Syncing,
-            _ => UnavailableReason::Refused,
-        })
+        match &self.outcome {
+            Ok(row) => Ok(Some(row)),
+            Err(fault) if fault.reason == crate::availability::Reason::Syncing => Err(&fault.label),
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -472,6 +517,9 @@ pub enum ArraySource {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// On a page, the stored lists delivered in full for handler predictions.
+    /// The server reads its own snapshot.
+    pub prediction_lists: Option<Rc<PlanKeys<RelationId>>>,
     pub issue_instance: Option<Id>,
     /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
     pub issues: Option<crate::issues::Candidates>,
@@ -482,8 +530,16 @@ pub struct World {
     pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
     /// Foreign instance projections authenticated for a single reader.
     pub instance_members: PlanTable<Id, (Text, super::MemberSnapshot)>,
-    /// Authenticated viewer, effective role and source space audience for each handle.
-    pub instance_roles: PlanTable<Id, (Text, commonfabric_core_store::schema::Role, TimedLabel)>,
+    /// Authenticated viewer, their own role if they have one, and source space audience
+    /// for each handle. A viewer can read for a person without a role (IDENT-24).
+    pub instance_roles: PlanTable<
+        Id,
+        (
+            Text,
+            Option<commonfabric_core_store::schema::Role>,
+            TimedLabel,
+        ),
+    >,
     pub references: RowTable<ReferenceRead>,
     /// Exact deferred leaves in a strict, query-local member projection.
     /// Projecting such a leaf refuses the read. Nothing is stored at this address.
@@ -492,6 +548,11 @@ pub struct World {
     /// Imported configured values admitted by the host for this exact invocation.
     #[cfg(not(target_arch = "wasm32"))]
     pub configured: PlanTable<(InterfaceId, SubPlanUseId), Datum>,
+    /// The source and the plan of each pattern reference that this world has from
+    /// the store or from another instance. A comparison needs them, since a world
+    /// knows a pattern of its own by another number than a stored reference to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub patterns: PlanTable<SubPlanUseId, (LineageId, PlanHash)>,
     /// Audited provider omissions. Missing evidence leaves the read strict.
     pub listing_omissions: PlanTable<(QueryId, RowKey), ListingOmission>,
     /// Field partitions materialized by the host for this authenticated snapshot.
@@ -503,15 +564,13 @@ pub struct World {
     /// Labeled absence or refusal decisions, independent of the withheld
     /// payload. A member is readable at `false` and refused at `true`. The
     /// reason `Syncing` marks one whose source is still loading or cannot be
-    /// reached.
+    /// reached, and `Error` one that the source failed to supply.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// Reader-scoped targets for parameterized queries. The client receives
-    /// the projected result, never a provider's private execution frame.
+    /// the projected result, never a provider's private execution frame. A query
+    /// that the provider does not have gives the reason instead.
     #[cfg(not(target_arch = "wasm32"))]
-    pub member_queries: PlanTable<
-        (Id, InterfaceId),
-        PlanTable<crate::eval::member::Member, Rc<crate::eval::member::QuerySource>>,
-    >,
+    pub member_queries: PlanTable<(Id, InterfaceId), crate::eval::member::QuerySources>,
     /// Bind a list input to the same projected value as a direct field read.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_arrays: PlanTable<InputId, ArraySource>,
@@ -535,6 +594,9 @@ pub struct World {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
+    /// The inputs of a part that read as their declared default, because its
+    /// page leaves them out. The elements of a list get their identity from the ID.
+    pub left_out: PlanTable<InputId, Id>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub embeddings: PlanTable<String, EmbeddingBinding>,
     /// Only the authenticated session for this partition can see non-space rows.
@@ -566,6 +628,13 @@ pub struct World {
     pub context: PlanTable<ContextValue, Datum>,
     pub reasons: PlanTable<ParameterId, Datum>,
     pub destinations: PlanTable<Destination, WritePolicy>,
+    /// The lists that another instance lends. `destinations` holds what the plan of
+    /// this instance says about them, which decides nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub lent: PlanTable<RelationId, super::Lent>,
+
+    /// Who learns what the service of an effect receives.
+    pub services: PlanTable<EffectId, Recipient>,
     pub integrity: Versioned<PlanTable<PolicyId, Clearance>>,
 }
 
@@ -610,6 +679,7 @@ pub enum Destination {
     Membership(RelationId),
     Handler(HandlerId),
     Effect(EffectId),
+    Space,
     Member(InterfaceId, VerbId),
     Verb(commonfabric_core_ir::identity::Id),
     Collection(commonfabric_core_ir::identity::Id),
@@ -625,6 +695,7 @@ pub enum Change {
     MoveAfter(RowKey, RowKey),
     Send(HandlerId, Datum),
     Enqueue(EffectId, Datum),
+    Space(SpaceAction, Option<Datum>),
     SendMember(Datum, InterfaceId, VerbId, Datum),
     SendVerb(Datum, Datum),
     Collection(CollectionEdit),
@@ -633,25 +704,31 @@ pub enum Change {
 
 impl Change {
     /// Replays in event order, retaining removed anchors until all moves have resolved.
+    /// A tab can have removed a row since a handler moved it, and then the
+    /// others stay where they are.
     pub(super) fn reorder(&self, keys: &mut Vec<RowKey>) {
         match self {
             Self::Create(key, _) => keys.push(key.clone()),
             Self::MoveAfter(key, anchor) => {
-                let index = keys.iter().position(|k| k == key).expect("live row");
+                let place = |keys: &[RowKey], row| keys.iter().position(|k| k == row);
+                let Some(index) = place(keys, key) else {
+                    return;
+                };
                 let row = keys.remove(index);
-                let at = keys.iter().position(|k| k == anchor).expect("live anchor");
-                keys.insert(at + 1, row);
+                let at = place(keys, anchor).map_or(index, |at| at + 1);
+                keys.insert(at, row);
             }
             _ => {}
         }
     }
 
     /// Returns the boundary values whose publication depends on admission.
-    pub(super) fn payloads(&mut self) -> impl Iterator<Item = &mut Datum> {
+    pub(crate) fn payloads(&mut self) -> impl Iterator<Item = &mut Datum> {
         let values = match self {
             Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => {
                 [Some(value), None, None, None]
             }
+            Self::Space(_, subject) => [subject.as_mut(), None, None, None],
             Self::SendMember(target, _, _, value)
             | Self::SendVerb(target, value)
             | Self::CreateInstance {
@@ -875,16 +952,24 @@ impl World {
 
     /// Retains row identity order within each occurrence position.
     pub(super) fn sort_keys(&self, keys: &mut [RowKey]) {
+        if self.row_order.is_empty() {
+            return;
+        }
         let position = |key: &RowKey| {
             self.row_order
                 .get(key)
                 .map_or((true, 0), |(position, _)| (false, *position))
         };
+        // Resolve each position once on the server. The browser shares a
+        // single stable sort across the different element types.
+        #[cfg(not(target_arch = "wasm32"))]
+        keys.sort_by_cached_key(position);
+        #[cfg(target_arch = "wasm32")]
         stable_sort_by(keys, |a, b| position(a).cmp(&position(b)));
     }
 
     /// Resolves occurrence order with row identity as the final tie breaker.
-    pub(super) fn ordered_keys(&self, relation: RelationId) -> Vec<RowKey> {
+    pub(crate) fn ordered_keys(&self, relation: RelationId) -> Vec<RowKey> {
         let mut keys = Vec::new();
         for (key, _) in self.rows.range(RowKey::start(relation)..) {
             if key.relation != relation {

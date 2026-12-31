@@ -1,11 +1,12 @@
 //! Read-your-writes rows and kernel-checked staging.
 
 use commonfabric_core_ir::{
-    identity::{Cause, Id, mint},
+    identity::{Cause, Id, mint_in_event},
     plan::*,
 };
 use commonfabric_core_kernel::{
-    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel, integrity_satisfies_floor,
+    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel,
+    integrity_satisfies_floor, links,
 };
 
 use super::{Datum, Frame, Machine, RunFault, Staged, Step, Value};
@@ -367,6 +368,16 @@ impl Machine<'_, '_, '_> {
             .floor
             .map(|id| self.plan.policies.get(&id).ok_or(RunFault::InvalidPlan))
             .transpose()?;
+        let mut written = value;
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
+            written = inner;
+        }
+        let actor = self.environment.world.context.get(&ContextValue::Principal);
+        let other = |atom: &IntegrityAtom| {
+            atom.author().is_some_and(|name| {
+            !matches!(actor.map(|a| &*a.value), Some(Value::Principal(p)) if *p == Text::from(name))
+        })
+        };
         let mut evidence = Vec::new();
         // SPEC-PENDING https://github.com/commonfabric/specs/pull/50
         for (atom, kind) in policy
@@ -428,7 +439,8 @@ impl Machine<'_, '_, '_> {
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
-                match &*value.value {
+                match &*written.value {
+                    Value::Undefined if column.ty.optional => continue,
                     Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
                     Value::Reference(Reference::Row(row))
                         if self.represented_rows.get(row) == Some(&subject) => {}
@@ -439,35 +451,30 @@ impl Machine<'_, '_, '_> {
                 (self.environment.origin != EventOrigin::Engine)
                     .then_some(IntegrityAtom::RepresentsPrincipal { subject })
             };
-            if !creating
-                && column
-                    .write_ceiling
-                    .map(|id| self.plan.policies.get(&id).ok_or(RunFault::InvalidPlan))
-                    .transpose()?
-                    .and_then(|p| p.authorized_writers.as_ref())
-                    .is_none()
+            if !self
+                .labels
+                .resolve(&written.label)?
+                .integrity()
+                .iter()
+                .any(other)
             {
-                return Err(RunFault::PolicyUnavailable.into());
+                evidence.extend(claim);
             }
-            evidence.extend(claim);
         }
-        // LABEL-108, LABEL-129. A firing passes on who wrote a value and who gave
-        // it by a press, also in an optional field or one of several types,
-        // which wraps the value.
-        if self.environment.origin == EventOrigin::Engine {
-            let mut written = value;
-            while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
-                written = inner;
-            }
-            evidence.extend(
-                self.labels
-                    .resolve(&written.label)?
-                    .integrity()
-                    .iter()
-                    .filter(|atom| atom.is_of_one_value())
-                    .cloned(),
-            );
-        }
+        let firing = self.environment.origin == EventOrigin::Engine;
+        let text = matches!(*written.value, Value::Text(_));
+        evidence.extend(
+            self.labels
+                .resolve(&written.label)?
+                .integrity()
+                .iter()
+                .filter(|atom| {
+                    firing && atom.is_of_one_value()
+                        || other(atom)
+                        || text && links::is_direct_event(atom)
+                })
+                .cloned(),
+        );
         if evidence.is_empty() {
             return Ok(label);
         }
@@ -636,12 +643,24 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks writer fit and returns whether the destination declares a floor.
+    /// A declared `default` in a new row needs no writer (§8.15.4).
     fn admit(
         &mut self,
         destination: &Destination,
         label: &TimedLabel,
+        default: bool,
         site: &InstructionSite,
     ) -> Step<bool> {
+        if let Destination::Effect(effect) = destination {
+            let environment = self.environment;
+            let recipient = environment.world.services.get(effect);
+            let recipient = *recipient.ok_or(RunFault::PolicyUnavailable)?;
+            let asking = environment.clearance;
+            return match self.labels.may_send(asking, label, recipient)? {
+                Access::Allowed => Ok(false),
+                Access::Refused(_) => Err(RunFault::WriteRefused(site.clone()).into()),
+            };
+        }
         let policy = self
             .environment
             .world
@@ -675,7 +694,7 @@ impl Machine<'_, '_, '_> {
                 return Err(RunFault::PolicyUnavailable.into());
             }
         }
-        let allowed = self.writer_allowed(destination)?
+        let allowed = (default || self.writer_allowed(destination)?)
             && (match existence_ceiling {
                 Some(ceiling) => self.labels.can_write_ids(label, ceiling)?,
                 None => true,
@@ -706,10 +725,23 @@ impl Machine<'_, '_, '_> {
         }
         let attempted = self.operation_label()?;
         // Prior field labels bound the observation of atomic admission.
+        let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
                 && let Some(previous) = previous_field_label(world, key, *field)
             {
+                if self.plan.replaces_unseen(key.relation, *field) {
+                    replaced.push((&world.rows[key].existence, previous));
+                } else {
+                    self.operand(previous)?;
+                }
+            }
+        }
+        // Whoever stored a replaced value finds it gone. That may tell them
+        // only what everybody who knows the row may know.
+        let decided = self.operation_label()?;
+        for (existence, previous) in replaced {
+            if !self.labels.can_write_ids(&decided, existence)? {
                 self.operand(previous)?;
             }
         }
@@ -725,7 +757,8 @@ impl Machine<'_, '_, '_> {
             if let Change::Set(key, field, value) = &mut entry.change {
                 let label = self.joined(overwrite.as_ref(), &value.label)?;
                 let label = self.attest(key, *field, value, label, false)?;
-                let has_integrity_floor = self.admit(&entry.destination, &label, &entry.site)?;
+                let has_integrity_floor =
+                    self.admit(&entry.destination, &label, false, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
                 let declared = world
@@ -741,21 +774,28 @@ impl Machine<'_, '_, '_> {
                 if !has_integrity_floor && !self.preserves_field_integrity(key, *field, &label)? {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
-                value.label = label;
+                let row = world.rows.get(key).map(|row| &row.existence);
+                value.label = self.keep_readers(key.relation, Some(*field), row, label)?;
             } else {
-                self.admit(&entry.destination, &entry.label, &entry.site)?;
+                self.admit(&entry.destination, &entry.label, false, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
-                row.existence = self.joined(admission.as_ref(), &row.existence)?;
+                let existence = self.joined(admission.as_ref(), &row.existence)?;
+                row.existence = self.keep_readers(key.relation, None, None, existence)?;
                 for (field, value) in &mut row.fields {
                     let label = self.joined(admission.as_ref(), &value.label)?;
                     value.label = self.attest(key, *field, value, label, true)?;
                     self.charge(1)?;
+                    let default = self.defaults.contains(&(key.clone(), *field));
                     self.admit(
                         &Destination::Field(key.relation, *field),
                         &value.label,
+                        default,
                         &entry.site,
                     )?;
+                    let label = value.label.clone();
+                    let place = (!default).then_some(*field);
+                    value.label = self.keep_readers(key.relation, place, None, label)?;
                 }
             }
         }
@@ -794,6 +834,41 @@ impl Machine<'_, '_, '_> {
         Ok(self.labels.intern(label)?)
     }
 
+    /// Adds the readers that the place declares through the acting person
+    /// (LABEL-130). Admission comes first, so they do not limit the event's
+    /// other writes.
+    fn keep_readers(
+        &mut self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        row: Option<&TimedLabel>,
+        mut label: TimedLabel,
+    ) -> Step<TimedLabel> {
+        let world = self.environment.world;
+        let plan = self.plan;
+        let mut bind_collection = true;
+        if let Some(row) = row
+            && let Some(collection) = plan.stored_readers(relation, None).next()
+        {
+            let readers = world
+                .policies
+                .get(&collection)
+                .ok_or(RunFault::PolicyUnavailable)?;
+            // A row keeps its own restrictions even when its label alone
+            // does not cover the collection's declared readers.
+            label = self.labels.declare(&label, row)?;
+            bind_collection = !self.labels.can_write_ids(readers, row)?;
+        }
+        for policy in plan.readers_for_write(relation, field, bind_collection) {
+            let readers = world
+                .policies
+                .get(&policy)
+                .ok_or(RunFault::PolicyUnavailable)?;
+            label = self.labels.declare(&label, readers)?;
+        }
+        Ok(label)
+    }
+
     /// Checks the evidence that readers of the pre-commit snapshot can require.
     fn preserves_field_integrity(
         &self,
@@ -806,10 +881,11 @@ impl Machine<'_, '_, '_> {
         };
         let previous = self.labels.resolve(previous)?.integrity();
         let replacement = self.labels.resolve(replacement)?.integrity();
-        // Authorship, a press and transformations belong to the previous value.
-        // A declared floor can require evidence for its replacement.
+        // What names a writer or a press, and transformations, belong to the
+        // previous value. A declared floor can require evidence for its replacement.
         Ok(previous.iter().all(|atom| {
             atom.is_of_one_value()
+                || links::is_direct_event(atom)
                 || matches!(atom, IntegrityAtom::TransformedBy(_))
                 || replacement.binary_search(atom).is_ok()
         }))
@@ -908,7 +984,12 @@ impl Machine<'_, '_, '_> {
                     Datum::new(Value::Principal(self.principal()?), self.operation_label()?)
                 }
                 (Some(value), _) => value.clone(),
-                (None, Some(constant)) => self.constant(constant)?,
+                (None, Some(constant)) => {
+                    if definition.write_ceiling.is_some() || definition.floor.is_some() {
+                        self.defaults.insert((key.clone(), *field));
+                    }
+                    self.constant(constant)?
+                }
                 // An omitted optional field has no writer until its first assignment.
                 (None, None) if definition.ty.optional => continue,
                 (None, None) => Datum::new(Value::Undefined, existence.clone()),
@@ -949,10 +1030,21 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    /// The public time of the event in whole seconds (SERVER-16).
+    fn event_time(&self) -> Step<i64> {
+        let context = &self.environment.world.context;
+        match context.get(&ContextValue::Time).map(|time| &*time.value) {
+            Some(Value::Time(seconds)) => Ok(*seconds),
+            _ => Err(RunFault::PolicyUnavailable.into()),
+        }
+    }
+
     pub(super) fn created_id(&mut self, site: SiteId) -> Step<Id> {
+        let time = self.event_time()?;
         let ordinal = self.ordinals.entry(site).or_default();
-        let id = mint(
+        let id = mint_in_event(
             self.environment.identity,
+            time,
             &Cause::Created {
                 ingress: self.environment.ingress,
                 site,
@@ -966,8 +1058,10 @@ impl Machine<'_, '_, '_> {
     pub(super) fn occurrence(&mut self, collection: Id) -> Step<Datum> {
         let ordinal = self.occurrence_ordinal;
         self.occurrence_ordinal = ordinal.checked_add(1).ok_or(RunFault::ResourceLimit)?;
-        let id = mint(
+        let time = self.event_time()?;
+        let id = mint_in_event(
             self.environment.identity,
+            time,
             &Cause::Occurrence {
                 collection,
                 ingress: self.environment.ingress,

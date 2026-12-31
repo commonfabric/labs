@@ -264,7 +264,7 @@ const typeErrors = new Set([
 const rejections = new Map([
   ["test/authoring-controls.tsx", {
     rule: "Type error",
-    message: "String is not assignable to Optional",
+    message: "String is not assignable to Enum",
     line: 59,
     column: 16,
   }],
@@ -275,10 +275,10 @@ const rejections = new Map([
     column: 15,
   }],
   ["mixed-board", {
-    rule: "Type error",
-    message: "the event sends no detail",
-    line: 260,
-    column: 23,
+    rule: "Unresolved type",
+    message: "object is outside LANG-100, write a record type or JSX.Element",
+    line: 399,
+    column: 32,
   }],
   ["syntax-48", {
     rule: "LANG-35",
@@ -407,8 +407,20 @@ const record = new URL(
 const report = ["case\tfile\tline\tcolumn\tUnresolved type", ...unresolved, ""]
   .join("\n");
 if (Deno.args.includes("--record")) Deno.writeTextFileSync(record, report);
-else if (report !== Deno.readTextFileSync(record)) {
-  throw new Error("Review the changed Unresolved type list with --record");
+else {
+  const recorded = Deno.readTextFileSync(record);
+  if (report !== recorded) {
+    const [then, now] = [recorded, report].map((text) =>
+      new Set(text.split("\n"))
+    );
+    throw new Error(
+      [
+        "Review the changed Unresolved type list with --record",
+        ...[...then.difference(now)].map((line) => `- ${line}`),
+        ...[...now.difference(then)].map((line) => `+ ${line}`),
+      ].join("\n"),
+    );
+  }
 }
 console.log({
   unresolved: unresolved.length,
