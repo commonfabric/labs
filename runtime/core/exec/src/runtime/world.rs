@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, Recipient, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
@@ -343,6 +343,25 @@ fn datum_bytes(value: &Datum) -> usize {
 }
 
 impl World {
+    /// Finds a row that a reference names. It can be one that another instance
+    /// gave this reader.
+    pub(crate) fn referenced(&self, session: &crate::cfc::Session, key: &RowKey) -> Option<&Row> {
+        self.lookup_reference(session, key).ok().flatten()
+    }
+
+    /// Only the reader of a pending reference may learn that it is syncing.
+    /// A refused reference looks like an absent row.
+    pub(crate) fn lookup_reference(
+        &self,
+        session: &crate::cfc::Session,
+        key: &RowKey,
+    ) -> Result<Option<&Row>, &TimedLabel> {
+        let Some(read) = self.references.get(key) else {
+            return Ok(self.rows.get(key));
+        };
+        read.lookup(session)
+    }
+
     /// Returns whether a display may show the existence and all contents of each row.
     pub fn visible(&self, display: &Clearance, labels: &mut LabelDictionary) -> bool {
         self.rows.values().all(|row| {
@@ -352,6 +371,15 @@ impl World {
                     .values()
                     .all(|field| crate::cfc::readable(field, display, labels) == Ok(true))
         })
+    }
+
+    /// Whether the reader does not get some member of another instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lacks_member(&self) -> bool {
+        let mut members = self.member_unavailable.values();
+        let mut queries = self.member_queries.values().flat_map(PlanTable::values);
+        members.any(|status| !matches!(*status.value, crate::Value::Bool(false)))
+            || queries.any(Result::is_err)
     }
 }
 
@@ -378,7 +406,9 @@ impl World {
 pub struct EmbeddingBinding {
     pub model: [u8; 32],
     pub dimension: usize,
-    pub ceiling: TimedLabel,
+    pub recipient: Recipient,
+
+    /// What an answer of the service carries as evidence.
     pub response: TimedLabel,
 }
 
@@ -422,6 +452,9 @@ impl ListingOmission {
 /// A read-only projection scoped to one reader and one invocation snapshot.
 #[derive(Clone)]
 pub struct ReferenceRead {
+    /// The handle that supplied a projected row. Its membership snapshot
+    /// can arrive after the fields of the row.
+    pub(crate) provider: Option<Id>,
     pub(crate) members: Option<super::MemberSnapshot>,
     pub(crate) role: Option<commonfabric_core_store::schema::Role>,
     reader: Text,
@@ -433,6 +466,7 @@ impl ReferenceRead {
         Self {
             reader,
             outcome,
+            provider: None,
             role: None,
             members: None,
         }
@@ -450,13 +484,20 @@ impl ReferenceRead {
 
     /// A result cannot be reused by a different reader.
     pub fn get(&self, session: &crate::cfc::Session) -> Result<&Row, UnavailableReason> {
+        self.lookup(session)
+            .map_err(|_| UnavailableReason::Syncing)?
+            .ok_or(UnavailableReason::Refused)
+    }
+
+    fn lookup(&self, session: &crate::cfc::Session) -> Result<Option<&Row>, &TimedLabel> {
         if !session.is_reader(&self.reader) {
-            return Err(UnavailableReason::Refused);
+            return Ok(None);
         }
-        self.outcome.as_ref().map_err(|fault| match fault.reason {
-            crate::availability::Reason::Syncing => UnavailableReason::Syncing,
-            _ => UnavailableReason::Refused,
-        })
+        match &self.outcome {
+            Ok(row) => Ok(Some(row)),
+            Err(fault) if fault.reason == crate::availability::Reason::Syncing => Err(&fault.label),
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -476,6 +517,9 @@ pub enum ArraySource {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// On a page, the stored lists delivered in full for handler predictions.
+    /// The server reads its own snapshot.
+    pub prediction_lists: Option<Rc<PlanKeys<RelationId>>>,
     pub issue_instance: Option<Id>,
     /// The states of calls that the reader's session may not read. For `true` it
     /// may know that there is a state, and only the result is out of its reach.
@@ -508,6 +552,11 @@ pub struct World {
     /// Imported configured values admitted by the host for this exact invocation.
     #[cfg(not(target_arch = "wasm32"))]
     pub configured: PlanTable<(InterfaceId, SubPlanUseId), Datum>,
+    /// The source and the plan of each pattern reference that this world has from
+    /// the store or from another instance. A comparison needs them, since a world
+    /// knows a pattern of its own by another number than a stored reference to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub patterns: PlanTable<SubPlanUseId, (LineageId, PlanHash)>,
     /// Audited provider omissions. Missing evidence leaves the read strict.
     pub listing_omissions: PlanTable<(QueryId, RowKey), ListingOmission>,
     /// Field partitions materialized by the host for this authenticated snapshot.
@@ -519,10 +568,11 @@ pub struct World {
     /// Labeled absence or refusal decisions, independent of the withheld
     /// payload. A member is readable at `false` and refused at `true`. The
     /// reason `Syncing` marks one whose source is still loading or cannot be
-    /// reached.
+    /// reached, and `Error` one that the source failed to supply.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// Reader-scoped targets for parameterized queries. The client receives
-    /// the projected result, never a provider's private execution frame.
+    /// the projected result, never a provider's private execution frame. A query
+    /// that the provider does not have gives the reason instead.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_queries: PlanTable<(Id, InterfaceId), crate::eval::member::QuerySources>,
     /// Bind a list input to the same projected value as a direct field read.
@@ -548,6 +598,9 @@ pub struct World {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
+    /// The inputs of a part that read as their declared default, because its
+    /// page leaves them out. The elements of a list get their identity from the ID.
+    pub left_out: PlanTable<InputId, Id>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub embeddings: PlanTable<String, EmbeddingBinding>,
     /// Only the authenticated session for this partition can see non-space rows.
@@ -583,11 +636,14 @@ pub struct World {
     /// this instance says about them, which decides nothing.
     #[cfg(not(target_arch = "wasm32"))]
     pub lent: PlanTable<RelationId, super::Lent>,
+
+    /// Who learns what the service of an effect receives.
+    pub services: PlanTable<EffectId, Recipient>,
     pub integrity: Versioned<PlanTable<PolicyId, Clearance>>,
 }
 
 /// The explicit fields and complete upstream order saved at a window cursor.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct QueryCursor {
     pub fields: PlanTable<FieldId, Datum>,
     pub input_order: Rc<QueryOrder>,
@@ -595,7 +651,7 @@ pub struct QueryCursor {
 }
 
 /// The stable order position produced by an upstream query operator.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum QueryOrder {
     Scan {
         occurrence: Option<u64>,
@@ -627,6 +683,7 @@ pub enum Destination {
     Membership(RelationId),
     Handler(HandlerId),
     Effect(EffectId),
+    Space,
     Member(InterfaceId, VerbId),
     Verb(commonfabric_core_ir::identity::Id),
     Collection(commonfabric_core_ir::identity::Id),
@@ -642,6 +699,7 @@ pub enum Change {
     MoveAfter(RowKey, RowKey),
     Send(HandlerId, Datum),
     Enqueue(EffectId, Datum),
+    Space(SpaceAction, Option<Datum>),
     SendMember(Datum, InterfaceId, VerbId, Datum),
     SendVerb(Datum, Datum),
     Collection(CollectionEdit),
@@ -674,6 +732,7 @@ impl Change {
             Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => {
                 [Some(value), None, None, None]
             }
+            Self::Space(_, subject) => [subject.as_mut(), None, None, None],
             Self::SendMember(target, _, _, value)
             | Self::SendVerb(target, value)
             | Self::CreateInstance {
@@ -848,15 +907,32 @@ impl World {
         field: FieldId,
         labels: &mut LabelDictionary,
     ) -> Result<Option<TimedLabel>, crate::Refusal> {
-        let Some(row) = self.rows.get(key) else {
+        let Some(value) = self.rows.get(key).and_then(|row| row.fields.get(&field)) else {
             return Ok(None);
         };
-        let declared = self.field_labels.get(&(key.relation, field));
-        let (Some(value), Some(declared)) = (row.fields.get(&field), declared) else {
+        let Some(place) = self.place_label(key, field, labels)? else {
+            return Ok(None);
+        };
+        let label = labels.join_ids(&place, &value.label);
+        label.map(Some).map_err(|_| crate::Refusal::Refused)
+    }
+
+    /// The label of a field of a row, also where the field has no value. `None`
+    /// if there is no such row or field.
+    pub fn place_label(
+        &self,
+        key: &RowKey,
+        field: FieldId,
+        labels: &mut LabelDictionary,
+    ) -> Result<Option<TimedLabel>, crate::Refusal> {
+        let (Some(row), Some(declared)) = (
+            self.rows.get(key),
+            self.field_labels.get(&(key.relation, field)),
+        ) else {
             return Ok(None);
         };
         let mut label = crate::cfc::row_membership(self, key, labels)?;
-        for part in [&row.existence, declared, &value.label] {
+        for part in [&row.existence, declared] {
             label = labels
                 .join_ids(&label, part)
                 .map_err(|_| crate::Refusal::Refused)?;
@@ -897,11 +973,19 @@ impl World {
 
     /// Retains row identity order within each occurrence position.
     pub(super) fn sort_keys(&self, keys: &mut [RowKey]) {
+        if self.row_order.is_empty() {
+            return;
+        }
         let position = |key: &RowKey| {
             self.row_order
                 .get(key)
                 .map_or((true, 0), |(position, _)| (false, *position))
         };
+        // Resolve each position once on the server. The browser shares a
+        // single stable sort across the different element types.
+        #[cfg(not(target_arch = "wasm32"))]
+        keys.sort_by_cached_key(position);
+        #[cfg(target_arch = "wasm32")]
         stable_sort_by(keys, |a, b| position(a).cmp(&position(b)));
     }
 

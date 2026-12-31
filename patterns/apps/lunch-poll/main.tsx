@@ -515,7 +515,22 @@ export const LunchPoll = pattern(
               </button>
             )}
           <ul>
-            {people.map((person) => <li>{person.joinedName}</li>)}
+            {people.map((person) => (
+              <li>
+                <cf-author
+                  role="note"
+                  aria-label="Participant"
+                  $value={person.joinedName}
+                />
+                <small
+                  role="note"
+                  aria-label="Nickname"
+                  style="display:inline-block;margin-left:0.3em"
+                >
+                  Nickname: {person.joinedName}
+                </small>
+              </li>
+            ))}
           </ul>
           <ol>
             {ranked.map(({ option, green, yellow, red }) => (

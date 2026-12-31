@@ -118,10 +118,12 @@ event. A commit can write 12,288 WAL frames including padding. The sequencer
 requests a passive checkpoint at 8,192 frames. From 12,288 frames on, a queued
 event above 32 KiB waits outside its turn for up to three checkpoints. Smaller
 events from other sessions can proceed. Later events from the same session keep
-their order. A reader can prevent a full reset, but a write that finds at least
-24,576 frames must drain the WAL first. Recovery accepts up to 36,864 frames
-(STORE-94). SQLite syncs the commit once and also syncs the header when starting
-a new WAL cycle.
+their order. At 18,432 frames a commit signals interruptible reads that have run
+for at least 100 ms to end. At 24,576 frames a batch must drain the WAL first.
+While a reader or checkpoint prevents a reset, smaller transactions with a
+budget of 512 frames can proceed below 36,352 frames. Recovery accepts up to
+36,864 frames (STORE-94 and STORE-96). SQLite syncs the commit once and also
+syncs the header when starting a new WAL cycle.
 
 On a confirmed page overflow the sequencer discards the attempted writes and
 records a `CommitPages` refusal. It rebuilds the preceding events from their

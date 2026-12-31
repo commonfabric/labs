@@ -251,6 +251,11 @@ impl Window {
                 } else {
                     None
                 };
+                // An interrupted scan can have gaps. The caller discards
+                // both evaluations when the reader leaves.
+                if commonfabric_core_store::binding::is_unwanted() {
+                    return result;
+                }
                 if !compare() {
                     return if disclose { full } else { result };
                 }
@@ -508,6 +513,8 @@ pub(crate) fn view_image(
         .map(|p| constant_datum(p, &labels.public()))
         .collect::<Vec<_>>();
     let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
+    let calls = Default::default();
+    let eval = &eval.with_repeated_calls(eval.repeated_calls.unwrap_or(&calls));
     let mut image = views::Image::new();
     let walked = views::walk(plan, request, |id, nested| {
         if let Some(window) = nested
@@ -561,7 +568,7 @@ pub(crate) enum DeliveryKind {
 }
 
 fn reads_response(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
-    plan.reply(rule).is_some()
+    plan.response_field(rule).is_some()
         && plan.views.get(&view).is_some_and(|slot| {
             slot.inputs.contains(&ViewInput::Relation {
                 relation: RelationId(rule.0),
@@ -612,6 +619,29 @@ pub(crate) fn mounts_instances(plan: &ExecutablePlan) -> bool {
                 _ => false,
             })
     })
+}
+
+/// A view can read an export, ask whether an instance has a view or use a
+/// role or membership there. An input that holds an instance at any depth
+/// can also supply exports through the plan lock.
+/// Other mounted plans can read instances in turn.
+pub(crate) fn addresses_only(plan: &ExecutablePlan) -> bool {
+    !plan.interface.requires.is_empty()
+        && plan.rules.is_empty()
+        && !plan
+            .inputs
+            .values()
+            .any(|slot| plan.holds_instance(slot.ty, None))
+        && plan.interface.member_inputs.is_empty()
+        && !plan.reads_membership()
+        && !plan.reads_through_references(plan.views.keys().copied(), |_| false)
+        && plan.templates.values().all(|template| {
+            template
+                .root
+                .sites()
+                .into_iter()
+                .all(|site| !matches!(site, TemplateNode::Application { .. }))
+        })
 }
 
 impl DeliveryKind {

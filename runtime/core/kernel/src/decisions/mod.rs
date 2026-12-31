@@ -61,7 +61,11 @@ pub fn make_principal(now: u64, facts: &[Atom]) -> Principal<'_> {
 /// @spec 04-label-representation.md §4.4.5 canAccess sha256:7c7b6c047a3769dc9e45df7c530361163aef5fd2c645958409f90da2790253a4
 pub fn can_access(principal: &Principal<'_>, label: &Label) -> bool {
     label.confidentiality.iter().all(|clause| {
-        if clause.len() != 1 && clause.iter().any(|a| matches!(a, Atom::Expires(_))) {
+        if clause.len() != 1
+            && clause
+                .iter()
+                .any(|a| matches!(a, Atom::Expires(_) | Atom::Caveat { .. }))
+        {
             return false;
         }
         clause.iter().any(|atom| match atom {

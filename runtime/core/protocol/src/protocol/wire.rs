@@ -65,9 +65,17 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub fn blob(&mut self) -> Result<Vec<u8>> {
+    pub fn remaining(&self) -> &'a [u8] {
+        self.0
+    }
+
+    pub fn borrowed_blob(&mut self) -> Result<&'a [u8]> {
         let len = self.u32()? as usize;
-        Ok(self.bytes(len)?.to_vec())
+        self.bytes(len)
+    }
+
+    pub fn blob(&mut self) -> Result<Vec<u8>> {
+        Ok(self.borrowed_blob()?.to_vec())
     }
 
     pub fn identifier(&mut self) -> Result<Vec<u8>> {

@@ -2726,6 +2726,8 @@ fn add_answered_request(file: &Path, instance: [u8; 32]) -> [u8; 32] {
     drop(store);
     let binding = Binding {
         idempotent: true,
+        response_role: None,
+        plan: None,
         response_label: Default::default(),
         instance,
         handler: 1,

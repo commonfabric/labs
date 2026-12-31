@@ -631,10 +631,27 @@ impl PlanAssets {
             .filter_map(|hash| self.installed_plan(*hash).map(|asset| (hash, asset)))
     }
 
-    /// Resolves the plans a client without a cache would receive (LABEL-96).
+    /// Resolves the plans a client without a cache would receive (CLIENT-57).
     pub(crate) fn delivery_hashes(
         &self,
         roots: impl IntoIterator<Item = PlanHash>,
+    ) -> HostResult<BTreeSet<PlanHash>> {
+        self.dependencies(roots, true)
+    }
+
+    /// The same without the patterns of which only a handler makes instances.
+    /// They are no parts of a page.
+    pub(crate) fn part_hashes(
+        &self,
+        roots: impl IntoIterator<Item = PlanHash>,
+    ) -> HostResult<BTreeSet<PlanHash>> {
+        self.dependencies(roots, false)
+    }
+
+    fn dependencies(
+        &self,
+        roots: impl IntoIterator<Item = PlanHash>,
+        with_made: bool,
     ) -> HostResult<BTreeSet<PlanHash>> {
         let mut pending = roots.into_iter().collect::<Vec<_>>();
         let mut seen = BTreeSet::new();
@@ -643,8 +660,12 @@ impl PlanAssets {
                 continue;
             }
             let asset = self.entries.get(&hash).ok_or("Unknown plan dependency")?;
-            for sub in asset.installed.verified().executable().sub_plans.values() {
-                if let SubPlanTarget::Plan { hash } = sub.target {
+            let plan = asset.installed.verified().executable();
+            let made = (!with_made).then(|| lookups::made(plan));
+            for (id, sub) in &plan.sub_plans {
+                if let SubPlanTarget::Plan { hash } = sub.target
+                    && made.as_ref().is_none_or(|made| !made.contains(id))
+                {
                     pending.push(hash);
                 }
             }
@@ -657,7 +678,7 @@ impl PlanAssets {
     /// read what the page passes to it.
     pub(crate) fn mounts_instances(&self, hash: PlanHash) -> Option<bool> {
         let page = self.entries.get(&hash)?.installed.verified();
-        let parts = self.delivery_hashes([hash]).ok()?;
+        let parts = self.part_hashes([hash]).ok()?;
         Some(
             crate::exec_core::window::mounts_instances(&page)
                 || parts.iter().filter(|part| **part != hash).any(|part| {
@@ -2219,6 +2240,18 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
     store_upload(&state, peer, space, media, bytes, false).await
 }
 
+fn upload_fault(
+    directory: &crate::directory::Shared,
+    space: [u8; 32],
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> Response {
+    if error.is::<crate::interconnect::GateRefusal>() || crate::directory::retryable_wake(&*error) {
+        return unavailable();
+    }
+    eprintln!("Could not store an upload: {error}");
+    without_space(directory, space, StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 /// Stores one file and answers with the receipt that an event needs.
 async fn store_upload(
     state: &HttpState,
@@ -2241,8 +2274,8 @@ async fn store_upload(
             ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
         }
         Ok(Ok(Some(Err(())))) => StatusCode::TOO_MANY_REQUESTS.into_response(),
-        Ok(Err(_refusal)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        _ => without_space(&directory, space, StatusCode::FORBIDDEN),
+        Ok(Ok(None)) => without_space(&directory, space, StatusCode::FORBIDDEN),
+        Ok(Err(error)) | Err(error) => upload_fault(&directory, space, error),
     }
 }
 
@@ -2325,8 +2358,10 @@ async fn upload_address(State(state): State<Arc<HttpState>>, request: Request) -
             .lookup(move || directory.may_download(turn, &peer))
             .await
     };
-    if !matches!(checked, Ok(true)) {
-        return without_space(&directory, space, StatusCode::FORBIDDEN);
+    match checked {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return without_space(&directory, space, StatusCode::FORBIDDEN),
+        Ok(Err(error)) | Err(error) => return upload_fault(&directory, space, error),
     }
     let Some(slot) = DownloadSlot::take(&state.downloads, peer.session.principal) else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();

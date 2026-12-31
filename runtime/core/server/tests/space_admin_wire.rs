@@ -15,9 +15,11 @@ mod release_cli;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
+#[path = "support/stopped.rs"]
+mod stopped;
 
 use commonfabric_core_abi::{
-    administration::{Condition, Options},
+    administration::{Condition, LockEdit, Options},
     session::{ClientKind, Control, Open},
     source::{LockMode, SourceBundle, SourceMessage},
     space::{arguments, invitation_arguments},
@@ -420,7 +422,7 @@ async fn t_space_12_native_client_requires_confirmation_and_records_membership_a
 }
 
 #[tokio::test]
-async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads() {
+async fn t_space_9_even_an_empty_space_needs_evidence_to_delete() {
     use commonfabric_core_client::{
         Client, ClientError, Credentials, Journal, Surface, parse_lenient,
     };
@@ -434,6 +436,7 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
         matches!(&f.outcomes[0].kind, Outcome::Refused { reason } | Outcome::Rejected { reason }
             if reason.class() == ReasonClass::Evidence)
     };
+    assert!(evidence(invoke(&mut owner, delete(29, None)).await));
     // Another owner reads the space.
     commit(
         &mut owner,
@@ -449,7 +452,15 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
         invoke(&mut owner, delete(36, Some(vec![1, 2, 3]))).await
     ));
     drop(owner);
-    // A device's session holds a delegation, not the principal's own key.
+    let bound = Scope {
+        spaces: commonfabric_core_identity::Covered::Only(vec![did(&target.0).parse().unwrap()]),
+        ..Scope::ALL
+    };
+    let (mut scoped, _) = server
+        .scoped(1, vec![], Some(bound.encode().unwrap()))
+        .await;
+    assert!(evidence(invoke(&mut scoped, delete(50, None)).await));
+    drop(scoped);
     let start = now() / 1000 * 1000;
     for (n, kind) in [(37, Kind::Represents), (38, Kind::ActsFor)] {
         let link = Delegation::issue(
@@ -483,16 +494,7 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
     let space = parse_lenient(&base, None).unwrap();
     let outcome = |reply: serde_json::Value| (reply["status"].clone(), reply["class"].clone());
     let committed = (json!("committed"), serde_json::Value::Null);
-    let refused = (json!("refused"), json!("evidence"));
-    // A session of the principal's own key with a scope deletes nothing.
-    let bound = Scope {
-        spaces: commonfabric_core_identity::Covered::Only(vec![did(&target.0).parse().unwrap()]),
-        ..Scope::ALL
-    };
-    let mut bounded = connect(Some(bound)).await.unwrap();
-    let reply = bounded.delete_unshared(&space, [50; 32]).await.unwrap();
-    assert_eq!(outcome(reply.json), refused);
-    drop(bounded);
+    let kept = (json!("refused"), json!("guard"));
     let mut client = connect(None).await.unwrap();
     let verb = |name: &str| parse_lenient(&format!("{base}/~space/{name}"), None).unwrap();
     // An open invitation lets its addressee read the space's preview.
@@ -515,8 +517,11 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
         .await
         .unwrap();
     assert_eq!(outcome(reply.json), committed);
-    let reply = client.delete_unshared(&space, [61; 32]).await.unwrap();
-    assert_eq!(outcome(reply.json), refused);
+    let reply = client
+        .delete_unshared(&space, [61; 32], &mut |_| Ok(true))
+        .await
+        .unwrap();
+    assert_eq!(outcome(reply.json), kept);
     let withdraw = json!({"id": hex::encode([7; 16])});
     let reply = client
         .call(&verb("withdraw"), withdraw, [62; 32], &mut |_| Ok(false))
@@ -536,8 +541,11 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
             .await
             .unwrap();
         assert_eq!(outcome(reply.json), committed);
-        let reply = client.delete_unshared(&space, [n + 10; 32]).await.unwrap();
-        assert_eq!(outcome(reply.json), refused);
+        let reply = client
+            .delete_unshared(&space, [n + 10; 32], &mut |_| Ok(true))
+            .await
+            .unwrap();
+        assert_eq!(outcome(reply.json), kept);
         let revoke = json!({"subject": subject});
         let reply = client
             .call_reviewed(
@@ -551,12 +559,369 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
             .unwrap();
         assert_eq!(outcome(reply.json), committed);
     }
-    let reply = client.delete_unshared(&space, [20; 32]).await.unwrap();
+    let reply = client
+        .delete_unshared(&space, [20; 32], &mut |_| Ok(true))
+        .await
+        .unwrap();
     assert_eq!(outcome(reply.json), committed);
     let gone = client.read(&verb("me"), Default::default()).await;
     let gone = ClientError::classify(gone.unwrap_err());
     assert!(matches!(gone, ClientError::NotFound(_)), "{gone:?}");
     drop(client);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_creates_with_owner_scope_and_uses_invitations_for_its_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let start = now() / 1000 * 1000;
+    let open = |scope| {
+        let link = Delegation::issue(
+            &key(1),
+            key(4).did().clone(),
+            Some(key(99).did().clone()),
+            Kind::ActsFor,
+            scope,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap();
+        server.open(4, vec![link.encode().unwrap()])
+    };
+    let second = genesis(11, 1, 8);
+    for scope in [
+        Scope {
+            role: Ceiling::Writer,
+            ..Scope::ALL
+        },
+        Scope {
+            spaces: commonfabric_core_identity::Covered::Only(vec![key(11).did().clone()]),
+            ..Scope::ALL
+        },
+    ] {
+        let (mut limited, _) = open(scope).await;
+        let bytes = exchange(&mut limited, second.encode().unwrap()).await;
+        assert!(matches!(
+            Created::decode(&bytes).unwrap().result,
+            CreateResult::Refused
+        ));
+    }
+    let (mut agent, _) = open(Scope::ALL).await;
+    let board = (id(11), create(&mut agent, &second).await);
+    let issue = |n: u8, guest| {
+        SpaceVerb::Invite(core::Invite {
+            id: [n; 16],
+            role: Role::Reader,
+            addressee: Some(PrincipalId(id(guest))),
+            max_uses: 1,
+            expires_at_ms: now() as i64 + 50000,
+            note: "Join",
+            space_name: None,
+            inviter_name: None,
+            secret: None,
+        })
+    };
+    let gift = issue(7, 3);
+    let challenge = nonce(&mut owner, board.0, gift.id()).await;
+    let proof = evidence(1, board.0, gift.id(), &gift.arguments(), challenge);
+    let invitation = event(
+        board,
+        1,
+        gift.id(),
+        invitation_arguments(gift).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, invitation).await), &Value::Unit);
+    let withdraw = event(board, 2, SpaceVerbId::Withdraw, one([7; 16]), None);
+    assert_eq!(result(&invoke(&mut agent, withdraw).await), &Value::Unit);
+
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(3), Role::Owner),
+    )
+    .await;
+    commit(&mut owner, target, 4, SpaceVerb::Leave).await;
+    let mut other = server.connect(3).await;
+    let gift = issue(8, 1);
+    let challenge = nonce(&mut other, target.0, gift.id()).await;
+    let proof = evidence(3, target.0, gift.id(), &gift.arguments(), challenge);
+    let invitation = event(
+        target,
+        5,
+        gift.id(),
+        invitation_arguments(gift).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut other, invitation).await), &Value::Unit);
+    let join = event(target, 6, SpaceVerbId::Redeem, one([8; 16]), None);
+    assert!(matches!(
+        result(&invoke(&mut agent, join).await),
+        Value::Record(_)
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn home_names_the_lifetime_limit_for_each_kind_of_delegation() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
+    let start = now() / 1000 * 1000;
+    for (n, kind, value) in [(2, Kind::ActsFor, 60_000), (3, Kind::Represents, 120_000)] {
+        let link = Delegation::issue(
+            &key(1),
+            key(n).did().clone(),
+            Some(key(99).did().clone()),
+            kind,
+            Scope::ALL,
+            start,
+            Some(start + value + 1),
+        )
+        .unwrap();
+        let request = event(
+            home,
+            n,
+            SpaceVerbId::RecordDelegation,
+            one(link.encode().unwrap()),
+            None,
+        );
+        let reply = invoke(&mut owner, request.clone()).await;
+        let expected = call::Reason::detailed(call::Detail::Limit {
+            limit: call::Limit::DelegationLifetimeMs,
+            value,
+        });
+        assert!(
+            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason } if *reason == expected),
+            "{reply:?}"
+        );
+        let repeat = invoke(&mut owner, request).await;
+        assert!(
+            matches!(&repeat.replies[0].kind, Outcome::Receipt(receipt)
+                if matches!(&receipt.disposition, call::Disposition::Refused { reason }
+                    if reason.class() == ReasonClass::Budget && reason.detail().is_none())),
+            "{repeat:?}"
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_can_record_what_its_principal_signed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
+    let start = now() / 1000 * 1000;
+    let link = |n| {
+        Delegation::issue(
+            &key(1),
+            key(n).did().clone(),
+            Some(key(99).did().clone()),
+            Kind::ActsFor,
+            Scope::ALL,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap()
+    };
+    let (mut agent, _) = server.open(4, vec![link(4).encode().unwrap()]).await;
+    let signed = link(5);
+    let mut corrupt = signed.encode().unwrap();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let invalid = event(home, 3, SpaceVerbId::RecordDelegation, one(corrupt), None);
+    assert!(!matches!(
+        invoke(&mut agent, invalid).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let record = event(
+        home,
+        1,
+        SpaceVerbId::RecordDelegation,
+        one(signed.encode().unwrap()),
+        None,
+    );
+    assert_eq!(result(&invoke(&mut agent, record).await), &Value::Unit);
+    let revoke = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Id(signed.id),
+    )
+    .unwrap();
+    let event = event(
+        home,
+        2,
+        SpaceVerbId::RevokeDelegation,
+        one(revoke.encode().unwrap()),
+        None,
+    );
+    assert_eq!(result(&invoke(&mut agent, event).await), &Value::Unit);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_delivers_a_release_only_with_a_live_signing_chain() {
+    use self::core::following::Verb;
+    use commonfabric_core_identity::releases::{Action, PublicationStatement, Statement};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, source) = setup(&server).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
+    let (lock, plan) = install(&mut owner, source).await;
+    let lineage = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
+        .unwrap()
+        .lineage;
+    let start = now() / 1000 * 1000;
+    let link = |n, kind| {
+        Delegation::issue(
+            &key(1),
+            key(n).did().clone(),
+            Some(key(99).did().clone()),
+            kind,
+            Scope::ALL,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap()
+    };
+    let (mut agent, _) = server
+        .open(4, vec![link(4, Kind::ActsFor).encode().unwrap()])
+        .await;
+    let revoked = link(5, Kind::Represents);
+    let revoke = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Id(revoked.id),
+    )
+    .unwrap();
+    let record = event(
+        home,
+        2,
+        SpaceVerbId::RevokeDelegation,
+        one(revoke.encode().unwrap()),
+        None,
+    );
+    assert_eq!(result(&invoke(&mut owner, record).await), &Value::Unit);
+
+    let publish = |device, delegation| {
+        let statement = Statement::Publication(PublicationStatement {
+            publisher: key(1).did().clone(),
+            source_space: MlDsa65Did::from_digest(source.0),
+            lineage: hex::decode(&lineage).unwrap().try_into().unwrap(),
+            number: 1,
+            previous: None,
+            chain: vec![delegation],
+            action: Action::Release {
+                plan,
+                subplans: vec![],
+                lock: content_hash(&lock),
+                bundle: None,
+                revision: 1,
+                base: 0,
+                issued_at_ms: start,
+            },
+        })
+        .sign(&key(device))
+        .unwrap();
+        let args = arguments(
+            &[
+                (1, Value::Bytes(statement.encode().unwrap())),
+                (2, Value::Enum(0)),
+            ]
+            .into(),
+        )
+        .unwrap();
+        EventMessage {
+            handler: Verb::Publish as u32,
+            ..event(source, device, SpaceVerbId::Leave, args, None)
+        }
+    };
+    let refusal = invoke(&mut agent, publish(5, revoked)).await;
+    assert!(
+        matches!(&refusal.outcomes[0].kind, Outcome::Refused { reason } if reason.class() == ReasonClass::Guard)
+    );
+    let accepted = invoke(&mut agent, publish(6, link(6, Kind::Represents))).await;
+    assert_eq!(result(&accepted), &Value::Unit);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_delegated_guest_can_join_and_leave_only_within_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let invitation = [7; 16];
+    let gift = SpaceVerb::Invite(core::Invite {
+        id: invitation,
+        role: Role::Reader,
+        addressee: Some(PrincipalId(id(3))),
+        max_uses: 1,
+        expires_at_ms: now() as i64 + 50000,
+        note: "Join",
+        space_name: None,
+        inviter_name: None,
+        secret: None,
+    });
+    let challenge = nonce(&mut owner, target.0, gift.id()).await;
+    let proof = evidence(1, target.0, gift.id(), &gift.arguments(), challenge);
+    let issue = event(
+        target,
+        1,
+        gift.id(),
+        invitation_arguments(gift).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    for (n, scope) in [
+        (
+            4,
+            Scope {
+                spaces: commonfabric_core_identity::Covered::Only(vec![key(3).did().clone()]),
+                ..Scope::ALL
+            },
+        ),
+        (
+            5,
+            Scope {
+                role: Ceiling::Reader,
+                ..Scope::ALL
+            },
+        ),
+    ] {
+        let start = now() / 1000 * 1000;
+        let link = Delegation::issue(
+            &key(3),
+            key(n).did().clone(),
+            Some(key(99).did().clone()),
+            Kind::ActsFor,
+            scope,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap();
+        let (mut device, control) = server.open(n, vec![link.encode().unwrap()]).await;
+        assert!(matches!(control, Control::Welcome { .. }));
+        let join = event(target, n, SpaceVerbId::Redeem, one(invitation), None);
+        let outcome = invoke(&mut device, join).await;
+        if n == 4 {
+            assert!(matches!(outcome.outcomes[0].kind, Outcome::Refused { .. }));
+            continue;
+        }
+        assert!(matches!(result(&outcome), Value::Record(_)));
+        let leave = event(
+            target,
+            6,
+            SpaceVerbId::Leave,
+            SpaceVerb::Leave.arguments(),
+            None,
+        );
+        assert_eq!(result(&invoke(&mut device, leave).await), &Value::Unit);
+    }
     server.stop().await;
 }
 
@@ -656,10 +1021,22 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     let secret = [88; 32];
     let by_secret = SpaceVerb::Invite(core::Invite {
         id: [12; 16],
+        role: Role::Owner,
         addressee: None,
         secret: Some(&secret),
         ..terms
     });
+    let unauthorized = event(
+        target,
+        9,
+        by_secret.id(),
+        invitation_arguments(by_secret).unwrap(),
+        None,
+    );
+    assert!(matches!(
+        &invoke(&mut guest, unauthorized).await.outcomes[0].kind,
+        Outcome::Refused { reason } if reason.class() == ReasonClass::Role(Role::Owner)
+    ));
     let challenge = nonce(&mut owner, target.0, by_secret.id()).await;
     let proof = evidence(
         1,
@@ -722,22 +1099,22 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
         assert_eq!(&miss[18..], &bytes[18..]);
     }
     let args = invitation_arguments(SpaceVerb::Redeem([12; 16], Some(&secret))).unwrap();
-    assert!(matches!(
-        result(
-            &invoke(
-                &mut stranger,
-                event(target, 11, SpaceVerbId::Redeem, args, None)
-            )
-            .await
-        ),
-        Value::Record(_)
-    ));
+    let joined = invoke(
+        &mut stranger,
+        event(target, 11, SpaceVerbId::Redeem, args, None),
+    )
+    .await;
+    let Value::Record(fields) = result(&joined) else {
+        panic!("Expected a redemption receipt")
+    };
+    assert_eq!(fields.get(&1), Some(&Value::Enum(Role::Owner as u32)));
     assert_eq!(
         refused_preview(&server, target, [12; 16], Some(secret)).await,
         expected
     );
     let spare = SpaceVerb::Invite(core::Invite {
         id: [13; 16],
+        role: Role::Owner,
         addressee: Some(PrincipalId(id(5))),
         ..terms
     });
@@ -752,7 +1129,7 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     );
     assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
     let withdraw = event(target, 3, SpaceVerbId::Withdraw, one([13; 16]), None);
-    assert_eq!(result(&invoke(&mut owner, withdraw).await), &Value::Unit);
+    assert_eq!(result(&invoke(&mut stranger, withdraw).await), &Value::Unit);
     assert_eq!(
         refused_preview(&server, target, [13; 16], None).await,
         expected
@@ -847,7 +1224,7 @@ async fn a_member_keeps_their_place_when_their_role_changes() {
 }
 
 #[tokio::test]
-async fn administration_branch_and_reviewed_recovery() {
+async fn administration_branch_and_owner_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let server = Binary::launch(dir.path(), serde_json::json!({}));
     let mut owner = server.socket(1).await;
@@ -975,36 +1352,26 @@ async fn administration_branch_and_reviewed_recovery() {
     let merged = invoke(&mut owner, merge).await;
     assert_merge(result(&merged), &[None, None]);
     let args = one(2u64.to_le_bytes());
-    let challenge = nonce(&mut owner, target.0, SpaceVerbId::Recover).await;
     let invalid = one(u64::MAX.to_le_bytes());
-    let proof = evidence(1, target.0, SpaceVerbId::Recover, &invalid, challenge);
-    let denied = event(target, 12, SpaceVerbId::Recover, invalid, Some(proof));
+    let denied = event(target, 12, SpaceVerbId::Recover, invalid, None);
     assert!(matches!(
         invoke(&mut owner, denied).await.outcomes[0].kind,
         Outcome::Refused { .. }
     ));
-    let proof = evidence_on(
-        ReviewSurface::Native,
-        1,
-        target.0,
-        SpaceVerbId::Recover,
-        &args,
-        challenge,
-    );
-    let mut recover = event(target, 6, SpaceVerbId::Recover, args, Some(proof));
+    let recover = event(target, 6, SpaceVerbId::Recover, args, None);
     let recovered = invoke(&mut owner, recover.clone()).await;
-    assert!(
-        matches!(result(&recovered),Value::Record(fields) if matches!(fields[&1],Value::Bytes(_)) && fields[&2]==Value::Int(0) && fields[&3]==Value::Int(0) && fields[&4]==Value::Array(vec![]))
-    );
+    let Value::Record(fields) = result(&recovered) else {
+        panic!("Expected a recovery receipt")
+    };
+    assert!(matches!(fields[&1], Value::Bytes(_)));
+    assert_eq!(fields[&2], Value::Int(0));
+    assert_eq!(fields[&3], Value::Int(0));
+    assert_eq!(fields[&4], Value::Array(vec![]));
+    assert_eq!(fields[&5], Value::Bytes(2u64.to_le_bytes().to_vec()));
     assert_eq!(
         recovered.replies,
         invoke(&mut owner, recover.clone()).await.replies
     );
-    recover.client_event_id = vec![13; 32];
-    assert!(matches!(
-        invoke(&mut owner, recover).await.outcomes[0].kind,
-        Outcome::Refused { .. }
-    ));
     drop(server);
 }
 
@@ -1124,13 +1491,20 @@ async fn authority_is_rechecked_for_every_directory_request() {
 async fn installed_verbs_use_their_declared_roles() {
     const DECLARED: &str = r#"
 import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
-type State = {items:Default<{title:string}[],[]>};
-import type {AdmitsSender,RequiresOwner} from '@commonfabric/pattern-language';
+import type {AdmitsSender,RequiresOwner,PerUser,Confidential,CurrentPrincipal} from '@commonfabric/pattern-language';
+type ListItems = Default<{title:string}[],[]>;
+type Private = PerUser<Confidential<ListItems, readonly [{
+    type:"https://commonfabric.org/cfc/atom/User"; subject:CurrentPrincipal
+}]>>;
+type State = {items:ListItems; personal:Private};
 const manage = handler<RequiresOwner<{}>,State>((_,s)=>{s.items.push({title:"managed"});});
-const add = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"sent"});});
+const add = handler<AdmitsSender<{}>,State>((_,s)=>{
+  s.items.push({title:"sent"});
+  s.personal.push({title:"private"});
+});
 const edit = handler<{},State>((_,s)=>{s.items.push({title:"edited"});});
 export const List = pattern((s:PatternState<State>)=>({
-  manage:manage(s),edit:edit(s),add:add(s),count:s.items.length
+  manage:manage(s),edit:edit(s),add:add(s),count:s.items.length,saved:s.personal.length
 }));
 "#;
     let dir = tempfile::tempdir().unwrap();
@@ -1180,7 +1554,7 @@ export const List = pattern((s:PatternState<State>)=>({
     .unwrap();
     let d = Described::decode(&exchange(&mut owner, describe.clone()).await).unwrap();
     let export = |name: &str| d.exports.iter().find(|v| v.name == name).unwrap();
-    assert_eq!(export("edit").requirements, ["writer"]);
+    assert_eq!(export("edit").requirements, ["reader"]);
     assert_eq!(export("add").requirements, ["sender"]);
     commit(
         &mut owner,
@@ -1243,11 +1617,12 @@ export const List = pattern((s:PatternState<State>)=>({
     assert!(Described::decode(&exchange(&mut limited, describe.clone()).await).is_none());
     assert_hidden(&mut limited, app, export("count").id).await;
     // It does not learn either that the act needs another role.
-    assert!(matches!(
-        &invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
-        Outcome::Refused { reason } | Outcome::Rejected { reason }
-            if reason.class() == ReasonClass::NotFound
-    ));
+    let hidden = invoke(&mut limited, call(6, "edit")).await;
+    assert!(
+        matches!(&hidden.outcomes[0].kind, Outcome::Receipt(receipt)
+        if matches!(receipt.disposition, commonfabric_core_server::protocol::Disposition::Undisclosed)),
+        "{hidden:?}"
+    );
     // A bound that names the owner is sent the interface, under its own role.
     let scope = Scope {
         reads: Some(vec![key(1).did().clone()]),
@@ -1262,17 +1637,19 @@ export const List = pattern((s:PatternState<State>)=>({
         limited_desc
             .exports
             .iter()
-            .filter_map(|e| e.callable.as_ref())
-            .all(|c| *c == commonfabric_core_abi::describe::Callable::DoesNotMeet)
+            .filter(|e| e.callable.is_some())
+            .all(|e| (e.name == "manage")
+                == (e.callable == Some(commonfabric_core_abi::describe::Callable::DoesNotMeet)))
     );
     assert!(matches!(
         read(&mut limited, app, export("count").id, vec![], None).await,
         ServerMessage::First(_)
     ));
-    assert!(matches!(
-        invoke(&mut limited, call(10, "edit")).await.outcomes[0].kind,
-        Outcome::Refused { .. }
-    ));
+    let result = invoke(&mut limited, call(10, "edit")).await;
+    assert_eq!(
+        cross_space_verbs::refused(&result.outcomes[0].kind),
+        Some(ReasonClass::SCOPE)
+    );
     let refused = invoke(&mut sender, call(4, "edit")).await;
     assert!(!matches!(
         refused.outcomes[0].kind,
@@ -1282,6 +1659,27 @@ export const List = pattern((s:PatternState<State>)=>({
     assert!(
         matches!(accepted.outcomes[0].kind, Outcome::Committed { .. }),
         "{accepted:?}"
+    );
+    // The sender can write a private row even though the owner cannot read it.
+    let saved = export("saved").id;
+    assert_value(
+        &rows(&mut owner, app, saved, None).await,
+        Value::Number(0f64.to_bits()),
+    );
+    assert!(matches!(
+        read(&mut sender, app, saved, vec![], None).await,
+        ServerMessage::Refusal(_)
+    ));
+    commit(
+        &mut owner,
+        target,
+        11,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    assert_value(
+        &rows(&mut sender, app, saved, None).await,
+        Value::Number(1f64.to_bits()),
     );
     // Only `manage` by the owner and `add` by the sender took effect. The
     // outcome of an edit under the public bound does not say so itself.
@@ -2091,9 +2489,10 @@ type State = {draft: SCOPE<Confidential<string, readonly [{
     type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
 }]> | undefined>};
 const edit = handler<{detail: {value: string}},State>(({detail},s)=>{s.draft=detail.value;});
+const start = handler<void,State>((_,s)=>{s.draft="first draft";});
 const write = handler<void,State>((_,s)=>{s.draft="unpublished";});
 export const Profile = pattern((s: PatternState<State>) => ({
-    write: write(s), [UI]: <cf-input value={VALUE} oncf-input={edit(s)} />
+    start: start(s), write: write(s), [UI]: <cf-input value={VALUE} oncf-input={edit(s)} />
 }));
 "#
             .replace("SCOPE", scope)
@@ -2122,14 +2521,40 @@ export const Profile = pattern((s: PatternState<State>) => ({
             commit(&mut full, space, 4, open).await;
             let before = read_bytes(&mut limited, app, view, vec![], None).await;
             // Each session has a `PerSession` text of its own.
-            invoke_unit(&mut full, app, "write", 5).await;
+            invoke_unit(&mut full, app, "start", 5).await;
             let verb = unit_event(&mut limited, app, "write", 6).await;
+            let query = OutcomeQuery {
+                request_id: 9,
+                space_id: app.0,
+                target: verb.outcome_target().unwrap(),
+                client_event_id: [6; 32],
+            };
             let written = invoke(&mut limited, verb).await;
-            assert!(matches!(
-                &written.replies[0].kind,
-                Outcome::Receipt(outcome)
-                    if matches!(outcome.disposition, Disposition::Committed { .. })
-            ));
+            let Outcome::Receipt(receipt) = &written.replies[0].kind else {
+                panic!("{written:?}");
+            };
+            // Admission of a replacement depends on the private field. The
+            // limited session learns only that the event settled (CALL-16).
+            assert_eq!(
+                receipt.disposition,
+                Disposition::Undisclosed,
+                "{scope} {value} {receipt:?}"
+            );
+            assert!(receipt.observation.is_none());
+            let found = exchange(&mut limited, query.encode().unwrap()).await;
+            let SettledState::Found(hidden) = Settled::decode(&found).unwrap().state else {
+                panic!("The limited session lost its receipt");
+            };
+            assert_eq!(hidden.disposition, Disposition::Undisclosed);
+            assert!(hidden.observation.is_none());
+            let found = exchange(&mut full, query.encode().unwrap()).await;
+            let SettledState::Found(receipt) = Settled::decode(&found).unwrap().state else {
+                panic!("The write has no receipt");
+            };
+            assert!(
+                matches!(receipt.disposition, Disposition::Committed { .. }),
+                "{scope} {value} {receipt:?}"
+            );
             let after = read_bytes(&mut limited, app, view, vec![], None).await;
             // The two answers differ in their place in the connection, and in
             // the positions, which count the writes.
@@ -2149,6 +2574,7 @@ export const Profile = pattern((s: PatternState<State>) => ({
             assert!(!contains_value(&after, Value::text(&"unpublished".into())));
             // The control reads the field, which comes beside the rows of the view.
             // The tab keeps a `PerSession` text, and the server has none to send.
+            // The full session sees the second text only for a shared draft.
             let own = read_bytes(&mut full, app, view, vec![], None).await;
             let text = Value::text(&"unpublished".into());
             assert_eq!(contains_value(&own, text), scope == "PerUser", "{value}");
@@ -2188,6 +2614,55 @@ export const Profile = pattern((s: PatternState<State>) => ({
         &rows(&mut owner, app, draft, None).await,
         Value::text(&"unpublished".into()),
     );
+    server.stop().await;
+}
+
+/// The page gets a complete input for prediction. Neither the initial value
+/// nor the committed count of a second reader uses the first reader's row.
+#[tokio::test]
+async fn a_directory_page_holds_only_its_readers_personal_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, type PerUser, UI} from "@commonfabric/pattern-language";
+type State = { count: PerUser<Default<number, 41>> };
+const count = handler<void, State>((_, s) => { s.count += 1; });
+export const Page = pattern((s: PatternState<State>) => ({count: count(s), [UI]: <main>
+  <button onClick={count(s)}>Count</button>
+  <b>{s.count}</b>
+</main>}));"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Page.[UI]"];
+    commit(
+        &mut server.connect(1).await,
+        target,
+        4,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
+    for (actor, expected) in [(1, 41.0f64), (1, 42.0), (3, 41.0)] {
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), actor).await;
+        let (mut socket, first) =
+            socket::subscription(browser, app.0.to_vec(), instance.clone(), true, view).await;
+        // The first word counts the stored rows ahead of any finished windows.
+        assert_eq!(&first.rows[..4], &1u32.to_le_bytes());
+        assert_value(&first.rows, Value::Number(expected.to_bits()));
+        if actor == 1 && expected == 41.0 {
+            let mut edit = event(app, 5, SpaceVerbId::Leave, vec![0; 4], None);
+            edit.plan = Some(first.dictionaries.plans[4..36].try_into().unwrap());
+            edit.handler = *lock.handlers.active.values().next().unwrap();
+            let frame = invoke(&mut socket, edit).await;
+            assert_eq!(result(&frame), &Value::Unit);
+        }
+    }
     server.stop().await;
 }
 
@@ -3660,6 +4135,53 @@ async fn a_writer_who_grants_a_role_is_told_that_it_needs_an_owner() {
 }
 
 #[tokio::test]
+async fn a_repeated_write_keeps_its_role_refusal_after_a_restart_and_a_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = INBOX.replace("AdmitsSender<{}>", "{}");
+    let inbox = Inbox::install_source(&mut owner, target, &source).await;
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let mut reader = server.connect(2).await;
+    let request = inbox.call(4, "deliver");
+    let refused = |frame: &FrameMessage| {
+        let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
+            panic!("Expected a durable receipt: {frame:?}");
+        };
+        assert!(
+            matches!(&receipt.disposition, call::Disposition::Refused { reason }
+            if reason.class() == ReasonClass::Role(Role::Writer)),
+            "{frame:?}"
+        );
+    };
+    refused(&invoke(&mut reader, request.clone()).await);
+    commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut writer = server.connect(2).await;
+    refused(&invoke(&mut writer, request).await);
+    assert_eq!(
+        result(&invoke(&mut writer, inbox.call(6, "deliver")).await),
+        &Value::Unit
+    );
+    let mut owner = server.connect(1).await;
+    inbox.assert_items(&mut owner, None, &["delivered"]).await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn sender_and_delegated_exports_keep_their_callers_authority() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -3711,18 +4233,29 @@ async fn text_a_delegate_writes_never_holds_its_principals_authorship() {
     let source = r#"
 import {pattern, handler, principalOf, type PatternState, type Default,
     type AuthoredByCurrentUser, type AuthoredForCurrentUser,
-    type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+    type PerSpace, type Confidential, type WriteAuthorizedBy} from '@commonfabric/pattern-language';
 type Text = Default<string, "">;
 type State = {
     direct: AuthoredByCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
     either: AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
+    shared: PerSpace<Confidential<AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof write>>, readonly [{
+        type: "https://commonfabric.org/cfc/atom/Caveat";
+        kind: "prompt-injection-risk-unscreened";
+        source: "cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a";
+    }]>>;
 };
 const write = handler<{text:string},State>(({text},s)=>{
     s.direct = text;
     s.either = text;
+    s.shared = text;
 });
 export const Page = pattern((s: PatternState<State>, {viewer}) => ({
     write: write(s),
+    original: s.shared,
+    derived: "title: " + s.shared,
+    authorship: "shared"
+        + (principalOf(s.shared, "authored-by") === viewer ? " direct" : "")
+        + (principalOf(s.shared, "authored-for") === viewer ? " for" : ""),
     claims: "claims"
         + (principalOf(s.direct, "authored-by") === viewer ? " direct-by" : "")
         + (principalOf(s.direct, "authored-for") === viewer ? " direct-for" : "")
@@ -3803,6 +4336,38 @@ export const Page = pattern((s: PatternState<State>, {viewer}) => ({
                 &rows(other, app, view, None).await,
                 Value::text(&"claims".into()),
             );
+            let authorship = lock.views.active["entry#Page.authorship"];
+            let shared = if delegated {
+                "shared for"
+            } else {
+                "shared direct for"
+            };
+            assert_value(
+                &rows(writer, app, authorship, None).await,
+                Value::text(&shared.into()),
+            );
+            for (name, expected) in [("original", "words"), ("derived", "title: words")] {
+                use commonfabric_core_kernel::{Atom, PROMPT_RISK};
+                use commonfabric_core_protocol::payload::{Edit, decode_projection};
+                let id = lock.views.active[&format!("entry#Page.{name}")];
+                let shown = rows(other, app, id, None).await;
+                assert_value(&shown, Value::text(&expected.into()));
+                let edits = decode_projection(&shown, false).unwrap();
+                assert!(
+                    edits.values().flatten().any(|edit| {
+                        let Edit::Update { fields, .. } = edit else {
+                            return false;
+                        };
+                        fields.values().flatten().flat_map(|f| &f.labels).any(|l| {
+                            l.confidentiality.contains(&vec![Atom::Caveat {
+                                kind: PROMPT_RISK.into(),
+                                source: [42; 32],
+                            }])
+                        })
+                    }),
+                    "{name}: {edits:?}"
+                );
+            }
         }
     }
     drop((owner, bea));
@@ -4291,7 +4856,7 @@ export const List = pattern((s: PatternState<State>) => ({
     assert_eq!(labels.class_shape(main.visibility[&index]), Some(&joined));
     let actor = PrincipalId(id(1));
     let reopened = Branch::open(&store, actor, branch).unwrap();
-    let clearance = Clearance::new(&make_principal(0, &[user(1)]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(0, &[user(1)]), &[], labels.position(), None);
     let saved = reopened
         .get(&store, actor, &clearance, relation, &row.id)
         .unwrap()
@@ -4962,7 +5527,6 @@ impl Binary {
         if settings.get("creators").is_none() {
             settings["creators"] = serde_json::json!({(did(&id(1))):3});
         }
-        settings["sender_role"] = true.into();
         settings["invitation_lifetime_ms"] = 60000.into();
         fs::write(data.join("creation.json"), settings.to_string()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"));
@@ -4978,6 +5542,16 @@ impl Binary {
             .unwrap();
         let mut line = String::new();
         let mut stream = BufReader::new(child.stderr.take().unwrap());
+        for key in ["invitation_by_secret", "sender_role"] {
+            if settings.get(key).is_some() {
+                stream.read_line(&mut line).unwrap();
+                assert!(
+                    line.starts_with(&format!("The server ignores {key}.")),
+                    "{line}"
+                );
+                line.clear();
+            }
+        }
         stream.read_line(&mut line).unwrap();
         std::thread::spawn(move || std::io::copy(&mut stream, &mut std::io::stderr()));
         let addr = line
@@ -5280,15 +5854,16 @@ async fn binary_names_rows_sender_admission_and_delivery() {
     assert_eq!(rows(&mut sender, target, 1, None).await, me);
     let settled = Settled::decode(&exchange(&mut sender, query).await).unwrap();
     assert!(matches!(
-        settled.state,
+        &settled.state,
         SettledState::Found(call::Outcome {
+            not_kept,
             observation: Some(_),
             disposition: Disposition::Committed {
                 result: Shown::Value(Value::Unit),
                 ..
             },
             ..
-        })
+        }) if not_kept.is_empty()
     ));
     let denied = invoke(&mut sender, app.call(13, "record")).await;
     assert!(
@@ -5297,7 +5872,7 @@ async fn binary_names_rows_sender_admission_and_delivery() {
 }
 
 #[tokio::test]
-async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
+async fn binary_issues_no_challenge_for_an_ordinary_export() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let server = Binary::launch(dir.path(), json!({}));
@@ -5305,48 +5880,16 @@ async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
     let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
     let app = Inbox::install(&mut owner, target).await;
     let verb = app.export("deliver");
-    let plan = hex::encode(app.description.plan_hash.0);
-    let template = hex::encode([9; 32]);
-    drop(server);
-    let server = Binary::launch(
-        dir.path(),
-        json!({"reviewed_actions":[{"plan":plan,"verb":verb,"template":template,"action":"confirm","purpose":"delivery","inputs":{}}]}),
-    );
-    let mut owner = server.socket(1).await;
     let mut request = review(target.0, SpaceVerbId::Grant);
     request[6..10].copy_from_slice(&96u32.to_le_bytes());
     request[10..14].copy_from_slice(&4u32.to_le_bytes());
     request[65..69].copy_from_slice(&verb.to_le_bytes());
     request.extend([4, 32, 0, 0, 0]);
     request.extend(app.app.1);
-    let challenge = Nonce::decode(&exchange(&mut owner, request).await).unwrap();
-    let instance = hex::encode(app.app.1);
-    let payload=json!({"plan_hash":plan,"template_hash":template,"action_node":"confirm","instance":instance,"owning_row":instance,"positions":{"space":1},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(challenge.nonce),"gesture_time":now()}).to_string();
-    let proof = |signer| {
-        let signature = key(signer)
-            .try_sign(&commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload))
-            .unwrap()
-            .to_vec();
-        commonfabric_core_kernel::trusted::SignedGesture {
-            payload: payload.clone(),
-            key: key(signer).public_key().to_vec(),
-            signature,
-        }
-        .encode_evidence()
-    };
-    for (n, signer) in [(4, None), (5, Some(2)), (6, Some(1)), (7, Some(1))] {
-        let mut m = app.call(n, "deliver");
-        m.evidence = signer.map(proof);
-        let response = invoke(&mut owner, m).await;
-        if n == 6 {
-            assert_eq!(result(&response), &Value::Unit)
-        } else {
-            assert!(
-                matches!(&response.outcomes[0].kind,Outcome::Refused{reason} if reason.class()==ReasonClass::Evidence),
-                "{response:?}"
-            )
-        }
-    }
+    assert!(matches!(
+        ServerMessage::decode(&exchange(&mut owner, request).await).unwrap(),
+        ServerMessage::Refusal(_)
+    ));
 }
 
 #[tokio::test]
@@ -5358,7 +5901,7 @@ async fn binary_t_share_5_preview_and_redeem_retain_only_the_digest() {
     };
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
-    let settings = json!({"invitation_by_secret":true,"preview_rate":1});
+    let settings = json!({"invitation_by_secret":false,"sender_role":false,"preview_rate":1});
     let server = Binary::launch(dir.path(), settings.clone());
     let mut owner = server.socket(1).await;
     let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
@@ -5410,16 +5953,16 @@ async fn binary_t_share_5_preview_and_redeem_retain_only_the_digest() {
         }
     }
     assert!(limited);
-    let redeem = |bytes: &[u8]| {
+    let redeem = |n, bytes: &[u8]| {
         event(
             target,
-            11,
+            n,
             SpaceVerbId::Redeem,
             invitation_arguments(SpaceVerb::Redeem(invitation, Some(bytes))).unwrap(),
             None,
         )
     };
-    let original = redeem(&secret);
+    let original = redeem(11, &secret);
     let committed = invoke(&mut guest, original.clone()).await;
     assert!(matches!(result(&committed), Value::Record(_)));
     drop(server);
@@ -5458,7 +6001,7 @@ async fn binary_t_share_5_preview_and_redeem_retain_only_the_digest() {
         result(&committed)
     );
     let mut stranger = server.socket(3).await;
-    let miss = invoke(&mut stranger, redeem(&logged)).await;
+    let miss = invoke(&mut stranger, redeem(11, &logged)).await;
     assert!(
         matches!(
             miss.outcomes[0].kind,
@@ -5469,8 +6012,8 @@ async fn binary_t_share_5_preview_and_redeem_retain_only_the_digest() {
     drop(server);
     let server = Binary::launch(dir.path(), json!({}));
     let mut stranger = server.socket(3).await;
-    let disabled = invoke(&mut stranger, redeem(&secret)).await;
-    assert_eq!(disabled.outcomes, miss.outcomes);
+    let joined = invoke(&mut stranger, redeem(12, &secret)).await;
+    assert!(matches!(result(&joined), Value::Record(_)));
     let mut malformed = review(target.0, SpaceVerbId::Grant);
     malformed.pop();
     let closing = exchange(&mut stranger, malformed).await;
@@ -5829,8 +6372,8 @@ async fn membership_receipt_and_roster_precede_the_insertion_handler_delta() {
     let server = Server::start(dir.path(), 99).await;
     let source = r#"import {members,onInsert,handler,pattern,UI,type Principal,type PatternState,type Default} from '@commonfabric/pattern-language';
     type State={notice:Default<string,"waiting">};
-    type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
-    const record=handler<Entry,State>((_,s)=>{s.notice="recorded";});
+    type Entry={group?:string;role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+    const record=handler<Entry,State>((entry,s)=>{s.notice=entry.group ?? "recorded";});
     export const Page=pattern((s:PatternState<State>)=>{
         onInsert(members(),record(s));
         return {[UI]:<div>{members().length} {s.notice}</div>};
@@ -6727,19 +7270,29 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
 
 #[path = "support/configured_references.rs"]
 mod configured_references;
+#[path = "support/created_upgrades.rs"]
+mod created_upgrades;
 #[path = "support/cross_space_verbs.rs"]
 mod cross_space_verbs;
 
 #[path = "support/absent_instances.rs"]
 mod absent_instances;
+#[path = "support/absent_lists.rs"]
+mod absent_lists;
+#[path = "support/edited_roles.rs"]
+mod edited_roles;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/event_calls.rs"]
+mod event_calls;
 #[path = "support/failed_parts.rs"]
 mod failed_parts;
 #[path = "support/given_records.rs"]
 mod given_records;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/interface_changes.rs"]
+mod interface_changes;
 #[path = "support/linked_notes.rs"]
 mod linked_notes;
 #[path = "support/list_orders.rs"]
@@ -6750,16 +7303,22 @@ mod list_positions;
 #[path = "support/lent_lists.rs"]
 mod lent_lists;
 
+#[path = "support/instances_beside_parts.rs"]
+mod instances_beside_parts;
 #[path = "support/named_readers.rs"]
 mod named_readers;
 #[path = "support/older_fields.rs"]
 mod older_fields;
 #[path = "support/older_indexes.rs"]
 mod older_indexes;
+#[path = "support/open_again.rs"]
+mod open_again;
 #[path = "support/page_limits.rs"]
 mod page_limits;
 #[path = "support/pages_of_others.rs"]
 mod pages_of_others;
+#[path = "support/part_defaults.rs"]
+mod part_defaults;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
@@ -6784,14 +7343,20 @@ mod root_upgrades;
 mod saved_types;
 #[path = "support/shared_text_edits.rs"]
 mod shared_text_edits;
+#[path = "support/stored_readers.rs"]
+mod stored_readers;
 #[path = "support/stricter_labels.rs"]
 mod stricter_labels;
 #[path = "support/typed_fields.rs"]
 mod typed_fields;
+#[path = "support/typed_texts.rs"]
+mod typed_texts;
 #[path = "support/undone_rows.rs"]
 mod undone_rows;
 #[path = "support/wished_instances.rs"]
 mod wished_instances;
+#[path = "support/wished_lists.rs"]
+mod wished_lists;
 #[path = "support/work_of_a_press.rs"]
 mod work_of_a_press;
 
@@ -7225,11 +7790,17 @@ impl Notes {
         version: &str,
         edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
     ) -> Self {
+        let compiler = |name: &str| other_compiler::select(name, version, edit);
+        Self::install_source(lineage, NOTES, compiler).await
+    }
+
+    /// Installs what the compiler that `select` chooses makes of `source`.
+    async fn install_source(lineage: u8, source: &str, select: impl FnOnce(&str)) -> Self {
         use commonfabric_core_compiler::PlanLock;
         let mut notes = Self::start(lineage).await;
         let (target, name) = (notes.target, notes.lock.lineage.clone());
-        other_compiler::select(&name, version, edit);
-        let (saved, _) = notes.save(NOTES, options(1, Condition::First)).await;
+        select(&name);
+        let (saved, _) = notes.save(source, options(1, Condition::First)).await;
         other_compiler::clear(&name);
         let SaveResult::Accepted { lock, .. } = saved else {
             panic!("{saved:?}")
@@ -7291,11 +7862,28 @@ impl Notes {
     /// Checks the source, then saves it. Returns the message of the refusal,
     /// which has to be the same for both, or the changes that the check lists.
     async fn update(&mut self, source: &str) -> Result<Vec<String>, String> {
-        let first = Condition::ExpectedRevision(1);
-        let mut check = options(20, first);
+        self.update_without(source, &[]).await
+    }
+
+    /// The same, where `source` no longer has the uses of patterns that `retired` names.
+    async fn update_without(
+        &mut self,
+        source: &str,
+        retired: &[&str],
+    ) -> Result<Vec<String>, String> {
+        let [mut check, mut save] =
+            [20, 21].map(|nonce| options(nonce, Condition::ExpectedRevision(1)));
+        for options in [&mut check, &mut save] {
+            let edits = retired.iter().map(|name| LockEdit {
+                section: "derivedSites".into(),
+                name: name.to_string(),
+                rename_to: None,
+            });
+            options.edits = edits.collect();
+        }
         check.check = true;
         let (checked, report) = self.save(source, check).await;
-        let (saved, _) = self.save(source, options(21, first)).await;
+        let (saved, _) = self.save(source, save).await;
         match (checked, saved) {
             (SaveResult::Refused, SaveResult::Accepted { .. }) => {
                 assert!(report.checked());
@@ -7335,6 +7923,17 @@ fn stricter(plan: &mut ExecutablePlan) {
         }
     }
     assert_ne!(changed, 0);
+}
+
+/// The same for each view that states its readers. The fields keep theirs.
+fn stricter_views(plan: &mut ExecutablePlan) {
+    let relations = plan.relations.values();
+    let stored = relations.flat_map(|relation| relation.fields.values());
+    let stored: Vec<_> = stored
+        .filter_map(|field| Some((field.floor?, plan.policies[&field.floor?].clone())))
+        .collect();
+    stricter(plan);
+    plan.policies.extend(stored);
 }
 
 /// The older compiler dropped the declaration, so everybody could read each field.
@@ -7427,6 +8026,280 @@ async fn a_save_by_an_older_compiler_keeps_the_labels_of_a_newer_one() {
             && message.contains("because a newer compiler made that plan"),
         "{message}"
     );
+    notes.server.stop().await;
+}
+
+/// A pattern that `Notes` can embed.
+const CARD: &str = r#"
+type Shown = { shown: Confidential<string, Members> };
+const Card = pattern<{ text: Confidential<string, Members> }, Shown>((s) => ({
+    shown: s.text, [UI]: <b>{s.text}</b>,
+}));
+"#;
+
+/// A pattern that puts `Card` in another place.
+const FRAME: &str = r#"
+const Frame = pattern((s: PatternState<{ text: Confidential<string, Members> }>) => ({
+    [UI]: <section><Card text={s.text} /></section>,
+}));
+"#;
+
+const NEVER_RELAX: &str = r#"}), { runtimeUpdates: "never-relax" });"#;
+
+/// `Notes` with the patterns `declared`, of which its page shows `used`.
+fn embedding(declared: &str, used: &str) -> String {
+    let view = format!("flip: flip(s), [UI]: <main><{used} text={{s.note}} /></main>,");
+    NOTES
+        .replace("handler, pattern,", "handler, pattern, UI,")
+        .replace(
+            "export const Notes",
+            &format!("{declared}export const Notes"),
+        )
+        .replace("flip: flip(s),", &view)
+}
+
+fn runtime_updates(space: Space, lineage: u8, never_relax: bool, nonce: u8) -> EventMessage {
+    let lineage = Value::Bytes([lineage; 32].to_vec());
+    let args = arguments(&[(1, lineage), (2, Value::Bool(never_relax))].into()).unwrap();
+    event(space, nonce, SpaceVerbId::RuntimeUpdates, args, None)
+}
+
+/// T-LIFE-32. Only the compiler loosened something: a label of stored rows, that of a
+/// view, or one of an embedded pattern. An owner states that this waits for an owner.
+#[tokio::test]
+async fn a_save_does_not_loosen_what_an_owner_keeps_from_runtime_updates() {
+    let embedded = embedding(CARD, "Card");
+    for (lineage, source) in [(95, NOTES), (96, NOTES), (97, &embedded)] {
+        let older = |name: &str| match lineage {
+            95 => other_compiler::select(name, "0.0.0", stricter),
+            96 => other_compiler::select(name, "0.0.0", stricter_views),
+            _ => other_compiler::select_linked(name, "0.0.0", stricter),
+        };
+        let mut notes = Notes::install_source(lineage, source, older).await;
+        let edited = format!("{source}// edited\n");
+        let state = runtime_updates(notes.target, lineage, true, 5);
+        let withdraw = runtime_updates(notes.target, lineage, false, 6);
+
+        let mut reader = notes.server.connect(3).await;
+        let reply = invoke(&mut reader, state.clone()).await;
+        let refusal = cross_space_verbs::refused(&reply.replies[0].kind);
+        assert_eq!(refusal, Some(ReasonClass::Role(Role::Owner)), "{reply:?}");
+
+        assert_eq!(result(&invoke(&mut notes.owner, state).await), &Value::Unit);
+        assert_hidden(&mut reader, notes.target, 8).await;
+        let statements = rows(&mut reader, notes.target, 19, None).await;
+        assert_eq!(ids(&statements), vec![[lineage; 32]]);
+        let mut held = vec![(edited.clone(), vec![])];
+        if lineage == 97 {
+            // The same pattern in another place is no way past the statement.
+            let moved = embedding(&format!("{CARD}{FRAME}"), "Frame");
+            held.push((moved, vec!["entry#Notes/apply:entry#Card"]));
+        }
+        for (next, retired) in held {
+            let message = notes.update_without(&next, &retired).await.unwrap_err();
+            assert!(
+                message
+                    .starts_with("The compiler and not the source changed this: confidentiality")
+                    && message.contains("An owner states"),
+                "{lineage}: {message}"
+            );
+        }
+
+        let reply = invoke(&mut notes.owner, withdraw).await;
+        assert_eq!(result(&reply), &Value::Unit);
+        let mut reader = notes.server.connect(3).await;
+        assert!(ids(&rows(&mut reader, notes.target, 19, None).await).is_empty());
+        let changes = notes.update(&edited).await.unwrap();
+        assert!(
+            changes.iter().all(|c| c.ends_with("(runtime update)")),
+            "{lineage}: {changes:?}"
+        );
+        notes.server.stop().await;
+    }
+}
+
+/// T-LIFE-32. An agent has its person's access, so it makes the statement when the
+/// owner tells it to. All members see the statement. A session that stated a bound on
+/// what it reads therefore cannot change it (IDENT-26).
+#[tokio::test]
+async fn an_agent_of_an_owner_forbids_runtime_relaxations_unless_its_reads_are_bounded() {
+    let older = |name: &str| other_compiler::select(name, "0.0.0", stricter);
+    let mut notes = Notes::install_source(99, NOTES, older).await;
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(3).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    );
+    let link = link.unwrap().encode().unwrap();
+    let bounded = Scope {
+        reads: Some(vec![key(1).did().clone()]),
+        ..Scope::ALL
+    };
+    let edited = format!("{NOTES}// edited\n");
+    for (scope, never_relax, nonce) in [(None, true, 5), (Some(bounded), false, 6)] {
+        let refused = scope.is_some();
+        let scope = scope.map(|scope| scope.encode().unwrap());
+        let (mut agent, control) = notes.server.scoped(3, vec![link.clone()], scope).await;
+        assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+        let state = runtime_updates(notes.target, 99, never_relax, nonce);
+        let reply = invoke(&mut agent, state).await;
+        if refused {
+            let refusal = cross_space_verbs::refused(&reply.replies[0].kind);
+            assert_eq!(refusal, Some(ReasonClass::Policy), "{reply:?}");
+        } else {
+            assert_eq!(result(&reply), &Value::Unit);
+        }
+        let message = notes.update(&edited).await.unwrap_err();
+        assert!(message.contains("An owner states"), "{message}");
+    }
+    notes.server.stop().await;
+}
+
+/// T-LIFE-32. The source states it. A next version cannot drop the statement and take
+/// what the compiler loosened. It can state the stricter label itself.
+#[tokio::test]
+async fn a_save_does_not_loosen_what_the_source_keeps_from_runtime_updates() {
+    let stated = NOTES.replace("}));", NEVER_RELAX);
+    assert_ne!(stated, NOTES);
+    let older = |name: &str| other_compiler::select(name, "0.0.0", stricter);
+    let mut notes = Notes::install_source(98, &stated, older).await;
+    let edited = format!("{stated}// edited\n");
+    for next in [edited.as_str(), NOTES] {
+        let message = notes.update(next).await.unwrap_err();
+        assert!(
+            message.starts_with("The compiler and not the source changed this: confidentiality")
+                && message.contains("The source states")
+                && !message.contains("allow"),
+            "{message}"
+        );
+    }
+    let state = runtime_updates(notes.target, 98, true, 5);
+    assert_eq!(result(&invoke(&mut notes.owner, state).await), &Value::Unit);
+    let message = notes.update(&edited).await.unwrap_err();
+    assert!(
+        message.contains("The source and an owner state"),
+        "{message}"
+    );
+
+    let both = r#"readonly [User<"OWNER">, User<"READER">]"#;
+    let strict = stated.replace(both, r#"readonly [User<"OWNER">]"#);
+    assert_ne!(strict, stated);
+    notes.update(&strict).await.unwrap();
+    notes.server.stop().await;
+}
+
+/// T-LIFE-32. Only the source of the embedded pattern states it, and the pattern that
+/// embeds it changed nothing.
+#[tokio::test]
+async fn a_statement_in_an_embedded_pattern_holds_where_another_one_shows_it() {
+    let source = embedding(&CARD.replace("}));", NEVER_RELAX), "Card");
+    let older = |name: &str| other_compiler::select_linked(name, "0.0.0", stricter);
+    let mut notes = Notes::install_source(94, &source, older).await;
+    let message = notes
+        .update(&format!("{source}// edited\n"))
+        .await
+        .unwrap_err();
+    assert!(message.contains("The source states"), "{message}");
+    // Without the embedded pattern nothing is left of what the compiler loosened.
+    notes.update(NOTES).await.unwrap();
+    notes.server.stop().await;
+}
+
+/// T-LIFE-32. A server that went back to an older compiler cannot tell what this one
+/// loosens. The save goes through and says so.
+#[tokio::test]
+async fn a_save_says_where_it_could_not_check_what_the_compiler_loosened() {
+    let mut notes = Notes::install_version(92, "1000000", stricter_views).await;
+    let edited = format!("{NOTES}// edited\n");
+    for stated in [false, true] {
+        if stated {
+            let state = runtime_updates(notes.target, 92, true, 5);
+            assert_eq!(result(&invoke(&mut notes.owner, state).await), &Value::Unit);
+        }
+        let mut check = options(20, Condition::ExpectedRevision(1));
+        check.check = true;
+        let (_, report) = notes.save(&edited, check).await;
+        assert!(report.checked());
+        let notices = report.check_notices.iter();
+        let notices: Vec<_> = notices.filter(|n| n.rule == "never-relax").collect();
+        assert_eq!(notices.len(), usize::from(stated), "{notices:?}");
+        assert!(notices.iter().all(|n| {
+            n.message
+                .contains("because a newer compiler made that plan")
+        }));
+    }
+    let last = options(21, Condition::ExpectedRevision(1));
+    let (saved, _) = notes.save(&edited, last).await;
+    let SaveResult::Accepted { diagnostics, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    assert!(diagnostics.iter().any(|d| d.rule == "never-relax"));
+    notes.server.stop().await;
+}
+
+/// T-LIFE-32. A branch rehearsed the update before an owner stated that none may
+/// loosen the pattern. Neither its merge nor a new rehearsal gets past that.
+#[tokio::test]
+async fn a_rehearsal_and_a_merge_keep_what_an_owner_states() {
+    let mut notes = Notes::install(93, stricter).await;
+    let target = notes.target;
+    let mut branches = vec![];
+    for nonce in [3, 4] {
+        let base = one(notes.position.to_le_bytes());
+        let fork = event(target, nonce, SpaceVerbId::Branch, base, None);
+        let Value::Bytes(id) = result(&invoke(&mut notes.owner, fork).await).clone() else {
+            panic!()
+        };
+        branches.push(id);
+    }
+    let edited = format!("{NOTES}// edited\n");
+    let on_branch = |id: &[u8], nonce| {
+        let mut options = options(nonce, Condition::ExpectedRevision(1));
+        options.branch = Some(u64::from_le_bytes(id.try_into().unwrap()));
+        options
+    };
+    let (rehearsed, _) = notes.save(&edited, on_branch(&branches[0], 5)).await;
+    assert!(
+        matches!(rehearsed, SaveResult::Accepted { .. }),
+        "{rehearsed:?}"
+    );
+    let state = runtime_updates(target, 93, true, 6);
+    assert_eq!(result(&invoke(&mut notes.owner, state).await), &Value::Unit);
+
+    let branch = u64::from_le_bytes(branches[0].as_slice().try_into().unwrap());
+    let view = rows(&mut notes.server.connect(1).await, target, 8, Some(branch)).await;
+    let edits = commonfabric_core_protocol::payload::decode_projection(&view, false).unwrap();
+    assert!(edits.values().flatten().any(|edit| {
+        let commonfabric_core_protocol::payload::Edit::Update { fields, .. } = edit else {
+            return false;
+        };
+        fields
+            .get(&10)
+            .and_then(Option::as_ref)
+            .and_then(|f| f.value.as_ref())
+            == Some(&commonfabric_core_store::schema::Value::Bool(true))
+    }));
+
+    let (refused, _) = notes.save(&edited, on_branch(&branches[1], 7)).await;
+    let SaveResult::Rejected { diagnostics } = refused else {
+        panic!("{refused:?}")
+    };
+    let message = &diagnostics[0].message;
+    assert!(message.contains("An owner states"), "{message}");
+    let merge = event(
+        target,
+        8,
+        SpaceVerbId::Merge,
+        one(branches[0].clone()),
+        None,
+    );
+    let merged = invoke(&mut notes.owner, merge).await;
+    assert_merge(result(&merged), &[Some(ReasonClass::Invalid)]);
     notes.server.stop().await;
 }
 
@@ -7675,23 +8548,28 @@ type Private = Confidential<Default<string, "">, readonly [User]>;
 type State = {{secret: Private; kept: Private; log: Default<string, "">}};
 const keep = handler<{{text: string}}, State>(({{text}}, s) => {{ s.kept = text; }});
 const say = handler<{{text: string}}, State>(({{text}}, s) => {{ s.log = `${{s.log}}${{text}}`; }});
+const touch = handler<void, State>((_, s) => {{ s.log = "touched"; }});
 const hide = handler<void, State>((_, s) => {{ s.secret = "a secret"; }});
 export const Requests = pattern((s: PatternState<State>) => {{
     const store = keep(s);
     const speak = say(s);
     {request}
-    return {{store, speak, hide: hide(s), state: {state}.pending ? "waits" : "done"}};
+    return {{store, speak, touch: touch(s), hide: hide(s), state: {state}.pending ? "waits" : "done"}};
 }});
 "#
         )
     };
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
     let done = || Value::text(&"done".into());
     // For a person who may not know that the request was sent (LANG-136).
     let waits = || Value::text(&"waits".into());
-    for (n, first, second) in [(10, secret, public), (11, public, secret)] {
+    for (n, first, second, write) in [
+        (10, secret, public, true),
+        (11, public, secret, true),
+        (12, public, secret, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
         let target = (id(n), create(&mut owner, &genesis(n, 1, 7)).await);
         let join = SpaceVerb::Grant(person(3), Role::Reader);
         commit(&mut owner, target, 3, join).await;
@@ -7712,7 +8590,10 @@ export const Requests = pattern((s: PatternState<State>) => {{
             panic!("{frame:?}")
         };
         let app = (target.0, instance.as_slice().try_into().unwrap());
-        invoke_unit(&mut owner, app, "hide", 5).await;
+        // A write starts the request. Touch the log to leave the secret
+        // at its default in the case without a writer.
+        let start = if write { "hide" } else { "touch" };
+        invoke_unit(&mut owner, app, start, 5).await;
         until_shown(&mut owner, app, state, done()).await;
 
         // The first save makes the request continue the row. The third gives the
@@ -7724,7 +8605,11 @@ export const Requests = pattern((s: PatternState<State>) => {{
                 _ => second.1.to_owned(),
             };
             let mut reader = server.connect(3).await;
-            if first == secret {
+            // A stored input can itself be private. Otherwise the reader
+            // sees a private call as pending, even after a rename.
+            if write && (if revision == 1 { first } else { second }) == secret {
+                assert_hidden(&mut reader, app, state).await;
+            } else if first == secret {
                 assert_value(&rows(&mut reader, app, state, None).await, waits());
             } else {
                 assert_value(&rows(&mut reader, app, state, None).await, done());
@@ -7750,18 +8635,19 @@ export const Requests = pattern((s: PatternState<State>) => {{
                 panic!("{saved:?} {report:?}")
             };
             lock = String::from_utf8(next).unwrap();
-            invoke_unit(&mut owner, app, "hide", 8 + revision as u8).await;
+            let verb = if revision == 3 { "hide" } else { start };
+            invoke_unit(&mut owner, app, verb, 8 + revision as u8).await;
             until_shown(&mut owner, app, state, done()).await;
         }
         // The new run has a row of its own, with the label of its own input.
         let mut reader = server.connect(3).await;
         if second == secret {
-            assert_value(&rows(&mut reader, app, state, None).await, waits());
+            assert_hidden(&mut reader, app, state).await;
         } else {
             assert_value(&rows(&mut reader, app, state, None).await, done());
         }
+        server.stop().await;
     }
-    server.stop().await;
 }
 
 #[path = "support/referenced_rows.rs"]

@@ -94,6 +94,8 @@ pub(super) fn same_access(a: &BrowserPolicy, b: &BrowserPolicy) -> bool {
         && same(&a.access.facts, &b.access.facts)
         && same(&a.access.display, &b.access.display)
         && a.access.required == b.access.required
+        && a.access.limit == b.access.limit
+        && a.access.granted == b.access.granted
 }
 
 /// Where the call whose states `relation` holds is made, and in which scope.
@@ -359,6 +361,24 @@ impl States<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_of_limit_or_grant_refreshes_the_states_of_calls() {
+        let before = BrowserPolicy::default();
+        let mut after = before.clone();
+        assert!(same_access(&before, &after));
+        after.access.limit = Some(vec![vec![Atom::User("Ada".into())]]);
+        assert!(!same_access(&before, &after));
+        after.access.limit = None;
+        after.access.granted = Some(commonfabric_core_exec::cfc::Granted {
+            facts: vec![Atom::User("Ben".into())],
+            limit: None,
+        });
+        assert!(!same_access(&before, &after));
+        let granted = after.clone();
+        after.access.granted.as_mut().unwrap().limit = Some(vec![]);
+        assert!(!same_access(&granted, &after));
+    }
 
     /// The state of a call in a list has the calling row as its owner, so only
     /// its fields tell whose it is.

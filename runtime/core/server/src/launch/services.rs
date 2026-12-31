@@ -13,6 +13,7 @@ use crate::{
     HostResult,
     connectors::{
         AGENTS, Connector, Delivery, Registry, Reply, answered_by,
+        embed::Embed,
         http::{HttpConfig, HttpConnector, HttpRequest},
         model::ModelConnector,
         note_refusal, service_id,
@@ -43,11 +44,17 @@ pub(super) struct Service {
     methods: Option<Vec<String>>,
     response_headers: Option<Vec<String>>,
     models: Option<Vec<String>>,
+    model: Option<String>,
+    dimension: Option<usize>,
 
     /// A header that repeats the name of the model, for a gateway that routes
     /// by it.
     model_header: Option<String>,
     idempotency_header: Option<String>,
+
+    /// Whether a request costs money, so that it counts against the daily numbers
+    /// of its space. Models and embeddings always count. The others default to false.
+    paid: Option<bool>,
 
     /// Whether the service performs a request only once that arrives twice with
     /// the same key.
@@ -65,6 +72,8 @@ enum Kind {
     Post,
     /// Chat completions.
     Model,
+    /// Vectors of one model and length.
+    Embed,
 }
 
 impl Kind {
@@ -73,6 +82,7 @@ impl Kind {
             Self::Http => "http",
             Self::Post => "post",
             Self::Model => "model",
+            Self::Embed => "embed",
         }
     }
 }
@@ -95,6 +105,9 @@ struct Limits {
     request_ms: u64,
     max_response_bytes: usize,
     max_retries: u32,
+
+    /// For each person, in a second.
+    max_requests: u32,
 }
 
 impl Default for Limits {
@@ -104,6 +117,7 @@ impl Default for Limits {
             request_ms: 60 * 60 * 1000,
             max_response_bytes: 256 * 1024,
             max_retries: 0,
+            max_requests: 64,
         }
     }
 }
@@ -231,12 +245,15 @@ impl Service {
     fn check_fields(&self) -> HostResult<()> {
         let http = self.kind == Kind::Http;
         let model = self.kind == Kind::Model;
+        let embed = self.kind == Kind::Embed;
         for (field, given, allowed) in [
             ("methods", self.methods.is_some(), http),
             ("response_headers", self.response_headers.is_some(), http),
+            ("model", self.model.is_some(), embed),
+            ("dimension", self.dimension.is_some(), embed),
             ("models", self.models.is_some(), model),
             ("model_header", self.model_header.is_some(), model),
-            ("idempotent", self.idempotent.is_some(), !model),
+            ("idempotent", self.idempotent.is_some(), !model && !embed),
         ] {
             if given && !allowed {
                 let kind = self.kind.name();
@@ -249,7 +266,9 @@ impl Service {
     fn recipient(&self) -> HostResult<Recipient> {
         match (self.recipient, self.kind) {
             (Some(Audience::Everyone), _) => Ok(Recipient::Everyone),
-            (Some(Audience::Deployment), _) | (None, Kind::Model) => Ok(Recipient::Deployment),
+            (Some(Audience::Deployment), _) | (None, Kind::Model | Kind::Embed) => {
+                Ok(Recipient::Service)
+            }
             (None, _) => Err(
                 "The field \"recipient\" is missing. Write \"deployment\" if only \
                  the service learns what it receives, and \"everyone\" if others can see it or \
@@ -297,7 +316,7 @@ impl Service {
         });
         // A page can only read, and reading twice is the same as reading once.
         let (repeatable, idempotent) = match self.kind {
-            Kind::Model => (true, true),
+            Kind::Model | Kind::Embed => (true, true),
             Kind::Post => (false, false),
             Kind::Http => (
                 methods.contains(&Method::GET),
@@ -311,15 +330,24 @@ impl Service {
                 "Only a service that is \"idempotent\" can have a limit \"max_retries\"".into(),
             );
         }
-        let sink_id = service_id(name, self.kind.name(), lower.as_ref());
+        if limits.max_requests == 0 {
+            return Err("The limit \"max_requests\" must not be 0".into());
+        }
+        // An unsent request of another model must never reach this one.
+        let sink_id = if self.kind == Kind::Embed {
+            let model = self.model.as_ref().ok_or("Missing embedding model")?;
+            let dimension = self.dimension.ok_or("Missing embedding dimension")?;
+            service_id(name, &format!("embed/{dimension}/{model}"), None)
+        } else {
+            service_id(name, self.kind.name(), lower.as_ref())
+        };
         let spec = SinkSpec {
             sink_id,
-            ceiling: vec![],
             integrity: vec![answered_by(name)],
-            response_confidentiality: vec![],
             repeatable,
             idempotent,
             max_retries: limits.max_retries,
+            max_requests: limits.max_requests,
             max_response_bytes: limits.max_response_bytes,
             recipient,
         };
@@ -349,6 +377,9 @@ impl Service {
             timeout: Duration::from_millis(limits.attempt_ms),
             max_response_bytes: limits.max_response_bytes,
         };
+        if matches!(self.kind, Kind::Model | Kind::Embed) || self.paid == Some(true) {
+            registry.set_paid(sink_id);
+        }
         let lifetime = Duration::from_millis(limits.request_ms);
         match self.kind {
             Kind::Http => {
@@ -379,6 +410,14 @@ impl Service {
                     return Err("The path of the address is invalid".into());
                 }
                 registry.register(name, lifetime, spec, post)
+            }
+            Kind::Embed => {
+                let embed = Embed::new(config, self.model.unwrap(), self.dimension.unwrap())
+                    .map_err(|_| "Invalid embedding model, dimension, address or limit")?;
+                let binding = embed.binding();
+                registry.register(name, lifetime, spec, embed)?;
+                registry.embeddings.insert(sink_id, binding);
+                Ok(())
             }
             Kind::Model => {
                 let header = self.model_header.as_deref().map(str::parse).transpose();
@@ -438,6 +477,17 @@ mod tests {
     }
 
     #[test]
+    fn a_model_always_counts_against_the_daily_limit() {
+        let registry = load(json!({
+            "model": { "kind": "model", "address": "https://models.example/v1/chat/completions",
+                "credential_file": "model.json", "models": ["small"], "paid": false },
+        }))
+        .unwrap();
+        let model = registry.service(&Text::from("model")).unwrap();
+        assert_eq!(registry.daily(&model.spec.sink_id, false), Some(5_000));
+    }
+
+    #[test]
     fn an_entry_needs_only_its_kind_its_address_and_who_receives() {
         let registry = load(json!({
             "model": { "kind": "model", "address": "https://models.example/v1/chat/completions",
@@ -457,10 +507,10 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                (true, true, Recipient::Deployment),
+                (true, true, Recipient::Service),
                 (true, true, Recipient::Everyone),
-                (true, false, Recipient::Deployment),
-                (false, true, Recipient::Deployment),
+                (true, false, Recipient::Service),
+                (false, true, Recipient::Service),
             ]
         );
         assert_eq!(service("model").lifetime, Duration::from_secs(3600));
@@ -481,6 +531,10 @@ mod tests {
             let address = format!("http://127.0.0.1:{port}/");
             json!({ "kind": "http", "address": address, "recipient": "deployment" })
         };
+        let embed = |model: &str, dimension: usize| json!({ "kind": "embed", "address": "http://127.0.0.1:1/v1/embeddings", "model": model, "dimension": dimension });
+        let encoder = id("one", embed("small", 3));
+        assert_ne!(encoder, id("one", embed("large", 3)));
+        assert_ne!(encoder, id("one", embed("small", 4)));
         let first = id("one", http(1));
         assert_eq!(first, id("one", http(2)));
         assert_ne!(first, id("two", http(1)));
@@ -576,6 +630,8 @@ mod tests {
         }
         refused(http("methods", json!(["TRACE"])), "must be an origin");
         refused(http("limits", json!({ "attempt_ms": 0 })), "must not be 0");
+        let none = json!({ "max_requests": 0 });
+        refused(http("limits", none), "\"max_requests\" must not be 0");
         refused(
             http("limits", json!({ "request_ms": 0 })),
             "no valid time limit",
@@ -598,6 +654,23 @@ mod tests {
                 "models": ["a", "b\nc"], "model_header": "x-model" }),
             "\"models\" needs at least one name",
         );
+        // The binary components alone fit in eight bytes, the HTTP reply cannot.
+        refused(
+            json!({ "kind": "embed", "address": "https://example.org/",
+                "model": "tiny", "dimension": 2, "limits": { "max_response_bytes": 8 } }),
+            "Invalid embedding",
+        );
+        for (model, dimension, error) in [
+            (None, Some(3), "Missing embedding model"),
+            (Some("tiny"), None, "Missing embedding dimension"),
+            (Some(" "), Some(3), "Invalid embedding"),
+            (Some("tiny"), Some(0), "Invalid embedding"),
+        ] {
+            refused(
+                json!({"kind": "embed", "address": "https://example.org/", "model": model, "dimension": dimension}),
+                error,
+            );
+        }
         let error = load(json!({ AGENTS: http("limits", json!({})) }))
             .err()
             .unwrap();

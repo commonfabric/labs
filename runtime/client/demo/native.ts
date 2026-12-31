@@ -13,6 +13,7 @@ import {
   RowClientHost,
   WebSocketRowTransport,
 } from "../src/mod.ts";
+import { pageFeatures } from "../src/trusted/interaction.ts";
 import { browserFixture, openSession } from "./session.ts";
 
 const url = new URL(location.href);
@@ -21,20 +22,25 @@ const { origin, signers } = browserFixture(viewer);
 const editors = JSON.parse(
   document.getElementById("editors")?.textContent ?? "{}",
 );
+// The drawing can open visible parts while the worker loads the core.
+const worker = openWorkerCore(
+  new URL("/commonfabric_core_wasm.wasm", location.href),
+  new URL("/main.js", location.href),
+);
 const { frame, planHash, sub, request, sessionId, socket, viewers, token } =
   await openSession(
     origin,
     viewer,
     { root: editors, index: Number(url.searchParams.get("instance")) },
     signers,
-  );
+    [...pageFeatures, "first-drawing"],
+  ).catch((error) => {
+    worker.close();
+    throw error;
+  });
 const root = document.getElementById("app")!;
 registerComponents();
 selectViewer(root, viewers, viewer);
-const worker = openWorkerCore(
-  new URL("/commonfabric_core_wasm.wasm", location.href),
-  new URL("/main.js", location.href),
-);
 const host = new RowClientHost({
   document,
   root,
@@ -56,11 +62,12 @@ const host = new RowClientHost({
   onError: console.error,
   onRenderIssues: (issues) => console.error(JSON.stringify(issues)),
   onSubscriptionRefused: () => console.error("View refused"),
-  renderer: {
-    components: componentBindings,
-    files: sub.instance && sub.branch === undefined
+  files: (sub) =>
+    sub.instance && sub.branch === undefined
       ? fileSession(new URL(origin), () => token, sub.space, sub.instance)
       : undefined,
+  renderer: {
+    components: componentBindings,
     onRefused: () => console.warn("Action refused"),
   },
 });

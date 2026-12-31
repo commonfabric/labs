@@ -3,8 +3,8 @@
 import {
   DeploymentUnavailable,
   newestBuild,
-  reloadForUpdate,
   type SignedDescription,
+  storeThenReload,
 } from "@commonfabric/client";
 import {
   type Bytes,
@@ -28,11 +28,14 @@ import {
 } from "../../../client/src/host/pending-events.ts";
 import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
 import {
+  type DefaultRoots,
   directoryEndpoint,
   directorySocket,
   discontinuity,
   sessionSocket,
 } from "../../../client/src/host/transport.ts";
+
+import { unknownOutcomeMessage } from "./refusal.ts";
 
 export { RowDisconnected, sessionSocket };
 
@@ -44,6 +47,50 @@ const CORE = "commonfabric_core_wasm.wasm";
 /** Shown if a page has a plan that its build cannot read, and stays open. */
 const UNREADABLE = "This page needs another version of Common Fabric, " +
   "which could not be loaded. Reload the page to try again.";
+
+/** Where a tab keeps which builds it has loaded because a server asked. */
+const UPDATES = "cf.row.updates";
+
+/** The builds in the tab's record at `key`. */
+function loadedBuilds(key: string) {
+  return sessionStorage.getItem(key)?.split(" ") ?? [];
+}
+
+/** Adds a build to the tab's record at `key`. */
+function recordBuild(key: string, build: string) {
+  sessionStorage.setItem(key, [...loadedBuilds(key), build].join(" "));
+}
+
+/** The server asks for a newer build, and the tab has loaded the newest. */
+export class AnotherVersionNeeded extends Error {
+  /** Constructs an instance with the message for the person. */
+  constructor(options?: ErrorOptions) {
+    super("This page needs another version of Common Fabric.", options);
+  }
+}
+
+/** Whether a session ended because the page needs a newer build (CONN-21). */
+export function asksForUpdate(message: EndSession) {
+  return message.kind === "closing"
+    ? message.reason === "features"
+    : message.reason === "update-required";
+}
+
+/**
+ * Records that the tab loads `build` because a server asked for a newer one.
+ * Throws `AnotherVersionNeeded` if the tab has done so before, or if it cannot
+ * keep the record: a build that does not help must not load forever.
+ */
+export function claimUpdate({ manifest }: VerifiedBuild) {
+  try {
+    if (!loadedBuilds(UPDATES).includes(manifest.identifier)) {
+      return recordBuild(UPDATES, manifest.identifier);
+    }
+  } catch (cause) {
+    throw new AnotherVersionNeeded({ cause });
+  }
+  throw new AnotherVersionNeeded();
+}
 
 /** Verified assets, including the worker and core. */
 export type VerifiedBuild = Awaited<ReturnType<typeof newestBuild>>;
@@ -64,9 +111,19 @@ export interface Deployment {
 
   /** Live channels owned by a shell tab, shared across its authenticated sessions. */
   channels?: {
+    /** Whether a session is open, or waits for its handshake. */
+    readonly inUse: boolean;
+
     open(
       login?: boolean,
-    ): Promise<{ socket: WebSocket; homeRoot?: string; profileRoot?: string }>;
+    ): Promise<
+      {
+        socket: WebSocket;
+        homeRoot?: string;
+        profileRoot?: string;
+        defaultRoots?: DefaultRoots;
+      }
+    >;
     refresh(delay?: number): Promise<void>;
     close(): void;
   };
@@ -135,11 +192,19 @@ export async function browserDeployment(
         BigInt(date + 1000 * Math.floor((performance.now() - received) / 1000))
       : undefined,
     channels: {
+      get inUse() {
+        return sockets.inUse;
+      },
       async open(login) {
         if (refreshing) await refreshing;
         if (closed) throw new Error("Deployment closed");
-        const { socket, homeRoot, profileRoot } = endpoint;
-        return { socket: sockets.open(socket, login), homeRoot, profileRoot };
+        const { socket, homeRoot, profileRoot, defaultRoots } = endpoint;
+        return {
+          socket: sockets.open(socket, login),
+          homeRoot,
+          profileRoot,
+          defaultRoots,
+        };
       },
       refresh(delay = 0) {
         if (!refreshing) {
@@ -223,13 +288,26 @@ export class RowSession {
   readonly #watchers = new Set<() => void>();
   readonly #views = new Set<(outcome: EventOutcome) => void>();
   readonly #discarded = new Set<string>();
+
+  /** One promise for each view that has to subscribe on the new connection. */
+  readonly #subscribing = new Set<Promise<void>>();
+  #joining?: Promise<void>;
+  #interrupted?: PromiseWithResolvers<void>;
+  /** Receipts that also belong to views joining during the check. */
+  #answers?: Parameters<Recovered>[];
+
   readonly #generations = new Map<string, bigint>();
   readonly #rows = new Map<
     string,
     Map<number, { baseline: Bytes; positions: Positions }>
   >();
+  /** The socket of the last new session that a view moved to. */
+  #opened?: WebSocket;
   #wake?: () => void;
   #paused = false;
+  #closed = false;
+  #leaving = false;
+  #replacing?: Promise<boolean>;
   #connecting = false;
   #retry?: ReturnType<typeof setTimeout>;
 
@@ -257,12 +335,33 @@ export class RowSession {
     );
   }
 
+  /** Whether the journal is asking for the outcome of this event. */
+  awaitingOutcome(id: string): boolean {
+    return this.#store.isHeld(id);
+  }
+
   /** Actions still waiting for terminal receipts, in submission order. */
   get pending() {
     return this.#store.actions;
   }
 
-  /** The actions without a final answer, grouped by space, oldest first. */
+  /**
+   * The waiting actions that the server may not have read on the connection
+   * that the view uses, and the later ones that depend on them.
+   */
+  get unread() {
+    return this.#store.unread;
+  }
+
+  /** The waiting actions that are lost with this page. */
+  get unsaved() {
+    return this.#store.unsaved;
+  }
+
+  /**
+   * The actions that wait for an answer in this session, grouped by space,
+   * oldest first.
+   */
   get waiting() {
     return this.#store.waiting;
   }
@@ -312,6 +411,20 @@ export class RowSession {
     return count;
   }
 
+  /**
+   * Gives up the waiting actions `ids`, also in storage, so that no later page
+   * sends them. If the server has run an action already, its effect stays.
+   */
+  async forget(ids: ReadonlySet<string>) {
+    await this.#store.forget(ids);
+    this.#changed();
+  }
+
+  /** Records that the connection of the view is lost, and its sends with it. */
+  disconnected() {
+    this.#store.disconnected();
+  }
+
   /** Whether the person discarded the action, so that no reason is shown. */
   discarded(clientEventId: string) {
     return this.#discarded.has(clientEventId);
@@ -322,9 +435,17 @@ export class RowSession {
     return this.#paused;
   }
 
+  /**
+   * Whether the page is being replaced, after the unconfirmed actions were
+   * stored or the person chose to go on without them.
+   */
+  get leaving() {
+    return this.#leaving;
+  }
+
   /** Registers the mounted view's settlement check while receipts are pending. */
   hasPendingReplay(wake: () => void) {
-    if (!this.pending.length) return false;
+    if (!this.waiting.length) return false;
     this.#wake = wake;
     return true;
   }
@@ -343,6 +464,7 @@ export class RowSession {
       // The saved actions wait from now on, also while there is no connection.
       this.#changed();
       await this.#peer.connect(this.#principal);
+      this.#store.nextSession();
       await this.#peer.subscribeFresh();
       await this.#resume();
     } finally {
@@ -354,17 +476,77 @@ export class RowSession {
   /**
    * Checks uncertain events against the replacement connection. Several views
    * can move to it at once. The last check covers all of them, so each result
-   * goes to every view that has asked and is not released.
+   * goes to every view that has asked and is not released. It waits until each
+   * view has `subscribed`, since the answer can be for any of them.
+   * `opened` identifies a new session. A gap on the same socket leaves it out.
    */
-  async reconnected(recovered?: Recovered) {
+  reconnected(
+    recovered?: Recovered,
+    opened?: WebSocket,
+    subscribed?: Promise<void>,
+  ) {
     if (recovered) this.#recovered.add(recovered);
+    if (opened && opened !== this.#opened) {
+      this.#opened = opened;
+      this.#store.nextSession();
+    }
+    // With no receipt to look up, the connection can be ready while the
+    // worker still loads. A view joining a check can still get its answers
+    // after the last action has left the journal.
+    if (!this.#joining && !this.pending.length) {
+      this.#store.stopRecovery();
+      return Promise.resolve();
+    }
+    if (subscribed) this.#subscribing.add(subscribed);
+    return this.#joining ??= this.#resumeViews();
+  }
+
+  async #resumeViews() {
+    // A retry from the last connection must not ask while the views open.
+    this.#store.stopRecovery();
     this.#connecting = true;
+    this.#interrupted = Promise.withResolvers<void>();
+    if (this.#paused) this.#interrupted.resolve();
+    const answers: Parameters<Recovered>[] = [];
+    this.#answers = answers;
     try {
+      do {
+        await this.#waitForViews();
+      } while (this.#subscribing.size);
+      if (this.#paused) return;
       await this.#resume();
     } finally {
-      this.#connecting = false;
+      try {
+        // A view can join after the first receipt has left the journal.
+        while (this.#subscribing.size) await this.#waitForViews();
+        for (const answer of answers) {
+          for (const recovered of this.#recovered) recovered(...answer);
+        }
+      } finally {
+        this.#answers = undefined;
+        this.#interrupted = undefined;
+        this.#joining = undefined;
+        this.#connecting = false;
+      }
     }
     this.flush();
+  }
+
+  #waitForViews() {
+    const views = Promise.all(this.#subscribing);
+    this.#subscribing.clear();
+    // A paused connection may never finish subscribing. A failed reload
+    // needs to be able to flush the same session again.
+    return this.#interrupted
+      ? Promise.race([views, this.#interrupted.promise])
+      : views;
+  }
+
+  #pause() {
+    this.#paused = true;
+    this.#store.stopRecovery();
+    this.#interrupted?.resolve();
+    clearTimeout(this.#retry);
   }
 
   /** Stops forwarding recovered results to a view that has closed. */
@@ -375,17 +557,16 @@ export class RowSession {
   /**
    * Stops retry scheduling when the tab releases its connection. The server
    * still runs the events it was sent, so waiting events are sent first, as
-   * many as fit beside the last messages of `views` views. The rest is lost.
+   * many as fit beside the unsubscribe messages. The rest is lost.
    */
-  close(views = 1) {
+  close(subscriptions = 1) {
     try {
-      this.#flush(views);
+      this.#flush(subscriptions);
     } catch (error) {
       this.#report(error);
     }
-    this.#paused = true;
-    this.#store.stopRecovery();
-    clearTimeout(this.#retry);
+    this.#closed = true;
+    this.#pause();
     for (const receipt of this.#receipts.values()) {
       receipt.reject(new Error("Session closed"));
     }
@@ -434,7 +615,13 @@ export class RowSession {
       (bytes) => {
         const sent = this.#peer.send(bytes);
         if (typeof sent === "boolean") return sent;
-        sent.then((outcome) => this.settle(outcome), (error) => {
+        sent.then((outcome) => {
+          // No view shows the answer to an action that is sent without one.
+          if (!this.#receipts.has(outcome.clientEventId)) {
+            this.#reportUnknown(outcome);
+          }
+          return this.settle(outcome);
+        }, (error) => {
           if (error instanceof RowDisconnected) return;
           const event = decodeClientMessage(bytes);
           if (event.kind !== "event") throw error;
@@ -559,10 +746,7 @@ export class RowSession {
         if (!current) return;
         if (!build) return report(new Error(UNREADABLE));
         // A plan that no build can read must not reload the page forever.
-        sessionStorage.setItem(
-          this.#tried,
-          [...this.#builds(), build].join(" "),
-        );
+        recordBuild(this.#tried, build);
         await current.update();
       } catch (cause) {
         if (open()) report(new Error(UNREADABLE, { cause }));
@@ -580,41 +764,59 @@ export class RowSession {
     const same = manifest.files.some((f) =>
       f.name === CORE && f.path === pathname
     );
-    if (!same && !this.#builds().includes(manifest.identifier)) {
+    if (!same && !loadedBuilds(this.#tried).includes(manifest.identifier)) {
       return manifest.identifier;
     }
   }
 
-  /** The builds that this page has loaded to read a plan. */
-  #builds() {
-    return sessionStorage.getItem(this.#tried)?.split(" ") ?? [];
+  /**
+   * Loads the page again for an end that asks for an update of the page.
+   * `accept` can refuse the build, as for `reload()`.
+   */
+  end(message: EndSession, accept?: (build: VerifiedBuild) => void) {
+    if (!asksForUpdate(message)) return Promise.resolve(false);
+    return this.reload(accept);
   }
 
-  /** Freezes submissions until replacement or a failed verification. */
-  async end(message: EndSession) {
-    if (
-      this.#paused ||
-      (message.kind === "closing"
-        ? message.reason !== "features"
-        : message.reason !== "update-required")
-    ) return false;
-    this.#paused = true;
-    this.#store.stopRecovery();
-    clearTimeout(this.#retry);
+  /**
+   * Stores the unconfirmed actions and loads the newest build in place of the
+   * page, which sends them again. Freezes submissions until replacement or a
+   * failed verification. `accept` gets the verified build first, and the page
+   * stays if it throws. If the actions cannot be stored, the person gets their
+   * list and decides, and a later call tries to store them again. A call while
+   * another one runs, or after the page began to leave, shares its result.
+   * Returns false, and does nothing, if the session is closed.
+   */
+  reload(accept?: (build: VerifiedBuild) => void): Promise<boolean> {
+    if (this.#replacing) return this.#replacing;
+    if (this.#leaving) return Promise.resolve(true);
+    if (this.#closed) return Promise.resolve(false);
+    return this.#replacing = this.#replace(accept);
+  }
+
+  async #replace(accept?: (build: VerifiedBuild) => void) {
+    this.#pause();
     try {
       const build = await verifiedBuild(
         this.#deployment,
         this.#peer.buildScope,
       );
-      return await reloadForUpdate(
-        message,
+      accept?.(build);
+      await storeThenReload(
         this.#store,
-        () => this.#peer.replace(build),
+        () => {
+          this.#leaving = true;
+          this.#peer.replace(build);
+        },
         (actions, proceed) => this.#peer.warn(actions, proceed),
       );
+      return true;
     } catch (error) {
-      this.#paused = false;
+      this.#paused = this.#closed;
+      this.#leaving = false;
       throw error;
+    } finally {
+      this.#replacing = undefined;
     }
   }
 
@@ -624,7 +826,7 @@ export class RowSession {
 
   #notify(outcome: EventOutcome, problem?: string) {
     if (outcome.kind === "busy") return;
-    if (this.#wake && !this.pending.length) {
+    if (this.#wake && !this.waiting.length) {
       const wake = this.#wake;
       this.#wake = undefined;
       wake();
@@ -635,6 +837,12 @@ export class RowSession {
       receipt?.reject(error);
       this.#report(error);
     } else receipt?.resolve(outcome);
+  }
+
+  #reportUnknown(outcome: EventOutcome) {
+    if (outcome.kind === "unknown") {
+      this.#report(new Error(unknownOutcomeMessage));
+    }
   }
 
   #report(error: unknown) {
@@ -651,12 +859,24 @@ export class RowSession {
         try {
           this.#notify(outcome, problem);
           this.#changed();
+          // Only the view that made the action says this itself.
+          const { clientEventId } = outcome;
+          if (
+            !this.#recovered.size || this.#store.restored(clientEventId)
+          ) this.#reportUnknown(outcome);
         } finally {
-          for (const recovered of this.#recovered) recovered(outcome, problem);
+          if (this.#answers) {
+            this.#answers.push([outcome, problem]);
+          } else {
+            for (const recovered of this.#recovered) {
+              recovered(outcome, problem);
+            }
+          }
         }
       },
       () => this.flush(),
       (error) => this.#report(error),
+      () => this.#subscribing.size ? this.#waitForViews() : undefined,
     );
   }
 }

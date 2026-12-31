@@ -253,6 +253,78 @@ fn a_lock_that_contradicts_itself_is_refused() {
     assert_eq!(lock.unwrap_err(), InvalidLock);
 }
 
+/// Another pattern creates the instances (LIFE-15). They need a value for each
+/// input that is new, and a list that they got from the other pattern stays.
+#[test]
+fn created_instances_need_every_new_input_and_keep_the_lists_they_got() {
+    let old = plan();
+    let base = lock(&[]);
+    let check = |old: &ExecutablePlan, new: &ExecutablePlan, created: bool| {
+        let current = verify_plan(old).unwrap();
+        let candidate = verify_plan(new).unwrap();
+        let locks = LockUpgradeInput {
+            current: &base,
+            candidate: &base,
+        };
+        let mut input = UpgradeCheckInput::new(&current, &candidate, locks);
+        input.created = created;
+        verify_upgrade(&input).map(|report| report.changes)
+    };
+
+    let id = InputId(9);
+    let with = |ty: TypeDef, default: bool| {
+        let mut new = old.clone();
+        let mut input = InputDef {
+            ty: INT,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        };
+        if ty != TypeDef::Int {
+            input.ty = TypeId(new.types.len() as u32);
+            new.types.push(ty);
+        }
+        if default {
+            input.default = Some(ConstantId(new.constants.len() as u32));
+            let value = Literal::Int { value: 0 };
+            new.constants.push(Constant::Value { ty: INT, value });
+        }
+        new.inputs.insert(id, input);
+        new
+    };
+    let needed = with(TypeDef::Int, false);
+    assert_eq!(check(&old, &needed, true), Err(MissingInput(id)));
+    assert_eq!(check(&old, &needed, false), Ok(vec![]));
+    let optional = TypeDef::Optional { value: INT };
+    for new in [with(TypeDef::Int, true), with(optional, false)] {
+        assert_eq!(check(&old, &new, true), Ok(vec![]));
+        assert_eq!(check(&new, &needed, true), Err(MissingInput(id)));
+        assert_eq!(check(&needed, &new, true), Ok(vec![]));
+    }
+
+    // The source still declares the list, for the pattern that creates them.
+    let mut new = old.clone();
+    new.relations.clear();
+    assert_eq!(check(&old, &new, true), Ok(vec![]));
+    assert_eq!(check(&old, &new, false), Err(InvalidLock));
+}
+
+/// The path of a pattern begins the names of its tables, views and exports.
+#[test]
+fn a_lock_names_the_declarations_of_a_pattern() {
+    let lock = lock(&[
+        (5, LockScope::Export, Some("entry#Page.make")),
+        (6, LockScope::View, Some("entry#Page.titles")),
+        (7, LockScope::Handler, Some("entry#make")),
+        (8, LockScope::View, None),
+    ]);
+    let names = [1, 2, 5, 6, 7, 8, 9].map(|id| lock.declaration(id));
+    let [make, titles] = ["entry#Page.make", "entry#Page.titles"].map(Some);
+    assert_eq!(names, [Some("r"), None, make, titles, None, None, None]);
+}
+
 #[test]
 fn relation_and_field_renames_new_relations_and_background_indexes_leave_rows_alone() {
     let a = plan();
@@ -456,9 +528,10 @@ fn a_field_becomes_optional_where_a_stored_reference_names_its_row() {
     assert!(report.changes.is_empty(), "{report:?}");
 }
 
-/// Another pattern can supply the instance or the list that such a field holds.
+/// Another pattern can supply the instance or the list that such a field holds. Each use
+/// of an instance checks its contract (XSPACE-37). Nothing checks the rows of a list again.
 #[test]
-fn what_another_stored_reference_names_has_to_be_as_before() {
+fn the_rows_of_a_stored_list_have_to_be_as_before() {
     let shown = InterfaceId(0);
     let next = links(&[(3, LockScope::Fields(R), Some("g"))]);
     let instance = [TypeDef::Reference {
@@ -472,7 +545,11 @@ fn what_another_stored_reference_names_has_to_be_as_before() {
             kind: RefKind::Collection { row_type: ADDED },
         },
     ];
-    for (added, link) in [(&instance[..], ADDED), (&list[..], TypeId(7))] {
+    let changed = Err(IncompatibleTypeWithoutMigration(Target::Field(LINKS, LINK)));
+    for (added, link, refused) in [
+        (&instance[..], ADDED, None),
+        (&list[..], TypeId(7), Some(changed)),
+    ] {
         let holder = |rows: &[(FieldId, FieldType)]| {
             let mut p = linked(rows, added, link);
             p.interface.requires.insert(
@@ -497,11 +574,11 @@ fn what_another_stored_reference_names_has_to_be_as_before() {
         let a = holder(&[(F, field(INT))]);
         let b = holder(&[(F, field(INT)), (G, optional(BOOL))]);
         assert!(compare(&a, &a, &links(&[]), &links(&[])).is_ok());
-        assert_eq!(
-            compare(&a, &b, &links(&[]), &next),
-            Err(IncompatibleTypeWithoutMigration(Target::Field(LINKS, LINK))),
-            "{added:?}"
-        );
+        let result = compare(&a, &b, &links(&[]), &next);
+        match refused {
+            Some(refused) => assert_eq!(result, refused, "{added:?}"),
+            None => assert!(result.is_ok(), "{added:?}: {result:?}"),
+        }
     }
 }
 
@@ -955,6 +1032,51 @@ fn type_identity_uses_the_verified_shape_across_separate_type_tables() {
     stored(&mut b, &[(F, field(INT))]);
     assert_eq!(
         compare(&a, &b, &lock, &lock),
+        Err(IncompatibleTypeWithoutMigration(FIELD))
+    );
+}
+
+/// XSPACE-37. A stored reference says which instance or pattern it names. Each use of it
+/// checks the contract, so the next version can declare another one.
+#[test]
+fn a_stored_reference_can_have_another_contract_in_the_next_version() {
+    let interface = InterfaceId(8);
+    let instance = RefKind::Instance { interface };
+    let pattern = RefKind::PatternRef { interface };
+    let with = |kind: &RefKind, output: Option<&str>| {
+        let mut plan = plan();
+        let outputs = output.map(|output| {
+            let field = ContractField {
+                name: name(output),
+                ty: field(INT),
+            };
+            (ExportFieldId(9), field)
+        });
+        let contract = MinimumInterface {
+            inputs: Default::default(),
+            outputs: outputs.into_iter().collect(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        };
+        plan.interface.requires.insert(interface, contract);
+        plan.types.push(TypeDef::Reference { kind: kind.clone() });
+        stored(&mut plan, &[(F, field(TypeId(3)))]);
+        plan
+    };
+    let lock = lock(&[]);
+    for kind in [&instance, &pattern] {
+        for (before, after) in [(None, Some("title")), (Some("title"), Some("text"))] {
+            let (before, after) = (with(kind, before), with(kind, after));
+            assert_eq!(
+                compare(&before, &after, &lock, &lock).unwrap(),
+                UpgradePlan::default()
+            );
+        }
+    }
+    let (instance, pattern) = (with(&instance, None), with(&pattern, None));
+    assert_eq!(
+        compare(&instance, &pattern, &lock, &lock),
         Err(IncompatibleTypeWithoutMigration(FIELD))
     );
 }

@@ -4,9 +4,7 @@
 use std::sync::Arc;
 
 use commonfabric_core_kernel as kernel;
-use harness_records::{
-    Destination, Label, Notice, Profile, ProfileName, PromptEvidence, SessionId,
-};
+use harness_records::{Notice, Profile, ProfileName, PromptEvidence, SessionId};
 use harness_store::Store;
 
 use crate::{gateway::Gateways, provider::Providers, signal::Clock};
@@ -22,13 +20,9 @@ pub struct Capture {
     pub floor: Vec<kernel::IntegrityPattern>,
 }
 
-/// The surfaces the configuration names as able to give a command authority
-/// (RUN-26).
+/// Direct commands of the current request (RUN-26).
 pub trait Surfaces: Send + Sync {
-    /// The capture that the surface `evidence` names made of a direct
-    /// command, checked with the key the configuration gives that surface.
-    /// `None` where the configuration names no such surface, or the key
-    /// does not verify what the surface sent.
+    /// Returns the capture that matches this session and this evidence.
     fn capture(&self, session: &SessionId, evidence: &PromptEvidence) -> Option<Capture>;
 }
 
@@ -36,14 +30,6 @@ pub trait Surfaces: Send + Sync {
 pub trait Profiles: Send + Sync {
     /// The profile of this name.
     fn profile(&self, name: &ProfileName) -> Option<Profile>;
-}
-
-/// The labels the configuration gives the destinations a tool's input may
-/// leave the deployment for (AGENT-56).
-pub trait Destinations: Send + Sync {
-    /// The label of a destination. A call to a destination with none is
-    /// refused under an enforcing mode.
-    fn label(&self, destination: &Destination) -> Option<Label>;
 }
 
 /// Receives the notices of runs, which the callers that follow a session
@@ -124,8 +110,6 @@ pub struct Setup {
     pub profiles: Arc<dyn Profiles>,
     /// The surfaces that can give a command authority.
     pub surfaces: Arc<dyn Surfaces>,
-    /// The labels of destinations.
-    pub destinations: Arc<dyn Destinations>,
     /// Where notices go.
     pub notices: Arc<dyn Notices>,
     /// The clock.

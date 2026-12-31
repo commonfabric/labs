@@ -620,12 +620,22 @@ impl Running {
             sequencer: &mut Sequencer::resume(&mut self.store, &mut self.sequencing),
             labels: &mut self.labels,
             subscribed: &mut self.subscribed,
+            started: Instant::now(),
         }
         .settle_editors(&[], &[]);
     }
 }
 
 impl Paused {
+    pub(crate) fn settle_edit(
+        &mut self,
+        id: SessionId,
+        message: &crate::protocol::EventMessage,
+        outcome: &Outcome,
+    ) {
+        self.subscribed.editors.settle(id, message, outcome);
+    }
+
     /// Directory pages keep their subscriptions when the queue retires.
     /// Their editors must resume on the replacement queue.
     pub(crate) fn directory_editor_sessions(&self) -> BTreeSet<SessionId> {

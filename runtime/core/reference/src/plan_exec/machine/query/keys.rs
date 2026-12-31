@@ -65,14 +65,17 @@ impl Machine<'_, '_, '_> {
             self.plan.types.get(row_type.0 as usize),
             Some(commonfabric_core_ir::plan::TypeDef::Row { .. })
         ) {
-            let mut seen = std::collections::BTreeSet::new();
-            let mut keys = Vec::new();
+            let mut seen = BTreeMap::new();
+            let mut keys: Vec<(Id, Datum, _)> = Vec::new();
             for row in rows {
                 let key = self.query_function(function, vec![row.record.clone()], calls)?;
                 let id = self.query_key_id(site, &key, DeriveKey::Distinct)?;
-                if seen.insert(id) {
+                let index = *seen.entry(id).or_insert(keys.len());
+                if index == keys.len() {
                     self.reserve_query_values(1, 128)?;
                     keys.push((id, key, Rc::clone(&row.order)));
+                } else {
+                    self.equal_key(&mut keys[index].1, &key)?;
                 }
             }
             let mut output = Vec::new();
@@ -87,9 +90,12 @@ impl Machine<'_, '_, '_> {
         for row in rows {
             let key = self.query_function(function, vec![row.record.clone()], calls)?;
             let id = self.query_key_id(site, &key, DeriveKey::Distinct)?;
-            if let Entry::Vacant(entry) = keys.entry(id) {
-                self.reserve_query_values(1, 128)?;
-                entry.insert(key);
+            match keys.entry(id) {
+                Entry::Vacant(entry) => {
+                    self.reserve_query_values(1, 128)?;
+                    entry.insert(key);
+                }
+                Entry::Occupied(mut entry) => self.equal_key(entry.get_mut(), &key)?,
             }
         }
         let mut output = Vec::new();
@@ -120,6 +126,30 @@ impl Machine<'_, '_, '_> {
         Ok(output)
     }
 
+    /// Intersects the evidence of equal alternatives at each leaf.
+    pub(super) fn equal_key(&mut self, key: &mut Datum, other: &Datum) -> Step<()> {
+        use commonfabric_core_kernel::{LedBy, Observed};
+        self.charge(1)?;
+        match (Rc::make_mut(&mut key.value), &*other.value) {
+            (Value::Record(fields), Value::Record(rest)) => {
+                for (id, field) in fields {
+                    self.equal_key(field, rest.get(id).ok_or(RunFault::InvalidPlan)?)?;
+                }
+            }
+            (Value::Some(inner), Value::Some(more)) => self.equal_key(inner, more)?,
+            (left, right) if left == right => {
+                key.label = self.labels.passed_on(
+                    &[&key.label, &other.label],
+                    LedBy::Data(&Observed::default()),
+                )?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        key.label = self.labels.join_ids(&key.label, &other.label)?;
+        Ok(())
+    }
+
     /// Matches the same-value-zero encoding used to mint a distinct identity.
     fn canonical_distinct_key(&mut self, key: Datum) -> Step<Datum> {
         // All witnesses have contributed to the branch by the time we emit a key.
@@ -127,7 +157,7 @@ impl Machine<'_, '_, '_> {
         match &*key.value {
             Value::Number(value) if value.bits() == (-0.0_f64).to_bits() => {
                 self.allocate_value(&key.value)?;
-                Ok(Datum::new(numeric::number(0.0), key.label))
+                Ok(Datum::new(numeric::number(0.0), self.operation_label()?))
             }
             Value::Record(fields) => {
                 self.allocate_value(&key.value)?;
@@ -136,7 +166,10 @@ impl Machine<'_, '_, '_> {
                     self.charge(1)?;
                     normalized.insert(field, self.canonical_distinct_key(value.clone())?);
                 }
-                Ok(Datum::new(Value::Record(normalized), key.label))
+                Ok(Datum::new(
+                    Value::Record(normalized),
+                    self.operation_label()?,
+                ))
             }
             _ => Ok(key),
         }

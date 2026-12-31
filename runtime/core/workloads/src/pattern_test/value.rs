@@ -590,8 +590,12 @@ pub(super) fn normalize_fields(
                 if field.optional {
                     match &*v.value {
                         Value::Some(inner) => {
+                            let by = labels.observed(&v.label).map_err(|_| Refusal::Refused)?;
                             let label = labels
-                                .join_ids(&v.label, &inner.label)
+                                .passed_on(
+                                    &[&inner.label],
+                                    commonfabric_core_kernel::LedBy::Data(&by),
+                                )
                                 .map_err(|_| Refusal::Refused)?;
                             *v = inner.clone();
                             v.label = label;
@@ -627,4 +631,50 @@ pub(super) fn normalize_fields(
         _ => {}
     }
     Ok(())
+}
+
+/// Ada wrote the text. Ben's private choice determines whether it appears.
+#[test]
+fn a_present_field_keeps_its_author_and_an_absent_field_still_limits_the_record() {
+    use commonfabric_core_kernel::Atom;
+
+    let mut plan = crate::PlanBuilder::new(LineageId([1; 32]));
+    let field = FieldType {
+        ty: plan.ty(TypeDef::String),
+        optional: true,
+        requires_integrity: None,
+    };
+    let ty = plan.ty(TypeDef::Record {
+        fields: [(0, field)].into(),
+    });
+    let plan = plan.finish();
+    let mut labels = LabelDictionary::new();
+    let ada = client::supplied_label("ada".into());
+    let mut ben = client::supplied_label("ben".into());
+    ben.confidentiality = vec![vec![Atom::User("ben".into())]];
+    let text = Datum::new(
+        Value::Text("note".into()),
+        labels.intern(ada.clone()).unwrap(),
+    );
+    let choice = labels.intern(ben.clone()).unwrap();
+    for value in [Value::Some(text), Value::Undefined] {
+        let present = matches!(value, Value::Some(_));
+        let member = Datum::new(value, choice.clone());
+        let mut record = Datum::new(Value::Record([(0, member)].into()), labels.public());
+        normalize_fields(&plan, ty, &mut record, &mut labels).unwrap();
+        let Value::Record(fields) = &*record.value else {
+            panic!("Expected a record");
+        };
+        if present {
+            let note = &fields[&0];
+            assert_eq!(*note.value, Value::Text("note".into()));
+            let label = labels.resolve(&note.label).unwrap();
+            assert_eq!(label.integrity(), ada.integrity);
+            assert_eq!(label.confidentiality(), ben.confidentiality);
+        } else {
+            assert!(fields.is_empty());
+            let label = labels.resolve(&record.label).unwrap();
+            assert_eq!(label.confidentiality(), ben.confidentiality);
+        }
+    }
 }
