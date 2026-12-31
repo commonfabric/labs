@@ -156,6 +156,14 @@ impl Settled {
 /// A rule of an instance, and the person whose rows or identity it reads.
 pub(in crate::directory) type RuleKey = ([u8; 32], RuleId, Option<PrincipalId>);
 
+/// A session with limits can see fewer rows than its person. Its rules
+/// consult only the record made under those same limits.
+fn readers(actor: PrincipalId) -> impl Iterator<Item = Option<PrincipalId>> {
+    [None, Some(actor)]
+        .into_iter()
+        .filter(move |person| person.is_some() || !names_limits(&actor.0))
+}
+
 /// The changed rows of each relation, with the owner that a row had before.
 type Changes = BTreeMap<RelationKey, BTreeMap<Id, Option<[u8; 32]>>>;
 
@@ -355,7 +363,7 @@ impl Live {
         &mut self,
         (instance, installed): ([u8; 32], &InstancePlan),
         rule: RuleId,
-        (writer, cause): (&RuleWriter, Cause),
+        (writer, cause, actor): (&RuleWriter, Cause, PrincipalId),
         (first, resumes): (bool, Option<After>),
         mut later: BTreeSet<Id>,
         batches: &mut Batches,
@@ -368,9 +376,8 @@ impl Live {
         let time = self.issue_now();
         let head = self.cut()?;
         let rules = &mut self.application.settled_rules;
-        let Some((key, mut settled)) = [None, Some(writer.actor)]
-            .into_iter()
-            .find_map(|person| rules.remove_entry(&(instance, rule, person)))
+        let Some((key, mut settled)) =
+            readers(actor).find_map(|person| rules.remove_entry(&(instance, rule, person)))
         else {
             return Ok(everything);
         };
@@ -536,7 +543,11 @@ impl Live {
         let time = projected.policy.time as i64;
         let expiry = self.next_expiry(&installed.plan, &reads.relations, time)?;
         self.remember(
-            (instance, rule, personal.then_some(actor)),
+            (
+                instance,
+                rule,
+                (personal || names_limits(&actor.0)).then_some(actor),
+            ),
             Settled {
                 outcome,
                 plan: installed.hash,
@@ -556,7 +567,7 @@ impl Live {
         &mut self,
         (instance, installed): ([u8; 32], &InstancePlan),
         (rule, list): (RuleId, RelationId),
-        (writer, cause): (&RuleWriter, Cause),
+        (writer, cause, actor): (&RuleWriter, Cause, PrincipalId),
         state: Option<Settled>,
         taken: Taken,
         projected: &Projection,
@@ -627,7 +638,7 @@ impl Live {
         if let (Some(unreached), Some(left)) = (&mut round.unreached, taken.left.rows) {
             unreached.merge(left);
         }
-        let person = personal.then_some(writer.actor);
+        let person = (personal || names_limits(&actor.0)).then_some(actor);
         self.remember((instance, rule, person), settled);
         Ok(())
     }
@@ -640,7 +651,7 @@ impl Live {
         asked: &BTreeSet<Id>,
         held: Option<u64>,
     ) {
-        for person in [None, Some(actor)] {
+        for person in readers(actor) {
             let settled = self
                 .application
                 .settled_rules
@@ -690,7 +701,7 @@ impl Live {
         listed: Listed,
     ) -> Option<(After, Option<u64>)> {
         let rules = &mut self.application.settled_rules;
-        for person in [None, Some(actor)] {
+        for person in readers(actor) {
             let Some(settled) = rules.get_mut(&(instance, rule, person)) else {
                 continue;
             };
@@ -738,7 +749,7 @@ impl Live {
         let (mut owed, settled) = match due {
             Due::Rows(turn, state) => (turn.rows.as_ref()?.ids().collect(), state.as_deref()),
             Due::Nothing(_) => {
-                let mut found = [None, Some(actor)].into_iter();
+                let mut found = readers(actor);
                 let settled = found.find_map(|person| rules.get(&(instance, rule, person)));
                 (BTreeSet::new(), settled)
             }
@@ -787,6 +798,17 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limited_session_never_skips_rows_on_the_word_of_a_wider_session() {
+        let person = PrincipalId([7; 32]);
+        let session = crate::lifecycle::chain::direct(person, None, 0, [0; 32]).unwrap();
+        let reader = session.capped_at_reader();
+        let limited = reader.rule_reader().unwrap();
+        assert_ne!(limited, person);
+        assert!(readers(person).eq([None, Some(person)]));
+        assert!(readers(limited).eq([Some(limited)]));
+    }
 
     #[test]
     fn a_rule_is_skipped_only_while_the_same_rows_are_live() {

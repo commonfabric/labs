@@ -526,6 +526,9 @@ export class RowClientHost {
 
   /** How many gestures the person made. */
   #gestures = 0;
+
+  /** The gestures that are not events yet, with their view. */
+  readonly #unentered = new Map<RenderEvent, ViewSubscription>();
   #recoveryEpoch = 0;
 
   /** A busy reply leaves the view waiting until its retry opens or ends. */
@@ -1291,6 +1294,8 @@ export class RowClientHost {
     };
     const press = proof instanceof Uint8Array ? undefined : proof;
     const order = ++this.#gestures;
+    const view = this.#subscriptions.get(event.subId)?.view;
+    if (view) this.#unentered.set(event, view);
     const earlier = this.#pressed;
     const answered = earlier?.id !== undefined && !this.#awaits(earlier);
     const madeAt = this.#clock.now();
@@ -1386,6 +1391,7 @@ export class RowClientHost {
           sub.positions?.generation ?? 0n,
           independentOf,
         );
+        this.#unentered.delete(event);
         if (this.#options.transport.requiresStoredOwner) {
           const { space, instance } = sub.view;
           this.#insertionsBeforeEvent.set(invocation.clientEventId, {
@@ -1513,8 +1519,15 @@ export class RowClientHost {
           : undefined;
         const entered = painted ? painted.then(submit) : submit();
         // The sign of a gesture that made no event ends here.
-        if (entered) return entered.finally(() => signs.finish(event));
-        signs.finish(event);
+        const finish = () => {
+          this.#unentered.delete(event);
+          signs.finish(event);
+        };
+        if (!entered) return finish();
+        return entered.then(finish, (error) => {
+          signs.finish(event);
+          throw error;
+        });
       },
     };
     if (turn) turn.end(gesture);
@@ -1567,10 +1580,18 @@ export class RowClientHost {
     });
   }
 
+  /**
+   * The gestures that the core has not turned into events, oldest first. It
+   * keeps those that the host had when it closed.
+   */
+  get unentered(): { event: RenderEvent; view: ViewSubscription }[] {
+    return Array.from(this.#unentered, ([event, view]) => ({ event, view }));
+  }
+
   /** Releases the session, rendered DOM, listeners, and scheduled work. */
   close(): Promise<void> {
     if (this.#closing) return this.#closing;
-    this.#journalUnsent();
+    this.journalUnsent();
     // Cleanup can dispose the renderer once a synchronous callback returns.
     this.#closing = Promise.resolve().then(() => this.#releaseSession());
     this.#cancelPreview?.();
@@ -1597,7 +1618,7 @@ export class RowClientHost {
    * Gives a journal the events that wait here for a connection or a baseline.
    * It outlives this host and sends them on the next connection.
    */
-  #journalUnsent(): void {
+  journalUnsent(): void {
     if (!this.#options.recoverEvents) return;
     for (const bytes of this.#pending.neverSent) {
       this.#options.transport.send(bytes);
@@ -2297,7 +2318,7 @@ export class RowClientHost {
         if (!sub || sub.request && sub.request.requestId !== end.requestId) {
           continue;
         }
-        this.#journalUnsent();
+        this.journalUnsent();
         if (!this.#parts.refused(end.subId, end.code)) {
           this.unmount(end.subId);
           this.#options.onSubscriptionRefused?.(
@@ -3277,7 +3298,7 @@ export class RowClientHost {
         sub.heldPlanHashes = undefined;
         sub.needsValues = false;
         sub.confirmedWindow = undefined;
-        this.#journalUnsent();
+        this.journalUnsent();
         this.#pending.retire(message.subId);
         this.#renderer.sentTexts.retire(message.subId);
         this.#clearInactiveDisplays();
