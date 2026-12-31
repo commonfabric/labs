@@ -126,7 +126,6 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 5.4b | Calls and values of the tab | branch `claude/child-session-state-66b773` |  | A tab open before reloads |
 | 5.4c | Calls on a branch | nothing |  | A rehearsal still refuses a press that calls another instance |
 | 5.4d | What a failed call shows | nothing | A new one | A press that writes a public value and calls a verb that depends on a private one is refused |
-| 5.6 | Cost of the directory's path | nothing |  |  |
 | 9.2 | Several calls, calls with writes |  |  | Deliver waiting rows before 9.3b |
 | 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |
 | 13.3 | One word leaves rows out | 1.6 | A, E |  |
@@ -136,8 +135,7 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 11.8 | Revisions have a label | 2.1, 8.2 | D | A save that would close a pattern for somebody who can open it is refused with `label` until 11.9 |
 | 14.4 | A private map draws no background | 14.3 | specs#172 | No pattern in the repository uses `cf-map` |
 
-One after the other, because they edit the same file: `event.rs`: 5.6, then
-3.5. `calls.rs`: 9.2, 2.4, 3.5. `state.rs`: 1.4 before 2.5.
+In `calls.rs`, land 9.2, 2.4 and 3.5 in order. In `state.rs`, land 1.4 before 2.5.
 
 ### Step 5
 
@@ -148,7 +146,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, then
 | 3.6 | Remove the page analysis | 3.5 | specs#158 |  |
 | 3.7 | Guest frames | 3.5 |  | In Safari a hostile guest can still look up a host name, until 3.9 |
 | 6.6 | The caller limits the result | 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |
-| 5.7 | Remove the queue's implementation | 5.4b, 5.6 within 10% |  | Before it, every integration test of a page with the setting of 5.2 |
+| 5.7 | Remove the queue's implementation | 5.4b, [press times within 10%](05-one-event-path.md#cost) |  | Before it, every integration test of a page with the setting of 5.2 |
 | 5.11 | `cf test` uses the server | 5.7 and the trial of step 0 |  | It says what a slower `cf test` shows about the server's path |
 | 9.3b | Calls that no open page makes | 9.2 |  |  |
 | 9.4 | References and vectors as arguments | 9.2 |  |  |

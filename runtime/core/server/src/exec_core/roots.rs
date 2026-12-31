@@ -193,12 +193,23 @@ impl Homes {
         store: &mut Store,
     ) -> HostResult<()> {
         let mut labels = LabelStore::open(store)?;
+        self.prepare_labels_with(actor, auth, store, &mut labels)
+    }
+
+    /// Registers the classes that a wish can bring into this event.
+    pub(crate) fn prepare_labels_with(
+        &self,
+        actor: PrincipalId,
+        auth: Option<&Verified>,
+        store: &mut Store,
+        labels: &mut LabelStore,
+    ) -> HostResult<()> {
         let mut missing = Vec::new();
         let person = auth.and_then(Verified::read_home);
         for principal in [Some(actor), person].into_iter().flatten() {
             if let Some(home) = self.get(principal.0) {
                 for label in home.classes.values() {
-                    if class(&labels, label.clone()).is_err() {
+                    if class(labels, label.clone()).is_err() {
                         missing.push(label.clone());
                     }
                 }

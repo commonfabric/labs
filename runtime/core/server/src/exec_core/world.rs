@@ -68,6 +68,91 @@ pub(super) struct PageRows {
     bytes: usize,
 }
 
+/// Decoded storage rows for the last instance that received an event. No
+/// reader's authority, role bindings, expiry decision or session values survive
+/// the turn. The image still selects the live slots for each projection.
+#[derive(Default)]
+pub(crate) struct EventRows {
+    head: Option<EventHead>,
+    rows: PageRows,
+}
+
+#[derive(PartialEq)]
+struct EventHead {
+    instance: [u8; 32],
+    plan: PlanHash,
+    unlogged: u64,
+    generation: u64,
+    batch: u64,
+}
+
+impl EventRows {
+    /// A different writer, a restore or an update can change the meaning of
+    /// any field or label number without a corresponding row change.
+    pub(crate) fn begin(
+        &mut self,
+        instance: [u8; 32],
+        plan: PlanHash,
+        unlogged: u64,
+        at: &image::Positions,
+    ) {
+        let head = EventHead {
+            instance,
+            plan,
+            unlogged,
+            generation: at.generation,
+            batch: at.batch,
+        };
+        if self.head.as_ref() != Some(&head) {
+            self.rows = PageRows::default();
+            self.head = Some(head);
+        }
+    }
+
+    pub(crate) fn committed(&mut self, report: &BatchReport) {
+        let Some(head) = &mut self.head else { return };
+        if report.wal_retried
+            || !report.removed.is_empty()
+            || head.generation != report.durable.generation
+            || head.batch.checked_add(1) != Some(report.durable.batch)
+        {
+            *self = Self::default();
+            return;
+        }
+        for &key in &report.changed {
+            self.rows.forget(key);
+        }
+        head.batch = report.durable.batch;
+    }
+
+    /// Only a raw image row can be reused. Its labels are resolved again
+    /// with the dictionary of this event.
+    pub(crate) fn read(
+        &mut self,
+        relation: RelationKey,
+        header: &image::Row,
+        load: impl FnOnce() -> Option<image::Row>,
+    ) -> Option<image::Row> {
+        let key = (relation, header.id);
+        if let Some(row) = self.rows.rows.get(&key)
+            && row.owner == header.owner
+            && row.partition == header.partition
+            && row.version == header.version
+        {
+            return Some(row.clone());
+        }
+        self.rows.forget(key);
+        let row = load()?;
+        self.rows.remember_up_to(
+            key,
+            &row,
+            MAX_CACHED_PROJECTION_ROWS,
+            MAX_CACHED_PROJECTION_BYTES,
+        );
+        Some(row)
+    }
+}
+
 /// One bounded set of durable candidates at the release's exact head.
 /// It carries no reader's clearance, policy or execution state.
 pub(super) struct ReleasedPage {
@@ -191,9 +276,13 @@ impl PageRows {
     }
 
     fn remember(&mut self, key: StoredKey, row: &image::Row) {
-        if self.rows.len() < Self::LIMIT && !self.rows.contains_key(&key) {
+        self.remember_up_to(key, row, Self::LIMIT, Self::BYTES);
+    }
+
+    fn remember_up_to(&mut self, key: StoredKey, row: &image::Row, count: usize, bytes: usize) {
+        if self.rows.len() < count && !self.rows.contains_key(&key) {
             let cost = Self::cost(row);
-            if self.bytes + cost <= Self::BYTES {
+            if self.bytes + cost <= bytes {
                 self.bytes += cost;
                 self.rows.insert(key, row.clone());
             }
@@ -1305,6 +1394,18 @@ impl Worlds {
         shared
     }
 
+    /// Collections already read in full by an open page. A partial index
+    /// window never asks the space to load the rest of the relation.
+    pub(super) fn activated(&self, relation: RelationKey) -> Option<PlanHash> {
+        self.entries.iter().find_map(|(&(viewer, session), entry)| {
+            (viewer.0 == relation.lineage
+                && entry.activated.contains(&relation.relation)
+                && self.subscribed(viewer, session))
+            .then_some(entry.plan)
+            .flatten()
+        })
+    }
+
     pub(super) fn committed(&mut self, report: &BatchReport) {
         // A later handler can consume a predecessor's dirty keys even if
         // it declines. WAL retries reuse overlays without rerunning those
@@ -1915,6 +2016,50 @@ mod tests {
         worlds.roles_changed();
         assert_eq!(worlds.take_unread(), None);
         assert_eq!(worlds.take_unread(), Some(BTreeSet::new()));
+    }
+
+    #[test]
+    fn event_rows_follow_only_contiguous_batches_of_one_instance() {
+        let relation = key(&fixture::fixture(), fixture::REL);
+        let instance = [1; 32];
+        let plan = PlanHash([2; 32]);
+        let mut at = image::Positions::default();
+        let mut kept = EventRows::default();
+        kept.begin(instance, plan, 0, &at);
+        let row = image::Row {
+            id: [3; 32],
+            owner: instance,
+            ..Default::default()
+        };
+        let load = || Some(row.clone());
+        let missing = || None;
+        let cached = || panic!("Reloaded an unchanged row");
+        assert_eq!(kept.read(relation, &row, load), Some(row.clone()));
+        let mut report = BatchReport::default();
+        report.durable.batch = 1;
+        report.changed.push((relation, [4; 32]));
+        kept.committed(&report);
+        at.batch = 1;
+        kept.begin(instance, plan, 0, &at);
+        assert_eq!(kept.read(relation, &row, cached), Some(row.clone()));
+        report.durable.batch = 2;
+        report.changed.push((relation, row.id));
+        kept.committed(&report);
+        assert!(kept.read(relation, &row, missing).is_none());
+        at.batch = 2;
+        for (owner, version, writes, generation, batch) in [
+            (instance, plan, 0, 0, 4),
+            (instance, plan, 0, 1, 4),
+            (instance, plan, 1, 1, 4),
+            (instance, PlanHash([5; 32]), 1, 1, 4),
+            ([6; 32], PlanHash([5; 32]), 1, 1, 4),
+        ] {
+            assert!(kept.read(relation, &row, load).is_some());
+            at.generation = generation;
+            at.batch = batch;
+            kept.begin(owner, version, writes, &at);
+            assert!(kept.read(relation, &row, missing).is_none());
+        }
     }
 
     #[test]

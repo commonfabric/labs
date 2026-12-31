@@ -573,6 +573,7 @@ impl Subscription {
                     peer.limit(live).as_ref(),
                     true,
                     None,
+                    None,
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();

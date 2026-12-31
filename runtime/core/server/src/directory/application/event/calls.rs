@@ -1970,6 +1970,7 @@ impl Live {
             &mut self.application,
             store,
             &report,
+            None,
             combine,
             origin,
         )?;
