@@ -539,6 +539,13 @@ impl Windows {
         })
     }
 
+    /// The instances that the server draws, each with its plan. A nested pattern
+    /// belongs to the instance around it.
+    pub(super) fn instances(&self) -> impl Iterator<Item = (&[u8], PlanHash)> {
+        let whole = self.entries.iter().filter(|entry| entry.path.is_empty());
+        whole.map(|entry| (entry.instance.as_bytes().as_slice(), entry.plan))
+    }
+
     pub(super) fn occurrence(
         &self,
         painted: &InstanceRef,
