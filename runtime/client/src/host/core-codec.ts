@@ -106,7 +106,15 @@ export interface HostCoreCodec {
   encodeDelivery(
     bytes: Bytes,
     ordinal: bigint,
-    mode: "live" | "mountReuse" | "replacement" | "replay" | "windowRefusal",
+    mode:
+      | "live"
+      | "answer"
+      | "answerWithMounts"
+      | "mountReuse"
+      | "replacement"
+      | "replay"
+      | "windowRefusal",
+    recovered?: readonly boolean[],
   ): Bytes;
 
   /**

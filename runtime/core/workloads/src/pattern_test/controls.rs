@@ -930,6 +930,13 @@ impl Runner<'_> {
                     (
                         *handler,
                         Some(gesture::Surface::Template {
+                            acts: space::access_acts(
+                                self.space_id,
+                                || self.members.len(),
+                                definition,
+                                &disclosed,
+                            )
+                            .ok_or("incomplete membership display")?,
                             hash: template_hash(definition).map_err(debug)?,
                             node: *node,
                             owner,
@@ -948,6 +955,10 @@ impl Runner<'_> {
                 let datum = match argument {
                     EventArgument::Column { field } => row.field(*field).map_err(debug)?.clone(),
                     EventArgument::Constant { value } => tree.constant(*value)?,
+                    EventArgument::Compute { function } if reviewed => {
+                        space::captured_principal(&plan, *function, row, &mut self.labels)
+                            .ok_or("missing disclosed principal")?
+                    }
                     EventArgument::Payload { name } => {
                         let sent = match (&value, payload) {
                             (Some(v), _) => Some(v),

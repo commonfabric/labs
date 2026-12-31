@@ -547,6 +547,6 @@ fn t_tool_17_private_research_returns_to_the_parent_but_cannot_flow_to_the_publi
     let parent = seen[3].texts().join("");
     assert!(parent.contains("Allow half a day."));
     assert!(!parent.contains("Bread needs four hours."));
-    assert_eq!(output(&seen[4], "search_patterns")["class"], "destination");
+    assert_eq!(output(&seen[4], "search_patterns")["class"], "label");
     assert!(server.recorded().is_empty());
 }

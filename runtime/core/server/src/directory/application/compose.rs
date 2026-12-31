@@ -4033,6 +4033,7 @@ pub(super) struct PartText {
 
 #[derive(Default)]
 pub(super) struct Effects {
+    pub space_changes: Vec<(PlanHash, commonfabric_core_store::space::HandlerChange)>,
     /// Who signed for the person, if no session takes part in the commit.
     pub writer: Option<commonfabric_core_store::space::Provenance>,
     /// Who created `child` for the person, if no session takes part.
@@ -4093,6 +4094,8 @@ pub struct Child {
     rows: BTreeMap<RelationId, Vec<BTreeMap<u32, commonfabric_core_store::schema::Value>>>,
     /// The path of each relation in the source, for the log.
     paths: BTreeMap<RelationId, String>,
+    /// The place of each bound value that keeps readers (LABEL-130).
+    places: BTreeMap<InputId, FieldUse>,
 }
 
 #[test]
@@ -4144,7 +4147,8 @@ impl Effects {
         fn lenders(effects: &Effects) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
             effects.lenders.iter().map(|(id, plan)| (*id, plan.hash))
         }
-        self.left == other.left
+        self.space_changes == other.space_changes
+            && self.left == other.left
             && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
@@ -4205,7 +4209,8 @@ impl Effects {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
-        if self.external.is_empty()
+        if self.space_changes.is_empty()
+            && self.external.is_empty()
             && self.flags.is_empty()
             && self.shared_state.is_empty()
             && self.part_text.is_empty()
@@ -4219,6 +4224,7 @@ impl Effects {
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
             return Ok(());
         };
+        writer.apply_membership(actor, batch, &self.space_changes)?;
         for &target in self.external.values() {
             writer.bind_external_instance(target)?;
         }
@@ -4307,6 +4313,25 @@ fn paths(declaration: &Declaration) -> BTreeMap<RelationId, String> {
         .filter(|(id, _)| declaration.plan.relations.contains_key(id))
         .map(|(id, path)| (id, path.clone()))
         .collect()
+}
+
+/// The places of the bound values that belong to whoever stores them.
+fn places(
+    declaration: &Declaration,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> HostResult<BTreeMap<InputId, FieldUse>> {
+    let plan = declaration.plan.executable();
+    let mut policies = plan.policies.values();
+    if !policies.any(|policy| policy.confidentiality.names_actor()) {
+        return Ok(BTreeMap::new());
+    }
+    let mut places =
+        super::input_columns(plan, declaration.lock, bindings).ok_or("Unknown child input")?;
+    places.retain(|input, place| {
+        let mut readers = plan.stored_readers(place.relation, Some(place.field));
+        bindings.contains_key(input) && readers.next().is_some()
+    });
+    Ok(places)
 }
 
 impl Child {
@@ -4428,6 +4453,7 @@ impl Child {
                     plan: hash,
                 },
                 plan: provider.plan.executable().clone(),
+                places: places(provider, &inputs)?,
                 bindings: inputs,
                 rows,
                 paths: paths(provider),
@@ -4520,7 +4546,7 @@ impl Child {
     /// so that the event's limits, history and indexes cover them, or why the
     /// instance cannot have these inputs.
     pub fn prepare(
-        &self,
+        &mut self,
         store: &mut Store,
         actor: PrincipalId,
     ) -> binding::Result<Result<Vec<(RelationKey, binding::Row)>, crate::protocol::ReasonClass>>
@@ -4535,13 +4561,37 @@ impl Child {
             store.write(|writer| writer.install_child(&self.plan))?;
         }
         use commonfabric_core_exec::space_instance::AdminError;
-        let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
-        match inputs.prepare(store, self.instance, &self.plan, actor) {
+        let prepared =
+            inputs::keep_readers(store, &self.plan, &self.places, &mut self.bindings, actor)
+                .and_then(|()| {
+                    let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
+                    inputs.prepare(store, self.instance, &self.plan, actor)
+                });
+        match prepared {
             Ok(state) => Ok(Ok(state.rows)),
             Err(AdminError::Refused(class)) => Ok(Err(class)),
             Err(AdminError::Store(error)) => Err(error),
             Err(_) => Err(binding::Error::Format("Child labels")),
         }
+    }
+
+    /// Gives `state`, the new instance, the labels that `prepare` stored with
+    /// its bound values.
+    pub fn labeled(
+        &self,
+        state: crate::exec_core::composition::State,
+        classes: &commonfabric_core_store::labels::LabelStore,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<crate::exec_core::composition::State> {
+        let mut stored = BTreeMap::new();
+        for &input in self.places.keys() {
+            if let Source::Value(value) = &self.bindings[&input].source {
+                let shape = classes.class_shape(value.label);
+                let label = labels.intern(shape.ok_or("Unknown child label")?.clone())?;
+                stored.insert(input, label);
+            }
+        }
+        Ok(state.with_stored_labels(stored))
     }
 
     /// Whether the creation writes rows that the whole space can read.
@@ -4659,6 +4709,7 @@ pub(super) fn capture(
         )?,
         plan: child.plan.executable().clone(),
         instance: captured.instance,
+        places: places(&child, &captured.inputs)?,
         bindings: captured.inputs,
         rows: Default::default(),
         paths: paths(&child),
@@ -4737,6 +4788,7 @@ export const Note = pattern((s: PatternState<State>) => ({{
             plan,
             bindings: Default::default(),
             rows: Default::default(),
+            places: Default::default(),
         };
         let mut reported = Default::default();
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);

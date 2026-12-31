@@ -160,7 +160,7 @@ fn t_run_16_an_empty_home_reaches_a_first_turn_with_a_stored_key() {
         assert!(said.contains("cf-harness run --profile main "), "{said}");
         assert_eq!(
             user.done(&["config", "check"]),
-            "1 gateways, 0 surfaces, and 1 profiles can be used.\n"
+            "1 gateways and 1 profiles can be used.\n"
         );
 
         user.store_key("main");

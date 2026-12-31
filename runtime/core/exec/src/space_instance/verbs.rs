@@ -11,6 +11,7 @@ use commonfabric_core_store::{
     },
 };
 
+use super::access::HandlerMembership;
 use super::{
     ActEvidence, ChangeCause, MembershipChange, Role, Session, SignedReview, SpaceInstance,
     SpaceVerbId, Subject, VerifiedReview, invitations::InvitationState,
@@ -203,6 +204,16 @@ impl SpaceInstance {
         settled
     }
 
+    pub fn handler_membership(&self, session: Session, role: Option<Role>) -> HandlerMembership {
+        HandlerMembership::new(
+            self.space_id(),
+            self.metadata.is_home,
+            self.store.members(),
+            session,
+            role,
+        )
+    }
+
     pub(super) fn owners(&self) -> impl Iterator<Item = super::PrincipalId> + '_ {
         self.queue_roles().filter_map(|(subject, _)| match subject {
             Subject::Principal(id) if self.role(id) == Some(Role::Owner) => Some(id),
@@ -248,54 +259,78 @@ impl SpaceInstance {
         verb: SpaceVerb,
         proof: Option<VerifiedReview>,
     ) -> Result<(Option<VerifiedReview>, Option<MembershipChange>), Reason> {
-        let guard = || Reason::new(ReasonClass::Guard);
-        let actor = session.principal;
-        let (subject, after, cause) = match verb {
-            SpaceVerb::Invite(_) | SpaceVerb::Withdraw(_) | SpaceVerb::Redeem(..) => {
-                return Err(guard());
-            }
-            SpaceVerb::Grant(subject, role) => {
-                if subject == Subject::Everyone && role.is_owner() {
-                    return Err(guard());
-                }
-                (subject, Some(role), ChangeCause::Grant)
-            }
-            SpaceVerb::Revoke(subject) => (subject, None, ChangeCause::Revoke),
-            SpaceVerb::Leave => (Subject::Principal(actor), None, ChangeCause::Leave),
-            SpaceVerb::Delete(confirm) | SpaceVerb::DeleteWithGuard { space: confirm, .. } => {
-                if confirm != self.space_id() || self.other_owner(Subject::Principal(actor)) {
-                    return Err(guard());
-                }
-                return Ok((proof, None));
-            }
-        };
-        let before = self.store.members().get(subject).map(|m| m.role);
-        if cause == ChangeCause::Leave && before.is_none() {
-            return Err(guard());
-        }
-        if self.metadata.is_home {
-            let personal = subject == Subject::Principal(super::PrincipalId(self.space_id()));
-            if (personal && after != Some(Role::Owner))
-                || (!personal && after.is_some_and(Role::can_read))
-            {
-                return Err(guard());
-            }
-        }
-        if before == Some(Role::Owner) && after != before && !self.other_owner(subject) {
-            return Err(guard());
-        }
-        let change = (before != after).then_some(MembershipChange {
-            at: self.position + 1,
-            by: Some(actor),
-            subject,
-            before,
-            after,
-            cause,
-            evidence_digest: proof.map(|p| p.digest),
-            surface: proof.map(|p| p.surface),
-        });
-        Ok((proof, change))
+        transition(
+            self.space_id(),
+            self.metadata.is_home,
+            self.position,
+            session,
+            verb,
+            proof,
+            |subject| self.store.members().get(subject).map(|m| m.role),
+            |subject| self.other_owner(subject),
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn transition(
+    space: [u8; 32],
+    home: bool,
+    position: u64,
+    session: Session,
+    verb: SpaceVerb,
+    proof: Option<VerifiedReview>,
+    prior: impl Fn(Subject) -> Option<Role>,
+    other_owner: impl Fn(Subject) -> bool,
+) -> Result<(Option<VerifiedReview>, Option<MembershipChange>), Reason> {
+    let guard = || Reason::new(ReasonClass::Guard);
+    let actor = session.principal;
+    let (subject, after, cause) = match verb {
+        SpaceVerb::Invite(_) | SpaceVerb::Withdraw(_) | SpaceVerb::Redeem(..) => {
+            return Err(guard());
+        }
+        SpaceVerb::Grant(subject, role) => {
+            if subject == Subject::Everyone && role.is_owner() {
+                return Err(guard());
+            }
+            (subject, Some(role), ChangeCause::Grant)
+        }
+        SpaceVerb::Revoke(subject) => (subject, None, ChangeCause::Revoke),
+        SpaceVerb::Leave => (Subject::Principal(actor), None, ChangeCause::Leave),
+        SpaceVerb::Delete(confirm) | SpaceVerb::DeleteWithGuard { space: confirm, .. } => {
+            if confirm != space || other_owner(Subject::Principal(actor)) {
+                return Err(guard());
+            }
+            return Ok((proof, None));
+        }
+    };
+    let before = prior(subject);
+    if cause == ChangeCause::Leave && before.is_none() {
+        return Err(guard());
+    }
+    if home {
+        let personal = subject == Subject::Principal(super::PrincipalId(space));
+        if (personal && after != Some(Role::Owner))
+            || (!personal && after.is_some_and(Role::can_read))
+        {
+            return Err(guard());
+        }
+    }
+    if before == Some(Role::Owner) && after != before && !other_owner(subject) {
+        return Err(guard());
+    }
+    let change = (before != after).then_some(MembershipChange {
+        at: position + 1,
+        by: Some(actor),
+        subject,
+        before,
+        after,
+        cause,
+        evidence_digest: proof.map(|p| p.digest),
+        pattern: None,
+        surface: proof.map(|p| p.surface),
+    });
+    Ok((proof, change))
 }
 
 /// Uniform DATA-61 refusal for a missing, deleted or inaccessible space.

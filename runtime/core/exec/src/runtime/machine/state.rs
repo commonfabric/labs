@@ -1346,6 +1346,7 @@ impl Machine<'_, '_, '_> {
         }
         let attempted = self.operation_label()?;
         // Prior field labels bound the observation of atomic admission.
+        let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
                 && let Some(previous) = previous_field_label(self.snapshot, key, *field)
@@ -1359,7 +1360,26 @@ impl Machine<'_, '_, '_> {
                             .map(|v| v.label.clone())
                     })
             {
-                self.operand(&previous)?;
+                let row = self.snapshot.rows.get(key);
+                if let Some(row) = row.or_else(|| self.overlay.fetched.get(key))
+                    && self
+                        .lent(key.relation)
+                        .map_or(self.plan, Lent::plan)
+                        .replaces_unseen(key.relation, *field)
+                {
+                    replaced.push((row.existence.clone(), previous));
+                } else {
+                    self.operand(&previous)?;
+                }
+            }
+        }
+        // Whoever stored a replaced value finds it gone. That may tell them
+        // only what everybody who knows the row may know.
+        // RULING-PENDING(LABEL-131)
+        let decided = self.operation_label()?;
+        for (existence, previous) in &replaced {
+            if !self.labels.can_write_ids(&decided, existence)? {
+                self.operand(previous)?;
             }
         }
         self.branch_on()?;
@@ -1436,11 +1456,19 @@ impl Machine<'_, '_, '_> {
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(Failure::write_refused(&entry.site));
                 }
+                let row = self
+                    .snapshot
+                    .rows
+                    .get(key)
+                    .or_else(|| self.overlay.fetched.get(key));
+                let row = row.map(|row| row.existence.clone());
+                self.keep_readers(key.relation, Some(*field), row.as_ref(), &mut value.label)?;
             } else {
                 self.admit(&entry.destination, &entry.label, false, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
                 Self::join_into(self.labels, &admission, &mut row.existence)?;
+                self.keep_readers(key.relation, None, None, &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
                     self.join_write(&self.branch.clone(), value)?;
                     self.stamp_field(&entry.site, value)?;
@@ -1453,6 +1481,9 @@ impl Machine<'_, '_, '_> {
                         default,
                         &entry.site,
                     )?;
+                    // A default belongs to the row. Nobody wrote the field.
+                    let place = (!default).then_some(*field);
+                    self.keep_readers(key.relation, place, None, &mut value.label)?;
                 }
             }
         }
@@ -1467,6 +1498,44 @@ impl Machine<'_, '_, '_> {
             }
         }
         self.overlay.staged = changes;
+        Ok(())
+    }
+
+    /// Adds the readers that the place declares through the acting person
+    /// (LABEL-130). Admission comes first, so they do not limit the event's
+    /// other writes.
+    // RULING-PENDING(LABEL-130)
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
+    fn keep_readers(
+        &mut self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        row: Option<&TimedLabel>,
+        label: &mut TimedLabel,
+    ) -> Step<()> {
+        let lent = self.lent(relation);
+        let plan = lent.map_or(self.plan, Lent::plan);
+        let world = lent.map_or(self.environment.world, Lent::rules);
+        let mut bind_collection = true;
+        if let Some(row) = row
+            && let Some(collection) = plan.stored_readers(relation, None).next()
+        {
+            let readers = world
+                .policies
+                .get(&collection)
+                .ok_or_else(Failure::policy_unavailable)?;
+            // A row keeps its own restrictions even when its label alone
+            // does not cover the collection's declared readers.
+            *label = self.labels.declare(label, row)?;
+            bind_collection = !self.labels.can_write_ids(readers, row)?;
+        }
+        for policy in plan.readers_for_write(relation, field, bind_collection) {
+            let readers = world
+                .policies
+                .get(&policy)
+                .ok_or_else(Failure::policy_unavailable)?;
+            *label = self.labels.declare(label, readers)?;
+        }
         Ok(())
     }
 
@@ -1702,7 +1771,10 @@ impl Machine<'_, '_, '_> {
                 (None, Some(constant), _) => {
                     // A command can be declared on the list even when its text
                     // column has no write condition of its own.
-                    if column.write_ceiling.is_some() || !self.plan.interface.commands.is_empty() {
+                    if column.write_ceiling.is_some()
+                        || column.floor.is_some()
+                        || !self.plan.interface.commands.is_empty()
+                    {
                         self.defaults.insert((key.clone(), *field));
                     }
                     self.constant_of(source, constant)?

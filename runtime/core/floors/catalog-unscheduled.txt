@@ -158,6 +158,9 @@ T-STORE-36
 # harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.
 T-TOOL-18
 
+# Who has a value that somebody stored in a private place.
+T-LABEL-46
+
 # Connection and compatibility: connecting again, and answers the client does
 # not know (CONN-27, CONN-28).
 T-CONN-18

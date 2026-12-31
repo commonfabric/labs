@@ -170,8 +170,7 @@ async fn a_stricter_label_closes_a_stored_value_in_every_place() {
 async fn a_rule_runs_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
     let gaps = |step: Step| {
-        step.except(OneSpace, Shown(json!(null)), "9.12")
-            .except(TwoSpaces, Refused(ReasonClass::Policy), "2.5")
+        step.except(TwoSpaces, Refused(ReasonClass::Policy), "2.5")
             .except(TwoNodes, Shown(json!(null)), "9.8 and 9.9")
             .except(TwoServers, Shown(json!(null)), "9.8 and 9.9")
     };

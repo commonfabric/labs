@@ -51,6 +51,7 @@ impl LaterRights {
                 PlaneRecord::Policy { .. }
                 | PlaneRecord::Grant { .. }
                 | PlaneRecord::Revocation { .. }
+                | PlaneRecord::Membership { .. }
                 | PlaneRecord::Space { .. } => true,
                 PlaneRecord::ConsumedClaim { .. }
                 | PlaneRecord::Text { .. }

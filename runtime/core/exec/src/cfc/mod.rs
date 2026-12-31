@@ -657,13 +657,9 @@ pub fn space_readers(
     policy: &ir::Confidentiality,
     principal: &str,
     space: [u8; 32],
+    roles: &ir::PlanTable<ir::InputId, Vec<String>>,
 ) -> Result<Vec<Vec<Atom>>, Refusal> {
-    readers(
-        policy,
-        principal,
-        &ir::PlanTable::new(),
-        Some((plan, space)),
-    )
+    readers(policy, principal, roles, Some((plan, space)))
 }
 
 fn readers(
@@ -892,6 +888,9 @@ pub fn resolve(
     // The provider checks its own caller requirements on the labeled argument.
     for handler in plan.handlers.values() {
         for target in &handler.effects.sends {
+            if let ir::EventTarget::Space { .. } = target {
+                world.destinations.insert(Destination::Space, write(None)?);
+            }
             if let ir::EventTarget::Member { interface, verb } = *target {
                 world
                     .destinations

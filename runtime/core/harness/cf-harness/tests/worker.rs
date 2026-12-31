@@ -240,7 +240,7 @@ fn a_request_in_a_private_space_carries_the_readers_of_the_space() {
 }
 
 #[test]
-fn t_run_1_a_pattern_job_and_run_have_the_same_events_and_export() {
+fn t_run_1_pattern_and_protocol_context_have_the_same_events_and_export() {
     let mut pattern = Pattern::new();
     pattern.author = None;
     let job = World::new(vec![says("done")], json!({}));
@@ -250,12 +250,15 @@ fn t_run_1_a_pattern_job_and_run_have_the_same_events_and_export() {
     drop(worker);
 
     let batch = World::new(vec![says("done")], json!({}));
-    assert!(
-        batch
-            .output("run", &["--profile", "main", PROMPT])
-            .status
-            .success()
-    );
+    let mut serving = batch.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client
+        .start(&session, json!({"role":"context","text": PROMPT}), None)
+        .unwrap();
+    client.after_runs(&session, 1);
+    client.raw("close", "session.close", json!({"session":session}));
+    drop(serving);
     let records = |world: &World| {
         let (session, mut files) = export(world);
         for bytes in files.values_mut() {

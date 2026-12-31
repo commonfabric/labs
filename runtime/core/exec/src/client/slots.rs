@@ -447,6 +447,7 @@ impl Trees {
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
                     | Change::Ended { .. }
+                    | Change::Unreturned { .. }
                     | Change::ViewRefused { .. }
                     | Change::Baseline
                     | Change::TextLost
