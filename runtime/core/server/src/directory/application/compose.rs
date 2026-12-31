@@ -629,7 +629,7 @@ fn exported_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a
     }) {
         return Some(root);
     }
-    lock.exports.active.iter().find_map(|(path, n)| {
+    let taken = lock.exports.active.iter().find_map(|(path, n)| {
         let rest = path
             .strip_prefix("verb:")
             .filter(|_| plan.interface.verbs.contains_key(&VerbId(*n)))
@@ -638,7 +638,13 @@ fn exported_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a
                     .filter(|_| plan.inputs.contains_key(&InputId(*n)))
             })?;
         root_prefix(rest)
-    })
+    });
+    // A pattern without inputs and verbs has only the view that it draws.
+    let drawn = |(path, n): (&'a String, &u32)| {
+        let has = plan.views.contains_key(&ViewId(*n));
+        has.then(|| root_prefix(path))?
+    };
+    taken.or_else(|| lock.views.active.iter().find_map(drawn))
 }
 
 fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a str> {
@@ -8424,6 +8430,44 @@ export const App = pattern((s: PatternState<Counter>) => ({
     assert_eq!(
         declaration_name(&child_plan, &compiled.updated_lock),
         Some("entry#Button")
+    );
+    // 5. A pattern that has only the view it draws, chosen by a handler.
+    let chosen = r#"
+import {UI, pattern, handler, type Default, type JSX, type PatternRef, type PatternState} from "@commonfabric/pattern-language";
+type Fixed = PatternRef<{}, {[UI]: JSX.Element}>;
+interface State { kinds: Default<{ kind: Fixed }[], []> }
+const Rule = pattern((_: PatternState<{}>) => ({ [UI]: <i>a rule</i> }));
+const Help = pattern((_: PatternState<{}>) => ({ [UI]: <b>some help</b> }));
+const add = handler<void, State>((_, s) => {
+    s.kinds.push({ kind: Rule.bind({}) });
+    s.kinds.push({ kind: Help.bind({}) });
+});
+export const App = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    [UI]: <p>{s.kinds.map((k) => <k.kind />)}</p>,
+}));
+"#;
+    let response = compile_in_process(&CompileRequest {
+        modules: [("main.tsx".into(), chosen.into())].into(),
+        ..writable_req
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("failed to compile chosen patterns: {response:?}");
+    };
+    let mut names: Vec<_> = compiled
+        .links
+        .iter()
+        .map(|link| commonfabric_core_ir::plan::decode_executable(&link.plan_bytes).unwrap())
+        .map(|plan| declaration_name(&plan, &compiled.updated_lock).map(str::to_owned))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["entry#Help", "entry#Rule"].map(|name| Some(name.to_owned()))
     );
     Ok(())
 }

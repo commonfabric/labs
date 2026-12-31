@@ -1270,6 +1270,65 @@ async fn an_offer_of_a_pattern_that_the_source_no_longer_has_gives_nothing() {
     assert_eq!(own.room.try_open("one").await, Some(ReasonClass::Policy));
 }
 
+/// Two patterns that have only a view, and a list that keeps chosen ones.
+const FIXED: &str = r#"
+import {handler,pattern,UI,type Default,type JSX,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
+type Fixed = PatternRef<{},{[UI]:JSX.Element}>;
+type State = {kinds:Default<{kind:Fixed}[],[]>};
+const Rule = pattern((_:PatternState<{}>)=>({[UI]:<i>a rule</i>}));
+const Help = pattern((_:PatternState<{}>)=>({[UI]:<b>some help</b>}));
+const rule = handler<void,State>((_,s)=>{s.kinds.push({kind:Rule.bind({})});});
+const help = handler<void,State>((_,s)=>{s.kinds.push({kind:Help.bind({})});});
+export const Page = pattern((s:PatternState<State>)=>({
+    rule:rule(s), help:help(s),
+    [UI]:<main>{s.kinds.map(k=><p>kind <k.kind/></p>)}</main>
+}));
+"#;
+
+/// A chosen pattern can have no input, no verb and no field. Its place shows it,
+/// also after the source was saved again (DATA-78).
+#[tokio::test]
+async fn a_chosen_pattern_that_has_only_a_view_is_shown() {
+    let mut room = Room::new().await;
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, FIXED, n).await;
+    let n = room.next();
+    let app = instance(&mut room.owner, room.space, &lock, n, &[]).await;
+    room.chat = (app, lock.clone());
+    let (mut tab, _) = Tab::open(&room.server, "the kinds", app, &lock).await;
+    let n = room.next();
+    call(&mut room.owner, app, "rule", n, vec![]).await;
+    tab.follow("the kinds", vec!["a rule"]).await;
+    assert_eq!(
+        room.page(&["kind ", "a rule", "some help"]).await,
+        [1, 1, 0]
+    );
+    let n = room.next();
+    call(&mut room.owner, app, "help", n, vec![]).await;
+    tab.follow("the kinds", vec!["some help"]).await;
+    let texts = ["a rule", "the rule", "some help", "more help"];
+    assert_eq!(room.page(&texts).await, [1, 0, 1, 0]);
+
+    let mut saved = (lock, 1);
+    let next = changed(FIXED, &[("a rule", "the rule"), ("some help", "more help")]);
+    assert!(room.save(&next, &mut saved).await);
+    assert_eq!(room.page(&texts).await, [0, 1, 0, 1]);
+
+    // The source can also stop having one of them. Only its place is empty then.
+    let less = changed(
+        &next,
+        &[
+            (
+                "const Help = pattern((_:PatternState<{}>)=>({[UI]:<b>more help</b>}));\n",
+                "",
+            ),
+            ("Help.bind", "Rule.bind"),
+        ],
+    );
+    assert!(room.save_without(&less, &mut saved, &["entry#Help"]).await);
+    assert_eq!(room.page(&texts).await, [0, 1, 0, 0]);
+}
+
 /// The verb `install`, which takes references to patterns, links the two.
 #[tokio::test]
 async fn linked_patterns_can_be_saved_again() {
