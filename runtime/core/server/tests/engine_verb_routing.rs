@@ -799,13 +799,22 @@ fn a_browser_seeks_both_private_windows() {
 const LISTS: [(u32, u8); 6] = [(10, 1), (100, 1), (1000, 1), (10, 3), (100, 3), (1000, 3)];
 
 /// The page of an instance loads a list when it first shows it. A change to one
-/// row then reads that row, however long the list is. This holds for one open
-/// page. Of several, those that another thread computes have no kept rows.
+/// row then reads that row, however long the list is.
 #[test]
 fn a_page_reads_only_the_changed_row_of_a_long_list() {
-    const NAME: &str = "a_page_reads_only_the_changed_row_of_a_long_list";
+    check_list_reads("a_page_reads_only_the_changed_row_of_a_long_list", false);
+}
+
+/// A press through the directory also keeps the list between events, even
+/// when another thread updates a second page.
+#[test]
+fn a_directory_press_keeps_the_rows_of_an_open_list() {
+    check_list_reads("a_directory_press_keeps_the_rows_of_an_open_list", true);
+}
+
+fn check_list_reads(name: &str, directory: bool) {
     if std::env::var_os("CF_LIST_CHILD").is_some() {
-        change_long_lists();
+        change_long_lists(directory);
         return;
     }
     let data = tempfile::tempdir().unwrap();
@@ -813,7 +822,7 @@ fn a_page_reads_only_the_changed_row_of_a_long_list() {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .env("CF_LIST_CHILD", "1")
         .env("CF_WORK_LOG", &log)
-        .args(["--exact", NAME, "--nocapture"])
+        .args(["--exact", name, "--nocapture"])
         .status();
     assert!(status.unwrap().success());
     let work = fs::read_to_string(log).unwrap();
@@ -822,15 +831,23 @@ fn a_page_reads_only_the_changed_row_of_a_long_list() {
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .filter(|record| record["request"] == "event")
         .map(|event| {
-            event["rows_read"].as_u64().unwrap() + event["writer"]["rows_read"].as_u64().unwrap()
+            let total = |field: &str| {
+                event[field].as_u64().unwrap() + event["writer"][field].as_u64().unwrap()
+            };
+            (total("rows_read"), total("rows_decoded"))
         })
         .collect();
     // One event fills each list, and four change it. The last two repeat the
     // first two, which can also do work that is done only once.
     assert_eq!(reads.len(), 5 * LISTS.len(), "{work}");
     let mut alone = vec![];
+    let mut decoded = std::collections::BTreeMap::new();
     for ((rows, pages), reads) in LISTS.into_iter().zip(reads.chunks(5)) {
-        let [added, changed] = [reads[3], reads[4]];
+        let [(added, add_rows), (changed, change_rows)] = [reads[3], reads[4]];
+        decoded
+            .entry(pages)
+            .or_insert_with(Vec::new)
+            .push([add_rows, change_rows]);
         eprintln!("{rows} rows, {pages} pages: {added} reads to add, {changed} to change");
         if pages == 1 {
             alone.push([added, changed]);
@@ -838,18 +855,27 @@ fn a_page_reads_only_the_changed_row_of_a_long_list() {
     }
     // The independent load oracle also reads the full snapshot.
     if std::env::var_os("CF_CHECK_LOADS").is_none() {
-        assert!(alone.iter().all(|reads| *reads == alone[0]), "{alone:?}");
+        if directory {
+            for series in decoded.values() {
+                assert!(
+                    series.iter().all(|reads| *reads == series[0]),
+                    "{decoded:?}"
+                );
+            }
+        } else {
+            assert!(alone.iter().all(|reads| *reads == alone[0]), "{alone:?}");
+        }
     }
 }
 
 #[tokio::main]
-async fn change_long_lists() {
+async fn change_long_lists(directory: bool) {
     for (rows, pages) in LISTS {
-        change_a_list(rows, pages).await;
+        change_a_list(rows, pages, directory).await;
     }
 }
 
-async fn change_a_list(rows: u32, pages: u8) {
+async fn change_a_list(rows: u32, pages: u8, directory: bool) {
     let source = r#"
 import {handler, pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
 interface State { rows: Default<{key:number; text:string}[], []> }
@@ -872,7 +898,16 @@ export const Inbox = pattern((s: PatternState<State>) => ({
 "#;
     let (dir, ..) = seed_board();
     let (hash, lock, instance) = install_inbox_source(dir.path(), source);
-    let (addr, stop, task) = installed::serve(dir.path()).await;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let forced = Arc::new(AtomicUsize::new(0));
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        force_directory: directory.then(|| forced.clone()),
+        ..Default::default()
+    };
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
     let mut writer = socket::authenticate(addr, 7, 1).await;
     writer.instance = instance;
     let mut fill = socket::browser_event(&writer, 7, hash, &[8; 32]);
@@ -899,6 +934,7 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         assert!(contains(&painted, &format!("{rows} rows")));
         tabs.push((tab, core));
     }
+    forced.store(0, Ordering::Relaxed);
     let [added, more] = [1, 2].map(|n| format!("{} rows", rows + n));
     for (id, name, shown) in [
         (9, "add", added.as_str()),
@@ -917,6 +953,10 @@ export const Inbox = pattern((s: PatternState<State>) => ({
             assert!(contains(&painted, shown), "{name} on page {page}: {shown}");
         }
     }
+    assert_eq!(
+        forced.load(Ordering::Relaxed),
+        if directory { 4 } else { 0 }
+    );
     drop(tabs);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

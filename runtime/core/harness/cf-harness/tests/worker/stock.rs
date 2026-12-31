@@ -1261,8 +1261,7 @@ const save="#)
         );
         let shared = owner.read(&view("shared"), Read::default()).await.unwrap();
         assert!(!shared.to_string().contains("private pepper"), "{shared}");
-        // The server reports this refused append as a policy decision.
-        world.refused(3, r#"\"class\":\"policy\""#);
+        world.refused(3, r#"\"class\":\"label\""#);
     }
     if read_note {
         assert_eq!(

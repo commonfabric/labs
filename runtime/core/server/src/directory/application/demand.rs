@@ -465,6 +465,7 @@ impl Activation {
             limit.as_ref(),
             true,
             reader.payer,
+            execution.event_labels,
         );
         notes.remote.borrow_mut().request = false;
         notes.blocked.replace(before.1);

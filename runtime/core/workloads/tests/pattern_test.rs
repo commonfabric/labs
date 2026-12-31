@@ -499,7 +499,7 @@ export const members = test("reads the members of a board", t => {
     ada.sends(app.either, undefined), ada.sees(app.count, 7),
     ada.sends(app.either, undefined).refused("not-found"),
     ada.sends(app.check, undefined).refused("not-found"), ada.sees(app.count, 7),
-    sam.sends(app.check, undefined).refused("policy"), ada.sees(app.count, 7),
+    sam.sends(app.check, undefined).refused("label"), ada.sees(app.count, 7),
   ];
 });"#;
     let report = app_report(app, board, test);
@@ -535,9 +535,9 @@ export const members = test("reads members that failed", t => {
   const app = App({ board });
   return [
     ada.sends(app.count, undefined), ada.sees(app.seen, 3),
-    ada.sends(app.small, undefined).refused("not-found"),
-    ada.sends(app.good, undefined).refused("not-found"),
-    ada.sends(app.bad, undefined).refused("not-found"),
+    ada.sends(app.small, undefined).refused("handler"),
+    ada.sends(app.good, undefined).refused("handler"),
+    ada.sends(app.bad, undefined).refused("handler"),
     ada.sees(app.seen, 3),
   ];
 });"#;
@@ -617,8 +617,8 @@ export const members = test("requires a reviewed score", t => {
   const board = Board({});
   const app = App({ board });
   return [
-    ada.sends(app.copy, undefined).refused("not-found"),
-    ada.sends(app.help, undefined).refused("not-found"),
+    ada.sends(app.copy, undefined).refused("evidence"),
+    ada.sends(app.help, undefined).refused("evidence"),
     ada.sends(app.add, { name: "fig" }), ada.sees(app.copies, []), ada.sees(app.score, 0),
     ada.sends(board.review, undefined),
     ada.sends(app.copy, undefined), ada.sees(app.score, 5),

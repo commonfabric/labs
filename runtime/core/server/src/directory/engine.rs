@@ -2433,6 +2433,7 @@ impl Engine {
         mut store: Store,
         mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
         report: Option<commonfabric_core_store::sequencer::BatchReport>,
+        mut labels: commonfabric_core_store::labels::LabelStore,
         combine: std::collections::BTreeSet<SpaceId>,
         origin: DeliveryOrigin,
     ) -> HostResult<(
@@ -2441,12 +2442,8 @@ impl Engine {
         Option<commonfabric_core_store::sequencer::SequencerState>,
         BrowserFrames,
     )> {
-        use commonfabric_core_store::{
-            labels::LabelStore,
-            sequencer::{BatchLimits, Sequencer},
-        };
+        use commonfabric_core_store::sequencer::{BatchLimits, Sequencer};
         self.worlds.clone().run_tracked(move |worlds, interrupted| {
-            let mut labels = LabelStore::open(&store)?;
             let source = self
                 .members
                 .as_ref()
