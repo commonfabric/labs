@@ -3551,6 +3551,17 @@ impl Execution<'_> {
             // Copy the rows only after each reference has the label of the
             // instance's existence (LABEL-32).
             client::tab_lists::state_lists(&mut world, &values.lists, &caller, &label);
+            // The server read these tab columns when it mounted the part.
+            // Include just those bound fields in the inputs of this run.
+            for key in state.keys() {
+                if plan.relations[&key.relation].scope == Scope::PerSession
+                    && let Some(row) = world.rows.get(key)
+                {
+                    for (&field, value) in &row.fields {
+                        values.fields.insert((key.clone(), field), value.clone());
+                    }
+                }
+            }
         }
         if matches!(input, Input::Verb(..)) && installed.branch.is_none() {
             self.admit_calls(plan, handler, &mut world, &external, &mut labels);
@@ -3909,7 +3920,11 @@ impl Execution<'_> {
             }
             let value = value.map_err(|error| self.notes.unread(&world, error.into()))?;
             let place = world.inputs.get(&input);
-            let supplied = place.is_some_and(|place| values.fields.contains_key(place));
+            // A tab column of a mounted part came from the server's own
+            // read. Only the other tab inputs came with the event.
+            let supplied = place.is_some_and(|place| {
+                !state.contains_key(&place.0) && values.fields.contains_key(place)
+            });
             given.add(plan, input, &value, place, supplied);
             args.push(value);
         }

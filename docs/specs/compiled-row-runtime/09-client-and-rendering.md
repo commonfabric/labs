@@ -690,8 +690,12 @@ is rows, as [Data model](05-data-model.md) defines. On the screen it is one
 instance of the sub-pattern's template per item.
 
 - **CLIENT-37.** A mounted item is identified by the site that applies the
-  sub-pattern and the identity of its row. Its state is read from the state
-  relation by that identity and is never kept in the element.
+  sub-pattern and the identity of its row (DATA-41). Where a value chooses
+  the pattern, the identity also includes that pattern (DATA-77). Its state
+  is read from the state relation by that identity and is never kept in the
+  element. When the server draws a chosen pattern, it keeps that part's
+  session fields on the connection. A press that changes them goes to the
+  server, which uses the fields it read for this mount.
 - **CLIENT-38.** State follows the row through a reorder, through leaving and
   entering the window, and through a remount.
 - **CLIENT-39.** An event from an item names the verb and the owning row. Two

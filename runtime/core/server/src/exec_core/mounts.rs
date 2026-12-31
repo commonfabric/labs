@@ -293,6 +293,18 @@ pub(crate) trait Source {
     fn session_lock(&mut self, _id: [u8; 32]) -> Option<PlanLock> {
         None
     }
+    /// A referenced declaration and its nested parts use the lock of
+    /// their source. The page supplies the lock for its own declarations.
+    fn part_lock<'a>(
+        &mut self,
+        program: Option<&'a Program>,
+        instance: &[u8],
+    ) -> Option<Cow<'a, PlanLock>> {
+        match program {
+            Some(program) => Some(Cow::Borrowed(program.declaration().lock)),
+            None => self.session_lock(instance.try_into().ok()?).map(Cow::Owned),
+        }
+    }
     /// The address of an instance, wherever it is stored.
     fn part(&mut self, id: Id) -> Option<String>;
     /// Those who can see that a person opened `id`. `None` means nobody.
@@ -685,6 +697,7 @@ fn mount(
             let mut captures = site.bindings.clone();
             captures.extend(bindings.clone());
             let mut configured = BTreeMap::new();
+            let mut choice = None;
             let (hash, program) = match site.target {
                 SubPlanTarget::Plan { hash } => (hash, parts.program.clone()),
                 SubPlanTarget::Reference { interface } => {
@@ -694,6 +707,7 @@ fn mount(
                         return None;
                     };
                     let value = row.field(field).ok()?;
+                    choice = Some(value);
                     if source.opens_parts() {
                         selection.to_mut().chosen(value, labels);
                     }
@@ -740,6 +754,11 @@ fn mount(
                 hash
             })?;
             let child = assets.entries.get(&hash)?.installed.verified();
+            let Some(view) = drawn_view(host, *sub_plan, &child) else {
+                // A place that needs an output which the part lacks has failed.
+                let output = host.interface.ref_outputs.contains_key(sub_plan);
+                return (!output).then_some(());
+            };
             let (mut values, relations) =
                 captured(eval, &child, row, &captures, configured, labels)?;
             // A position whose child has a failed input shows nothing (LANG-92).
@@ -752,7 +771,7 @@ fn mount(
                 }
             };
             let mut kept = Default::default();
-            if matches!(site.target, SubPlanTarget::Plan { .. }) && source.reader().is_some() {
+            if source.reader().is_some() {
                 let instance = request.instance.as_slice().try_into().ok()?;
                 place = Some(part_state::Place::at(
                     parts.parent.as_ref(),
@@ -760,24 +779,24 @@ fn mount(
                     host.header.lineage,
                     site,
                     owner,
+                    choice.map(|value| (child.header.lineage, view, value)),
                     labels,
                 )?);
             }
-            if matches!(site.target, SubPlanTarget::Plan { .. })
-                && part_state::keeps(&assets, &child, |id| captures.contains_key(id))
-                && source.reader().is_some()
+            if let Some(here) = &place
+                && part_state::keeps(&assets, &child, choice.is_some(), |id| {
+                    captures.contains_key(id)
+                })
             {
-                let instance = request.instance.as_slice().try_into().ok()?;
                 let fields = match parts.fields.entry(hash) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        let lock = source.session_lock(instance)?;
+                        let lock = source.part_lock(program.as_deref(), &request.instance)?;
                         let mut fields = BTreeMap::new();
                         cursor::part_inputs(&child, &lock, &mut fields, false).ok()?;
                         entry.insert(fields)
                     }
                 };
-                let here = place.as_ref()?;
                 (state, kept) = part_state::bind(
                     source,
                     eval,
@@ -811,17 +830,9 @@ fn mount(
                 let fields = match parts.session.entry(hash) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        let bundle;
-                        let lock = match &program {
-                            Some(program) => program.declaration().lock,
-                            None => {
-                                bundle = source
-                                    .session_lock(request.instance.as_slice().try_into().ok()?)?;
-                                &bundle
-                            }
-                        };
+                        let lock = source.part_lock(program.as_deref(), &request.instance)?;
                         let mut fields = BTreeMap::new();
-                        cursor::session_inputs(&child, lock, &mut fields).ok()?;
+                        cursor::session_inputs(&child, &lock, &mut fields).ok()?;
                         entry.insert(fields)
                     }
                 };
@@ -987,11 +998,6 @@ fn mount(
             }
             nested = &mut part.parts;
             nested.parent = place.clone();
-            let Some(view) = drawn_view(host, *sub_plan, &child) else {
-                // A place that needs an output which the part lacks has failed.
-                let output = host.interface.ref_outputs.contains_key(sub_plan);
-                return (!output).then_some(());
-            };
             (
                 hash,
                 Id::from_bytes(request.instance.as_slice().try_into().ok()?),

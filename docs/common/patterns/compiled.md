@@ -1899,9 +1899,12 @@ other pages show the instance.
 A part such as `<Rating recipe={recipe} />` can keep a number of stars of
 its own. Give the field a default, for example `PerUser<Default<number, 0>>`.
 The first write stores it. Each place that applies the part has its own
-value. In a list of stored recipes the rating stays with its recipe when the
-list changes order or a filter hides it. Removing the recipe removes the
-rating. Use `PerSpace` for one value that everyone who can read it shares.
+value. In a list of stored recipes the rating stays with its recipe through
+a `map`, a change of order or a filter that hides it. If the recipe chooses
+which pattern to show, each pattern keeps a separate rating. Switching
+back brings back the rating for that pattern. Removing the recipe removes
+all of its ratings. Use `PerSpace` for one value that everyone who can read
+it shares.
 `PerUser` gives each person a separate value. Declare who may read the
 value if it must stay private.
 

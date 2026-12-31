@@ -152,6 +152,20 @@ fn member_places(plan: &ExecutablePlan) -> impl Iterator<Item = bool> {
     })
 }
 
+/// A row can select a declaration from the page, including one bound
+/// in a handler. A site that only creates instances supplies no part.
+fn choices<'a>(
+    plan: &'a ExecutablePlan,
+    made: &'a BTreeSet<SubPlanUseId>,
+) -> impl Iterator<Item = PlanHash> + 'a {
+    plan.sub_plans
+        .iter()
+        .filter_map(|(id, sub)| match sub.target {
+            SubPlanTarget::Plan { hash } if !made.contains(id) => Some(hash),
+            _ => None,
+        })
+}
+
 /// The server composes parts that receive a collection, a writable stored
 /// field or their own state. A projected value alone cannot supply the row
 /// that the handler writes.
@@ -204,7 +218,13 @@ pub(crate) fn passes_storage<'a>(
                     if lookups::keeps_field(&child, bound) {
                         return false;
                     }
-                    passes |= part_state::keeps(assets, &child, bound);
+                    passes |= part_state::keeps(assets, &child, false, bound);
+                } else if !passes && plan.interface.ref_sites.contains_key(sub_plan) {
+                    passes = choices(plan, &lookups::made(plan)).any(|hash| {
+                        assets.entries.get(&hash).is_some_and(|child| {
+                            part_state::keeps(assets, &child.installed.verified(), true, |_| false)
+                        })
+                    });
                 }
             }
         }
@@ -649,14 +669,7 @@ impl Demand {
                         let sub = &plan.sub_plans[sub_plan];
                         places.insert(*sub_plan);
                         if plan.interface.ref_sites.contains_key(sub_plan) {
-                            children_plans.extend(plan.sub_plans.iter().filter_map(|(id, sub)| {
-                                match sub.target {
-                                    SubPlanTarget::Plan { hash } if !made.contains(id) => {
-                                        Some(hash)
-                                    }
-                                    _ => None,
-                                }
-                            }));
+                            children_plans.extend(choices(plan, &made));
                         } else {
                             children_plans.insert(match sub.target {
                                 SubPlanTarget::Plan { hash } => hash,

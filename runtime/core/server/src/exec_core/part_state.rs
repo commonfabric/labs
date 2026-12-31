@@ -1,4 +1,4 @@
-//! The state of a static application (DATA-36). Only the server's walk of
+//! The state of an application (DATA-36). Only the server's walk of
 //! the installed templates supplies the site, owner and field numbers.
 
 use super::*;
@@ -20,6 +20,7 @@ impl Place {
         lineage: LineageId,
         site: &SubPlanUse,
         owner: &client::projected::Owner,
+        choice: Option<(LineageId, ViewId, &Datum)>,
         labels: &mut LabelDictionary,
     ) -> Option<Self> {
         let mut existence = owner.row.record.label.clone();
@@ -34,6 +35,15 @@ impl Place {
         };
         let site =
             commonfabric_core_exec::instances::part_site(parent.map(|p| p.address.site), site.site);
+        let site = if let Some((lineage, view, value)) = choice {
+            existence = labels.join_ids(&existence, &value.label).ok()?;
+            if let Value::Some(inner) = &*value.value {
+                existence = labels.join_ids(&existence, &inner.label).ok()?;
+            }
+            commonfabric_core_exec::instances::chosen_site(site, lineage, view)
+        } else {
+            site
+        };
         Some(Self {
             address: Address {
                 owner,
@@ -343,9 +353,12 @@ pub(super) fn refresh_positions(
 /// A page supplies storage for its parts' controls and shared editors.
 /// A separately installed child uses its own instance. A handler that is
 /// only exported has no control here that could write the field.
+/// A value-chosen declaration uses the tab columns of the session that
+/// resolved it. The browser keeps a static part's own session fields.
 pub(crate) fn keeps(
     assets: &PlanAssets,
     part: &commonfabric_core_exec::VerifiedPlan<'_>,
+    chosen: bool,
     bound: impl Fn(&InputId) -> bool,
 ) -> bool {
     if assets.installed_plan(part.hash()).is_some() {
@@ -364,7 +377,7 @@ pub(crate) fn keeps(
             };
             !bound(id)
                 && part.relations.values().any(|r| {
-                    r.scope != Scope::PerSession
+                    (chosen || r.scope != Scope::PerSession)
                         && r.row_type == row_type
                         && r.fields.contains_key(&field)
                 })

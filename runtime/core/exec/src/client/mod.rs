@@ -1986,7 +1986,10 @@ impl BrowserCore {
         if reviewed && (self.overtaken(id, made) || self.snapshots[&id].needs_paint) {
             return publish(outdated());
         }
-        let session_local = binding.prediction == Prediction::SessionLocal;
+        // A part that the server draws keeps its tab columns on this connection.
+        // Only a locally composed part can apply its edits in the browser.
+        let session_local = binding.prediction == Prediction::SessionLocal
+            && (!projected || applied_owner.is_none());
         if !session_local && self.pending.len() >= MAX_PENDING {
             return Err(Refusal::Limit);
         }
