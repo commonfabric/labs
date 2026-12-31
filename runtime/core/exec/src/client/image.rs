@@ -935,6 +935,18 @@ pub fn decode_field(
     decode(plan, ty, value, label, &PlanTable::new(), 0)
 }
 
+/// Whether a field holds a pattern reference that `decode` could not resolve. A
+/// field of another type has other rules for a reason in place of its value.
+pub fn unresolved(plan: &ExecutablePlan, column: &FieldUse, value: &Datum) -> bool {
+    let ty = &plan.relations[&column.relation].fields[&column.field].ty;
+    matches!(
+        plan.types[ty.ty.0 as usize],
+        TypeDef::Reference {
+            kind: RefKind::PatternRef { .. }
+        }
+    ) && value.failed()
+}
+
 pub(super) fn decode(
     plan: &ExecutablePlan,
     ty: TypeId,
@@ -1000,7 +1012,7 @@ pub(super) fn decode(
             S::Ref(id),
         ) => Value::Reference(Reference::Handle(parse_id(&id))),
         // Only the directory resolves a pattern reference (DATA-72). For
-        // everything else the value is unavailable, and the row is not.
+        // everything else the value is `unresolved`, and the row is not.
         (
             TypeDef::Reference {
                 kind: RefKind::PatternRef { .. },

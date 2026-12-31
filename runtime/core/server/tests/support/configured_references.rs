@@ -1614,6 +1614,15 @@ const copy = handler<void,State>((_,s)=>{ s.other = s.chosen; });
 const match = handler<void,State>((_,s)=>{ if (s.entries.some(e=>e.kind===s.chosen)) s.count = 100; });
 const look = handler<void,State>((_,s)=>{ if (s.chosen!==undefined) s.count = 100; });
 const same = handler<void,State>((_,s)=>{ if (s.entries.some(e=>e.kind===e.kind)) s.count = 100; });
+const again = handler<void,State>((_,s)=>{
+    const entry = s.entries.find(e=>e.name==="one");
+    if (entry!==undefined) s.entries.push({name:"four",kind:entry.kind});
+});
+const swap = handler<void,State>((_,s)=>{
+    const entry = s.entries.find(e=>e.name==="one");
+    const other = s.entries.find(e=>e.name==="three");
+    if (entry!==undefined && other!==undefined) entry.kind = other.kind;
+});
 const clear = handler<void,State>((_,s)=>{ s.chosen = undefined; });
 export const Page = pattern((s:PatternState<State>)=>({
     install:install(s), rename:rename(s), names:s.entries.map(e=>({name:e.name})),
@@ -1622,7 +1631,8 @@ export const Page = pattern((s:PatternState<State>)=>({
         <button onClick={add(s)}>add</button><button onClick={use(s)}>use</button>
         <button onClick={drop(s)}>drop</button><button onClick={copy(s)}>copy</button>
         <button onClick={match(s)}>match</button><button onClick={clear(s)}>clear</button>
-        <button onClick={look(s)}>look</button><button onClick={same(s)}>same</button></main>
+        <button onClick={look(s)}>look</button><button onClick={same(s)}>same</button>
+        <button onClick={again(s)}>again</button><button onClick={swap(s)}>swap</button></main>
 }));
 "#;
 
@@ -1732,6 +1742,8 @@ async fn a_page_keeps_a_pattern_that_it_cannot_show() {
             ("match", false),
             ("look", false),
             ("same", false),
+            ("again", false),
+            ("swap", false),
         ] {
             assert_eq!(
                 room.press(&mut tab, button).await,
@@ -1784,6 +1796,10 @@ async fn a_page_keeps_the_label_of_a_pattern_that_it_cannot_show() {
             // What everyone sees cannot depend on the private pattern.
             ("if (s.entries.some(e=>e.kind===s.chosen)) ", ""),
             ("if (s.entries.some(e=>e.kind===e.kind)) ", ""),
+            (
+                r#"s.entries.push({name:"four",kind:entry.kind})"#,
+                "entry.used = 0",
+            ),
         ],
     );
     let types = private_types();

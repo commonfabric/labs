@@ -324,12 +324,16 @@ impl Machine<'_, '_, '_> {
         Ok(self.row(key).is_some())
     }
 
-    /// Reads the field from the current overlay. A handler is refused where it has
-    /// a reason, since an answer such as that of a comparison would be wrong.
+    /// Reads the field from the current overlay. A pattern that is not resolved
+    /// has no answer, since that of a comparison would be wrong.
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let stored = self.overlay.reads.stored;
         let value = self.read_stored_field(key, field, link)?;
-        if value.failed() {
+        let column = FieldUse {
+            relation: key.relation,
+            field,
+        };
+        if crate::client::unresolved(self.plan, &column, &value) {
             return Err(Failure::read_refused());
         }
         let supplied = self
