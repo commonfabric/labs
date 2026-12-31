@@ -582,7 +582,7 @@ impl Live {
 
     /// Whether a session may read what carries this label: with its own access if
     /// `direct`, or for the person that it reads for.
-    fn admits(
+    pub(super) fn admits(
         &self,
         peer: &super::Peer,
         direct: bool,

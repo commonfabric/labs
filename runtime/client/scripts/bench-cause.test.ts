@@ -149,7 +149,7 @@ describe("bench-cause", () => {
       });
     });
 
-    it("gives the whole range when no time is left to confirm the commit", async () => {
+    it("gives the commit as unconfirmed when no time is left to confirm it", async () => {
       const check = slowFrom(30);
       const cause = await findCause(
         { accepted: "a", commits },
@@ -157,15 +157,15 @@ describe("bench-cause", () => {
         { ...check, hasTime: () => check.timed.length < 1 },
       );
       expect(cause).toEqual({
-        after: "a",
-        commits,
+        after: "c29",
+        commits: ["c30"],
         unresolved:
           "The search ended at c30, but no time was left to confirm " +
           "it.",
       });
     });
 
-    it("gives the whole range when a version cannot be timed again", async () => {
+    it("gives the commit as unconfirmed when a version cannot be timed again", async () => {
       const slowness = () => Promise.reject(new Error("no space left"));
       const cause = await findCause(
         { accepted: "a", commits },
@@ -173,8 +173,8 @@ describe("bench-cause", () => {
         { slowness, hasTime: always },
       );
       expect(cause).toEqual({
-        after: "a",
-        commits,
+        after: "c29",
+        commits: ["c30"],
         unresolved:
           "The search ended at c30, but c29 could not be timed again.",
       });

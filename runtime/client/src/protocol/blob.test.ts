@@ -60,6 +60,7 @@ describe("file references", () => {
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([1, 4, "a.png"]);
     // The baselines that the page painted after the person chose the file.
     expect(reader.u32()).toBe(3);
+    expect(reader.u32()).toBe(0);
     reader.end();
   });
 });

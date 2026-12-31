@@ -255,7 +255,9 @@ pub(super) struct Sent<'a> {
     /// The changes that the event made to rows so far.
     pub made: &'a [Made],
     /// The instances that the event creates.
-    pub created: &'a [[u8; 32]],
+    pub created: &'a [super::super::compose::Child],
+    pub classes: &'a LabelStore,
+    pub staged: &'a [commonfabric_core_kernel::FactoredLabel],
 }
 
 /// The run of a called verb.
@@ -383,14 +385,16 @@ impl Execution<'_> {
             self.notes.busy_sources.borrow_mut().insert(space);
             return Err(ReasonClass::Unavailable);
         }
-        // The store does not have the new instance yet.
-        if sent.created.contains(id.as_bytes()) {
-            return Err(ReasonClass::Unsupported(Unsupported::Call));
+        let child = sent.created.iter().find(|child| child.id() == id);
+        let mut creation = None;
+        if let Some(child) = child {
+            let owner = child
+                .installed(live, peer, sent.classes, sent.staged)
+                .ok_or(ReasonClass::NotFound)?;
+            creation = Some((owner, child, sent.staged));
         }
         // `outgoing` sends a call to another space if the event does nothing else.
-        if let Some(to) = self.foreign_instance(calls.known, id)
-            && to.space != live.core.space_id()
-        {
+        if self.outgoing_target(calls.known, id)?.is_some() {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         }
         let contract_verb = sender
@@ -402,11 +406,12 @@ impl Execution<'_> {
             .and_then(|contract| contract.verbs.get(verb))
             .ok_or(ReasonClass::Invalid)?;
         let passed = live
-            .member_owner(
+            .member_owner_with(
                 peer,
                 &live.path_reader(peer, None),
                 *id.as_bytes(),
                 &contract_verb.name,
+                creation,
             )
             .map_err(|error| match error {
                 AdminError::Refused(class) => class,
@@ -419,6 +424,7 @@ impl Execution<'_> {
         let decided = labels.join_ids(&decided, &path).map_err(unlabeled)?;
         *cause = Some(decided.clone());
         let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
+        let child = child.filter(|child| child.id().as_bytes() == &id);
         if self.application.supplied.contains(owner.hash) {
             return Err(ReasonClass::Unsupported(Unsupported::Proposal));
         }
@@ -440,7 +446,14 @@ impl Execution<'_> {
             Some(0) if !calls.full => return Ok(Delivered::Reload),
             Some(at) => at,
             None => {
-                let mut participant = self.receiver(calls, (live, peer), id, owner, labels)?;
+                let mut participant = self.receiver(
+                    calls,
+                    (live, peer),
+                    id,
+                    owner,
+                    child.map(|child| (child, sent.staged)),
+                    labels,
+                )?;
                 let learned = participant.learn(sent.made, labels);
                 learned.map_err(|_| ReasonClass::Policy)?;
                 participants.push(participant);
@@ -521,7 +534,7 @@ impl Execution<'_> {
             )?;
         }
         self.show_argument(calls, (live, peer), part, handler, &mut argument, labels)?;
-        self.admit_calls(plan, handler, &mut part.world, labels);
+        self.admit_calls(plan, handler, &mut part.world, labels)?;
         part.lenders.extend(self.lend(
             actor,
             (plan, handler),
@@ -650,10 +663,15 @@ impl Execution<'_> {
         (live, peer): (&Live, &Peer),
         id: [u8; 32],
         installed: InstancePlan,
+        creation: Option<(
+            &super::super::compose::Child,
+            &[commonfabric_core_kernel::FactoredLabel],
+        )>,
         labels: &mut LabelDictionary,
     ) -> Result<Participant<'static>, ReasonClass> {
-        let mut projection = live
-            .execution()
+        let mut execution = live.execution();
+        execution.creation = creation;
+        let mut projection = execution
             .composed(
                 peer,
                 &installed,
@@ -671,7 +689,9 @@ impl Execution<'_> {
         } else {
             caller.bind_session_key(peer.verified.signer().as_str().into());
         }
-        if let Some(creator) = live.core.instance_creator(Id::from_bytes(id)) {
+        if creation.is_some() {
+            caller.bind_owner(did(&calls.event.principal).as_str().into());
+        } else if let Some(creator) = live.core.instance_creator(Id::from_bytes(id)) {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
         // The receiver owns the rows that its verb creates, whichever kind of
@@ -752,7 +772,7 @@ impl Execution<'_> {
         let trail = Trail::outside();
         let mut protected = BTreeMap::new();
         for (id, interface) in edges {
-            let target = self.foreign_instance(calls.known, id);
+            let target = self.foreign_instance(calls.known, id)?;
             let mut audience = labels.public();
             let shown = live.project_handle(
                 peer,
