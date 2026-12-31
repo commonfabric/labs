@@ -619,15 +619,24 @@ describe("shared-note", { ignore: unitOnly }, () => {
       expect(second).not.toBe(textHandler);
       expect(rest).toEqual([]);
 
+      // A page that closes before the store answers sends what waits.
+      await occupyStore(alice);
+      await select(alice, 3);
+      await alice.content.press("d");
+      await pending.waitFor();
+      expect(alice.handlers.length).toBe(sent + 2);
+      await alice.reload();
+      await both(4, "abcd");
+
       // Without a store, the page reports it and still sends.
       await page.evaluate(() => {
         IDBFactory.prototype.open = () => {
           throw new Error("No store");
         };
       });
-      await select(alice, 3);
-      await alice.content.press("d");
-      await both(4, "abcd");
+      await select(alice, 4);
+      await alice.content.press("e");
+      await both(5, "abcde");
       await page.evaluate(() => {});
       expect(errors.splice(0).join("\n")).toContain(
         "Could not save unconfirmed actions",
