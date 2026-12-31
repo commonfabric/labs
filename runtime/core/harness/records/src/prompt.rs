@@ -15,8 +15,8 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum PromptRole {
-    /// A command a person gave. Only this role can authorize a call that
-    /// changes something, and only with accepted evidence.
+    /// A command a person gave. With accepted evidence it can authorize an
+    /// outside change.
     DirectCommand,
     /// Material the model may use and that authorizes nothing.
     Context,

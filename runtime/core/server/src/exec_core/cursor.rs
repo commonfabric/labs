@@ -753,9 +753,10 @@ pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSe
 
 /// What an event of `handler` names: the relations that it scans or removes
 /// rows of, and those of which it reads rows by reference. `arguments` holds the
-/// rows that its argument refers to. A handler that sends an event or creates an
-/// instance is not bounded. Unresolved instance handles in the argument
-/// require the stored rows that refer to those instances.
+/// rows that its argument refers to. An instance the handler creates or calls
+/// gets arguments from what the handler read. Other sends are unbounded.
+/// Unresolved instance handles in the argument require the stored rows that
+/// refer to those instances.
 pub(crate) fn handler(
     plan: &ExecutablePlan,
     handler: HandlerId,
@@ -765,7 +766,8 @@ pub(crate) fn handler(
     let reviewed = plan.interface.reviewed_writers.contains(&handler);
     let handler = plan.handlers.get(&handler)?;
     let effects = &handler.effects;
-    if !effects.sends.is_empty() || !effects.creates_instances.is_empty() {
+    let calls = |target: &_| matches!(target, EventTarget::Member { .. });
+    if !effects.sends.iter().all(calls) {
         return None;
     }
     let reads = commonfabric_core_exec::eval::indexed::handler_reads(plan, handler)?;

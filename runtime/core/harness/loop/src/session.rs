@@ -162,6 +162,29 @@ pub(crate) struct Tool {
     pub(crate) offered: bool,
 }
 
+impl Tool {
+    /// The model and an offer preview see the same optional release.
+    /// Admission still checks the provider's own schema after stripping it.
+    fn offered_schema(&self) -> serde_json::Value {
+        let mut schema = self.descriptor.input_schema.clone();
+        if matches!(self.source, Source::Provider(_)) && self.descriptor.offers_release() {
+            if let Some(limit) = schema["maxProperties"].as_u64() {
+                schema["maxProperties"] = limit.saturating_add(1).into();
+            }
+            schema["properties"]["cf_release"] = serde_json::json!({
+                "type": "object", "additionalProperties": false,
+                "required": ["command", "reason"],
+                "properties": {
+                    "command": {"type": "integer", "minimum": 1},
+                    "reason": {"type": "string", "minLength": 1}
+                },
+                "description": "To share private information, give the number of the direct command asking for this, starting at 1 in this turn, and why it asks for this transfer."
+            });
+        }
+        schema
+    }
+}
+
 /// A provider of a session, opened.
 pub(crate) struct OpenProvider {
     pub(crate) name: ProviderName,
@@ -273,7 +296,7 @@ impl Live {
             .map(|tool| OfferedTool {
                 name: tool.descriptor.name.clone(),
                 description: tool.descriptor.description.clone(),
-                input_schema: tool.descriptor.input_schema.clone(),
+                input_schema: tool.offered_schema(),
             })
             .collect()
     }
@@ -514,7 +537,15 @@ impl Harness {
         let draft = self.draft(request, None).await?;
         let offer = Offer {
             profile: draft.digests.clone(),
-            tools: draft.offered().cloned().collect(),
+            tools: draft
+                .tools
+                .iter()
+                .filter(|t| t.offered)
+                .map(|tool| ToolDescriptor {
+                    input_schema: tool.offered_schema(),
+                    ..tool.descriptor.clone()
+                })
+                .collect(),
         };
         self.abandon(draft).await;
         Ok(offer)
@@ -1131,6 +1162,12 @@ impl Harness {
                 .find(|provider| provider.name == opened.name)
                 .map_or(&[][..], |provider| &provider.tools);
             for descriptor in described {
+                if !snapshot.profile.providers[opened.entry]
+                    .tools
+                    .contains(&descriptor.name)
+                {
+                    continue;
+                }
                 tools.push(Tool {
                     offered: snapshot.tools.contains(&descriptor.name),
                     descriptor: descriptor.clone(),

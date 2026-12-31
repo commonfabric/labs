@@ -210,3 +210,34 @@ async fn a_value_given_at_the_installation_belongs_to_the_installer() {
     }
     server.stop().await;
 }
+
+/// An undo can remove and restore a review shared with the baker. Another
+/// writer still cannot see the review.
+#[tokio::test]
+async fn an_undo_keeps_the_baker_and_the_author_as_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    for member in [ADA, BEN] {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut owner, space, 10 + member, grant).await;
+    }
+    let lock = pattern(&mut owner, space, BAKERY, 20).await;
+    let role = ("baker", text(&did(&id(ADA))));
+    let app = instance(&mut owner, space, &lock, 21, &[role]).await;
+    send(&server, app, BAKER, "add", "Too dry", 30).await;
+
+    for n in [31, 32] {
+        let undo = event(space, n, SpaceVerbId::Undo, one([n - 1; 32]), None);
+        let frame = invoke(&mut owner, undo).await;
+        assert!(
+            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+            "{frame:?}"
+        );
+        for who in [ADA, BAKER, BEN] {
+            let reviews = found(&server, (app, &lock), who, "[UI]", ["Too dry"]).await;
+            assert_eq!(reviews, [n == 32 && who != BEN], "{n} {who}");
+        }
+    }
+    server.stop().await;
+}

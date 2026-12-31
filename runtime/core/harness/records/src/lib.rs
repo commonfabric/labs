@@ -156,7 +156,7 @@ records!(
     Snapshot = 10,
     TerminalReport = 4,
     Failure = 2,
-    HandleTable = 3,
+    HandleTable = 4,
     UsageLedger = 2,
     TranscriptEntry = 2,
     SessionRemoval = 1,

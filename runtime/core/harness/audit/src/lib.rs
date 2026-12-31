@@ -218,7 +218,7 @@ fn session(
     let usage: UsageLedger = files::decode(&take("usage.json")?)?;
     require(
         matches!(snapshot.schema.revision, 2..=10)
-            && matches!(handles.schema.revision, 1..=3)
+            && matches!(handles.schema.revision, 1..=4)
             && usage.schema == Stamp::current()
             && handles.session == snapshot.session
             && usage.session == snapshot.session

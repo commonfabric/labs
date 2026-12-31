@@ -126,6 +126,53 @@ fn t_tool_11_a_private_handle_never_reaches_a_site() {
 }
 
 #[test]
+fn a_personal_browser_in_observe_mode_reports_the_first_reason_for_each_transfer() {
+    let host = host();
+    let mut world = World::new(
+        vec![
+            calls("browser_click", json!({"target":"purchase"})),
+            says("Done."),
+            calls(
+                "browser_navigate",
+                json!({"url":"https://bakery.test/?q=note"}),
+            ),
+            calls("browser_click", json!({"target":"purchase"})),
+            says("Done."),
+        ],
+        json!({"providers":[entry(&host,&["browser_navigate","browser_click"])],"ceiling":private()}),
+    );
+    world.profile.enforcement = harness_records::EnforcementMode::Observe;
+    world.write_profiles();
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "Look at the bakery.").unwrap();
+    client.after_runs(&session, 1);
+    client
+        .start(
+            &session,
+            json!({"role":"context","text":"note","label":private()}),
+            None,
+        )
+        .unwrap();
+    let events = client.after_runs(&session, 2);
+    assert_eq!(outcomes(&events), vec![json!({"state":"ok"}); 3]);
+    assert_eq!(host.recorded().len(), 3);
+    let dir = world.export_directory("browser");
+    client.export(&session, &dir);
+    let audit = harness_audit::audit(&dir, None).unwrap();
+    assert!(audit.reduced_assurance);
+    assert_eq!(
+        serde_json::to_value(&audit.gaps).unwrap(),
+        json!([
+            {"check":"gate","class":"evidence","subject":"call","tool":"browser_click","count":1},
+            {"check":"destination","class":"label","subject":"call","tool":"browser_navigate","count":1},
+            {"check":"gate","class":"label","subject":"call","tool":"browser_click","count":1},
+        ])
+    );
+}
+
+#[test]
 fn t_agent_7_a_page_is_external_ingest_and_never_command_evidence() {
     for command in [false, true] {
         let host = host();
