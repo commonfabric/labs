@@ -2908,6 +2908,29 @@ export const App=pattern((s:PatternState<State>)=>({
 }
 
 #[test]
+fn a_child_writes_only_the_title_that_the_page_allows() {
+    let page = |field: &str| {
+        request(&r#"
+import {handler,pattern,UI,type Default,type PatternState,type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+type State = {title:WriteAuthorizedBy<Default<string,"">,typeof save>;draft:Default<string,"">};
+const save = handler<void,State>((_,s)=>{s.title=s.draft;});
+type Part = {title:string};
+const write = handler<void,Part>((_,s)=>{s.title="part";});
+const Editor = pattern((s:PatternState<Part>)=>({[UI]:<button onClick={write(s)}>Write</button>}));
+export const Page = pattern((s:PatternState<State>)=>({
+    save:save(s), [UI]:<Editor title={s.FIELD}/>
+}));
+"#.replace("FIELD", field))
+    };
+    linked(&page("draft"));
+    refused_with(
+        &page("title"),
+        "`write` may not write `title`. Only `save` may write",
+        "the saved title",
+    );
+}
+
+#[test]
 fn child_handler_omits_a_field_it_does_not_use() {
     use commonfabric_core_ir::plan::{Binding, InputId, TemplateNode};
     let (app, plan) = linked(&request(
