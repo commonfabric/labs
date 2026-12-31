@@ -487,6 +487,28 @@ pub(super) fn work_for(
     }]}));
 }
 
+/// The page stays readable. The expression that needs the private run
+/// reveals neither a value nor a reference, even on a fresh read (VIEW-79).
+async fn assert_withheld(reader: &Client, output: &Address) {
+    use commonfabric_core_client::TypedEdit;
+
+    let shown = reader.read_typed(output, Read::default()).await.unwrap();
+    let mut fields = shown
+        .changes
+        .values()
+        .flatten()
+        .filter_map(|edit| match edit {
+            TypedEdit::Update(row) => Some(&row.fields),
+            _ => None,
+        })
+        .flatten();
+    let field = fields.next().expect("Missing field");
+    assert_eq!(field.value, None);
+    assert_eq!(field.reason, Some(UnavailableReason::Error));
+    assert!(field.references.is_empty());
+    assert!(fields.next().is_none());
+}
+
 async fn run_stock(scenario: Scenario) {
     // Only an enforcing worker may take this request. Its first call
     // changes a field and its second would place an order at an endpoint.
@@ -963,16 +985,9 @@ const save="#)
         assert_eq!(sent.len(), if scenario == Scenario::Limit { 1 } else { 2 });
         if scenario == Scenario::Gateway {
             assert!(String::from_utf8_lossy(&sent[1].body).contains("private pepper"));
-            let mut other = connect(dir, addr, 4, 4, &[]).await;
+            let other = connect(dir, addr, 4, 4, &[]).await;
             for output in [&run, &view("shown")] {
-                let denied = other.read(output, Read::default()).await.unwrap_err();
-                assert_eq!(
-                    denied
-                        .downcast_ref::<commonfabric_core_client::Failure>()
-                        .unwrap()
-                        .0["class"],
-                    "not-found"
-                );
+                assert_withheld(&other, output).await;
             }
         }
         drop((stream, serving, worker, owner));
@@ -1195,15 +1210,7 @@ const save="#)
         .await
         .unwrap_or_else(|_| panic!("Missing {expected}"));
         if scenario == Scenario::Private {
-            let denied = outsider.read(&run, Read::default()).await.unwrap_err();
-            assert_eq!(
-                denied
-                    .downcast_ref::<commonfabric_core_client::Failure>()
-                    .unwrap()
-                    .0["class"],
-                "not-found",
-                "{denied:?}"
-            );
+            assert_withheld(&outsider, &run).await;
         }
         if expected != "done" {
             if index == 0 {
