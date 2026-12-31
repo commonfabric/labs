@@ -238,18 +238,18 @@ declared gesture. The
 optional handler fields and named event interfaces. Requesting a rendered
 property, an echoed value or an undeclared field is a compile error.
 
-The display controls `cf-text`, `cf-heading`, `cf-separator`, `cf-chip` and
-`cf-list-item` take plain values of the component's own types, such as a text's
-`variant` and `tone` from their named lists and a heading's numeric `level`. A
-name outside a list and a component attribute the table does not declare are
-each a compile error. The attributes every element takes, such as `className`,
-`slot`, `role` and `aria-label`, are accepted too. A handler bound to one of
-their events reads only fields the control sends. A control sends only what the
-person entered (CLIENT-30), not a property the pattern set, so a chip's
-`cf-click` and `cf-remove` and a list item's `cf-click` send nothing, and a list
-item's `cf-expand` sends `expanded`. A handler that takes `void` binds to any of
-them, and one that needs the label binds it from the view, as in
-`oncf-click={() => pick({ label: item.label })}`.
+The display controls `cf-text`, `cf-heading`, `cf-separator`, `cf-progress`,
+`cf-hover-reveal`, `cf-chip` and `cf-list-item` take plain values of the
+component's own types, such as a text's `variant` and `tone` from their named
+lists and a heading's numeric `level`. A name outside a list and a component
+attribute the table does not declare are each a compile error. The attributes
+every element takes, such as `className`, `slot`, `role` and `aria-label`, are
+accepted too. A handler bound to one of their events reads only fields the
+control sends. A control sends only what the person entered (CLIENT-30), not a
+property the pattern set, so a chip's `cf-click` and `cf-remove` and a list
+item's `cf-click` send nothing, and a list item's `cf-expand` sends `expanded`.
+A handler that takes `void` binds to any of them, and one that needs the label
+binds it from the view, as in `oncf-click={() => pick({ label: item.label })}`.
 
 `cf-keybind`, `cf-collapsible`, `cf-resizable-panel-group`, `cf-resizable-panel`
 and `cf-resizable-handle` follow the same rules. A keybind matches by `code`:

@@ -34,6 +34,60 @@ fn commanded() -> Label {
     }
 }
 
+#[test]
+fn an_image_keeps_the_mark_of_a_link_that_a_person_typed() {
+    let mut value = image();
+    let field = value.fields.get_mut("title").unwrap();
+    field.value = Some(Value::text(&"https://example.org".into()));
+    field.labels[0].integrity = vec![commonfabric_core_kernel::links::direct_event(
+        "did:ada".into(),
+    )];
+    round_trip(vec![Reply::Image(Box::new(value))]);
+}
+
+/// The consumer can follow a typed web address even when the text also carries ingest evidence.
+#[test]
+fn a_typed_text_keeps_its_mark_beside_ordinary_ingest_evidence() {
+    use commonfabric_core_kernel::{ExternalIngest, links};
+
+    let url = "https://example.org";
+    let channel = |name: &str, digest: &str| {
+        IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+            channel: name.into(),
+            audience: "did:alice".into(),
+            received_at: String::new(),
+            value_digest: digest.into(),
+        })
+    };
+    let typed = links::direct_event("did:alice".into());
+    let uploaded = channel("upload", "digest");
+    for atom in [
+        &uploaded,
+        &channel("upload", ""),
+        &channel(links::DIRECT_EVENT, "digest"),
+    ] {
+        assert!(!links::is_direct_event(atom));
+    }
+    for (integrity, follows) in [
+        (vec![uploaded.clone()], false),
+        (vec![uploaded, typed], true),
+    ] {
+        let mut source = image();
+        let field = source.fields.get_mut("title").unwrap();
+        field.value = Some(Value::text(&url.into()));
+        field.labels[0].integrity = integrity;
+        let reply = Reply::Image(Box::new(source));
+        let bytes = Framed::from(reply.clone()).encode().unwrap();
+        let received = Framed::<Reply>::decode(&bytes).unwrap();
+        assert_eq!(received.message, reply);
+        let Reply::Image(image) = received.message else {
+            panic!("Expected a peer image");
+        };
+        let labels = &image.fields["title"].labels;
+        assert_eq!(links::may_follow(url, labels, "alice", false), follows);
+    }
+}
+
 fn open(visited_path: Vec<[u8; 32]>) -> Request {
     Request::Open(Open {
         space: [9; 32],

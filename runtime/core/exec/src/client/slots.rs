@@ -528,9 +528,7 @@ fn member_text(
             && let Some(mut text) = field(FieldId(export.0))
         {
             for source in [existence, &value.label] {
-                text.label = labels
-                    .join_ids(source, &text.label)
-                    .map_err(|_| Refusal::Refused)?;
+                text.label = crate::cfc::observe(labels, &text.label, source)?;
             }
             minimum.push(((*interface, *id), (export, text)));
             break;
@@ -1002,6 +1000,19 @@ impl render::Snapshot for Library<'_> {
                         cursors: Default::default(),
                     },
                 );
+            }
+        }
+        // The list of an absent instance has no rows.
+        for (&list, member) in &plan.interface.member_inputs {
+            if let Some(instance) = inputs.get(&member.instance)
+                && matches!(*instance.value, Value::Undefined)
+            {
+                let nothing = QueryOutput {
+                    rows: vec![],
+                    existence: instance.label.clone(),
+                    cursors: Default::default(),
+                };
+                arrays.insert(list, nothing);
             }
         }
         let n = self.count.get();

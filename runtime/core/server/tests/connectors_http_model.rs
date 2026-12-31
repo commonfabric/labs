@@ -123,6 +123,7 @@ impl Effect {
             request_label,
             expires_at_ms: END,
             response_role: None,
+            response_plan: None,
             response_target: target,
         };
         let event = QueuedEvent {

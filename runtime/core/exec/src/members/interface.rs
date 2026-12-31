@@ -587,10 +587,14 @@ impl Projection {
                 .map_err(|_| denied())?;
             let effective = crate::cfc::project_label(world, ty, &stored, declared, labels)
                 .map_err(|_| denied())?;
-            let combined = existence
-                .join(shape(cell.label())?)
-                .join(labels.resolve(&effective).map_err(|_| denied())?);
-            let label = classes.find_class(&combined).ok_or_else(denied)?;
+            let observed = labels
+                .intern(existence.join(shape(cell.label())?))
+                .map_err(|_| denied())?;
+            let combined =
+                crate::cfc::observe(labels, &effective, &observed).map_err(|_| denied())?;
+            let label = classes
+                .find_class(labels.resolve(&combined).map_err(|_| denied())?)
+                .ok_or_else(denied)?;
             *cell = match current.fields.get(&column) {
                 Some(value) => InterfaceCell::Value(Labeled {
                     value: value.clone(),
@@ -651,7 +655,17 @@ impl Projection {
                 .remove(&FieldId(remote))
                 .ok_or_else(unavailable)?
                 .map_err(|_| unavailable())?;
-            value.label = join(cell.label(), value.label)?;
+            let mut lookup = |id| {
+                labels
+                    .intern(classes.class_shape(id).ok_or_else(unavailable)?.clone())
+                    .map_err(|_| unavailable())
+            };
+            let old = lookup(cell.label())?;
+            let current = lookup(value.label)?;
+            let label = crate::cfc::observe(labels, &current, &old).map_err(|_| unavailable())?;
+            value.label = classes
+                .find_class(labels.resolve(&label).map_err(|_| unavailable())?)
+                .ok_or_else(unavailable)?;
             *cell = InterfaceCell::Value(value);
         }
         Ok(true)
@@ -702,11 +716,13 @@ impl Projection {
                         .field(field)
                         .map_err(|_| Error::Format("Missing exported field"))?;
                     let mut label = existence.clone();
-                    let mut pending = vec![value];
+                    let mut pending = value.children().collect::<Vec<_>>();
                     while let Some(part) = pending.pop() {
                         label = join(labels, &label, &part.label)?;
                         pending.extend(part.children());
                     }
+                    let label = crate::cfc::observe(labels, &value.label, &label)
+                        .map_err(|_| Error::Format("Invalid member label"))?;
                     let label = class(labels, &label)?;
                     if let Some(reason) = value.reason() {
                         Err((label, reason.into()))

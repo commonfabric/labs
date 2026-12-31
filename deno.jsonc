@@ -66,6 +66,8 @@
     "bench-row-demos": "deno run -A --frozen runtime/client/scripts/bench-demos.ts",
     "bench-server-guard": "deno run -A --frozen runtime/client/scripts/bench-server-guard.ts",
     "bench-topics-guard": "deno run -A --frozen runtime/client/scripts/bench-topics-guard.ts",
+    "bench-watchers": "deno run -A --frozen runtime/client/scripts/bench-watchers.ts",
+    "bench-writers": "deno run -A --frozen runtime/client/scripts/bench-writers.ts",
     "work-limits": "deno run -A --frozen runtime/client/scripts/work-limits.ts",
     "check-row-patterns": "deno run -A --frozen ./tasks/check-row-patterns.ts",
     "check-system-patterns": "deno run -A --frozen ./tasks/check-system-patterns.ts",

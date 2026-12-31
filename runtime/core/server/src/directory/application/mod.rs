@@ -32,7 +32,7 @@ mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
 
-mod bindings;
+pub(super) mod bindings;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
 pub(crate) use windows::review_path;
@@ -223,9 +223,9 @@ pub(super) struct Worker {
     /// The fields for which the operator was told that an instance on an
     /// earlier plan cannot write a row, or that its value was dropped.
     unmatched: RefCell<std::collections::BTreeSet<(RelationKey, FieldId)>>,
-    /// The instances for which the operator was told that others cannot read
-    /// them, with their plans.
-    unreadable: RefCell<std::collections::BTreeSet<(Id, PlanHash)>>,
+    /// The instances of which the operator was told that something cannot be
+    /// read, with their plans.
+    unreadable: RefCell<std::collections::BTreeSet<(Id, PlanHash, &'static str)>>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<RuleKey, event::Settled>,
     /// The spaces that each trigger query reads, as the catalog has them.
@@ -2921,7 +2921,11 @@ impl Execution<'_> {
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
-            if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
+            if plan
+                .rules
+                .keys()
+                .any(|&id| plan.response_field(id).is_some())
+            {
                 let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 let host = std::rc::Rc::new(Requests::new(
                     &installed.plan.verified(),
@@ -2941,6 +2945,9 @@ impl Execution<'_> {
                     }),
                 ));
                 provider_expiry.include(host.expiry());
+                self.application
+                    .effects
+                    .bind_embeddings(plan, &mut world, labels);
                 world.requests = Some(host.clone());
                 // A branch sends no request (LIFE-21), so a view waits for a
                 // response that the branch does not have.

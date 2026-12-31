@@ -659,6 +659,38 @@ impl ExecutablePlan {
             .map(|field| field.ty.ty)
     }
 
+    /// An embedding request binds the text and its digest as query parameters.
+    /// The response carries its components in the byte column (SEARCH-33).
+    pub fn embedding_sink(&self, rule: RuleId) -> Option<&str> {
+        let def = self.rules.get(&rule)?;
+        let effect = self.effects.get(&EffectId(rule.0))?;
+        if !matches!(def.trigger, RuleTrigger::Demand { .. })
+            || !effect.repeatable
+            || self.reply(rule).is_some()
+        {
+            return None;
+        }
+        let [text, digest] = self.queries.get(&def.query)?.parameters.as_slice() else {
+            return None;
+        };
+        if [text, digest]
+            .iter()
+            .any(|p| p.source != ParameterSource::Caller)
+            || self.types.get(text.ty.0 as usize)? != &TypeDef::String
+            || self.types.get(digest.ty.0 as usize)? != &TypeDef::Bytes
+        {
+            return None;
+        }
+        std::str::from_utf8(effect.sink.index_key()).ok()
+    }
+
+    /// The stored field through which a demand rule reports its result.
+    pub fn response_field(&self, rule: RuleId) -> Option<FieldId> {
+        self.reply(rule)
+            .map(|_| Self::REPLY)
+            .or_else(|| self.embedding_sink(rule).map(|_| FieldId(10)))
+    }
+
     pub fn issue_scope_allows(&self, q: &QueryDef, scope: Scope) -> bool {
         let allowed = |s| s == Scope::PerSpace || s == scope;
         let binding = |id: &InputId| {

@@ -3,27 +3,17 @@
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
-    self as exec, Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
+    Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
     cfc::Session,
     eval::{EvalCounters, EventOrigin, QueryOutput, event_fields},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
-use commonfabric_core_kernel::{Clearance, LabelDictionary, MemoPosition, TimedLabel};
+use commonfabric_core_kernel::{LabelDictionary, MemoPosition, TimedLabel};
 use commonfabric_core_verify::upgrade::Arguments;
 
 mod members;
 pub use commonfabric_core_compiler::PlanLock as Lock;
 pub use members::*;
-
-/// Bounds one run of a handler in a frame.
-const FUEL: u64 = 16_777_216;
-
-/// What a run staged and its disposition for the caller, or the disposition of
-/// a run that staged nothing. The label is that of the result or the detail.
-type Invocation = (
-    Result<(Run, Disposition), Disposition>,
-    Option<commonfabric_core_store::schema::outcome::ObservationLabel>,
-);
 
 /// Resolves a structural contract against this declaration's own installed lock.
 pub struct Declaration<'a> {
@@ -639,12 +629,6 @@ impl Frame {
         &self.arguments
     }
 
-    /// Supplies state inputs that no row of the instance holds, such as the
-    /// wishes that a profile answers for its person.
-    pub(crate) fn bind_arguments(&mut self, inputs: BTreeMap<InputId, Datum>) {
-        self.arguments.extend(inputs);
-    }
-
     pub(crate) fn prepare(
         plan: &ExecutablePlan,
         world: &mut World,
@@ -724,61 +708,11 @@ impl Frame {
         event: Datum,
         ingress: u64,
     ) -> HostResult<Run> {
-        checked(
-            self.evaluate(
-                decl,
-                identity,
-                labels,
-                handler,
-                event,
-                |eval, args, labels| eval.run_handler(handler, args, ingress, labels, FUEL),
-            )
-            .and_then(|run| run),
-        )
-    }
-
-    /// Runs `handler` for a caller with the clearance `viewer`, who gets the
-    /// disposition that a direct call gives. An error is that of a state input
-    /// with no value.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn invoke(
-        &self,
-        decl: &Declaration,
-        identity: &SpaceIdentity,
-        labels: &mut LabelDictionary,
-        handler: HandlerId,
-        event: Datum,
-        ingress: u64,
-        viewer: &Clearance,
-    ) -> Result<Invocation, exec::Refusal> {
-        self.evaluate(
-            decl,
-            identity,
-            labels,
-            handler,
-            event,
-            |eval, args, labels| eval.invoke_labeled(handler, args, ingress, labels, FUEL, viewer),
-        )
-    }
-
-    /// Calls `run` with the event and the state inputs of `handler`.
-    fn evaluate<T>(
-        &self,
-        decl: &Declaration,
-        identity: &SpaceIdentity,
-        labels: &mut LabelDictionary,
-        handler: HandlerId,
-        event: Datum,
-        run: impl FnOnce(&Evaluator, Vec<Datum>, &mut LabelDictionary) -> T,
-    ) -> Result<T, exec::Refusal> {
         if self.read_only || self.hash != decl.plan.hash() {
-            return Err(exec::Refusal::Refused);
+            return Err("Plan changed".into());
         }
-        let def = decl
-            .plan
-            .handlers
-            .get(&handler)
-            .ok_or(exec::Refusal::Missing)?;
+        let plan = decl.plan.executable();
+        let def = plan.handlers.get(&handler).ok_or("Missing handler")?;
         let bindings = Default::default();
         let authority = Default::default();
         let mut eval = Evaluator::new(
@@ -792,12 +726,13 @@ impl Frame {
         eval.origin = self.origin;
         let mut args = vec![event];
         for &input in def.state.values() {
-            args.push(match self.arguments.get(&input) {
-                Some(value) => value.clone(),
-                None => eval.input(input, labels)?,
+            args.push(if let Some(v) = self.arguments.get(&input) {
+                v.clone()
+            } else {
+                checked(eval.input(input, labels)).map_err(|e| format!("Input {input:?}: {e}"))?
             });
         }
-        Ok(run(&eval, args, labels))
+        checked(eval.run_handler(handler, args, ingress, labels, 16_777_216))
     }
 
     pub fn read_view(
@@ -827,6 +762,33 @@ impl Frame {
 
 /// The rows that a creation writes out for the new instance's own lists.
 pub type FirstRows = BTreeMap<RelationId, Vec<PlanTable<FieldId, Datum>>>;
+
+/// Gives a reference to a pattern the number and the name that `world` knows it by.
+/// `None` if the value is no such reference. A new number makes a new value, so
+/// that does not keep the evidence about the old one.
+pub fn number_pattern(
+    world: &mut World,
+    interface: InterfaceId,
+    value: &Datum,
+    (use_id, name): (SubPlanUseId, (LineageId, PlanHash)),
+    labels: &mut LabelDictionary,
+) -> HostResult<Option<Datum>> {
+    let Value::Reference(Reference::Pattern { bindings, .. }) = &*value.value else {
+        return Ok(None);
+    };
+    let bindings = bindings.clone();
+    let reference = Value::Reference(Reference::Pattern { use_id, bindings });
+    let label = if reference == *value.value {
+        value.label.clone()
+    } else {
+        let by = labels.observed(&value.label)?;
+        labels.computed(&by)
+    };
+    let value = Datum::new(reference, label);
+    world.patterns.insert(use_id, name);
+    world.configured.insert((interface, use_id), value.clone());
+    Ok(Some(value))
+}
 
 /// Separates the lists that a creating handler wrote out from the arguments
 /// that the new instance binds. The verifier admits a record for a list
@@ -1050,9 +1012,14 @@ impl Frame {
             .ok_or("Incompatible verb")?;
         let sent =
             Arguments::required(&source.plan, *interface, *verb).ok_or("Missing contract")?;
-        let mut event =
-            commonfabric_core_exec::members::member_argument(&provider.plan, sent, received, event)
-                .map_err(|_| "Invalid verb argument")?;
+        let mut event = commonfabric_core_exec::members::member_argument(
+            &provider.plan,
+            sent,
+            received,
+            event,
+            labels,
+        )
+        .map_err(|_| "Invalid verb argument")?;
         // The sender can hold the value of an optional field as `Some`.
         event_fields(&provider.plan, export.argument_row_type, &mut event, labels)
             .map_err(|_| "Invalid verb argument")?;
@@ -1076,23 +1043,24 @@ impl Frame {
                 else {
                     return Err("Expected pattern".into());
                 };
-                let (use_id, name) = number(*use_id, bindings, labels).ok_or("Unknown pattern")?;
-                self.world.patterns.insert(use_id, name);
-                let bindings = bindings.clone();
-                let reference = Value::Reference(Reference::Pattern { use_id, bindings });
-                let value = Datum::new(reference, value.label.clone());
-                let configured = &mut self.world.configured;
-                configured.insert((interface, use_id), value.clone());
-                numbered.insert(field.0, value);
+                let number = number(*use_id, bindings, labels).ok_or("Unknown pattern")?;
+                let value = number_pattern(&mut self.world, interface, value, number, labels)?;
+                numbered.insert(field.0, value.ok_or("Expected pattern")?);
             }
         }
-        if !numbered.is_empty() {
+        if numbered
+            .iter()
+            .any(|(field, value)| values.get(field) != Some(value))
+        {
             let mut values = values.clone();
             values.extend(numbered);
-            event = Datum::new(Value::Record(values), event.label.clone());
+            let inputs = labels.observed(&event.label)?;
+            event = Datum::new(Value::Record(values), labels.computed(&inputs));
         }
-        let selection = labels.join_ids(&entry.label, &target.label)?;
-        event.label = labels.join_ids(&event.label, &selection)?;
+        let mut by = labels.observed(&entry.label)?;
+        labels.depend(&mut by, &target.label)?;
+        event.label =
+            labels.passed_on(&[&event.label], commonfabric_core_kernel::LedBy::Data(&by))?;
         Ok((export.handler, event))
     }
 }

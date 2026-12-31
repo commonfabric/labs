@@ -976,10 +976,22 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     let secret = [88; 32];
     let by_secret = SpaceVerb::Invite(core::Invite {
         id: [12; 16],
+        role: Role::Owner,
         addressee: None,
         secret: Some(&secret),
         ..terms
     });
+    let unauthorized = event(
+        target,
+        9,
+        by_secret.id(),
+        invitation_arguments(by_secret).unwrap(),
+        None,
+    );
+    assert!(matches!(
+        &invoke(&mut guest, unauthorized).await.outcomes[0].kind,
+        Outcome::Refused { reason } if reason.class() == ReasonClass::Role(Role::Owner)
+    ));
     let challenge = nonce(&mut owner, target.0, by_secret.id()).await;
     let proof = evidence(
         1,
@@ -1042,22 +1054,22 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
         assert_eq!(&miss[18..], &bytes[18..]);
     }
     let args = invitation_arguments(SpaceVerb::Redeem([12; 16], Some(&secret))).unwrap();
-    assert!(matches!(
-        result(
-            &invoke(
-                &mut stranger,
-                event(target, 11, SpaceVerbId::Redeem, args, None)
-            )
-            .await
-        ),
-        Value::Record(_)
-    ));
+    let joined = invoke(
+        &mut stranger,
+        event(target, 11, SpaceVerbId::Redeem, args, None),
+    )
+    .await;
+    let Value::Record(fields) = result(&joined) else {
+        panic!("Expected a redemption receipt")
+    };
+    assert_eq!(fields.get(&1), Some(&Value::Enum(Role::Owner as u32)));
     assert_eq!(
         refused_preview(&server, target, [12; 16], Some(secret)).await,
         expected
     );
     let spare = SpaceVerb::Invite(core::Invite {
         id: [13; 16],
+        role: Role::Owner,
         addressee: Some(PrincipalId(id(5))),
         ..terms
     });
@@ -1072,7 +1084,7 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     );
     assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
     let withdraw = event(target, 3, SpaceVerbId::Withdraw, one([13; 16]), None);
-    assert_eq!(result(&invoke(&mut owner, withdraw).await), &Value::Unit);
+    assert_eq!(result(&invoke(&mut stranger, withdraw).await), &Value::Unit);
     assert_eq!(
         refused_preview(&server, target, [13; 16], None).await,
         expected
@@ -4129,18 +4141,29 @@ async fn text_a_delegate_writes_never_holds_its_principals_authorship() {
     let source = r#"
 import {pattern, handler, principalOf, type PatternState, type Default,
     type AuthoredByCurrentUser, type AuthoredForCurrentUser,
-    type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+    type PerSpace, type Confidential, type WriteAuthorizedBy} from '@commonfabric/pattern-language';
 type Text = Default<string, "">;
 type State = {
     direct: AuthoredByCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
     either: AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
+    shared: PerSpace<Confidential<AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof write>>, readonly [{
+        type: "https://commonfabric.org/cfc/atom/Caveat";
+        kind: "prompt-injection-risk-unscreened";
+        source: "cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a";
+    }]>>;
 };
 const write = handler<{text:string},State>(({text},s)=>{
     s.direct = text;
     s.either = text;
+    s.shared = text;
 });
 export const Page = pattern((s: PatternState<State>, {viewer}) => ({
     write: write(s),
+    original: s.shared,
+    derived: "title: " + s.shared,
+    authorship: "shared"
+        + (principalOf(s.shared, "authored-by") === viewer ? " direct" : "")
+        + (principalOf(s.shared, "authored-for") === viewer ? " for" : ""),
     claims: "claims"
         + (principalOf(s.direct, "authored-by") === viewer ? " direct-by" : "")
         + (principalOf(s.direct, "authored-for") === viewer ? " direct-for" : "")
@@ -4221,6 +4244,38 @@ export const Page = pattern((s: PatternState<State>, {viewer}) => ({
                 &rows(other, app, view, None).await,
                 Value::text(&"claims".into()),
             );
+            let authorship = lock.views.active["entry#Page.authorship"];
+            let shared = if delegated {
+                "shared for"
+            } else {
+                "shared direct for"
+            };
+            assert_value(
+                &rows(writer, app, authorship, None).await,
+                Value::text(&shared.into()),
+            );
+            for (name, expected) in [("original", "words"), ("derived", "title: words")] {
+                use commonfabric_core_kernel::{Atom, PROMPT_RISK};
+                use commonfabric_core_protocol::payload::{Edit, decode_projection};
+                let id = lock.views.active[&format!("entry#Page.{name}")];
+                let shown = rows(other, app, id, None).await;
+                assert_value(&shown, Value::text(&expected.into()));
+                let edits = decode_projection(&shown, false).unwrap();
+                assert!(
+                    edits.values().flatten().any(|edit| {
+                        let Edit::Update { fields, .. } = edit else {
+                            return false;
+                        };
+                        fields.values().flatten().flat_map(|f| &f.labels).any(|l| {
+                            l.confidentiality.contains(&vec![Atom::Caveat {
+                                kind: PROMPT_RISK.into(),
+                                source: [42; 32],
+                            }])
+                        })
+                    }),
+                    "{name}: {edits:?}"
+                );
+            }
         }
     }
     drop((owner, bea));
@@ -7130,10 +7185,14 @@ mod cross_space_verbs;
 
 #[path = "support/absent_instances.rs"]
 mod absent_instances;
+#[path = "support/absent_lists.rs"]
+mod absent_lists;
 #[path = "support/edited_roles.rs"]
 mod edited_roles;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/event_calls.rs"]
+mod event_calls;
 #[path = "support/failed_parts.rs"]
 mod failed_parts;
 #[path = "support/given_records.rs"]

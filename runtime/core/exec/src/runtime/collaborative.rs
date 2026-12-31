@@ -169,8 +169,8 @@ impl World {
             labels,
         )?;
         let membership = cfc::row_membership(self, &key, labels)?;
-        value.label = cfc::join(labels, &value.label, &membership)?;
-        value.label = cfc::join(labels, &value.label, &row.existence)?;
+        value.label = cfc::observe(labels, &value.label, &membership)?;
+        value.label = cfc::observe(labels, &value.label, &row.existence)?;
         if !matches!(*value.value, Value::Text(_))
             || cfc::readable(&value, clearance, labels) != Ok(true)
         {

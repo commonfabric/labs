@@ -1336,6 +1336,7 @@ pub(super) fn invocation(
     (directory_only
         || admits_reader
         || directory_mounted
+        || live.embedding_keys_enabled(&installed.plan)
         || references
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
@@ -4207,6 +4208,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         let binding = Binding {
             idempotent: false,
             response_role: None,
+            plan: None,
             response_label: Default::default(),
             instance,
             handler: 99,

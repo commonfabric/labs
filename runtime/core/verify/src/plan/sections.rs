@@ -681,9 +681,12 @@ impl Schema<'_> {
             require(interface.outputs.contains_key(view), InvalidBinding)?;
         }
         for (&id, member) in &interface.member_inputs {
-            let RefKind::Instance { interface } =
-                self.reference(self.input(member.instance)?.ty)?
-            else {
+            // An instance that can be absent has no value for its export then.
+            let (instance, absent) = match self.ty(self.input(member.instance)?.ty)? {
+                TypeDef::Optional { value } => (*value, true),
+                _ => (self.input(member.instance)?.ty, false),
+            };
+            let RefKind::Instance { interface } = self.reference(instance)? else {
                 return Err(InvalidReferenceKind);
             };
             // The engine projects only the contracts a plan requires.
@@ -698,9 +701,21 @@ impl Schema<'_> {
                 .ok_or(InvalidBinding)?
                 .ty;
             let input = self.input(id)?;
+            let (present, declared) = match self.ty(export.ty)? {
+                TypeDef::Optional { value } => (*value, true),
+                _ => (export.ty, false),
+            };
+            // An absent instance supplies only list inputs to the view.
+            if absent {
+                require(
+                    matches!(self.ty(present)?, TypeDef::Array { .. }),
+                    InvalidBinding,
+                )?;
+            }
+            let optional = export.optional || absent && !declared;
             let ty = match self.ty(input.ty)? {
-                TypeDef::Optional { value } if export.optional => *value,
-                _ if export.optional => return Err(InvalidBinding),
+                TypeDef::Optional { value } if optional => *value,
+                _ if optional => return Err(InvalidBinding),
                 _ => input.ty,
             };
             require(
@@ -2908,6 +2923,10 @@ impl Schema<'_> {
         for clause in &value.clauses {
             for atom in &clause.alternatives {
                 require(crate::reader_parameters(atom), InvalidPolicy)?;
+                if atom.kind == atom_kind::CAVEAT {
+                    require(clause.alternatives.len() == 1, InvalidPolicy)?;
+                    continue;
+                }
                 if let Some((module, symbol, digest)) = atom.module_reference() {
                     require(
                         self.plan
@@ -3146,9 +3165,10 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-access cf-author cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
         cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
         cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
-        cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
+        cf-hover-reveal cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
         cf-map cf-markdown cf-message-input cf-pattern-install cf-people cf-person-input cf-principal
-        cf-principal-input cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
+        cf-principal-input cf-profile-badge cf-progress cf-render cf-resizable-handle
+        cf-resizable-panel
         cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
         cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
         cf-vscroll cf-vstack

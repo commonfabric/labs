@@ -172,6 +172,10 @@ impl Binary for Atom {
             2 => Self::DisplayableToUser(String::read(input)?),
             3 => Self::Expires(input.u64()?),
             4 => Self::Ttl(input.u64()?),
+            7 => Self::Caveat {
+                kind: String::read(input)?,
+                source: input.fixed()?,
+            },
             6 => Self::Redacted {
                 digest: input.fixed()?,
             },
@@ -185,6 +189,11 @@ impl Binary for Atom {
         match self {
             Self::ModulePolicy(_) | Self::CustodySeal | Self::SpaceReader { .. } => {
                 Err(Error::Encoding)
+            }
+            Self::Caveat { kind, source } => {
+                out.byte(7)?;
+                kind.write(out)?;
+                out.bytes(source)
             }
             Self::Redacted { digest } => {
                 out.byte(6)?;
@@ -345,7 +354,13 @@ mod tests {
     #[test]
     fn every_claim_that_may_travel_has_the_bytes_that_the_client_reads() {
         let label = Label {
-            confidentiality: vec![vec![Atom::User("did:ada".into())]],
+            confidentiality: vec![
+                vec![Atom::User("did:ada".into())],
+                vec![Atom::Caveat {
+                    kind: commonfabric_core_kernel::PROMPT_RISK.into(),
+                    source: [42; 32],
+                }],
+            ],
             integrity: vec![
                 IntegrityAtom::PolicyCertified {
                     policy_id: "approved".into(),
@@ -404,6 +419,10 @@ mod tests {
                     },
                 ],
                 vec![Atom::Expires(123)],
+                vec![Atom::Caveat {
+                    kind: commonfabric_core_kernel::PROMPT_RISK.into(),
+                    source: [42; 32],
+                }],
             ],
             integrity: vec![IntegrityAtom::ExternalIngest(ExternalIngest::Fetch {
                 kind: IngestKind::Fetch,

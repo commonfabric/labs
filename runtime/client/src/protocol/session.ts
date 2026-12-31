@@ -2,6 +2,7 @@
 
 import {
   type Bytes,
+  compareBytes,
   FrameReader,
   FrameWriter,
   readEnvelope,
@@ -203,14 +204,6 @@ const planHashBytes = 32;
 const maxHeldPlans = 64;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
-/** Orders byte strings of one length as their bytes compare. */
-function compareBytes(a: Bytes, b: Bytes) {
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return a[i] - b[i];
-  }
-  return 0;
-}
 
 /**
  * Returns the distinct keys among `keys` in the order the `keys` field of an

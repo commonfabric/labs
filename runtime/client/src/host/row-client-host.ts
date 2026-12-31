@@ -1319,6 +1319,8 @@ export class RowClientHost {
         ? first
         : undefined;
     };
+    const drawing = this.#drawing;
+    const place = drawing && this.#renderer.place(event.instance);
     edits.start(event);
     // A press that waits in the line also shows nothing of what it does.
     const signs = this.#renderer.pendingSigns;
@@ -1352,9 +1354,24 @@ export class RowClientHost {
         entered = { event, target: press.target, last: order };
         this.#pressed = entered;
       }
+      // The same number can be another row on the screen that the core drew
+      // instead of the server's.
+      const replaced = drawing?.replaced;
+      const instance = replaced ? this.#renderer.find(place) : event.instance;
+      if (instance === undefined) {
+        edits.finish(event);
+        giveBack();
+        submitted?.();
+        // A person who left the view needs no message about it.
+        if (this.#subscriptions.has(event.subId)) this.#refuseChanged();
+        return;
+      }
       let bytes: Bytes;
       try {
-        bytes = codec.encodeGesture(event, this.#baselines - baselines);
+        bytes = codec.encodeGesture(
+          { ...event, instance },
+          replaced ? 0 : this.#baselines - baselines,
+        );
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
         submitted?.();

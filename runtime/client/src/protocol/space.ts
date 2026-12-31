@@ -500,7 +500,7 @@ export function invitationParameters(id: Bytes, secret?: Bytes): Bytes {
 /** Trusted terms for an addressed or secret-bearing invitation. */
 export interface Invitation {
   readonly id: Bytes;
-  readonly role: 1 | 2;
+  readonly role: 1 | 2 | 3;
   readonly addressee?: string;
   readonly secret?: Bytes;
   readonly uses: number;
@@ -552,7 +552,7 @@ export function inviteReview(args: Bytes): Bytes {
     inviterName = fields.get(9);
   if (
     id?.kind !== "bytes" || id.value.length !== 16 || role?.kind !== "enum" ||
-    (role.value !== 1 && role.value !== 2) ||
+    ![1, 2, 3].includes(role.value) ||
     (address && (address.kind !== "bytes" || address.value.length !== 32)) ||
     uses?.kind !== "int" || expires?.kind !== "int" || note?.kind !== "bytes" ||
     (secret && secret.kind !== "bytes") ||

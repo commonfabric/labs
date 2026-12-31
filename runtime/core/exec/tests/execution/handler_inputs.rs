@@ -350,6 +350,48 @@ fn an_absent_optional_input_needs_no_integrity() {
     assert_eq!(case.run(some(&reviewed)), Ok(1));
 }
 
+/// A consumed reference witnesses one principal for its row, just as a
+/// reference from an event field does.
+#[test]
+fn a_state_reference_cannot_represent_two_people_in_one_run() {
+    let mut case = Case::with(
+        |plan| required(plan_type(plan, TypeDef::Optional { value: REF })),
+        |plan| {
+            let present = Operation::OptionalIsSome { value: VALUE };
+            vec![instruction(Some(plan_type(plan, TypeDef::Bool)), present)]
+        },
+    );
+    let row = key(&SpaceIdentity::new(&[7; 32]), 9);
+    for (subjects, expected) in [
+        (vec!["reader"], Ok(1)),
+        (vec!["reader", "other"], Err(RunFault::ReadRefused)),
+    ] {
+        let mut integrity = case
+            .labels
+            .resolve(&case.reviewed)
+            .unwrap()
+            .integrity()
+            .to_vec();
+        integrity.extend(
+            subjects
+                .into_iter()
+                .map(|subject| IntegrityAtom::RepresentsPrincipal {
+                    subject: subject.into(),
+                }),
+        );
+        let label = case
+            .labels
+            .intern(Label {
+                integrity,
+                ..Default::default()
+            })
+            .unwrap();
+        let reference = commonfabric_core_exec::Reference::Row(row.clone());
+        let item = Datum::new(Value::Reference(reference), label.clone());
+        assert_eq!(case.run(Datum::new(Value::Some(item), label)), expected);
+    }
+}
+
 #[test]
 fn a_wish_is_checked_here_only_when_the_instance_binds_it() {
     let mut case = Case::new(|_| InputDef {

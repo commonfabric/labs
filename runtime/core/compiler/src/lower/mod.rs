@@ -126,6 +126,9 @@ struct Lower<'a, 'b> {
     pending: Map<SubPlanUseId, PendingUse>,
     instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
+    /// The lists of instances that can be absent, by the names of the state
+    /// field and of the list. Only a query reads them.
+    optional_lists: Map<(String, String), InputId>,
     arguments: Map<InputId, Trace>,
     providers: schema::Providers,
     plan: ExecutablePlan,
@@ -549,6 +552,7 @@ pub(crate) fn build(
             pending: Map::new(),
             instances: Map::new(),
             projections: Map::new(),
+            optional_lists: Map::new(),
             arguments: Map::new(),
             providers,
             plan: emit::new_plan(LineageId(bytes)),
@@ -839,7 +843,7 @@ pub(crate) fn build(
                 && target
                     .rules
                     .keys()
-                    .any(|&rule| target.reply(rule).is_some())
+                    .any(|&rule| target.response_field(rule).is_some())
             {
                 return Err(graph.error(
                     file,
