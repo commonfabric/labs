@@ -22,6 +22,7 @@ These decisions govern the modules listed here.
 
 | Ruling | Where it is stated | What these modules take from it |
 | --- | --- | --- |
+| An owner can invite another owner | The owner, 2026-12-30. SHARE-3 | An invitation can grant `reader`, `writer`, or `owner` with the reviewed terms of SHARE-5 |
 | The system mints every identity | D5, DATA-17 | An address holds an identifier the engine minted. No address holds a key an author built |
 | A reference designates and carries no rights | D6, DATA-10, DATA-60 | An address grants nothing, and a string becomes a reference only at a declared reference position |
 | The server host is its own process, and services that are not about spaces are reached as connectors | D15 | Nothing about blobs, webhooks, or model services is added to the engine |
