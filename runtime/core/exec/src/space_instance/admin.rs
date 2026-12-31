@@ -3373,12 +3373,13 @@ impl SpaceInstance {
         mut execute: impl FnMut(Replay<'_>) -> Result<EventOutcome>,
     ) -> Result<MergeReport> {
         let mut merge = self.begin_merge(session, id, now_ms)?;
-        while let Some(step) = merge.next(self)? {
-            let result = match step.input(self) {
+        while let Some(mut replay) = merge.next(self, |space| space)? {
+            let (space, step) = replay.parts();
+            let result = match step.input(space) {
                 Ok(Replay::Removed) => Ok(EventOutcome::Accepted(vec![])),
                 input => input.and_then(&mut execute),
             };
-            step.record(self, result)?;
+            replay.record(result)?;
         }
         merge.finish(self, Value::Unit)
     }
@@ -3628,24 +3629,50 @@ pub struct BranchMerge {
     index: usize,
 }
 
-/// One admitted input, with the outer call suspended until its outcome is recorded.
+/// The host and its admitted input. The outer call stays suspended only
+/// while the host runs this step, even if it leaves before recording a result.
+pub struct ReplayGuard<'a, H> {
+    host: &'a mut H,
+    space: fn(&mut H) -> &mut SpaceInstance,
+    step: MergeStep<'a>,
+    signer: Option<Box<SignedBy>>,
+}
+
+impl<H> Drop for ReplayGuard<'_, H> {
+    fn drop(&mut self) {
+        let space = (self.space)(self.host);
+        space.call = self.step.call.take();
+        space.signer = self.signer.take();
+    }
+}
+
 pub struct MergeStep<'a> {
     merge: &'a mut BranchMerge,
     call: Option<super::Call>,
-    signer: Option<Box<SignedBy>>,
 }
 
 impl BranchMerge {
     /// Skips the committed prefix and records any refusals from admission.
-    pub fn next(&mut self, space: &mut SpaceInstance) -> Result<Option<MergeStep<'_>>> {
+    pub fn next<'a, H>(
+        &'a mut self,
+        host: &'a mut H,
+        core: fn(&mut H) -> &mut SpaceInstance,
+    ) -> Result<Option<ReplayGuard<'a, H>>> {
+        let space = core(host);
         while let Some((ingress, outcome)) = self.report.outcomes.get_mut(self.index) {
             if let Some(verdict) = space.store.merge_replay(self.id, *ingress)? {
                 *outcome = verdict;
             } else if outcome.applied() {
-                return Ok(Some(MergeStep {
+                let step = MergeStep {
                     merge: self,
                     call: space.call.take(),
-                    signer: space.signer.take(),
+                };
+                let signer = space.signer.take();
+                return Ok(Some(ReplayGuard {
+                    host,
+                    space: core,
+                    step,
+                    signer,
                 }));
             } else {
                 space
@@ -3778,12 +3805,17 @@ impl MergeStep<'_> {
     pub fn store<'s>(&self, space: &'s mut SpaceInstance) -> &'s mut Store {
         &mut space.store
     }
+}
 
-    /// Restores the merger's identity even when the input failed.
-    pub fn record(self, space: &mut SpaceInstance, replay: Result<EventOutcome>) -> Result<()> {
-        space.call = self.call;
-        space.signer = self.signer;
-        let merge = self.merge;
+impl<'a, H> ReplayGuard<'a, H> {
+    pub fn parts(&mut self) -> (&mut H, &MergeStep<'a>) {
+        (self.host, &self.step)
+    }
+
+    /// Advances past the step only when its decision is durable.
+    pub fn record(self, replay: Result<EventOutcome>) -> Result<()> {
+        let space = (self.space)(self.host);
+        let merge = &mut *self.step.merge;
         let (ingress, outcome) = &mut merge.report.outcomes[merge.index];
         *outcome = match replay {
             Ok(outcome) => outcome,

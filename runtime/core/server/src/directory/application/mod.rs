@@ -2911,7 +2911,6 @@ impl Execution<'_> {
             for (&relation, readers) in &restricted {
                 readers.restrict(relation, &mut world, labels)?;
             }
-            world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
                     .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)

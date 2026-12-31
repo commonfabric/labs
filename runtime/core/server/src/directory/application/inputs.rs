@@ -2075,19 +2075,20 @@ impl Live {
             if owner.plan.interface.delegate.is_none() {
                 break Some((id, owner));
             }
-            let locks = if branch.is_some() && owner.lock.is_some() {
-                owner
+            // A later release can reserve a name that was free at the fork.
+            let locks = match branch {
+                Some(_) if owner.lock.is_none() => Vec::new(),
+                Some(_) => owner
                     .part_lock(self.core.store())
                     .map_err(failure)?
                     .into_iter()
-                    .collect()
-            } else {
-                crate::resolve::lock::retained(
+                    .collect(),
+                None => crate::resolve::lock::retained(
                     self.core.store(),
                     owner.hash,
                     owner.plan.header.lineage,
                 )
-                .map_err(failure)?
+                .map_err(failure)?,
             };
             if crate::resolve::lock::owns_member(&owner.plan, &locks, &token).map_err(failure)? {
                 break Some((id, owner));

@@ -299,6 +299,10 @@ impl PathReader<'_> {
             return Ok(None);
         };
         let lock = branch.as_ref().and_then(|b| b.lock);
+        if branch.is_some() && lock.is_none() && !plan.policies.is_empty() {
+            // A protected input needs the declarations of the branch itself.
+            return Ok(None);
+        }
         let found = store.read(|s| {
             let bindings = if let Some(branch) = branch {
                 branch.bindings

@@ -26,6 +26,9 @@ type State = {
 };
 const Drawer = pattern((s: PatternState<{label: Default<string, "Drawer">}>) => ({label: s.label}));
 const note = handler<{text: string}, State>(({text}, s) => { s.notes.push({text}); });
+const copy = handler<{source: InstanceRef<{notes: string}>}, State>(({source}, s) => {
+    s.notes.push({text: source.notes});
+});
 const sign = handler<RequiresOwner<{text: string}>, State>(({text}, s) => {
     s.notes.push({text});
 });
@@ -51,7 +54,7 @@ const spin = handler<{text: string}, State>(({text}, s) => {
 });
 export const Page = pattern((s: PatternState<State>) => ({
     note: note(s), sign: sign(s), keep: keep(s), pass: pass(s), extend: extend(s),
-    refuse: refuse(s), spin: spin(s),
+    refuse: refuse(s), spin: spin(s), copy: copy(s),
     notes: `[${s.notes.map(item => item.text).join(", ")}]`,
     drawers: s.drawers.map(row => row.drawer.label).join(", "),
     secret: s.secret,
@@ -66,7 +69,9 @@ import {
 type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
 type Words = Verb<{text: string}>;
 interface Noting { note: Words }
+interface Notes { notes: string }
 interface Shelf {
+    copy: Verb<{source: InstanceRef<Notes>}>;
     note: Words; sign: Words; keep: Words; extend: Words; refuse: Words; spin: Words;
     pass: Verb<{text: string; to: InstanceRef<Noting>}>;
 }
@@ -74,6 +79,7 @@ type State = {
     a: InstanceRef<Shelf>;
     b: InstanceRef<Shelf>;
     target: InstanceRef<Noting>;
+    source: InstanceRef<Notes>;
     marks: Default<{text: string}[], []>;
     slips: Default<{slip: InstanceRef<Written>}[], []>;
 };
@@ -101,6 +107,7 @@ const several = handler<void, State>((_, s) => {
     s.b.note({text: "two"});
     s.a.note({text: "three"});
 });
+const copy = handler<void, State>((_, s) => { s.a.copy({source: s.source}); });
 const chain = handler<void, State>((_, s) => { s.a.pass({text: "on", to: s.target}); });
 const back = handler<{me: InstanceRef<Noting>}, State>(({me}, s) => {
     s.marks.push({text: "before"});
@@ -168,7 +175,7 @@ export const Page = pattern((s: PatternState<State>) => ({
     freshFail: freshFail(s), freshSign: freshSign(s), freshRelay: freshRelay(s),
     slips: `[${s.slips.map(row => row.slip.shown).join(" / ")}]`,
     every: every(s), closed: closed(s), failing: failing(s), endless: endless(s),
-    chosenNote: chosenNote(s),
+    copy: copy(s), chosenNote: chosenNote(s),
     chosenKeep: chosenKeep(s), relayNote: relayNote(s), relayKeep: relayKeep(s),
     marks: `[${s.marks.map(item => item.text).join(", ")}]`,
 }));
@@ -279,6 +286,7 @@ impl Shelves {
             ("a", Value::Ref(a.1)),
             ("b", Value::Ref(b.1)),
             ("target", Value::Ref(b.1)),
+            ("source", Value::Ref(b.1)),
         ];
         let board = instance(&mut owner, space, &lock, 15, &inputs).await;
         Self {
@@ -766,6 +774,38 @@ async fn a_branch_keeps_the_calls_and_the_write_private_until_merge() {
     shelves.shows(OTHER, shelves.b, "notes", "[two]").await;
     shelves
         .shows(OTHER, shelves.board, "marks", "[marked]")
+        .await;
+    shelves.server.stop().await;
+}
+
+/// The second event reads the first event's note through a reference in its
+/// argument. Only the merge sees the note added on main after the fork.
+#[tokio::test]
+async fn a_called_verb_reads_the_branch_through_its_argument() {
+    let mut shelves = Shelves::new().await;
+    let mut owner = shelves.server.connect(OWNER).await;
+    let branch = fork_now(&mut owner, shelves.space, 60).await;
+    shelves.rehearse(branch).await;
+    shelves.commits("chain").await;
+    let request = unit_event(&mut owner, shelves.board, "copy", 63).await;
+    let event = ClientMessage::Event(request).encode_scoped(Some(branch));
+    let reply = exchange(&mut owner, event.unwrap()).await;
+    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert_eq!(result(&reply), &Value::Unit, "{reply:?}");
+    let notes = shelves.shelf.views.active["entry#Page.notes"];
+    let shown = rows(&mut owner, shelves.a, notes, Some(branch)).await;
+    assert!(holds(&shown, "[one, three, [two]]"), "{shown:?}");
+    shelves
+        .shows(OTHER, shelves.a, "notes", "[passed on, done]")
+        .await;
+    assert_merge(result(&shelves.merge(branch).await), &[None, None]);
+    shelves
+        .shows(
+            OTHER,
+            shelves.a,
+            "notes",
+            "[passed on, done, one, three, [on, two]]",
+        )
         .await;
     shelves.server.stop().await;
 }

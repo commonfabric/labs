@@ -644,26 +644,25 @@ impl Live {
                     .ok_or(ReasonClass::Guard)?;
                 let result = (|| {
                     let mut merge = self.core.begin_merge(session, id, time)?;
-                    while let Some(step) = merge.next(&mut self.core)? {
-                        let result = match step.input(&mut self.core) {
+                    while let Some(mut replay) = merge.next(self, |live| &mut live.core)? {
+                        let (live, step) = replay.parts();
+                        let result = match step.input(&mut live.core) {
                             Ok(Replay::Apply(core, event)) => directory.replay_apply(
                                 core,
                                 &mut releases,
                                 peer,
                                 event,
-                                self.instance,
+                                live.instance,
                                 id,
                             ),
                             Ok(Replay::Save(save)) => {
                                 super::source::replay(save, compiled, peer, &mut previous)
                             }
                             Ok(Replay::Removed) => Ok(EventOutcome::Accepted(vec![])),
-                            Ok(Replay::Event(..)) => {
-                                self.replay(peer, &step, id, &directory.policy)
-                            }
+                            Ok(Replay::Event(..)) => live.replay(peer, step, id, &directory.policy),
                             Err(error) => Err(error),
                         };
-                        step.record(&mut self.core, result)?;
+                        replay.record(result)?;
                     }
                     let value = merge_value(&merge.report().outcomes);
                     merge.finish(&mut self.core, value)

@@ -2147,6 +2147,12 @@ fn validate(service: &Service, queue: &Queue) -> std::result::Result<(), String>
             continue;
         }
         let profile = service.profile(name).ok_or("Unknown request profile.")?;
+        if matches!(
+            profile.enforcement,
+            harness_records::EnforcementMode::Observe | harness_records::EnforcementMode::Disabled
+        ) {
+            return Err("A server worker requires an enforcing profile.".into());
+        }
         for entry in &profile.providers {
             if let ProviderSource::BuiltIn { provider, settings } = &entry.source
                 && provider == "fabric"
