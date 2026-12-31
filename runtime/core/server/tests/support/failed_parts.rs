@@ -18,7 +18,7 @@ import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type 
 type Count = {count:SCOPE<Default<number,0>>};
 const press = handler<{},Count>((_,s)=>{s.count+=1;});
 const Named = pattern((s:PatternState<{name:string}>)=>({[UI]:<i>{s.name}</i>}));
-const Stored = pattern((s:PatternState<{count?:SCOPE<number>}>)=>({[UI]:<p>count {s.count}</p>}));
+const Stored = pattern((s:PatternState<{count?:SCOPE<number>}>)=>({[UI]:<p>{s.count === undefined ? "no count" : "has count"}</p>}));
 const Writer = pattern((s:PatternState<Count>)=>({[UI]:<button onClick={press(s)}>count {s.count}</button>}));
 const Around = pattern((_:PatternState<{}>)=>({[UI]:<section><b>around</b><Stored/></section>}));
 type State = Count & {title:Default<string,"first title">; rows:Default<{text:string}[],[{text:"one"},{text:"two"}]>;SHOWN};
@@ -71,19 +71,26 @@ async fn a_part_that_cannot_be_drawn_leaves_the_rest_of_the_page() {
             // Without instances the browser composes the page when
             // `Stored` needs a per-user field with no default.
             let writer = !field.is_empty() || scope == "PerSpace";
-            pages.push((format!("{scope} {field}"), app, lock, writer));
+            let stored = if scope == "PerSpace" { 4 } else { 0 };
+            pages.push((format!("{scope} {field}"), app, lock, writer, stored));
         }
     }
-    for (n, (page, app, lock, writer)) in pages.into_iter().enumerate() {
+    for (n, (page, app, lock, writer, stored)) in pages.into_iter().enumerate() {
         let (mut tab, first) = Tab::open(&server, &page, app, &lock).await;
         for text in ["first title", "beside", "around", "one", "two"] {
             assert_eq!(times(&first, text), 1, "{page}: {text}");
         }
-        // `Stored` stands alone, in `Around` and in both rows. Only the server
-        // can draw `Writer`.
+        // The four copies of `Stored` can read an omitted space input as
+        // `undefined`. A missing per-user field leaves its part unavailable.
+        assert_eq!(times(&first, "no count"), stored, "{page}");
+        assert_eq!(times(&first, "has count"), 0, "{page}");
         let drawn = usize::from(writer);
         assert_eq!(times(&first, "count "), drawn, "{page}: {first:?}");
-        assert_eq!(times(&first, UNAVAILABLE), 5 - drawn, "{page}: {first:?}");
+        assert_eq!(
+            times(&first, UNAVAILABLE),
+            5 - drawn - stored,
+            "{page}: {first:?}"
+        );
         // The page follows a change, and an unchanged text is not sent again.
         let title = vec![("title", Argument::Text("second title".into()))];
         call(&mut owner, app, "rename", 90 + n as u8, title).await;
