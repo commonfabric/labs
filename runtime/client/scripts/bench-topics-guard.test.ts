@@ -8,7 +8,14 @@ import baseline from "../bench/topics-timing-baseline.json" with {
 import { topicsBenchmark, topicsRun } from "./bench-topics-guard.ts";
 
 describe("bench-topics-guard", () => {
-  const actions = ["cold", "reload", "switchCold", "switchNext", "search"];
+  const actions = [
+    "cold",
+    "openWarm",
+    "reload",
+    "switchCold",
+    "switchNext",
+    "search",
+  ];
   const key = "28ms-15mbps.topics.scale.4800.";
   const record = {
     snapshot: { generated: "a" },
@@ -50,7 +57,7 @@ describe("bench-topics-guard", () => {
 
   describe("topicsBenchmark()", () => {
     it("compares the lowest value of each version's two runs", () => {
-      const { order } = topicsBenchmark({ ms: 15, bytes: 2 }, 5);
+      const { order } = topicsBenchmark({ ms: 5, bytes: 2 }, 5);
       if ("rounds" in order) throw new Error("The versions run together");
       expect(order.baselineTurns.filter((baseline) => baseline))
         .toHaveLength(2);

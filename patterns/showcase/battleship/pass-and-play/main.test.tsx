@@ -332,6 +332,7 @@ export const guards =
       owner.presses(button("I'm Player 2 - Ready!")),
       reader.lacks(button("Pass to Player 2")),
       reader.sends(game.fireShot, { row: 0, col: 0 }).refused("role"),
+      owner.sees(button("A1").all["data-pending-text"], ["Target: A1"]),
       owner.presses(button("A1")),
       owner.presses(button("Pass to Player 1")),
       owner.presses(button("I'm Player 1 - Ready!")),
@@ -343,5 +344,28 @@ export const guards =
       owner.presses(button("Reset Game")),
       owner.sees(game.viewingAs, undefined),
       owner.lacks(button("A10")),
+    ];
+  });
+
+export const suppliedBoard =
+  test("reset clears custom shots on a supplied board", (t) => {
+    const owner = t.owner("Ada");
+    const game = Battleship({
+      squares: [{
+        row: 0,
+        col: 0,
+        label: "A1",
+        first: "Carrier",
+        second: "",
+        shot1: "empty",
+        shot2: "unknown",
+      }],
+    });
+    return [
+      owner.sees(game.shots2, (shots) => shots[0][0] === "unknown"),
+      owner.sends(game.resetGame, {}),
+      owner.sees(game.shots2, (shots) => shots[0][0] === "empty"),
+      owner.sends(game.resetGame, {}),
+      owner.sees(game.shots2, (shots) => shots[0][0] === "empty"),
     ];
   });

@@ -112,6 +112,14 @@ fn resolve<'a>(
         .ok_or(super::super::ExchangeFailure::Unresolved)
 }
 
+/// Only a transformation without a seal has an empty confidentiality postcondition.
+fn is_release(rule: &super::super::ExchangeRule) -> bool {
+    matches!(
+        rule,
+        super::super::ExchangeRule::Transform { to_seal: false, .. }
+    )
+}
+
 /// Whether every alternative of the clause is released: a rule of its policy
 /// matches and has an empty postcondition. An empty clause has nothing to release.
 fn clause_released(
@@ -125,9 +133,13 @@ fn clause_released(
             return Ok(false);
         };
         let record = resolve(policies, reference)?;
-        let released = record.rules.iter().any(|rule| {
-            match_rule_with_bindings(rule, reference, integrity, facts).contains(&None)
-        });
+        let released = record
+            .rules
+            .iter()
+            .filter(|rule| is_release(rule))
+            .any(|rule| {
+                match_rule_with_bindings(rule, reference, integrity, facts).contains(&None)
+            });
         if !released {
             return Ok(false);
         }
@@ -138,7 +150,7 @@ fn clause_released(
 /// Removes each clause whose every alternative is released, and leaves the
 /// others as they are, so that a release never takes away a reader (§4.4.5).
 /// Each removed clause consumes one unit.
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/157
+/// @spec 04-label-representation.md §4.4.5 releaseClauses sha256:e6fc3edc7d85138ec2f9629fdfb556f612b91b8eb45c969c10ff0d1a2171b516
 fn release_clauses(
     label: &mut Label,
     facts: &[Atom],
@@ -162,7 +174,7 @@ fn spend(remaining: &mut usize) -> Result<(), super::super::ExchangeFailure> {
 }
 
 /// Adds one alternative to the clause. Returns whether the clause changed.
-/// @spec 04-label-representation.md §4.4.5 applyExchangeRule sha256:bd802d37b0ba26bfbcc77d3f1a439f0c103826b02f679d3fb7e47fda3217f462
+/// @spec 04-label-representation.md §4.4.5 applyExchangeRule sha256:bc13625c84f2f0be1867c3da79653a8e5b4ac7b666aa649df5a2cd60f1ce1017
 fn apply_exchange_rule(label: &mut Label, clause: usize, atom: Atom) -> bool {
     let choices = &mut label.confidentiality[clause];
     if choices.contains(&atom) {
@@ -174,7 +186,7 @@ fn apply_exchange_rule(label: &mut Label, clause: usize, atom: Atom) -> bool {
 
 /// Resolves every selected record before firing. Each pass releases clauses first
 /// and then adds alternatives. Failure never returns an intermediate label.
-/// @spec 04-label-representation.md §4.4.5 evaluateExchangeRules sha256:bf9e01771ae03eaf9409398edab5fb2131f8c2b4e54caaef5e86c7483bcfd124
+/// @spec 04-label-representation.md §4.4.5 evaluateExchangeRules sha256:2293d29f1911667e2793e444fb178d2c5e8c63b9b1904ee7032847e75873ff4a
 pub fn evaluate_exchange_rules(
     label: &Label,
     facts: &[Atom],
@@ -197,10 +209,9 @@ pub fn evaluate_exchange_rules(
                     continue;
                 };
                 let record = resolve(policies, reference)?;
-                for rule in &record.rules {
+                for rule in record.rules.iter().filter(|rule| !is_release(rule)) {
                     let posts =
                         match_rule_with_bindings(rule, &record.reference, &label.integrity, facts);
-                    // A release here belongs to a clause that keeps another alternative.
                     for atom in posts.into_iter().flatten() {
                         if apply_exchange_rule(&mut result, i, atom) {
                             spend(&mut remaining)?;

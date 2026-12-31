@@ -335,6 +335,13 @@ fn reject(mut plan: ExecutablePlan, narrower: LabelExpr) {
         verify_plan(&plan).unwrap_err(),
         PlanRejection::UnderivableFlow
     );
+    // Its rows can have too open a label, so no later plan takes them over.
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(
+        commonfabric_core_verify::PlanSchema::stored(&plan, executable_hash(&plan).unwrap())
+            .unwrap_err(),
+        PlanRejection::UnderivableFlow
+    );
 }
 
 #[test]
@@ -540,8 +547,14 @@ fn run(plan: &ExecutablePlan, bit: i64, membership: bool) -> (Vec<u8>, Vec<u8>) 
             },
         );
     }
-    let clearance =
-        |facts: &[Atom]| Clearance::new(&make_principal(0, facts), &[], MemoPosition::default());
+    let clearance = |facts: &[Atom]| {
+        Clearance::new(
+            &make_principal(0, facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        )
+    };
     let reader = clearance(&[Atom::User("alice".into()), Atom::User("bob".into())]);
     let public = clearance(&[]);
     let env = Environment {

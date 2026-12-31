@@ -10,8 +10,9 @@ below follow §§18.4.4 and 18.6.4 of
 ## Kernel correspondence
 
 The public decisions in
-[`decisions/mod.rs`](../../../runtime/core/kernel/src/decisions/mod.rs) and
-[`exchange.rs`](../../../runtime/core/kernel/src/decisions/exchange.rs) identify
+[`decisions/mod.rs`](../../../runtime/core/kernel/src/decisions/mod.rs),
+[`exchange.rs`](../../../runtime/core/kernel/src/decisions/exchange.rs) and
+[`release.rs`](../../../runtime/core/kernel/src/decisions/release.rs) identify
 their specification functions by section and digest.
 
 | Operation  | Implemented decision                                                                                                           |
@@ -19,7 +20,8 @@ their specification functions by section and digest.
 | Label join | Concatenate confidentiality conjunctions and meet hereditary integrity witnesses (§3.1).                                       |
 | Read       | Construct a principal from the clock and authenticated facts. Satisfy an alternative in every confidentiality clause (§4.4.5). |
 | Write      | Check the confidentiality ordering (§8.12.4), the target's integrity floor (§8.12.4.1) and writer identity (§8.15).            |
-| Exchange   | Derive a transformed label for an operation and check rule matches and endorsed transformations.                               |
+| Exchange   | Check endorsed transformations. Release nonempty clauses only when all alternatives are released, then add alternatives (§4.4.5). |
+| Reviewed release | Widen each clause that the person holds by the audience of the receiving path (§8.12.7, route 3). Nothing calls it. |
 | Writer reauthorization | Preserve required gestures on each retained writer set (§8.15.12). |
 
 The integrity floor is matched by `integrity_satisfies_floor` in
@@ -71,9 +73,8 @@ authority for each restriction that would block the copy (§5.3.3).
   or a digest mismatch prevent the action. A replacement disclosure requires
   authorization. For a paired control, the verifier checks its static action,
   surface and ordered integrity names against the write contract (§8.15.9).
-  A deployment can accept self-declarations or require independent endorsement
-  (CLIENT-70). A matching name alone establishes neither endorsement nor a
-  gesture.
+  The verified template declares its own bindings (CLIENT-70). A matching
+  name alone supplies no evidence of a gesture.
 - **Text and attribution.**
   [Row controls](../../../runtime/client/src/bindings/controls.ts) and
   [UI registration](../../../runtime/ui/src/v2/row-components.ts) select
@@ -93,6 +94,15 @@ authority for each restriction that would block the copy (§5.3.3).
   Server delivery checks remain independent of this missing render guarantee.
 
 ## Runtime propagation (§18.6.4)
+
+- **Source-entry caveats (§3.1.8, §4.1, §10.1).** The row profile declares
+  a public source-entry reference and a kind. A labeled display accepts the
+  declared prompt kinds as data, with the label intact. The single-loop
+  harness admits those kinds as quoted inputs under §18.3. An ordinary
+  ceiling still requires the same clause. The profile implements no
+  screening, disclosure-based discharge, optional issuer or web-page
+  source. The picture-specific display rule of
+  [specs#170](https://github.com/commonfabric/specs/pull/170) remains pending.
 
 - **Relevance and exclusions.** The
   [store](../../../runtime/core/store/src/labels/mod.rs) resolves label classes
@@ -116,9 +126,10 @@ authority for each restriction that would block the copy (§5.3.3).
 - **Persistence.** Equal canonical factored labels reuse an interned class ID.
   This does not establish a physical no-op for every unchanged value, label and
   schema hash tuple. The §4.6.4 persistence guarantee remains open.
-- **Events.** [Change triggers](../../../runtime/core/exec/src/rules/trigger.rs)
-  join both sides of matched changes before coalescing and check flow. A
-  universal join of trigger reads into the program counter is unverified. Where
+- **Events.** The [server](../../../runtime/core/server/src/directory/application/event/issues.rs)
+  evaluates the [trigger query](../../../runtime/core/exec/src/issues/trigger.rs)
+  for a rule and sends its labeled argument under a key that has no marker.
+  A universal join of trigger reads into the program counter is unverified. Where
   that join is absent, scheduling can disclose about one bit per change.
 - **Observations.** Row existence and index visibility have dedicated slots. No
   general wildcard coverage for arbitrary containers or cross-space metadata
@@ -133,18 +144,20 @@ The following `RULING-PENDING` requirements await a decision in
 `commonfabric/specs`. Run `deno task check-ruling-markers` for the individual
 sites. A marker records an open question and confers no approval.
 
-| Area   | Requirement numbers    |
-| ------ | ---------------------- |
-| ADDR   | 15, 17                 |
-| CORE   | 102                    |
-| FOLLOW | 7, 28, 37, 43          |
-| IDENT  | 1–20, 22, 23, 26       |
-| LABEL  | 80, 92–95, 97, 100–102 |
-| LIFE   | 19, 22, 24, 72         |
-| READ   | 16                     |
-| SHARE  | 3, 4, 9, 11, 14, 16    |
-| SPACE  | 10–16, 18, 23, 25      |
-| XSPACE | 21, 22, 34             |
+| Area | Requirements with markers |
+| --- | --- |
+| ADDR | 17 |
+| CLIENT | 20, 89 |
+| CORE | 102 |
+| FOLLOW | 7, 28, 43 |
+| IDENT | 2, 3, 4, 5, 6, 7, 8, 10, 14, 15, 17, 18, 19, 20, 22, 26 |
+| LABEL | 80, 92, 93, 94, 95, 100, 101, 102, 104, 105 |
+| LANG | 122 |
+| LIFE | 22 |
+| READ | 16 |
+| SHARE | 3, 9, 11 |
+| SPACE | 11, 12, 13, 14, 15, 18, 25 |
+| XSPACE | 21, 22, 34 |
 
 ## Deviations and retirement
 
@@ -158,8 +171,9 @@ A command sink is a host commitment. The host checks the actual destination,
 stores the posted label with the value and returns it on reads. An incomplete
 label requires at least the join with the declared destination. A command
 granting lasting authority must declare an integrity requirement. The harness
-cannot establish these host properties. The exception to AGENT-30 below is
-provisional under §14.2.2 and never applies to external effects or strict mode.
+cannot establish these host properties. Under §14.2.2 the command sink can admit
+a change without a direct command in `enforce-explicit` mode. This does
+not apply to external effects or strict mode.
 
 | Deviation | Owner | Retirement condition |
 | --- | --- | --- |
@@ -177,4 +191,4 @@ provisional under §14.2.2 and never applies to external effects or strict mode.
 | LABEL-101 prompt binding | Kernel maintainers | Implement and test the ruled capture predicate. |
 | LABEL-102 external ingest | Kernel maintainers | Implement and test the ruled ingest predicate. |
 | IDENT-26 worker request binding | Harness worker maintainers | Verify the worker against the ruled request binding. |
-| [specs#131](https://github.com/commonfabric/specs/pull/131) admission of a change without a direct command under `enforce-explicit` | Harness maintainers | Align the gate and replay checks with the ruling and proof, or remove the exception if declined. |
+| [specs#169](https://github.com/commonfabric/specs/pull/169) a direct command that stays with a stored text (LABEL-129, RUN-15) | Kernel and harness maintainers | Align what a press gives and what the worker accepts with the ruling and proof, or remove both if declined. |

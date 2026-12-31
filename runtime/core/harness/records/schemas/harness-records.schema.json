@@ -18,6 +18,37 @@
         {
           "additionalProperties": false,
           "properties": {
+            "caveat": {
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "source": {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 32,
+                  "minItems": 32,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "kind",
+                "source"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "caveat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "service": {
               "type": "string"
             }
@@ -807,7 +838,7 @@
         },
         {
           "const": "destination",
-          "description": "Whether the conversation's label flows to the label of a destination outside the deployment (AGENT-56).",
+          "description": "Whether the recipient may receive the outgoing content (AGENT-56).",
           "type": "string"
         }
       ]
@@ -1420,6 +1451,17 @@
             "$ref": "#/$defs/ComparedLabel"
           },
           "type": "array"
+        },
+        "recipient": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recipient"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who receives the outgoing content, for a destination decision."
         }
       },
       "type": "object"
@@ -3599,7 +3641,7 @@
         },
         {
           "const": "destination",
-          "description": "The label of a destination.",
+          "description": "The destination label in events through revision 7.",
           "type": "string"
         }
       ]
@@ -4433,6 +4475,37 @@
         }
       ]
     },
+    "OutcomePart": {
+      "description": "A part whose content can be withheld without hiding its existence.",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/PartPlace",
+          "description": "Where this part appears."
+        },
+        "label": {
+          "description": "Index in the outcome's label table.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatedOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The source of this part, when it differs from the enclosing source."
+        }
+      },
+      "required": [
+        "at",
+        "label"
+      ],
+      "type": "object"
+    },
     "Owed": {
       "description": "Something a run owes before it may end (AGENT-15), as a tool's descriptor declares it and as a record names it. A profile declares it as a `ProfileOwed`.",
       "oneOf": [
@@ -4503,6 +4576,39 @@
         "call"
       ],
       "type": "object"
+    },
+    "PartPlace": {
+      "description": "A JSON Pointer into the fields or the position of a span in the text.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A whole field, including the fields inside it.",
+          "properties": {
+            "field": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "field"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One span, before substitution and cutting.",
+          "properties": {
+            "text": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "PassedValue": {
       "description": "A value the session holds and its model may not be shown, which a call passes by its handle (AGENT-38). A referent of the value is written `[reference]` in its text.",
@@ -5332,6 +5438,21 @@
         }
       ]
     },
+    "Recipient": {
+      "description": "Who can read what a tool receives (AGENT-56).",
+      "oneOf": [
+        {
+          "const": "deployment",
+          "description": "Only the configured service. Later requests cannot recover the input.",
+          "type": "string"
+        },
+        {
+          "const": "everyone",
+          "description": "Anyone who may see the input or retrieve it later.",
+          "type": "string"
+        }
+      ]
+    },
     "RecordedPart": {
       "description": "One part of a prompt as the harness recorded it.",
       "oneOf": [
@@ -5690,7 +5811,7 @@
               "type": "null"
             }
           ],
-          "description": "The label of the outcome that showed it. Absent where the outcome had none."
+          "description": "The label of what the harness showed, including the visible parts. Absent when neither the view nor any visible part has a label."
         },
         "whole": {
           "description": "Whether the view shows all of it.",
@@ -8140,6 +8261,10 @@
           "$ref": "#/$defs/EndpointAddress",
           "description": "Where to connect."
         },
+        "recipient": {
+          "$ref": "#/$defs/Recipient",
+          "description": "Who learns the input, including values passed by handle."
+        },
         "secret": {
           "additionalProperties": false,
           "description": "The secret every request to the endpoint carries (TOOL-41).",
@@ -8152,18 +8277,12 @@
             "digest"
           ],
           "type": "object"
-        },
-        "spaces": {
-          "description": "The spaces whose addresses the endpoint may be sent (TOOL-43).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         }
       },
       "required": [
         "connect",
-        "secret"
+        "secret",
+        "recipient"
       ],
       "type": "object"
     },
@@ -8379,6 +8498,35 @@
           },
           "required": [
             "call"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One part of the returned view, by position in the provider's list.",
+          "properties": {
+            "outcome_part": {
+              "properties": {
+                "call": {
+                  "$ref": "#/$defs/CallId",
+                  "description": "The call that returned this part."
+                },
+                "index": {
+                  "description": "Index in the outcome's parts.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "call",
+                "index"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "outcome_part"
           ],
           "type": "object"
         },
@@ -8796,6 +8944,17 @@
             }
           ],
           "description": "The outcome as the provider returned it. Absent where no provider was invoked."
+        },
+        "part_view": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Content"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The original structured view when its parts need more than the inline bound."
         }
       },
       "required": [
@@ -9037,6 +9196,10 @@
           "$ref": "#/$defs/EndpointAddress",
           "description": "Where to connect."
         },
+        "recipient": {
+          "$ref": "#/$defs/Recipient",
+          "description": "Who learns the input, including values passed by handle."
+        },
         "secret": {
           "additionalProperties": false,
           "description": "The secret every request to the endpoint carries (TOOL-41).",
@@ -9050,18 +9213,12 @@
             "value"
           ],
           "type": "object"
-        },
-        "spaces": {
-          "description": "The spaces whose addresses the endpoint may be sent (TOOL-43).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         }
       },
       "required": [
         "connect",
-        "secret"
+        "secret",
+        "recipient"
       ],
       "type": "object"
     },
@@ -9122,6 +9279,13 @@
           "description": "The provider used a fallback for at least one observation in the view. Even a public fallback does not establish its confidentiality.",
           "type": "boolean"
         },
+        "labels": {
+          "description": "Labels shared by the parts of this result.",
+          "items": {
+            "$ref": "#/$defs/Label"
+          },
+          "type": "array"
+        },
         "origin": {
           "anyOf": [
             {
@@ -9132,6 +9296,13 @@
             }
           ],
           "description": "The origin the provider states for the outcome's content, which the loop reads for a provider that is labeled by origin and for no other (TOOL-8)."
+        },
+        "parts": {
+          "description": "The outer label covers the order, count and existence of these parts.",
+          "items": {
+            "$ref": "#/$defs/OutcomePart"
+          },
+          "type": "array"
         },
         "raw": {
           "anyOf": [

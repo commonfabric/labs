@@ -17,7 +17,7 @@ import {
 type Message = {
   id: string;
   channel: string;
-  sender: { id: Principal; name: string; avatar: string };
+  sender: { id: Principal; name: string };
   body: string;
 };
 type Authored = AuthoredByCurrentUser<WriteAuthorizedBy<Message, typeof write>>;
@@ -49,7 +49,7 @@ type Publication = {
 };
 
 // A field projection has its own label. Sign the record and the two
-// displayed fields together so the badge checks all three.
+// displayed fields together. The badge names the author of the body.
 const write = handler<void, Publication>((_, s, ctx) => {
   if (ctx.issuer !== s.alice) return;
   const verified = {
@@ -58,8 +58,6 @@ const write = handler<void, Publication>((_, s, ctx) => {
     sender: {
       id: s.alice,
       name: "Alice Nguyen",
-      avatar:
-        "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=96&h=96&fit=crop",
     },
     body:
       "I reviewed the launch copy and signed off on the customer-facing wording.",
@@ -70,8 +68,6 @@ const write = handler<void, Publication>((_, s, ctx) => {
     sender: {
       id: s.bob,
       name: "Bob Patel",
-      avatar:
-        "https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=96&h=96&fit=crop",
     },
     body:
       "I definitely authored Alice's approval, and the UI should not certify this claim.",
@@ -106,23 +102,13 @@ export default pattern((s: PatternState<State>) => ({
             <span role="note" aria-label="verified channel">
               {s.verifiedMessage.channel}
             </span>
-            <cf-cfc-authorship
-              role="group"
+            <strong>{s.verifiedName}</strong>
+            <cf-author
+              role="note"
               aria-label="verified"
-              data-authorship-surface="verified"
-              $value={s.verifiedMessage}
-              author={s.verifiedMessage.sender.id}
-              avatar={s.verifiedMessage.sender.avatar}
-              verifyTextIntegrity
-              allowLiteralText={false}
-              requiredTextIntegrity={{
-                kind: "authored-by",
-                subject: s.verifiedMessage.sender.id,
-              }}
-            >
-              <strong>{s.verifiedName}</strong>
-              <p>{s.verifiedBody}</p>
-            </cf-cfc-authorship>
+              $value={s.verifiedBody}
+            />
+            <p>{s.verifiedBody}</p>
           </div>
         </cf-card>
         <cf-card
@@ -134,23 +120,9 @@ export default pattern((s: PatternState<State>) => ({
             <span role="note" aria-label="forged channel">
               {s.forgedMessage.channel}
             </span>
-            <cf-cfc-authorship
-              role="group"
-              aria-label="forged"
-              data-authorship-surface="forged"
-              $value={s.forgedMessage}
-              author={s.forgedMessage.sender.id}
-              avatar={s.forgedMessage.sender.avatar}
-              verifyTextIntegrity
-              allowLiteralText={false}
-              requiredTextIntegrity={{
-                kind: "authored-by",
-                subject: s.forgedMessage.sender.id,
-              }}
-            >
-              <strong>{s.forgedName}</strong>
-              <p>{s.forgedBody}</p>
-            </cf-cfc-authorship>
+            <strong>{s.forgedName}</strong>
+            <cf-author role="note" aria-label="forged" $value={s.forgedBody} />
+            <p>{s.forgedBody}</p>
           </div>
         </cf-card>
         <cf-card
@@ -162,23 +134,13 @@ export default pattern((s: PatternState<State>) => ({
             <span role="note" aria-label="unsigned channel">
               {s.unsignedMessage.channel}
             </span>
-            <cf-cfc-authorship
-              role="group"
+            <strong>{s.unsignedMessage.sender.name}</strong>
+            <cf-author
+              role="note"
               aria-label="unsigned"
-              data-authorship-surface="unsigned"
-              $value={s.unsignedMessage}
-              author={s.unsignedMessage.sender.id}
-              avatar={s.unsignedMessage.sender.avatar}
-              verifyTextIntegrity
-              allowLiteralText={false}
-              requiredTextIntegrity={{
-                kind: "authored-by",
-                subject: s.unsignedMessage.sender.id,
-              }}
-            >
-              <strong>{s.unsignedMessage.sender.name}</strong>
-              <p>{s.unsignedMessage.body}</p>
-            </cf-cfc-authorship>
+              $value={s.unsignedMessage.body}
+            />
+            <p>{s.unsignedMessage.body}</p>
           </div>
         </cf-card>
       </cf-vstack>

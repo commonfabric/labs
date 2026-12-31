@@ -379,6 +379,7 @@ export type AttributionValue = string;
 
 export type Atom =
   | { "user": string }
+  | { "caveat": { "kind": string; "source": Array<number> } }
   | { "service": string }
   | { "displayable_to_user": string }
   | { "expires": number }
@@ -726,6 +727,7 @@ export type Check = "gate" | "ceiling" | "destination";
 
 export type Subject =
   | { "call": CallId }
+  | { "outcome_part": { "call": CallId; "index": number } }
   | "prompt"
   | { "prompt_part": number }
   | { "handle": Handle }
@@ -754,8 +756,8 @@ export type Usage = {
 export type ToolEndpoint = {
   "caller"?: Record<string, unknown> | null;
   "connect": EndpointAddress;
+  "recipient": Recipient;
   "secret": { "value": string };
-  "spaces"?: Array<string>;
 };
 
 export type Money = { "amount": number; "currency": string };
@@ -827,6 +829,8 @@ export type TokenCounts = {
 };
 
 export type EndpointAddress = { "unix": string } | { "loopback": string };
+
+export type Recipient = "deployment" | "everyone";
 
 export type Ending = "completed" | "question" | "gave-up";
 

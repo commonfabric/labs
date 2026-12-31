@@ -92,6 +92,7 @@ pub(super) fn resolve(
     installed: &InstancePlan,
     store: &LabelStore,
     mut base: RebuiltState,
+    limit: Option<&commonfabric_core_kernel::ReadLimit>,
 ) -> Option<Rows> {
     let plan = &installed.plan;
     let (_, image) = installed.branch.as_ref()?;
@@ -153,7 +154,7 @@ pub(super) fn resolve(
             );
         }
     }
-    let clearance = crate::describe::clearance(actor, store);
+    let clearance = crate::describe::clearance(actor, store, limit);
     let mut result = Rows::new();
     for (key, rows) in base {
         if !relations.contains(&key.relation) {
@@ -205,8 +206,10 @@ pub(super) fn resolve(
                         return None;
                     }
                     if rule.integrity != IntegrityExpr::None && row.fields.contains_key(&field.0) {
-                        let mut floor = vec![];
-                        bindings::integrity(&rule.integrity, &did(&actor.0), &mut floor)?;
+                        let name = did(&actor.0);
+                        let floor =
+                            commonfabric_core_exec::cfc::integrity_floor(&rule.integrity, &name)
+                                .ok()?;
                         let evidence = store
                             .class_shape(*row.field_labels.get(&field.0).unwrap_or(&l.derived))?
                             .integrity();

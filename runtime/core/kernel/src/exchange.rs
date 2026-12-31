@@ -332,8 +332,14 @@ mod alternatives {
                 principal: "bob".into(),
             },
         ];
-        let [viewer, stranger] = [&reader[..], &[user("cy")]]
-            .map(|facts| Clearance::new(&make_principal(0, facts), &[], MemoPosition::default()));
+        let [viewer, stranger] = [&reader[..], &[user("cy")]].map(|facts| {
+            Clearance::new(
+                &make_principal(0, facts),
+                &[],
+                MemoPosition::default(),
+                None,
+            )
+        });
         for rules in [
             vec![ExchangeRule::Reader, release()],
             vec![release(), ExchangeRule::Reader],

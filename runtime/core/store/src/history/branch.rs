@@ -143,9 +143,9 @@ pub(crate) fn replay_branch_inputs(
         } else if restored.insert(hash) {
             let data = binding::fetch_blob(source.db(), &hash)?.ok_or(missing)?;
             binding::retain_blob(writer.db(), &hash, &data)?;
-            retain_existing(writer.db(), &hash)?;
+            binding::retain_existing(writer.db(), &hash)?;
         } else {
-            retain_existing(writer.db(), &hash)?;
+            binding::retain_existing(writer.db(), &hash)?;
         }
     }
     let Entry::Event { event, .. } = entry else {
@@ -159,20 +159,6 @@ pub(crate) fn replay_branch_inputs(
         }
     }
     Ok(event.ingress)
-}
-
-/// Acquires another reference without copying a known blob into the journal.
-fn retain_existing(db: &binding::Database, hash: &[u8; 32]) -> binding::Result<()> {
-    if db.execute(
-        "UPDATE blobs SET refs = refs + 1 WHERE hash = ? AND refs < 9223372036854775807",
-        [hash],
-    )? != 1
-    {
-        return Err(binding::Error::Format(
-            "Missing branch blob or reference count overflow",
-        ));
-    }
-    Ok(())
 }
 
 // LIFE-21. A tombstone shadows the base even when the main row reappears.
@@ -365,7 +351,7 @@ impl Branch {
                 binding::steps::advance_ingress(writer.db(), event.ingress)?;
             }
             for hash in entry.blob_hashes()?.into_iter().collect::<BTreeSet<_>>() {
-                retain_existing(writer.db(), &hash)?;
+                binding::retain_existing(writer.db(), &hash)?;
             }
             writer.append_branch(self.id, self.next, &bytes)?;
             binding::steps::Step::ReferencedBranch(
@@ -613,7 +599,7 @@ impl Branch {
                 || !overlay.rule_firings.is_empty()
                 || !overlay.version_guards.is_empty()
             {
-                return Err(Error::InvalidBranch);
+                return Err(Error::UnsupportedOverlay);
             }
             for (relation, row) in overlay.upserts {
                 policy.prepare(
@@ -666,7 +652,6 @@ impl Branch {
             );
         }
         let decision = overlay.commit_decision;
-        let recorded = decision.recorded().unwrap_or_else(|| decision.clone());
         self.append(store, |writer| {
             // A complete prior image against absence is a self-contained overlay
             // entry. Capture retains its blobs under the branch log's ownership.
@@ -674,7 +659,7 @@ impl Branch {
                 .into_iter()
                 .map(|((relation, id), row)| log::capture(writer, relation, id, row, None))
                 .collect::<binding::Result<_>>()?;
-            let mut event = event.into_logged(recorded);
+            let mut event = event.into_logged(decision.clone());
             if let Some(proof) = signed {
                 event.signer_id = Some(crate::signers::intern(writer, &proof.key)?);
                 event.signature = Some(proof.signature);
@@ -842,8 +827,7 @@ impl binding::Writer<'_> {
         outcome: &EventOutcome,
     ) -> binding::Result<()> {
         self.record_space_change(|| {
-            let recorded = outcome.recorded().unwrap_or_else(|| outcome.clone());
-            crate::space::replay::Mutation::Merge(id, step, recorded)
+            crate::space::replay::Mutation::Merge(id, step, outcome.clone())
         });
         self.write_op(|db| {
             if db.execute(

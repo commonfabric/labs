@@ -45,7 +45,7 @@ const WRITES: [&str; 6] = [
 const UNREPEATABLE: [&str; 3] = ["call_reviewed", "read_row", "replay"];
 
 /// How many follows one session of the connection carries. A server allows a
-/// session 64 subscriptions unless it is configured otherwise. A read needs a
+/// session 256 subscriptions unless it is configured otherwise. A read needs a
 /// free one for as long as it takes.
 const FOLLOWS_PER_SESSION: usize = 48;
 

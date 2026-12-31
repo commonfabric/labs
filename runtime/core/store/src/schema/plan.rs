@@ -25,6 +25,9 @@ CREATE INDEX IF NOT EXISTS anchor_owner ON text_anchors(owner);
 CREATE INDEX IF NOT EXISTS anchor_source ON text_anchors(source);
 ";
 
+pub(crate) const PLAN_HEADER_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS plans_header ON plans(substr(executable, 1, 79))";
+
 pub(crate) const METADATA: &str = r"
 CREATE TABLE IF NOT EXISTS file_refs (hash BLOB PRIMARY KEY, holds INTEGER NOT NULL CHECK(holds >= 0),
     removed INTEGER) WITHOUT ROWID;
@@ -71,14 +74,11 @@ CREATE TABLE IF NOT EXISTS retiring_blobs (hash BLOB PRIMARY KEY,
 -- index separate so medium values do not each need an overflow page.
 CREATE TABLE IF NOT EXISTS blobs (hash BLOB PRIMARY KEY NOT NULL, refs INTEGER NOT NULL CHECK(refs > 0),
     bytes BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS blobs_unheld ON blobs (hash) WHERE refs = 1152921504606846976;
 CREATE TABLE IF NOT EXISTS label_dict (id INTEGER PRIMARY KEY, class BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS label_atoms (id INTEGER PRIMARY KEY, atom BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS policies (id INTEGER PRIMARY KEY, policy BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS grants (id INTEGER PRIMARY KEY, record BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS members (
-    subject BLOB PRIMARY KEY CHECK(length(subject) IN (0,32)),
-    role INTEGER NOT NULL CHECK(role BETWEEN 0 AND 3 AND (length(subject)=32 OR role<3)),
-    changed_at INTEGER NOT NULL CHECK(changed_at>0)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS member_changes (
     position INTEGER PRIMARY KEY, subject BLOB NOT NULL, role INTEGER);
 CREATE TABLE IF NOT EXISTS plans (hash BLOB PRIMARY KEY, executable BLOB NOT NULL,
@@ -214,10 +214,6 @@ impl Access {
 impl Field {
     pub(crate) fn requires_top_level_value(&self) -> bool {
         self.path.is_none() && !self.shape.optional
-    }
-
-    pub(crate) fn same_type(&self, other: &Self) -> bool {
-        self.shape == other.shape && self.collaborative == other.collaborative
     }
 
     /// Whether each stored value of `earlier`, and its absence, is one of this

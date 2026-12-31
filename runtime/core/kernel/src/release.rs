@@ -1,41 +1,25 @@
 //! A person's release of a value that they were shown (CFC §8.12.7, route 3).
 
-use crate::{Atom, Clause, Label, sort_unique};
+use crate::{Clause, Label, decisions::release::release_by_review, sort_unique};
 
-/// The person who pressed, and the spaces that they may read at that time.
+/// The person who pressed.
 #[derive(Clone, Copy, Debug)]
 pub struct Presser<'a> {
     pub principal: &'a str,
+    /// The spaces that they may read by the access lists, which are read for this
+    /// release. An earlier answer is not enough.
     pub spaces: &'a [[u8; 32]],
 }
 
-/// Whether `person` can lift `clause`, because one of its alternatives names
-/// them or a space that they may read. Someone who satisfies a clause in
-/// another way, such as through a policy or before an expiry, cannot lift it.
-pub fn may_lift(person: &Presser<'_>, clause: &[Atom]) -> bool {
-    clause.iter().any(|atom| match atom {
-        Atom::User(principal) => principal == person.principal,
-        Atom::Space(space) => person.spaces.contains(space),
-        _ => false,
-    })
-}
-
 /// The label of the copy that a press hands to the handler. Each clause that
-/// `person` can lift becomes "that clause, or the audience", and every other
-/// clause stays. An empty audience is everyone.
+/// `person` holds becomes "that clause, or the audience", and every other clause
+/// stays. An empty audience is everyone. The evidence stays as it is.
 ///
 /// The caller has checked that this person pressed a control which showed the
 /// value, and takes the audience from the declaration of the receiving field.
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/158
 pub fn release(label: &Label, person: &Presser<'_>, audience: &[Clause]) -> Label {
-    let mut confidentiality = Vec::with_capacity(label.confidentiality.len());
-    for clause in &label.confidentiality {
-        if may_lift(person, clause) {
-            confidentiality.extend(audience.iter().map(|readers| widen(clause, readers)));
-        } else {
-            confidentiality.push(clause.clone());
-        }
-    }
+    let mut confidentiality = release_by_review(&label.confidentiality, person, audience);
+    confidentiality.iter_mut().for_each(sort_unique);
     sort_unique(&mut confidentiality);
     Label {
         confidentiality,
@@ -43,22 +27,13 @@ pub fn release(label: &Label, person: &Presser<'_>, audience: &[Clause]) -> Labe
     }
 }
 
-/// `clause`, or one clause of the audience. A limit in time cannot be an
-/// alternative (§3.1.8), so a clause with one stays as strict as it is.
-fn widen(clause: &[Atom], readers: &[Atom]) -> Clause {
-    let timed = |atom: &Atom| matches!(atom, Atom::Expires(_) | Atom::Ttl(_));
-    let mut widened = readers.to_vec();
-    if !readers.iter().any(timed) {
-        widened.extend_from_slice(clause);
-    }
-    sort_unique(&mut widened);
-    widened
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{IntegrityAtom, can_access, can_write, make_principal};
+    use crate::{
+        Atom, IntegrityAtom, PROMPT_RISK, can_access, can_write, holds_clause, make_principal,
+        validate_clauses,
+    };
 
     fn user(name: &str) -> Atom {
         Atom::User(name.into())
@@ -91,7 +66,7 @@ mod tests {
     }
 
     #[test]
-    fn any_person_whom_a_clause_names_can_lift_it() {
+    fn any_person_whom_a_clause_names_can_release_it() {
         let room = [vec![user("lin"), user("sofia"), user("tomas")]];
         let shared = label(&[&[user("sofia"), user("tomas")]]);
         for host in ["sofia", "tomas"] {
@@ -114,22 +89,22 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_of_a_space_can_lift_the_clause_of_the_space() {
+    fn a_reader_of_a_space_can_release_the_clause_of_the_space() {
         let (family, judges) = ([1; 32], [2; 32]);
         let note = label(&[&[Atom::Space(family)]]);
         let for_judges = label(&[&[Atom::Space(judges)]]);
-        let lift = |principal, spaces: &[[u8; 32]]| {
+        let copied = |principal, spaces: &[[u8; 32]]| {
             let person = Presser { principal, spaces };
             release(&note, &person, &for_judges.confidentiality)
         };
 
         // The family and the judges can read the copy.
         let copy = label(&[&[Atom::Space(family), Atom::Space(judges)]]);
-        assert_eq!(lift("ana", &[family]), copy);
+        assert_eq!(copied("ana", &[family]), copy);
         assert!(can_write(&copy, &for_judges));
         // A judge who is not in the family releases nothing of it.
-        assert_eq!(lift("bob", &[judges]), note);
-        assert_eq!(lift("ana", &[]), note);
+        assert_eq!(copied("bob", &[judges]), note);
+        assert_eq!(copied("ana", &[]), note);
 
         // A clause of a person beside it needs that person.
         let both = label(&[&[Atom::Space(family)], &[user("sofia")]]);
@@ -140,17 +115,25 @@ mod tests {
         assert_eq!(release(&both, &ana, &[]), label(&[&[user("sofia")]]));
     }
 
+    fn caveat() -> Atom {
+        Atom::Caveat {
+            kind: PROMPT_RISK.into(),
+            source: [3; 32],
+        }
+    }
+
     #[test]
     fn a_clause_that_does_not_name_the_person_stays() {
-        let policy = Atom::Redacted { digest: [7; 32] };
+        let redacted = Atom::Redacted { digest: [7; 32] };
         let unknown = crate::UnknownAtom::new("group".into(), vec![1]).unwrap();
         let unknown = Atom::Unknown(Box::new(unknown));
         let displayable = Atom::DisplayableToUser("ana".into());
-        for atom in [Atom::Expires(9), Atom::Ttl(9), policy, displayable, unknown] {
+        let limits = [Atom::Expires(9), Atom::Ttl(9), caveat()];
+        for atom in limits.into_iter().chain([redacted, displayable, unknown]) {
             let limited = label(&[std::slice::from_ref(&atom), &[user("ana")]]);
             assert_eq!(release(&limited, &by("ana"), &[]), label(&[&[atom]]));
         }
-        assert!(!may_lift(&by("ana"), &[]));
+        assert!(!holds_clause(&[], &by("ana")));
     }
 
     #[test]
@@ -164,6 +147,16 @@ mod tests {
         for (time, readable) in [(9, true), (10, false)] {
             let bob = [user("bob")];
             assert_eq!(can_access(&make_principal(time, &bob), &copy), readable);
+        }
+    }
+
+    #[test]
+    fn a_limit_of_the_audience_that_cannot_be_an_alternative_stays_a_clause() {
+        for limit in [Atom::Expires(9), Atom::Ttl(9), caveat()] {
+            let audience = [vec![user("bob")], vec![limit.clone()]];
+            let copy = release(&label(&[&[user("ana")]]), &by("ana"), &audience);
+            assert_eq!(copy, label(&[&[user("ana"), user("bob")], &[limit]]));
+            assert!(validate_clauses(&copy.confidentiality).is_ok());
         }
     }
 
