@@ -209,6 +209,10 @@ export const Tools = pattern((
       <button
         type="button"
         aria-pressed={s.mode === 0}
+        data-pending-group="mode"
+        data-pending-pressed="true"
+        data-pending-rest="false"
+        data-pending-text="Press a bar to open it."
         onClick={() => s.conduct({ mode: 0 })}
         style={`${s.mode === 0 ? PRESS : QUIET}`}
       >
@@ -217,6 +221,10 @@ export const Tools = pattern((
       <button
         type="button"
         aria-pressed={s.mode === 1}
+        data-pending-group="mode"
+        data-pending-pressed="true"
+        data-pending-rest="false"
+        data-pending-text="Press the first bar."
         onClick={() => s.conduct({ mode: 1 })}
         style={`${s.mode === 1 ? PRESS : QUIET}`}
       >
@@ -225,18 +233,24 @@ export const Tools = pattern((
       <button
         type="button"
         aria-pressed={s.mode === 2}
+        data-pending-group="mode"
+        data-pending-pressed="true"
+        data-pending-rest="false"
+        data-pending-text="Press a bar to show it to everybody."
         onClick={() => s.conduct({ mode: 2 })}
         style={`${s.mode === 2 ? PRESS : QUIET}`}
       >
         shows it to everybody
       </button>
-      {s.mode === 1 && (
-        <span>
-          {s.start === 0
-            ? "Press the first bar."
-            : `From bar ${s.start}. Press the last bar.`}
-        </span>
-      )}
+      <span data-pending-output="mode">
+        {s.mode === 0
+          ? "Press a bar to open it."
+          : s.mode === 2
+          ? "Press a bar to show it to everybody."
+          : s.start === 0
+          ? "Press the first bar."
+          : `From bar ${s.start}. Press the last bar.`}
+      </span>
     </div>
   ),
 }));

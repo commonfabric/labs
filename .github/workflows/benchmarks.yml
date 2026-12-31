@@ -168,6 +168,16 @@ jobs:
             tasks/add-first-visit-benchmarks.ts \
             "$RUNNER_TEMP/first-visit.json" bench-results/results.json
 
+      # Ten people cast 100 votes at once, four people send eight messages at once,
+      # and people edit shared notes at a fixed rate.
+      - name: 🏋️ Time several people writing at once
+        timeout-minutes: 30
+        run: |
+          deno task bench-writers --iterations 7 \
+            --output "$RUNNER_TEMP/writers.json"
+          deno run --allow-read --allow-write tasks/add-writer-benchmarks.ts \
+            "$RUNNER_TEMP/writers.json" bench-results/results.json
+
       # Opens pattern pages in the web shell and presses their controls. The times
       # join the report. The counts of rows, bytes and writes are the same on any
       # machine, so the run fails when they grow past the accepted ones.

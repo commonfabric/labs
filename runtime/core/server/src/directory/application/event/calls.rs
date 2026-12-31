@@ -19,6 +19,7 @@ use crate::{
         answers::{Asked, Pending},
     },
     interconnect::GateRefusal,
+    lifecycle::chain::SessionLimits,
     persistence,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -60,9 +61,7 @@ pub(in crate::directory) struct Calls {
     callers: BTreeMap<u64, Vec<Caller>>,
     /// Only the original sender can recover the answer after a disconnect.
     recovery: BTreeMap<u64, Pending>,
-    /// The sessions that made the calls, by the sequence of the call. A grant
-    /// is not durable, so a call that it limits is refused if its session has
-    /// ended or the server has restarted.
+    /// The sessions that made the calls, by the sequence of the call.
     makers: BTreeMap<u64, Weak<Peer>>,
 }
 
@@ -253,7 +252,7 @@ struct Call {
     principal: [u8; 32],
     /// The identifier of the session's key, which the called handler can read.
     session_key: String,
-    /// Whether the session's grant limits what the call can do.
+    /// Whether the session had limits, which are stored beside the call.
     limited: bool,
     /// Who signed for the person, as the commits of the call record it.
     provenance: Option<Provenance>,
@@ -308,6 +307,8 @@ pub(in crate::directory) struct Delivery {
     /// the call ends without it.
     program: Result<super::super::compose::Program, Disposition>,
     maker: Option<Weak<Peer>>,
+    /// The server's own session with the limits of the one that made the call.
+    kept: Option<Arc<Peer>>,
 }
 
 impl Delivery {
@@ -315,10 +316,20 @@ impl Delivery {
         PrincipalId(self.call.principal)
     }
 
-    /// The session that made the call, while it is open.
+    /// The session that made the call. Once it has ended, the server's own
+    /// session with the same limits, because the server has accepted the call
+    /// (IDENT-20). None if the call has only its person.
     pub(in crate::directory) fn maker(&self) -> Option<Arc<Peer>> {
         let maker = self.maker.as_ref().and_then(Weak::upgrade);
-        maker.filter(|peer| peer.active())
+        let open = maker.filter(|peer| peer.active() && peer.verified.live(now()).is_ok());
+        open.or_else(|| self.kept.clone())
+    }
+
+    /// The session whose access the call has, if that is not all access of its
+    /// person: `maker`, if it has limits or can also read as somebody else.
+    fn session<'a>(&self, maker: Option<&'a Arc<Peer>>) -> Option<&'a Peer> {
+        let maker = maker.map(|peer| &**peer);
+        maker.filter(|peer| self.call.limited || peer.verified.has_read_grant())
     }
 
     /// Whose authority a rule in a third space has if it reads what the call
@@ -326,7 +337,8 @@ impl Delivery {
     /// its grant limits the rule too.
     pub(in crate::directory) fn cause(&self, maker: Option<&Arc<Peer>>) -> RuleCause {
         match maker {
-            Some(peer) => RuleCause::session(peer),
+            Some(peer) if !peer.detached => RuleCause::session(peer),
+            Some(peer) => RuleCause::detached(RuleWriter::new(self.principal(), Some(peer))),
             None => RuleCause::detached(RuleWriter {
                 actor: self.principal(),
                 session: None,
@@ -372,6 +384,9 @@ pub(in crate::directory) enum Delivered {
     Answered(Answer),
     /// The caller's rate or the space's queue admits no event now.
     Full,
+    /// Nobody can say now whether the delegation of the session that made the
+    /// call, and that had these limits, was revoked.
+    Undecided(Arc<SessionLimits>),
     /// The verb reads a space that another request holds.
     Needs(SpaceId),
 }
@@ -454,27 +469,30 @@ fn reads_home(plan: &ExecutablePlan) -> bool {
 }
 
 impl Execution<'_> {
-    /// The instance of another space that a handle stored here names.
+    /// Resolves a space-qualified handle from this event or from the store.
     pub(super) fn foreign_instance(
         &self,
         known: &BTreeMap<Id, ExternalInstance>,
         handle: Id,
-    ) -> Option<ExternalInstance> {
-        self.lookup_foreign_instance(known, handle).ok().flatten()
-    }
-
-    /// A failed lookup does not establish that a call stays in this space.
-    pub(super) fn lookup_foreign_instance(
-        &self,
-        known: &BTreeMap<Id, ExternalInstance>,
-        handle: Id,
-    ) -> commonfabric_core_store::binding::Result<Option<ExternalInstance>> {
+    ) -> Result<Option<ExternalInstance>, ReasonClass> {
         if let Some(target) = known.get(&handle) {
             return Ok(Some(*target));
         }
         self.reader
             .borrow_mut()
             .read(|s| s.external_instance(handle))
+            .map_err(|_| ReasonClass::Unavailable)
+    }
+
+    /// Returns the destination only for a call that leaves this space.
+    pub(super) fn outgoing_target(
+        &self,
+        known: &BTreeMap<Id, ExternalInstance>,
+        handle: Id,
+    ) -> Result<Option<ExternalInstance>, ReasonClass> {
+        Ok(self
+            .foreign_instance(known, handle)?
+            .filter(|to| self.core.is_none_or(|core| core.space_id() != to.space)))
     }
 
     /// Lets a handler's calls take along the labels of what it read. The
@@ -487,8 +505,9 @@ impl Execution<'_> {
         world: &mut World,
         known: &BTreeMap<Id, ExternalInstance>,
         labels: &mut LabelDictionary,
-    ) -> Option<()> {
-        let sends = &plan.handlers.get(&handler)?.effects.sends;
+    ) -> Result<(), ReasonClass> {
+        let definition = plan.handlers.get(&handler).ok_or(ReasonClass::Invalid)?;
+        let sends = &definition.effects.sends;
         let calls = sends.iter().filter_map(|target| match target {
             commonfabric_core_ir::plan::EventTarget::Member { interface, verb } => {
                 Some(Destination::Member(*interface, *verb))
@@ -496,17 +515,24 @@ impl Execution<'_> {
             _ => None,
         });
         let mut calls = calls.peekable();
-        calls.peek()?;
-        let mut reader = self.reader.borrow_mut();
-        if known.is_empty() && !reader.read(|s| s.has_external_instances()).ok()? {
-            return None;
+        if calls.peek().is_none() {
+            return Ok(());
+        }
+        if known.is_empty()
+            && !self
+                .reader
+                .borrow_mut()
+                .read(|s| s.has_external_instances())
+                .map_err(|_| ReasonClass::Unavailable)?
+        {
+            return Ok(());
         }
         // Every label is within a clause that nobody satisfies.
         let ceiling = labels.intern(Label {
             confidentiality: vec![vec![]],
             integrity: vec![],
         });
-        let ceiling = ceiling.ok()?;
+        let ceiling = ceiling.map_err(|_| ReasonClass::Policy)?;
         for call in calls {
             let policy = WritePolicy {
                 ceiling: ceiling.clone(),
@@ -514,7 +540,7 @@ impl Execution<'_> {
             };
             world.destinations.insert(call, policy);
         }
-        Some(())
+        Ok(())
     }
 
     /// Checks a handler's only change as a call into another space. Returns
@@ -543,12 +569,9 @@ impl Execution<'_> {
         let Some(handle) = target.instance() else {
             return Ok(None);
         };
-        let Some(to) = self.foreign_instance(known, handle) else {
+        let Some(to) = self.outgoing_target(known, handle)? else {
             return Ok(None);
         };
-        if self.core.is_some_and(|core| core.space_id() == to.space) {
-            return Ok(None);
-        }
         // A branch, a rule and an edit in the same event do not have a way to
         // wait for another space yet.
         let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
@@ -581,7 +604,6 @@ impl Execution<'_> {
             observed: &run.observations,
             called: handle,
         };
-        let space = |id| self.foreign_instance(known, id).map(|at| at.space);
         let unavailable = |_| ReasonClass::Unavailable;
         let bound = self
             .reader
@@ -611,14 +633,26 @@ impl Execution<'_> {
         // The page can also show the exports of other instances and send them.
         // Which instance an input names is data of this space, unless it is
         // the called one.
-        let stored =
-            reads.stored(space) || page.argument || !reads.session(plan).is_disjoint(&page.session);
+        let mut stored = given.stored
+            || reads.observed.stored
+            || reads.others()
+            || page.argument
+            || !reads.session(plan).is_disjoint(&page.session);
+        let mut returns_to = !reads.observed.members.is_empty();
+        for (&id, &plain) in &reads.observed.members {
+            if stored && !returns_to {
+                break;
+            }
+            let source = self.foreign_instance(known, id)?;
+            stored |= source.is_none();
+            returns_to &= plain && source.is_some_and(|at| at.space == to.space);
+        }
         let added = stored.then(|| members_label(live));
 
         // An export that goes back to its space needs no label of that space.
         // Any other label with the same readers stays.
         let mut returned = vec![];
-        if reads.returns_to(to.space, space)
+        if returns_to
             && world.references.is_empty()
             && !reads_home(plan)
             && peer.verified.write_bound().is_none()
@@ -790,15 +824,6 @@ impl Reads<'_> {
         named.len() > 1 || named.iter().any(|(_, id)| *id != self.called)
     }
 
-    /// Whether the handler read data of its own space. `space` returns the
-    /// space of an instance that is in another one.
-    fn stored(&self, space: impl Fn(Id) -> Option<SpaceId>) -> bool {
-        self.given.stored
-            || self.observed.stored
-            || self.others()
-            || self.observed.members.keys().any(|&id| space(id).is_none())
-    }
-
     /// The fields of its session that the handler read.
     fn session(&self, plan: &ExecutablePlan) -> BTreeSet<FieldUse> {
         let fields = self.observed.fields.keys();
@@ -811,16 +836,6 @@ impl Reads<'_> {
             field: *field,
         });
         fields.chain(self.given.session.iter().cloned()).collect()
-    }
-
-    /// Whether the handler read exports, all of them from `to`, and none with
-    /// a label besides that of the space.
-    fn returns_to(&self, to: SpaceId, space: impl Fn(Id) -> Option<SpaceId>) -> bool {
-        let members = &self.observed.members;
-        !members.is_empty()
-            && members
-                .iter()
-                .all(|(&id, &plain)| plain && space(id) == Some(to))
     }
 }
 
@@ -928,7 +943,7 @@ impl Live {
         let person = peer.session.principal;
         let elsewhere = |id| {
             let known = BTreeMap::new();
-            self.execution().foreign_instance(&known, id).is_some()
+            !matches!(self.execution().foreign_instance(&known, id), Ok(None))
                 || homes.external(person, Some(&peer.verified), id).is_some()
         };
         let mut sources = receivers(&installed.plan, HandlerId(event.handler)).into_iter();
@@ -939,7 +954,7 @@ impl Live {
                 Source::Event(_) => true,
                 _ => {
                     let mut reader = self.reader.borrow_mut();
-                    reader.read(|s| s.has_external_instances()).unwrap_or(false)
+                    reader.read(|s| s.has_external_instances()).unwrap_or(true)
                 }
             };
             possible
@@ -1184,8 +1199,7 @@ impl Live {
             generation: self.generation,
             principal: queued.principal,
             session_key: did(&peer.session.session_signing_key),
-            // The call also reads what the session alone may read.
-            limited: peer.verified.limits().is_some() || peer.verified.has_read_grant(),
+            limited: peer.verified.limits().is_some(),
             provenance: peer.provenance(),
             delegate: peer.creator_delegate(),
             caller: target.instance,
@@ -1216,9 +1230,11 @@ impl Live {
             event: &record.event,
         };
         let space = call.to.space;
+        let limits = peer.verified.limits();
+        let limits = limits.map(|limits| (&limits.name, limits.bytes.as_slice()));
+        let review = record.review.as_ref();
         let (mut store, resume) = self.core.pause_rows()?;
-        let sequence =
-            store.write(|w| table::insert(w, cause, &space, &bytes, record.review.as_ref()))?;
+        let sequence = store.write(|w| table::insert(w, cause, &space, &bytes, review, limits))?;
         self.core = resume(store)?;
         if let Some(edits) = &mut edits {
             edits.wait(self.engine.as_mut(), peer, target.instance, sequence);
@@ -1277,8 +1293,16 @@ impl Live {
             let reason = call::Reason::new(ReasonClass::Unavailable);
             Disposition::Refused { reason }
         });
+        let kept = match pending.limits {
+            Some((name, bytes)) => SessionLimits::read(name, bytes),
+            None => None,
+        };
+        let host = self.application.directory.upgrade();
+        let kept = kept.map(|limits| Peer::limited(&limits, host.as_deref()));
+        let kept = kept.transpose()?;
         Ok(Some(Delivery {
             sequence: pending.sequence,
+            kept,
             key,
             program,
             maker: self
@@ -1316,9 +1340,12 @@ impl Live {
 
     /// Whether the person who made a call may see the called instance.
     fn shows(&self, delivery: &Delivery, id: Id) -> HostResult<bool> {
+        let maker = delivery.maker();
+        if let Some(peer) = delivery.session(maker.as_ref()) {
+            return Ok(self.readable_instance(peer, id, None).is_some());
+        }
         if delivery.call.limited {
-            let maker = delivery.maker();
-            return Ok(maker.is_some_and(|peer| self.readable_instance(&peer, id, None).is_some()));
+            return Ok(false);
         }
         let actor = delivery.principal();
         Ok(self.core.role(actor).is_some() && self.reads_instance(id, actor)?)
@@ -1343,7 +1370,7 @@ impl Live {
                     ..Answer::unchanged(Disposition::Undisclosed)
                 }));
             }
-            let session = maker.as_deref().filter(|_| delivery.call.limited);
+            let session = delivery.session(maker.as_ref());
             return self
                 .answer((delivery.principal(), session), &target, outcome)
                 .map(Some);
@@ -1412,18 +1439,26 @@ impl Live {
         let handler = receiver.export.handler;
         let required = verb_role(provider.plan.executable(), handler).unwrap_or(Role::Reader);
         let maker = delivery.maker();
-        let session = maker.as_deref().filter(|_| call.limited);
+        let session = delivery.session(maker.as_ref());
+        // An earlier server did not store the limits.
         if call.limited && session.is_none() {
             return Ok((self, Delivered::refused(ReasonClass::Unavailable)));
+        }
+        if let Some(peer) = session {
+            if peer.verified.undecided(now())
+                && let Some(limits) = peer.verified.limits()
+            {
+                return Ok((self, Delivered::Undecided(limits.clone())));
+            }
+            // The delegation has ended (IDENT-20).
+            if !peer.active() {
+                return Ok((self, Delivered::refused(ReasonClass::ENDED)));
+            }
         }
         let role = match session {
             Some(peer) => peer.access(&self),
             None => self.core.role(actor),
         };
-        if session.is_some_and(|peer| peer.verified.live(now()).is_err()) {
-            let ended = ReasonClass::ENDED;
-            return Ok((self, Delivered::refused(ended)));
-        }
         let installed = self.installation(id, actor, row.plan)?;
         let Some(installed) = installed else {
             return Ok((self, Delivered::refused(ReasonClass::NotFound)));
@@ -2002,6 +2037,61 @@ impl Shared {
             Ok(Registration::Fenced) | Err(_) => Err(ReasonClass::Unavailable),
         }
     }
+}
+
+#[test]
+fn only_a_resolved_instance_in_another_space_is_an_outgoing_target() -> HostResult<()> {
+    use crate::{
+        directory::{
+            CreationPolicy, Directory,
+            routing::tests::{connect, create_space},
+        },
+        lifecycle::Deployment,
+    };
+    use commonfabric_core_identity::SigningKey;
+
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_lease, peer, _output) = connect(&host);
+    let root = tempfile::tempdir()?;
+    let directory = Directory::open(
+        root.path(),
+        CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        },
+    )?;
+    let (space, instance) = create_space(&directory, &peer)?;
+    let mut turn = directory.shared.available(space).unwrap();
+    turn.slot.wake(&directory.shared, space)?;
+    let live = turn.slot.live.as_ref().unwrap();
+    let execution = live.execution();
+    let local = ExternalInstance {
+        space,
+        instance: Id::from_bytes(instance),
+    };
+    let other = ExternalInstance {
+        space: [7; 32],
+        ..local
+    };
+    let known = BTreeMap::from([(local.handle(), local), (other.handle(), other)]);
+    assert_eq!(execution.outgoing_target(&known, local.instance), Ok(None));
+    assert_eq!(execution.outgoing_target(&known, local.handle()), Ok(None));
+    assert_eq!(
+        execution.outgoing_target(&known, other.handle()),
+        Ok(Some(other))
+    );
+
+    // A stored address that disagrees with its handle fails to decode.
+    let db = rusqlite::Connection::open(live.core.store().path())?;
+    db.execute(
+        "INSERT INTO external_instances VALUES(?,?,?)",
+        rusqlite::params![other.handle().as_bytes(), space, instance],
+    )?;
+    assert_eq!(
+        execution.outgoing_target(&BTreeMap::new(), other.handle()),
+        Err(ReasonClass::Unavailable)
+    );
+    Ok(())
 }
 
 #[test]

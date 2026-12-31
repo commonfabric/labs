@@ -32,6 +32,7 @@ pub(crate) struct AccessRequirements {
     /// is met. There is at least one.
     readers: Vec<Reader>,
     required_integrity: Vec<IntegrityPattern>,
+    labeled_delivery: bool,
     #[cfg(not(target_arch = "wasm32"))]
     hash: u64,
 }
@@ -73,7 +74,11 @@ impl Reader {
 }
 
 impl AccessRequirements {
-    fn new(readers: Vec<Reader>, required_integrity: &[IntegrityPattern]) -> Arc<Self> {
+    fn new(
+        readers: Vec<Reader>,
+        required_integrity: &[IntegrityPattern],
+        labeled_delivery: bool,
+    ) -> Arc<Self> {
         let mut required_integrity = required_integrity.to_vec();
         crate::sort_unique(&mut required_integrity);
         Arc::new(Self {
@@ -81,11 +86,12 @@ impl AccessRequirements {
             hash: {
                 use std::hash::{DefaultHasher, Hash, Hasher};
                 let mut state = DefaultHasher::new();
-                (&readers, &required_integrity).hash(&mut state);
+                (&readers, &required_integrity, labeled_delivery).hash(&mut state);
                 state.finish()
             },
             readers,
             required_integrity,
+            labeled_delivery,
         })
     }
 }
@@ -113,7 +119,7 @@ impl Clearance {
             now: principal.now,
             derivations: Arc::default(),
             position,
-            requirements: AccessRequirements::new(readers, required_integrity),
+            requirements: AccessRequirements::new(readers, required_integrity, false),
         }
     }
 
@@ -123,16 +129,50 @@ impl Clearance {
         let mut readers = self.requirements.readers.clone();
         readers.push(Reader::new(facts, limit));
         Self {
-            requirements: AccessRequirements::new(readers, &self.requirements.required_integrity),
+            requirements: AccessRequirements::new(
+                readers,
+                &self.requirements.required_integrity,
+                self.requirements.labeled_delivery,
+            ),
             ..self.clone()
         }
+    }
+
+    /// Selects a boundary that passes on a field with its label. The memo distinguishes
+    /// this boundary from a read by the same principal without a display.
+    pub fn for_labeled_delivery(mut self) -> Self {
+        self.requirements = AccessRequirements::new(
+            self.requirements.readers.clone(),
+            &self.requirements.required_integrity,
+            true,
+        );
+        self
+    }
+
+    pub(crate) fn for_service(&self, recipient: crate::Recipient) -> std::borrow::Cow<'_, Self> {
+        let labeled = recipient == crate::Recipient::LabeledService;
+        if self.requirements.labeled_delivery == labeled {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        std::borrow::Cow::Owned(Self {
+            requirements: AccessRequirements::new(
+                self.requirements.readers.clone(),
+                &self.requirements.required_integrity,
+                labeled,
+            ),
+            ..self.clone()
+        })
     }
 
     /// The same reader at the same time, held to another declared floor.
     pub fn requiring(&self, required_integrity: &[IntegrityPattern]) -> Self {
         let readers = self.requirements.readers.clone();
         Self {
-            requirements: AccessRequirements::new(readers, required_integrity),
+            requirements: AccessRequirements::new(
+                readers,
+                required_integrity,
+                self.requirements.labeled_delivery,
+            ),
             ..self.clone()
         }
     }
@@ -141,7 +181,7 @@ impl Clearance {
     pub fn knowing(&self, facts: Vec<Atom>) -> Self {
         let reader = Reader::new(&facts, None);
         Self {
-            requirements: AccessRequirements::new(vec![reader], &[]),
+            requirements: AccessRequirements::new(vec![reader], &[], false),
             derivations: Arc::default(),
             ..self.clone()
         }
@@ -197,7 +237,10 @@ impl Clearance {
     ) -> bool {
         self.may_read(label, |label, facts| {
             // RULING-PENDING(LABEL-92)
-            label.allows(&make_principal(self.now, facts))
+            label.allows(
+                &make_principal(self.now, facts),
+                self.requirements.labeled_delivery,
+            )
         }) && self.satisfies_integrity(label, value_digest)
     }
 
@@ -210,9 +253,12 @@ impl Clearance {
         value_digest: Option<&str>,
     ) -> bool {
         self.may_read(label, |label, facts| {
-            label
-                .exchange(records, facts)
-                .is_ok_and(|label| label.allows(&make_principal(self.now, facts)))
+            label.exchange(records, facts).is_ok_and(|label| {
+                label.allows(
+                    &make_principal(self.now, facts),
+                    self.requirements.labeled_delivery,
+                )
+            })
         }) && self.satisfies_integrity(label, value_digest)
     }
 

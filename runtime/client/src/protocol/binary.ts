@@ -20,6 +20,14 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /** A complete frame or slice of an owned frame. */
 export type Bytes = Uint8Array<ArrayBuffer>;
 
+/** Orders byte strings of one length as their bytes compare. */
+export function compareBytes(a: Bytes, b: Bytes) {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
 /** Connection-local address shared by a message and all its nested deltas. */
 export interface Session {
   /** Assigned by the welcome. Absence denotes session zero. */

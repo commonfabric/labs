@@ -26,7 +26,10 @@ fn label_object<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<kernel::
             f.write_str("a label object")
         }
         fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-            kernel::Label::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            let label =
+                kernel::Label::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+            kernel::validate_clauses(&label.confidentiality).map_err(serde::de::Error::custom)?;
+            Ok(label)
         }
     }
     decoder.deserialize_struct("Label", &["confidentiality", "integrity"], Object)
@@ -207,6 +210,11 @@ kernel_form!(AtomForm, "Atom", |generator| {
         "description": "A confidentiality atom of the kernel.",
         "oneOf": [
             variant("user", string()),
+            variant("caveat", object(
+                json!({ "kind": string(), "source": bytes32() }),
+                &["kind", "source"],
+                false,
+            )),
             variant("service", string()),
             variant("displayable_to_user", string()),
             variant("expires", unsigned()),
@@ -453,7 +461,15 @@ impl JsonSchema for PromptInfluence {
 /// An omitted declaration gives no information.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Confidentiality(pub kernel::Confidentiality);
+pub struct Confidentiality(#[serde(deserialize_with = "clauses")] pub kernel::Confidentiality);
+
+fn clauses<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<kernel::Confidentiality, D::Error> {
+    let clauses = kernel::Confidentiality::deserialize(decoder)?;
+    kernel::validate_clauses(&clauses).map_err(serde::de::Error::custom)?;
+    Ok(clauses)
+}
 
 impl Confidentiality {
     /// Returns the declared label without adding integrity claims.

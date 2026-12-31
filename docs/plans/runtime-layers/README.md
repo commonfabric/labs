@@ -47,7 +47,6 @@ has been measured or run unless a plan says so.
 
 Change 13.1 remains provisional until the owner rules on LABEL-130 and
 LABEL-131 in [specs#173](https://github.com/commonfabric/specs/pull/173).
-Changes 2.5b, 4.7, 7.2, 10.5, 13.3, 13.7 and 13.10 wait for 13.1 to land.
 
 ## The first pull requests
 
@@ -119,7 +118,6 @@ only a part of the change needs it.
 | 2.2 | Data of a space carries the clause | 2.1, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 2.5b | A replaced value does not limit the other writes |  | A | A handler that writes a private `Text` again and a shared field stays refused |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
-| 4.7 | One's own words can be edited |  |  |  |
 | 8.2 | Pages for every session | 8.1, 11.3 |  | Its first part alone first: a server with the second part needs the `cf` and the harness of the first |
 | 10.2 | One check for an act | 3.1 | B | An agent cannot invite until 8.9, as today. It can leave a space. Pages reload |
 | 13.2 | One text for each refusal |  |  | Its first text lands with 3.4, because it names `ReleasedByAction`. The check for a wished collection goes only after 1.6 |
@@ -127,11 +125,10 @@ only a part of the change needs it.
 | 11.7 | One function decides who reads source | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 | 7.1 | Home takes questions | 11.3 |  |  |
 | 5.2 | Compare the two implementations | [labs#10959](https://github.com/commonfabric/labs/pull/10959) |  |  |
-| 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
 
 One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
-8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2. `state.rs`: 4.7, then 1.3.
+8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2.
 
 ### Step 3
 
