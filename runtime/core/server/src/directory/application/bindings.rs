@@ -3405,13 +3405,15 @@ export const Links=pattern((s:PatternState<State>)=>({
         }
     }
 
+    /// Recording an edit's author preserves the direct input mark. The mark
+    /// alone cannot meet a separate integrity requirement.
     #[test]
-    fn t_label_42_control_input_does_not_authorize_an_authorship_write() {
+    fn t_label_42_typed_text_keeps_its_mark_on_an_authored_field_but_needs_required_evidence() {
         check_link_copy(
             "s.authField=e.value;",
             "<a href={s.authField}>Auth</a>",
             LinkSource::TYPED,
-            LinkOutcome::NoWriter,
+            LinkOutcome::Direct,
         );
         check_link_copy(
             "s.required=e.value;",
@@ -3425,7 +3427,6 @@ export const Links=pattern((s:PatternState<State>)=>({
     enum LinkOutcome {
         Direct,
         Withheld,
-        NoWriter,
         MissingIntegrity,
     }
 
@@ -3595,17 +3596,13 @@ type State = {{"#,
             let released = match outcome {
                 LinkOutcome::Direct => channel == "person",
                 LinkOutcome::Withheld => false,
-                LinkOutcome::NoWriter | LinkOutcome::MissingIntegrity => {
+                LinkOutcome::MissingIntegrity => {
                     use commonfabric_core_exec::runtime::RunFault;
                     let run = eval
                         .trace_handler(handler, args.clone(), 1, &mut labels, 1_000_000)
                         .unwrap();
                     let fault = run.result.unwrap_err().fault;
-                    if matches!(outcome, LinkOutcome::NoWriter) {
-                        assert_eq!(fault, RunFault::PolicyUnavailable);
-                    } else {
-                        assert!(matches!(fault, RunFault::WriteRefused(_)), "{fault:?}");
-                    }
+                    assert!(matches!(fault, RunFault::WriteRefused(_)), "{fault:?}");
                     assert_eq!(
                         eval.handler(handler, args, 1, &mut labels, 1_000_000),
                         Err(commonfabric_core_exec::Refusal::Refused)
