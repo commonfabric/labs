@@ -15,6 +15,7 @@ import type { SeedRow } from "../scripts/fabrichat-browser.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
 import {
   bindFixture,
+  checkAuthor,
   chrome,
   root,
   run,
@@ -355,16 +356,16 @@ describe("parity-browser", { ignore: unitOnly }, () => {
         const article = page.locator("article");
         await article.getByText("Which seeds should we bring?", exact)
           .waitFor();
-        await article.getByText("Alice", exact).waitFor();
+        await checkAuthor(article, "Filed by", "Alice", viewer === alice);
       };
       for (const viewer of viewers) await read(viewer);
       await bob.input("Display name").fill("Bob");
       await bob.input("Comment").fill("I can bring basil.");
       await bob.click("Post Comment");
-      const reply = async ({ page }: Viewer) => {
-        const comments = page.locator("article ol li");
+      const reply = async (viewer: Viewer) => {
+        const comments = viewer.page.locator("article ol li");
         await comments.getByText("I can bring basil.", exact).waitFor();
-        expect(await comments.locator("strong").innerText()).toBe("Bob");
+        await checkAuthor(comments, "Comment posted by", "Bob", viewer === bob);
       };
       for (const viewer of viewers) await reply(viewer);
       await alice.reload();
@@ -408,10 +409,16 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       await alice.input("Title").fill("New beta");
       await alice.click("Update title");
       await inbound(bob, "#2 New beta").waitFor();
-      await article(alice).getByText("Title edited by Alice", exact).waitFor();
+      await article(alice).getByText(
+        "Title edited by You Nickname: Alice",
+        exact,
+      )
+        .waitFor();
       await alice.input("Body").fill("Blue sky");
       await alice.click("Update body");
-      await article(alice).getByText(/^Body edited by Alice at [0-9]+$/)
+      await article(alice).getByText(
+        /^Body edited by You Nickname: Alice at [0-9]+$/,
+      )
         .waitFor();
       await article(alice).getByText("Blue sky", exact).waitFor();
       await bob.commit(() => inbound(bob, "#2 New beta").click());
@@ -432,11 +439,19 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       expect(await alice.input("Comment").inputValue()).toBe("");
       await alice.click("Retract link");
       await link.waitFor({ state: "detached" });
-      await article(bob).getByText("Link retracted by Alice", exact).waitFor();
+      const retracted = (what: string) =>
+        checkAuthor(
+          article(bob).locator("small").filter({
+            hasText: `${what} retracted by`,
+          }).first(),
+          `${what} retracted by`,
+          "Alice",
+          false,
+        );
+      await retracted("Link");
       await alice.click("Retract comment");
       await comment.waitFor({ state: "detached" });
-      await article(bob).getByText("Comment retracted by Alice", exact)
-        .waitFor();
+      await retracted("Comment");
       await alice.click("Unmention #1");
       await card(bob, /^#1 Alpha/);
       await article(bob).getByRole("heading", { name: "#1 Alpha" }).waitFor();
