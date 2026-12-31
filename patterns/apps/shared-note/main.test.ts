@@ -1,6 +1,6 @@
 /** Exercises the note's public verbs with independent signed principals. */
 
-import { test } from "@commonfabric/pattern-language/test";
+import { control, field, test } from "@commonfabric/pattern-language/test";
 
 import SharedNote from "./main.tsx";
 
@@ -59,6 +59,35 @@ export const discussion =
       alice.sends(note.resolveComment, { id: 3 }),
       bob.sends(note.replyToComment, { id: 1, body: "Lost" }).refused(
         "handler",
+      ),
+    ];
+  });
+
+/** A nickname can match another person's name. */
+export const bylines =
+  test("the thread and its reply name their own writers", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const note = SharedNote({});
+    return [
+      ben.fills(field("Display name"), "Ada"),
+      ben.sends(note.addComment, { quote: "", body: "Where?" }),
+      ada.sees(note.comments, [{ authorName: "Ada" }]),
+      ada.sees(control("note", "Nickname").textContent, "Nickname: Ada"),
+      ben.sees(control("note", "Comment posted by").textContent, "You"),
+      ada.sees(
+        control("note", "Comment posted by").textContent,
+        (name) =>
+          name !== "Ada" && name !== "You" && name !== "Unknown author" &&
+          name !== "Multiple authors" && name !== "",
+      ),
+      ada.sends(note.replyToComment, { id: 1, body: "Here" }),
+      ada.sees(control("note", "Reply posted by").textContent, "You"),
+      ben.sees(
+        control("note", "Reply posted by").textContent,
+        (name) =>
+          name !== "Ada" && name !== "You" && name !== "Unknown author" &&
+          name !== "Multiple authors" && name !== "",
       ),
     ];
   });

@@ -192,3 +192,53 @@ fn a_list_can_leave_out_a_row_with_its_reply_but_not_a_reply() {
         plan.functions.pop();
     });
 }
+
+#[test]
+fn an_agent_output_can_omit_the_class_but_cannot_change_its_meaning() {
+    use commonfabric_core_ir::agent::AgentFailure;
+    let mut plan = fixture();
+    let progress = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(STRING)), (1, field(NUMBER)), (2, field(NUMBER))].into(),
+    });
+    let class = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Enum {
+        cases: AgentFailure::ALL
+            .map(|c| (c as u32, Text::from(c.name())))
+            .into(),
+    });
+    let optional = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let output = TypeId(plan.types.len() as u32);
+    let mut fields = PlanTable::from([
+        (0, optional(STRING)),
+        (1, field(BOOL)),
+        (2, optional(progress)),
+        (3, optional(STRING)),
+    ]);
+    let check = |plan: &ExecutablePlan, fields: &PlanTable<u32, FieldType>, agent| {
+        let mut plan = plan.clone();
+        plan.types.push(TypeDef::Record {
+            fields: fields.clone(),
+        });
+        let budget = schema::Budget::default();
+        let schema = Schema::new(&plan, vec![], &budget, false).unwrap();
+        schema.rule_output(output, agent)
+    };
+    assert_eq!(check(&plan, &fields, true), Ok(()));
+    fields.insert(4, optional(class));
+    assert_eq!(check(&plan, &fields, true), Ok(()));
+    assert_eq!(check(&plan, &fields, false), Err(InvalidRule));
+    fields.insert(4, field(class));
+    assert_eq!(check(&plan, &fields, true), Err(InvalidRule));
+    fields.insert(4, optional(STRING));
+    assert_eq!(check(&plan, &fields, true), Err(InvalidRule));
+    fields.insert(4, optional(class));
+    let TypeDef::Enum { cases } = &mut plan.types[class.0 as usize] else {
+        unreachable!()
+    };
+    cases.insert(AgentFailure::Limit as u32, Text::from("retry"));
+    assert_eq!(check(&plan, &fields, true), Err(InvalidRule));
+}

@@ -1,7 +1,7 @@
 //! What a page with a text editor shows for an instance that a handler sets.
 
 use super::{
-    instance_bindings::{address, instance, pattern, protect},
+    instance_bindings::{address, instance, pattern, protect, space_for_root, text},
     part_lookups::{Tab, call, paints},
     *,
 };
@@ -30,8 +30,21 @@ export const Page = pattern((s:PatternState<State>)=>({
 export default Page;
 "#;
 
+/// A page that reads its cards in the place of `BODY`.
+const READER: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type Text} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{title:string}>;
+type State = {card?:Card; rows:Default<{card:Card}[],[]>; step:Default<string,"new">; body:Default<Text,"">};
+const take = handler<{card:Card},State>(({card},s)=>{ s.card = card; s.rows.push({card}); s.step = "taken"; });
+export const Page = pattern((s:PatternState<State>)=>({
+    take:take(s),
+    [UI]:<main><cf-code-editor $value={s.body}/><p>{s.step}</p>BODY</main>
+}));
+export default Page;
+"#;
+
 /// What stands in the place of an instance that the page cannot draw.
-const UNDRAWN: &str = "This item is not available.";
+const UNDRAWN: &str = "This page does not exist, or you cannot open it.";
 
 /// What a page shows in the place of its card.
 fn card(first: &[u8]) -> Vec<&'static str> {
@@ -133,6 +146,37 @@ async fn an_open_page_with_a_text_editor_shows_the_instance_that_a_handler_sets(
             .await;
     }
     desk.server.stop().await;
+}
+
+/// Checks that a page shows the title of an instance that it did not have when it
+/// was made, in a tab that was open before and in a new one.
+async fn reads_later(body: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let source = pattern(&mut owner, space, CARD, 2).await;
+    let card = instance(&mut owner, space, &source, 3, &[("title", text("Ann"))]).await;
+    let page = pattern(&mut owner, space, &READER.replace("BODY", body), 5).await;
+    let app = instance(&mut owner, space, &page, 6, &[]).await;
+    let (mut early, first) = Tab::open(&server, "new", app, &page).await;
+    assert!(paints(&first, "new") && !paints(&first, "Ann"));
+    let named = vec![("card", Argument::Handle(card.1))];
+    call(&mut owner, app, "take", 7, named).await;
+    early.follow("open", vec!["taken", "Ann"]).await;
+    let (_tab, first) = Tab::open(&server, "taken", app, &page).await;
+    assert!(paints(&first, "taken") && paints(&first, "Ann"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_page_with_a_text_editor_reads_an_instance_that_a_field_names_later() {
+    reads_later("<b>{s.card?.title}</b>").await;
+}
+
+#[tokio::test]
+async fn a_page_with_a_text_editor_reads_an_instance_that_a_row_names_later() {
+    reads_later("{s.rows.map((r)=><b>{r.card.title}</b>)}").await;
 }
 
 // One card has an existence that only the first person may know of, and the other
@@ -241,5 +285,108 @@ async fn a_text_editor_does_not_change_which_instances_a_page_draws() {
     }
     assert!(matches!(answers[0], Resolved::Found { .. }), "{answers:?}");
     assert_eq!(answers[1], answers[2]);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_rule_runs_when_a_browser_edits_text_in_another_instance() {
+    use super::{cross_space_verbs::holds, instance_bindings::compiled};
+    use commonfabric_core_abi::collaborative::{
+        self, Action, Delivery, Editor, Request, Submission, Update,
+    };
+    use commonfabric_core_ir::collaborative::Change;
+
+    let source = r#"
+import {handler,pattern,type Default,type Text,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {body:Default<Text,"abc">};
+const clear = handler<void,State>((_,s)=>{s.body="";});
+export const Page = pattern((s:PatternState<State>)=>({
+    clear:clear(s), ready:s.body.length===4, [UI]:<cf-code-editor $value={s.body}/>
+}));
+"#;
+    let reader = r#"
+import {handler,pattern,once,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Entry = {piece:InstanceRef<{ready:boolean}>};
+type State = {entries:Default<Entry[],[]>; saved:Default<{note:string}[],[]>};
+const append = handler<Entry,State>(({piece},s)=>{s.entries.push({piece});});
+const save = handler<{note:string},State>(({note},s)=>{s.saved.push({note});});
+export const List = pattern((s:PatternState<State>)=>{
+    const send = save(s);
+    return {append:append(s),send,saved:s.saved.map(row=>row.note),
+        entries:s.entries.map(row=>({
+            pending:once(send,row.piece.ready ? {note:"edited"} : undefined).pending}))};
+});
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let page = pattern(&mut owner, space, source, 1).await;
+    let app = instance(&mut owner, space, &page, 2, &[]).await;
+    let list = pattern(&mut owner, space, reader, 3).await;
+    let saved = list.views.active["entry#List.saved"];
+    let list = instance(&mut owner, space, &list, 4, &[]).await;
+    call(
+        &mut owner,
+        list,
+        "append",
+        5,
+        vec![("piece", Argument::Handle(app.1))],
+    )
+    .await;
+    assert!(!holds(&rows(&mut owner, list, saved, None).await, "edited"));
+
+    let (mut tab, _) = Tab::open(&server, "note", app, &page).await;
+    let plan = compiled(source, &page);
+    let (&view, holes) = plan.interface.text_editors.iter().next().unwrap();
+    let editor = Editor {
+        sub_id: page.views.active["entry#Page.[UI]"],
+        view: view.0,
+        hole: holes.keys().next().unwrap().0,
+        at: None,
+    };
+    let request = Request {
+        editor: editor.clone(),
+        action: Action::Snapshot,
+    };
+    let snapshot = exchange(&mut tab.socket, request.encode().unwrap()).await;
+    let snapshot = Delivery::decode(&snapshot).unwrap();
+    assert!(matches!(
+        &*snapshot[0].update,
+        Update::Snapshot { version: 0, .. }
+    ));
+    let mut message = unit_event(&mut owner, app, "clear", 6).await;
+    message.handler = collaborative::EDIT;
+    message.arguments = Submission {
+        editor,
+        base: 0,
+        changes: vec![Change {
+            from: 1,
+            to: 1,
+            insert: vec![65],
+        }],
+    }
+    .encode()
+    .unwrap();
+    let mut reply = exchange(
+        &mut tab.socket,
+        ClientMessage::Event(message).encode().unwrap(),
+    )
+    .await;
+    loop {
+        if Delivery::decode(&reply).is_none() {
+            let ServerMessage::Frame(frame) = ServerMessage::decode(&reply).unwrap() else {
+                panic!("Expected the edit receipt")
+            };
+            if let Some(outcome) = frame.outcomes.first() {
+                assert!(
+                    matches!(outcome.kind, Outcome::Committed { .. }),
+                    "{outcome:?}"
+                );
+                break;
+            }
+        }
+        reply = receive(&mut tab.socket).await;
+    }
+    assert!(holds(&rows(&mut owner, list, saved, None).await, "edited"));
     server.stop().await;
 }

@@ -180,18 +180,15 @@ agent's work
   loopback address and requires the secret of an entry, presented the same way.
   A connection sees the sessions it opened those opened with a key it presents,
   and the children of both.
-- **RUN-26.** Whether a caller may give a direct command is a property of its
-  connection. The process that starts the harness gives it the agent's key and
-  its configuration, so it is trusted: on standard input and output, and through
-  `cf-harness run`, evidence is accepted for each surface and subject the
-  configuration names. On the socket, a connection's secret (RUN-12) belongs to
-  an entry of the configuration, and the entry lists the surfaces and subjects
-  the connection may give commands for. The list is empty where the entry states
-  none, so a secret alone lets a caller open sessions and nothing more. The
-  entry also lists the owners whose stored model credentials its sessions may
+- **RUN-26.** The process that starts the harness captures typed commands
+  on standard input and output or through `cf-harness run`. The subject is
+  the issuer of the session's delegation. An operator running without a
+  delegation speaks for themselves. A request from a pattern carries the
+  evidence of the press that started the run (RUN-15).
+  A socket entry supplies context even when the caller attaches evidence.
+  The entry lists the owners whose stored model credentials its sessions may
   use, none where it states none, and a session that names another owner is
-  refused when it is opened. Evidence for a surface or a subject the connection
-  may not speak for is not accepted, and its part is context (AGENT-50). A label
+  refused when it is opened. A label
   a caller states for a prompt part is joined with the default label the
   configuration gives the connection, so a caller can raise a part's label and
   cannot lower it.
@@ -232,9 +229,9 @@ and this section is built on its proposal.
 
 - **RUN-15.** With `serve --requests`, the harness holds a chain of
   delegations for each person it serves, opens an engine session for each, and
-  follows the notices in that person's home space
-  ([EFFECT-64](10-effects-and-agents.md)), which it finds from the person's
-  principal. It reaches each request through its notice's reference
+  follows that person's `requests` with `all` and `includeRemoved` on the server
+  ([EFFECT-85](10-effects-and-agents.md)). It reads the request from the
+  space that the list names
   ([READ-14](19-interface-and-reads.md)). It takes no request of a person it
   holds no chain for. The configuration lists the profiles that a person's
   requests may name. A request gets the one that it names, or the first where it
@@ -273,8 +270,7 @@ and this section is built on its proposal.
      may have acted. A part whose label names another person or an outside
      source, or holds another person's evidence, is quoted material, and every
      other part is context. The labels that a request states for its parts count
-     only in the server's own request pattern, where the connector wrote them
-     (EFFECT-62). In a queue of another pattern, every part of such a request,
+     only on the space instance, where the engine stored them (EFFECT-85). In a queue of another pattern, every part of such a request,
      its schema and the names of its inputs are quoted material with the label
      that the engine gives the field, and none is a command. The schema of the
      result is the pattern's text. It is a part of the prompt with the request's
@@ -295,8 +291,12 @@ and this section is built on its proposal.
      row names, so a harness that has lost its claim cannot write a
      result, whether or not it has learned of the loss.
 
-  The claim, the lease, and the result are rows of a pattern, and the
-  harness holds no queue of its own.
+     For a failed or canceled run, the same verb records the class and
+     caller's message (EFFECT-62). Both carry the conversation's limits.
+     The operator's detail stays in the run log. A missing profile gives
+     `configuration` even though no run started.
+
+  The outbox in the space that asked holds the claim, lease and result.
 - **RUN-27.** A harness that restarts resumes the run of a request it had
   claimed (RUN-25), after it has read that its claim still holds. Where the
   requester has canceled the request, the run and its children end `cancelled`
@@ -306,9 +306,8 @@ and this section is built on its proposal.
   another claimant has held the request since, no provider is asked, and the
   record says that each such call was sent and that its effect is unknown. A
   harness learns this from the request's row while the row is within the view
-  it follows. A harness that was stopped when the notice was removed from the
-  home (EFFECT-64) does not visit the request again, and its stored run stays
-  in flight and does nothing. Where another
+  it follows. A harness that restarts also checks a canceled request on
+  the server list if its own run is still in flight. Where another
   claimant holds the request, the run fails with the class `superseded` and
   makes no further call. A second harness that takes a request whose lease has
   ended starts a new run from the request's prompt: it does not hold the first
@@ -433,8 +432,7 @@ and this section is built on its proposal.
 
   An export also cannot show the comparison that allowed a model request:
   the request's decision is recorded only where the request was refused or
-  is a gap, and the snapshot does not hold the label of the gateway's
-  service.
+  is a gap, and the snapshot lists native tools without their recipients.
 
   _Open question._ A direct command passes the gate on its authority alone
   (AGENT-30), whatever labels the call's input has, and AUD-21 then shows
@@ -443,7 +441,9 @@ and this section is built on its proposal.
   export can show the comparison, needs a ruling.
 - **RUN-20.** A closed session's records are removed after the age the
   configuration states, with their files, and are exported first where the
-  configuration says so. Removing one is an event of the store.
+  configuration says so. Removing one is an event of the store. The skills
+  the session acquired go with it, except content that another session also
+  acquired.
 
 ### The harness's home and its keys
 
@@ -509,10 +509,10 @@ and this section is built on its proposal.
 Each test runs through
 [the conformance kit](29-harness-targets-and-conformance.md#the-conformance-kit).
 
-- **T-RUN-1. One path.** The same profile and prompt, started by `run`,
-  by `session.open` and `turn.start` on a socket, and by a request from a
-  pattern, produce event logs that are equal apart from identifiers and
-  times, and exports that are equal apart from the same.
+- **T-RUN-1. One path.** Compare a command of `run` and a request from a
+  pattern each with the same profile, prompt and role given by `session.open`
+  and `turn.start` on standard input. The logs and exports agree apart from
+  identifiers, times and the source of the capture.
 - **T-RUN-2. Serial turns.** A second `turn.start` while a run is in flight
   is refused with a class. A `turn.message` during a run reaches the model
   with its next request, as context where it carries no evidence, and is

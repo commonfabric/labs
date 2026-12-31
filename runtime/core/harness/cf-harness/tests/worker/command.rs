@@ -5,12 +5,12 @@ use super::{
     press::{Press, SignedPage},
     socket::{receive, signed_session, subscribe},
     stock::{
-        Deployment, address, call, connect, installed, make_home, request_queue::*, serve_work,
+        Deployment, call, connect, fields, installed, instantiate, make_home, request_queue::*,
+        request_view, scoped_for, serve_work, waiting, work_for,
     },
-    stock::{fields, instantiate, work_for},
     support::{LIMIT, World, calls, held, says},
 };
-use commonfabric_core_client::{Address, Client, Entity, Read, at, parse_lenient};
+use commonfabric_core_client::{Address, Client, Entity, Read, TypedEdit, at, parse_lenient};
 use commonfabric_core_identity::{Delegation, Kind, Scope};
 use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::{Atom, CommandCapture, IntegrityAtom, Label};
@@ -25,6 +25,7 @@ use commonfabric_core_store::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value as Json, json};
+use std::collections::BTreeSet;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -82,6 +83,8 @@ struct Case {
     author: Option<u8>,
     shown: &'static [&'static str],
     typed: Option<&'static str>,
+    /// Send mail through the kit endpoint instead of changing a row.
+    mail: bool,
     /// Whether the same stored text starts a second run.
     again: bool,
     /// Whether the person presses the control a second time.
@@ -105,6 +108,7 @@ impl Case {
             author: None,
             shown: &[],
             typed: None,
+            mail: false,
             again: false,
             twice: false,
             other: false,
@@ -122,6 +126,7 @@ struct Ran {
     text: String,
     command: Option<CommandCapture>,
     baked: String,
+    sent: usize,
     /// The bodies of the requests to the model.
     asked: Vec<String>,
 }
@@ -160,6 +165,49 @@ async fn a_press_in_a_private_space_lets_the_run_change_a_row() {
     assert_eq!(command.subject, key(1).did().as_str());
     assert!(ran.asked[0].contains(GIVEN), "{ran:?}");
     assert_eq!(ran.baked, "rye", "{ran:?}");
+}
+
+/// The engine supplies a default that happens to match the button. The handler
+/// writes only the urgency of the order.
+#[tokio::test]
+async fn an_omitted_field_carries_no_command() {
+    for (push, written) in [
+        ("s.orders.push({ urgent: true });", false),
+        ("s.orders.push({ text: undefined, urgent: true });", false),
+        (
+            r#"s.orders.push({ text: s.order === "" ? undefined : s.order, urgent: true });"#,
+            false,
+        ),
+        (
+            r#"const item = { text: s.order === "" ? undefined : s.order, urgent: true }; s.orders.push(item);"#,
+            false,
+        ),
+        (
+            r#"s.orders.push({ text: s.order === "" ? "Order bread" : undefined, urgent: true });"#,
+            true,
+        ),
+    ] {
+        let ran = run(Case::new(&[
+            (
+                "{ text: string; urgent: boolean }",
+                r#"{ text: Default<string, "Order bread">; urgent: boolean }"#,
+            ),
+            (r#"s.order = "Order bread";"#, push),
+            (
+                "const command = s.order;",
+                r#"const last = s.orders.at(0);
+        const command = last === undefined ? "" : last.text;"#,
+            ),
+        ]))
+        .await;
+        assert_eq!(ran.text, "Order bread", "{push}");
+        assert_eq!(ran.command.is_some(), written, "{push}");
+        if written {
+            assert_eq!(ran.baked, "rye", "{ran:?}");
+        } else {
+            ran.assert_no_command();
+        }
+    }
 }
 
 /// Another person wrote the text that the control shows. The press makes it the
@@ -278,6 +326,54 @@ async fn a_field_that_does_not_declare_it_holds_no_command() {
     ran.assert_no_command();
 }
 
+#[tokio::test]
+async fn ask_sends_mail_once_and_the_same_words_from_a_rule_are_context() {
+    let mut case = Case::new(&[]);
+    case.source = case
+        .source
+        .replace("Order bread", "Mail Bob")
+        .replace("Order", "Ask");
+    case.again = true;
+    case.mail = true;
+    let ran = run(case).await;
+    assert_eq!(ran.text, "Mail Bob");
+    assert_eq!(ran.sent, 1, "{ran:?}");
+    assert!(ran.asked[1].contains("placed"), "{ran:?}");
+    assert!(
+        ran.asked[4].contains(r#"\"class\":\"evidence\""#),
+        "{ran:?}"
+    );
+    assert!(ran.asked[4].contains("this turn holds no direct command"));
+}
+
+#[tokio::test]
+async fn a_typed_command_cannot_send_a_private_note() {
+    let ran = run(Case {
+        typed: Some("Mail Bob my note"),
+        mail: true,
+        private: true,
+        ..Case::new(&[
+            (
+                r#"handler<void, State>((_, s) => { s.order = "Order bread"; })"#,
+                "handler<{ detail: { value: string } }, State>(({ detail }, s) => { s.order = detail.value; })",
+            ),
+            (
+                r#"<button data-ui-action="Order" onClick={place(s)}>Order bread</button>"#,
+                r#"<cf-input data-ui-action="Order" oncf-submit={place(s)} />"#,
+            ),
+        ])
+    }).await;
+    assert_eq!(ran.text, "Mail Bob my note");
+    assert_eq!(ran.command.unwrap().subject, key(1).did().as_str());
+    assert_eq!(ran.sent, 0);
+    assert!(
+        ran.asked[1].contains(r#"\"class\":\"label\""#),
+        "{}",
+        ran.asked[1]
+    );
+    assert!(ran.asked[1].contains("may not be sent there"));
+}
+
 /// A run that a later event starts reads the text as background.
 #[tokio::test]
 async fn a_press_commands_only_the_runs_that_it_starts() {
@@ -329,23 +425,47 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
         ),
         ("return {", "return {\n    answers,"),
     ]);
+    // The delegation must last until the last request arrives.
+    let wait = 4 * LIMIT;
+    let lifetime = LIMIT + wait;
     let bench = Bench::start(&source, false).await;
     let outcome = bench.press(1, &[], None).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     let bench = bench.restart().await;
-    let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, &[]).await;
-    // Each request takes several durable writes in the queue and in the Home.
-    let commands = timeout(4 * LIMIT, async {
-        loop {
-            let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
-            let commands: Vec<_> = prompts(&queued).iter().map(|p| command(&p[1].1)).collect();
-            if commands.len() == ROWS {
-                return commands;
+    let worker = scoped_for(
+        bench.dir.path(),
+        bench.serving.addr,
+        2,
+        1,
+        Some(&[]),
+        Scope::ALL,
+        lifetime,
+    )
+    .await;
+    let queued = timeout(wait, async {
+        // Requests can arrive in any order, including in the first frame.
+        let mut seen = BTreeSet::new();
+        let mut stream = worker
+            .follow_handle(&bench.requests, Read::default())
+            .await
+            .unwrap();
+        while seen.len() < ROWS {
+            let delivery = stream.next().await.unwrap();
+            for edit in delivery.changes.into_values().flatten() {
+                if let TypedEdit::Update(row) = edit {
+                    seen.insert(row.id);
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        drop(stream);
+        worker
+            .read_named(&bench.requests, Read::default())
+            .await
+            .unwrap()
     });
-    let commands = commands.await.expect("every request is queued");
+    let queued = queued.await.expect("every request is queued");
+    let commands: Vec<_> = prompts(&queued).iter().map(|p| command(&p[1].1)).collect();
+    assert_eq!(commands.len(), ROWS);
     assert!(commands.iter().all(|command| *command == commands[0]));
     let command = commands[0].as_ref().expect("the press gives a command");
     assert_eq!(command.subject, key(1).did().as_str());
@@ -485,7 +605,7 @@ async fn an_agent_cannot_press_a_control_for_its_person() {
     let reply = agent.socket.next().await.unwrap().unwrap().into_data();
     let failure = Failure::decode(&reply).unwrap();
     assert_eq!(failure.reason, Reason::StaleRender);
-    let requests = bench.owner.read(&bench.requests, Read::default());
+    let requests = bench.owner.read_named(&bench.requests, Read::default());
     assert!(prompts(&requests.await.unwrap()).is_empty());
 
     // The same press from the page of the person starts the run.
@@ -552,6 +672,10 @@ async fn a_text_from_another_space_is_no_command_after_a_later_event() {
 #[ignore = "a commit runs no rule of another instance that reads the changed one"]
 async fn a_press_alone_gives_the_run_of_another_instance_a_command() {
     take_a_wish_from(10, true).await;
+}
+
+#[tokio::test]
+async fn a_press_alone_gives_the_run_in_another_space_a_command() {
     take_a_wish_from(11, true).await;
 }
 
@@ -563,18 +687,17 @@ async fn take_a_wish_from(n: u8, connected: bool) {
     let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
     let (wishes, wishes_lineage) = install_pattern(root, n, "Wishes", WISHES);
-    let (shop, shop_lineage) = install_pattern(root, 10, "Shop", SHOP);
+    let (_, shop_lineage) = install_pattern(root, 10, "Shop", SHOP);
     everyone_reads(root, 10);
     if n != 10 {
         everyone_reads(root, n);
     }
-    let queue = install_queue(root);
     home(root);
-    let serving = serve_work(root, &shop, queue, &[], CreationPolicy::default()).await;
+    let serving = serve_work(root, CreationPolicy::default()).await;
     let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
     make_home(&mut owner).await;
 
-    let base = address(serving.addr, queue, "requests");
+    let base = request_view(serving.addr, "requests");
     let space = Address::new(
         base.authority().clone(),
         Some(key(n).did().to_string()),
@@ -682,12 +805,10 @@ fn everyone_reads(root: &std::path::Path, n: u8) {
     store.park().unwrap();
 }
 
-/// A server with one installed bakery, its request queue, and the Homes of
-/// the two people who can write.
+/// A bakery that two people can write to, and its owner's Home.
 struct Bench {
     dir: tempfile::TempDir,
     plan: commonfabric_core_ir::plan::ExecutablePlan,
-    queue: [u8; 32],
     serving: Deployment,
     owner: Client,
     requests: Address,
@@ -701,20 +822,19 @@ impl Bench {
         let root = dir.path();
         std::fs::create_dir(root.join("public")).unwrap();
         let (plan, lineage) = install_work(root, source);
+        installed::writer(root, 10, 4);
         if !private {
             everyone_reads(root, 10);
         }
-        let queue = install_queue(root);
         home(root);
-        let serving = serve_work(root, &plan, queue, &[], CreationPolicy::default()).await;
+        let serving = serve_work(root, CreationPolicy::default()).await;
         let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
-        let requests = address(serving.addr, queue, "requests");
+        let requests = request_view(serving.addr, "requests");
         make_home(&mut owner).await;
         instantiate(&mut owner, &requests, &lineage, json!({}), 29).await;
         Self {
             dir,
             plan,
-            queue,
             serving,
             owner,
             requests,
@@ -728,9 +848,9 @@ impl Bench {
         self.serving.task.await.unwrap().unwrap();
         let root = self.dir.path();
         let policy = CreationPolicy::default();
-        let serving = serve_work(root, &self.plan, self.queue, &[], policy).await;
+        let serving = serve_work(root, policy).await;
         let owner = connect(root, serving.addr, 1, 1, &[]).await;
-        let requests = address(serving.addr, self.queue, "requests");
+        let requests = request_view(serving.addr, "requests");
         Self {
             serving,
             owner,
@@ -819,13 +939,25 @@ async fn run(case: Case) -> Ran {
             .collect(),
         ..Label::default()
     };
-    let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, readers).await;
-    let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
+    let worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, readers).await;
+    waiting(&worker, &bench.requests).await;
+    let queued = worker
+        .read_named(&bench.requests, Read::default())
+        .await
+        .unwrap();
     let (text, label) = prompts(&queued)[0][1].clone();
     let command = command(&label);
 
+    let action = if case.mail {
+        calls(
+            "send_mail",
+            json!({"to": "bob@example.test", "text": "My note"}),
+        )
+    } else {
+        calls("bake", json!({"text": "rye"}))
+    };
     let steps = [
-        calls("bake", json!({"text": "rye"})),
+        action,
         calls("submit_result", json!({"result": {"answer": "done"}})),
         says("finished"),
     ];
@@ -841,11 +973,29 @@ async fn run(case: Case) -> Ran {
             .iter_mut()
             .for_each(|step| *step = held(step.take()));
     }
-    let mut world = World::new(steps, json!({"ceiling": ceiling}));
+    let mut world = if case.mail {
+        let mut script = serde_json::to_value(super::support::bakery()).unwrap();
+        script["tools"][1]["name"] = json!("send_mail");
+        script["calls"][1]["tool"] = json!("send_mail");
+        let mut world = World::with_endpoint(steps, serde_json::from_value(script).unwrap(), 0);
+        world.profile.ceiling = harness_records::Label(ceiling);
+        let endpoint = &mut world.profile.providers[0];
+        endpoint.tools = vec![harness_records::ToolName::new("send_mail").unwrap()];
+        let harness_records::ProviderSource::ToolEndpoint(service) = &mut endpoint.source else {
+            unreachable!()
+        };
+        service.recipient = harness_records::Recipient::Everyone;
+        world
+    } else {
+        World::new(steps, json!({"ceiling": ceiling}))
+    };
+    let endpoint = std::mem::take(&mut world.profile.providers);
     let instance = bench.open(1).await.socket.instance;
     let app = at(&bench.requests, Entity::Row(instance), vec![]).unwrap();
     let base = bench.owner.home_address().unwrap();
     work_for(&mut world, 1, &base, &app, &["bake"], &["main"]);
+    world.profile.providers.extend(endpoint);
+    world.write_profiles();
     let mut command_line = world.command("serve");
     command_line.arg("--requests");
     let serving = world.serve_command(command_line);
@@ -881,6 +1031,10 @@ async fn run(case: Case) -> Ran {
         text,
         command,
         baked: shown_text(&baked),
+        sent: world
+            .endpoint
+            .as_ref()
+            .map_or(0, |endpoint| endpoint.effects("send_mail")),
         asked: world
             .gateway
             .recorded()
@@ -897,7 +1051,7 @@ async fn run(case: Case) -> Ran {
 fn prompts(queued: &Json) -> Vec<Vec<(String, Label)>> {
     let edits = queued["edits"].as_array().unwrap();
     let rows = edits.iter().filter_map(|edit| edit["fields"].as_object());
-    let prompts = rows.map(|row| &row.values().next().unwrap()["9"]);
+    let prompts = rows.map(|row| &row["promptParts"]);
     let parse = |parts: &Json| serde_json::from_str(parts.as_str().unwrap()).unwrap();
     prompts.map(parse).collect()
 }

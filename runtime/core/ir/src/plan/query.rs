@@ -88,7 +88,7 @@ impl QueryDef {
         self.walk_dependencies(plan, |_, _| {})
     }
 
-    fn walk_dependencies(
+    pub(super) fn walk_dependencies(
         &self,
         plan: &ExecutablePlan,
         mut visit: impl FnMut(&QueryDef, &mut dyn FnMut(&QueryId)),
@@ -376,7 +376,8 @@ impl QueryArgument {
         })
     }
 
-    fn computation(&self) -> Option<FunctionId> {
+    /// The function that computes this argument.
+    pub fn computation(&self) -> Option<FunctionId> {
         match self {
             Self::Compute { function }
             | Self::ComputeWithParameter { function, .. }

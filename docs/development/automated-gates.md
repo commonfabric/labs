@@ -64,8 +64,11 @@ the save is refused, it keeps the earlier version, and only its log and
 `/health` say so. A test in `runtime/core/server/tests/system_update.rs`
 compiles the versions of the base commit with that commit's compiler, installs
 each in an empty deployment, and then updates it with the code that the start of
-the changed server runs. The task fails where an update is refused. It prints
-the pattern, the reason, and the fields and numbers that differ. It runs where a
+the changed server runs. It also makes an instance of the earlier version in a
+person's own space, calls each verb that takes plain values, and lets the space
+follow the update, which rewrites rows. The task fails where an update is
+refused. It prints the pattern, the reason, and the fields and numbers that
+differ. It runs where a
 change reaches the compiler, one of these patterns or the code that saves them,
 and like the comparison it finds nothing to do on `main`.
 
@@ -78,7 +81,10 @@ install it. If the server cannot even read the earlier plan, the update is
 Two cases are not covered. A deployment can run a version from before the base
 commit, for example where its last releases failed. It then skips the versions
 between, and an update that the check accepts can be refused there. And a Home
-can hold data that does not fit an update that the save accepts.
+can hold data that the calls of the check do not make, and that does not fit the
+update. For each pattern that the update changed, the output says how many
+relations had rows. The check fails if any changed pattern had no rows in any
+of its relations.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:
@@ -178,6 +184,11 @@ Each of these gates fails CI on its own, and none of them run as part of
   lines live under `tasks/test-identity-aliases/`, in files named after the last
   path segment of the test file they cover, so that renames in test files of
   different names do not meet in one file
+- `deno task work-limits` — a main action in Topics, FabriChat, Lunch Poll or
+  Home that needs more database work, messages or bytes than its limit in
+  `runtime/client/bench/work-limits.json`. A change that needs the extra work
+  raises the limit with `--update`. [Benchmarks](BENCHMARKS.md) says what the
+  check counts and what it does not see
 - `deno task check-iframe-bundles` — a committed `guest.js` that differs from
   the bundle its sibling `guest.ts` or `guest.tsx` builds. The gate checks
   compiled guests under any pattern name in `patterns/`, excluding baselines.

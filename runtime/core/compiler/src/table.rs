@@ -161,6 +161,7 @@ pub fn language() -> Table {
         ("PathValue", "type", &[2][..]),
         ("Pattern", "type", &[2][..]),
         ("PatternContext", "interface", &[0][..]),
+        ("PatternOptions", "interface", &[0][..]),
         ("PatternRef", "interface", &[2][..]),
         ("PatternState", "type", &[1][..]),
         ("PerRowRef", "type", &[2][..]),
@@ -168,6 +169,7 @@ pub fn language() -> Table {
         ("PerSpace", "type", &[1][..]),
         ("PerUser", "type", &[1][..]),
         ("PolicyOf", "type", &[1][..]),
+        ("Access", "type", &[0][..]),
         ("Principal", "type", &[0][..]),
         ("Projection", "type", &[1][..]),
         ("ProjectionOf", "type", &[2][..]),
@@ -178,6 +180,9 @@ pub fn language() -> Table {
         ("RepresentsCurrentUser", "type", &[1][..]),
         ("RequiresIntegrity", "type", &[2][..]),
         ("RequiresMemberIntegrity", "type", &[4][..]),
+        ("Mail", "interface", &[0][..]),
+        ("MailAddress", "interface", &[0][..]),
+        ("MailAttachment", "interface", &[0][..]),
         ("SearchSpan", "interface", &[0][..]),
         ("Statement", "interface", &[0][..]),
         ("THIS_POLICY", "const", &[0][..]),
@@ -220,6 +225,7 @@ pub fn language() -> Table {
         ("htmlToMarkdown", "function", &[0][..]),
         ("principalOf", "function", &[0][..]),
         ("onInsert", "function", &[0][..]),
+        ("space", "function", &[0][..]),
         ("members", "function", &[0][..]),
         ("myRole", "function", &[0][..]),
         ("hasIntegrity", "function", &[1][..]),
@@ -232,6 +238,7 @@ pub fn language() -> Table {
         ("isSyncing", "function", &[0][..]),
         ("isUnavailable", "function", &[0][..]),
         ("nearest", "function", &[2][..]),
+        ("parseMail", "function", &[0][..]),
         ("pattern", "function", &[3, 2][..]),
         ("searchText", "function", &[1][..]),
         ("sha256", "function", &[0][..]),
@@ -521,6 +528,13 @@ pub fn language() -> Table {
                     "?readonly { role: string; subject: Principal }[]",
                 ),
             ]),
+        },
+    );
+    components.insert(
+        "cf-access",
+        Component {
+            element: "CFAccess",
+            attributes: Names::from([("value", "Access")]),
         },
     );
     components.insert(
@@ -1080,23 +1094,7 @@ pub fn language() -> Table {
                 ("maxConfidentiality", "PublicCeiling"),
             ],
         ),
-        (
-            "cf-cfc-authorship",
-            "CFCFCAuthorship",
-            vec![
-                ("$value", "CfcBinding"),
-                ("author", "?CfcBinding"),
-                ("$author", "?CfcBinding"),
-                ("authorName", "?string"),
-                ("avatar", "?string"),
-                ("badgePlacement", r#"?"start" | "end""#),
-                ("data-badge-placement", r#"?"start" | "end""#),
-                ("data-authorship-surface", "?string"),
-                ("verifyTextIntegrity", "?boolean"),
-                ("allowLiteralText", "?boolean"),
-                ("requiredTextIntegrity", "?AuthorshipClaim"),
-            ],
-        ),
+        ("cf-author", "CFAuthor", vec![("$value", "CfcBinding")]),
         (
             "cf-custody-answer",
             "CFCustodyAnswer",
@@ -1110,11 +1108,6 @@ pub fn language() -> Table {
             "cf-empty-state",
             "CFEmptyState",
             vec![("message", "?string | CellLike<string>")],
-        ),
-        (
-            "cf-link-preview",
-            "CFLinkPreview",
-            vec![("url", "?CellLike<string> | string")],
         ),
         (
             "cf-message-input",

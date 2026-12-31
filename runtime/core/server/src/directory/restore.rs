@@ -51,6 +51,11 @@ struct ListedAttempt {
 }
 
 impl Restore {
+    /// Whether the entries must hold an attempt to send a request.
+    pub fn attempted(&self) -> bool {
+        self.rows.get(ATTEMPT).is_some_and(|&count| count > 0)
+    }
+
     /// Requires the entries to hold as many rows as the lists named.
     fn count_lists(&mut self) {
         let attempts = std::mem::take(&mut self.attempts);
@@ -1128,6 +1133,27 @@ pub(super) fn transfer_engine_intent(
     Ok(cut)
 }
 
+/// The limits of a scan caused by a change in another instance.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Follow {
+    /// A read or a change in another space can start a chain without a
+    /// press in the local batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presses: Vec<String>,
+    /// An immediate scan has no timer to restore.
+    pub immediate: bool,
+    /// A forwarded event changed the instance itself.
+    pub changed: bool,
+    /// A superseded cause can send only the creator's events.
+    pub personal: bool,
+    /// The depth of the next event, also when a retry keeps only some rules.
+    pub depth: u32,
+    /// Other changes that happened while this scan waited. Only a call
+    /// that reads such a change follows it in the chain (VIEW-70).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<[u8; 32], u32>,
+}
+
 // The internal event retains the original batch and plan. Its ingress
 // identifies the exact candidates still eligible on a later projection.
 #[derive(Serialize, Deserialize)]
@@ -1138,7 +1164,33 @@ pub(super) struct DeferredScan {
     /// The rules whose trigger query failed in this scan.
     #[serde(default)]
     pub failed: BTreeSet<u32>,
+    /// Whether a rule could not tell which of its events are due, because its
+    /// trigger query reads a Home that could not be read, or because the calls
+    /// of a creator have not seen the refusals yet. The scan then runs again as a
+    /// whole. `failed` decides nothing, and `targets` only says what is held.
+    #[serde(default)]
+    pub again: bool,
+    /// The Homes that rules of this scan need and that could not be read.
+    #[serde(default)]
+    pub homes: BTreeSet<super::SpaceId>,
+    /// When the scan runs again even if none of `homes` can be read.
+    #[serde(default)]
+    pub due: Option<u64>,
+    /// The rule firings that a scan follows which runs as a whole (VIEW-70).
+    #[serde(default)]
+    pub depth: u32,
+    /// The rules that have rows of their list left for a later turn, and where each
+    /// of them goes on.
+    #[serde(default)]
+    pub unfinished: Unfinished,
+    /// The change that queued this scan. Positional records must keep
+    /// the writer, deadline and targets first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
 }
+
+/// For each rule, the last common row and the last other row that had a turn.
+pub(super) type Unfinished = BTreeMap<u32, [Option<[u8; 32]>; 2]>;
 
 // Only a still-pending local source identifies a withdrawn candidate.
 // Refused events consume the source and retain their writer pin.
@@ -1554,9 +1606,6 @@ pub(super) fn record_scan_limits(
     database: &Path,
     scans: &[(u64, Arc<SessionLimits>)],
 ) -> HostResult<()> {
-    if scans.is_empty() {
-        return Ok(());
-    }
     let mut db = space_writer(database)?;
     let tx = db.transaction()?;
     // An earlier commit with such a record can have failed.
@@ -1713,6 +1762,9 @@ fn write_causes(
     }
     let mut connection = space_writer(store.path())?;
     let tx = connection.transaction()?;
+    if replace {
+        delete_causes(&tx, requests.iter().map(|request| **request))?;
+    }
     if let Some((_, Some(limits))) = person {
         tx.execute(
             "INSERT OR IGNORE INTO cause_limits VALUES(?,?)",
@@ -1720,9 +1772,6 @@ fn write_causes(
         )?;
     }
     for request in requests {
-        if replace {
-            tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
-        }
         if let Some((person, _)) = person {
             tx.execute(
                 "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
@@ -2514,6 +2563,7 @@ mod tests {
         let scan: DeferredScan = rmp_serde::from_slice(&bytes)?;
         assert_eq!((scan.deadline, scan.targets), (3, targets));
         assert!(scan.failed.is_empty());
+        assert!(scan.follow.is_none());
         Ok(())
     }
 
@@ -2774,6 +2824,35 @@ fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
     Ok(())
 }
 
+#[test]
+fn a_membership_change_without_a_pattern_covers_its_checkpoint() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = entries(&dir.path().join("log"))?;
+    // Positional history has eight fields for a change with no sending plan.
+    let mut change = (
+        1u64,
+        [0u8; 16],
+        None::<u8>,
+        "Everyone",
+        None::<u8>,
+        Some("Reader"),
+        "Projection",
+        None::<u8>,
+    );
+    let bytes = rmp_serde::to_vec(&([0u8; 32], 1u64, Some(change), None::<u8>))?;
+    let state = Restore {
+        authority: vec![rmp_serde::from_slice(&bytes)?],
+        ..Default::default()
+    };
+    log.execute("INSERT INTO history VALUES(1,?)", [bytes])?;
+    assert!(covers(&log, &state)?);
+    change.5 = Some("Writer");
+    let wrong = rmp_serde::to_vec(&([0u8; 32], 1u64, Some(change), None::<u8>))?;
+    log.execute("UPDATE history SET record=?", [wrong])?;
+    assert!(!covers(&log, &state)?);
+    Ok(())
+}
+
 /// A checkpoint of an earlier version lists what the entries must hold.
 #[test]
 fn an_older_checkpoint_requires_each_row_that_it_lists() -> HostResult<()> {
@@ -2921,8 +3000,8 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
                         digest: [3; 32],
                         principal: id,
                         binding: Binding {
-                            grant: [4; 32],
                             idempotent: true,
+                            response_role: None,
                             response_label: Default::default(),
                             instance: [5; 32],
                             handler: 0,

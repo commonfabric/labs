@@ -76,7 +76,6 @@ pub fn hex(bytes: &[u8]) -> String {
 /// The browser signs the ECMAScript string of each displayed scalar.
 /// An absent value or an object cannot stand in for a displayed string.
 pub fn disclosure_text(plan: &ir::ExecutablePlan, ty: ir::TypeId, datum: &Datum) -> Option<String> {
-    use commonfabric_core_oplib::{Fuel, numeric};
     let shown = crate::render::displayed(plan, ty, datum)?;
     let mut value = &shown;
     while let Value::Some(inner) = &*value.value {
@@ -84,14 +83,18 @@ pub fn disclosure_text(plan: &ir::ExecutablePlan, ty: ir::TypeId, datum: &Datum)
     }
     match &*value.value {
         Value::Text(v) | Value::Principal(v) => String::from_utf16(&v.to_utf16()).ok(),
-        Value::Number(n) => {
-            let v = numeric::to_decimal(f64::from_bits(n.bits()), &mut Fuel::new(8)).ok()?;
-            String::from_utf16(&v.to_utf16()).ok()
-        }
+        Value::Number(n) => review_number(f64::from_bits(n.bits())),
         Value::Int(v) => Some(v.to_string()),
         Value::Bool(v) => Some(v.to_string()),
         _ => None,
     }
+}
+
+/// The ECMAScript string the browser signs for a number shown or sent by a control.
+pub fn review_number(value: f64) -> Option<String> {
+    use commonfabric_core_oplib::{Fuel, numeric};
+    let v = numeric::to_decimal(value, &mut Fuel::new(8)).ok()?;
+    String::from_utf16(&v.to_utf16()).ok()
 }
 
 impl ReviewTarget {

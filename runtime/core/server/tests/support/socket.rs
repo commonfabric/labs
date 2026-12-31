@@ -15,6 +15,7 @@ use commonfabric_core_exec::{Datum, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_protocol::session::TAB_LIST_CHANGES;
 use commonfabric_core_server::{auth::PROTOCOL, protocol::*};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -25,6 +26,17 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+
+/// Gives a message to a browser and returns what it paints.
+#[allow(dead_code)]
+pub(super) fn paint(browser: &mut Core, message: &[u8]) -> Vec<u8> {
+    let reply = browser.deliver(message);
+    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let render = browser.tick(&clock);
+    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+    render
+}
 
 pub(super) struct Socket {
     pub(super) inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -201,6 +213,7 @@ pub(super) async fn open_with_reader(
     let mut understands = vec!["base".into()];
     if matches!(kind, ClientKind::Engine(_)) {
         understands.push("list-reason".into());
+        understands.push(TAB_LIST_CHANGES.into());
     }
     open_with_features(url, signer, kind, reads_for, understands).await
 }
@@ -212,7 +225,8 @@ pub(super) async fn open_with_features(
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
 ) -> (Socket, [u8; 32]) {
-    let (socket, token, _) = open_session(url, signer, kind, &[], reads_for, understands).await;
+    let (socket, token, _) =
+        open_session(url, signer, kind, &[], reads_for, understands, None).await;
     (socket, token)
 }
 
@@ -225,8 +239,40 @@ pub(super) async fn open_with_chain(
     chain: &[Vec<u8>],
 ) -> (Socket, [u8; 32]) {
     let understands = vec!["base".into()];
-    let (socket, token, _) = open_session(url, signer, kind, chain, None, understands).await;
+    let (socket, token, _) = open_session(url, signer, kind, chain, None, understands, None).await;
     (socket, token)
+}
+
+/// Opens a session of a program with a scope of its own (IDENT-17), which can also
+/// read for another person.
+#[allow(dead_code)]
+pub(super) async fn open_with_scope(
+    url: String,
+    signer: u8,
+    reads_for: Option<&[u8]>,
+    scope: Option<Vec<u8>>,
+) -> Socket {
+    let base = vec!["base".into()];
+    let open = open_session(url, signer, ClientKind::Row, &[], reads_for, base, scope);
+    open.await.0
+}
+
+/// Opens the session of a page whose signer acts through the delegations.
+#[allow(dead_code)]
+pub(super) async fn open_page(addr: SocketAddr, signer: u8, chain: &[Vec<u8>]) -> Socket {
+    let understands = ["base", "list-reason", TAB_LIST_CHANGES].map(String::from);
+    let url = format!("ws://{addr}/ws");
+    open_session(
+        url,
+        signer,
+        browser(),
+        chain,
+        None,
+        understands.into(),
+        None,
+    )
+    .await
+    .0
 }
 
 async fn open_session(
@@ -236,6 +282,7 @@ async fn open_session(
     chain: &[Vec<u8>],
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
+    scope: Option<Vec<u8>>,
 ) -> (
     Socket,
     [u8; 32],
@@ -270,7 +317,7 @@ async fn open_session(
         signing_key: key(signer).public_key().to_vec(),
         signature: open_proof(&key(signer), &nonce, &identity, &authority).unwrap(),
         chain,
-        scope: None,
+        scope,
         client: None,
     });
     let mut bytes = open.encode().unwrap();
@@ -355,7 +402,7 @@ pub(super) async fn signed_session(
 ) {
     let understands = vec!["base".into(), "d52".into(), "d52-compact".into()];
     let url = format!("ws://{addr}/ws");
-    let opened = open_session(url, signer, browser(), delegations, None, understands).await;
+    let opened = open_session(url, signer, browser(), delegations, None, understands, None).await;
     (opened.0, opened.1, opened.2.unwrap())
 }
 
@@ -377,7 +424,19 @@ pub(super) async fn connect_view(
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
-    let (socket, token) = open_engine(format!("ws://{addr}/ws"), signer).await;
+    let opened = open_engine(format!("ws://{addr}/ws"), signer).await;
+    view_in(opened, addr, n, hash, paint, view).await
+}
+
+/// Opens a view in a session that is already open.
+pub(super) async fn view_in(
+    (socket, token): (Socket, [u8; 32]),
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    paint: bool,
+    view: u32,
+) -> (Socket, FirstMessage) {
     let instance = lookup(
         addr,
         &format!("/spaces/{}", hex(&[n; 32])),
@@ -500,6 +559,7 @@ pub(super) fn browser_event(socket: &Socket, space: u8, hash: PlanHash, id: &[u8
             .unwrap()
             .as_millis() as f64,
         owning_row: None,
+        provenance: Default::default(),
         arguments: [(
             0,
             Datum::new(Value::Int(7), LabelDictionary::new().public()),
@@ -570,10 +630,27 @@ pub async fn save_pattern(
     revision: u64,
     source: &str,
 ) -> (u64, commonfabric_core_compiler::PlanLock) {
+    use commonfabric_core_abi::source::SaveResult;
+    let (revision, result) = try_save_pattern(addr, space, lock, revision, source).await;
+    let SaveResult::Accepted { lock, .. } = &result else {
+        panic!("{result:?}")
+    };
+    let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock).unwrap());
+    (revision.unwrap(), lock.unwrap())
+}
+
+/// Sends a save that can also return diagnostics about stored data.
+pub async fn try_save_pattern(
+    addr: std::net::SocketAddr,
+    space: [u8; 32],
+    lock: &commonfabric_core_compiler::PlanLock,
+    revision: u64,
+    source: &str,
+) -> (Option<u64>, commonfabric_core_abi::source::SaveResult) {
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         session::ClientKind,
-        source::{LockMode, SaveResult, SourceBundle, SourceMessage},
+        source::{LockMode, SourceBundle, SourceMessage},
     };
     use futures_util::StreamExt;
     let (mut owner, _) = open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
@@ -597,13 +674,8 @@ pub async fn save_pattern(
     owner.send(Message::Binary(save.into())).await.unwrap();
     let reply = owner.next().await.unwrap().unwrap().into_data();
     let (message, options) = SourceMessage::decode_with(&reply).unwrap();
-    let SourceMessage::SavePatternResult {
-        result: SaveResult::Accepted { lock, .. },
-        ..
-    } = &message
-    else {
+    let SourceMessage::SavePatternResult { result, .. } = message else {
         panic!("{message:?}")
     };
-    let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock).unwrap());
-    (options.revision.unwrap(), lock.unwrap())
+    (options.revision, result)
 }

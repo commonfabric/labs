@@ -15,6 +15,15 @@ impl<'a> Lower<'a, '_> {
                     i.scope = Some(self.plan.relations[&slot.relation].scope);
                 }
             }
+            // What an instance in a field shows has the scope of the field.
+            for ((name, _), input) in &self.projections {
+                let Some(slot) = self.state.get(name) else {
+                    continue;
+                };
+                if let Some(i) = self.plan.inputs.get_mut(input) {
+                    i.scope = Some(self.plan.relations[&slot.relation].scope);
+                }
+            }
         }
 
         for id in self.plan.rules.keys().copied().collect::<Vec<_>>() {
@@ -29,10 +38,7 @@ impl<'a> Lower<'a, '_> {
                     .is_none()
             {
                 let message = "Return the verb that `once` calls from the pattern";
-                return Err(match self.issue_site(id) {
-                    Some((file, span)) => self.graph.error(&file, span, "LANG-136", message),
-                    None => Error::error("", "LANG-136", message),
-                });
+                return Err(self.issue_error(id, message));
             }
             // A rule runs its query without arguments.
             let mut queries = self.plan.queries.iter().rev().filter(|(query, q)| {
@@ -45,11 +51,9 @@ impl<'a> Lower<'a, '_> {
                 Error::error("", "PLAN-105", "Use the issued value in a projection")
             })?;
             if !self.plan.issue_scope_allows(q, scope) {
-                return Err(Error::error(
-                    "",
-                    "LANG-136",
-                    "An issue cannot read session or presence fields. Use PerUser for user fields",
-                ));
+                let message = "`once` and `agent` cannot read session or presence fields. They read \
+                               a user field only with `PerUser` around their result type.";
+                return Err(self.issue_error(id, message));
             }
             self.plan.rules.get_mut(&id).unwrap().query = query;
             if let Some((file, span)) = self.issue_site(id).filter(|_| silent) {
@@ -59,6 +63,13 @@ impl<'a> Lower<'a, '_> {
             }
         }
         Ok(())
+    }
+
+    fn issue_error(&self, rule: RuleId, message: &str) -> Error {
+        match self.issue_site(rule) {
+            Some((file, span)) => self.graph.error(&file, span, "LANG-136", message),
+            None => Error::error("", "LANG-136", message),
+        }
     }
 
     /// Where the request of `rule` is in the source.
@@ -174,7 +185,7 @@ impl<'a> Lower<'a, '_> {
                 &mut inputs,
                 &mut parameters,
             )?;
-            self.wishes_guarded(frame, collections, &parameters, guard_slots, &live)?;
+            self.wishes_guarded(frame, &parameters, guard_slots, &live, &[])?;
             let function = self.finish(f, result, false)?;
             self.count_reads(function, &mut inputs);
             let query = (0..=u32::MAX)

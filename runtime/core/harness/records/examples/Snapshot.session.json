@@ -2,7 +2,7 @@
   "prompt_from_request": true,
   "schema": {
     "name": "Snapshot",
-    "revision": 8
+    "revision": 9
   },
   "session": "ses_7f3a",
   "opened": 1797238800000,
@@ -75,13 +75,11 @@
             "secret": {
               "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
             },
-            "spaces": [
-              "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV"
-            ],
             "caller": {
               "shop": "north",
               "ticket": 4412
-            }
+            },
+            "recipient": "deployment"
           }
         },
         "trust": "unvouched",
@@ -254,7 +252,13 @@
       "name": "bakery",
       "sinks": {
         "save_note": {
-          "confidentiality": [[{ "user": "did:key:z6MkAda" }]],
+          "confidentiality": [
+            [
+              {
+                "user": "did:key:z6MkAda"
+              }
+            ]
+          ],
           "integrity": []
         }
       },
@@ -439,7 +443,8 @@
               },
               "secret": {
                 "digest": "f3789a8ce762e78bfc19412d2136bc007bf48a5cc7576412271d9d411f0a3b9f"
-              }
+              },
+              "recipient": "everyone"
             }
           },
           "trust": "unvouched",

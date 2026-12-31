@@ -648,6 +648,26 @@ impl InstructionCheck<'_, '_, '_> {
                 )?;
                 0
             }
+            Operation::Space { action, subject } => {
+                self.handler_only()?;
+                if let Some(id) = subject {
+                    require(
+                        !matches!(action, SpaceAction::Leave | SpaceAction::Delete),
+                        InvalidBinding,
+                    )?;
+                    self.operand(*id, &TypeDef::Principal)?;
+                } else {
+                    require(*action != SpaceAction::GiveOwner, InvalidBinding)?;
+                }
+                self.exact_result(None)?;
+                require(
+                    effects
+                        .sends
+                        .contains(&EventTarget::Space { action: *action }),
+                    UndeclaredSend,
+                )?;
+                0
+            }
             Operation::SendMember {
                 member,
                 interface,
@@ -977,7 +997,7 @@ impl InstructionCheck<'_, '_, '_> {
                         let relation = self.schema().first_rows(fields, remote, row)?;
                         require(filled.insert(relation), InvalidBinding)?;
                     } else {
-                        self.schema().import_type(ty, remote, expected.ty)?;
+                        self.schema().export_type(ty, remote, expected.ty)?;
                     }
                 }
             }

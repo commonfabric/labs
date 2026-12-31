@@ -6,6 +6,20 @@ use crate::events::{EventTarget, PrincipalId};
 /// How many batches of a chain the search for its presses reads.
 const CHAIN_BATCHES: u32 = 1_000;
 
+impl super::Writer<'_> {
+    /// Stores the limits of an internal scan in the transaction that queues it.
+    /// The completion trigger removes them with the pending event.
+    pub fn keep_scan(&self, ingress: u64, scan: &[u8]) -> Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO deferred_issue_scans VALUES(?,?)",
+                rusqlite::params![ingress, scan],
+            )?;
+            Ok(())
+        })
+    }
+}
+
 impl Store {
     /// A rule firing changes the pending event's batch when it settles. Preserve
     /// its source before that update, then bind the retries to the outbox request
@@ -146,23 +160,25 @@ impl Store {
     /// press no later than that of the answers which followed it.
     pub fn chain_presses(&self, batch: u64) -> Result<Vec<u64>> {
         // The first press and the first request create their tables.
-        let tables: Vec<String> = self.db.query(
-            "SELECT name FROM sqlite_schema WHERE type='table'
-             AND name IN ('reviewed_origins','outbox_responses')",
-            [],
-            |r| r.get(0),
-        )?;
-        let has = |name: &str| tables.iter().any(|table| table == name);
-        if !has("reviewed_origins") {
+        // Look up each name instead of reading the schema on every rule scan.
+        let has = |name: &str| -> Result<bool> {
+            let table = "SELECT 1 FROM temp.pragma_table_list(?1)
+                         WHERE schema='main' AND type='table' AND name=?1";
+            Ok(!self.db.query(table, [name], |_| Ok(()))?.is_empty())
+        };
+        if !has("reviewed_origins")? {
             return Ok(vec![]);
         }
-        let answered = if has("outbox_responses") {
+        let answered = if has("outbox_responses")? {
             "EXISTS(SELECT 1 FROM events e JOIN outbox_responses r USING(ingress)
                WHERE e.batch=c.batch AND e.outcome IS NOT NULL)"
         } else {
             "0"
         };
-        self.db.query(
+        // A reviewed event commits alone or with its paired edit. Limit the
+        // join before sorting so the store never collects more than two
+        // reviewed ingress numbers per batch of the search budget.
+        let mut presses: Vec<u64> = self.db.query(
             &format!(
                 "WITH RECURSIVE chain(batch) AS (
                    VALUES(?) UNION
@@ -170,11 +186,13 @@ impl Store {
                    WHERE NOT {answered} LIMIT {CHAIN_BATCHES})
                  SELECT ingress FROM chain JOIN events e USING(batch)
                  JOIN reviewed_origins USING(ingress)
-                 WHERE e.outcome IS NOT NULL ORDER BY ingress"
+                 WHERE e.outcome IS NOT NULL LIMIT {CHAIN_BATCHES} * 2"
             ),
             [batch as i64],
             |r| r.get(0),
-        )
+        )?;
+        presses.sort_unstable();
+        Ok(presses)
     }
 
     /// Whether an event that `batch` caused has not been sent.
@@ -389,6 +407,86 @@ mod tests {
         assert_eq!(store.request_causes(&[8; 32]).unwrap(), []);
     }
 
+    #[test]
+    fn a_scan_before_the_first_press_skips_the_schema_and_ignores_a_view() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        store.install_origins()?;
+        store.take_work();
+        assert!(store.chain_presses(10)?.is_empty());
+        let work = store.take_work();
+        assert!(work.read_steps <= 64, "{work:?}");
+
+        store.write(|writer| {
+            writer
+                .db()
+                .batch("CREATE VIEW reviewed_origins AS SELECT 1")?;
+            Ok(())
+        })?;
+        assert!(store.chain_presses(10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_scan_keeps_its_limits_until_its_outcome_is_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("space");
+        let mut store = Store::open(&file).unwrap();
+        store.install_origins().unwrap();
+        store
+            .transact(|db, _| {
+                for ingress in [1u8, 2] {
+                    let row = params![ingress, [1u8; 32], [ingress; 68]];
+                    db.execute("INSERT INTO events VALUES(?,?,?,NULL,10,NULL)", row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let name = [7; 32];
+        let limits = vec![1, 2, 3];
+        store
+            .write(|writer| {
+                writer.record_scan_limits(1, &name, &limits)?;
+                writer.record_scan_limits(2, &name, &limits)
+            })
+            .unwrap();
+        store.park().unwrap();
+        let mut store = Store::open(file).unwrap();
+        assert_eq!(store.scan_limits(1).unwrap(), Some((name, limits.clone())));
+        store
+            .transact(|db, _| db.execute("UPDATE events SET outcome=x'00' WHERE ingress=1", []))
+            .unwrap();
+        assert_eq!(store.scan_limits(1).unwrap(), None);
+        assert_eq!(store.scan_limits(2).unwrap(), Some((name, limits)));
+    }
+
+    #[test]
+    fn a_request_with_two_waiters_counts_once_and_keeps_their_limits_distinct() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_origins().unwrap();
+        let request = [8u8; 32];
+        assert!(store.awaited_requests().unwrap().is_empty());
+        store
+            .transact(|db, _| {
+                for id in [1u8, 2] {
+                    let name = [id; 32];
+                    db.execute("INSERT INTO cause_limits VALUES(?,?)", params![name, [id]])?;
+                    db.execute(
+                        "INSERT INTO request_causes VALUES(?,?)",
+                        params![request, name],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.awaited_requests().unwrap(), [request].into());
+        let names = store.request_causes(&request).unwrap();
+        assert_eq!(names.len(), 2);
+        for (name, id) in names.iter().zip([1, 2]) {
+            assert_eq!(store.cause_limits(&name.0).unwrap(), Some(vec![id]));
+        }
+        assert_eq!(store.cause_limits(&[3; 32]).unwrap(), None);
+    }
+
     /// Batch 10 has a press and another event. Its rules commit batch 11, whose
     /// rules follow the same press. Batch 12 comes from a later event.
     #[test]
@@ -410,10 +508,12 @@ mod tests {
             .transact(|db, _| {
                 sent(db, 1, 10)?;
                 sent(db, 2, 10)?;
-                scan(db, 3, 10)
+                scan(db, 3, 10)?;
+                db.execute("INSERT INTO deferred_issue_scans VALUES(3,x'07')", [])
             })
             .unwrap();
         store.write(|w| w.record_reviewed_origin(1)).unwrap();
+        assert_eq!(store.deferred_scan(3).unwrap(), Some(vec![7]));
         store
             .transact(|db, _| {
                 db.execute(
@@ -427,8 +527,68 @@ mod tests {
             .unwrap();
         store.park().unwrap();
         let store = Store::open(file).unwrap();
+        assert_eq!(store.deferred_scan(3).unwrap(), None);
         let presses = [10, 11, 12].map(|batch| store.chain_presses(batch).unwrap());
         assert_eq!(presses, [vec![1], vec![1], vec![]]);
+    }
+
+    /// Both events of a paired press survive the search. Encountering the
+    /// later batch first does not change ingress order.
+    #[test]
+    fn a_chain_keeps_both_halves_of_a_paired_press() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_origins().unwrap();
+        store
+            .transact(|db, _| {
+                for (ingress, batch) in [(1u8, 10), (2, 10), (3, 11)] {
+                    let row = params![ingress, [1u8; 32], [ingress; 68], [ingress; 32], batch];
+                    db.execute("INSERT INTO events VALUES(?,?,?,?,?,x'00')", row)?;
+                }
+                db.batch("INSERT INTO rule_sources(batch,source) VALUES(11,10)")
+            })
+            .unwrap();
+        store
+            .write(|w| {
+                for ingress in 1..=3 {
+                    w.record_reviewed_origin(ingress)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.chain_presses(11).unwrap(), [1, 2, 3]);
+    }
+
+    /// A full chain can have a paired edit and a press in every batch.
+    /// Even a store with extra reviewed events stays within that budget.
+    #[test]
+    fn the_press_search_bounds_the_ingress_numbers_it_collects() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_origins().unwrap();
+        store.write(|w| w.record_reviewed_origin(1)).unwrap();
+        store
+            .transact(|db, _| {
+                db.batch(
+                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL
+                    SELECT i+1 FROM n WHERE i<2000)
+                 INSERT INTO events SELECT i,zeroblob(32),zeroblob(68),NULL,(i+1)/2,x'00' FROM n;
+                 INSERT INTO reviewed_origins SELECT ingress FROM events WHERE ingress>1;
+                 INSERT INTO rule_sources SELECT DISTINCT batch,batch-1 FROM events WHERE batch>1;",
+                )
+            })
+            .unwrap();
+        let presses = store.chain_presses(1000).unwrap();
+        assert_eq!(presses, (1..=2000).collect::<Vec<_>>());
+        store
+            .transact(|db, _| {
+                db.batch(
+                    "INSERT INTO events VALUES(2001,zeroblob(32),zeroblob(68),NULL,1000,x'00');
+                 INSERT INTO reviewed_origins VALUES(2001);",
+                )
+            })
+            .unwrap();
+        let presses = store.chain_presses(1000).unwrap();
+        assert_eq!(presses.len(), 2000);
+        assert!(presses.is_sorted());
     }
 
     /// The event of batch 20 is a press that makes a request. Batch 21 has the
@@ -491,10 +651,24 @@ mod tests {
         let mut store = Store::open(root.path().join("space")).unwrap();
         store.install_origins().unwrap();
         // The target of such an event ends with its retry key.
-        let (target, retry_key) = ([5u8; 68], [5u8; 32]);
+        let retry_key = [5u8; 32];
+        let issue = EventTarget {
+            instance: [3; 32],
+            handler: 4,
+            owning_row: Some(retry_key),
+        };
+        let target = issue.encode();
         store
-            .transact(|db, _| db.execute("INSERT INTO issue_sources VALUES(?,41)", [target]))
+            .transact(|db, _| {
+                db.execute("INSERT INTO issue_sources VALUES(?,41)", [&target])?;
+                db.execute(
+                    "INSERT INTO queued_issues VALUES(?,8,?,?,?)",
+                    params![target, issue.instance, issue.handler, retry_key],
+                )
+            })
             .unwrap();
+        assert_eq!(store.queued_issues(8).unwrap(), [issue]);
+        assert!(store.queued_issues(9).unwrap().is_empty());
         assert!(store.holds_issues(41).unwrap());
         assert!(!store.holds_issues(42).unwrap());
         store
@@ -507,5 +681,6 @@ mod tests {
             })
             .unwrap();
         assert!(!store.holds_issues(41).unwrap());
+        assert!(store.queued_issues(8).unwrap().is_empty());
     }
 }

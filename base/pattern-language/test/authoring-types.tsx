@@ -501,6 +501,14 @@ export function issuedTasks(
       key: { version: task.version },
       ceiling: [],
     });
+    const stopClass:
+      | "limit"
+      | "gateway"
+      | "configuration"
+      | "refused"
+      | "canceled"
+      | "other"
+      | undefined = run.stopClass;
     const message: string | undefined = run.progress?.message;
     const value: ConnectorRating | undefined = run.result;
     // @ts-expect-error A verb that accepts text cannot receive a number.
@@ -510,6 +518,7 @@ export function issuedTasks(
     return {
       pending: sent.pending || perUser.pending,
       error: run.error,
+      stopClass,
       message,
       value,
     };
@@ -520,6 +529,9 @@ export function connectorTypes(active: boolean) {
   const prompt = active ? "rate" : undefined;
   const request = { prompt, context: { items: [1, 2] }, model: "small" };
   generateText(request);
+  generateText({ ...request, key: { of: "rating", attempt: 2 } });
+  // @ts-expect-error A fetch has no key.
+  fetchText({ url: "/ratings", key: 2 });
   generateObject<ConnectorRating>(request);
   fetchJson<ConnectorRating[]>({ url: active ? "/ratings" : undefined });
   // @ts-expect-error A decoded reply cannot construct an instance reference.

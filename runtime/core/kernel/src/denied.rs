@@ -45,6 +45,31 @@ impl Denied {
     }
 }
 
+/// Who learns what somebody sends to a service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Recipient {
+    /// The service alone. What it answers depends on nothing that another
+    /// request sent.
+    Service,
+
+    /// Others can see what arrives, or read it back later.
+    Everyone,
+}
+
+impl Recipient {
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
+    fn accepts(self, public: bool) -> bool {
+        self == Self::Service || public
+    }
+
+    /// Checks the recipient of data already delivered to the acting person.
+    /// A run can hold a value by handle outside the model's observation ceiling.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn may_send(self, delivered: &crate::Label) -> bool {
+        self.accepts(delivered.confidentiality.is_empty())
+    }
+}
+
 /// The answer of a check.
 #[derive(Debug, Eq, PartialEq)]
 #[must_use]
@@ -65,7 +90,9 @@ impl LabelDictionary {
         if self.can_access_id(who, value)? {
             return Ok(Access::Allowed);
         }
-        self.check_exchange(value, who.facts())?;
+        for facts in who.facts() {
+            self.check_exchange(value, facts)?;
+        }
         let readable = who.requires_evidence() && self.can_access_id(&who.requiring(&[]), value)?;
         let check = if readable {
             Check::Integrity
@@ -73,6 +100,17 @@ impl LabelDictionary {
             Check::Readers
         };
         Ok(refused(check, value, None))
+    }
+
+    /// Decides whether a request of the person `asking` may carry the value to a
+    /// service. The person must be allowed to read it. A service that others
+    /// can read takes only labels without confidentiality restrictions.
+    pub fn may_send(&mut self, asking: &Clearance, value: &TimedLabel, to: Recipient) -> Checked {
+        let read = self.check_read(asking, value)?;
+        if read == Access::Allowed && !to.accepts(self.is_public(value)) {
+            return Ok(refused(Check::Readers, value, None));
+        }
+        Ok(read)
     }
 
     /// Decides whether everybody who can read the field may read the value. The
@@ -117,7 +155,12 @@ mod tests {
     }
 
     fn person(facts: &[Atom], required: &[IntegrityPattern]) -> Clearance {
-        Clearance::new(&make_principal(0, facts), required, MemoPosition::default())
+        Clearance::new(
+            &make_principal(0, facts),
+            required,
+            MemoPosition::default(),
+            None,
+        )
     }
 
     fn check_of(access: Checked) -> Option<Check> {
@@ -202,6 +245,146 @@ mod tests {
         assert_eq!(check_of(stranger), Some(Check::Readers));
         let written = labels.check_write(&ballot, &public);
         assert_eq!(check_of(written), Some(Check::FieldReaders));
+    }
+
+    /// A policy releases a value to the members of a space. A limit admits the value
+    /// if one of the persons whom it names is a member.
+    #[test]
+    fn a_policy_is_evaluated_for_the_persons_of_a_limit() {
+        let reference = PolicyRef {
+            module: [1; 32],
+            symbol: "readers".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        };
+        let member = |name: &str| {
+            let (space, principal) = ([3; 32], name.into());
+            vec![user(name), Atom::SpaceReader { space, principal }]
+        };
+        let mut labels = LabelDictionary::new();
+        labels.install_exchange(vec![ModulePolicy {
+            reference: reference.clone(),
+            rules: vec![ExchangeRule::Reader],
+        }]);
+        let policy = Atom::ModulePolicy(Box::new(reference));
+        let ballot = labels
+            .intern(Label {
+                confidentiality: vec![vec![policy]],
+                ..Label::default()
+            })
+            .unwrap();
+        for (limit, expected) in [
+            (vec![], Some(Check::Readers)),
+            (vec![vec![user("ada")]], Some(Check::Readers)),
+            (vec![member("ada")], None),
+            (vec![vec![user("ada")], member("ben")], None),
+        ] {
+            let position = MemoPosition::default();
+            let facts = member("ada");
+            let who = Clearance::new(&make_principal(0, &facts), &[], position, Some(&limit));
+            assert_eq!(check_of(labels.check_read(&who, &ballot)), expected);
+        }
+        // The reader's own exchange succeeds, but evaluating the limit
+        // exhausts the exchange budget. The kernel must report the fault.
+        let many = (0..65)
+            .map(|i| Atom::SpaceReader {
+                space: [3; 32],
+                principal: i.to_string(),
+            })
+            .collect();
+        let who = Clearance::new(
+            &make_principal(0, &member("ada")),
+            &[],
+            MemoPosition::default(),
+            Some(&vec![many]),
+        );
+        assert_eq!(
+            labels.check_read(&who, &ballot),
+            Err(KernelFault::Exchange(ExchangeFailure::Exhausted))
+        );
+    }
+
+    #[test]
+    fn a_service_receives_what_the_person_who_asks_may_read() {
+        let mut labels = LabelDictionary::new();
+        let mut readers = |names: &[&str]| {
+            let clause = names.iter().map(|name| user(name)).collect::<Vec<_>>();
+            let confidentiality = [clause].into_iter().filter(|c| !c.is_empty());
+            let label = Label {
+                confidentiality: confidentiality.collect(),
+                ..Label::default()
+            };
+            labels.intern(label).unwrap()
+        };
+        let (note, shared, public) = (readers(&["ada"]), readers(&["ada", "ben"]), readers(&[]));
+        // Anybody can read it now, but a service that publishes it could
+        // keep showing it after the deadline.
+        let timed = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::Expires(20)]],
+                ..Label::default()
+            })
+            .unwrap();
+        for (name, value, to, expected) in [
+            ("ada", &timed, Recipient::Service, None),
+            ("ada", &timed, Recipient::Everyone, Some(Check::Readers)),
+            ("ada", &note, Recipient::Service, None),
+            ("ben", &note, Recipient::Service, Some(Check::Readers)),
+            ("ben", &shared, Recipient::Service, None),
+            ("ada", &note, Recipient::Everyone, Some(Check::Readers)),
+            ("ada", &public, Recipient::Everyone, None),
+            ("ben", &public, Recipient::Service, None),
+        ] {
+            let sent = labels.may_send(&person(&[user(name)], &[]), value, to);
+            assert_eq!(check_of(sent), expected, "{name}, {to:?}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_delivered_value_can_go_to_a_service_but_keeps_its_readers_and_expiration() {
+        for restriction in [user("ada"), Atom::Expires(20)] {
+            let note = Label {
+                confidentiality: vec![vec![restriction]],
+                ..Label::default()
+            };
+            assert!(Recipient::Service.may_send(&note));
+            assert!(!Recipient::Everyone.may_send(&note));
+        }
+        assert!(Recipient::Everyone.may_send(&Label::default()));
+    }
+
+    #[test]
+    fn a_rule_of_the_label_decides_for_the_person_and_for_everyone() {
+        let reference = PolicyRef {
+            module: [1; 32],
+            symbol: "published".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        };
+        let mut labels = LabelDictionary::new();
+        let policy = Atom::ModulePolicy(Box::new(reference.clone()));
+        let post = labels
+            .intern(Label {
+                confidentiality: vec![vec![policy]],
+                ..Label::default()
+            })
+            .unwrap();
+        let member = Atom::SpaceReader {
+            space: [3; 32],
+            principal: "ada".into(),
+        };
+        let ada = person(&[member, user("ada")], &[]);
+        let missing = Err(KernelFault::Exchange(ExchangeFailure::Unresolved));
+        assert_eq!(labels.may_send(&ada, &post, Recipient::Service), missing);
+        labels.install_exchange(vec![ModulePolicy {
+            reference,
+            rules: vec![ExchangeRule::Reader],
+        }]);
+        let private = labels.may_send(&ada, &post, Recipient::Service);
+        assert_eq!(check_of(private), None);
+        let shown = labels.may_send(&ada, &post, Recipient::Everyone);
+        assert_eq!(check_of(shown), Some(Check::Readers));
     }
 
     #[test]
