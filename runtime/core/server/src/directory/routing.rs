@@ -2935,7 +2935,10 @@ impl Shared {
             let Some(branch) = super::admin::merge_id(m) else {
                 return Ok(None);
             };
-            if turn.slot.wake(self, id).is_err() {
+            if self
+                .wake_as(&mut turn.slot, id, peer, Some(request))
+                .is_err()
+            {
                 return Ok(None);
             }
             let Some(live) = turn.slot.live.as_ref().filter(|l| m.instance == l.instance) else {
@@ -2983,7 +2986,10 @@ impl Shared {
         {
             return Ok(None);
         }
-        if turn.slot.wake(self, id).is_err() {
+        if self
+            .wake_as(&mut turn.slot, id, peer, Some(request))
+            .is_err()
+        {
             return Ok(None);
         }
         let Some(live) = turn.slot.live.as_mut() else {
@@ -3138,25 +3144,32 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
-        if !slot.fenced()
-            && let Err(error) = slot.wake(self, id)
-            && !slot.fenced()
-        {
-            if retryable_wake(&*error) {
-                // The space can open for the next event of the same page.
-                if let Request::View(ClientMessage::Event(m), _) = &request {
-                    peer.await_repeat(&admission, id, &m.client_event_id);
+        let opened = if slot.fenced() {
+            false
+        } else {
+            let public = extensions.branch.is_none().then_some(&request);
+            match self.wake_as(slot, id, peer, public) {
+                Ok(opened) => opened,
+                // A failed opening can itself start the recovery delay.
+                Err(_) if slot.fenced() => false,
+                Err(error) if retryable_wake(&*error) => {
+                    // The space can open for the next event of the same page.
+                    if let Request::View(ClientMessage::Event(m), _) = &request {
+                        peer.await_repeat(&admission, id, &m.client_event_id);
+                    }
+                    peer.defer(&request);
+                    return Ok(());
                 }
-                peer.defer(&request);
-                return Ok(());
+                Err(error) => {
+                    eprintln!(
+                        "Directory wake failed for {}: {}",
+                        crate::auth::redacted_space(&id),
+                        crate::auth::scrub_log_text(&error.to_string())
+                    );
+                    return Err(error);
+                }
             }
-            eprintln!(
-                "Directory wake failed for {}: {}",
-                crate::auth::redacted_space(&id),
-                crate::auth::scrub_log_text(&error.to_string())
-            );
-            return Err(error);
-        }
+        };
         if let Some(wait) = slot.fenced_for_ms() {
             // An event that failed may have committed, and only the reopened
             // space can tell. Its client repeats the event until then.
@@ -3179,6 +3192,10 @@ impl Shared {
         } else {
             admission
         };
+        if !opened {
+            peer.refuse(&request);
+            return Ok(());
+        }
         let home = slot.home(id);
         let mut write = match &request {
             Request::View(ClientMessage::Event(event), _) => {
@@ -13052,6 +13069,56 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         Ok(())
     }
 
+    /// The lock names the column of a session field that a part keeps. A lock
+    /// that cannot be read is an error, unlike a plan without one.
+    #[test]
+    fn an_unreadable_lock_of_parts_differs_from_none() -> HostResult<()> {
+        use super::super::application::bindings::part_sessions;
+        let source = r#"
+import {pattern, handler, UI, type PatternState, type Default, type PerSession} from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+const Form = pattern((s: PatternState<{own: PerSession<Default<string, "Kept">>}>)=>({[UI]: <i>{s.own}</i>}));
+export default pattern((s: PatternState<State>)=>({save:save(s), [UI]: <main>{s.title}<Form/></main>}));
+"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, owner, _output) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(root.path(), policy)?;
+        let (id, _) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, _, _, hash) = install_setter(live, &owner, source)?;
+        let parts_with_columns = || {
+            let installed = live.instance_plan(&owner, instance, None).unwrap();
+            let store = live.core.store();
+            let assets = live.application.assets(store, installed.hash)?;
+            let sessions = part_sessions(&installed, &assets, store)?;
+            let parts = sessions.values().filter(|fields| !fields.is_empty());
+            HostResult::Ok(parts.count())
+        };
+        assert_eq!(parts_with_columns()?, 1);
+
+        let path = super::super::sharded_path(&root.path().join("data"), id);
+        let db = rusqlite::Connection::open(path.join("space.sqlite"))?;
+        let change = |set: &str| {
+            let sql = format!("UPDATE plans SET {set} WHERE hash = ?");
+            db.execute(&sql, [hash])
+        };
+        assert_eq!(change("bundle_hash = zeroblob(32)")?, 1);
+        let error = parts_with_columns().unwrap_err().to_string();
+        assert_eq!(error, "Missing or corrupt source blob");
+        assert_eq!(change("has_files = 0")?, 1);
+        assert_eq!(parts_with_columns()?, 0);
+        Ok(())
+    }
+
     /// Only a viewer who can still read the space learns that a save moved
     /// the instance (CLIENT-25).
     #[test]
@@ -22697,11 +22764,11 @@ export const Relay=pattern((s:PatternState<State>)=>{
                 registry.set_paid([n; 32]);
             }
             turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
-            let verified = commonfabric_core_verify::verify_plan(&self.plan)?;
             let mut effects = self.plan.effects.iter();
             let Some((model, _)) = effects.find(|(_, e)| e.sink == "model".into()) else {
                 return Ok(None);
             };
+            let verified = commonfabric_core_verify::verify_plan(&self.plan)?;
             let site = Site::from_plan(&verified, self.instance, RuleId(model.0), "model")?;
             Ok(Some(site.relation))
         }
@@ -24762,6 +24829,66 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             };
             let started = vec![actor; agents];
             assert_eq!(space.agents(shared).await?, started, "{case}");
+        }
+        Ok(())
+    }
+
+    /// As above, where an instance that the event calls makes two requests. The
+    /// limits are kept for both answers, and forgotten after the last one.
+    #[tokio::test]
+    async fn requests_of_a_called_instance_keep_the_limits_of_the_session() -> HostResult<()> {
+        let code = r#"
+import {pattern,handler,fetch,agent,type InstanceRef,type PatternState,type Default,type Verb} from "@commonfabric/pattern-language";
+interface Saving {save:Verb<void>}
+type Saved={saved:Default<number,0>};
+const save=handler<void,Saved>((_,s)=>{
+ s.saved=s.saved+1; fetch({method:"POST",url:"/save",body:"fig",sink:"save"});
+});
+const Saver=pattern((s:PatternState<Saved>)=>({save:save(s)}));
+interface State {tasks:Default<{text:string}[],[]>; saver?:InstanceRef<Saving>}
+const add=handler<void,State>((_,s)=>{
+ const saver:InstanceRef<Saving>=Saver({});
+ s.saver=saver; s.tasks.push({text:"fig"});
+});
+const post=handler<void,State>((_,s)=>{
+ const saver=s.saver;
+ if(saver!==undefined){saver.save();saver.save();}
+});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ add:add(s),post:post(s),
+ run:agent<string>(s.tasks.length>1?{prompt:"Sort the tasks"}:undefined).pending
+}));"#;
+        let here = AuthorityCase::Within(SigningKey::from_seed(&[3; 32]).did().digest());
+        for ends in [false, true] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, creator, _out) = connect(&host);
+            let (lease, peer, _output) = connect_as(&host, here, 2);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let shared = &directory.shared;
+            let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
+            space.open_to_all(dir.path())?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            let asked = Arc::new(Mutex::new(vec![]));
+            let services = [(8, "save"), (9, "harness")];
+            space.connect_sinks(&mut turn, &services, &asked)?;
+            space.submit(shared, &mut turn, 1, &creator, "add")?;
+            space.submit(shared, &mut turn, 2, &peer, "post")?;
+            let limits = PrincipalId(peer.verified.limits().unwrap().name);
+            assert_eq!(space.waiting(&turn)?, [limits], "ends: {ends}");
+            space.copies(shared, &mut turn, space.relation("text"), 0..1, true)?;
+            if ends {
+                drop(lease);
+            }
+            shared.deliver(turn);
+            rules_have_run(shared).await?;
+            assert_eq!(*asked.lock().unwrap(), [8, 8], "ends: {ends}");
+            let started = [creator.session.principal];
+            assert_eq!(space.agents(shared).await?, started, "ends: {ends}");
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            assert!(space.waiting(&turn)?.is_empty(), "ends: {ends}");
         }
         Ok(())
     }

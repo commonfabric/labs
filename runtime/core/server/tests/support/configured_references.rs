@@ -1080,7 +1080,6 @@ async fn each_row_shows_a_field_of_its_own_instance() {
     let n = room.next();
     call(&mut room.owner, label, "offer", n, vec![]).await;
     let names: Vec<_> = (100..140).map(|n| format!("Card {n}")).collect();
-    // One event creates at most one instance.
     for name in &names {
         let n = room.next();
         let name = vec![("name", Argument::Text(name.as_str().into()))];

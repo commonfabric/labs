@@ -488,7 +488,7 @@ impl Board {
         let repeated = invoke(&mut self.owner, press).await;
         assert!(
             matches!(&repeated.outcomes[0].kind, Outcome::Refused { reason }
-                if reason.class() == class.recorded()),
+                if reason.class() == class),
             "{repeated:?}"
         );
     }

@@ -25,7 +25,10 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     members::{Role, Subject},
     outbox::{self, Egress, Outbox, OutboxResponse},
-    schema::{BlobRef, Index, RelationKey, Value, outcome::ReasonClass},
+    schema::{
+        BlobRef, Index, RelationKey, Value,
+        outcome::{ReasonClass, Unsupported},
+    },
     search,
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
@@ -1898,6 +1901,7 @@ fn bind_effect(s: &mut Store) {
             &outbox::Binding {
                 idempotent: true,
                 response_role: None,
+                plan: None,
                 response_label: Default::default(),
                 instance: [1; 32],
                 handler: 1,
@@ -2210,7 +2214,9 @@ fn a_branch_refuses_a_file_of_another_space() {
     assert!(branch.events()[0].outcome.applied());
     assert_eq!(
         branch.events()[1].outcome,
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
+            Unsupported::File
+        )))
     );
 }
 

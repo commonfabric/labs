@@ -166,6 +166,17 @@ impl Machine<'_, '_, '_> {
                 return self.immutable_result(Value::Undefined);
             }
         }
+        // A stored row can change, and a snapshot decides which refused fields
+        // of a record stop the read.
+        #[cfg(not(target_arch = "wasm32"))]
+        if match source.value.as_ref() {
+            Value::Record(data) => data.get(&field.0).is_some_and(|item| {
+                matches!(*item.value, Value::Reason(UnavailableReason::Refused))
+            }),
+            _ => true,
+        } {
+            self.varies();
+        }
         match source.value.as_ref() {
             Value::Record(data) => match data.get(&field.0) {
                 None => self.immutable_result(Value::Undefined),
@@ -1757,6 +1768,7 @@ impl Machine<'_, '_, '_> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.varies();
             let &(lineage, hash) = self.environment.world.patterns.get(&number)?;
             Some(PatternName::Source(lineage, hash))
         }

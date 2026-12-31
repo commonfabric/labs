@@ -459,7 +459,8 @@ impl Machine<'_, '_, '_> {
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
-                match &*value.value {
+                match &*written.value {
+                    Value::Undefined if column.ty.optional => continue,
                     Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
                     Value::Reference(Reference::Row(row))
                         if self.represented_rows.get(row) == Some(&subject) => {}
@@ -470,16 +471,6 @@ impl Machine<'_, '_, '_> {
                 (self.environment.origin != EventOrigin::Engine)
                     .then_some(IntegrityAtom::RepresentsPrincipal { subject })
             };
-            if !creating
-                && column
-                    .write_ceiling
-                    .map(|id| self.plan.policies.get(&id).ok_or(RunFault::InvalidPlan))
-                    .transpose()?
-                    .and_then(|p| p.authorized_writers.as_ref())
-                    .is_none()
-            {
-                return Err(RunFault::PolicyUnavailable.into());
-            }
             if !self
                 .labels
                 .resolve(&written.label)?

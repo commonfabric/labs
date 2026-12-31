@@ -4222,6 +4222,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         let binding = Binding {
             idempotent: false,
             response_role: None,
+            plan: None,
             response_label: Default::default(),
             instance,
             handler: 99,

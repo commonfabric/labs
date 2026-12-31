@@ -1585,7 +1585,7 @@ impl Store {
             let writer = Writer {
                 db,
                 catalog,
-                installed: OnceCell::new(),
+                installed: RefCell::default(),
                 text_appends: RefCell::default(),
                 posting_budget: Cell::new(None),
                 text_merges: RefCell::default(),
@@ -2318,7 +2318,7 @@ pub struct Writer<'a> {
     db: &'a Database,
     catalog: &'a Catalog,
     // A schema change becomes visible only after its transaction commits.
-    installed: OnceCell<Catalog>,
+    installed: RefCell<Option<Catalog>>,
     text_resets: RefCell<BTreeMap<u32, Option<crate::search::Index>>>,
     text_work: Cell<TextWork>,
     text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
@@ -2373,27 +2373,28 @@ impl Writer<'_> {
 
     /// Adds storage for a verified linked plan on first instantiation. A linked
     /// declaration cannot migrate an existing relation or become the lineage root.
+    /// One batch can add several.
     pub fn install_child(&self, plan: &ExecutablePlan) -> Result<()> {
         if self.space_changes.borrow().is_some() {
             let bytes = commonfabric_core_ir::plan::encode_executable(plan)?;
             self.record_space_change(|| crate::space::replay::Mutation::Child(bytes));
         }
         self.write_op(|db| {
-            let mut catalog = self.catalog.clone();
+            let earlier = self.installed.take();
+            let before = earlier.as_ref().unwrap_or(self.catalog);
+            let mut catalog = before.clone();
             catalog.install(db, plan, false, &mut |_, _, _| {
                 Err(Error::Format("Child layout migration"))
             })?;
-            if self
-                .catalog
+            if before
                 .schemas
                 .iter()
                 .any(|(k, s)| catalog.schemas.get(k) != Some(s))
             {
                 return Err(Error::Format("Incompatible child layout"));
             }
-            self.installed
-                .set(catalog)
-                .map_err(|_| Error::Format("Multiple schema changes in one batch"))
+            self.installed.replace(Some(catalog));
+            Ok(())
         })
     }
 
@@ -2574,10 +2575,19 @@ impl Writer<'_> {
                 "INSERT OR IGNORE INTO meta VALUES ('plans_pending_checkpoint', x'01')",
                 [],
             )?;
-            self.installed
-                .set(catalog)
+            self.set_installed(catalog)
                 .map_err(|_| Error::Format("Multiple schema changes in one batch"))
         })
+    }
+
+    /// Keeps the only schema change of a batch.
+    fn set_installed(&self, catalog: Catalog) -> std::result::Result<(), Catalog> {
+        let mut installed = self.installed.borrow_mut();
+        if installed.is_some() {
+            return Err(catalog);
+        }
+        *installed = Some(catalog);
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -3433,12 +3443,29 @@ impl Snapshot<'_> {
             .pop())
     }
 
+    // Older spaces can lack these tables. Look up their names in the
+    // snapshot instead of walking the schema for every search site.
     fn has_directory_text_sites(&self) -> Result<bool> {
-        Ok(self.db.query(
-            "SELECT count(*) FROM sqlite_schema WHERE name IN ('directory_text_sites','search_formats')",
-            [],
-            |r| r.get::<_, usize>(0),
-        )? == [2])
+        Ok(!self
+            .db
+            .query(
+                "SELECT 1 FROM temp.pragma_table_info('directory_text_sites', 'main')
+             CROSS JOIN temp.pragma_table_info('search_formats', 'main') LIMIT 1",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty())
+    }
+
+    fn has_text_publications(&self) -> Result<bool> {
+        Ok(!self
+            .db
+            .query(
+                "SELECT 1 FROM temp.pragma_table_info('text_sites', 'main') LIMIT 1",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty())
     }
 
     /// Finds interrupted builds and retirements even when the current plan
@@ -3461,15 +3488,7 @@ impl Snapshot<'_> {
         &self,
         lineage: &[u8; 32],
     ) -> Result<std::collections::BTreeMap<Vec<u8>, u32>> {
-        if self
-            .db
-            .query(
-                "SELECT 1 FROM sqlite_schema WHERE name='text_sites'",
-                [],
-                |_| Ok(()),
-            )?
-            .is_empty()
-        {
+        if !self.has_text_publications()? {
             return Ok(Default::default());
         }
         Ok(self
@@ -3486,15 +3505,7 @@ impl Snapshot<'_> {
 
     /// Resolves a published site inside the same snapshot as its postings.
     pub fn text_site(&self, definition: &[u8]) -> Result<Option<u32>> {
-        if self
-            .db
-            .query(
-                "SELECT 1 FROM sqlite_schema WHERE name='text_sites'",
-                [],
-                |_| Ok(()),
-            )?
-            .is_empty()
-        {
+        if !self.has_text_publications()? {
             return Ok(None);
         }
         Ok(self

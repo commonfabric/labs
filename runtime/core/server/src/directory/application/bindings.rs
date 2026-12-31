@@ -304,6 +304,35 @@ fn slots(
     })
 }
 
+/// The columns of the session fields that the parts of a page keep. A browser
+/// that draws the parts reads and writes the fields there.
+pub(in crate::directory) fn part_sessions(
+    installed: &InstancePlan,
+    assets: &crate::http::PlanAssets,
+    store: &commonfabric_core_store::binding::Store,
+) -> HostResult<PlanTable<PlanHash, PlanTable<InputId, FieldUse>>> {
+    let mut parts = vec![];
+    for hash in assets.part_hashes([installed.hash])? {
+        let part = assets.entries.get(&hash).ok_or("Missing part")?;
+        let part = part.installed.verified();
+        let mut relations = part.relations.values();
+        if hash != installed.hash && relations.any(|r| r.scope == Scope::PerSession) {
+            parts.push((hash, part));
+        }
+    }
+    let mut sessions = PlanTable::new();
+    if !parts.is_empty()
+        && let Some(lock) = installed.part_lock(store)?
+    {
+        for (hash, part) in parts {
+            let mut fields = PlanTable::new();
+            crate::exec_core::cursor::session_inputs(&part, &lock, &mut fields)?;
+            sessions.insert(hash, fields);
+        }
+    }
+    Ok(sessions)
+}
+
 /// Outside links require a checked projection even on a branch. Local
 /// composition could send the source row alongside a withheld destination.
 fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets>) -> Option<bool> {
@@ -1435,6 +1464,7 @@ impl Subscription {
             let (caller, display) = policy.session(session, 0, labels).ok()?;
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
+            let calls = Default::default();
             let mut eval = Evaluator::new(
                 verified,
                 world,
@@ -1444,6 +1474,7 @@ impl Subscription {
                 &authority,
             );
             eval.prepared_search = prepared.as_ref();
+            eval.repeated_calls = Some(&calls);
             // A list in a view reads its rows through an input operator. Resolve
             // them in the viewer's snapshot for every client, because the
             // server evaluates the views of a client without the engine too.
@@ -1610,6 +1641,21 @@ impl Subscription {
             }
         }
         let mut policy = policy.clone();
+        if browser
+            && slots != Slots::Drawn
+            && let Some(assets) = assets
+        {
+            // Without the columns the browser cannot draw the parts that keep
+            // a session field. It still shows the rest of the page.
+            policy.children = part_sessions(installed, assets, live.core.store())
+                .inspect_err(|error| {
+                    let id = Id::from_bytes(policy.instance);
+                    let what = "The session fields of its parts cannot be read";
+                    live.application
+                        .report_once(id, installed.hash, what, error);
+                })
+                .unwrap_or_default();
+        }
         if browser
             && project
             && plan
@@ -3378,13 +3424,15 @@ export const Links=pattern((s:PatternState<State>)=>({
         }
     }
 
+    /// Recording an edit's author preserves the direct input mark. The mark
+    /// alone cannot meet a separate integrity requirement.
     #[test]
-    fn t_label_42_control_input_does_not_authorize_an_authorship_write() {
+    fn t_label_42_typed_text_keeps_its_mark_on_an_authored_field_but_needs_required_evidence() {
         check_link_copy(
             "s.authField=e.value;",
             "<a href={s.authField}>Auth</a>",
             LinkSource::TYPED,
-            LinkOutcome::NoWriter,
+            LinkOutcome::Direct,
         );
         check_link_copy(
             "s.required=e.value;",
@@ -3398,7 +3446,6 @@ export const Links=pattern((s:PatternState<State>)=>({
     enum LinkOutcome {
         Direct,
         Withheld,
-        NoWriter,
         MissingIntegrity,
     }
 
@@ -3568,17 +3615,13 @@ type State = {{"#,
             let released = match outcome {
                 LinkOutcome::Direct => channel == "person",
                 LinkOutcome::Withheld => false,
-                LinkOutcome::NoWriter | LinkOutcome::MissingIntegrity => {
+                LinkOutcome::MissingIntegrity => {
                     use commonfabric_core_exec::runtime::RunFault;
                     let run = eval
                         .trace_handler(handler, args.clone(), 1, &mut labels, 1_000_000)
                         .unwrap();
                     let fault = run.result.unwrap_err().fault;
-                    if matches!(outcome, LinkOutcome::NoWriter) {
-                        assert_eq!(fault, RunFault::PolicyUnavailable);
-                    } else {
-                        assert!(matches!(fault, RunFault::WriteRefused(_)), "{fault:?}");
-                    }
+                    assert!(matches!(fault, RunFault::WriteRefused(_)), "{fault:?}");
                     assert_eq!(
                         eval.handler(handler, args, 1, &mut labels, 1_000_000),
                         Err(commonfabric_core_exec::Refusal::Refused)

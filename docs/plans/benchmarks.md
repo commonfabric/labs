@@ -79,8 +79,9 @@ What exists:
   limits at two sizes, on each pull request that changes the server, the compiler
   or one of those apps. See
   [Limits on the work of an action](../development/BENCHMARKS.md#limits-on-the-work-of-an-action).
-- `deno task bench-pages --check` compares bytes, rows, transactions and syncs of
-  the pages in its list, at one size, on `main` every four hours.
+- `deno task bench-pages --check` compares bytes, rows, SQLite read steps,
+  transactions and syncs of the pages in its list, at one size, on `main`
+  every four hours.
 - The server test `work_of_a_press` compares how rows, projections, transactions
   and syncs grow with the cards of a page and with the people who have it open.
   It uses small patterns written for it. See
@@ -196,7 +197,7 @@ The order puts first what people use most and what nothing measures today.
 | 5 | **A person's first visit.** Create a Home, a profile and a first room, from an empty browser. | It is every new person's first impression. The old report had it at 11.4 s for the Home alone. | The onboarding work | Built: `deno task bench-first-visit`, described in [Benchmarks](../development/BENCHMARKS.md#a-persons-first-visit). |
 | 6 | **Compile, check and install a pattern.** One small and one large pattern. | Pattern authors and agents wait for this many times a day. Nothing times it. | Pattern authors, agents | Small: it runs `cf` commands. |
 | 7 | **Information-flow checks as labels grow.** A commit with 10, 100 and 1,000 different labels. | The check runs on every write. The charts show its time at the three sizes. The nightly server comparison includes them. | Runtime and security developers | Built: the `labels` workload of `gate-a`, described in [Benchmarks](../development/BENCHMARKS.md#how-the-information-flow-check-grows). |
-| 8 | **Many watchers of one space.** 10, 100 and 500 people watch while one writes. | One busy room was the lowest limit found in the December 15 load test. | Runtime developers; capacity planning | Medium: `load.py` has most of it. |
+| 8 | **Many watchers of one space.** 10 or 60 people watch while one writes. 100 and 500 are not measured, because a server lets 64 web pages have one space open at the same time. | One busy room was the lowest limit found in the December 15 load test. | Runtime developers; capacity planning | Built: `deno task bench-watchers`, described in [Benchmarks](../development/BENCHMARKS.md#an-edit-that-many-people-watch). |
 
 Build these only when a page timing points to them: the time for an event to
 cross from the page to the worker, the time to show a long list, and the file
@@ -226,7 +227,7 @@ Each step is one item. Steps on one line can be built at the same time.
    (1) of this step are built.
 3. Nightly page timings (2), after the Topics check lands. Information-flow
    growth (7) of this step is built.
-4. Many watchers (8). Several people at once (4) and a person's first visit (5) of
+4. A person's first visit (5), several people at once (4) and many watchers (8) of
    this step are built.
 
 The Topics page stays with `topics-bench-real-shape`.

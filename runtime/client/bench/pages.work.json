@@ -42,39 +42,48 @@
   },
   "topics": {
     "load": {
-      "bytes": 131399,
-      "rows": 118,
+      "bytes": 94977,
+      "rows": 70,
       "syncs": 0,
-      "transactions": 0
+      "transactions": 0,
+      "readSteps": 2269
     },
     "presses": {
       "#1 First topic*": {
         "local": true,
         "bytes": 8564,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 50,
+        "readSteps": 635
       },
       "#2 Second topic*": {
         "local": true,
         "bytes": 8566,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 19,
+        "readSteps": 635
       },
       "Words": {
         "local": true,
         "bytes": 6723,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 19,
+        "readSteps": 635
       },
       "Activity": {
         "local": true,
         "bytes": 6723,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 19,
+        "readSteps": 635
       }
     }
   },
@@ -220,7 +229,7 @@
       "Reset Game": {
         "local": true,
         "bytes": 14359,
-        "rows": 112,
+        "rows": 13,
         "syncs": 1,
         "transactions": 1
       },
@@ -256,14 +265,14 @@
         "transactions": 1
       },
       "Increment Counter 3": {
-        "local": false,
+        "local": true,
         "bytes": 6007,
         "rows": 36,
         "syncs": 1,
         "transactions": 1
       },
       "Decrement Counter 3": {
-        "local": false,
+        "local": true,
         "bytes": 6007,
         "rows": 39,
         "syncs": 1,
@@ -312,61 +321,65 @@
   },
   "bar-42": {
     "load": {
-      "bytes": 556455,
-      "rows": 126,
+      "bytes": 270952,
+      "rows": 65,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "Bar 10*": {
-        "local": false,
-        "bytes": 68149,
+        "local": true,
+        "bytes": 41416,
         "rows": 27,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 27
       },
       "Bar 11*": {
-        "local": false,
-        "bytes": 68149,
+        "local": true,
+        "bytes": 41416,
         "rows": 27,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 27
       },
       "plans it": {
-        "local": false,
-        "bytes": 79588,
+        "local": true,
+        "bytes": 46826,
         "rows": 27,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 27
       },
       "opens it": {
-        "local": false,
-        "bytes": 76820,
+        "local": true,
+        "bytes": 46190,
         "rows": 27,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 27
       }
     }
   },
   "cuttings": {
     "load": {
-      "bytes": 460893,
-      "rows": 121,
+      "bytes": 205847,
+      "rows": 65,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "Jam jar": {
-        "local": false,
-        "bytes": 9843,
-        "rows": 32,
+        "local": true,
+        "bytes": 8795,
+        "rows": 31,
         "syncs": 1,
         "transactions": 1
       },
       "Clay pot": {
-        "local": false,
-        "bytes": 9843,
-        "rows": 32,
+        "local": true,
+        "bytes": 8796,
+        "rows": 31,
         "syncs": 1,
         "transactions": 1
       }
