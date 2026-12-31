@@ -1954,11 +1954,18 @@ async fn a_pattern_that_is_left_out_of_a_part_is_absent_there() {
         )
     };
     let cards = ["LeftOut", "Empty", "Chosen"].map(card).concat();
-    for drawn in ["", "{s.pool.map(e=><e.kind/>)}"] {
+    // The server draws the parts of a page that can show instances.
+    for (field, drawn) in [
+        ("", ""),
+        (
+            "cards:Default<{card:InstanceRef<{title:string}>}[],[]>;",
+            "{s.cards.map(e=><section>{e.card}</section>)}",
+        ),
+    ] {
         let source = format!(
-            r#"import {{handler,isUnavailable,pattern,UI,type Default,type JSX,type PatternRef,type PatternState}} from "@commonfabric/pattern-language";
+            r#"import {{handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState}} from "@commonfabric/pattern-language";
 type Kind = PatternRef<{{}},{{[UI]:JSX.Element}}>;
-type State = {{count:Default<number,0>;pool:Default<{{kind:Kind}}[],[]>;chosen?:Kind;empty?:Kind}};
+type State = {{{field}count:Default<number,0>;pool:Default<{{kind:Kind}}[],[]>;chosen?:Kind;empty?:Kind}};
 const Rule = pattern((s:PatternState<{{text:Default<string,"a rule">}}>)=>({{[UI]:<i>{{s.text}}</i>}}));
 {cards}const fill = handler<void,State>((_,s)=>{{
     s.pool.push({{kind:Rule.bind({{}})}});

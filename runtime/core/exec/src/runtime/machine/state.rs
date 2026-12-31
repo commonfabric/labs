@@ -328,7 +328,8 @@ impl Machine<'_, '_, '_> {
 
     /// Reads the field from the current overlay. A handler cannot read a pattern
     /// that is not resolved, not even in a guard (VIEW-84). Elsewhere the reason
-    /// stands in place of the pattern: a guard answers, and any other use fails.
+    /// stands in place of the pattern: a guard and a comparison with `undefined`
+    /// answer, and every other use fails.
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let stored = self.overlay.reads.stored;
         let value = self.read_stored_field(key, field, link)?;
