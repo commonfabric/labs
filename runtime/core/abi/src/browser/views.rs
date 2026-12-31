@@ -943,6 +943,12 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
     };
     let bytes = encoded(&result);
     assert_eq!(decoded(&bytes).unwrap(), result);
+    // Two kept fields, one withheld field and one withheld list.
+    let mut label = Writer::payload();
+    evidence::encode(&mut label, &Label::default()).unwrap();
+    let label_bytes = label.finish().len();
+    let kept = bytes.len() + 4 * label_bytes;
+    assert_eq!(server::session_result_bytes(&result), Some(kept));
     assert!(decoded(&bytes[..bytes.len() - 1]).is_err());
     let mut turned = result.clone();
     turned.changes.lists.as_mut().unwrap().reverse();
@@ -984,6 +990,10 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
     let mut alone = result.clone();
     alone.changes.lists = None;
     assert_eq!(decoded(&encoded(&alone)).unwrap(), alone);
+    assert_eq!(
+        server::session_result_bytes(&alone),
+        Some(encoded(&alone).len() + 2 * label_bytes)
+    );
     alone.changes.kept.reverse();
     assert!(matches!(decoded(&encoded(&alone)), Err(Error::Encoding)));
     // A withheld list says nothing about its rows.

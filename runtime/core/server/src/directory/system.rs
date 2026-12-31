@@ -152,6 +152,10 @@ pub static HOME_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
                 include_str!("../../../../../patterns/system/home/main.tsx"),
             ),
             (
+                "asks.tsx",
+                include_str!("../../../../../patterns/system/home/asks.tsx"),
+            ),
+            (
                 "cards.tsx",
                 include_str!("../../../../../patterns/system/home/cards.tsx"),
             ),
@@ -183,7 +187,13 @@ pub static PROFILE_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::compile(
         &[("main.tsx", PROFILE_SOURCE)],
         Some(content_hash(br#"["Profile"]"#)),
-        BTreeMap::new(),
+        BTreeMap::from([(
+            "handlers".into(),
+            LockEdits {
+                retire: vec!["entry#visibilityChanged".into()],
+                ..Default::default()
+            },
+        )]),
     )
 });
 mod publication;

@@ -395,7 +395,7 @@ impl Peer {
                         .unwrap()
                     }
                     Action::Event(e) => {
-                        assert_eq!(e.authority, EventAuthority::Ordinary);
+                        assert_eq!(e.authority, EventAuthority::Export);
                         if case == Case::Paired {
                             use commonfabric_core_protocol::argument::{
                                 Argument, encode_arguments,
@@ -1034,6 +1034,26 @@ fn t_tool_5_16_terminal_replies_are_never_retried() {
         assert_eq!(d["class"], class);
         assert_eq!(d["correctable"], matches!(class, "invalid" | "not-found"));
     }
+}
+
+#[test]
+fn run_26_the_person_who_delegated_is_the_subject_of_typed_text() {
+    let (peer, mut profile) = Peer::start(&["orders"]);
+    let issuer = peer.owner.did().to_string();
+    // A second, optional provider cannot open. Its absent delegation
+    // should neither block this command nor change who gave it.
+    let mut absent = profile["providers"][0].clone();
+    absent["name"] = json!("absent");
+    absent["required"] = json!(false);
+    absent["tools"] = json!([]);
+    absent["source"]["built_in"]["settings"]["delegation"] = json!([]);
+    profile["providers"].as_array_mut().unwrap().push(absent);
+    let worker = thread::spawn(move || peer.run(Case::Read));
+    let world = World::new(vec![calls("orders", json!({})), says("Done.")], profile);
+    let result = world.output("run", &["--profile", "main", "Read my orders."]);
+    assert!(result.status.success(), "{result:?}");
+    worker.join().unwrap();
+    assert_eq!(world.command_subject(), issuer);
 }
 
 #[test]

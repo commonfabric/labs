@@ -166,11 +166,10 @@ four functions for nested values.
    `passed_on`. Convert the rows
    "pass on" of the table outside `state.rs`. `passed_on` is used only if the
    result has the same stored encoding as its source. A record that
-   `canonical_distinct` rebuilds is a new record; its fields keep theirs. Remove
-   the repair of direct copies, and the code that takes the mark from a value of
-   another server (`resolve` and `remote_ingest` in `exec/src/remote/`, which
-   change 10 of plan 9 deletes; first find what drops or keeps the mark on the
-   path of `cf-peer/1`), so that a typed link opens there too. Tests:
+   `canonical_distinct` rebuilds is a new record. Its fields keep theirs. Remove
+   the repair of direct copies. The test in
+   `server/tests/peer_protocol/two_servers.rs` checks that the mark reaches
+   another server over `cf-peer/1`. Tests:
    `exec/tests/execution/authorship.rs` gets a table of operations, each with
    one author, two authors, and a private choice that must keep the text from a
    second person; `workloads/tests/pattern_test.rs` shows a text of another

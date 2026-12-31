@@ -32,6 +32,8 @@ pub(crate) struct Record {
     pub id: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub invocation: crate::registry::Invocation,
     pub commit: String,
     /// The skill's directory in the repository, empty for its root.
     pub directory: String,

@@ -67,6 +67,7 @@ use commonfabric_core_protocol::wire;
 pub use browser::outcome;
 pub use browser::server::{
     ViewEncoding, encode_first, encode_first_for, encode_frame, encode_frame_for,
+    session_result_bytes,
 };
 #[cfg(feature = "tooling")]
 pub use browser::server::{join_frame_identifiers, join_frame_policies};

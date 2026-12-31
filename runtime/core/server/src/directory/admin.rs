@@ -7,10 +7,11 @@ use crate::{
     protocol::{EventMessage, ReasonClass, Unsupported},
 };
 use commonfabric_core_abi::space::read_arguments;
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay, Role};
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{InputId, LineageId},
+    plan::{ExecutablePlan, InputId, LineageId},
 };
 use commonfabric_core_store::{
     binding::Error,
@@ -81,6 +82,81 @@ impl Live {
             .extend_from_slice(shape.confidentiality());
         *class = self.core.admin_class(label)?;
         Ok(())
+    }
+
+    /// Adds the readers that the place of a bound value declares through the
+    /// person who binds it (LABEL-130).
+    fn keep_readers(
+        &mut self,
+        plan: &ExecutablePlan,
+        lock: Option<&[u8]>,
+        bindings: &mut BTreeMap<InputId, Binding>,
+        input: InputId,
+        actor: PrincipalId,
+        owner: Option<Id>,
+    ) -> Result<()> {
+        let value = matches!(
+            bindings.get(&input).map(|binding| &binding.source),
+            Some(Source::Value(_) | Source::Reference(_) | Source::Instance(_))
+        );
+        let mut policies = plan.policies.values();
+        if !value || !policies.any(|policy| policy.confidentiality.names_actor()) {
+            return Ok(());
+        }
+        // The lock names the columns of a plan. Without one it has none.
+        let Some(lock) = lock else {
+            return Ok(());
+        };
+        let lock = std::str::from_utf8(lock).map_err(|_| invalid())?;
+        let lock = PlanLock::parse(lock).map_err(|_| invalid())?;
+        let columns = super::application::input_columns(plan, &lock, bindings);
+        let columns = columns.ok_or_else(invalid)?;
+        let Some(place) = columns.get(&input) else {
+            return Ok(());
+        };
+        let mut classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
+            .map_err(|_| invalid())?;
+        let space = Some(self.core.space_id());
+        let (relation, field) = (place.relation, Some(place.field));
+        let label = arguments::stored_readers(plan, space, relation, field, actor, || {
+            // A role can name the person that a field of another instance holds.
+            self.core.store().read(|snapshot| {
+                let present = if let Some(owner) = owner {
+                    let lenders = arguments::lenders(plan, bindings);
+                    arguments::Present::stored(
+                        snapshot,
+                        plan,
+                        Some(&lock),
+                        owner,
+                        bindings,
+                        &lenders,
+                    )?
+                } else {
+                    arguments::Present::default()
+                };
+                let declared = |hash| {
+                    let bytes = snapshot.plan_bytes(hash)?;
+                    let plans = &self.application.plans;
+                    Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
+                };
+                let policies = plan.policies.values().collect::<Vec<_>>();
+                let roles = arguments::policy_roles(
+                    snapshot,
+                    &mut classes,
+                    &policies,
+                    bindings,
+                    &present,
+                    declared,
+                    |_| {},
+                )?;
+                Ok(Some(arguments::people(roles)))
+            })
+        })?;
+        if label.confidentiality.is_empty() {
+            return Ok(());
+        }
+        let binding = bindings.get_mut(&input).ok_or_else(invalid)?;
+        self.stamp_binding(binding, &label)
     }
 
     /// Labeled inputs use a value and a label class. A row link also names
@@ -353,6 +429,17 @@ impl Live {
                         .derived
                         .extend(resolved.empty_members.iter().copied());
                 }
+                let given = resolved.bindings.keys().copied().collect::<Vec<_>>();
+                for input in given {
+                    self.keep_readers(
+                        &plan,
+                        lock.as_deref(),
+                        &mut resolved.bindings,
+                        input,
+                        actor,
+                        None,
+                    )?;
+                }
                 // RULING-PENDING(IDENT-26) A non-root creation has no
                 // separate declared existence argument on this wire.
                 let existence = if let Some(floor) = &floor {
@@ -369,7 +456,7 @@ impl Live {
                     if !*root || actor.0 != self.core.space_id() {
                         return Err(invalid());
                     }
-                    if session.acts_for || !peer.verified.unrestricted() {
+                    if !peer.verified.permits_creation() {
                         return Err(ReasonClass::SCOPE.into());
                     }
                     Some(bytes(arg(4)?)?)
@@ -434,7 +521,7 @@ impl Live {
                     .instance_plan(peer, instance, None)
                     .ok_or(ReasonClass::NotFound)?;
                 let mut resolved = arguments::Inputs::default();
-                let mut binding = if resolved.instance(
+                let binding = if resolved.instance(
                     self,
                     peer,
                     &installed.plan,
@@ -446,6 +533,19 @@ impl Live {
                 } else {
                     self.binding(peer, arg(3)?)?
                 };
+                // The other inputs name the people of each role.
+                let owner = Id::from_bytes(instance);
+                let mut bindings = self.core.store().read(|s| s.bindings(owner))?;
+                bindings.insert(input, binding);
+                self.keep_readers(
+                    &installed.plan,
+                    installed.lock.as_deref(),
+                    &mut bindings,
+                    input,
+                    actor,
+                    Some(owner),
+                )?;
+                let mut binding = bindings.remove(&input).ok_or_else(invalid)?;
                 if let Some(floor) = &floor {
                     self.stamp_binding(&mut binding, floor)?;
                 }

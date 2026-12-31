@@ -86,6 +86,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("cause", "enum"),
             ("evidenceDigest?", "bytes"),
             ("surface?", "enum"),
+            ("pattern?", "bytes"),
         ],
         5 => &[
             ("note", "bytes"),
@@ -235,9 +236,7 @@ pub(super) fn space_label(live: &Live, peer: &super::Peer) -> Label {
 
 pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &Live) -> Described {
     let space = live.core.space_id();
-    let home = peer.session.principal.0 == space
-        && !peer.session.acts_for
-        && peer.verified.owner_metadata();
+    let home = peer.session.principal.0 == space && peer.verified.owner_metadata();
     // A read delegation alone covers rows, and of the space's own views only
     // `row` and the two that need no role.
     let direct = peer.direct_read(live).is_some();
@@ -280,11 +279,11 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
             continue;
         }
         let mut e = export(verb as u32, name, ExportKind::Verb);
-        e.needs_person = super::routing::needs_person(verb);
+        e.needs_person = verb.reviewed();
         e.event = Some(fields(match verb {
             Grant => &[("subject", "bytes"), ("role", "enum")],
             Revoke => &[("subject", "bytes")],
-            Delete => &[("space", "bytes")],
+            Delete => &[("space", "bytes"), ("onlyIfUnshared?", "bool")],
             Invite => &[
                 ("id", "bytes"),
                 ("role", "enum"),
@@ -407,9 +406,8 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
             } else {
                 Type::Scalar("unit".into())
             });
-            e.needs_person = (verb as u32) < 25;
             e.requirements.push("owner".into());
-            e.callable = Some(if role.is_owner() && peer.permits_follow(name, verb) {
+            e.callable = Some(if role.is_owner() && peer.permits_follow(name) {
                 Callable::AtCommit
             } else {
                 Callable::DoesNotMeet
@@ -575,7 +573,7 @@ impl Live {
         direct: bool,
         label: &commonfabric_core_kernel::FactoredLabel,
         labels: &commonfabric_core_store::labels::LabelStore,
-        branch: Option<u64>,
+        reader: Option<commonfabric_core_store::events::PrincipalId>,
     ) -> bool {
         let allows = |person| {
             let limit = if person == peer.session.principal {
@@ -589,8 +587,7 @@ impl Live {
             };
             crate::describe::clearance(person, labels, limit.as_ref()).allows(label)
         };
-        direct && allows(peer.session.principal)
-            || branch.is_none() && peer.reader(self).is_some_and(allows)
+        direct && allows(peer.session.principal) || reader.is_some_and(allows)
     }
 
     /// The person of this session, who follows the delegated exports of an
@@ -603,21 +600,29 @@ impl Live {
         // A policy that names the current person means the one whose access this
         // read uses. A session that may not read here itself reads for another
         // person, and only with the access of that person.
-        let access = peer.access(self);
         let reads = peer.direct_read(self).is_some_and(|role| role.can_read());
-        let reader = || peer.reader(self).filter(|_| branch.is_none());
-        let person = (!reads).then(reader).flatten();
-        let direct = person.is_none() && access.is_some();
-        crate::resolve::PathReader::new(
+        let grant = peer.reader(self).filter(|_| branch.is_none());
+        let person = grant.filter(|_| !reads);
+        let direct = person.is_none() && peer.access(self).is_some();
+        let admits = |direct, reader| {
+            Box::new(
+                move |label: &Label, labels: &commonfabric_core_store::labels::LabelStore| {
+                    label
+                        .clone()
+                        .try_into()
+                        .is_ok_and(|shape| self.admits(peer, direct, &shape, labels, reader))
+                },
+            )
+        };
+        let path = crate::resolve::PathReader::new(
             crate::auth::did(&person.unwrap_or(peer.session.principal).0),
-            Box::new(move |label, labels| {
-                label
-                    .clone()
-                    .try_into()
-                    .is_ok_and(|shape| self.admits(peer, direct, &shape, labels, branch))
-            }),
+            admits(direct, person),
         )
-        .with_plans(&self.application.plans)
+        .with_plans(&self.application.plans);
+        match grant.filter(|_| reads) {
+            Some(owner) => path.with_grant(crate::auth::did(&owner.0), admits(false, grant)),
+            None => path,
+        }
     }
 
     /// Checks current authority and existence labels on a retained instance.
@@ -662,7 +667,15 @@ impl Live {
                 confidentiality: l.confidentiality().to_vec(),
                 integrity: l.integrity().to_vec(),
             };
-            if !l.exchange_units().is_empty() || !self.admits(peer, direct, l, &labels, branch) {
+            if !l.exchange_units().is_empty()
+                || !self.admits(
+                    peer,
+                    direct,
+                    l,
+                    &labels,
+                    peer.reader(self).filter(|_| branch.is_none()),
+                )
+            {
                 return Ok(None);
             }
             label
@@ -1470,7 +1483,6 @@ impl Demand {
             }
             14 => {
                 if actor.0 != live.core.space_id()
-                    || peer.session.acts_for
                     || !peer.verified.owner_metadata()
                     || branch.is_some()
                 {
@@ -1547,6 +1559,7 @@ impl Demand {
                             Some(cause(c.cause)),
                             c.evidence_digest.map(|b| Value::Bytes(b.to_vec())),
                             c.surface.map(|s| Value::Enum(s as u32)),
+                            c.pattern.map(|hash| Value::Bytes(hash.to_vec())),
                         ],
                     );
                 }

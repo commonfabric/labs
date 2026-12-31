@@ -51,7 +51,11 @@ import {
   projectionFor,
 } from "./pattern-history.ts";
 import { proposalsPanel } from "./proposals.ts";
-import { endDismissal, resumeInterrupted } from "./space-act.ts";
+import {
+  endDismissal,
+  reconcileMembership,
+  resumeInterrupted,
+} from "./space-act.ts";
 import { SAY_SO_MS } from "./waiting.ts";
 
 export { type Connect, directoryFor, localSpace } from "./membership.ts";
@@ -173,6 +177,9 @@ export async function reservedInstance(
 
 /** Keeps the page of a pattern across a lost connection. */
 export interface PatternFrame {
+  /** Rechecks the listed membership after the space ends this view. */
+  withdrawn(): Promise<void>;
+
   /** Says on the page that the connection is gone, and keeps the rest. */
   interrupted(): void;
 
@@ -483,15 +490,27 @@ async function drawPanels(
   const connection = await connecting;
   // The page outlives its connection. `reconnected` replaces the driver.
   let { driver } = connection;
+  const { personalLink, personalTitle } = navigation;
+  personalLink.title = principal;
   let liveRootTitle: string | undefined;
-  let currentLink: HTMLAnchorElement | undefined;
+  let currentLink: HTMLAnchorElement | undefined = did === principal
+    ? personalLink
+    : undefined;
 
   function labelSpace(link: HTMLAnchorElement, value?: string) {
     // A menu read can finish after the root starts publishing titles.
     const label = liveRootTitle !== undefined && link === currentLink
       ? liveRootTitle
       : value;
-    link.textContent = label?.trim() || "Space · " + link.title.slice(-6);
+    if (link === personalLink) {
+      personalTitle.textContent = label?.trim() || "Personal space";
+      personalLink.setAttribute(
+        "aria-label",
+        label?.trim() ? `Personal space · ${label.trim()}` : "Personal space",
+      );
+    } else {
+      link.textContent = label?.trim() || "Space · " + link.title.slice(-6);
+    }
   }
 
   // A closed picker and rows below its scroll window need no reads. The
@@ -508,6 +527,7 @@ async function drawPanels(
       ).finally(() => reading.delete(link));
     }
   }, { root: menu });
+  titles.observe(personalLink);
 
   async function create() {
     const creator = await connect(did);
@@ -555,7 +575,8 @@ async function drawPanels(
   /** Reads everything around the page's own content once more. */
   async function readAgain(connection: DeviceConnection, recordVisit: boolean) {
     titles.disconnect();
-    currentLink = undefined;
+    currentLink = did === principal ? personalLink : undefined;
+    titles.observe(personalLink);
     clearSidebar();
     await Promise.all([
       showProposals(connection),
@@ -764,6 +785,13 @@ async function drawPanels(
       interruption.setAttribute("role", "status");
       return {
         frame: {
+          async withdrawn() {
+            if (state.embed || self !== top || did === principal) return;
+            if (await reconcileMembership(connect, await directory(), did)) {
+              clearSidebar();
+              await registeredSidebar(false);
+            }
+          },
           interrupted() {
             page.append(interruption);
           },

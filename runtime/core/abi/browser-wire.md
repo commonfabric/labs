@@ -126,12 +126,18 @@ canonical envelopes.
   correlates request IDs before dispatch. It replaces the sequence with a
   contiguous u64 delivery number starting at one. The tag's high nibble
   identifies a live delivery (0), replacement first (1), deferred frame fragment
-  (2), or window refusal (3). The reply echoes the applied number followed by a
-  sorted list of the hashes of the plans that the core holds. After a first,
-  this list has no other version of the pattern that the view shows, and the
-  host sends it when it continues that view. If the core canceled events, a list
-  of their identifiers follows the hashes. A gap or repeat fails the call. The
-  host advances confirmed positions, settles events, and stops retries for
+  (2), window refusal (3), first without a paint (4), frame that reuses mounts
+  (5), or frame answering an outcome query (6 without mount reuse and 7 with
+  it). The host also uses 6 for receipts whose deltas it dropped after a
+  sequence gap. Kinds 6 and 7 put a list of bytes after the delivery number, one
+  per outcome in order. A 1 marks a recovered receipt and a 0 a live answer. A
+  new baseline can already include the stored writes of a press whose receipt
+  the page recovered (CLIENT-144). The reply echoes the applied number followed
+  by a sorted list of the hashes of the plans that the core holds. After a
+  first, this list has no other version of the pattern that the view shows, and
+  the host sends it when it continues that view. If the core canceled events, a
+  list of their identifiers follows the hashes. A gap or repeat fails the call.
+  The host advances confirmed positions, settles events, and stops retries for
   canceled events on this acknowledgment, before the next paint.
 - Before delivering views from a new authenticated session to a retained core,
   the host calls `deliver` with a local reconnect control. Its CRAB header is
@@ -502,6 +508,7 @@ numbers, and 2 session local.
 | TextLost    | 15  | Nothing. See below                                                     |
 | ViewRefused | 16  | u32 subscription whose view is withheld                                |
 | Ended       | 17  | u32 subscription ended by the server                                   |
+| Unreturned  | 18  | Event identifier. See below                                            |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
 on. Its element is gone, or stands for another row, template or view, or two new
@@ -511,6 +518,10 @@ delivery (CLIENT-65).
 
 A TextLost command follows the first paint of a new version of the pattern that
 has no place for a text that the person typed (CLIENT-26).
+
+An Unreturned command names an event that was saved without telling the page
+what it changed in the tab. The core could not find it out itself. The host
+shows a message if it had to ask for the outcome (CLIENT-144).
 
 No view has instance 0. An Unmount of it is only the first command of the core's
 first tick. It tells the host to remove everything that it painted from the

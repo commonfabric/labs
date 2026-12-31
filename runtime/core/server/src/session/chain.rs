@@ -746,6 +746,13 @@ impl Verified {
         }
     }
 
+    /// Creating a space makes the principal its first owner. The new space
+    /// must already be in scope before it has a member list.
+    pub(crate) fn permits_creation(&self) -> bool {
+        let scope = &self.authority.scope;
+        scope.spaces == Covered::All && scope.role == Ceiling::Owner
+    }
+
     pub(crate) fn unrestricted(&self) -> bool {
         let scope = &self.authority.scope;
         !self.authority.acts_for
