@@ -370,10 +370,11 @@ impl Execution<'_> {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         };
         let sender = &participants[from];
-        // A merge could not send the call again.
-        if sender.installed.branch.is_some() {
-            return Err(ReasonClass::Unsupported(Unsupported::Branch));
-        }
+        let branch = sender
+            .installed
+            .branch
+            .as_ref()
+            .map(|(view, _)| view.branch_id);
         let decided = labels
             .join_ids(&entry.label, &target.label)
             .map_err(unlabeled)?;
@@ -408,10 +409,11 @@ impl Execution<'_> {
         let passed = live
             .member_owner_with(
                 peer,
-                &live.path_reader(peer, None),
+                &live.path_reader(peer, branch),
                 *id.as_bytes(),
                 &contract_verb.name,
                 creation,
+                branch,
             )
             .map_err(|error| match error {
                 AdminError::Refused(class) => class,
@@ -671,19 +673,26 @@ impl Execution<'_> {
     ) -> Result<Participant<'static>, ReasonClass> {
         let mut execution = live.execution();
         execution.creation = creation;
+        execution.replaying = self.replaying;
         let mut projection = execution
             .composed(
                 peer,
                 &installed,
                 labels,
                 &Trail::new(id),
-                ProjectionFor::Handler(calls.written),
+                ProjectionFor::Handler(PrincipalId(calls.event.principal), calls.written),
             )
             .ok_or(ReasonClass::Policy)?;
         *labels = std::mem::take(&mut projection.labels);
         let (mut caller, _) = projection.policy.session(&projection.session, 0, labels)?;
         if let Input::Call(call) = calls.input {
             caller.bind_session_key(call.session_key.into());
+        } else if let Input::Verb(_, _, _, Origin::Replay { signer, .. }) = calls.input {
+            if let Some(key) = signer {
+                caller.bind_session_key(did(&key).as_str().into());
+            } else {
+                caller.clear_session_key();
+            }
         } else if peer.detached {
             caller.clear_session_key();
         } else {
@@ -769,7 +778,7 @@ impl Execution<'_> {
             std::mem::take(&mut part.world),
             calls.revision,
         );
-        let trail = Trail::outside();
+        let trail = Trail::argument(&part.installed);
         let mut protected = BTreeMap::new();
         for (id, interface) in edges {
             let target = self.foreign_instance(calls.known, id)?;
