@@ -681,6 +681,14 @@ impl LabelStore {
         Ok(self.dictionary.join_ids(left, right)?)
     }
 
+    /// Passes on an unchanged field with the limits of what selected it.
+    pub fn passed_on(&mut self, field: &TimedLabel, selection: &TimedLabel) -> Result<TimedLabel> {
+        let by = self.dictionary.observed(selection)?;
+        Ok(self
+            .dictionary
+            .passed_on(&[field], commonfabric_core_kernel::LedBy::Data(&by))?)
+    }
+
     /// Checks writer-fit with the store's kernel dictionary and memo position.
     pub fn can_write(&mut self, source: &TimedLabel, destination: &TimedLabel) -> Result<bool> {
         Ok(self.dictionary.can_write_ids(source, destination)?)

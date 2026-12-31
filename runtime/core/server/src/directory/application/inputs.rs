@@ -1538,7 +1538,6 @@ pub(crate) fn reference(
             LabelPosition::RowDerived
         };
         let own = labels.row_label(snapshot, key, &stored, field).ok()?;
-        label = labels.join(&label, &own).ok()?;
         for position in [
             LabelPosition::RowDeclared,
             LabelPosition::RowExistence,
@@ -1547,6 +1546,7 @@ pub(crate) fn reference(
             let part = labels.row_label(snapshot, key, &stored, position).ok()?;
             label = labels.join(&label, &part).ok()?;
         }
+        let label = labels.passed_on(&own, &label).ok()?;
         let evidence = Label {
             confidentiality: vec![],
             integrity: labels.dictionary().resolve(&own).ok()?.integrity().to_vec(),

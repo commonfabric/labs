@@ -164,7 +164,10 @@ carried in the plan and stored in the `policies` table.
   and a separate expiry clause, and each taster alone satisfies it.
 - **LABEL-11.** Authorship, the principal a row represents, and the
   principal authorized to write it are three separate declarations and stay
-  separate through to the check.
+  separate through to the check. An authorship declaration records the writer
+  of each edit. A separate list of writers still limits who can edit. An
+  optional field declared with `RepresentsCurrentUser` represents nobody when
+  empty. When present, its value identifies the acting principal.
 - **LABEL-12.** An integrity requirement keeps every parameter the
   specification gives its atom. A requirement that binds a source, a role, a
   surface, and a value digest is checked against all of them.
@@ -499,7 +502,11 @@ the meaning. In summary:
   its position, an element of a list made with `concat`, `with`, `toSpliced`,
   or `toSorted`, a value of a `Map`, the result of an arm or of a loop, an
   argument and a result of a call, a value held in a local, and a value that
-  an instance reads from the output of another one. What led to the choice
+  an instance reads from the output of another one. An input linked to a
+  field takes that field's evidence at each read. The class supplied with a
+  link or a literal contributes only confidentiality. The server records who
+  submitted a literal from the authenticated session (§4.9.6, LABEL-112),
+  including when a delegate adds limits on its readers. What led to the choice
   adds its confidentiality and takes no integrity away (§8.9.2): the
   condition, the position, and the branch label. A text that Ada wrote is
   therefore Ada's wherever a pattern shows it, stores it from a firing

@@ -368,6 +368,10 @@ impl Machine<'_, '_, '_> {
             .floor
             .map(|id| self.plan.policies.get(&id).ok_or(RunFault::InvalidPlan))
             .transpose()?;
+        let mut written = value;
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
+            written = inner;
+        }
         let mut evidence = Vec::new();
         // SPEC-PENDING https://github.com/commonfabric/specs/pull/50
         for (atom, kind) in policy
@@ -429,7 +433,8 @@ impl Machine<'_, '_, '_> {
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
-                match &*value.value {
+                match &*written.value {
+                    Value::Undefined if column.ty.optional => continue,
                     Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
                     Value::Reference(Reference::Row(row))
                         if self.represented_rows.get(row) == Some(&subject) => {}
@@ -440,25 +445,11 @@ impl Machine<'_, '_, '_> {
                 (self.environment.origin != EventOrigin::Engine)
                     .then_some(IntegrityAtom::RepresentsPrincipal { subject })
             };
-            if !creating
-                && column
-                    .write_ceiling
-                    .map(|id| self.plan.policies.get(&id).ok_or(RunFault::InvalidPlan))
-                    .transpose()?
-                    .and_then(|p| p.authorized_writers.as_ref())
-                    .is_none()
-            {
-                return Err(RunFault::PolicyUnavailable.into());
-            }
             evidence.extend(claim);
         }
         // LABEL-108, LABEL-109, LABEL-129. A firing passes on who wrote a value and
         // who gave it by a press, and a stored text keeps the mark that a person
         // entered it. An optional field, or one of several types, wraps the value.
-        let mut written = value;
-        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
-            written = inner;
-        }
         let firing = self.environment.origin == EventOrigin::Engine;
         let text = matches!(*written.value, Value::Text(_));
         evidence.extend(

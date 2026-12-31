@@ -831,9 +831,9 @@ impl Machine<'_, '_, '_> {
     ) -> Step<()> {
         let plan = self.lent(key.relation).map_or(self.plan, Lent::plan);
         let column = &plan.relations[&key.relation].fields[&field];
-        let written = self.write_evidence(key, field, column.write_ceiling, creating)?;
-        let unwritten = written.is_none();
-        let mut evidence = written.unwrap_or_default();
+        let witnesses = self.write_evidence(key, field, column.write_ceiling, creating)?;
+        let unwritten = witnesses.is_none();
+        let mut evidence = witnesses.unwrap_or_default();
         if column.ty.requires_integrity.is_some()
             && let Some(site) = site
         {
@@ -910,7 +910,8 @@ impl Machine<'_, '_, '_> {
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
-                match &*datum.value {
+                match &*written(datum).value {
+                    Value::Undefined if column.ty.optional => continue,
                     Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
                     Value::Reference(Reference::Row(row))
                         if self.represented_rows.get(row) == Some(&subject) => {}
@@ -921,20 +922,6 @@ impl Machine<'_, '_, '_> {
                 (self.environment.origin != EventOrigin::Engine)
                     .then_some(IntegrityAtom::RepresentsPrincipal { subject })
             };
-            if !creating
-                && column
-                    .write_ceiling
-                    .and_then(|id| {
-                        plan.policies[&id]
-                            .condition(atom_kind::HANDLER)
-                            .or_else(|| plan.policies[&id].condition(atom_kind::REVIEWED_HANDLER))
-                    })
-                    .is_none()
-            {
-                // A vacuously satisfied conjunction names no writer.
-                crate::cfc::Cause::Policy.refused();
-                return Err(Failure::policy_unavailable());
-            }
             evidence.extend(claim);
         }
         // Only an intact reference carries the upload witness. Derived
