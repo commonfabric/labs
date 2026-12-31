@@ -42,6 +42,7 @@ as the first page of its space.
 
 | The browser can also compute | Controls, of 1,000 |
 | --- | ---: |
+| What it computes now | 119 |
 | Every view that needs nothing but rows | 178 |
 | Views with links, titles and images | 253 |
 | Views that read looked-up values or other instances | 607 |
@@ -316,10 +317,11 @@ does not have:
 | Rows that refer to other rows or to instances | The views that read these rows, until R2.3 and R3.2 |
 | A choice of this tab that the browser cannot assign to a view | The view that reads the choice, or all views if none reads it |
 
-120 views on pages with a reason to start finished need nothing but rows. The
+On pages with a reason to start finished, 120 views need nothing but rows. The
 browser computes 41 of them. 29 change with no press that the browser can predict,
-so they stay windows. The other 50 read rows that refer to other rows or to
-instances, or show embedded patterns.
+so they stay windows. The server does not send the rows of the other 50 yet,
+because these rows refer to other rows or to instances, or because the view shows
+an embedded pattern.
 
 One rule still reaches further than its reason. If a template has a reviewed
 control, the browser draws the whole template from what the server confirmed
