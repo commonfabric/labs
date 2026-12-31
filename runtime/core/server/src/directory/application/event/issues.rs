@@ -10,6 +10,7 @@ use crate::{
         routing::{HeldBy, RuleWriter, press_id},
     },
     exec_core::reads_call,
+    lifecycle::chain::{SessionLimits, names_limits},
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
@@ -196,6 +197,13 @@ struct Runner<'a> {
     stopped: bool,
 }
 
+impl Runner<'_> {
+    fn reader(&self) -> HostResult<PrincipalId> {
+        self.peer
+            .map_or(Ok(self.actor), |p| p.verified.rule_reader())
+    }
+}
+
 /// The person whose act caused an evaluation, with their session.
 type Person<'a> = (PrincipalId, Option<&'a Peer>);
 
@@ -361,10 +369,19 @@ impl Live {
         if !overlay.commit_decision.applied() {
             return Ok(false);
         }
+        // The answer to a request that nobody waits for lends no authority.
+        let answer = self.application.response_writer.as_ref();
+        let own = peer.map(|peer| RuleWriter::new(person, Some(peer)));
+        let writer = own.as_ref().or(answer);
+        let limits = writer.and_then(|writer| writer.limits.clone());
         let Some(handler) = self.scan_handler((person, peer), instance, plan)? else {
             return Ok(false);
         };
-        self.stage_internal((source, person), instance, hash.0, handler, overlay)?;
+        let scan = self.stage_internal((source, person), instance, hash.0, handler, overlay)?;
+        self.application
+            .sequencing
+            .scan_limits
+            .extend(scan.zip(limits));
         Ok(true)
     }
 
@@ -441,7 +458,7 @@ impl Live {
             let queued = self.deferred_scan(ingress)?;
             let mut follow = queued.as_ref().and_then(|scan| scan.follow.clone());
             let immediate = follow.as_ref().is_some_and(|f| f.immediate);
-            let cause = queued.as_ref().map(|scan| scan.writer.clone());
+            let origin = queued.as_ref().map(|scan| scan.writer.clone());
             let kept = queued.filter(|_| !immediate);
             if let Some(follow) = &mut follow {
                 follow.immediate = false;
@@ -454,8 +471,6 @@ impl Live {
                     .insert(ingress, scan.deadline);
                 continue;
             }
-            // A retry keeps the limits of the session that caused the scan, also
-            // after that session has ended.
             let mut held = BTreeSet::new();
             let actor = event.principal();
             let batch = entry.causing_batch.ok_or("Missing issue source")?;
@@ -470,7 +485,31 @@ impl Live {
                 held.extend(scan.targets.iter().cloned());
             }
             let peer = peer.filter(|p| p.session.principal == actor && p.active());
+            // The session can have ended. Its limits still hold for what it caused.
+            // An earlier server did not store them, and then nothing runs.
+            let limits = match target.handler {
+                RESTRICTED_SCAN => self.core.store().scan_limits(ingress)?,
+                _ => None,
+            };
+            let limits = limits.and_then(|(name, bytes)| SessionLimits::read(name, bytes));
+            let limited;
+            let open = peer.filter(|p| !p.keeps_limits());
+            let peer = match &limits {
+                Some(limits) if RuleWriter::new(actor, open).session == Some(limits.name) => open,
+                Some(limits) => {
+                    limited = Peer::limited(limits, self.directory().as_deref())?;
+                    Some(&*limited)
+                }
+                None if target.handler == RESTRICTED_SCAN => None,
+                // Such a scan has no limits, so those of the caller do not apply.
+                None => peer.filter(|p| p.verified.limits().is_none()),
+            };
             let writer = RuleWriter::new(actor, peer);
+            // A retry keeps the limits of the session that caused the scan.
+            let cause = origin.map(|writer| RuleWriter {
+                limits: limits.clone(),
+                ..writer
+            });
             let ended = target.handler == RESTRICTED_SCAN && writer.session.is_none();
             // Other scans go on from what their events record.
             let whole = kept.as_ref().filter(|scan| scan.again);
@@ -524,11 +563,69 @@ impl Live {
                 Delayed::Gone => None,
             };
             let readable = self.reads_instance(key, actor)?;
+            let same = cause.as_ref().is_none_or(|cause| *cause == writer);
+            if readable
+                && same
+                && installed
+                    .as_ref()
+                    .is_some_and(|i| runs(&i.plan, true, |_| true))
+                && peer.is_some_and(|p| p.awaits_access(&self))
+            {
+                // The stored scan stays as it is. The events of the instance's
+                // creator do not depend on the session (VIEW-90).
+                let mut own = LocalScan {
+                    retained: None,
+                    unseen: Default::default(),
+                    failed: Default::default(),
+                    ..scan
+                };
+                let mut renews = None;
+                if let Some(installed) = &installed
+                    && runs(&installed.plan, false, |_| true)
+                {
+                    let fired;
+                    let mut round = Round::new(&self.application, retry.is_none());
+                    (self, fired, renews) = self.evaluate_issues(
+                        (own.writer.began(), None),
+                        (target.instance, installed),
+                        None,
+                        (Some(&mut own), None),
+                        &mut round,
+                        settings,
+                    )?;
+                    renews = renews.map(|at| at.max(round.next()));
+                    if fired.any() {
+                        changed = true;
+                        self.publish_for(&own.writer, [target.instance])?;
+                        let source = Scan {
+                            writer: own.writer.clone(),
+                            personal: follow.as_ref().is_none_or(|f| f.personal),
+                            handler: target.handler,
+                            batch,
+                        };
+                        self = self.follow(&source, depth + 1, &fired, &mut pending)?;
+                    }
+                }
+                // The deadline names this wait. A space that parks meanwhile comes
+                // back with the stored one, or evaluates the scan when it opens.
+                let at = kept_until;
+                self.application.issue_deadlines.insert(ingress, at);
+                if let Some((directory, limits)) = self.directory().zip(limits) {
+                    let scan = (self.core.space_id(), ingress, at);
+                    directory.await_word(scan, limits, renews);
+                }
+                continue;
+            }
+            if target.handler == RESTRICTED_SCAN
+                && let Some(directory) = self.directory()
+            {
+                directory.end_wait(self.core.space_id(), ingress);
+            }
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
             let admitted = readable
+                && same
                 && follow.as_ref().is_none_or(|f| f.personal)
-                && cause.as_ref().is_none_or(|cause| *cause == writer)
                 && (target.handler == ISSUE_SCAN
                     || peer.is_some_and(|p| {
                         p.access(&self).is_some_and(Role::can_read)
@@ -547,7 +644,7 @@ impl Live {
             {
                 let person = admitted.then_some((actor, peer));
                 self = self.discover_reads(
-                    (person, scan.writer.actor, scan.writer.began(peer) == NOBODY),
+                    (person, scan.writer.actor, scan.writer.began() == NOBODY),
                     target.instance,
                     installed,
                     settings,
@@ -621,7 +718,7 @@ impl Live {
                 let deferred;
                 let mut round = Round::new(&self.application, retry.is_none());
                 (self, fired, deferred) = self.evaluate_issues(
-                    (scan.writer.began(peer), admitted.then_some((actor, peer))),
+                    (scan.writer.began(), admitted.then_some((actor, peer))),
                     (target.instance, &installed),
                     None,
                     (Some(&mut scan), None),
@@ -819,6 +916,9 @@ impl Live {
 #[derive(Clone, Copy)]
 pub(in crate::directory) enum RuleRetry {
     At(u64),
+    /// When somebody can say whether a delegation of the session was revoked that
+    /// made the change, or at this time, when an allowance renews.
+    Undecided(Option<u64>),
     /// When an instance of the space, whose plan this build refuses, may have
     /// another one (LIFE-98).
     Reopened,
@@ -848,6 +948,8 @@ struct Evaluated {
     waiting: BTreeSet<[u8; 32]>,
     /// Whether a rule that runs as a person did not run.
     unrun: bool,
+    /// A rule for the person can still run once the home answers.
+    needs_word: bool,
 }
 
 impl Live {
@@ -891,7 +993,14 @@ impl Live {
             mut busy,
             mut waiting,
             unrun,
+            needs_word,
         } = evaluated;
+        if needs_word {
+            // Leave the person's events pending. The creators may have sent
+            // theirs, or still need an allowance or a Home.
+            let at = retry.into_iter().chain(opens).min();
+            return Ok((self, Some(RuleRetry::Undecided(at)), busy));
+        }
         // The events that the change made due use the allowance first. The rest is
         // for the refusals. A rule that waits for a turn has not said yet what is
         // due, and the allowance can have renewed since an event was held back.
@@ -1007,6 +1116,8 @@ impl Live {
         let mut retry = None;
         let served = self.application.served_causes.contains(&cause.id);
         let mut unrun = !current && !served;
+        let undecided = current && peer.is_some_and(|p| p.awaits_access(&self));
+        let mut needs_word = false;
         let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
         let mut opens = None;
@@ -1032,6 +1143,7 @@ impl Live {
             let mut fires = |plan: &ExecutablePlan| {
                 let personal = personal(plan);
                 unrun |= personal && !admitted && !served;
+                needs_word |= personal && readable && undecided;
                 // A writer can be between its commit and the queue. This is
                 // certain with the turn of the source.
                 if personal && may_read && !current && !served && !held.contains(&cause.cut.source)
@@ -1071,7 +1183,7 @@ impl Live {
             let changed;
             let deferred;
             (self, changed, deferred) = self.evaluate_issues(
-                (writer.began(peer), person),
+                (writer.began(), person),
                 (target, &installed),
                 None,
                 (
@@ -1124,6 +1236,7 @@ impl Live {
                 busy,
                 waiting,
                 unrun,
+                needs_word,
             },
         ))
     }
@@ -1438,8 +1551,9 @@ impl Live {
         }
         let actor = peer.session.principal;
         let mut round = Round::new(&self.application, awaited);
+        let began = RuleWriter::new(actor, Some(peer)).began();
         let (mut live, changed, held) = self.evaluate_issues(
-            (actor, Some((actor, Some(peer)))),
+            (began, Some((actor, Some(peer)))),
             (instance, installed),
             Some(view),
             (None, None),
@@ -1639,17 +1753,41 @@ impl Live {
         Some((projected, sent))
     }
 
+    fn directory(&self) -> Option<Arc<crate::directory::create::Shared>> {
+        self.application.directory.upgrade()
+    }
+
+    /// For whom a chain goes on that `began` names, with their limits. None if the
+    /// limits are not known.
+    pub(super) fn continues(
+        &self,
+        began: PrincipalId,
+    ) -> HostResult<Option<(PrincipalId, Option<Arc<Peer>>)>> {
+        if began == NOBODY {
+            return Ok(None);
+        }
+        if !names_limits(&began.0) {
+            return Ok(Some((began, None)));
+        }
+        let limits = self.core.store().cause_limits(&began.0)?;
+        let limits = limits.and_then(|bytes| SessionLimits::read(began.0, bytes));
+        let directory = self.directory();
+        let peer = limits.map(|limits| Peer::limited(&limits, directory.as_deref()));
+        let peer = peer.transpose()?;
+        Ok(peer.map(|peer| (peer.session.principal, Some(peer))))
+    }
+
     /// Checks that `due` leaves out no row of the list with an event to send.
     fn check_rows(
         &self,
         verified: &VerifiedPlan<'_>,
         peer: Option<&Peer>,
-        billing @ (actor, _, _): (PrincipalId, PrincipalId, bool),
+        billing: (PrincipalId, PrincipalId, bool),
         place @ (instance, _): ([u8; 32], &InstancePlan),
         rule: RuleId,
-        (due, listed): (&Due, &Listed),
+        (due, listed, reads_as): (&Due, &Listed, PrincipalId),
     ) -> HostResult<()> {
-        let Some(mut owed) = self.owed_rows(instance, rule, actor, due) else {
+        let Some(mut owed) = self.owed_rows(instance, rule, reads_as, due) else {
             return Ok(());
         };
         // Until end_turn, events held in an earlier pass or left for
@@ -1722,10 +1860,22 @@ impl Live {
         let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.cause.writer.clone()));
         // A run that starts because a page is read has no press.
         let presses = causer.as_ref().map(|writer| writer.presses.clone());
+        let limits = match &causer {
+            Some(writer) => writer.limits.clone(),
+            None => {
+                let peer = person.and_then(|(_, peer)| peer);
+                peer.and_then(|peer| peer.verified.limits()).cloned()
+            }
+        };
         let presses = presses.unwrap_or_default();
         // Requests count for this person also after their session has ended.
-        let payer = causer.as_ref().map_or(began, |writer| writer.actor);
+        let payer = causer
+            .as_ref()
+            .map(|writer| writer.actor)
+            .or_else(|| person.map(|(actor, _)| actor))
+            .unwrap_or(began);
         let unattended = began == NOBODY;
+        let began = (began, limits.as_deref());
         // When to try again, and when to because of a Home alone.
         let mut retry = None;
         let mut opens = None;
@@ -1799,6 +1949,8 @@ impl Live {
                 let can_request = cause_role != Some(Role::Reader)
                     && self.core.role(actor).is_some_and(Role::can_write);
                 let writer = RuleWriter::new(actor, peer);
+                // A session with limits can read less than its person.
+                let reads_as = runner.reader()?;
                 // Some inputs load only for a session that acts as the person alone.
                 let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
                 let turn_of = cause_for(actor);
@@ -1845,7 +1997,7 @@ impl Live {
                             }
                             (None, None) => None,
                         };
-                        let cause = (&writer, turn_of);
+                        let cause = (&writer, turn_of, reads_as);
                         self.rule_due(place, id, cause, (first, resumes), later, &mut batches)?
                     }
                 };
@@ -1858,7 +2010,14 @@ impl Live {
                 let billing = (actor, payer, unattended);
                 let checks = crate::exec_core::cursor::check_loads();
                 if checks && let Some(listed) = listed.as_ref() {
-                    self.check_rows(&verified, peer, billing, place, id, (&due, listed))?;
+                    self.check_rows(
+                        &verified,
+                        peer,
+                        billing,
+                        place,
+                        id,
+                        (&due, listed, reads_as),
+                    )?;
                 }
                 let is_settled = matches!(due, Due::Nothing(_));
                 let (turn, state) = match due {
@@ -2031,7 +2190,7 @@ impl Live {
                         // The rows that the query reads decide what it costs.
                         if !continues && matches!(failure, Failure::Bound(..)) {
                             let rule = (instance, installed);
-                            self.settle_rule(rule, id, actor, (cut, Err(failure)), &projected)?;
+                            self.settle_rule(rule, id, reads_as, (cut, Err(failure)), &projected)?;
                         }
                         continue;
                     }
@@ -2095,7 +2254,14 @@ impl Live {
                         elapsed,
                     };
                     let rule = (id, listed.list);
-                    self.settle_turn(place, rule, (&writer, turn_of), state, taken, &projected)?;
+                    self.settle_turn(
+                        place,
+                        rule,
+                        (&writer, turn_of, reads_as),
+                        state,
+                        taken,
+                        &projected,
+                    )?;
                 }
                 let settles = settles && missing.is_empty();
                 // Nothing is asked for a creator who has lost access.
@@ -2116,7 +2282,7 @@ impl Live {
                         fired.evaluated(instance, event_depth.max(1));
                     }
                     if listed.is_some() {
-                        self.wait_for_rate((instance, id, actor), &unsent, held);
+                        self.wait_for_rate((instance, id, reads_as), &unsent, held);
                     }
                     retry = retry.into_iter().chain(held).min();
                 }
@@ -2199,7 +2365,7 @@ impl Live {
                 if unmarked.is_empty() {
                     if listed.is_none() && settles && !continues {
                         let rule = (instance, installed);
-                        self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
+                        self.settle_rule(rule, id, reads_as, (cut, Ok(())), &projected)?;
                     }
                     continue;
                 }
@@ -2506,11 +2672,30 @@ impl Live {
                                 break;
                             }
                         }
-                        // The host records a refusal itself, because the
-                        // person's session may have ended.
-                        let caller = peer.filter(|p| first && !p.detached);
-                        if !first {
+                        // A session can close during evaluation. Its delegation
+                        // must still hold at commit, including at the store's
+                        // clock. A read grant used in this evaluation belongs
+                        // only to the original session. The host records a
+                        // refusal without a caller.
+                        let restored;
+                        let caller = match peer.filter(|_| first) {
+                            Some(p)
+                                if p.keeps_limits()
+                                    || p.verified.has_read_grant()
+                                    || (!p.detached && p.active()) =>
+                            {
+                                Some(p)
+                            }
+                            Some(p) if let Some(limits) = p.verified.limits() => {
+                                let directory = self.application.directory.upgrade();
+                                restored = Peer::limited(limits, directory.as_deref())?;
+                                Some(&*restored)
+                            }
+                            _ => None,
+                        };
+                        if caller.is_none() {
                             prepared.2.writer = peer.and_then(Peer::provenance);
+                            prepared.2.creator_delegate = peer.and_then(Peer::creator_delegate);
                         }
                         if !prepared.1.is_empty() {
                             let event = BTreeSet::from([queued.random_seed]);
@@ -2537,7 +2722,26 @@ impl Live {
                                 signed: None,
                                 replay: None,
                             }),
-                        )?;
+                        );
+                        if let Err(binding::Error::Io(error)) = &report
+                            && error.get_ref().is_some_and(|e| e.is::<WaitingForHome>())
+                        {
+                            // The next evaluation asks with a fresh view of the
+                            // delegation. Keep this call and its allowance.
+                            self.core = SpaceInstance::open(store, settings.sender_role)?;
+                            settings.configure(&mut self.core);
+                            self.application.reserved()?.release(&entry);
+                            *used -= 1;
+                            if let Some(scan) = local.as_mut() {
+                                scan.deferred.insert(target.encode());
+                            }
+                            if let Some(listed) = listed {
+                                listed.held.extend(row_owner);
+                            }
+                            retry = Some(now());
+                            break;
+                        }
+                        let report = report?;
                         sent = true;
                         let applied = report.outcomes.iter().any(|(_, o)| o.applied());
                         if applied {
@@ -2595,10 +2799,10 @@ impl Live {
             };
             let rule = &plan.rules[&id];
             let handler = rule.handler;
-            let Some(Runner { actor, .. }) = runner(&rule.principal, creator, person) else {
+            let Some(runner) = runner(&rule.principal, creator, person) else {
                 continue;
             };
-            let cause = (actor, cause_for(actor));
+            let cause = (runner.reader()?, cause_for(runner.actor));
             let Some((after, at)) = self.end_turn(instance, id, cause, listed) else {
                 incomplete.entry(handler).or_insert(0);
                 continue;
@@ -2653,7 +2857,7 @@ impl Live {
         request: [u8; 32],
         handler: u32,
         overlay: &mut EventOverlay,
-    ) -> HostResult<()> {
+    ) -> HostResult<Option<u64>> {
         let target = EventTarget {
             instance,
             handler,
@@ -2674,8 +2878,9 @@ impl Live {
             .reserved()?
             .reserve_internal(principal, target)
             .ok_or("Missing event number")?;
+        let ingress = next.ingress();
         stage_firing(source, next, overlay);
-        Ok(())
+        Ok(Some(ingress))
     }
 }
 
@@ -2684,7 +2889,7 @@ impl Live {
 pub(super) fn stage_replay(
     worker: &mut super::super::Worker,
     store: &mut Store,
-    (peer, delegated): (&Peer, bool),
+    writer: RuleWriter,
     source: &QueuedEvent,
     instance: [u8; 32],
     overlay: &mut EventOverlay,
@@ -2696,13 +2901,16 @@ pub(super) fn stage_replay(
         held.supply_ingress(next.take_ingress());
     }
     let actor = PrincipalId(source.principal);
-    let limited = delegated || RuleWriter::new(actor, Some(peer)).session.is_some();
+    let limited = writer.session.is_some();
     let target = EventTarget {
         instance,
         handler: if limited { RESTRICTED_SCAN } else { ISSUE_SCAN },
         owning_row: Some(source.plan_hash),
     };
     let next = held.reserve_internal(actor, target).ok_or_else(missing)?;
+    if let Some(limits) = writer.limits {
+        worker.sequencing.scan_limits.push((next.ingress(), limits));
+    }
     stage_firing(source, next, overlay);
     Ok(())
 }
