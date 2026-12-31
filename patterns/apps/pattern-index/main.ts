@@ -1,0 +1,309 @@
+/**
+ * An index of published patterns. A row points at a publication by its
+ * coordinates and carries the signed release statements, so a reader can
+ * verify a listing without trusting the index. The index stores no pattern.
+ */
+
+import {
+  type AdmitsSender,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type PerSpace,
+  type Principal,
+  type RequiresOwner,
+  searchText,
+} from "@commonfabric/pattern-language";
+
+/**
+ * The most rows the index holds. Whoever can reach `share` can fill the
+ * index up to here, and nothing else bounds them.
+ */
+const CEILING = 5000;
+
+/** The most earlier statements a row carries, one for each earlier release. */
+const HISTORY = 64;
+
+/** The most characters of one signed statement in hexadecimal. */
+const STATEMENT = 65536;
+
+const NAME = 120;
+const DESCRIPTION = 2000;
+const TAGS = 16;
+const TAG = 48;
+const PARENTS = 8;
+const REASON = 500;
+
+/** A release of another publication that the sharer says this one builds on. */
+interface Parent {
+  space: string;
+  lineage: string;
+  publisher: string;
+  number: number;
+}
+
+/** One publication, as its sharer described it. */
+interface Entry {
+  /** The order of arrival, which is the order of `publications`. */
+  rank: number;
+  space: string;
+  lineage: string;
+
+  /** The publisher's identifier as the sharer wrote it. A reader verifies it. */
+  publisher: string;
+
+  /** Who sent the row. Only this principal changes or withdraws it. */
+  sharer: Principal;
+
+  /** The newest signed release statement, in hexadecimal. */
+  release: string;
+
+  /** The statements of the earlier releases, from the first. */
+  history: string[];
+  name: string;
+  description: string;
+  tags: string[];
+
+  /** The tags as one text, for the search index. */
+  tagText: string;
+  parents: Parent[];
+
+  /** The day the row arrived, in days since 1970. */
+  sharedDay: number;
+  hidden: boolean;
+  hiddenReason: string;
+  featured: boolean;
+}
+
+interface State {
+  entries: PerSpace<Default<Entry[], []>>;
+
+  /** How many rows have ever arrived. */
+  arrived: PerSpace<Default<number, 0>>;
+}
+
+interface Share {
+  space: string;
+  lineage: string;
+  publisher: string;
+  release: string;
+  history?: string[];
+  name: string;
+  description?: string;
+  tags?: string[];
+  parents?: Parent[];
+}
+
+/** Whether `text` is `digits` lowercase hexadecimal digits, or any even count. */
+function isHex(text: string, digits?: number): boolean {
+  return /^([0-9a-f]{2})+$/.test(text) &&
+    (digits === undefined || text.length === digits);
+}
+
+function isStatement(text: string): boolean {
+  return text.length <= STATEMENT && isHex(text);
+}
+
+function isIdentifier(text: string): boolean {
+  return /^did:peer:[1-9A-HJ-NP-Za-km-z]{8,128}$/.test(text);
+}
+
+/** Refuses a listing that no reader could verify or show. */
+function check(event: Share): void {
+  if (!isIdentifier(event.space) || !isIdentifier(event.publisher)) {
+    throw new Error("Name the space and the publisher by their identifiers.");
+  }
+  if (!isHex(event.lineage, 64)) {
+    throw new Error("A lineage is 64 lowercase hexadecimal digits.");
+  }
+  const history = event.history ?? [];
+  if (
+    !isStatement(event.release) || history.length > HISTORY ||
+    !history.every(isStatement)
+  ) {
+    throw new Error("Send each signed release statement in hexadecimal.");
+  }
+  const name = event.name.trim();
+  if (name === "" || name.length > NAME) {
+    throw new Error("A listing needs a short name.");
+  }
+  if ((event.description ?? "").length > DESCRIPTION) {
+    throw new Error("The description is too long.");
+  }
+  const tags = event.tags ?? [];
+  if (
+    tags.length > TAGS ||
+    !tags.every((tag) => /^[a-z0-9][a-z0-9-]*$/.test(tag) && tag.length <= TAG)
+  ) {
+    throw new Error("Tags are a few lowercase words.");
+  }
+  const parents = event.parents ?? [];
+  if (
+    parents.length > PARENTS ||
+    !parents.every((parent) =>
+      isIdentifier(parent.space) && isIdentifier(parent.publisher) &&
+      isHex(parent.lineage, 64) && Number.isSafeInteger(parent.number) &&
+      parent.number > 0
+    )
+  ) {
+    throw new Error("Name each parent by its coordinates and release number.");
+  }
+}
+
+/**
+ * Lists a publication, or replaces the listing its sender shared before.
+ * A later release carries every earlier statement in `history`, and the
+ * statement it replaces has to be the last of them.
+ */
+const share = handler<AdmitsSender<Share>, State>(
+  (event, state, { issuer, utcDay }) => {
+    check(event);
+    const history = event.history ?? [];
+    const tags = event.tags ?? [];
+    const known = state.entries.find((row) =>
+      row.space === event.space && row.lineage === event.lineage
+    );
+    if (known === undefined) {
+      if (state.entries.length >= CEILING) {
+        throw new Error("The index is full.");
+      }
+      state.arrived += 1;
+      state.entries.push({
+        rank: state.arrived,
+        space: event.space,
+        lineage: event.lineage,
+        publisher: event.publisher,
+        sharer: issuer,
+        release: event.release,
+        history,
+        name: event.name.trim(),
+        description: event.description ?? "",
+        tags,
+        tagText: tags.join(" "),
+        parents: event.parents ?? [],
+        sharedDay: utcDay,
+        hidden: false,
+        hiddenReason: "",
+        featured: false,
+      });
+      return;
+    }
+    if (known.sharer !== issuer || known.publisher !== event.publisher) {
+      throw new Error("Somebody else listed this publication.");
+    }
+    if (event.release !== known.release) {
+      const replaced = known.history.length;
+      if (
+        history.length <= replaced || history[replaced] !== known.release ||
+        !known.history.every((statement, at) => history[at] === statement)
+      ) {
+        throw new Error("A later release continues the listed history.");
+      }
+      known.release = event.release;
+      known.history = history;
+    }
+    known.name = event.name.trim();
+    known.description = event.description ?? "";
+    known.tags = tags;
+    known.tagText = tags.join(" ");
+    known.parents = event.parents ?? [];
+  },
+);
+
+/** Removes the listing its sender shared. The publication itself stays. */
+const unshare = handler<
+  AdmitsSender<{ space: string; lineage: string }>,
+  State
+>(
+  ({ space, lineage }, state, { issuer }) => {
+    const known = state.entries.find((row) =>
+      row.space === space && row.lineage === lineage
+    );
+    if (known === undefined || known.sharer !== issuer) {
+      throw new Error("You have no such listing.");
+    }
+    state.entries.remove(known);
+  },
+);
+
+/** Hides a listing from every view with a reason, or features it. */
+const curate = handler<
+  RequiresOwner<{
+    space: string;
+    lineage: string;
+    hidden?: boolean;
+    reason?: string;
+    featured?: boolean;
+  }>,
+  State
+>(({ space, lineage, hidden, reason, featured }, state) => {
+  const known = state.entries.find((row) =>
+    row.space === space && row.lineage === lineage
+  );
+  if (known === undefined) throw new Error("No such listing.");
+  if ((reason ?? "").length > REASON) throw new Error("Shorten the reason.");
+  if (hidden !== undefined) {
+    known.hidden = hidden;
+    known.hiddenReason = hidden ? reason ?? "" : "";
+  }
+  if (featured !== undefined) known.featured = featured;
+});
+
+/** What a card shows about a listing beyond its signed statements. */
+function card(row: Entry) {
+  return {
+    space: row.space,
+    lineage: row.lineage,
+    publisher: row.publisher,
+    number: row.history.length + 1,
+    name: row.name,
+    description: row.description,
+    tags: row.tags,
+    parents: row.parents,
+    featured: row.featured,
+    sharedDay: row.sharedDay,
+  };
+}
+
+export const PatternIndex = pattern((state: PatternState<State>) => {
+  const listed = state.entries.filter((row) => !row.hidden);
+  return {
+    // Exactly the fields that a reader verifies. A reader refuses a row with
+    // any other field, so a card's fields are in `cards`.
+    publications: listed.toSorted((a, b) => a.rank - b.rank).map((row) => ({
+      history: row.history,
+      lineage: row.lineage,
+      name: row.name,
+      publisher: row.publisher,
+      release: row.release,
+      space: row.space,
+      tags: row.tags,
+    })),
+    cards: listed.toSorted((a, b) =>
+      Number(b.featured) - Number(a.featured) || a.rank - b.rank
+    ).map(card),
+    matches: (text: string) =>
+      searchText(state.entries, text, {
+        fields: (row) => [row.name, row.tagText, row.description],
+        weights: [3, 2, 1],
+        prefix: true,
+      }).filter((hit) => !hit.row.hidden).slice(0, 50).map((hit) =>
+        card(hit.row)
+      ),
+    // Where a listing stands, for whoever knows its coordinates. A hidden
+    // listing is in no other view, so its sharer reads the reason here.
+    status: (at: { space: string; lineage: string }) =>
+      state.entries.filter((row) =>
+        row.space === at.space && row.lineage === at.lineage
+      ).map((row) => ({
+        number: row.history.length + 1,
+        hidden: row.hidden,
+        reason: row.hiddenReason,
+        featured: row.featured,
+      })),
+    share: share(state),
+    unshare: unshare(state),
+    curate: curate(state),
+  };
+});
