@@ -197,11 +197,12 @@ canonical envelopes.
   that is 1 if the rows follow, and the rows. The byte is 0 if the browser may
   not send the rows or they do not fit. Last comes a list of the fields of the
   event's own instance that a called verb wrote in this tab, each a u32 relation
-  and a u32 field, if there are any. The lists before it can then be empty. An expected refusal succeeds with a
-  Refused, a Threw, or an Outdated command and no outbound event. In place of
-  the byte 1 that announces an outbound event, the byte 2 comes before a list of
-  the identifiers of pending events. The gesture needs their answers first
-  (CLIENT-53) and has changed nothing. The host enters it again after them.
+  and a u32 field, if there are any. The lists before it can then be empty. An
+  expected refusal succeeds with a Refused, a Threw, or an Outdated command and
+  no outbound event. In place of the byte 1 that announces an outbound event,
+  the byte 2 comes before a list of the identifiers of pending events. The
+  gesture needs their answers first (CLIENT-53) and has changed nothing. The
+  host enters it again after them.
 - `submit` with a u64 of `0xfffffffffffffffd` in place of the time, followed by
   a list of instance references, asks where the painted templates belong. The
   reply is a list with one optional entry for each: the u32 subscription, the
@@ -427,9 +428,9 @@ transport carries unchanged.
   5 blob always begins with the event identifier and plan hash.
 - Tag 6 carries what the event left for an instance if a handler of the event
   called its verb and the verb changed the tab (CLIENT-54). That instance can be
-  the event's own. The tag has a blob with the 32-byte identity of the instance, a
-  byte 4 or 5, and the blob that this tag has. The server sends tag 6 only to a
-  session that understands `called-values`.
+  the event's own. The tag has a blob with the 32-byte identity of the instance,
+  a byte 4 or 5, and the blob that this tag has. The server sends tag 6 only to
+  a session that understands `called-values`.
 - A zero-length frame delta blob leaves rows unchanged. To confirm a window
   change, the correlated delta appends an optional 32-byte cursor and a u32
   count after the edit list, including an explicit zero edit count when the rows

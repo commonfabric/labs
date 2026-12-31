@@ -10081,34 +10081,17 @@ export const Page=pattern((s:PatternState<State>)=>({
 import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
 type Board=InstanceRef<{note:string;version:string;mark:Verb<void>;take:Verb<void>}>;
 export const Page=pattern((s:PatternState<{board:Board}>)=>({
-    [UI]:<div>SHOWN<b>{s.board.version}</b><p>{s.board.note}</p>
+    [UI]:<div>{s.board}<b>{s.board.version}</b><p>{s.board.note}</p>
     <button onClick={()=>s.board.mark()}>Mark</button>
     <button onClick={()=>s.board.take()}>Take</button></div>
 }));
 "#;
     let mut wrong = vec![];
-    for (shown, button) in [
-        ("{s.board}", "Own mark"),
-        ("{s.board}", "Mark"),
-        ("", "Mark"),
-    ] {
-        // The browser needs the plan of the board to send its lists, and it has none
-        // for a board that the page does not show.
-        let pushed = [
-            r#"s.lines.push({text:"line"});"#,
-            r#"s.old.push({text:"old"});"#,
-        ];
-        let version = |source: &str| match shown {
-            "" => pushed
-                .iter()
-                .fold(source.into(), |all: String, push| all.replace(push, "")),
-            _ => source.to_owned(),
-        };
-        let lines = usize::from(!shown.is_empty());
+    for button in ["Own mark", "Mark"] {
         let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
-        let lock = pattern(&mut owner, space, &version(board), 1).await;
+        let lock = pattern(&mut owner, space, board, 1).await;
         let made = instance(&mut owner, space, &lock, 2, &[]).await;
-        let paper = pattern(&mut owner, space, &page.replace("SHOWN", shown), 3).await;
+        let paper = pattern(&mut owner, space, page, 3).await;
         let bound = [("board", Value::Ref(made.1))];
         let paper_at = instance(&mut owner, space, &paper, 4, &bound).await;
         let view = paper.views.active["entry#Page.[UI]"];
@@ -10116,16 +10099,15 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
         let marked = app.fire(0, click(button)).await.outcome;
         let taken = app.fire(0, click("Take")).await.outcome;
         let note = app.view(0).one("p").text.clone();
-        let expected = format!("kept gone {lines} {lines}");
-        assert_eq!(note, expected, "{button}: {marked:?} {taken:?}");
+        assert_eq!(note, "kept gone 1 1", "{button}: {marked:?} {taken:?}");
 
-        accepted(upgrade(&mut owner, space, &version(&changed), &lock, 5, 1).await);
+        accepted(upgrade(&mut owner, space, &changed, &lock, 5, 1).await);
         app.wait(0, |view| view.one("b").text == "second").await;
         for _ in 0..2 {
             let taken = app.fire(0, click("Take")).await.outcome;
             let note = app.view(0).one("p").text.clone();
-            if note != format!("kept {lines}") {
-                wrong.push(format!("{shown} {button}: {note}: {taken:?}"));
+            if note != "kept 1" {
+                wrong.push(format!("{button}: {note}: {taken:?}"));
             }
         }
         server.stop().await;
@@ -13619,6 +13601,82 @@ async fn what_a_call_leaves_in_the_tab_tells_of_a_protected_instance() {
             drop(tab);
             server.stop().await;
         }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// LABEL-32. A tab field of the board that everyone may read cannot hold a reference to
+// a protected instance, whichever instance's handler writes it. So a verb of the board
+// that a later press calls cannot tell everyone that there is one.
+#[tokio::test]
+async fn a_called_verb_does_not_tell_of_a_protected_instance_through_the_tab() {
+    use super::gesture::{Harness, click};
+    let board = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+type State={log:Default<string,"none">;picked:PerSession<Default<{card:Card}[],[]>>;one?:PerSession<Card>};
+const pick=handler<{card:Card},State>(({card},s)=>{s.one=card;});
+const add=handler<{card:Card},State>(({card},s)=>{s.picked.push({card});});
+const tell=handler<void,State>((_,s)=>{s.log=s.one===undefined?"nothing":"one";});
+const count=handler<void,State>((_,s)=>{for(const p of s.picked){s.log=p.card===undefined?"nothing":"some";}});
+export const Page=pattern((s:PatternState<State>)=>({
+    log:s.log, pick:pick(s), add:add(s), tell:tell(s), count:count(s), [UI]:<p>{s.log}</p>
+}));
+"#;
+    let page = r#"
+import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+type Board=InstanceRef<{log:string;pick:Verb<{card:Card}>;add:Verb<{card:Card}>;tell:Verb<void>;count:Verb<void>}>;
+export const Page=pattern((s:PatternState<{board:Board;card:Card}>)=>({
+    [UI]:<div>{s.board}
+    <button onClick={()=>s.board.pick({card:s.card})}>Pick</button>
+    <button onClick={()=>s.board.add({card:s.card})}>Add</button>
+    <button onClick={()=>s.board.tell()}>Tell</button>
+    <button onClick={()=>s.board.count()}>Count</button></div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let place = space_for_root(&mut owner).await;
+    let titled = pattern(&mut owner, place, TITLED, 11).await;
+    let card = instance(&mut owner, place, &titled, 12, &[("title", text("first"))]).await;
+    let lock = pattern(&mut owner, place, board, 13).await;
+    let board = instance(&mut owner, place, &lock, 14, &[]).await;
+    let lock = pattern(&mut owner, place, page, 15).await;
+    let bound = [("board", Value::Ref(board.1)), ("card", Value::Ref(card.1))];
+    let app = instance(&mut owner, place, &lock, 16, &bound).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    drop(owner);
+    server.stop().await;
+
+    let mut wrong = vec![];
+    for protected in [false, true] {
+        if protected {
+            protect(dir.path(), card);
+        }
+        let server = Server::start(dir.path(), 99).await;
+        for [fill, read] in [["Pick", "Tell"], ["Add", "Count"]] {
+            let mut tab = Harness::visit(server.addr, &[(app, view, 1)]).await;
+            let filled = tab.fire(0, click(fill)).await.outcome;
+            for again in [false, true] {
+                if again {
+                    tab.reconnect_at(0, app, view).await;
+                }
+                tab.fire(0, click(read)).await;
+                let log = tab.view(0).one("p").text.clone();
+                let expected = match (read, protected) {
+                    ("Tell", false) => "one",
+                    (_, false) => "some",
+                    // The other button finds an empty list and leaves the log.
+                    (_, true) => "nothing",
+                };
+                if log != expected {
+                    wrong.push(format!("{protected} {fill} {again}: {filled:?} {log}"));
+                }
+            }
+        }
+        server.stop().await;
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

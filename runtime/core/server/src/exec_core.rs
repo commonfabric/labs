@@ -4628,7 +4628,10 @@ impl ExecSpaceCore {
         let partition = partition(peer.actor.principal);
         let mut inputs = d.session_inputs.clone();
         for (member, hash) in &d.applied {
-            let plan = self.assets.entries[hash].installed.verified();
+            let Some(asset) = self.assets.entries.get(hash) else {
+                continue;
+            };
+            let plan = asset.installed.verified();
             let session = plan
                 .relations
                 .iter()
