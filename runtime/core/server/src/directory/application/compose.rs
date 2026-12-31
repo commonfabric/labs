@@ -4225,9 +4225,6 @@ impl Effects {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
-        if let Some((ingress, scan)) = &self.agent_scan {
-            writer.keep_scan(*ingress, scan)?;
-        }
         if self.space_changes.is_empty()
             && self.external.is_empty()
             && self.flags.is_empty()
@@ -4237,12 +4234,16 @@ impl Effects {
             && self.removed_owners.is_empty()
             && self.child.is_none()
             && self.patterns.is_empty()
+            && self.agent_scan.is_none()
         {
             return Ok(());
         }
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
             return Ok(());
         };
+        if let Some((ingress, scan)) = &self.agent_scan {
+            writer.keep_scan(*ingress, scan)?;
+        }
         writer.apply_membership(actor, batch, &self.space_changes)?;
         for &target in self.external.values() {
             writer.bind_external_instance(target)?;

@@ -53,7 +53,7 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 | Call from a rule, a response or a branch | `outgoing`, `calls.rs` | `unsupported` | build |
 | Argument with a reference, file or vector | `portable`, `calls.rs` | `unsupported` | build |
 | Call of an agent or a device after a restart | `limited`, `receive_call` | `unavailable` | build |
-| A run that waits in its own space | `drain_issue_scan`, `application/event/issues.rs` | Runs after the tab closes, with the limits of the act and the person’s current access | keep |
+| A run that waits in its own space | `drain_issue_scan`, `directory/application/event/issues.rs` | Runs after the tab closes with the person’s current access. A restricted run keeps its session limits. An unrestricted run keeps no device link. | keep |
 | Call to a verb that asks for a signed act | `receive_call` | `evidence` | build |
 | Any call to another node or server | `hosts`, `calls.rs` | `not-found` | build |
 | Handler reads a value of another server | `project_remote`, `directory/application/compose.rs` | Withheld | remove |
