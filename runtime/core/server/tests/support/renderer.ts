@@ -78,6 +78,7 @@ function paint(batch: SubmitResult) {
   if (issues.length) throw new Error(JSON.stringify(issues));
   const view = {
     refused: batch.changes.some((change) => change.kind === "Refused"),
+    unreturned: batch.changes.some((change) => change.kind === "Unreturned"),
     elements: elements(root).map((element) => ({
       tag: element.localName,
       text: element.textContent,
@@ -85,6 +86,7 @@ function paint(batch: SubmitResult) {
       value: element.value,
       disabled: Reflect.get(element, "disabled") === true,
       events: [...element.listeners.keys()],
+      cell: Reflect.get(element, "cell"),
     })),
   };
   write(new TextEncoder().encode(JSON.stringify(view)));

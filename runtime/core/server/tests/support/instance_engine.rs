@@ -586,6 +586,7 @@ async fn exercise_on(source: &str, follow: bool, route: Route) -> HostResult<()>
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         });
         sockets[1]
             .send(Message::Binary(event.encode()?.into()))

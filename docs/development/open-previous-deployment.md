@@ -62,7 +62,9 @@ exceptions.
 In the third step, a space whose pattern the new server saved again may differ,
 because the previous server may not know the new form of its plan. The report
 lists the difference. A space that was not saved again has to show the same
-content.
+content. This also holds for a pattern that the new server compiled again by
+itself (LIFE-99), so the check fails if the previous server does not know a form
+of such a plan.
 
 The report also lists what works with the new server only, and a table shows
 every item with both servers.
@@ -96,7 +98,9 @@ report names it. The exit code is then 2, except for Topics and the lunch poll.
 - A publisher with two releases, a follower on the first, an updated instance
   and a removed one.
 - A space that is restored to an earlier position.
-- An uploaded file.
+- An uploaded file. The new server adds a picture that it downloads from a web
+  address, so the check needs a connection to the internet. The previous server
+  then has to show the page with that picture.
 - Two Homes with proposals of an agent, one of them on the release that the
   previous server published. One proposal is approved and one is rejected on the
   new server.

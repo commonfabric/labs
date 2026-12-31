@@ -103,8 +103,16 @@ type Stated = {
   };
 }[keyof typeof cases];
 
+/** What this client writes in place of a tag that it could not read. */
+const unknownTag = 255;
+
 /** Static identifier for a rejection or refusal. */
-export type ReasonClass = typeof classes[number];
+export type ReasonClass = typeof classes[number] | "unknown";
+
+/** Reads a reason from a merge verdict, which carries only its class. */
+export function mergeReason(code: number): Reason {
+  return { class: classes[code] ?? "unavailable" };
+}
 
 /** A bound that was reached and its value. */
 export interface Bound {
@@ -132,7 +140,7 @@ export type Reason =
   | { readonly class: "budget"; readonly detail?: Bound }
   | Stated
   | {
-    readonly class: "not-found" | "unavailable" | "stale-render";
+    readonly class: "not-found" | "unavailable" | "stale-render" | "unknown";
     readonly detail?: never;
   };
 
@@ -184,6 +192,10 @@ function checkLabel(bytes: Bytes) {
           default:
             return invalid();
         }
+      case 7:
+        text();
+        r.bytes(32);
+        return;
       case 6:
         r.bytes(32);
         return;
@@ -255,6 +267,56 @@ export function writeObservation(entry: ObservationLabel): Bytes {
   return w.finish();
 }
 
+/** The most names in one notice, and the most UTF-8 bytes in one of them. */
+const maxLostNames = 8;
+const maxLostNameBytes = 128;
+
+/** What an event wrote and its commit did not keep. */
+export interface NotKept {
+  /** The names of the fields, as far as this session may have them. */
+  readonly fields: readonly string[];
+
+  /** Whether the event lost a value of a field that has no name here. */
+  readonly others: boolean;
+}
+
+function readNotKept(bytes: Bytes): NotKept {
+  if (!bytes.length) return { fields: [], others: true };
+  const r = new FrameReader(bytes, "payload");
+  const others = r.bool();
+  const fields = r.list(() => {
+    const name = r.blob();
+    if (!name.length || name.length > maxLostNameBytes) {
+      throw new RangeError("Invalid name of a dropped value");
+    }
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(name);
+  }, maxLostNames);
+  r.end();
+  if (!fields.length) throw new TypeError("Missing name of a dropped value");
+  return { fields, others };
+}
+
+function writeNotKept({ fields, others }: NotKept): Bytes {
+  if (!fields.length) {
+    if (!others) throw new TypeError("Missing name of a dropped value");
+    return new Uint8Array();
+  }
+  if (fields.length > maxLostNames) {
+    throw new RangeError("Too many names of dropped values");
+  }
+  const w = new FrameWriter("payload");
+  w.bool(others);
+  w.list(fields, (field) => {
+    const name = new TextEncoder().encode(field);
+    if (!name.length || name.length > maxLostNameBytes) {
+      throw new RangeError("Invalid name of a dropped value");
+    }
+    w.blob(name);
+  });
+  return w.finish();
+}
+
 /** Caller-visible part of a settled receipt. */
 export type Disposition =
   | {
@@ -265,6 +327,11 @@ export type Disposition =
     readonly opened?: string;
     readonly resultLabel?: ObservationLabel;
     readonly minted: readonly Minted[];
+    /**
+     * The commit dropped a value that the event wrote, because the instance
+     * runs an earlier version and the installed one has no such field.
+     */
+    readonly notKept?: NotKept;
   }
   | {
     readonly kind: "refused";
@@ -275,15 +342,27 @@ export type Disposition =
 
 /** A receipt released in a frame or a successful installation response. */
 export type Outcome = Disposition & {
+  /** The observation when the reply has no visible result or detail. */
+  readonly dispositionLabel?: ObservationLabel;
   readonly generation: bigint;
   readonly requestId?: number;
 };
 
-/** Admission responses can be retried without consuming the event ID. */
-export type Response = Outcome | {
-  readonly kind: "busy";
-  readonly retryAfterMs: number;
-} | { readonly kind: "rejected"; readonly reason: Reason };
+/**
+ * Admission responses can be retried without consuming the event ID. An
+ * `unknown` response has a kind that this client does not know, so the event
+ * may have taken effect (CONN-28).
+ */
+export type Response =
+  | Outcome
+  | {
+    readonly kind: "busy";
+    readonly retryAfterMs: number;
+  }
+  | { readonly kind: "rejected"; readonly reason: Reason }
+  | {
+    readonly kind: "unknown";
+  };
 
 /** Requires a canonical 32-byte identifier. */
 function fixed(w: FrameWriter, id: string): void {
@@ -418,21 +497,24 @@ export function writeValue(w: FrameWriter, v: ResultValue, depth = 0): void {
   }
 }
 
-/** Skips a future class's entire detail before returning a generic refusal. */
-function readReason(
+/** Skips the entire detail of a class that this client does not know. */
+export function readReason(
   r: FrameReader,
 ): { reason: Reason; present: boolean } {
   const tag = r.u8();
   const code = classes[tag];
   const bytes = r.blob();
   if (code === undefined) {
-    return { reason: { class: "unavailable" }, present: !!bytes.length };
+    return { reason: { class: "unknown" }, present: !!bytes.length };
   }
   if (!bytes.length) return { reason: { class: code }, present: false };
   const d = new FrameReader(bytes, "payload");
   if (code === "role" || code === "session" || code === "unsupported") {
     const stated = { class: code, case: cases[code][d.u8()] } as Stated;
     d.end();
+    if (code === "role" && stated.case === undefined) {
+      return { reason: { class: "unavailable" }, present: false };
+    }
     return { reason: stated, present: false };
   }
   let reason: Reason;
@@ -485,7 +567,9 @@ function writeReason(
   w: FrameWriter,
   reason: Reason,
 ): void {
-  w.u8(classes.indexOf(reason.class));
+  w.u8(
+    reason.class === "unknown" ? unknownTag : classes.indexOf(reason.class),
+  );
   const d = new FrameWriter("payload");
   if (
     reason.class === "role" || reason.class === "session" ||
@@ -533,7 +617,8 @@ function writeReason(
 export function readResponse(frame: FrameReader): Response {
   const r = new FrameReader(frame.blob(), "payload");
   const tag = r.u8();
-  let reply: Response;
+  if (tag > 6) return { kind: "unknown" };
+  let reply: Exclude<Response, { kind: "unknown" }>;
   let pendingDetail = false;
   if (tag === 3) reply = { kind: "busy", retryAfterMs: r.u32() };
   else if (tag === 6) {
@@ -575,6 +660,7 @@ export function readResponse(frame: FrameReader): Response {
         throw new TypeError("Invalid event outcome tag");
     }
   }
+  const hadDetail = pendingDetail;
   r.endMessage((tag, bytes) => {
     if (
       tag === 1 && reply.kind === "committed" &&
@@ -604,11 +690,29 @@ export function readResponse(frame: FrameReader): Response {
         ...reply,
         opened: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
       };
+    } else if (tag === 4) {
+      if (reply.kind !== "committed" || reply.notKept) {
+        throw new TypeError("Unexpected notice of a dropped value");
+      }
+      reply = { ...reply, notKept: readNotKept(bytes) };
+    } else if (tag === 5) {
+      if (
+        !hasDispositionOnly(reply) || reply.dispositionLabel || hadDetail
+      ) {
+        throw new TypeError("Unexpected disposition label");
+      }
+      reply = { ...reply, dispositionLabel: readObservation(bytes) };
     } else if (tag === 1 || tag === 2) {
       throw new TypeError("Unexpected observation label");
     }
   });
   return reply;
+}
+
+function hasDispositionOnly(reply: Response): reply is Outcome {
+  return reply.kind === "fault" || reply.kind === "plan-changed" ||
+    (reply.kind === "refused" && reply.reason.detail === undefined) ||
+    (reply.kind === "committed" && reply.result.kind === "withheld");
 }
 
 /** Writes a length-delimited reply with room for tagged extensions. */
@@ -617,6 +721,10 @@ export function writeResponse(
   reply: Response,
 ): void {
   const w = new FrameWriter("payload");
+  if (reply.kind === "unknown") {
+    w.u8(unknownTag);
+    return frame.blob(w.finish());
+  }
   w.u8(
     [
       "committed",
@@ -653,8 +761,26 @@ export function writeResponse(
     : reply.kind === "refused"
     ? reply.detailLabel
     : undefined;
+  const disposition = "generation" in reply
+    ? reply.dispositionLabel
+    : undefined;
+  if (disposition && (entry || !hasDispositionOnly(reply))) {
+    throw new TypeError("Unexpected disposition label");
+  }
   const opened = reply.kind === "committed" ? reply.opened : undefined;
-  w.u32(Number(!!entry) + Number(opened !== undefined));
+  const notKept = reply.kind === "committed" ? reply.notKept : undefined;
+  w.u32(
+    Number(!!entry || !!disposition) + Number(opened !== undefined) +
+      Number(!!notKept),
+  );
+  if (disposition) {
+    w.u8(5);
+    w.blob(writeObservation(disposition));
+  }
+  if (notKept) {
+    w.u8(4);
+    w.blob(writeNotKept(notKept));
+  }
   if (opened !== undefined) {
     w.u8(3);
     w.blob(new TextEncoder().encode(opened));

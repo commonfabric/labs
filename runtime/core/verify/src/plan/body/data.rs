@@ -768,8 +768,24 @@ impl InstructionCheck<'_, '_, '_> {
                 .get(entry.field)
                 .ok_or(UnknownField(FieldId(entry.field)))?;
             require(duplicate != Some(index), OperandType)?;
-            supplied += usize::from(!field.optional);
-            let value = self.field_value(entry.value, field)?;
+            let value = self.value(entry.value)?;
+            if value.ty != field.ty {
+                // On creation an optional operand can leave a column absent
+                // (LANG-19). The same default and use checks apply as when
+                // the column does not occur in the record at all.
+                require(
+                    (field.optional
+                        || (matches!(fields, RecordFields::Row(_))
+                            && !matches!(
+                                self.schema().ty(field.ty)?,
+                                TypeDef::Optional { .. } | TypeDef::Available { .. }
+                            )))
+                        && matches!(self.schema().ty(value.ty)?, TypeDef::Optional { value } if *value == field.ty),
+                    OperandType,
+                )?;
+            } else {
+                supplied += usize::from(!field.optional);
+            }
             origins |= value.provenance.origins;
         }
         if complete && supplied != self.schema().required_fields(ty) {
@@ -786,9 +802,14 @@ impl InstructionCheck<'_, '_, '_> {
         let supplied = entries.iter().filter(|entry| {
             fields
                 .get(&FieldId(entry.field))
-                .is_some_and(|field| !field.optional)
+                .is_some_and(|field| !field.optional && self.supplied(entry, field))
         });
         supplied.count() != self.schema().required_fields(ty)
+    }
+
+    fn supplied(&self, entry: &RecordEntry, field: &FieldType) -> bool {
+        self.slot(entry.value)
+            .is_some_and(|value| value.ty == field.ty)
     }
 
     /// Requires a default for each field that the record of a new row leaves
@@ -806,7 +827,9 @@ impl InstructionCheck<'_, '_, '_> {
             for (id, field) in fields.iter() {
                 require(
                     field.optional
-                        || entries.iter().any(|entry| entry.field == id.0)
+                        || entries
+                            .iter()
+                            .any(|entry| entry.field == id.0 && self.supplied(entry, field))
                         || relation
                             .fields
                             .get(id)

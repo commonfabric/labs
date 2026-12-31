@@ -1,0 +1,1 @@
+An empty list inside a record or another list can take its type from the left side of `??` or `||`.

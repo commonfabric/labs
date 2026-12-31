@@ -356,6 +356,48 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
     })
 }
 
+/// Finds the variant of a tagged union that a record belongs to. The plan can
+/// number the cases in another order than the type of the export lists them.
+fn tagged_variant<'a>(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    v: &Datum,
+    variants: &'a [Shape],
+) -> Option<&'a Shape> {
+    let (TypeDef::Record { fields }, Value::Record(values)) =
+        (&plan.types[ty.0 as usize], &*v.value)
+    else {
+        return None;
+    };
+    let holds =
+        |slot: &u32, field: &FieldType, want: &str| match values.get(slot).map(|v| &*v.value) {
+            Some(Value::Text(value)) => text(value) == want,
+            Some(Value::Enum(tag)) => match &plan.types[field.ty.0 as usize] {
+                TypeDef::Enum { cases } => cases.get(tag).is_some_and(|name| text(name) == want),
+                _ => false,
+            },
+            _ => false,
+        };
+    variants.iter().find(|variant| {
+        let Shape::Record(names) = variant else {
+            return false;
+        };
+        let shapes: Vec<_> = names
+            .values()
+            .filter(|shape| !matches!(shape, Shape::Undefined))
+            .collect();
+        let mut tags = shapes
+            .iter()
+            .zip(fields.iter())
+            .filter_map(|(shape, (slot, field))| match shape {
+                Shape::Literal(want) => Some(holds(slot, field, want)),
+                _ => None,
+            })
+            .peekable();
+        shapes.len() == fields.len() && tags.peek().is_some() && tags.all(|holds| holds)
+    })
+}
+
 /// Walks the full export shape with the actor's row resolver at every depth.
 pub(super) fn project_with(
     plan: &ExecutablePlan,
@@ -397,16 +439,11 @@ pub(super) fn project_with(
             let (TypeDef::Union { cases }, Shape::Union(variants)) = (def, shape) else {
                 return Err("expected a union export".into());
             };
-            project_with(
-                plan,
-                *cases.get(tag).ok_or("unknown union case")?,
-                payload,
-                variants
-                    .get(*tag as usize)
-                    .ok_or("missing union case shape")?,
-                budget,
-                resolve,
-            )?
+            let ty = *cases.get(tag).ok_or("unknown union case")?;
+            let variant = tagged_variant(plan, ty, payload, variants)
+                .or_else(|| variants.get(*tag as usize))
+                .ok_or("missing union case shape")?;
+            project_with(plan, ty, payload, variant, budget, resolve)?
         }
         Value::Reference(commonfabric_core_exec::Reference::Row(key)) => {
             let TypeDef::Reference {
@@ -548,8 +585,12 @@ pub(super) fn normalize_fields(
                 if field.optional {
                     match &*v.value {
                         Value::Some(inner) => {
+                            let by = labels.observed(&v.label).map_err(|_| Refusal::Refused)?;
                             let label = labels
-                                .join_ids(&v.label, &inner.label)
+                                .passed_on(
+                                    &[&inner.label],
+                                    commonfabric_core_kernel::LedBy::Data(&by),
+                                )
                                 .map_err(|_| Refusal::Refused)?;
                             *v = inner.clone();
                             v.label = label;
@@ -585,4 +626,50 @@ pub(super) fn normalize_fields(
         _ => {}
     }
     Ok(())
+}
+
+/// Ada wrote the text. Ben's private choice determines whether it appears.
+#[test]
+fn a_present_field_keeps_its_author_and_an_absent_field_still_limits_the_record() {
+    use commonfabric_core_kernel::Atom;
+
+    let mut plan = crate::PlanBuilder::new(LineageId([1; 32]));
+    let field = FieldType {
+        ty: plan.ty(TypeDef::String),
+        optional: true,
+        requires_integrity: None,
+    };
+    let ty = plan.ty(TypeDef::Record {
+        fields: [(0, field)].into(),
+    });
+    let plan = plan.finish();
+    let mut labels = LabelDictionary::new();
+    let ada = client::supplied_label("ada".into());
+    let mut ben = client::supplied_label("ben".into());
+    ben.confidentiality = vec![vec![Atom::User("ben".into())]];
+    let text = Datum::new(
+        Value::Text("note".into()),
+        labels.intern(ada.clone()).unwrap(),
+    );
+    let choice = labels.intern(ben.clone()).unwrap();
+    for value in [Value::Some(text), Value::Undefined] {
+        let present = matches!(value, Value::Some(_));
+        let member = Datum::new(value, choice.clone());
+        let mut record = Datum::new(Value::Record([(0, member)].into()), labels.public());
+        normalize_fields(&plan, ty, &mut record, &mut labels).unwrap();
+        let Value::Record(fields) = &*record.value else {
+            panic!("Expected a record");
+        };
+        if present {
+            let note = &fields[&0];
+            assert_eq!(*note.value, Value::Text("note".into()));
+            let label = labels.resolve(&note.label).unwrap();
+            assert_eq!(label.integrity(), ada.integrity);
+            assert_eq!(label.confidentiality(), ben.confidentiality);
+        } else {
+            assert!(fields.is_empty());
+            let label = labels.resolve(&record.label).unwrap();
+            assert_eq!(label.confidentiality(), ben.confidentiality);
+        }
+    }
 }

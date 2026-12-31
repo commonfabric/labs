@@ -59,6 +59,17 @@ fn row(key: &RowKey) -> Value {
     Value::Reference(Reference::Row(key.clone()))
 }
 
+/// The number and the name of a pattern reference that `sender` made.
+fn named(
+    sender: &Declaration,
+    site: SubPlanUseId,
+) -> Option<(SubPlanUseId, (LineageId, PlanHash))> {
+    let SubPlanTarget::Plan { hash } = sender.plan.sub_plans.get(&site)?.target else {
+        return None;
+    };
+    Some((site, (sender.plan.header.lineage, hash)))
+}
+
 fn record_instance(name: &str, id: Id) {
     println!(
         "{}",
@@ -432,7 +443,7 @@ fn planner_posts_one_poll_twice() {
                     &d,
                     &posted.changes[0],
                     &mut space.labels,
-                    |site, _, _, _| site,
+                    |site, _, _| named(&p, site),
                 )
                 .unwrap();
             let append = f
@@ -686,7 +697,9 @@ fn shared_and_private_note() {
                 .may_receive_presence(&mut space.labels, f.session.clearance(), input),
             !private
         );
-        assert_eq!(space.output(&d, &state, "Cy", "activity").is_err(), private);
+        let activity = space.output(&d, &state, "Cy", "activity").unwrap();
+        let withheld = Value::Reason(UnavailableReason::Refused);
+        assert_eq!(activity == withheld, private);
         let comment = created(&submitted.unwrap());
         check_draft(&mut space, &state, "Bea", "");
         let range = d.field(comment.relation, "range").unwrap();
@@ -798,13 +811,9 @@ fn installer_binds_before_open() {
             .unwrap();
         let mut f = space.read(&d, &lunch, actor);
         let (handler, event) = f
-            .receive(
-                &p,
-                &d,
-                &sent.changes[0],
-                &mut space.labels,
-                |site, _, _, _| site,
-            )
+            .receive(&p, &d, &sent.changes[0], &mut space.labels, |site, _, _| {
+                named(&p, site)
+            })
             .unwrap();
         let result = f.run(
             &d,
@@ -909,8 +918,7 @@ fn installer_binds_before_open() {
             .unwrap();
         let f = space.read(&d, &lunch, "Ada");
         let capture = f
-            .capture(&d, &offer, op, &registry, |label| {
-                let shape = space.labels.resolve(label)?;
+            .capture(&d, &offer, op, &registry, &mut space.labels, |shape| {
                 Ok(labels.write(&mut store, |tx| tx.intern_class_shape(shape))?)
             })
             .unwrap();
@@ -1235,7 +1243,7 @@ fn distinct_signers() {
     );
 }
 
-pub(super) fn run(enabled: bool) {
+pub(super) fn run() {
     participant_events();
     planner_posts_one_poll_twice();
     installer_binds_before_open();
@@ -1246,6 +1254,6 @@ pub(super) fn run(enabled: bool) {
     windows::bound_and_redirected_summaries();
     windows::writable_providers();
     windows::task_orders();
-    windows::mixed_labels(enabled);
+    windows::mixed_labels();
     windows::ordered_windows();
 }
