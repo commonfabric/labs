@@ -16,15 +16,19 @@ of the guide, for events.
   nobody can tell the difference. Text that code moves keeps its label.
 - A guest frame gets private data in every browser.
 
-**Assumes:**
+**The rule for a reviewed release (CFC §8.12.7)**
 
-- A press also releases that the control was shown, when the limits of that
-  condition are limits of a disclosed value. If a press should release any
-  condition that the presser holds, drop the restriction. If none, a button that
-  exists only while there is a draft cannot post.
-- The audience is part of the signed record. No control has to show it, and `cf`
-  tells the author when no part of the control names it. Otherwise that notice
-  becomes an error.
+- Release the condition that decided whether the control was shown only
+  when every clause of the condition is a clause of a value the control
+  disclosed. Otherwise the condition keeps its label.
+- The signed evidence names the audience. If the audience changes after
+  the press, refuse the event.
+
+**Assumption about the authoring tools**
+
+The control need not display the audience. When it does not name the
+audience, `cf` gives the author a notice. If the control has to display it,
+that notice becomes an error.
 
 ## Today
 
