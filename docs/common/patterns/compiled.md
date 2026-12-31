@@ -213,8 +213,12 @@ any other test into a second call, as in
 `rows.filter((row) => row.flavor === flavor).find((row) => !row.sold)`. When a
 call has to read every row, `cf check` and `cf save` list a notice with the rule
 `LANG-126` that says why. The server loads a list whole before the lookup when
-its rows hold a reference, a record or an array, or when the same handler also
-reads the list in another way.
+its rows hold a reference or when the same handler also reads the list in
+another way. The index can handle records and arrays of plain values.
+
+If a handler starts with a partial load and calls a verb on an instance in
+another space, the server runs the handler again with all lists loaded. Even
+a row the handler skips can affect which labels the call carries.
 
 Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
 start a shared collection with public literals such as
