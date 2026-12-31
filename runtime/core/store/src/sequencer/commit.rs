@@ -28,6 +28,7 @@ pub(super) struct PreparedBatch {
     pub(super) rows: BatchRows,
     pub(super) classes: Vec<(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)>,
     pub(super) externals: Vec<crate::instances::ExternalInstance>,
+    pub(super) part_text: Vec<super::PartEdit>,
     pub(super) owned: Vec<([u8; 32], super::OwnedWrite)>,
     pub(super) remove_owned: Vec<commonfabric_core_ir::identity::Id>,
     pub(super) handler_row_writes: usize,
@@ -152,6 +153,7 @@ impl PreparedBatch {
         let row_count = self.rows.changes.len();
         let mut report = BatchReport {
             events_processed: self.events.len(),
+            parts: self.rows.parts.clone(),
             changed: self
                 .rows
                 .changes
@@ -239,6 +241,30 @@ impl PreparedBatch {
             } else {
                 report.refused += 1;
             }
+        }
+        for super::PartEdit {
+            field,
+            instance,
+            principal,
+            write,
+        } in &self.part_text
+        {
+            let key = crate::instances::StateKey {
+                lineage: write.lineage,
+                site: write.site,
+                partition: principal.as_ref().map_or(&[0][..], |id| &id[..]),
+            };
+            writer.handle_state(key, write.owner, &write.value, |_, _| {
+                Ok(write.value.clone())
+            })?;
+            writer.record_part(
+                write.owner,
+                write.site,
+                write.lineage,
+                *instance,
+                field.relation.lineage,
+            )?;
+            writer.own_text(write.owner, *field)?;
         }
         for (principal, write) in &self.owned {
             let key = crate::instances::StateKey {

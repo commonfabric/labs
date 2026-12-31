@@ -929,6 +929,7 @@ impl Read<'_> {
                 ))
             });
             if let Some(requests) = &requests {
+                self.host.effects.bind_embeddings(plan, world, dictionary);
                 demand.expiry.include(requests.expiry());
             }
             world.requests = requests
@@ -1461,6 +1462,10 @@ impl Read<'_> {
                 None
             };
             views::release_parts(&mut result, &parts);
+            // `prediction_rows` compares stored rows with these columns.
+            if demand.project_children && demand.prediction.is_empty() {
+                views::empty_captures(plan, &mut result, dictionary);
+            }
             self.release_links(
                 plan,
                 &mut result,

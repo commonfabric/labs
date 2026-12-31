@@ -193,17 +193,19 @@ results for 90 days.
   loading it again. "Save a comment without a page" is what a program waits for,
   such as the Topics command line: a new connection, the signed comment and the
   server's receipt, with no simulated network. The other times come from the
-  test page, which is the demo client. It does not ask the server for the
-  drawing of the first screen, so opening and reloading the board there leave
-  out what that drawing saves. In the test page, "server just started" is the
-  first visit to a new server and also includes the first read of the board.
-  "Server already running" is a second person's visit, and is the one to compare
-  with a deployed server. The times of a save in a page run from the click to
-  the comment on that page. In the test page, one or two other people have the
-  same topic open, as the name of the time says. No time of a save includes the
-  first save on a new server, which also prepares the board for writing. The time
-  with two other people also leaves out the first save after the third person
-  arrives. The benchmark starts the server anew for each sample.
+  test page, which is the demo client. Both pages ask the server for the drawing
+  of the first screen. In the test page, "server just started" is the first
+  visit to a new server and also includes the first read of the board. "Server
+  already running" is a second person's visit, and is the one to compare with a
+  deployed server. The times of a save in a page run from the click to the
+  comment on that page. In the test page, one or two other people have the same
+  topic open, as the name of the time says. No time of a save includes the first
+  save on a new server, which also prepares the board for writing. The time with
+  two other people also leaves out the first save after the third person
+  arrives. The benchmark starts the server anew for each sample. A page goes on
+  loading in the background after it has drawn what a person waits for. A time
+  in a page ends when that is drawn. The bytes in the benchmark's own record are
+  counted until the page's socket has been quiet for a second.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
@@ -577,8 +579,12 @@ replaced baseline does not fail a run.
 The Apps timing workflow (`.github/workflows/apps-timing.yml`) compares the times
 of `deno task bench-apps` and `deno task bench-first-visit`, and the bytes that
 each step moves. These are the bytes of the page's socket, and for opening the
-site in an empty browser those of its files. `deno task bench-apps-guard` runs it locally. It orders the runs, repeats
-a failure and searches for the cause as the comparison of the server does.
+site in an empty browser those of its files. A page goes on loading in the
+background after it has drawn what a person waits for. The time of a step ends
+when that is drawn, and its bytes are counted until the page's socket has been
+quiet for a second. `deno task bench-apps-guard` runs the comparison locally.
+It orders the runs, repeats a failure and searches for the cause as the comparison
+of the server does.
 `runtime/client/bench/apps-timing-baseline.json` names its baseline commit and its
 limits. Its workflow passes `--report-only`, so a slowdown does not fail it.
 

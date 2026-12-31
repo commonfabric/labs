@@ -1117,14 +1117,20 @@ impl<'a> Pair<'a> {
                 self.same(Kind::Writers, "rule", at, principal, &b.principal);
             }
         }
-        // An embedding request has no entry of its own, only its sink's name.
+        // Both forms of the instruction name the service that receives the text.
         let sinks = |plan: &'a ExecutablePlan| {
             let mut sinks = BTreeSet::new();
             for function in &plan.functions {
-                function.body.operations(&mut |op| {
-                    if let Operation::Embedding { sink, .. } = op {
+                function.body.operations(&mut |op| match op {
+                    Operation::Embedding { sink, .. } => {
                         sinks.insert(sink.clone());
                     }
+                    Operation::Request { rule, .. } => {
+                        if let Some(name) = plan.embedding_sink(*rule) {
+                            sinks.insert(name.to_owned());
+                        }
+                    }
+                    _ => {}
                 });
             }
             sinks

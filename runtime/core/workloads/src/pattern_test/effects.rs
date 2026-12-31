@@ -705,7 +705,7 @@ impl Runner<'_> {
                 rule.query,
                 &[],
                 &mut self.labels,
-                FUEL,
+                QUERY_FUEL,
                 &mut Default::default(),
             )
             .map_err(debug)?;
@@ -762,7 +762,7 @@ impl Runner<'_> {
                 vec![arg.clone()],
                 queued.ingress,
                 &mut self.labels,
-                FUEL,
+                HANDLER_BASE_FUEL,
                 &snap.display,
             );
             let (run, _) = match run {
@@ -1054,7 +1054,7 @@ impl Runner<'_> {
                                 &args,
                                 &mut self.labels,
                                 &snap.display,
-                                FUEL,
+                                QUERY_FUEL,
                             ) else {
                                 return Ok(None);
                             };
@@ -1092,12 +1092,15 @@ impl Runner<'_> {
                             args,
                             event.ingress,
                             &mut self.labels,
-                            FUEL,
+                            HANDLER_BASE_FUEL,
                             &snap.display,
                         )
                         else {
                             return Ok(None);
                         };
+                        if client::tab_lists::leaves_row(&plan, &run) {
+                            return Ok(None);
+                        }
                         let Ok(returned) = &run.result else {
                             return Ok(None);
                         };

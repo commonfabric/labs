@@ -1,6 +1,11 @@
 /** Owner controls for the reference that Home offers to a room. */
 
-import { handler, type RequiresOwner } from "@commonfabric/pattern-language";
+import {
+  handler,
+  type InstanceRef,
+  type RequiresOwner,
+} from "@commonfabric/pattern-language";
+import type { Resources } from "./cards.tsx";
 import { type HomeInput, requireOwner, type SavedPiece } from "./model.ts";
 
 /** Registers a live piece for the owner's pickers. */
@@ -37,4 +42,13 @@ export const forgetPiece = handler<
   }
   if (state.selectedPiece === piece) state.selectedPiece = undefined;
   state.savedPieces.remove(piece);
+});
+
+/** Registers the owner's resource provider, or clears it when omitted. */
+export const setResources = handler<
+  RequiresOwner<{ provider?: InstanceRef<Resources> }>,
+  Pick<HomeInput, "owner" | "resources">
+>(({ provider }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  state.resources = provider;
 });

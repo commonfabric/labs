@@ -15,6 +15,7 @@ use commonfabric_core_exec::{Datum, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_protocol::session::TAB_LIST_CHANGES;
 use commonfabric_core_server::{auth::PROTOCOL, protocol::*};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -203,18 +204,24 @@ pub(super) async fn open_engine(url: String, signer: u8) -> (Socket, [u8; 32]) {
 pub(super) async fn open_kind(url: String, signer: u8, kind: ClientKind) -> (Socket, [u8; 32]) {
     open_with_reader(url, signer, kind, None).await
 }
+
+fn browser_features() -> Vec<String> {
+    ["base", "removed-rows", "list-reason", TAB_LIST_CHANGES]
+        .map(String::from)
+        .into()
+}
+
 pub(super) async fn open_with_reader(
     url: String,
     signer: u8,
     kind: ClientKind,
     reads_for: Option<&[u8]>,
 ) -> (Socket, [u8; 32]) {
-    let mut understands = vec!["base".into()];
-    if matches!(kind, ClientKind::Engine(_)) {
-        understands.push("removed-rows".into());
-        understands.push("list-reason".into());
-        understands.push(commonfabric_core_protocol::session::TAB_LIST_CHANGES.into());
-    }
+    let understands = if matches!(kind, ClientKind::Engine(_)) {
+        browser_features()
+    } else {
+        vec!["base".into()]
+    };
     open_with_features(url, signer, kind, reads_for, understands).await
 }
 
@@ -255,6 +262,23 @@ pub(super) async fn open_with_scope(
     let base = vec!["base".into()];
     let open = open_session(url, signer, ClientKind::Row, &[], reads_for, base, scope);
     open.await.0
+}
+
+/// Opens the session of a page whose signer acts through the delegations.
+#[allow(dead_code)]
+pub(super) async fn open_page(addr: SocketAddr, signer: u8, chain: &[Vec<u8>]) -> Socket {
+    let url = format!("ws://{addr}/ws");
+    open_session(
+        url,
+        signer,
+        browser(),
+        chain,
+        None,
+        browser_features(),
+        None,
+    )
+    .await
+    .0
 }
 
 async fn open_session(
@@ -612,10 +636,27 @@ pub async fn save_pattern(
     revision: u64,
     source: &str,
 ) -> (u64, commonfabric_core_compiler::PlanLock) {
+    use commonfabric_core_abi::source::SaveResult;
+    let (revision, result) = try_save_pattern(addr, space, lock, revision, source).await;
+    let SaveResult::Accepted { lock, .. } = &result else {
+        panic!("{result:?}")
+    };
+    let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock).unwrap());
+    (revision.unwrap(), lock.unwrap())
+}
+
+/// Sends a save that can also return diagnostics about stored data.
+pub async fn try_save_pattern(
+    addr: std::net::SocketAddr,
+    space: [u8; 32],
+    lock: &commonfabric_core_compiler::PlanLock,
+    revision: u64,
+    source: &str,
+) -> (Option<u64>, commonfabric_core_abi::source::SaveResult) {
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         session::ClientKind,
-        source::{LockMode, SaveResult, SourceBundle, SourceMessage},
+        source::{LockMode, SourceBundle, SourceMessage},
     };
     use futures_util::StreamExt;
     let (mut owner, _) = open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
@@ -639,13 +680,8 @@ pub async fn save_pattern(
     owner.send(Message::Binary(save.into())).await.unwrap();
     let reply = owner.next().await.unwrap().unwrap().into_data();
     let (message, options) = SourceMessage::decode_with(&reply).unwrap();
-    let SourceMessage::SavePatternResult {
-        result: SaveResult::Accepted { lock, .. },
-        ..
-    } = &message
-    else {
+    let SourceMessage::SavePatternResult { result, .. } = message else {
         panic!("{message:?}")
     };
-    let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock).unwrap());
-    (options.revision.unwrap(), lock.unwrap())
+    (options.revision, result)
 }

@@ -192,7 +192,7 @@ with k1 = 1.2 and b = 0.75
   from a class the viewer may not read enters a score.
 - **SEARCH-13.** Every row that the statistics count decides the score of
   every result, so the order and each score carry the join of the
-  contribution classes of the counted rows, as an aggregate does (VIEW-28,
+  contribution classes of the counted rows, as an aggregate does (LABEL-41,
   LABEL-42), and each result row's existence label carries it (VIEW-4). A
   search is a row-set read: strict or `skip` as LABEL-39 to LABEL-43 say. A
   strict search over a collection in which a searched field of a row whose

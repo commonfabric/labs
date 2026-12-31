@@ -2,6 +2,7 @@
 
 import { RowCFThemeProvider as CFThemeProvider } from "./components/cf-theme/row.ts";
 import { RowCFAvatar as CFAvatar } from "./components/cf-avatar/row.ts";
+import { CFAuthor } from "./components/cf-author/cf-author.ts";
 import { CFBadge } from "./components/cf-badge/cf-badge.ts";
 import { CFButton } from "./components/cf-button/cf-button.ts";
 import { CFCopyButton } from "./components/cf-copy-button/cf-copy-button.ts";
@@ -44,6 +45,7 @@ export function registerRowComponents() {
   }
   register({
     "cf-theme": CFThemeProvider,
+    "cf-author": CFAuthor,
     "cf-avatar": CFAvatar,
     "cf-badge": CFBadge,
     "cf-button": CFButton,

@@ -82,6 +82,16 @@ CREATE TABLE IF NOT EXISTS owner_state(
     partition BLOB NOT NULL, payload BLOB NOT NULL,
     PRIMARY KEY(owner,site,lineage,partition)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS part_owners(
+    owner BLOB NOT NULL, site BLOB NOT NULL, lineage BLOB NOT NULL,
+    instance BLOB NOT NULL, child BLOB NOT NULL,
+    PRIMARY KEY(owner,site,lineage)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS parts_of_instance ON part_owners(lineage,instance);
+CREATE TABLE IF NOT EXISTS owner_text(
+    owner BLOB NOT NULL, lineage BLOB NOT NULL, relation INTEGER NOT NULL, row_id BLOB NOT NULL,
+    PRIMARY KEY(owner,lineage,relation,row_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS overrides(
     lineage BLOB NOT NULL, relation INTEGER NOT NULL, field INTEGER NOT NULL,
     row_id BLOB NOT NULL, payload BLOB NOT NULL,
@@ -143,12 +153,15 @@ pub struct Binding {
     pub allow_skip: bool,
 }
 
-/// Metadata for the last instance on a reader. The stored inputs are
-/// independent of the caller. Authentication still checks each endpoint.
-pub(crate) struct StoredInstance {
-    instance: Instance,
-    inputs: Option<BTreeMap<InputId, Binding>>,
+/// Physical metadata of one reader snapshot. Each endpoint still checks access.
+#[derive(Default)]
+pub(crate) struct StoredInstances {
+    rows: BTreeMap<Id, Instance>,
+    inputs: Option<(Id, BTreeMap<InputId, Binding>)>,
 }
+
+/// Bounds the fixed-size rows a reader retains across visits to the same page.
+const INSTANCE_CACHE_ROWS: usize = 256;
 
 /// A transferable reference carries its home and bound inputs only.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -298,7 +311,7 @@ impl Store {
                 'instances_lineage','linked_instances',
                 'instances_owner','bindings','captured_verbs','retired_instances','retired_by_id',
                 'moved_instances','moved_by_id',
-                'captured_children','owner_state','overrides',
+                'captured_children','owner_state','owner_text','part_owners','parts_of_instance','overrides',
                 'override_marks','interface_rows','interface_versions','interface_inputs',
                 'interface_keys','interface_asc','interface_desc',
                 'interface_classes','interface_add','interface_remove')
@@ -308,7 +321,7 @@ impl Store {
              AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('pattern_references','upgrade_instances'))",
             [],
             |r| r.get::<_, usize>(0),
-        )? == [31]
+        )? == [34]
         {
             return Ok(());
         }
@@ -323,6 +336,9 @@ impl Store {
             }
             db.batch("DROP TRIGGER IF EXISTS upgrade_instances")?;
             db.batch(SCHEMA)?;
+            // A part stores its text in owner_state. Its relations never
+            // enter the page's catalog, but it needs the same edit history.
+            db.batch(crate::schema::TEXT_TABLES)?;
             // A missing creation batch leaves fork membership unknown.
             if db.query("SELECT 1 FROM pragma_table_info('instances') WHERE name='created_batch'", [], |_| Ok(()))?.is_empty() {
                 db.batch("ALTER TABLE instances ADD COLUMN created_batch INTEGER")?;
@@ -586,6 +602,39 @@ impl Writer<'_> {
         })
     }
 
+    /// Records which installed page pays for a materialized field and the
+    /// declaration its next save must compare. All partitions share this row.
+    pub fn record_part(
+        &self,
+        owner: Id,
+        site: SiteId,
+        lineage: LineageId,
+        instance: [u8; 32],
+        child: LineageId,
+    ) -> Result<()> {
+        self.write_op(|db|{
+            db.execute("INSERT OR IGNORE INTO part_owners(owner,site,lineage,instance,child) VALUES(?,?,?,?,?)",
+                params![owner.as_bytes(),site.0,lineage.0,instance,child.0])?;
+            Ok(())
+        })
+    }
+
+    /// The inverse index of edit histories that must leave with the owner.
+    pub fn own_text(&self, owner: Id, field: crate::sequencer::text::Field) -> Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT OR IGNORE INTO owner_text(owner,lineage,relation,row_id) VALUES(?,?,?,?)",
+                params![
+                    owner.as_bytes(),
+                    field.relation.lineage.0,
+                    field.relation.relation.0,
+                    field.row
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Removes the state and descendant instances of a deleted owner.
     pub fn remove_owned(&self, owner: Id) -> Result<()> {
         self.record_space_change(|| crate::space::replay::Mutation::Remove(*owner.as_bytes()));
@@ -600,6 +649,23 @@ impl Writer<'_> {
                     let prior: Labeled = decode(&payload)?;
                     crate::binding::files::change_values(db, [&prior.value], [])?;
                 }
+                for (relation, row) in db.query(
+                    "SELECT lineage,relation,row_id FROM owner_text WHERE owner=?",
+                    [id.as_bytes()],
+                    |r| {
+                        Ok((
+                            RelationKey {
+                                lineage: LineageId(r.get(0)?),
+                                relation: commonfabric_core_ir::plan::RelationId(r.get(1)?),
+                            },
+                            r.get(2)?,
+                        ))
+                    },
+                )? {
+                    crate::sequencer::text::remove(db, relation, row)?;
+                }
+                db.execute("DELETE FROM part_owners WHERE owner=?", [id.as_bytes()])?;
+                db.execute("DELETE FROM owner_text WHERE owner=?", [id.as_bytes()])?;
                 db.execute("DELETE FROM owner_state WHERE owner=?", [id.as_bytes()])?;
                 for child in db.query(
                     "SELECT id FROM instances WHERE owner=?",
@@ -751,17 +817,20 @@ impl Snapshot<'_> {
     /// Returns the installed identity without evaluating any input.
     pub fn instance(&self, id: Id) -> Result<Option<Instance>> {
         let db = self.db();
-        if let Some(saved) = db.instance.borrow().as_ref()
-            && saved.instance.id == id
-        {
-            return Ok(Some(saved.instance));
+        if let Some(row) = db.instances.borrow().rows.get(&id) {
+            return Ok(Some(*row));
         }
         let row = stored_instance(db, id)?;
-        if db.reader_snapshot() {
-            db.instance.replace(row.map(|instance| StoredInstance {
-                instance,
-                inputs: None,
-            }));
+        if db.reader_snapshot()
+            && let Some(instance) = row
+        {
+            // A projection can visit the same instances again in a different
+            // order. Keep their identities together until the snapshot changes.
+            let mut saved = db.instances.borrow_mut();
+            if saved.rows.len() == INSTANCE_CACHE_ROWS {
+                saved.rows.clear();
+            }
+            saved.rows.insert(id, instance);
         }
         Ok(row)
     }
@@ -786,9 +855,8 @@ impl Snapshot<'_> {
     /// Reads the installed inputs of one instance.
     pub fn bindings(&self, id: Id) -> Result<BTreeMap<InputId, Binding>> {
         let db = self.db();
-        if let Some(saved) = db.instance.borrow().as_ref()
-            && saved.instance.id == id
-            && let Some(inputs) = &saved.inputs
+        if let Some((owner, inputs)) = &db.instances.borrow().inputs
+            && *owner == id
         {
             crate::binding::check_wanted()?;
             return Ok(inputs.clone());
@@ -805,14 +873,10 @@ impl Snapshot<'_> {
                 Ok(true)
             },
         )?;
-        // Sibling subscriptions often plan the same instance. Keep only
-        // small maps alongside the identity that the reader already holds.
-        if bindings.len() <= 32
-            && bytes <= 4096
-            && let Some(saved) = db.instance.borrow_mut().as_mut()
-            && saved.instance.id == id
-        {
-            saved.inputs = Some(bindings.clone());
+        // Sibling subscriptions often plan the same instance. Retain at
+        // most one small input map, regardless of the number of identities.
+        if bindings.len() <= 32 && bytes <= 4096 && db.instances.borrow().rows.contains_key(&id) {
+            db.instances.borrow_mut().inputs = Some((id, bindings.clone()));
         }
         Ok(bindings)
     }
@@ -820,6 +884,18 @@ impl Snapshot<'_> {
     /// Reads only materialized state for the supplied owners.
     pub fn owned_state(&self, key: StateKey<'_>, owners: &[Id]) -> Result<BTreeMap<Id, Labeled>> {
         state(self.db(), key, owners)
+    }
+
+    /// The application columns that actually have rows. A save compares
+    /// their declarations across every reader's partition.
+    pub fn stored_parts(&self, lineage: LineageId) -> Result<BTreeSet<LineageId>> {
+        self.db()
+            .query(
+                "SELECT DISTINCT child FROM part_owners WHERE lineage=?",
+                [lineage.0],
+                |r| Ok(LineageId(r.get(0)?)),
+            )
+            .map(|parts| parts.into_iter().collect())
     }
 
     /// Lists the lineages with durable state in a reserved partition.
@@ -1082,6 +1158,9 @@ impl Store {
     /// Reads the current existence class in one statement on the store's
     /// read connection. This lookup needs no relation layout.
     pub fn instance_label(&self, instance: Id) -> Result<Option<LabelClassId>> {
+        if self.copied().is_some() {
+            return self.read_accounted(|snapshot| snapshot.instance_label(instance));
+        }
         let (label, work) = self.with_reader(|reader| {
             reader.query_metadata(|db| {
                 Ok(db

@@ -968,7 +968,7 @@ and a case that shows it:
   VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance is
   held until a wait reaches the time at which it may be sent, and is then sent
   as the same principal. The recipient of each sink is the service of the
-  deployment, so a principal may send what they may read (EFFECT-2). A test does
+  deployment, so a principal may send what they may read (LABEL-8). A test does
   not show what a sink whose recipient is everyone refuses. A request of `agent` is
   pending until a wait, which gives it the next reply queued for the harness's
   sink, and it stays pending where none is queued. Requests that one step

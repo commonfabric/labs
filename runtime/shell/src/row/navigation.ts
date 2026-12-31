@@ -77,16 +77,26 @@ export function spaceNavigation(
     link.append(icon(tool), element("span", link.title));
     nav.append(link);
   }
-  const personalLink = element("a", "Personal space");
+  const personalLink = element("a");
+  const personalTitle = element("span", "Personal space");
   personalLink.href = home;
-  personalLink.prepend(icon("house"));
+  personalLink.append(icon("house"), personalTitle);
   if (personal) personalLink.setAttribute("aria-current", "location");
   const list = element("div");
   const identities = element("div");
   menu.append(element("h2", "My Spaces"), personalLink);
   action(menu, "Create a space", create).prepend(icon("plus"));
   menu.append(list, identities, appearanceControl());
-  return { nav, menu, title, list, identities, historyLink };
+  return {
+    nav,
+    menu,
+    title,
+    list,
+    identities,
+    historyLink,
+    personalLink,
+    personalTitle,
+  };
 }
 
 /** Shell styles stay outside the pattern's controls and embedded hosts. */

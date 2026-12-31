@@ -8,8 +8,10 @@ use super::{
     layout,
     restore::read_restore,
 };
-use crate::lifecycle::{Sessions, chain::Revocations};
-use crate::peers::watch::RuleWatch;
+use crate::lifecycle::{
+    Sessions,
+    chain::{Revocations, SessionLimits},
+};
 use crate::{HostResult, auth::decode_hex};
 use commonfabric_core_identity::{DelegationId, MlDsa65Did, Revocation, Target};
 use commonfabric_core_ir::plan::{LineageId, RuleId};
@@ -32,10 +34,7 @@ pub struct Follow {
     pub publisher: SpaceId,
 }
 
-type Stream = (SpaceId, SpaceId, SpaceId, SpaceId);
-type Drains = std::collections::BTreeMap<Stream, std::sync::Weak<Mutex<()>>>;
-
-pub struct Catalog(Mutex<Connection>, Mutex<Drains>, OnRecord);
+pub struct Catalog(Mutex<Connection>, OnRecord);
 
 /// The revocations that the database holds, for the checks of a running
 /// server. The two target domains have distinct widths: a 16-byte delegation
@@ -70,6 +69,8 @@ impl PendingRule {
             let mut writer: super::routing::RuleWriter =
                 rmp_serde::from_slice(&row.get::<_, Vec<u8>>(5)?)?;
             writer.presses = stored_presses(row.get(7)?)?;
+            let limits = writer.session.zip(row.get(8)?);
+            writer.limits = limits.and_then(|(name, bytes)| SessionLimits::read(name, bytes));
             rules.push(Self {
                 id: row.get(0)?,
                 consumer: row.get(1)?,
@@ -214,26 +215,25 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS rule_intents(
                 consumer BLOB NOT NULL, source BLOB NOT NULL, generation INTEGER NOT NULL,
                 position INTEGER NOT NULL, writer BLOB NOT NULL,
-                depth INTEGER NOT NULL DEFAULT 0, presses BLOB,
+                depth INTEGER NOT NULL DEFAULT 0, presses BLOB, limits BLOB,
                 UNIQUE(consumer,source,generation,position));
             CREATE TABLE IF NOT EXISTS rule_queue(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, consumer BLOB NOT NULL, source BLOB NOT NULL,
                 generation INTEGER NOT NULL, position INTEGER NOT NULL, writer BLOB NOT NULL,
-                depth INTEGER NOT NULL DEFAULT 0, presses BLOB,
+                depth INTEGER NOT NULL DEFAULT 0, presses BLOB, limits BLOB,
                 UNIQUE(consumer,source,generation,position));
             CREATE INDEX IF NOT EXISTS pending_rules ON rule_queue(consumer,id);
             CREATE TABLE IF NOT EXISTS rule_cuts(
                 consumer BLOB NOT NULL, source BLOB NOT NULL, generation INTEGER NOT NULL,
                 position INTEGER NOT NULL, PRIMARY KEY(consumer,source)) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS rule_watches (
-                peer BLOB,source_space BLOB,consumer BLOB,watch BLOB,registration BLOB NOT NULL,upstream INTEGER NOT NULL,
-                PRIMARY KEY(peer,source_space,consumer,watch,upstream)) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS watched_sources ON rule_watches(source_space);
         ")?;
         for table in ["rule_intents", "rule_queue"] {
-            let named = "SELECT 1 FROM pragma_table_info(?) WHERE name='presses'";
-            if !tx.prepare(named)?.exists([table])? {
-                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN presses BLOB"))?;
+            for column in ["presses", "limits"] {
+                let named = "SELECT 1 FROM pragma_table_info(?) WHERE name=?";
+                if !tx.prepare(named)?.exists([table, column])? {
+                    let add = format!("ALTER TABLE {table} ADD COLUMN {column} BLOB");
+                    tx.execute_batch(&add)?;
+                }
             }
         }
         if migrate {
@@ -253,7 +253,15 @@ impl Catalog {
                 SELECT consumer,source_space,kind FROM view_sources WHERE kind=2;",
             )?;
         }
-        if migrate || migrate_watching {
+        // Peer registrations could mark a chain of local dependencies as
+        // rule-backed. Retire the table and rebuild that closure atomically.
+        let retire_watches = tx
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rule_watches'")?
+            .exists([])?;
+        if retire_watches {
+            tx.execute_batch("DROP TABLE rule_watches")?;
+        }
+        if migrate || migrate_watching || retire_watches {
             mark_backed(&tx)?;
         }
         if migrate_charged {
@@ -292,7 +300,7 @@ impl Catalog {
             targets: RwLock::new(targets),
             sessions: OnceLock::new(),
         };
-        Ok(Self(Mutex::new(db), Mutex::default(), on_record))
+        Ok(Self(Mutex::new(db), on_record))
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -466,10 +474,6 @@ impl Catalog {
             "DELETE FROM dep_edges WHERE consumer=?1 OR source_space=?1",
             [id],
         )?;
-        tx.execute(
-            "DELETE FROM rule_watches WHERE (consumer=?1 OR source_space=?1) AND upstream IN (0,1)",
-            [id],
-        )?;
         mark_backed(&tx)?;
         tx.commit()?;
         Ok(())
@@ -480,7 +484,7 @@ impl Catalog {
     /// they revoke.
     pub fn recover_revocations(&self, id: SpaceId, proofs: &[Vec<u8>]) -> HostResult<()> {
         let revocations = self.index_revocations(id, proofs)?;
-        if let Some(sessions) = self.2.sessions.get() {
+        if let Some(sessions) = self.1.sessions.get() {
             sessions.end_revoked(&revocations);
         }
         Ok(())
@@ -506,7 +510,7 @@ impl Catalog {
         id: DelegationId,
         delegate: &MlDsa65Did,
     ) -> Option<bool> {
-        let targets = self.2.targets.read().ok()?;
+        let targets = self.1.targets.read().ok()?;
         Some(
             targets.contains(&(issuer.digest(), id.to_vec()))
                 || targets.contains(&(issuer.digest(), delegate.digest().to_vec())),
@@ -527,7 +531,7 @@ impl Catalog {
         }
         tx.commit()?;
         drop(db);
-        self.2
+        self.1
             .targets
             .write()
             .map_err(|_| "Revocation records unavailable")?
@@ -543,7 +547,7 @@ impl Catalog {
         directory: std::sync::Weak<super::create::Shared>,
         sessions: &Sessions,
     ) -> HostResult<Arc<dyn Revocations>> {
-        self.2
+        self.1
             .sessions
             .set(sessions.clone())
             .map_err(|_| "The directory already has a server")?;
@@ -947,7 +951,6 @@ pub enum EdgeKind {
 fn mark_backed(db: &Connection) -> HostResult<()> {
     db.execute_batch("WITH RECURSIVE backed(id) AS (
         SELECT source_space FROM dep_edges WHERE kind=1
-        UNION SELECT source_space FROM rule_watches WHERE upstream=1
         UNION SELECT e.source_space FROM dep_edges e JOIN backed b ON e.consumer=b.id WHERE e.kind=0
     ) UPDATE dep_edges SET rule_backed=consumer IN backed WHERE kind=0 AND rule_backed<>(consumer IN backed)")?;
     Ok(())
@@ -1146,14 +1149,16 @@ impl Catalog {
         }
         let bytes = rmp_serde::to_vec(writer)?;
         let presses = presses_to_store(&writer.presses)?;
+        let limits = writer.limits.as_ref().map(|limits| &limits.bytes);
         let mut db = self.db();
         let tx = db.transaction()?;
         for target in targets {
             tx.execute(
-                "INSERT INTO rule_intents(consumer,source,generation,position,writer,depth,presses)
-                 VALUES(?,?,?,?,?,?,?)
+                "INSERT INTO rule_intents(
+                    consumer,source,generation,position,writer,depth,presses,limits)
+                 VALUES(?,?,?,?,?,?,?,?)
                  ON CONFLICT(consumer,source,generation,position) DO NOTHING",
-                params![target, source, cut.0, cut.1, bytes, depth, presses],
+                params![target, source, cut.0, cut.1, bytes, depth, presses, limits],
             )?;
             record_cut(&tx, *target, source, cut)?;
         }
@@ -1185,10 +1190,12 @@ impl Catalog {
         let mut presses = stored_presses(waiting.flatten())?;
         add_presses(&mut presses, &writer.presses);
         tx.execute(
-            "INSERT INTO rule_queue(consumer,source,generation,position,writer,depth,presses)
-             VALUES(?,?,?,?,?,?,?)
+            "INSERT INTO rule_queue(
+                consumer,source,generation,position,writer,depth,presses,limits)
+             VALUES(?,?,?,?,?,?,?,?)
              ON CONFLICT(consumer,source,generation,position) DO UPDATE
-             SET writer=excluded.writer,depth=min(depth,excluded.depth),presses=excluded.presses",
+             SET writer=excluded.writer,depth=min(depth,excluded.depth),presses=excluded.presses,
+                limits=excluded.limits",
             params![
                 consumer,
                 cut.source,
@@ -1196,7 +1203,8 @@ impl Catalog {
                 cut.position,
                 rmp_serde::to_vec(writer)?,
                 depth,
-                presses_to_store(&presses)?
+                presses_to_store(&presses)?,
+                writer.limits.as_ref().map(|limits| &limits.bytes)
             ],
         )?;
         record_cut(&tx, consumer, cut.source, (cut.generation, cut.position))?;
@@ -1237,8 +1245,9 @@ impl Catalog {
     fn enqueue_intents(db: &mut Connection, source: Option<SpaceId>) -> HostResult<()> {
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT INTO rule_queue(consumer,source,generation,position,writer,depth,presses)
-             SELECT consumer,source,generation,position,writer,depth,presses FROM rule_intents
+            "INSERT INTO rule_queue(
+                consumer,source,generation,position,writer,depth,presses,limits)
+             SELECT consumer,source,generation,position,writer,depth,presses,limits FROM rule_intents
              WHERE ?1 IS NULL OR source=?1 ORDER BY rowid
              ON CONFLICT(consumer,source,generation,position) DO NOTHING",
             [source],
@@ -1254,7 +1263,7 @@ impl Catalog {
     pub(super) fn pending_rules(&self, cut: Option<RuleCut>) -> HostResult<Vec<PendingRule>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
-            "SELECT id,consumer,source,generation,position,writer,depth,presses FROM rule_queue
+            "SELECT id,consumer,source,generation,position,writer,depth,presses,limits FROM rule_queue
              WHERE ?1 IS NULL OR (source=?1 AND generation=?2 AND position=?3) ORDER BY id",
         )?;
         PendingRule::read(stmt.query(params![
@@ -1273,7 +1282,7 @@ impl Catalog {
     ) -> HostResult<Vec<PendingRule>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
-            "SELECT id,consumer,source,generation,position,writer,depth,presses FROM rule_queue
+            "SELECT id,consumer,source,generation,position,writer,depth,presses,limits FROM rule_queue
              WHERE consumer=? AND source=? ORDER BY generation,position",
         )?;
         PendingRule::read(stmt.query([consumer, source])?)
@@ -1398,166 +1407,6 @@ impl Catalog {
             .query_map(params![source, include_open], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
-
-    pub(crate) fn drain_lock(&self, peer: SpaceId, watch: &RuleWatch) -> Arc<Mutex<()>> {
-        let key = (peer, watch.source_space, watch.consumer, watch.watch);
-        let mut drains = self.1.lock().unwrap();
-        if let Some(lock) = drains.get(&key).and_then(std::sync::Weak::upgrade) {
-            return lock;
-        }
-        drains.retain(|_, lock| lock.strong_count() > 0);
-        let lock = Arc::default();
-        drains.insert(key, Arc::downgrade(&lock));
-        lock
-    }
-
-    pub(crate) fn pending_ends(&self, peer: SpaceId) -> HostResult<Vec<RuleWatch>> {
-        self.peer_watches(peer, 2)
-    }
-
-    pub fn save_watch(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
-        self.store_watch(peer, w, false, false)
-    }
-
-    pub fn register_consumer(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
-        self.store_watch(peer, w, true, false)
-    }
-
-    /// A late reply cannot recreate a canceled watch or rewind its cursor.
-    pub(crate) fn acknowledge_watch(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
-        self.store_watch(peer, w, true, true)
-    }
-
-    fn store_watch(
-        &self,
-        peer: SpaceId,
-        w: &RuleWatch,
-        upstream: bool,
-        require_existing: bool,
-    ) -> HostResult<()> {
-        let mut db = self.db();
-        let tx = db.transaction()?;
-        // A canceled consumer (-1) and a pending source revocation (2)
-        // reserve the stream identity even across a directory restart.
-        if tx.prepare("SELECT 1 FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?")?
-            .exists(params![peer, w.source_space, w.consumer, w.watch, if upstream {2} else {-1}])? {
-            return Err("RuleWatch canceled".into());
-        }
-        let prior = tx
-            .query_row(
-                "SELECT registration FROM rule_watches
-             WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?",
-                params![peer, w.source_space, w.consumer, w.watch, upstream],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .optional()?;
-        let mut merged;
-        let mut w = w;
-        if let Some(bytes) = prior {
-            let old: RuleWatch = rmp_serde::from_slice(&bytes)?;
-            if require_existing && old.same_watch(w) {
-                merged = w.clone();
-                merged.advance_from(&old);
-                w = &merged;
-            }
-            if old.latest_state != w.latest_state
-                || old.source_gen > w.source_gen
-                || old.acked_by_gen.iter().any(|(g, a)| {
-                    w.acked_by_gen.get(g).is_none_or(|b| {
-                        b.last < a.last || b.verified_through_batch < a.verified_through_batch
-                    })
-                })
-            {
-                return Err("Stale RuleWatch cursor".into());
-            }
-            if old == *w {
-                return Ok(());
-            }
-        } else {
-            if require_existing {
-                return Err("RuleWatch canceled".into());
-            }
-            tx.execute(
-                "INSERT INTO rule_watches VALUES(?,?,?,?,?,?)",
-                params![
-                    peer,
-                    w.source_space,
-                    w.consumer,
-                    w.watch,
-                    rmp_serde::to_vec(w)?,
-                    upstream
-                ],
-            )?;
-            mark_backed(&tx)?;
-            tx.commit()?;
-            return Ok(());
-        }
-        tx.execute(
-            "UPDATE rule_watches SET registration=?
-             WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?",
-            params![
-                rmp_serde::to_vec(w)?,
-                peer,
-                w.source_space,
-                w.consumer,
-                w.watch,
-                upstream
-            ],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn cancel_watch(&self, peer: SpaceId, w: &RuleWatch, upstream: bool) -> HostResult<()> {
-        let mut db = self.db();
-        let tx = db.transaction()?;
-        if upstream {
-            tx.execute("DELETE FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=1",
-                params![peer,w.source_space,w.consumer,w.watch])?;
-        } else {
-            tx.execute("UPDATE rule_watches SET upstream=-1 WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=0",
-                params![peer,w.source_space,w.consumer,w.watch])?;
-        }
-        mark_backed(&tx)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub(crate) fn defer_revocation(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
-        let mut db = self.db();
-        let tx = db.transaction()?;
-        tx.execute("UPDATE rule_watches SET upstream=2 WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=1",
-            params![peer,w.source_space,w.consumer,w.watch])?;
-        mark_backed(&tx)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub(crate) fn pending_revocation(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<bool> {
-        Ok(self.watch_in_state(peer, w, 2)?.is_some())
-    }
-
-    pub(crate) fn confirm_revocation(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
-        let Some(pending) = self.watch_in_state(peer, w, 2)? else {
-            return Ok(());
-        };
-        self.db().execute("DELETE FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=2 AND registration=?",
-            params![peer,w.source_space,w.consumer,w.watch, rmp_serde::to_vec(&pending)?])?;
-        Ok(())
-    }
-
-    pub fn watches(&self, peer: SpaceId) -> HostResult<Vec<RuleWatch>> {
-        self.peer_watches(peer, 0)
-    }
-
-    fn peer_watches(&self, peer: SpaceId, state: i32) -> HostResult<Vec<RuleWatch>> {
-        let db = self.db();
-        let mut stmt =
-            db.prepare("SELECT registration FROM rule_watches WHERE peer=? AND upstream=?")?;
-        stmt.query_map(params![peer, state], |r| r.get::<_, Vec<u8>>(0))?
-            .map(|bytes| Ok(rmp_serde::from_slice(&bytes?)?))
-            .collect()
-    }
 }
 
 impl super::Directory {
@@ -1566,54 +1415,42 @@ impl super::Directory {
     }
 }
 
-impl Catalog {
-    // Registration identity is stable while acknowledgments advance.
-    pub(super) fn registered_watch(
-        &self,
-        peer: SpaceId,
-        watch: &RuleWatch,
-    ) -> HostResult<Option<RuleWatch>> {
-        self.watch_in_state(peer, watch, 1)
-    }
-
-    pub(crate) fn watch_in_state(
-        &self,
-        peer: SpaceId,
-        watch: &RuleWatch,
-        state: i32,
-    ) -> HostResult<Option<RuleWatch>> {
-        let bytes = self
-            .db()
-            .query_row(
-                "SELECT registration FROM rule_watches
-             WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?",
-                params![peer, watch.source_space, watch.consumer, watch.watch, state],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .optional()?;
-        Ok(bytes
-            .map(|b| rmp_serde::from_slice::<RuleWatch>(&b))
-            .transpose()?
-            .filter(|current| current.same_watch(watch)))
-    }
-
-    pub fn source_watches(&self, source: SpaceId) -> HostResult<Vec<(SpaceId, RuleWatch)>> {
-        let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT peer,registration FROM rule_watches WHERE source_space=? AND upstream IN (1,2)",
-        )?;
-        stmt.query_map([source], |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)))?
-            .map(|row| {
-                let (peer, bytes) = row?;
-                Ok((peer, rmp_serde::from_slice(&bytes)?))
-            })
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_peer_watches_keeps_only_local_rule_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let [old, live, first, second, holder] = [1u8, 2, 3, 4, 5].map(|n| [n; 32]);
+        {
+            let catalog = Catalog::open(dir.path(), false).unwrap();
+            let db = catalog.db();
+            db.execute_batch("CREATE TABLE rule_watches(peer BLOB);")
+                .unwrap();
+            db.execute(
+                "INSERT INTO dep_edges(consumer,source_space,kind,rule_backed)
+                 VALUES (?1,?3,0,1),(?2,?4,0,1),(?5,?2,1,0)",
+                params![old, live, first, second, holder],
+            )
+            .unwrap();
+            drop(db);
+            assert!(catalog.causes_rules(first).unwrap());
+        }
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        assert!(!catalog.causes_rules(first).unwrap());
+        assert!(catalog.parked_wakes(first).unwrap().is_empty());
+        assert!(catalog.causes_rules(second).unwrap());
+        assert_eq!(catalog.parked_wakes(second).unwrap(), [live]);
+        assert!(
+            !catalog
+                .db()
+                .prepare("SELECT 1 FROM sqlite_schema WHERE name='rule_watches'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
 
     #[test]
     fn requests_stay_listed_when_the_space_parks_and_leave_on_release() {
@@ -1911,7 +1748,9 @@ mod tests {
         let (source, consumer) = ([2; 32], [[3; 32]].into());
         let catalog = Catalog::open(dir.path(), false).unwrap();
         let old = "ALTER TABLE rule_queue DROP COLUMN presses;
-            ALTER TABLE rule_intents DROP COLUMN presses;";
+            ALTER TABLE rule_intents DROP COLUMN presses;
+            ALTER TABLE rule_queue DROP COLUMN limits;
+            ALTER TABLE rule_intents DROP COLUMN limits;";
         catalog.db().execute_batch(old).unwrap();
         let bytes = rmp_serde::to_vec(&writer).unwrap();
         let insert = "INSERT INTO rule_queue(consumer,source,generation,position,writer)

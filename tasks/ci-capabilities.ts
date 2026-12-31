@@ -129,32 +129,42 @@ const binaryen: LabsCapability = {
  */
 const WEBKIT_BOUND_SECONDS = 240;
 
-/** The most times a command that installs WebKit runs. */
+/** The most tries in a row to install WebKit that may fetch nothing. */
 const WEBKIT_TRIES = 3;
 
+/** Where `apt-get` keeps what it fetched, also a part of a package. */
+const APT_ARCHIVES = "/var/cache/apt/archives";
+
 /**
- * Runs a command that installs `what` in `cwd` until it succeeds, up to
- * `WEBKIT_TRIES` times. Its output goes to the job's log, so a stall shows how
- * far the command got.
+ * Runs a command that installs `what` in `cwd` until it succeeds. Its output
+ * goes to the job's log, so a stall shows how far the command got. `fetched`
+ * says how much the tries so far have left for the next one. A slow server can
+ * need many tries, and only a try that leaves nothing new counts.
  *
- * @throws where the last try fails too.
+ * @throws where `WEBKIT_TRIES` tries in a row fail and leave nothing new.
  */
 async function repeated(
   exec: Exec,
   what: string,
   [command, ...args]: readonly string[],
   cwd: string,
+  fetched: () => Promise<number>,
 ): Promise<void> {
+  let before = await fetched();
   for (let tries = 1;; tries++) {
     try {
       await exec(command!, args, { cwd, inheritOutput: true });
       return;
     } catch (error) {
+      const now = await fetched();
+      if (now > before) tries = 0;
+      before = now;
       if (tries < WEBKIT_TRIES) continue;
       throw new Error(
         `could not install ${what}: each of ${WEBKIT_TRIES} tries failed or ` +
-          `took more than ${WEBKIT_BOUND_SECONDS}s, and what they said is in ` +
-          `the log above: ${describeFailure(error)}`,
+          `took more than ${WEBKIT_BOUND_SECONDS}s and fetched nothing that ` +
+          `the next one could use, and what they said is in the log above: ` +
+          describeFailure(error),
         { cause: error },
       );
     }
@@ -199,28 +209,47 @@ const webkit: LabsCapability = {
       const exec = execOf(context);
       // A try that is stopped can leave a package half installed, and `apt-get`
       // installs nothing until `dpkg` has finished that package.
-      await repeated(exec, "the libraries of WebKit", [
-        "sudo",
-        ...bound,
-        "env",
-        searchPath,
-        "sh",
-        "-c",
-        `dpkg --configure -a && ${playwright} install-deps webkit`,
-      ], client);
+      await repeated(
+        exec,
+        "the libraries of WebKit",
+        [
+          "sudo",
+          ...bound,
+          "env",
+          searchPath,
+          "sh",
+          "-c",
+          `dpkg --configure -a && ${playwright} install-deps webkit`,
+        ],
+        client,
+        async () => {
+          const du = ["du", "--summarize", "--bytes", APT_ARCHIVES];
+          const size = Number.parseInt(await exec("sudo", du));
+          if (Number.isNaN(size)) throw new Error("`du` printed no size");
+          return size;
+        },
+      );
       await repeated(
         exec,
         "WebKit",
         [...bound, ...playwright.split(" "), "install", "webkit"],
         client,
+        // Playwright starts its download from the beginning each time.
+        () => Promise.resolve(0),
       );
     }
     return exported({});
   },
 };
 
-/** The Rust toolchain the CI library provides, at what each workspace pins. */
-const toolchain = cargoCapability([".", "runtime/core"]);
+/**
+ * The Rust toolchain the CI library provides, at what each workspace pins: the
+ * runtime's, and the fixture that the CI library's own Cargo tests copy.
+ */
+const toolchain = cargoCapability([
+  "base/ci/test/cargo/fixture",
+  "runtime/core",
+]);
 
 /**
  * That toolchain, with the Cargo builds of every batch needing it pointed at

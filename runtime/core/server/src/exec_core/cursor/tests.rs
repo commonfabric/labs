@@ -2052,3 +2052,24 @@ fn windows_and_projection_admission_are_bounded_by_the_request() {
         }
     }
 }
+
+#[test]
+fn a_control_refresh_keeps_the_public_page_at_the_current_head() {
+    let mut report = commonfabric_core_store::sequencer::BatchReport::default();
+    let mut page = Some(SharedPage {
+        key: RelationKey {
+            lineage: fixture().header.lineage,
+            relation: REL,
+        },
+        index: Index::Declared(0),
+        count: 2,
+        generation: report.durable.generation,
+        batch: report.durable.batch,
+        rows: vec![],
+    });
+    SharedPage::advance(&mut page, &report);
+    assert!(page.is_some());
+    report.durable.batch += 2;
+    SharedPage::advance(&mut page, &report);
+    assert!(page.is_none());
+}

@@ -236,7 +236,20 @@ impl CreatedPlans<'_> {
     /// hash of their bundle. A save compares each instance under its own lock.
     pub fn created_locks(&self, lineage: LineageId) -> binding::Result<BTreeMap<Hash, Vec<u8>>> {
         let mut locks = BTreeMap::new();
-        for plan in self.store.read(|s| s.created_plans(lineage))? {
+        let mut plans = self.store.read(|s| s.created_plans(lineage))?;
+        // A part can still run a declaration from an earlier source bundle.
+        // Keep its lock even when there is no created instance of that plan.
+        let parts = self.store.read(|s| s.stored_parts(lineage))?;
+        if !parts.is_empty()
+            && let Some(root) = self.store.active_plan(lineage)?
+        {
+            for (hash, part) in self.referenced_imports(&self.plan(root)?, &[])? {
+                if parts.contains(&part.header.lineage) {
+                    plans.insert(hash);
+                }
+            }
+        }
+        for plan in plans {
             if let Some(bundle) = self.store.source_bundle_hash(plan)?
                 && !locks.contains_key(&bundle)
                 && let Some(lock) = self.store.source_lock(plan)?
@@ -263,12 +276,28 @@ impl CreatedPlans<'_> {
         let running = self
             .store
             .read(|s| s.created_plans(root.plan.header.lineage))?;
-        let stored = self.stored(running.iter().filter(|hash| !hashes.contains(hash)))?;
-        let current = if stored.is_empty() {
+        // An application with state needs the same declaration comparison
+        // as a created instance. There is no instance to move for a part.
+        let mut compare = running.clone();
+        let parts = if installed.old.sub_plans.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.store
+                .read(|s| s.stored_parts(root.plan.header.lineage))?
+        };
+        let current = if parts.is_empty() && compare.iter().all(|hash| hashes.contains(hash)) {
             BTreeSet::new()
         } else {
             current()?
         };
+        if !parts.is_empty() {
+            for &hash in current.iter().filter(|h| !hashes.contains(h)) {
+                if parts.contains(&self.plan(hash)?.header.lineage) {
+                    compare.insert(hash);
+                }
+            }
+        }
+        let stored = self.stored(compare.iter().filter(|hash| !hashes.contains(hash)))?;
         let schemas: Vec<_> = stored.iter().map(Stored::schema).collect();
         let named = stored
             .iter()
@@ -350,7 +379,9 @@ impl CreatedPlans<'_> {
         let mut created = Created::default();
         let mut upgrades = BTreeMap::<usize, Vec<PlanHash>>::new();
         for step in steps {
-            upgrades.entry(step.next).or_default().push(step.from);
+            if running.contains(&step.from) {
+                upgrades.entry(step.next).or_default().push(step.from);
+            }
             created.open_to_reader.extend(step.report.open_to_reader);
             for (all, more) in [
                 (&mut created.changes, step.report.changes),

@@ -110,53 +110,25 @@ fn t_run_11_a_later_connect_presents_the_secret_the_connection_was_admitted_with
     assert!(client.connect(Some(serving.secret("one")), &[]).is_ok());
 }
 
-/// Each entry of a socket gives the same command, and only one may.
 #[test]
-fn run_26_a_connection_gives_the_commands_its_entry_lists_and_no_other() {
-    let order = || {
-        [
-            calls("place_order", json!({})),
-            says("I have done what I could."),
-        ]
-    };
-    let world = World::with_bakery([order(), order(), order()].concat());
-    let bea = "did:key:z6MkBea";
-    world.configure(&json!({
-        "surfaces": { "kit": ["did:key:z6MkKitOwner", bea] },
-        "connections": { "socket": {
-            "without": {},
-            "another": { "commands": { "kit": [bea] } },
-            "with": { "commands": kit_commands() },
-        } },
-    }));
+fn run_26_a_socket_gives_context_even_with_a_capture() {
+    let world = World::with_bakery(vec![calls("place_order", json!({})), says("Done.")]);
     let serving = world.listen();
-
-    for (entry, accepted) in [("without", false), ("another", false), ("with", true)] {
-        let mut client = serving.connect(entry);
-        let session = client.open(None).unwrap().session;
-        client.order(&session, "Order two loaves.").unwrap();
-        let events = client.after_runs(&session, 1);
-
-        let role = &events[1]["body"]["parts"][0]["role"];
-        let outcome = events
-            .iter()
-            .find(|event| event["kind"] == "tool-call-outcome")
-            .unwrap();
-        let state = &outcome["body"]["record"]["outcome"]["disposition"]["state"];
-        // The turn runs in each case.
-        assert_eq!(events.last().unwrap()["kind"], "run-completed", "{entry}");
-        let expected = if accepted {
-            ("direct-command", "ok")
-        } else {
-            ("context", "refused")
-        };
-        assert_eq!(
-            (role.as_str(), state.as_str()),
-            (Some(expected.0), Some(expected.1)),
-            "{entry}"
-        );
-    }
-    assert_eq!(world.endpoint.as_ref().unwrap().effects("place_order"), 1);
+    let mut client = serving.connect("default");
+    let session = client.open(None).unwrap().session;
+    client.order(&session, "Order two loaves.").unwrap();
+    let events = client.after_runs(&session, 1);
+    assert_eq!(events[1]["body"]["parts"][0]["role"], "context");
+    let outcome = events
+        .iter()
+        .find(|event| event["kind"] == "tool-call-outcome")
+        .unwrap();
+    assert_eq!(
+        outcome["body"]["record"]["outcome"]["disposition"]["state"],
+        "refused"
+    );
+    assert_eq!(events.last().unwrap()["kind"], "run-completed");
+    assert_eq!(world.endpoint.as_ref().unwrap().effects("place_order"), 0);
 }
 
 #[test]

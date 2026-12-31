@@ -875,7 +875,7 @@ impl Run {
                         (false, true) => Verdict::Refused,
                         (false, false) => Verdict::Gap,
                     },
-                    class: (!allowed).then(|| LoopClass::Destination.into()),
+                    class: (!allowed).then(Class::label),
                     raw: Some(DecisionBasis {
                         recipient: Some(recipient),
                         labels: compared,
@@ -884,10 +884,7 @@ impl Run {
                 });
                 if !allowed && enforcing(mode) {
                     return self
-                        .refuse(
-                            prepared,
-                            Shown::refused(LoopClass::Destination.into(), NO_FLOW),
-                        )
+                        .refuse(prepared, Shown::refused(Class::label(), NO_FLOW))
                         .await;
                 }
             }

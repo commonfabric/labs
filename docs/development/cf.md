@@ -56,17 +56,20 @@ export CF_KEY_FILE="$HOME/.cf/dev.key"
 cf home setup patterns/system/home/main.tsx --lock home.lock
 ```
 
-`home setup [ENTRY] [--lock FILE]` compiles locally to identify the root,
-creates the personal space, saves the source and installs the root with its
-owner binding and initial state. It installs the bundled proposals pattern as
+`home setup [ENTRY] [--lock FILE]` creates the personal space and installs
+its root. Without an entry, setup follows the Home publication from the
+signed deployment description. The server binds the creator and constants
+by name in the installed lock. When the deployment gives only lineages,
+the CLI uses its bundled source and supplies explicit bindings. For a
+custom entry, setup compiles locally, saves the source and installs the
+root with its owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows pending agent
 proposals and asks for a signed decision on the selected proposal.
 A home can have one collection of instances (`Members`) in each state that its
 space shares. Setup refuses an entry with a second one in the same state, or
 with one per person or session, and names the field before it makes the space.
-`cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
-source bundled with the CLI.
+`cf home create` is an alias for `cf home setup`.
 
 When the signed deployment advertises system patterns, setup with the bundled
 Home source and lineage follows its Home and Proposals releases automatically.
@@ -112,6 +115,12 @@ A request whose service has no entry is not sent, and the page reads an error.
       "credential_file": "private/model.json",
       "models": ["small"]
     },
+    "encoder": {
+      "kind": "embed",
+      "address": "http://127.0.0.1:8401/v1/embeddings",
+      "model": "small",
+      "dimension": 768
+    },
     "http": {
       "kind": "http",
       "address": "https://api.example.org/",
@@ -123,18 +132,20 @@ A request whose service has no entry is not sent, and the page reads an error.
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `model` for chat completions, `http` for the paths of one origin, or `post` for one address, such as a webhook, that gets the body of a `POST` |
-| `address` | The complete address for `model` and `post`, and an origin for `http`. It uses `https`, or `http` with an address of this machine such as `127.0.0.1` |
+| `kind` | `model` for chat completions, `embed` for embeddings, `http` for the paths of one origin, or `post` for one address, such as a webhook, that gets the body of a `POST` |
+| `address` | The complete address for `model`, `embed` and `post`, and an origin for `http`. It uses `https`, or `http` with an address of this machine such as `127.0.0.1` |
 | `credential_file` | A file with the origin of the address and a token |
 | `headers` | Headers that each request has, such as `{"x-caller": "bakery"}` for a gateway that wants to know who calls. A secret does not belong here |
-| `recipient` | Who learns what the service receives: `deployment` or `everyone`. Required, except for `model`, where it is `deployment` |
+| `recipient` | Who learns what the service receives: `deployment` or `everyone`. Required, except for `model` and `embed`, where it defaults to `deployment` |
+| `model` | For `embed`, the name of the model that encodes every text |
+| `dimension` | For `embed`, the number of components of each vector |
 | `models` | For `model`: the names of the models that a pattern may ask for. A request that names none uses the first |
 | `model_header` | For `model`: a header that repeats the name of the model, for a gateway that routes by it |
 | `methods` | For `http`: the methods that a pattern may use. The default is `GET` alone. A page can cause a request only if `GET` is one of them |
 | `response_headers` | For `http`: the headers of a response that a pattern may read |
 | `idempotency_header` | The header with the key of a request. The default is `idempotency-key` |
 | `idempotent` | For `http` and `post`: whether the service performs a request only once when it arrives twice with the same key |
-| `paid` | Requests to a `model` always count against the daily limits. For other services this defaults to `false`. Set it to `true` for a paid service such as one that computes embeddings |
+| `paid` | Requests to `model` and `embed` always count against the daily limits. For other services this defaults to `false`. Set it to `true` for a paid service |
 | `limits` | `attempt_ms` (60,000), `request_ms` (3,600,000), `max_response_bytes` (262,144), `max_retries` (0) and `max_requests` (64) |
 
 To choose the `recipient`, ask two questions. Can anybody else see what
@@ -145,6 +156,15 @@ sent to it. A `deployment` service takes requests from every space, and it
 receives what the person who asks may read, private notes too. Only the readers
 of a request read its answer. A model at a provider that keeps no text for
 others, a map and a weather service are examples of `deployment`.
+
+For `embed({ sink: "encoder", text })`, the server sends a `POST` with the text
+in `input`, the model name in `model` and the length in `dimensions`. The
+answer must have one item in `data`. Its `embedding` is an array of that many
+finite numbers. Set `max_response_bytes` high enough for the entire JSON
+answer, including the numbers as text and any metadata. At startup the server
+checks that an answer with every component written as `0.0` would fit.
+The server stores the vector with the answer. Changing the model or the
+length makes the server ask again.
 
 A pattern sends to a `post` service with the path `/`, as in
 `fetch({ sink: "board", method: "POST", url: "/", body })`. Only the entry holds
@@ -161,7 +181,8 @@ sets that limit. Visitors outside the member list of a space share these limits
 there. The limits count requests regardless of their price.
 
 Each space also has two numbers for a day, which starts at midnight UTC. They
-count the requests to services that are `paid` and the runs of agents.
+count all requests to `model` and `embed`, requests to other services with
+`paid: true`, and the runs of agents.
 
 ```json
 { "daily_limits": { "people": 5000, "unattended": 1000 } }
@@ -411,8 +432,9 @@ cf read "$app/count"
   scans or searches a collection. A `PLAN-104` notice says which values and
   grants a guest receives. A `stored-rows` notice names a field or list that
   now has `CurrentPrincipal` among its readers. On a read, that is the person
-  who reads, so the rule alone closes neither the rows that are already stored
-  nor a new row. A replay can return the recorded installation
+  who reads. A new write also stores the readers bound to the writer
+  (LABEL-130). Changing the declaration leaves earlier rows with their
+  stored labels. A replay can return the recorded installation
   without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown
@@ -1088,7 +1110,7 @@ confirmation prevents submission.
   [--inviter-name TEXT] [--addressee DID] [--secret HEX]` requests a reviewed
   invitation. The optional names are your claims, each limited to 200 Unicode
   scalar values. Check both in the review. Use an absolute Unix time
-  in milliseconds and a reader or writer role. The default is one use.
+  in milliseconds and a reader, writer, or owner role. The default is one use.
   Prefer an addressee where possible. Command-line secrets can appear in
   shell history. `withdraw SPACE ID` withdraws the invitation.
 - `preview SPACE_INSTANCE ID [--secret HEX] [--text | --json]` reads an
@@ -1171,23 +1193,22 @@ treat it as an active delegation.
 
 `identity retire --confirm DID`, also written `id retire`, deletes the
 spaces the home space lists that the principal owns and nobody else can
-read, then the home space, with nobody present. `DID` must be the
+read, then the home space. `DID` must be the
 principal's DID, which guards against retiring the wrong identity by
 mistake. The command refuses `--scope` and `--delegation`: it runs only on
-a session of the principal's own key. Use it only where the person agreed
-to this deletion in advance, such as on a host made for them that is being
-removed.
+a session of the principal's own key. The terminal asks you to type `yes` for
+each deletion, including that of the home space. Without a terminal the
+command cannot confirm a deletion.
 
 The command reads the home space's `spaces` and `profiles` lists, and the
-principal's role in each space they name. It sends `delete` with no
-evidence of a gesture for each space the principal owns. The server
-admits that only for a space in which no other subject has an entry of
-any role, which has no publication, and to which no invitation is active
-(SPACE-26). In the home space a `sender` entry does not count, since a
+principal's role in each space they name. For each space the principal
+owns, the signed `delete` includes `onlyIfUnshared`. At commit the server
+checks that no other subject has an entry of any role, that the space has
+no publication, and that no invitation is active (SPACE-18). In the home space a `sender` entry does not count, since a
 sender there only delivers to the person. The command keeps every other listed space: one shared with
 another person, a public profile, a space with a publication, one the
 principal does not own, and one on another server. It does not touch a
-space the home space does not list. It needs no terminal.
+space the home space does not list.
 
 The reply lists the deleted addresses, the home space last, names each
 kept space with its reason, `read-by-others`, `not-owner` or `elsewhere`,

@@ -14,7 +14,10 @@ use commonfabric_core_exec::{Datum, Reference, RowKey, Value, World, client};
 use commonfabric_core_identity::sha256;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_store::{binding::Store, events::PrincipalId};
+use commonfabric_core_store::{
+    binding::Store,
+    events::{EventTarget, PrincipalId},
+};
 
 use super::{Identifier, Resolver, Target};
 use crate::{
@@ -42,6 +45,10 @@ struct Delivered {
     live: BTreeMap<(Identifier, u32, u64), Visible>,
     known: BTreeSet<(Identifier, Identifier)>,
     order: VecDeque<(Identifier, Identifier)>,
+    /// The retry targets of this session's presses. A repeated event ID for
+    /// different targets cannot name a unique predecessor.
+    presses: BTreeMap<(Identifier, Identifier), Option<EventTarget>>,
+    pressed: VecDeque<(Identifier, Identifier)>,
     /// How many connections have joined.
     connections: u64,
     /// How many refused events the session has logged.
@@ -218,10 +225,11 @@ impl MountIdentity {
     }
 }
 
+/// Bound the histories of released identifiers and press targets separately.
+const MAX_IDENTIFIERS: usize = 65_536;
+
 impl Delivered {
     fn sent(&mut self, space: Identifier, id: Identifier) {
-        // Only one-shot results and receipts share the history budget.
-        const MAX_IDENTIFIERS: usize = 65_536;
         let key = (space, id);
         if self.known.insert(key) {
             self.order.push_back(key);
@@ -305,6 +313,35 @@ impl SessionIds {
         head.view.labels = Published::default();
         head.view.plans = Published::default();
         self.mount(space, head);
+    }
+
+    /// Keeps the target needed to look up a press in the space's receipt log.
+    pub(crate) fn press(&self, space: Identifier, event: &EventMessage) {
+        let Some(target) = crate::queue::event_target(event) else {
+            return;
+        };
+        let key = (space, sha256(&event.client_event_id));
+        let mut table = self.table();
+        if let Some(previous) = table.presses.get_mut(&key) {
+            if *previous != Some(target) {
+                *previous = None;
+            }
+            return;
+        }
+        table.presses.insert(key, Some(target));
+        table.pressed.push_back(key);
+        if table.pressed.len() > MAX_IDENTIFIERS {
+            let first = table.pressed.pop_front().unwrap();
+            table.presses.remove(&first);
+        }
+    }
+
+    pub(crate) fn predecessor(&self, space: Identifier, id: &[u8]) -> Option<EventTarget> {
+        self.table()
+            .presses
+            .get(&(space, sha256(id)))
+            .copied()
+            .flatten()
     }
 
     /// Records a released identifier only on the session that received it.
