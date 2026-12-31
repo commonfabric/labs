@@ -265,7 +265,7 @@ const rejections = new Map([
   ["test/authoring-controls.tsx", {
     rule: "Type error",
     message: "String is not assignable to Enum",
-    line: 59,
+    line: 65,
     column: 16,
   }],
   ["test/authoring-patterns.tsx", {
