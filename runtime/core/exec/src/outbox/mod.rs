@@ -62,7 +62,7 @@ impl SinkSpec {
     /// everybody may read.
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
     pub fn serves(&self, roles: &SpaceRoles) -> bool {
-        self.recipient == Recipient::Service || roles.everyone_reads()
+        self.recipient != Recipient::Everyone || roles.everyone_reads()
     }
 }
 

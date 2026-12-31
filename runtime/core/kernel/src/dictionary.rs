@@ -91,6 +91,7 @@ pub enum KernelFault {
     UnknownLabel(LabelId),
     LabelIdsExhausted,
     InvalidExpiryClause,
+    InvalidCaveatClause,
     StaleMemoPosition {
         current: MemoPosition,
         proposed: MemoPosition,
@@ -109,6 +110,9 @@ impl fmt::Display for KernelFault {
         match self {
             Self::UnknownLabel(id) => write!(formatter, "unknown label ID {id:?}"),
             Self::LabelIdsExhausted => formatter.write_str("label IDs exhausted"),
+            Self::InvalidCaveatClause => {
+                formatter.write_str("a caveat needs a canonical kind and a clause of its own")
+            }
             Self::InvalidExpiryClause => formatter.write_str("expiry must be a singleton clause"),
             Self::StaleMemoPosition { current, proposed } => {
                 write!(

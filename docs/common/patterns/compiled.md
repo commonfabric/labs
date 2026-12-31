@@ -1899,22 +1899,31 @@ other pages show the instance.
 A part such as `<Rating recipe={recipe} />` can keep a number of stars of
 its own. Give the field a default, for example `PerUser<Default<number, 0>>`.
 The first write stores it. Each place that applies the part has its own
-value. In a list of stored recipes the rating stays with its recipe when the
-list changes order or a filter hides it. Removing the recipe removes the
-rating. Use `PerSpace` for one value that everyone who can read it shares.
+value. In a list of stored recipes the rating stays with its recipe through
+a `map`, a change of order or a filter that hides it. If the recipe chooses
+which pattern to show, each pattern keeps a separate rating. Switching
+back brings back the rating for that pattern. Removing the recipe removes
+all of its ratings. Use `PerSpace` for one value that everyone who can read
+it shares.
 `PerUser` gives each person a separate value. Declare who may read the
 value if it must stay private.
 
-A part can keep `PerSession` fields of its own, because the browser then draws
-the parts. Two kinds of page are an exception. If one part keeps such a field
-and the page passes a list to a part, the part that gets the list is missing.
-If the page also shows the result of `generateText`, the server draws the parts
-on each instance except the root of a space. The field then has its default
-there, and a control that changes only this field is refused. If the field is
-optional and has no default, the part can be missing. To make it work
-everywhere, keep the field in the page, so that no part has a `PerSession` field
-of its own. Pass the part the value, and pass a handler of the page as a `Verb`
-for its control.
+A part can keep a `PerSession` field with a default. When the browser draws
+the part, it keeps the value in the tab. When the server draws a pattern
+chosen by a value and binds its state, it keeps the tab fields on that
+connection. This works for parts beside the chosen pattern and inside it
+too. It also works on an instance other than the root of a space whose page
+shows the result of `generateText`, where the server draws the parts as well.
+Reloading the page starts those counters or drafts at their defaults.
+
+If the server needs to draw the parts, pass each `PerUser` input without
+a default from the page. Leaving one unbound keeps the parts in the
+browser, even when a pattern chosen by a value keeps its own state.
+
+Where the browser draws the parts and one of them keeps a tab field, a part
+that gets a list from the page is missing. In that case keep the field in the
+page, pass the part the value, and pass a handler of the page as a `Verb` for
+its control.
 
 If the page omits a required input that has no default, the place of the part
 shows "This page does not exist, or you cannot open it." The rest of the page works.
@@ -1976,6 +1985,23 @@ A shared field has one value for everybody. Under the proposed rules in
 whose only reader is `CurrentPrincipal` would be readable by its last writer.
 Shared `Text` would keep the first writer's restriction because it keeps
 the history of edits. Keep private drafts in separate user partitions.
+
+For text that someone else supplied, give the field a caveat clause.
+Use a type such as
+`type Risk = { type: "https://commonfabric.org/cfc/atom/Caveat"; kind: "prompt-injection-risk-unscreened"; source: "cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a" }`.
+Use the public reference of the source entry for `source`. It is a
+literal in the published pattern and travels with the value. Keep private
+row identifiers, messages and addresses out of it. The compiler expands
+standard prompt names to concept URIs. A different kind needs a full URI.
+
+Put the acting person's `User` clause and `Risk` in separate positions of
+the same tuple for a personal field. Use
+`PerSpace<Confidential<AuthoredForCurrentUser<WriteAuthorizedBy<string, typeof publish>>, readonly [Risk]>>`
+for text supplied for the room. The latter accepts a person or a delegate.
+A reader can still require direct authorship. A caveat follows a computed
+title, and an agent quotes the title even when it works for the writer.
+A caveat releases no private data. A copy into a room still needs the
+release of each private clause.
 
 For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.

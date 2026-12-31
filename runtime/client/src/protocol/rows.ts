@@ -1,11 +1,19 @@
 /** Decodes checked view edits without installing a plan or a browser core. */
 
 import { utf8Compare } from "@commonfabric/text/utf8";
-import { type Bytes, FrameReader } from "./binary.ts";
+
+import {
+  type Bytes,
+  compareBytes,
+  FrameReader,
+  MAX_TEXT_UNITS,
+} from "./binary.ts";
 import type { PatternStep } from "./collaborative.ts";
 import type { Described, InterfaceField, StructuralType } from "./describe.ts";
 import type { FirstMessage, FrameMessage } from "./messages.ts";
 import { readValue, type ResultValue } from "./outcome.ts";
+
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const unavailableReasons = [
   "pending",
@@ -97,7 +105,10 @@ function check(type: StructuralType, value: ResultValue): void {
   throw new TypeError("Row value disagrees with the declared type");
 }
 
-type ProjectedColumn = Omit<Column, "field">;
+type ProjectedColumn = Omit<Column, "field"> & {
+  /** Row identities named in the field's reference table. */
+  readonly references?: readonly Bytes[];
+};
 type ProjectionEdit =
   | Exclude<RowEdit, { kind: "update" }>
   | {
@@ -188,7 +199,10 @@ export function readWindows(r: FrameReader) {
   return r.list(() => {
     const view = r.u32();
     const template = r.u32();
+    let placed: string | undefined;
     const edits = r.list((): ProjectionEdit => {
+      const previous = placed;
+      placed = undefined;
       const tag = r.u8();
       if (tag === 3) return { kind: "existence", label: label() };
       if (tag === 5) {
@@ -197,17 +211,36 @@ export function readWindows(r: FrameReader) {
         if (!reason) throw new TypeError("Invalid reason");
         return { kind: "reason", reason };
       }
-      const id = r.bytes(32).toHex();
+      const id = tag === 6 ? previous : r.bytes(32).toHex();
+      if (!id) throw new TypeError("Expected a preceding placement");
       if (tag === 0) return { kind: "remove", id };
-      if (tag === 1) return { kind: "place", id, at: r.u32() };
-      if (tag !== 2 && tag !== 4) throw new TypeError("Invalid row edit");
+      if (tag === 1) {
+        placed = id;
+        return { kind: "place", id, at: r.u32() };
+      }
+      if (tag !== 2 && tag !== 4 && tag !== 6) {
+        throw new TypeError("Invalid row edit");
+      }
       const support = tag === 4 ? r.u32() : undefined;
       const existence = r.bool() ? { label: label() } : {};
       const fields = new Map<number, ProjectedColumn | undefined>();
       r.list(() => {
         const id = r.u32();
         if (fields.has(id)) throw new TypeError("Duplicate column");
-        if (!r.bool()) return fields.set(id, undefined);
+        const form = r.u8();
+        if (form === 0) return fields.set(id, undefined);
+        if (form === 3 || form === 4) {
+          const text = utf8.decode(r.blob());
+          if (text.length > MAX_TEXT_UNITS) {
+            throw new RangeError("Oversized text field");
+          }
+          return fields.set(id, {
+            wrapped: form === 4,
+            value: { kind: "text", value: text },
+            labels: [label()],
+          });
+        }
+        if (form > 2) throw new TypeError("Invalid column form");
         const state = r.u8();
         if (state > 2) throw new TypeError("Invalid column state");
         const unavailable = state === 2
@@ -215,15 +248,27 @@ export function readWindows(r: FrameReader) {
           : undefined;
         if (state === 2 && !unavailable) throw new TypeError("Invalid reason");
         const value = state !== 2 && r.bool() ? readValue(r) : undefined;
-        const labels = r.list(label);
+        const labels = form === 2 ? [label()] : r.list(label);
         if (unavailable && labels.length !== 1) {
           throw new TypeError("Expected the label of a reason");
         }
-        r.list(() => r.bytes(36));
+        let previousRow: Bytes | undefined;
+        const references = form === 1
+          ? r.list(() => {
+            const row = r.bytes(32);
+            if (previousRow && compareBytes(previousRow, row) >= 0) {
+              throw new TypeError("Row references must be strictly increasing");
+            }
+            previousRow = row;
+            r.u32();
+            return row;
+          })
+          : undefined;
         return fields.set(id, {
           wrapped: state === 1,
           ...(value ? { value } : {}),
           ...(unavailable ? { unavailable } : {}),
+          ...(references?.length ? { references } : {}),
           labels,
         });
       });
