@@ -79,8 +79,9 @@ What exists:
   limits at two sizes, on each pull request that changes the server, the compiler
   or one of those apps. See
   [Limits on the work of an action](../development/BENCHMARKS.md#limits-on-the-work-of-an-action).
-- `deno task bench-pages --check` compares bytes, rows, transactions and syncs of
-  the pages in its list, at one size, on `main` every four hours.
+- `deno task bench-pages --check` compares bytes, rows, SQLite read steps,
+  transactions and syncs of the pages in its list, at one size, on `main`
+  every four hours.
 - The server test `work_of_a_press` compares how rows, projections, transactions
   and syncs grow with the cards of a page and with the people who have it open.
   It uses small patterns written for it. See

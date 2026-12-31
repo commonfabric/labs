@@ -66,7 +66,7 @@ These give people the most:
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 12.1; specs#157, specs#158 |
 | 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.1, 3.4 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.1, 3.2, 8.2, 10.2 |
-| 10.3 | "Invite" and "Remove" are one press, in any pattern | labs#11033, 3.1, 5.4a, 10.2 |
+| 10.3 | "Invite" and "Remove" are one press, in any pattern | labs#11033, 3.1, 10.2 |
 | 11.4 | One incomplete entry no longer hides the chat | nothing |
 
 ## The order
@@ -141,14 +141,13 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
 | 3.11 | A cursor reaches whoever may read it | 3.1, 2.2 |  |  |
 | 8.12 | An agent finds what its person has | 8.2 |  |  |
-| 5.4a | Calls, on the server | [labs#10985](https://github.com/commonfabric/labs/pull/10985) |  |  |
 | 6.5 | The harness states services |  | specs#166 | Whoever runs a harness changes its configuration |
 | 10.5 | `sender` ends | 2.1, 2.2, 5.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
 | 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 10.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
 | 14.3 | The address is shown | 2.1, 2.2, 3.2 | specs#172 | A private value in a Markdown link leaves unseen until this change. Open pages reload |
 
-One after the other, because they edit the same file: `event.rs`: 5.4a,
-3.4, then 8.9. `views.rs`: 1.6, then 14.3.
+One after the other, because they edit the same file: `event.rs`: 3.4,
+then 8.9. `views.rs`: 1.6, then 14.3.
 
 ### Step 4
 
@@ -157,10 +156,13 @@ One after the other, because they edit the same file: `event.rs`: 5.4a,
 | 2.4 | Values leave with the clause | 2.3a | A | Open pages reload. Until 3.6, a copy of a private note that a call made closes when its person leaves the space that it came from. Until 3.8, a stored value that a handler passes to another space reads "Not shown to you" there for whoever is not in both |
 | 2.5 | A write keeps the label of its value | 2.3a, 2.5b, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
-| 5.4b | Calls and values of the tab | 5.4a, branch `claude/child-session-state-66b773` |  | A tab open before reloads |
-| 5.6 | Cost of the directory's path | 5.4a |  |  |
-| 9.2 | Several calls, calls with writes | 5.4a; signed acts: 10.2 |  | Deliver waiting rows before 9.3b |
-| 10.3 | Handlers call the space | 10.2, 5.4a; 9.2 for another space | B |  |
+| 5.4b | Calls and values of the tab | 5.2, branch `claude/child-session-state-66b773` |  | A tab open before reloads |
+| 5.4c | Calls on a branch | nothing |  | A rehearsal still refuses a press that calls another instance |
+| 5.4d | What a failed call shows | nothing | A new one | A press that writes a public value and calls a verb that depends on a private one is refused |
+| 5.4e | Calls to a new instance | nothing |  |  |
+| 5.6 | Cost of the directory's path | nothing |  |  |
+| 9.2 | Several calls, calls with writes | Signed acts: 10.2 |  | Deliver waiting rows before 9.3b |
+| 10.3 | Handlers call the space | 10.2; 9.2 for another space | B |  |
 | 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |
 | 13.3 | One word leaves rows out | 1.6 | A, E |  |
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
@@ -182,6 +184,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
 | 3.7 | Guest frames | 3.5 |  | In Safari a hostile guest can still look up a host name, until 3.9 |
 | 6.6 | The caller limits the result | 6.5, [labs#11075](https://github.com/commonfabric/labs/pull/11075), 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |
 | 5.7 | Remove the queue's implementation | 5.2 to 5.6 with 5.4b, within 10% |  | Before it, every integration test of a page with the setting of 5.2 |
+| 5.11 | `cf test` uses the server | 5.7 and the trial of step 0 |  | It says what a slower `cf test` shows about the server's path |
 | 9.3b | Calls that no open page makes | 9.2, 9.3a |  |  |
 | 9.4 | References and vectors as arguments | 9.2 |  |  |
 | 2.6 | An author can name the readers of another space | 2.4, 2.5 |  |  |
@@ -198,7 +201,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 3.8 | A release through a call | 3.4, 3.6, 5.4a | specs#158 |  |
+| 3.8 | A release through a call | 3.4, 3.6 | specs#158 |  |
 | 9.5 | Files | 9.2, 3.8 | specs#158 |  |
 | 5.8 | One function for the inputs | 5.7, [labs#11056](https://github.com/commonfabric/labs/pull/11056) |  |  |
 | 5.9 | Parts of pages, files and branches | 5.8 |  | Not beside 12.5 |
@@ -233,7 +236,6 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 1.8 A branch with a version that the server cannot read | A new server no longer reads a stored plan |
 | 3.10 A sudden change does not take over a press | Before patterns of people outside of the team are pressed, or somebody confirms a value that changed under the pointer |
 | 5.10 The front page is an instance | No older server has to open a space any more. It rewrites the record of every Home |
-| 5.11 `cf test` uses the server | The trial of step 0 succeeds, and `cf test patterns/` takes at most 20% longer |
 | 6.3 An answer survives an update | A person reports a summary that an update lost |
 | Plan 2: a conditional expression under a private condition | A real pattern meets the refusal |
 | Plan 6: `ServiceHandling<"contracted">` | A person wants "only services that store nothing" |
