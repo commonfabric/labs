@@ -131,6 +131,29 @@ mod tests {
         let personal = |person: PrincipalId| {
             crate::directory::application::owner(supplier, person.0, Scope::PerUser)
         };
+        let scoped = borrowed.directory.as_ref().unwrap().collection_scope(
+            RELATION.relation,
+            Scope::PerUser,
+            alice,
+        );
+        assert_eq!(scoped.owner, personal(alice));
+        assert_eq!(scoped.partition, crate::exec_core::partition(alice));
+        for (selection, owner, other) in [
+            (&borrowed, scoped.owner, alice.0),
+            (&configured, alice.0, scoped.owner),
+        ] {
+            let visible = |id| {
+                selection.visible(
+                    RELATION.relation,
+                    Scope::PerUser,
+                    scoped.partition,
+                    id,
+                    alice,
+                )
+            };
+            assert!(visible(owner));
+            assert!(!visible(other));
+        }
         revisions.insert(RELATION, 1);
         revisions.change(RELATION, personal(alice), 2);
         revisions.change(RELATION, bob.0, 3);

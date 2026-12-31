@@ -181,6 +181,50 @@ impl<'a> ExportPath<'a> {
         self.label.confidentiality.extend(label.confidentiality);
     }
 
+    /// Follows a wrapper that this event created. Its captured bindings
+    /// have already passed the checks on the provider and the interface.
+    pub(crate) fn created(
+        &mut self,
+        store: &Store,
+        id: Identifier,
+        hash: PlanHash,
+        plan: &ExecutablePlan,
+        bindings: &BTreeMap<InputId, Binding>,
+        staged: &[FactoredLabel],
+    ) -> HostResult<Option<Identifier>> {
+        let Some(input) = plan.interface.delegate else {
+            return Ok(None);
+        };
+        let Some(commonfabric_core_store::instances::Source::Instance(edge)) =
+            bindings.get(&input).map(|binding| &binding.source)
+        else {
+            return Ok(None);
+        };
+        if !self.visit(id)
+            || store
+                .read(|s| s.instance_label(Id::from_bytes(edge.instance)))?
+                .unwrap_or(0)
+                != 0
+        {
+            return Ok(None);
+        }
+        let Some((label, follows)) = self.reader.delegate_label(
+            store,
+            (id, hash),
+            plan,
+            input,
+            bindings,
+            (edge.label, staged),
+        )?
+        else {
+            self.hidden = true;
+            return Ok(None);
+        };
+        self.enter(label);
+        self.hidden = !follows;
+        Ok(follows.then_some(edge.instance))
+    }
+
     /// Goes on to the instance that the wrapper `id` names in the input whose
     /// fields it passes on.
     pub(crate) fn next(
@@ -257,7 +301,7 @@ impl PathReader<'_> {
             return Ok(None);
         };
         let class = edge.map_or(0, |(_, class, _)| class);
-        let label = self.delegate_label(store, (id, hash), plan, input, &bindings, class)?;
+        let label = self.delegate_label(store, (id, hash), plan, input, &bindings, (class, &[]))?;
         Ok(label.map(|(label, follows)| {
             let next = edge.filter(|(.., known)| *known && follows);
             (label, next.map(|(instance, ..)| instance), follows)
@@ -271,7 +315,7 @@ impl PathReader<'_> {
         plan: &ExecutablePlan,
         input: InputId,
         bindings: &BTreeMap<InputId, Binding>,
-        class: LabelClassId,
+        (class, staged): (LabelClassId, &[FactoredLabel]),
     ) -> HostResult<Option<(Label, bool)>> {
         use crate::{
             directory::application::{input_columns, inputs},
@@ -295,7 +339,10 @@ impl PathReader<'_> {
         if class == 0 && policies.is_empty() {
             return Ok(Some((Label::default(), true)));
         }
-        let mut labels = LabelStore::open(store)?;
+        let mut labels = store.read(|s| Ok(LabelStore::load(s)))??;
+        for label in staged {
+            labels.stage_class(label)?;
+        }
         let executable = plan;
         let roles = store.read(|s| {
             let plan = |hash| {

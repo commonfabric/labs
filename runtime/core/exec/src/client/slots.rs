@@ -806,6 +806,7 @@ impl render::Snapshot for Library<'_> {
                 site,
                 owner,
                 target,
+                ..
             } => {
                 let hash = match target {
                     SubPlanTarget::Plan { hash } => *hash,
@@ -950,9 +951,9 @@ impl render::Snapshot for Library<'_> {
                 world.inputs.insert(input, (row, field.field));
             }
         }
-        if matches!(key, ChildKey::Application { .. }) {
+        if let ChildKey::Application { named, .. } = key {
             let passed = |id: &InputId| inputs.contains_key(id) || world.inputs.contains_key(id);
-            let left_out = crate::eval::left_out(plan, passed).map(|id| (id, collection));
+            let left_out = crate::eval::left_out(plan, *named, passed).map(|id| (id, collection));
             world.left_out = left_out.collect();
         }
         apply_session(

@@ -7,6 +7,7 @@ mod floor;
 #[path = "generate.rs"]
 mod generate;
 
+use commonfabric_core_store::binding::RowScope;
 use generate::{Generator, Message, Shape};
 
 #[test]
@@ -444,14 +445,14 @@ export default pattern((state:PatternState<State>)=>{
         let page = reader
             .read(|s| {
                 if !mixed {
-                    return window.seek(s, key, &[1; 32], 0, &[], |_| true);
+                    return window.seek(s, key, RowScope::space([1; 32]), 0, &[], |_| true);
                 }
                 let first = window.first.as_ref().unwrap();
                 first.readable(
                     s,
                     commonfabric_core_store::binding::groups::Groups {
                         relation: key,
-                        owner: &[1; 32],
+                        scope: RowScope::space([1; 32]),
                         time: 0,
                         ordered: window.index,
                         grouped: first.grouped,

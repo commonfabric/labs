@@ -10053,6 +10053,53 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     server.stop().await;
 }
 
+/// The tab of a press that creates an instance and calls it has what those calls
+/// left there. The next press reads it (CLIENT-54).
+#[tokio::test]
+async fn a_new_instance_keeps_the_values_of_the_tab_that_created_it() {
+    use super::gesture::{Harness, click};
+    let source = r#"
+import {handler,type InstanceRef,pattern,type Default,type PatternState,type PerSession,UI,type Verb} from "@commonfabric/pattern-language";
+type SlipState={seen:Default<string,"">;mark:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
+const take=handler<void,SlipState>((_,s)=>{
+    s.seen=`${s.seen}${s.mark}${s.lines.length} `; s.mark="taken"; s.lines.push({text:"line"});
+});
+const Slip=pattern((s:PatternState<SlipState>)=>({take:take(s),[UI]:<p><b>{s.seen}</b><i>{s.mark}</i></p>}));
+type State={slips:Default<{slip:InstanceRef<{take:Verb<void>}>}[],[]>};
+const make=handler<void,State>((_,s)=>{
+    const slip:InstanceRef<{take:Verb<void>}>=Slip({});
+    s.slips.push({slip}); slip.take(); slip.take();
+});
+const again=handler<void,State>((_,s)=>{for(const row of s.slips)row.slip.take();});
+export const Page=pattern((s:PatternState<State>)=>({
+    [UI]:<div>{s.slips.map(row=><p>{row.slip}</p>)}
+    <button onClick={make(s)}>Make</button><button onClick={again(s)}>Again</button></div>
+}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let page = instance(&mut owner, space, &lock, 2, &[]).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut app = Harness::visit(server.addr, &[(page, view, 1), (page, view, 1)]).await;
+    for (tab, button, seen, mark) in [
+        (0, "Make", "none0 taken1 ", "taken"),
+        (0, "Again", "none0 taken1 taken2 ", "taken"),
+        (1, "Again", "none0 taken1 taken2 none0 ", "taken"),
+    ] {
+        let pressed = app.fire(tab, click(button)).await.outcome;
+        let committed = matches!(pressed, Some(Outcome::Committed { .. }));
+        assert!(committed, "{button}: {pressed:?}");
+        app.wait(tab, |view| view.all("b").any(|b| b.text == seen))
+            .await;
+        assert_eq!(app.view(tab).one("i").text, mark, "{button} in {tab}");
+        if button == "Make" {
+            app.wait(1, |view| view.all("i").next().is_some()).await;
+            assert_eq!(app.view(1).one("i").text, "none");
+        }
+    }
+    server.stop().await;
+}
+
 /// The tab has values of an instance whose pattern then gets a new version. Its
 /// verbs run without the values that have no place there (CLIENT-53).
 #[tokio::test]

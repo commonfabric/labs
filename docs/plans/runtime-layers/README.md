@@ -55,7 +55,6 @@ These give people the most:
 | Change | A person notices | Needs first |
 | --- | --- | --- |
 | 1.5 | The shopping list opens, and one private price reads "Not shown to you" | nothing |
-| 9.3a | A long list gets done after the tab was closed | labs#11154 |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2; specs#157, specs#158 |
 | 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.4 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.2, 8.2 |
@@ -87,7 +86,6 @@ only a part of the change needs it.
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 9.3a | Work that waits in its own space needs no open page | [labs#11154](https://github.com/commonfabric/labs/pull/11154) |  | A call into another space still ends with the session of an agent until 9.3b |
 | 1.7 | Undo rows whose labels name people from an input |  |  | A branch event still cannot create an instance, send to another instance or store a new pattern reference |
 | 1.1c | Keep the delegation lifetime cap on retry | Every rollback build reads `delegation-lifetime-ms` |  | A retry returns `budget` without the cap |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
@@ -127,7 +125,6 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.4, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4c | Calls on a branch | nothing |  | A rehearsal still refuses a press that calls another instance |
 | 5.4d | What a failed call shows | nothing | A new one | A press that writes a public value and calls a verb that depends on a private one is refused |
-| 5.4e | Calls to a new instance | nothing |  |  |
 | 5.6 | Cost of the directory's path | nothing |  |  |
 | 9.2 | Several calls, calls with writes |  |  | Deliver waiting rows before 9.3b |
 | 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |
@@ -152,7 +149,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, then
 | 6.6 | The caller limits the result | 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |
 | 5.7 | Remove the queue's implementation | 5.6 within 10% |  | Before it, every integration test of a page with the setting of 5.2 |
 | 5.11 | `cf test` uses the server | 5.7 and the trial of step 0 |  | It says what a slower `cf test` shows about the server's path |
-| 9.3b | Calls that no open page makes | 9.2, 9.3a |  |  |
+| 9.3b | Calls that no open page makes | 9.2 |  |  |
 | 9.4 | References and vectors as arguments | 9.2 |  |  |
 | 2.6 | An author can name the readers of another space | 2.4, 2.5 |  |  |
 | 13.11 | A handler leaves rows out too | 13.3 | E | Decide first which label the handler's writes have |
