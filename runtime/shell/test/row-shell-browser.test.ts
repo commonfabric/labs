@@ -1433,12 +1433,13 @@ describe("a page without its first content", { ignore: unavailable }, () => {
           expect(await message.count()).toBe(0);
         }
         const bytes = await refusal.promise;
-        refused = true;
         sockets[sessions - 1].send(bytes);
         await message.waitFor();
         // The page learns about the first action, and can go on with the second
         // one, when the view is gone.
+        // Replies to reads triggered by the refusal follow the held frames.
         for (const next of held) sockets[sessions - 1].send(next);
+        refused = true;
         // Longer than the longest wait between two attempts.
         for (let i = 0; i < 12; i++) {
           await page.clock.runFor(5_000);

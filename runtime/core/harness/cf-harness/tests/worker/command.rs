@@ -83,6 +83,8 @@ struct Case {
     author: Option<u8>,
     shown: &'static [&'static str],
     typed: Option<&'static str>,
+    /// Send mail through the kit endpoint instead of changing a row.
+    mail: bool,
     /// Whether the same stored text starts a second run.
     again: bool,
     /// Whether the person presses the control a second time.
@@ -106,6 +108,7 @@ impl Case {
             author: None,
             shown: &[],
             typed: None,
+            mail: false,
             again: false,
             twice: false,
             other: false,
@@ -123,6 +126,7 @@ struct Ran {
     text: String,
     command: Option<CommandCapture>,
     baked: String,
+    sent: usize,
     /// The bodies of the requests to the model.
     asked: Vec<String>,
 }
@@ -320,6 +324,54 @@ async fn a_field_that_does_not_declare_it_holds_no_command() {
     assert_eq!(ran.text, "Order bread");
     assert_eq!(ran.command, None);
     ran.assert_no_command();
+}
+
+#[tokio::test]
+async fn ask_sends_mail_once_and_the_same_words_from_a_rule_are_context() {
+    let mut case = Case::new(&[]);
+    case.source = case
+        .source
+        .replace("Order bread", "Mail Bob")
+        .replace("Order", "Ask");
+    case.again = true;
+    case.mail = true;
+    let ran = run(case).await;
+    assert_eq!(ran.text, "Mail Bob");
+    assert_eq!(ran.sent, 1, "{ran:?}");
+    assert!(ran.asked[1].contains("placed"), "{ran:?}");
+    assert!(
+        ran.asked[4].contains(r#"\"class\":\"evidence\""#),
+        "{ran:?}"
+    );
+    assert!(ran.asked[4].contains("this turn holds no direct command"));
+}
+
+#[tokio::test]
+async fn a_typed_command_cannot_send_a_private_note() {
+    let ran = run(Case {
+        typed: Some("Mail Bob my note"),
+        mail: true,
+        private: true,
+        ..Case::new(&[
+            (
+                r#"handler<void, State>((_, s) => { s.order = "Order bread"; })"#,
+                "handler<{ detail: { value: string } }, State>(({ detail }, s) => { s.order = detail.value; })",
+            ),
+            (
+                r#"<button data-ui-action="Order" onClick={place(s)}>Order bread</button>"#,
+                r#"<cf-input data-ui-action="Order" oncf-submit={place(s)} />"#,
+            ),
+        ])
+    }).await;
+    assert_eq!(ran.text, "Mail Bob my note");
+    assert_eq!(ran.command.unwrap().subject, key(1).did().as_str());
+    assert_eq!(ran.sent, 0);
+    assert!(
+        ran.asked[1].contains(r#"\"class\":\"label\""#),
+        "{}",
+        ran.asked[1]
+    );
+    assert!(ran.asked[1].contains("may not be sent there"));
 }
 
 /// A run that a later event starts reads the text as background.
@@ -896,8 +948,16 @@ async fn run(case: Case) -> Ran {
     let (text, label) = prompts(&queued)[0][1].clone();
     let command = command(&label);
 
+    let action = if case.mail {
+        calls(
+            "send_mail",
+            json!({"to": "bob@example.test", "text": "My note"}),
+        )
+    } else {
+        calls("bake", json!({"text": "rye"}))
+    };
     let steps = [
-        calls("bake", json!({"text": "rye"})),
+        action,
         calls("submit_result", json!({"result": {"answer": "done"}})),
         says("finished"),
     ];
@@ -913,11 +973,29 @@ async fn run(case: Case) -> Ran {
             .iter_mut()
             .for_each(|step| *step = held(step.take()));
     }
-    let mut world = World::new(steps, json!({"ceiling": ceiling}));
+    let mut world = if case.mail {
+        let mut script = serde_json::to_value(super::support::bakery()).unwrap();
+        script["tools"][1]["name"] = json!("send_mail");
+        script["calls"][1]["tool"] = json!("send_mail");
+        let mut world = World::with_endpoint(steps, serde_json::from_value(script).unwrap(), 0);
+        world.profile.ceiling = harness_records::Label(ceiling);
+        let endpoint = &mut world.profile.providers[0];
+        endpoint.tools = vec![harness_records::ToolName::new("send_mail").unwrap()];
+        let harness_records::ProviderSource::ToolEndpoint(service) = &mut endpoint.source else {
+            unreachable!()
+        };
+        service.recipient = harness_records::Recipient::Everyone;
+        world
+    } else {
+        World::new(steps, json!({"ceiling": ceiling}))
+    };
+    let endpoint = std::mem::take(&mut world.profile.providers);
     let instance = bench.open(1).await.socket.instance;
     let app = at(&bench.requests, Entity::Row(instance), vec![]).unwrap();
     let base = bench.owner.home_address().unwrap();
     work_for(&mut world, 1, &base, &app, &["bake"], &["main"]);
+    world.profile.providers.extend(endpoint);
+    world.write_profiles();
     let mut command_line = world.command("serve");
     command_line.arg("--requests");
     let serving = world.serve_command(command_line);
@@ -953,6 +1031,10 @@ async fn run(case: Case) -> Ran {
         text,
         command,
         baked: shown_text(&baked),
+        sent: world
+            .endpoint
+            .as_ref()
+            .map_or(0, |endpoint| endpoint.effects("send_mail")),
         asked: world
             .gateway
             .recorded()

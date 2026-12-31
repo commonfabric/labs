@@ -10,6 +10,13 @@ and multi-server behavior.
 
 ## Scope
 
+Servers exchange viewer reads through [`cf-peer/1`](#messages-between-servers).
+[Following a publication](25-releases-and-following.md#across-spaces-and-servers)
+uses a separate link for releases and their material. Neither link offers
+leased query mirrors, remote stages, membership leases, commit fences or rule
+watches. The requirements for those mechanisms below apply only to a design
+that implements them. They are not capabilities a caller can request.
+
 A plan reads another space through a reference backed by a grant
 ([Data model](05-data-model.md)). The query is the same wherever the other
 space is. This module says where its rows come from and what is checked on
@@ -113,7 +120,7 @@ cross-space queries (D51).
   consumer leaves and $A$ parks, non-rule-backed transitive demand leases
   release in reverse topological order so idle intermediate spaces park as
   well (while any chain upstream of a parked `RuleTrigger` consumer retains
-  its `rule_backed` directory registration under SERVER-62 and XSPACE-64).
+  its `rule_backed` directory registration under SERVER-62 on its own server).
   While hot, a wave originating at $C$ propagates in topological rank order
   over synchronous `DerivedExport` edges (SERVER-61), evaluating each dirty
   space against a causally consistent cut of upstream heads so a diamond
@@ -219,10 +226,16 @@ cross-space queries (D51).
 
 ### Chains, diamonds, parked rules, and membership across servers
 
-When the spaces in a derived chain, a diamond, a rule edge, or a label's
-space-membership clause live on different servers, the single-server
-mechanisms of `SERVER-61`, `SERVER-62`, `XSPACE-59`, and `LABEL-110` extend
-over authenticated peer connections as follows:
+A viewer's stream carries the path of a derivation. A path that repeats a
+space or crosses more than sixteen spaces is unavailable before the consumer
+opens another stream (XSPACE-59, XSPACE-62). A parked rule keeps its local
+dependencies under [SERVER-62](11-server-host.md). It has no registration
+on a peer.
+
+The parts of XSPACE-62 to XSPACE-65 and T-XSPACE-18 that require leased
+mirrors or peer registrations do not apply to either link. The store keeps
+the generation of an occurrence (XSPACE-64) independently of how servers
+communicate.
 
 - **XSPACE-62.** Multi-hop derived exports, wishes, and stored foreign
   references span three or more servers through chained leased mirrors and
@@ -458,12 +471,12 @@ over authenticated peer connections as follows:
   called space or in another one. An event that runs as the creator of its
   instance does not depend on that session (VIEW-90). An event that has the
   principal of the person, as that of an `agent` call has, has the limits of the
-  same session. As after a direct call, it runs only while that session is open
-  if its rule reads the exports of another instance, or if the session has a
-  delegation chain and was still open when the call ran. The runtime does not
-  support such an event without the session yet. A session that has all of the
-  person's access adds no limit to a call. The call then depends on the person's
-  access when it runs, and not on that session or its key.
+  same session, also after that session has ended, until an `acts-for` link of
+  it has expired or was revoked (IDENT-20). If the session had all of the
+  person's access and has ended, such an event does not run yet where its rule
+  reads the exports of another instance. A session that has all of the person's
+  access adds no limit to a call. The call then depends on the person's access
+  when it runs, and not on that session or its key.
 
   The runtime does not support these calls yet, and refuses them with a class
   the person is shown: one from a rule, a response, a branch or a replayed
@@ -518,15 +531,11 @@ commits, and they run one after the other.
   lease of XSPACE-65), and an expiry. The source evaluates with the
   principal that proof establishes, and never with a viewer the consumer
   server merely names.
-- **XSPACE-18.** Every message between servers has one specified byte
-  encoding in the `abi` crate: a lease request, a lease, a path update and
-  a path release, a topology update, a delta, a heartbeat, a release, a
-  rule watch and a rule wake, a role-membership lease request and its
-  lease, a revocation and its acknowledgment, a remote stage request and
-  its response, a fence request and its confirmation, a cross-space event,
-  and a material request and its response
+- **XSPACE-18.** The `abi` crate specifies the encoding of a viewer's
+  reads. A link for following has two requests. One reads the releases of a
+  source and lineage. The other asks for material by hash
   ([FOLLOW-41](25-releases-and-following.md#across-spaces-and-servers)).
-  A reported size is the encoded length.
+  Each has one response. A reported size is the encoded length.
 - **XSPACE-19.** A message names the source space's generation
   ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)). A
   receiver discards a message for a generation it no longer holds.
@@ -1034,8 +1043,8 @@ Label identifiers are local to a space
 - [Labels and policy](08-labels-and-policy.md) decides grants, delivery, and
   what a revocation means.
 - [Releases and following](25-releases-and-following.md) reads a
-  publication's `releases` view through a snapshot or a mirror, and reads
-  a release's material by its hash.
+  publication's `releases` view through a snapshot or a request to the
+  source, and reads a release's material by its hash.
 - [Server host](11-server-host.md) provides the connection, generations, and
   the queue cross-space events enter.
 

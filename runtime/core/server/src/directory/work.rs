@@ -1,14 +1,13 @@
 //! An operator's record of the store work each request to a space did.
 //!
 //! When `CF_WORK_LOG` names a file, the directory appends one JSON line
-//! for each request it serves: the kind of request, the rows and pages the
-//! space's projection reader read for it, and under `writer` what the
-//! space's writer connection read, wrote and synced for it. These counts are
+//! per turn and per evaluation on a copy. Each line gives the request kind,
+//! the rows and pages read by the projection reader, and under `writer`
+//! what the writer connection read, wrote and synced. These counts are
 //! the store binding's own (TGT-5), taken around the request, so the code
-//! that serves the request does not report them. `micros` is the
-//! time from the request's entry into the directory, with its space's turn
-//! held, to its outcome, which is a server figure's endpoint (TGT-2). It
-//! includes waking the space. `hydration_rows` counts the subset of
+//! that serves the request does not report them. `micros` measures time
+//! holding the turn, including waking the space (TGT-2), or time spent
+//! evaluating the view on its copy. `hydration_rows` counts the subset of
 //! `rows_decoded` used to load the shared image on each connection.
 //! `read_steps` counts the SQLite virtual machine instructions that read
 //! statements executed.
@@ -48,8 +47,8 @@ pub(super) fn begin(live: &Live) {
     live.application.projections.take();
 }
 
-/// Appends one request's line, with what the space counted since `begin()`. A
-/// failure to write it does not fail the request.
+/// Appends the work since `begin()` or the creation of a fresh copy.
+/// A failure to write the line does not fail the request.
 pub(super) fn record(kind: &str, elapsed: Duration, live: &Live) {
     let Some(path) = path() else {
         return;

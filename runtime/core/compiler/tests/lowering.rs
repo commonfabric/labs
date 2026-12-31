@@ -1713,10 +1713,10 @@ export const Panel=pattern((s:PatternState<State>)=>({[UI]:<Button next={next(s)
         "{direct}\nexport const App=pattern((s:PatternState<State>)=>({{[UI]:<Panel n={{s.n}}/>}}));"
     );
     // The page can supply the field that Panel writes. Only the nested
-    // verb lacks a prediction. Without that binding Panel needs storage.
+    // verb lacks a prediction. Without that binding Panel keeps its own field.
     assert_eq!(notices(&nested), [at(4)]);
     let own = nested.replace("<Panel n={s.n}/>", "<Panel/>");
-    assert_eq!(notices(&own), [at(4), ("DATA-36".to_string(), 6)]);
+    assert_eq!(notices(&own), [at(4)]);
 }
 
 /// The part sends the event of the verb, so the handler can ask for less than the
@@ -6531,6 +6531,40 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
         &request(&source.replace("text={s.name}", "text={42}")),
         "Type error",
     );
+}
+
+#[test]
+fn a_membership_press_keeps_the_subject_and_role_of_the_call() {
+    use commonfabric_core_ir::plan::{EventTarget, SpaceAction};
+    let source = r#"import {pattern,handler,space,UI,type PatternState,type Principal} from "@commonfabric/pattern-language";
+    type State = { guest:Principal };
+    const invite = handler<{person:Principal},State>(({person})=>{
+        space().give(person, "reader" as const);
+    });
+    export default pattern((s:PatternState<State>)=>{
+        const give={act:"give",role:"reader",subject:s.guest,space:"here"} as const;
+        const send=invite(s);
+        return {[UI]:<button data-ui-pattern="Family" data-ui-event-integrity="Family" data-ui-action="Invite" discloses={[give]}
+            onClick={()=>send({person:give.subject})}><cf-access value={give}/></button>};
+    });"#;
+    for (role, action) in [
+        ("reader", SpaceAction::GiveReader),
+        ("writer", SpaceAction::GiveWriter),
+        ("owner", SpaceAction::GiveOwner),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("reader", role)));
+        let mut writers = plan.interface.reviewed_writers.iter();
+        let writer = writers.next().unwrap();
+        assert!(writers.next().is_none());
+        let sends = &plan.handlers[writer].effects.sends;
+        assert_eq!(sends.len(), 1);
+        assert!(sends.contains(&EventTarget::Space { action }));
+    }
+    refused(
+        &request(&source.replace(r#"give(person, "reader""#, r#"give("everyone", "owner""#)),
+        "Type error",
+    );
+    refused(&request(&source.replace("reader", "other")), "Type error");
 }
 
 #[test]

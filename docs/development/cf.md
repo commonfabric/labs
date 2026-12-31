@@ -56,17 +56,20 @@ export CF_KEY_FILE="$HOME/.cf/dev.key"
 cf home setup patterns/system/home/main.tsx --lock home.lock
 ```
 
-`home setup [ENTRY] [--lock FILE]` compiles locally to identify the root,
-creates the personal space, saves the source and installs the root with its
-owner binding and initial state. It installs the bundled proposals pattern as
+`home setup [ENTRY] [--lock FILE]` creates the personal space and installs
+its root. Without an entry, setup follows the Home publication from the
+signed deployment description. The server binds the creator and constants
+by name in the installed lock. When the deployment gives only lineages,
+the CLI uses its bundled source and supplies explicit bindings. For a
+custom entry, setup compiles locally, saves the source and installs the
+root with its owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows pending agent
 proposals and asks for a signed decision on the selected proposal.
 A home can have one collection of instances (`Members`) in each state that its
 space shares. Setup refuses an entry with a second one in the same state, or
 with one per person or session, and names the field before it makes the space.
-`cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
-source bundled with the CLI.
+`cf home create` is an alias for `cf home setup`.
 
 When the signed deployment advertises system patterns, setup with the bundled
 Home source and lineage follows its Home and Proposals releases automatically.
@@ -411,8 +414,9 @@ cf read "$app/count"
   scans or searches a collection. A `PLAN-104` notice says which values and
   grants a guest receives. A `stored-rows` notice names a field or list that
   now has `CurrentPrincipal` among its readers. On a read, that is the person
-  who reads, so the rule alone closes neither the rows that are already stored
-  nor a new row. A replay can return the recorded installation
+  who reads. A new write also stores the readers bound to the writer
+  (LABEL-130). Changing the declaration leaves earlier rows with their
+  stored labels. A replay can return the recorded installation
   without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown
@@ -1171,23 +1175,22 @@ treat it as an active delegation.
 
 `identity retire --confirm DID`, also written `id retire`, deletes the
 spaces the home space lists that the principal owns and nobody else can
-read, then the home space, with nobody present. `DID` must be the
+read, then the home space. `DID` must be the
 principal's DID, which guards against retiring the wrong identity by
 mistake. The command refuses `--scope` and `--delegation`: it runs only on
-a session of the principal's own key. Use it only where the person agreed
-to this deletion in advance, such as on a host made for them that is being
-removed.
+a session of the principal's own key. The terminal asks you to type `yes` for
+each deletion, including that of the home space. Without a terminal the
+command cannot confirm a deletion.
 
 The command reads the home space's `spaces` and `profiles` lists, and the
-principal's role in each space they name. It sends `delete` with no
-evidence of a gesture for each space the principal owns. The server
-admits that only for a space in which no other subject has an entry of
-any role, which has no publication, and to which no invitation is active
-(SPACE-26). In the home space a `sender` entry does not count, since a
+principal's role in each space they name. For each space the principal
+owns, the signed `delete` includes `onlyIfUnshared`. At commit the server
+checks that no other subject has an entry of any role, that the space has
+no publication, and that no invitation is active (SPACE-18). In the home space a `sender` entry does not count, since a
 sender there only delivers to the person. The command keeps every other listed space: one shared with
 another person, a public profile, a space with a publication, one the
 principal does not own, and one on another server. It does not touch a
-space the home space does not list. It needs no terminal.
+space the home space does not list.
 
 The reply lists the deleted addresses, the home space last, names each
 kept space with its reason, `read-by-others`, `not-owner` or `elsewhere`,

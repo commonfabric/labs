@@ -60,7 +60,7 @@ named features.
   | Part | Meaning |
   | --- | --- |
   | Identity | The principal identifier of the deployment's key |
-  | System patterns | Optional `system_patterns` with the deployment DID as `publisher` and publication `space`, and fixed `home_root`, `profile_root`, and `proposals` lineage identifiers |
+  | System patterns | Optional `system_patterns` with the deployment DID as `publisher` and publication `space`, the `default_roots` declarations, and the `home_root`, `profile_root` and `proposals` lineage identifiers |
   | Socket | The location of the session socket |
   | Offers | The features the server supports (CONN-5) |
   | Requires | The features a client must list to be served |
@@ -72,6 +72,25 @@ named features.
   | Protected | `protected`, the header of the signature that the signature covers. It names the algorithm, ML-DSA-65, and nothing else |
   | Key | The `jwk` of `header`: the deployment's public key as a JSON Web Key, which its identity is derived from. The signature does not cover it |
   | Signature | `signature`, by that key, alone. The three parts are a JSON Web Signature ([IDENT-1](22-identity-and-delegation.md)) whose detached payload is the purpose `cf-row/description-v2`, the authority, and every part but these three |
+
+  Each entry of `system_patterns.default_roots` names a purpose (`home` or
+  `profile`). It gives a `source` with a publication `space` and `publisher`,
+  the `lineage` to declare at genesis and an `inputs` map. Each input name
+  maps to `"creator"` or `{"constant":"text"}`. Home binds its owner to the
+  creator and its profile reference to the Profile lineage. Profile has no
+  bindings.
+
+  A client follows the stated publication, then calls `instantiate` with
+  that lineage, empty bindings, `root` true and the optional `purpose`
+  (argument 5, enum 0 for Home and 1 for Profile). The space writer selects its declaration for that purpose and
+  lineage and resolves the names against the installed lock. A creator input
+  must be a principal input and receives the authenticated principal. A
+  release that lacks an input for a constant omits that binding. Creation
+  uses the ordinary root operation and its authority, labels and receipt.
+
+  A deployment that advertises only `home_root` and `profile_root` takes
+  explicit bindings from the client. The same form remains available to
+  clients that read only those identifiers and for custom roots.
 
 - **CONN-4.** The description depends only on the deployment's identity, build
   and configuration. It reveals no user space or member information: no count, no name, no position, and no time other than its

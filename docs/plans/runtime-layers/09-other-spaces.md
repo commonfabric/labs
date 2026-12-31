@@ -80,7 +80,6 @@ exception names the change that removes it.
 | Read a list | Another node of one deployment | `not-found` | 9.8 |
 | Read a list | Another deployment | `not-found` | 9.6, 9.8 |
 | Wake a rule with a change to its source | Both peer cases | No value | 9.8, 9.9 |
-| Wake a rule from another instance in its space | One space | No value | 9.12 |
 | See why the called handler failed | One space | `policy` | 1.3 |
 | See why a value is hidden | All five places | `not-found` | 1.5 |
 | Read while the peer is away | Both peer cases | `not-found` | 1.5 |
@@ -180,8 +179,8 @@ operator blocked the server.
 
 ## Changes
 
-Tests are in `server/tests/`. Sizes are estimates. Change 10 can start now, and 3a
-after labs#11154 and labs#11168.
+Tests are in `server/tests/`. Sizes are estimates. Change 3a can start after
+labs#11154 and labs#11168.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
@@ -194,9 +193,7 @@ after labs#11154 and labs#11168.
 | 7. Calls to another server | 2, 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
 | 8. Complete reads | 6, plan 1, changes 7 and 8 of plan 5 | +650, −400 | The reading rows of the first table; a removed reader sees nothing after the renewal; a handler does not store a value older than `LEASE` | Totals and photos work with a list on another server |
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
-| 10. Remove the unused part of the old protocol | nothing | +50, −9,000 with tests | The tests of following stay green | nothing |
 | 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
-| 12. Rules that read another instance of their space | labs#11112 | +100 | The rule of `OneSpace` in `places.rs`, with the page open and with nobody there | A rule runs when the list that it reads changes |
 
 2. `run_event` returns `Vec<Outgoing>`. `outgoing_calls` gets an `ordinal`, also
    in its unique key. A called verb may call on; the count of steps (VIEW-70)
@@ -210,23 +207,20 @@ after labs#11154 and labs#11168.
    `agent` run, the event of a `once` for one person, the answer of a connector.
    What makes the event due and the person that it runs as stay as they are: a
    `once` for one person runs as that person, and only their own act or first
-   read makes it due. New is that the server runs it in a session of its own,
-   like the one that it has for the creator of an instance (VIEW-90). When
-   labs#10985 has merged, the handler can also read the members of another
-   instance in that session. What the session may do depends on who acted:
-   - _A tab on the person's own device_ has no limits (`Peer::has_limits` in
-     labs#11154). `RuleWriter::new` counts it as limited, because it has a
-     chain. The work belongs to the person and not to the device. So nothing
-     about the device is stored, and the event needs only the person's access
-     when it runs, as a call into another space does (XSPACE-70). It also runs
-     if the person has unlinked the device since.
-   - _A session with limits,_ for example that of an agent, or one that also
-     reads for somebody else (`has_read_grant`): the server stores its signed
-     `open` with the event, and the public keys that the connection had
-     presented before. When the event runs, `reopened` verifies the chain again
-     and gives the new session the same limits. A delegation that ended or was
-     revoked refuses the event with the reason `session`. If nobody can say
-     whether it was revoked, the event waits.
+   read makes it due. What the session may do depends on who acted:
+   - _A session with limits,_ for example that of an agent: the server stores
+     the limits with the event (VIEW-90). They hold after the session has ended
+     and after a restart. What the person may do when the event runs limits it
+     too. A delegation that ended or was revoked refuses the event with the
+     reason `session`. If nobody can say whether it was revoked, the event
+     waits. This is done.
+   - _A tab on the person's own device_ has no limits, so nothing about it is
+     stored. The event needs only the person's access when it runs, as a call
+     into another space does (XSPACE-70). It also runs if the person has
+     unlinked the device since, or if its link has expired. Still missing is an
+     event whose rule reads the exports of another instance after the tab has
+     closed. The server has to run it in a session of its own, like the one that
+     it has for the creator of an instance.
 
    An act of an agent also keeps the request that its run carries out, so the
    count of steps (VIEW-70) goes on from there and does not start again. Agents
@@ -235,11 +229,6 @@ after labs#11154 and labs#11168.
    service still starts the count again, and what an agent does or records does
    not. A waiting event keeps the request and the count beside what this change
    stores.
-
-   Before change 1 of plan 1, these reasons read `unavailable`, and `policy` for
-   a person without access. The stored `open` is no credential, because its
-   signature covers the nonces of one connection. XSPACE-70 and VIEW-90 change
-   with the code.
 
    _3b._ `outgoing` accepts every `Input`. A rule's call runs as the creator of
    its instance, and a merge sends the calls of a branch. `Call` stores what 3a
@@ -264,6 +253,13 @@ after labs#11154 and labs#11168.
    own. `deliver_along` sends the call where it now takes the turn. Remove
    `hosts`: a space that no server is known to have is "not found", any other
    waits.
+   Work of an agent whose session has ended waits until the server can say
+   whether the person has revoked the delegation (IDENT-20). A server knows that
+   only for a person whose Home it has. So also ask the server that has the
+   Home, and send the person's space to `Shared::arrived` when an answer comes.
+   The waiting work then looks at once. `RevocationMirror` in `peers/node.rs`
+   holds such answers, but nothing in the server uses it, and change 10 would
+   delete it.
 8. Remove `Pass::display` and the withheld instances. Rows go with a label each,
    a record states each failed field, and `Watch` accepts arguments. Three more
    things that open on one server are missing from another. An output that the
@@ -286,29 +282,12 @@ after labs#11154 and labs#11168.
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server
    needs no statement (`application/event/issues.rs:662`) and goes on.
-10. Following needs only the releases and their source from `peers/`. First
-    decide about `peers/client.rs` and `peers/node.rs`, which also use the
-    leases, stages and subscriptions of `exec/src/remote/` and
-    `exec/src/mirror/`: delete each file if following does not need it, or move
-    what it uses to `peers/`, together with `Failure`, `Missing`, `Key` and
-    `Outcome`. Then delete `directory/federation.rs`, `exec/src/remote/`,
-    `exec/src/mirror/`, `exec/src/across/read.rs`, in `peers/` the files
-    `membership`, `topology`, `watch`, `proxy` and `federation`, `RuleWatch` in
-    `directory/catalog.rs`, their arms in `follow/exchange.rs`, the fence check
-    (`application/event.rs:3418`), and their tests
-    `server/tests/two_servers.rs`, `d51_cross_server.rs` and
-    `exec/tests/remote_mirror.rs`.
 11. `createSpace(root)` replaces the steps in `lib-shell/src/row/space-run.ts`
     and `shell/src/row/space-act.ts`. It signs the genesis with a new key, which
     it discards, and returns the reference. The genesis is the first row for the
     new space in `outgoing_calls`, so later calls wait for it, and a repeated
     `create` changes nothing (SPACE-7). It needs no press, because nobody else
     gets access.
-12. Today a rule that reads another instance of its space does not run when that
-    instance changes. It runs at the next event in its own instance. With this
-    change, a commit runs the rules of every instance in the space that read
-    what it changed, as labs#11112 does for an instance of another space. The
-    exception for `OneSpace` in `places.rs` goes.
 
 ## Stored data, clients and cost
 

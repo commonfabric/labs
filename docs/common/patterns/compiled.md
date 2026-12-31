@@ -1651,6 +1651,14 @@ export const Greeting = pattern((s: PatternState<State>) => ({
 }));
 ```
 
+Home also offers the owner's registered resources instance. A consumer can
+declare `resources?: Wish<InstanceRef<Resources>, "home", "resources">` where
+`Resources` names the fields it reads from the interface in
+`patterns/system/home/cards.tsx`. The owner calls `setResources({ provider })`
+on Home to register the instance and `setResources({})` to clear it. Each viewer
+gets the offer from their own Home across spaces. The wish is absent when the
+viewer has no registration.
+
 In a handler, an optional wish also reads as `undefined` if the caller may not
 read the offer. For example, an agent that may use only this space cannot read
 the person's home. So `undefined` in a handler does not prove that the person has
@@ -1872,9 +1880,9 @@ including its conditions and lists. The instance saves the text. Without that
 offer, the shown editor is read-only. Open the instance's own page if its
 main template has an editor for the field.
 
-An editor in a pattern that the view applies stays read-only. The server
-cannot yet open that text by its path. Put the editor in the view itself,
-or show an instance that has it.
+A part such as `<Note />` can keep its own shared text. The server follows
+the path from the open page to the editor before it sends the text or accepts
+an edit. Two places that apply `Note` each have their own text.
 
 One session can have 1,024 editors open in each space. An editor past that
 number shows the text that was there when it opened, does not show later
@@ -1887,20 +1895,26 @@ stored reference. If a person types a draft there, the text does not appear, and
 the instance's handlers do not save it. Keep the draft in a `PerUser` field if
 other pages show the instance.
 
-**Limitation for stored fields in a part.**
-A pattern that a page applies as an element, such as
-`<Rating recipe={recipe} />`, can keep `PerSession` fields of its own where the
-browser draws the parts. Where the server draws them, for example because the
+**Stored fields in a part.**
+A part such as `<Rating recipe={recipe} />` can keep a number of stars of
+its own. Give the field a default, for example `PerUser<Default<number, 0>>`.
+The first write stores it. Each place that applies the part has its own
+value. In a list of stored recipes the rating stays with its recipe when the
+list changes order or a filter hides it. Removing the recipe removes the
+rating. Use `PerSpace` for one value that everyone who can read it shares.
+`PerUser` gives each person a separate value. Declare who may read the
+value if it must stay private.
+
+A part can keep `PerSession` fields of its own where the browser draws the parts. Where the server draws them, for example because the
 page also shows the result of `generateText`, a part with such a field is
 missing. Where the browser draws them, a part can be missing if one part of the
 page has such a field and the page passes a list or a `Verb` to that part or to
 another one. To make it work everywhere, keep the field in the page, so that no
 part has a `PerSession` field of its own. Pass the part the value, and pass a
 handler of the page as a `Verb` for its control.
-A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
-reads its declared default without storing it. Without a default, the place of
-the part shows "This page does not exist, or you cannot open it." The rest of
-the page works.
+
+If the page omits a required input that has no default, the place of the part
+shows "This page does not exist, or you cannot open it." The rest of the page works.
 A part that fails for another reason shows the same text. Where the browser
 draws the parts, they share the limits of the page. Reaching one of these
 limits ends the page.
@@ -1915,7 +1929,7 @@ field's label and write rules still apply.
 If a part keeps a `PerSession` field, keep the writer of the stored field in
 the page and pass the handler as a `Verb`. The compiler gives a notice
 (`DATA-36`) for a handler that needs storage the part cannot use, including a
-field the part would store itself. A page can also show an
+list the part would store itself. A page can also show an
 [instance](#show-another-instances-view) of the pattern, which stores its own
 fields.
 
@@ -1952,6 +1966,13 @@ outside `Confidential` and `Default` innermost. For a private note use
 `readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]`.
 Protect the collection itself if even the existence of an entry is private.
 A label on a field alone can leave the count visible.
+
+Use `PerUser<Confidential<Default<Text, "">, Private>>` for a private text.
+A shared field has one value for everybody. Under the proposed rules in
+[specs#173](https://github.com/commonfabric/specs/pull/173), a shared field
+whose only reader is `CurrentPrincipal` would be readable by its last writer.
+Shared `Text` would keep the first writer's restriction because it keeps
+the history of edits. Keep private drafts in separate user partitions.
 
 For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
@@ -2143,10 +2164,13 @@ The [bakery reviews example](../../../patterns/examples/bakery-reviews/main.tsx)
 adds a form and a total for the baker. Its test checks the page of two
 customers and of the baker.
 
-- **Label the values where they enter.** A row gets its readers from the values
-  that are written into it. The label on the event's field is therefore what
-  keeps a review private. Give a draft of the text the same label, and check
-  the page of a second member in the test.
+- **Label the values where they enter.** Keep the label on the event's field
+  as well as the declaration on the collection. Give the draft its own label
+  and check the page of a second member in the test.
+- **Check who else reads a review.** Under the proposed rule in
+  [specs#173](https://github.com/commonfabric/specs/pull/173), the row would
+  keep the author and the people in the baker role when the review is added.
+  A new baker would have no access to earlier reviews through that clause.
 - **Each row keeps its label.** The list as a whole has the labels of the rows
   it shows, and of no others. A reader is not told that rows are missing, so
   choose a heading such as "Your reviews" over "All reviews".
@@ -2609,8 +2633,24 @@ An `Access` value describes one change. Use `give` or `invite` with a
 `subject` and a `role` of `reader`, `writer`, or `owner`. Use `take` with
 a `subject`, `delete` with the number of `members`, or `link` with a `role`,
 a positive `limit` on uses and an expiration time `until` in Unix milliseconds.
-Every act names its `space`. Each act in the press has its own display. The
-display itself changes no membership. Use `cf-space-act` for a space operation.
+Every act names its `space`. Each act in the press has its own display.
+
+For a one-press change in this space, use `space: "here"`. For example, show
+`{ act: "give", subject: guest, role: "writer", space: "here" } as const`
+on the button and call `space().give(guest, "writer")` in its handler.
+This grants access immediately. The `invite` act describes an invitation
+that the person can accept later. It cannot authorize an immediate grant.
+Use `space().take(guest)` to remove the person's entry. Either call can
+name the literal `"everyone"` instead of a principal. Its role can be
+`reader` or `writer`. Use `space().delete()` with a
+display that gives the current number of entries. The owner must press a
+control that shows the exact change. The membership change and any roster
+writes in the handler commit together. A different role or person in the
+handler prevents both writes.
+
+A person with a personal membership entry can call `space().leave()` without a
+reviewed control. The call removes only that entry. Access through
+`"everyone"` continues. The last owner cannot leave.
 
 In a list, the event can also send other fields of the item that the control is
 in. An example is `onClick={() => reserve({ price: slot.price })}` on a control
@@ -2744,12 +2784,20 @@ export default pattern((state: PatternState<State>) => {
         <button data-ui-action="Order" onClick={place(state)}>
           Order bread
         </button>
-        <p>{run.pending ? "Working" : state.baked}</p>
+        <p>{run.pending ? "Working" : run.error ?? state.baked}</p>
+        <p>{run.stopClass ?? ""}</p>
       </main>
     ),
   };
 });
 ```
+
+When a run fails, use `run.stopClass` to decide what to offer. For a model
+service failure (`gateway`), offer to try again. For a limit (`limit`), ask the
+person whether to continue. The other classes are `canceled`, `configuration`
+(including an unknown profile), `refused` and `other`. The class and the
+message in `run.error` have the same readers as the result. Both are absent
+while the request waits and when it succeeds.
 
 `CommandByAction` takes the same arguments as
 [`TrustedActionWrite`](#review-a-saved-copy) and protects the field in the same

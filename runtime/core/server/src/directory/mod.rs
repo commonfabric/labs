@@ -341,10 +341,10 @@ pub use catalog::Follow;
 pub use layout::sharded_path;
 mod engine;
 pub(crate) use engine::EngineWorlds;
-mod federation;
 mod fence;
 mod gesture;
 mod left;
+pub(crate) mod outside;
 mod receipts;
 pub mod remote;
 mod requests;
@@ -397,7 +397,10 @@ pub(crate) mod restore;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};
 pub(crate) use create::{Shared, Turn, retry_ms, rewind_files};
 pub(crate) use left::Left;
-pub(crate) use routing::{DeliveryQueue, Peer, SessionEnded, next_place, retryable_wake};
+pub(crate) use routing::{
+    Admission, DeliveryQueue, Peer, SessionEnded, next_place, retryable_wake,
+};
+pub(crate) use source::Compilations;
 mod admin;
 mod branch;
 mod source;

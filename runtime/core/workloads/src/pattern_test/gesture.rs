@@ -17,6 +17,7 @@ pub(super) enum Surface<'a> {
         owner: [u8; 32],
         contract: UiContract,
         disclosed: Values,
+        acts: Vec<commonfabric_core_kernel::trusted::interaction::Act>,
     },
 }
 

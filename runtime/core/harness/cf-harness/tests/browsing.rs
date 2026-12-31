@@ -116,7 +116,7 @@ fn t_tool_11_a_private_handle_never_reaches_a_site() {
         let seen = host.recorded();
         let states = outcomes(&events);
         assert_eq!(states[0]["state"], "withheld");
-        assert_eq!(states[1], json!({"state":"refused","class":"destination"}));
+        assert_eq!(states[1], json!({"state":"refused","class":"label"}));
         assert!(seen.is_empty());
         for i in 0..world.gateway.recorded().len() {
             assert!(!request(&world, i).to_string().contains(HIDDEN));
@@ -480,7 +480,7 @@ fn a_private_prompt_reaches_the_model_and_prevents_site_requests() {
     let events = client.after_runs(&session, 1);
     assert_eq!(
         outcomes(&events),
-        vec![json!({"state":"refused","class":"destination"}); 2]
+        vec![json!({"state":"refused","class":"label"}); 2]
     );
     assert!(host.recorded().is_empty());
     assert!(request(&world, 0).to_string().contains("Look up my order."));

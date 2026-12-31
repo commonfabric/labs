@@ -1,0 +1,1 @@
+When a field names the writer among its readers, a handler distinguishes an omitted default from a value it supplies.
