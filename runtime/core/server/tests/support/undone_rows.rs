@@ -186,6 +186,26 @@ async fn an_undo_and_a_branch_work_on_the_cards_that_a_page_creates() {
     desk.server.stop().await;
 }
 
+/// A branch keeps the refusal for a retry and creates no instance.
+#[tokio::test]
+async fn a_branch_reports_instance_creation_as_unsupported() {
+    let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let app = desk.install(&MAKER.replace("NAME", "maker")).await;
+    let branch = desk.branch().await;
+    let n = desk.next();
+    let add = unit_event(&mut desk.owner, app.address, "add", n).await;
+    for _ in 0..2 {
+        let reply = answered(&mut desk, &add, branch).await;
+        assert_eq!(
+            refused(&reply),
+            ReasonClass::Unsupported(Unsupported::Branch)
+        );
+    }
+    assert!(cards(&desk, &[&root, &app]).is_empty());
+    shows(&mut desk, app.address, "count", Some(branch), 0).await;
+    desk.server.stop().await;
+}
+
 /// The cards of the old and of the new version declare their state differently.
 #[tokio::test]
 async fn an_update_of_a_card_keeps_undo_for_every_pattern_of_the_space() {

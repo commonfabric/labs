@@ -143,8 +143,8 @@ jobs:
         timeout-minutes: 45
         run: |
           deno task bench-row-demos --suite topics --only browser \
-            --topics-sizes 4800 --rtt-ms 28 --mbps 15 --iterations 7 \
-            --shell --history "$RUNNER_TEMP/topics.jsonl"
+            --topics-sizes 4800 --generated-only --rtt-ms 28 --mbps 15 \
+            --iterations 7 --shell --history "$RUNNER_TEMP/topics.jsonl"
           deno run --allow-read --allow-write tasks/add-topics-benchmarks.ts \
             "$RUNNER_TEMP/topics.jsonl" bench-results/results.json
 
@@ -177,6 +177,15 @@ jobs:
             --output "$RUNNER_TEMP/writers.json"
           deno run --allow-read --allow-write tasks/add-writer-benchmarks.ts \
             "$RUNNER_TEMP/writers.json" bench-results/results.json
+
+      # One person edits a shared note that 10 or 60 other people have open.
+      - name: 🏋️ Time an edit that many people watch
+        timeout-minutes: 10
+        run: |
+          deno task bench-watchers --output "$RUNNER_TEMP/watchers.json"
+          deno run --allow-env --allow-read --allow-write \
+            tasks/add-watcher-benchmarks.ts \
+            "$RUNNER_TEMP/watchers.json" bench-results/results.json
 
       # Opens pattern pages in the web shell and presses their controls. The times
       # join the report. The counts of rows, bytes and writes are the same on any

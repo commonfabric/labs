@@ -40,7 +40,7 @@ impl Snapshot<'_> {
             binding::check_wanted()?;
             return Ok(count);
         }
-        self.collection_len(relation, owner)
+        self.collection_len(relation, crate::binding::RowScope::space(*owner))
     }
 
     /// Returns the durable owner of a user partition visible in this snapshot.

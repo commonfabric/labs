@@ -10,7 +10,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{self, BufRead, Write},
     path::Path,
     rc::Rc,
@@ -19,7 +19,12 @@ use std::{
 
 use commonfabric_core_client::{
     Address, Client, ClientError, Condition, Delivery, Edit, Entity, Failure, Id, Journal,
-    LabeledOutcome, Result, Retirement, Save, SourceBundle, Surface, at, fixed, random, usage,
+    LabeledOutcome, LockEdit, Result, Retirement, Save, SourceBundle, Surface, at, fixed, random,
+    usage,
+};
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, Diagnostic, Limits, LockMode, PlanLock, Severity,
+    compile_in_process, lock::Edits,
 };
 use serde_json::{Map, Value, json};
 use tokio::{
@@ -27,7 +32,10 @@ use tokio::{
     task::{JoinHandle, spawn_blocking, spawn_local},
 };
 
-use crate::{View, address, args::Cli, args::SessionOptions, failure, follow_view, keys, view};
+use crate::{
+    View, address, args::Cli, args::SessionOptions, bundle::rejected, failure, follow_view, keys,
+    view,
+};
 
 /// Operations that journal the event the host names before sending it.
 const WRITES: [&str; 6] = [
@@ -340,6 +348,7 @@ impl Session {
                     "status":"bundled","entry":bundle.entry,"modules":bundle.modules
                 }));
             }
+            "next_lock" => return next_lock(message).await,
             _ => {}
         }
         let mut repeated = false;
@@ -712,8 +721,8 @@ fn instance(space: &Address, given: &str) -> Result<Id> {
     Ok(*id)
 }
 
-fn save(message: &Value) -> Result<Save> {
-    let modules = message["modules"]
+fn modules(message: &Value) -> Result<BTreeMap<String, String>> {
+    message["modules"]
         .as_object()
         .ok_or_else(|| usage("Expected module texts by path"))?
         .iter()
@@ -723,7 +732,92 @@ fn save(message: &Value) -> Result<Save> {
                 .ok_or_else(|| usage("Expected module texts by path"))?;
             Ok((path.clone(), source.to_owned()))
         })
-        .collect::<Result<_>>()?;
+        .collect()
+}
+
+/// The names of the installed version that a save renames or gives up. A name
+/// that is given up has `null` as its new one, so that a misspelled key does
+/// not give up anything.
+fn lock_edits(message: &Value) -> Result<Vec<LockEdit>> {
+    let Some(edits) = message.get("edits") else {
+        return Ok(vec![]);
+    };
+    let edit = |edit: &Value| {
+        let named = |value: &Value| {
+            let name = value.as_str().filter(|name| !name.is_empty());
+            name.map(str::to_owned)
+        };
+        Some(LockEdit {
+            section: named(edit.get("section")?)?,
+            name: named(edit.get("name")?)?,
+            rename_to: match edit.get("rename_to")? {
+                Value::Null => None,
+                name => Some(named(name)?),
+            },
+        })
+    };
+    edits
+        .as_array()
+        .and_then(|edits| edits.iter().map(edit).collect())
+        .ok_or_else(|| {
+            usage("Expected edits with a section, a name and rename_to, a name or null").into()
+        })
+}
+
+/// The lock that a source gets when it is saved after `lock` with these edits.
+/// It is compiled in this process on a thread of its own, so that follows go on
+/// meanwhile. A lock that numbers sites by their order is refused, because only
+/// the installed source, which the server has, tells which sites those are.
+async fn next_lock(message: &Value) -> Result<Value> {
+    let lock = PlanLock::parse(text(message, "lock")?)
+        .map_err(|_| usage("Expected the lock of a pattern"))?;
+    if lock.numbers_sites() {
+        return Err(usage(
+            "Expected a lock without requests, children or other sites numbered by their order",
+        )
+        .into());
+    }
+    let mut edits = BTreeMap::<String, Edits>::new();
+    for edit in lock_edits(message)? {
+        let section = edits.entry(edit.section).or_default();
+        match edit.rename_to {
+            Some(name) => section.renames.push((edit.name, name)),
+            None => section.retire.push(edit.name),
+        }
+    }
+    let entry = text(message, "entry")?.to_owned();
+    let without_pattern = Diagnostic {
+        file: entry.clone(),
+        line: 1,
+        column: 1,
+        rule: "PLAN-4".into(),
+        severity: Severity::Error,
+        message: "the entry has no pattern".into(),
+    };
+    let request = CompileRequest {
+        entry,
+        modules: modules(message)?,
+        lock: Some(lock),
+        lock_mode: LockMode::Update,
+        limits: Limits::default(),
+        edits,
+    };
+    match spawn_blocking(move || compile_in_process(&request)).await? {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => {
+            let lock = plan.updated_lock.to_json();
+            Ok(json!({
+                "status":"compiled","lock":lock.map_err(|_| "Invalid compiler lock")?
+            }))
+        }
+        CompileResponse::Analyzed { .. } => Err(rejected(vec![without_pattern]).into()),
+        CompileResponse::Rejected(errors) => Err(rejected(errors).into()),
+    }
+}
+
+fn save(message: &Value) -> Result<Save> {
     let condition = match message.get("revision") {
         None => Condition::First,
         Some(revision) => Condition::Revision(
@@ -738,16 +832,21 @@ fn save(message: &Value) -> Result<Save> {
         None if check => random()?,
         _ => fixed(text(message, "event")?)?,
     };
+    let update_lock = flag(message, "update_lock")?;
+    let edits = lock_edits(message)?;
+    if !edits.is_empty() && !update_lock {
+        return Err(usage("Expected update_lock with edits").into());
+    }
     Ok(Save {
         bundle: SourceBundle {
             entry: text(message, "entry")?.to_owned(),
-            modules,
+            modules: modules(message)?,
             lock: optional(message, "lock")?.map(|lock| lock.as_bytes().to_vec()),
         },
         condition,
         check,
-        update_lock: flag(message, "update_lock")?,
-        edits: vec![],
+        update_lock,
+        edits,
         event_id,
     })
 }

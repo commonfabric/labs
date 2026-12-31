@@ -214,6 +214,10 @@ pub(super) struct Projection {
     pub world: World,
     pub dictionary: LabelDictionary,
     pub classes: BTreeMap<u32, TimedLabel>,
+    /// The classes of the states of calls, and, for a plan with calls, the
+    /// classes of everything else.
+    pub(super) states: BTreeMap<RowKey, calls::Classes>,
+    others: BTreeSet<u32>,
     pub(super) loaded: BTreeSet<RelationId>,
     // Complete for this reader only. No partial window belongs in this set.
     pub(super) activated: BTreeSet<RelationId>,
@@ -339,6 +343,8 @@ pub(super) fn promote_with(
             if !h.demand.join_responses
                 && !columns::private(plan)
                 && !reader.selection.scoped()
+                // The scan does not know whose state a stored one is.
+                && h.demand.calls.is_empty()
                 && h.worlds.touched.is_empty()
                 && (width == 1 || pending.len() <= width)
             {
@@ -790,22 +796,25 @@ impl Projected<'_> {
         query.store.read_accounted(|s| {
             for r in relations {
                 let k = key(self.plan, r);
-                // The page may read only a window of these rows, so take the next
-                // expiry from the store. It can be that of another instance's row.
-                let end = s.next_expiry(k, (time as i64).saturating_sub(1))?;
+                let scope = directory.collection_scope(
+                    r,
+                    self.plan.relations[&r].scope,
+                    query.actor.principal,
+                );
+                // An expiry outside the page can change the next window.
+                let end = s.scoped_expiry(k, scope, (time as i64).saturating_sub(1))?;
                 expiry.include(ProviderExpiry::row(end, time));
-                let owner = directory.collection_instance(r);
-                if !s.uses_derived_labels(k, &owner)? {
+                if !s.uses_derived_labels(k, scope)? {
                     fallback.insert(r);
                     continue;
                 }
                 let fields = &self.plan.relations[&r].fields;
                 let reads = |id| fields.contains_key(&FieldId(id));
-                s.projection_admitted(k, &owner, reads, |id| {
+                s.projection_admitted(k, scope, reads, |id| {
                     classes.borrow_mut().insert(id);
                     true
                 })?;
-                counts.insert(r, query.collection_len(s, k, &owner)?);
+                counts.insert(r, query.collection_len(s, k, scope)?);
                 // A candidate-only page can hide a dangling reference on a
                 // rejected row. Check every required link before narrowing.
                 for (&id, field) in &self.plan.relations[&r].fields {
@@ -830,10 +839,14 @@ impl Projected<'_> {
                         )
                         || !s.collection_references(
                             k,
-                            &owner,
+                            scope,
                             id.0,
                             key(self.plan, target),
-                            &directory.collection_instance(target),
+                            directory.collection_scope(
+                                target,
+                                self.plan.relations[&target].scope,
+                                query.actor.principal,
+                            ),
                         )?
                     {
                         fallback.insert(r);
@@ -845,6 +858,7 @@ impl Projected<'_> {
         })?;
         let projection = self.projection.as_deref_mut().expect("live projection");
         for id in classes.into_inner() {
+            projection.others.insert(id);
             if let std::collections::btree_map::Entry::Vacant(e) = projection.classes.entry(id) {
                 e.insert(
                     projection
@@ -900,8 +914,9 @@ impl Projected<'_> {
         let mut failure = None;
         let result = query.store.read_accounted(|s| {
             for &r in relations.intersection(&targets) {
-                let owner = directory.collection_instance(r);
-                let ids = s.collection_ids(key(plan, r), &owner)?;
+                let scope =
+                    directory.collection_scope(r, plan.relations[&r].scope, query.actor.principal);
+                let ids = s.collection_ids(key(plan, r), scope)?;
                 for id in ids {
                     if projection.references.insert(id, r).is_some() {
                         return Err(binding::Error::Format("Duplicate row identity"));
@@ -909,9 +924,10 @@ impl Projected<'_> {
                 }
             }
             for &r in &relations {
-                let owner = directory.collection_instance(r);
+                let scope =
+                    directory.collection_scope(r, plan.relations[&r].scope, query.actor.principal);
                 let mut count = 0;
-                s.scan_selected(key(plan, r), Some(&owner), |batch| {
+                s.scan_selected(key(plan, r), Some(scope), |batch| {
                     count += batch.len();
                     let mut rows = Vec::with_capacity(batch.len());
                     for row in batch {
@@ -1096,6 +1112,7 @@ impl Worlds {
             return;
         }
         projection.world.instance_roles = Default::default();
+        projection.world.unread_states = Default::default();
         roots::Roots::detach(plan, &mut projection.world);
         self.entries.remove(&(key, projection.session));
         let mut rows = projection.world.rows.len() + projection.pages.rows.len();
@@ -1111,6 +1128,8 @@ impl Worlds {
             + projection.references.len() * size_of::<([u8; 32], RelationId)>()
             + projection.expired.len() * size_of::<RelationId>()
             + projection.classes.len() * 128
+            + projection.states.len() * size_of::<(RowKey, calls::Classes)>()
+            + projection.others.len() * 16
             + projection.local_classes.len() * 128;
         let mut bytes = projection.retained_bytes;
         if rows > MAX_CACHED_PROJECTION_ROWS || bytes > MAX_CACHED_PROJECTION_BYTES {
@@ -1238,7 +1257,7 @@ impl Worlds {
             let row = entry.pages.rows.get(&key)?;
             let count = *entry.inspected.get(&k.relation)?;
             let kept = entry.pages.rows.keys().filter(|(r, _)| *r == k).count();
-            (kept < count).then_some(row)
+            (row.partition == 0 && row.owner == instance && kept < count).then_some(row)
         })
     }
 
@@ -1251,6 +1270,9 @@ impl Worlds {
         k: RelationKey,
         before: image::Row,
     ) -> Option<ReleasedPage> {
+        if before.partition != 0 {
+            return None;
+        }
         let key = (k, before.id);
         let after = image::Row::from(store.read_accounted(|s| s.get(k, &before.id)).ok()??);
         if PageRows::cost(&after) > PageRows::cost(&before) {
@@ -1284,7 +1306,7 @@ impl Worlds {
                     pages: PageRows::default(),
                 });
                 for (&key, row) in &entry.pages.rows {
-                    if key.0 == k && row.owner == after.owner {
+                    if key.0 == k && row.partition == 0 && row.owner == after.owner {
                         page.pages.remember(key, row);
                     }
                 }
@@ -1616,6 +1638,14 @@ impl Worlds {
 }
 
 impl Projection {
+    /// The classes of the rows that are no states of calls.
+    pub(super) fn row_classes(&self) -> Vec<u32> {
+        match self.states.is_empty() {
+            true => self.classes.keys().copied().collect(),
+            false => self.others.iter().copied().collect(),
+        }
+    }
+
     /// The next expiry of a loaded row after an evaluation at `time`.
     pub(super) fn next_expiry(&self, time: u64) -> ProviderExpiry {
         ProviderExpiry::row(self.expiry, time)
@@ -1675,7 +1705,7 @@ impl Projection {
                 .ok_or("Missing loaded relation")?;
             let mut slots = vec![];
             for slot in source.slots() {
-                let row = source.row_header(slot).ok_or("Missing live row")?;
+                let row = calls::header(plan, relation, source, slot).ok_or("Missing live row")?;
                 let key = (key(plan, relation), row.id);
                 if reader.visible(plan, relation, &row) && !self.dirty.contains(&key) {
                     if self.references.insert(row.id, relation).is_some() {
@@ -1742,7 +1772,7 @@ impl Projection {
             let mut slots = vec![];
             let input = inputs.contains(&relation);
             for slot in source.slots() {
-                let row = source.row_header(slot).ok_or("Missing live row")?;
+                let row = calls::header(plan, relation, source, slot).ok_or("Missing live row")?;
                 if !reader.visible(plan, relation, &row) || self.dirty.contains(&(key, row.id)) {
                     continue;
                 }
@@ -1860,6 +1890,20 @@ impl Projection {
                         }
                     });
                     self.expired.insert(row.relation);
+                }
+            }
+        }
+        if calls::any(plan) {
+            self.others.extend(policy.bindings.values());
+            for ConfirmedRow { relation, row } in &changed {
+                if calls::caller(plan, *relation).is_some() {
+                    let key = RowKey {
+                        relation: *relation,
+                        id: Id::from_bytes(row.id),
+                    };
+                    self.states.insert(key, calls::classes(row));
+                } else {
+                    self.others.extend(row_classes(row));
                 }
             }
         }

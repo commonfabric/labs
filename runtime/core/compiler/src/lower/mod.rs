@@ -523,6 +523,8 @@ pub(crate) fn build(
     let mut local_verbs = Map::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
+    let mut drawn = Set::new();
+    let mut writers = Map::new();
     let mut style_work = view::STYLE_WORK;
     let mut share_work = view::SHARE_WORK;
     for root in sequence.into_iter().rev() {
@@ -662,6 +664,13 @@ pub(crate) fn build(
                 );
             }
             let writes = &l.sinks[start..];
+            if drawn.contains(&root)
+                && let Some(error) = writes
+                    .iter()
+                    .find_map(|sink| l.foreign_write(id, sink, &writers))
+            {
+                return Err(error);
+            }
             if !writes.is_empty() {
                 let report = handler.and_then(|h| h.body.as_ref().ok());
                 let batch = flow::Batch::new(report, &branch, writes, &inputs, l.graph.budget)?;
@@ -769,6 +778,18 @@ pub(crate) fn build(
         }
         l.bind_operations()?;
         l.name_arguments(&root)?;
+        for child in l.pending.values().filter(|child| child.element.is_some()) {
+            drawn.insert(child.target.clone());
+        }
+        // A page is lowered before its children. Keep its writer names for
+        // diagnostics even when a child has no local writer for the field.
+        for (&id, policy) in &l.plan.policies {
+            if let Some(condition) = &policy.authorized_writers {
+                let atoms = condition.clauses.iter().flat_map(|c| &c.alternatives);
+                let handlers = atoms.filter_map(PolicyAtom::writer).map(|(id, _)| id);
+                writers.entry(id).or_insert_with(|| handlers.collect());
+            }
+        }
         policies.extend(l.plan.policies.clone());
         // A field setter has no instruction of its own in the view's SSA.
         // Check its flow separately from the debug entries keyed by instruction.

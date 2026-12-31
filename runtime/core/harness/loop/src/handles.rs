@@ -74,6 +74,16 @@ impl Handles {
                         (held, new) => held.clone().or_else(|| new.clone()),
                     };
                     if joined != entry.referent.label {
+                        // A request or parent supplies no outcome from which
+                        // replay could recover the initial label.
+                        if matches!(source, HandleSource::Outcome(_))
+                            && !matches!(entry.source, HandleSource::Outcome(_))
+                            && entry.initial.is_none()
+                        {
+                            entry.initial = Some(harness_records::HandleInput {
+                                label: entry.referent.label.take(),
+                            });
+                        }
                         entry.referent.label = joined;
                         self.store.update_handle(&self.session, &entry)?;
                         self.minted.insert(token, entry.clone());
@@ -86,6 +96,7 @@ impl Handles {
                         handle: Handle(token.clone()),
                         referent,
                         source,
+                        initial: None,
                         held,
                     };
                     self.store

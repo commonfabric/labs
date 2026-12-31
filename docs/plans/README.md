@@ -17,6 +17,9 @@ a record: archive it to `docs/history/plans/` following the procedure in
 - [Show a change before the server answers](show-changes-at-once.md) says why
   most presses wait for the server, what a person sees after each step, and which
   controls each step covers.
+- [Keep the rows in the browser](client-row-store.md) gives the browser one
+  SQLite store for the rows that it was sent, so that presses show their result
+  at once, pages open from saved rows, and the app works without a connection.
 - [Look up the rows of a filtered list on a page](lookups-in-views.md) counts
   the filters on pages that no index serves and extends the forms that an index
   can serve.

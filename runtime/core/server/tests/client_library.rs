@@ -884,6 +884,38 @@ export const List = pattern((s:PatternState<State>)=>({
             .unwrap();
         assert_eq!(reply["class"], "unsupported", "{reply}");
     }
+    let mut principal = Client::connect(
+        &format!("ws://{}", server.addr),
+        credentials(1, 99),
+        Journal(dir.path().join("principal")),
+        Some(id),
+    )
+    .await
+    .unwrap();
+    let reply = principal
+        .call(
+            &export(&app, "add"),
+            json!({"title":"direct"}),
+            [7; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["class"], "unsupported", "{reply}");
+    let items = export(&app, "items");
+    let read = principal.read(&items, Read::default()).await.unwrap();
+    assert_eq!(read["rows"], json!([]), "{read}");
+    let reply = owner
+        .call(
+            &export(&app, "add"),
+            json!({"title":"direct"}),
+            [8; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    drop(principal);
     drop((writer, owner));
     server.stop().await;
 }

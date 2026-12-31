@@ -7,8 +7,8 @@
 
 use super::*;
 use commonfabric_core_store::{
-    binding::{ReferenceLabels, Row},
-    history::{Branch, BranchReader, is_checkable},
+    binding::{self, ReferenceLabels, Row},
+    history::{self, Branch, BranchReader, is_checkable},
     log::{RebuiltState, RowHeader},
     schema::{Index, Value},
     sequencer::EventOverlay,
@@ -48,7 +48,7 @@ type Declared<'a> = (
 /// The relations of `plan` whose rows the store cannot check. It checks a row
 /// with the declarations of the plans that it retains, so a relation stays here
 /// when a version of the branch ends such a declaration.
-fn contextual(store: &Store, plan: &ExecutablePlan) -> HostResult<BTreeSet<RelationId>> {
+fn contextual(store: &Store, plan: &ExecutablePlan) -> binding::Result<BTreeSet<RelationId>> {
     let retained = store.retained_declarations()?;
     let lineage = plan.header.lineage;
     let retained = retained.plans.iter().filter(|p| p.lineage == lineage);
@@ -85,7 +85,32 @@ pub(super) fn extract(
     plan: &ExecutablePlan,
     logged: &Edits,
     overlay: &mut EventOverlay,
-) -> HostResult<Vec<Edit>> {
+) -> history::Result<Vec<Edit>> {
+    // LABEL-112. A branch cannot record authorship. Check the plan of the
+    // instance before either journal takes any part of the event. Other
+    // versions affect where a row is kept, not what this instance declares.
+    let writes = overlay
+        .upserts
+        .iter()
+        .map(|(key, _)| key)
+        .chain(overlay.deletes.iter().map(|(key, _)| key))
+        .filter(|key| key.lineage == plan.header.lineage)
+        .map(|key| key.relation)
+        .collect::<BTreeSet<_>>();
+    for id in writes {
+        let Some(relation) = plan.relations.get(&id) else {
+            continue;
+        };
+        if relation.policies.authorship.is_some()
+            || relation.fields.values().any(|field| {
+                field
+                    .floor
+                    .is_some_and(|id| plan.policies[&id].authorship.is_some())
+            })
+        {
+            return Err(history::Error::UnsupportedOverlay);
+        }
+    }
     let contextual = contextual(store, plan)?;
     let stays = |key: RelationKey, id| {
         contextual.contains(&key.relation) || logged.0.contains_key(&(key, id))

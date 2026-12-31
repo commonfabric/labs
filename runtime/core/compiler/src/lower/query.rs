@@ -433,6 +433,7 @@ impl<'a> Lower<'a, '_> {
         });
         self.sinks.push(Sink {
             write: false,
+            observes_replaced: false,
             direct: None,
             destination: Trace::new(),
             site: frame.site(),
@@ -442,6 +443,7 @@ impl<'a> Lower<'a, '_> {
             branch: membership,
             earlier: Rc::default(),
             ceiling: vec![],
+            writers: None,
             dynamic: false,
         });
         let row = frame.push(

@@ -624,7 +624,7 @@ impl Branch {
                     if row.issuer.is_some_and(|issuer| issuer != actor.0) {
                         authorize(store, actor, Role::Owner)?;
                     }
-                    policy.delete(store, relation, row, &[])?;
+                    policy.delete(store, relation, row, None)?;
                 }
                 writes.insert((relation, id), None);
             }
@@ -659,7 +659,6 @@ impl Branch {
             );
         }
         let decision = overlay.commit_decision;
-        let recorded = decision.recorded().unwrap_or_else(|| decision.clone());
         self.append(store, |writer| {
             // A complete prior image against absence is a self-contained overlay
             // entry. Capture retains its blobs under the branch log's ownership.
@@ -667,7 +666,7 @@ impl Branch {
                 .into_iter()
                 .map(|((relation, id), row)| log::capture(writer, relation, id, row, None))
                 .collect::<binding::Result<_>>()?;
-            let mut event = event.into_logged(recorded);
+            let mut event = event.into_logged(decision.clone());
             if let Some(proof) = signed {
                 event.signer_id = Some(crate::signers::intern(writer, &proof.key)?);
                 event.signature = Some(proof.signature);
@@ -846,8 +845,7 @@ impl binding::Writer<'_> {
         outcome: &EventOutcome,
     ) -> binding::Result<()> {
         self.record_space_change(|| {
-            let recorded = outcome.recorded().unwrap_or_else(|| outcome.clone());
-            crate::space::replay::Mutation::Merge(id, step, recorded)
+            crate::space::replay::Mutation::Merge(id, step, outcome.clone())
         });
         self.write_op(|db| {
             if db.execute(

@@ -68,6 +68,16 @@ the label of the reference (`members.rs` in `server/src/exec_core/composition/`,
 `server/src/directory/remote.rs`), so a stored answer reaches everybody who may
 read the reference.
 
+### Undo and branch events
+
+An undo uses the declarations of the version that owns each row (LIFE-100).
+Where the declaration names the current person or the people of an input, the
+value keeps its recorded readers. Each read still applies the live declaration.
+
+A branch reports `unsupported` for an event that creates an instance, sends to
+another instance ([change 4c of plan 5](05-one-event-path.md)) or stores a new
+reference to a pattern. A merge runs the event again (LIFE-23).
+
 ## Target
 
 Only the kernel creates a `Denied` (`kernel/src/denied.rs`), and only a `Denied`
@@ -113,24 +123,11 @@ that declares other readers refuses it.
 
 ## Changes
 
-**1b. The log states the reasons `role`, `session` and `unsupported`.** The
-answer to an event has these classes. The log keeps `policy` in their place
-(`ReasonClass::recorded` in `store/src/schema/outcome.rs`), because a server
-that does not know a class in the log does not open the space. If a new release
-does not start, the release before it runs again on the same data. So this
-change waits until a release that reads the three classes has run on every
-deployment, Watershed too. It changes what these records state: the
-verdict of an event in the table `events` and in the batch log, an event on a
-branch, the verdict of a merged event, a rule's event in `rule_queue`, and the
-receipt of a call into another space that is not settled. Old records keep
-`policy`. A delegation that the Home refuses because it would last too long gets
-the reason `budget` with a limit of its own. That limit is a new word in the log
-as well. *Removed:* `ReasonClass::recorded`, `EventOutcome::recorded`, and the
-guess about lifetimes in `cf/src/space.rs`. *Tests:* `store/tests/sequencer.rs`
-and `history.rs` (the log has the class of the answer),
-`server/tests/space_admin_wire.rs` (an event that is sent again after a restart
-gets the same reason), `server/tests/delegations.rs`. *A person notices:* the
-same reason when a device repeats an event. +90 −110. Depends on the release.
+**1c. Keep the delegation lifetime limit in the receipt.** The first reply
+names `delegation-lifetime-ms` and its value. A repeated event returns the
+recorded class `budget` alone. Once every server and its rollback build can
+read the limit, store the detail with the class. Check that the same event
+after a restart states the original cap even if the setting changes.
 
 **3. Only the kernel can say `label`.** Split `Refusal::Refused`, change the
 return types, and convert the last two groups. A stored `PatternRef` that can no
@@ -215,18 +212,6 @@ place, as a sub-pattern does, and its fixed text goes. *Removed:*
 removing the private row changes the mark and nothing else; a member's `PerUser`
 row leaves the list of another member whole. +600 −300. Depends on 5.
 
-**7. An undo looks up the version that each row uses.** Built (LIFE-100). A row
-has the declarations of the plan that its own instance runs
-(`store/src/history/declarations.rs`), so "Undo" works on the instances that a
-page creates and, after an update of them, in the rest of the space. A branch
-opens them and takes their events. A value whose declared label names the
-current person can be undone and shown on a branch. The undo leaves its readers
-as they were. On a branch, a value that is declared for somebody else withholds
-only itself, as on the main line. Not built: labels that name the people of an
-input, and an event on a branch that creates an instance, sends to another
-instance or stores a new reference to a pattern. No label asks for these three
-refusals, so their reason is `unsupported`.
-
 **8. Later: a version that cannot be read takes only its own pattern from a
 branch.** Opening a branch replays its events in order. If one of them saved a
 version that the server can no longer read (`decode_branch_installation` in
@@ -286,8 +271,8 @@ Plan 2 needs 5 before it stores a private field in a shared row.
 ## Stored data and running clients
 
 - The log, the receipts and `error` of a rule's call store the class by name.
-  Read `policy` in the log as `label` without detail. From before 1b it can also
-  stand for `role`, `session` or `unsupported`. 46 assertions in 5 files
+  A stored `policy` has no information from which to recover a more specific
+  reason. 46 assertions in 5 files
   of `patterns/` expect `.refused("policy")`. They change in 3.
 - An open page reads an unknown class as `unavailable`. 6 changes the encoding
   of a view, so the server requires a new name in `Features`
