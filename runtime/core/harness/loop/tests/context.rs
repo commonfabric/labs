@@ -31,7 +31,7 @@ fn replacing(tokens: u64, share: f64) -> Profile {
 fn tools() -> Vec<KitTool> {
     vec![
         tool("look", ToolEffect::Read, &"0123456789".repeat(20)),
-        tool("change", ToolEffect::Change, "changed"),
+        tool("change", ToolEffect::External, "changed"),
     ]
 }
 

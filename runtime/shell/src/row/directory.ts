@@ -1,6 +1,13 @@
 /** Reads the personal directory's projected lists and invokes its public verbs. */
 
-import { spaceDigest } from "@commonfabric/lib-shell/row";
+import { parseDid } from "@commonfabric/identity/peer";
+import { isPersonAddress, type PeopleProvider } from "@commonfabric/client";
+import {
+  Backoff,
+  DirectoryBusy,
+  RowDisconnected,
+  spaceDigest,
+} from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
   type Described,
@@ -10,6 +17,7 @@ import {
   type ResultValue,
 } from "@commonfabric/client/protocol";
 
+import { ActionRefused } from "../../../client/src/driver/mod.ts";
 import type { Membership } from "./leave.ts";
 
 /** Owner-visible run projection. Only the initial event allocates a row. */
@@ -36,6 +44,9 @@ export interface DirectoryPort {
 
   /** Reads every item of a projected list. */
   list(view: ReadableExport): Promise<readonly (ResultValue | undefined)[]>;
+
+  /** Follows the same window that list() reads. */
+  follow(view: ReadableExport, signal: AbortSignal): AsyncIterable<unknown>;
 
   /** Invokes a named verb on the same executable. */
   invoke(name: string, args: Bytes, eventId?: string): Promise<EventOutcome>;
@@ -116,10 +127,8 @@ export function personalDirectory(port: DirectoryPort) {
   async function write(name: string, args: Bytes, id?: string) {
     const result = await port.invoke(name, args, id);
     if (result.kind !== "committed") {
-      throw new Error(
-        name + " " + result.kind +
-          ("reason" in result ? " " + result.reason.class : ""),
-      );
+      if ("reason" in result) throw new ActionRefused(result.reason);
+      throw new Error(name + " " + result.kind);
     }
     return result;
   }
@@ -234,12 +243,45 @@ export function personalDirectory(port: DirectoryPort) {
         }),
         id,
       ),
+    rename: (did: string, name: string) =>
+      write("renameSpace", payload(did, name)),
     remove: (run: Run, id: string) =>
       write(
         "removeMembership",
         payload(run.membershipId, { relation: runs, id: run.id }),
         id,
       ),
+    /** A baseline closes the gap between the first lookup and subscribing. */
+    async watchNames(signal: AbortSignal, changed: () => void) {
+      const views = port.description.exports.filter((e): e is ReadableExport =>
+        e.kind !== "verb" &&
+        ["personas", "profileNames", "spaces"].includes(e.name)
+      );
+      let remaining = views.length;
+      await Promise.all(views.map(async (view) => {
+        let first = true;
+        for await (const _ of port.follow(view, signal)) {
+          if (signal.aborted) return;
+          if (first) {
+            first = false;
+            // One refresh after all baselines covers the initial lookup.
+            if (--remaining) continue;
+          }
+          changed();
+        }
+      }));
+    },
+    /** Profile names that the viewer's directory checked against their publishers. */
+    async profileNames() {
+      if (!port.description.exports.some((v) => v.name === "profileNames")) {
+        return [];
+      }
+      return (await list("profileNames")).map((row) => ({
+        isDefault: field(row, 0, "bool"),
+        name: field(row, 1, "text"),
+        principal: senderDid(row.get(2)),
+      }));
+    },
     async personas() {
       if (!port.description.exports.some((v) => v.name === "personas")) {
         return [];
@@ -275,5 +317,136 @@ export function personalDirectory(port: DirectoryPort) {
       write("updatePersonaReadsFor", payload({ principal }, readsFor)),
     removePersona: (principal: string) =>
       write("removePersona", payload({ principal })),
+  };
+}
+
+/** Answers faces and the finder from the viewer's own directory. */
+export function directoryPeople(
+  principal: string,
+  directory: () => Promise<
+    Pick<PersonalDirectory, "personas" | "profileNames" | "watchNames">
+  >,
+  space: PeopleProvider["space"],
+  forgetSpaces?: () => void,
+): PeopleProvider {
+  /** The viewer's names take precedence over what a profile calls itself. */
+  async function peopleNames(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const home = await directory();
+    signal?.throwIfAborted();
+    const [personas, profiles] = await Promise.all([
+      home.personas(),
+      home.profileNames(),
+    ]);
+    signal?.throwIfAborted();
+    const yours = new Map(personas.map((p) => [p.principal, p.label]));
+    yours.set(principal, "You");
+    const proved = new Map<string, string>();
+    for (const p of profiles) {
+      if (p.name.trim() && (p.isDefault || !proved.has(p.principal))) {
+        proved.set(p.principal, p.name);
+      }
+    }
+    return { yours, proved };
+  }
+
+  return {
+    space,
+    subscribe(_, onChange) {
+      const backoff = new Backoff();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let current = new AbortController();
+      const changed = () => {
+        forgetSpaces?.();
+        onChange();
+      };
+      async function listen() {
+        const listener = current;
+        try {
+          const home = await directory();
+          if (!listener.signal.aborted) {
+            await home.watchNames(listener.signal, changed);
+          }
+        } catch (error) {
+          if (listener.signal.aborted) return;
+          listener.abort();
+          if (error instanceof DirectoryBusy) {
+            backoff.postpone(error.retryAfterMs);
+          } else if (!(error instanceof RowDisconnected)) return;
+          current = new AbortController();
+          timer = setTimeout(listen, backoff.next());
+          changed();
+        }
+      }
+      void listen();
+      return () => {
+        clearTimeout(timer);
+        current.abort();
+      };
+    },
+    async resolve(references) {
+      const { yours, proved } = await peopleNames();
+      return references.map((reference) => {
+        if (!("principal" in reference)) {
+          return { state: "unknown", address: reference.address };
+        }
+        const id = reference.principal;
+        const yourName = yours.get(id);
+        const name = proved.get(id);
+        if (name) {
+          return {
+            state: "proved",
+            principal: id,
+            name,
+            yourName,
+            inPeople: yours.has(id),
+          };
+        }
+        return yourName
+          ? { state: "yours", name: yourName }
+          : { state: "unknown" };
+      });
+    },
+    async search(text, options) {
+      const address = text.trim();
+      // A full identity can be picked without resolving a name. The badge
+      // still asks the host for the name and marks an unknown identity.
+      if (parseDid(address)) {
+        options.signal?.throwIfAborted();
+        const excluded = options.exclude?.some((ref) =>
+          ("principal" in ref ? ref.principal : ref.address) === address
+        );
+        if (excluded || (!options.includeSelf && address === principal)) {
+          return [];
+        }
+        return [{ reference: { principal: address }, adds: address }];
+      }
+      const { yours, proved } = await peopleNames(options.signal);
+      const names = new Map(proved);
+      for (const [id, name] of yours) {
+        if (name.trim()) names.set(id, name);
+      }
+      if (!options.includeSelf) names.delete(principal);
+      for (const ref of options.exclude ?? []) {
+        names.delete("principal" in ref ? ref.principal : ref.address);
+      }
+      const query = text.trim().toLowerCase();
+      if (!query) return;
+      const found = [...names].filter(([id, name]) =>
+        id === text.trim() || name.toLowerCase().includes(query)
+      ).map(([principal, adds]) => ({
+        reference: { principal },
+        adds,
+      }));
+      if (
+        !found.length && options.allowAddress && isPersonAddress(address) &&
+        !options.exclude?.some((ref) =>
+          "address" in ref && ref.address === address
+        )
+      ) {
+        return [{ reference: { address }, adds: address }];
+      }
+      return found;
+    },
   };
 }

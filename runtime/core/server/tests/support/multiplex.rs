@@ -103,19 +103,6 @@ fn event_bytes(m: EventMessage) -> Vec<u8> {
     ClientMessage::Event(m).encode().unwrap()
 }
 
-fn copy_world(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).unwrap();
-    for item in fs::read_dir(src).unwrap() {
-        let item = item.unwrap();
-        let target = dst.join(item.file_name());
-        if item.path().is_dir() {
-            copy_world(&item.path(), &target)
-        } else {
-            fs::copy(item.path(), target).unwrap();
-        }
-    }
-}
-
 async fn compare_world(dir: &Path, app: &Inbox, shared: bool) -> Vec<Vec<u8>> {
     let server = Binary::launch(dir, json!({}));
     let mut person = server.socket(1).await;
@@ -394,7 +381,7 @@ async fn t_conn_14() {
     drop(owner);
     drop(server);
     let other = tempfile::tempdir().unwrap();
-    copy_world(dir.path(), other.path());
+    stopped::copy_world(dir.path(), other.path());
     assert_eq!(
         compare_world(dir.path(), &app, true).await,
         compare_world(other.path(), &app, false).await
@@ -468,6 +455,13 @@ async fn bounded_reads_allow_public_events_and_outcomes() {
     let mut owner = server.socket(1).await;
     let room = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
     let app = Inbox::install(&mut owner, room).await;
+    commit(
+        &mut owner,
+        room,
+        29,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
     let scope = Scope {
         reads: Some(vec![]),
         ..Scope::ALL
@@ -596,7 +590,17 @@ async fn t_ident_14() {
     .unwrap();
     let (mut agent, reply) = open_at(server.1, 5, vec![agent.encode().unwrap()], None).await;
     assert!(matches!(reply, Control::Welcome { .. }));
-    let denied = invoke(&mut agent, revoke.clone()).await;
+    // The agent can deliver the issuer's signature but its own cannot
+    // revoke the person's delegation.
+    let own = Revocation::sign(&key(5), key(5).did().clone(), Target::Id(grant.id)).unwrap();
+    let invalid = event(
+        home,
+        7,
+        SpaceVerbId::RevokeDelegation,
+        one(own.encode().unwrap()),
+        None,
+    );
+    let denied = invoke(&mut agent, invalid).await;
     assert!(
         matches!(
             denied.replies[0].kind,
@@ -816,10 +820,15 @@ async fn private_world(dir: &Path, home: &Inbox, consumer: &Inbox, text: &str) -
             .any(|b| b == b"p\0r\0o\0f\0i\0l\0e\0")
     );
     let reply = routed(&mut s, 1, event_bytes(consumer.call(20, "copy"))).await;
-    assert_eq!(
-        result(&FrameMessage::decode_batch(&reply).unwrap().0),
-        &Value::Unit
-    );
+    // The Home grant covers the input. The handler branches on the
+    // private note, so the profile cannot read the disposition of its
+    // event in the other space (IDENT-24, CALL-16).
+    let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+    let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
+        panic!("{frame:?}")
+    };
+    assert_eq!(receipt.disposition, Disposition::Undisclosed);
+    assert!(receipt.observation.is_none());
     let reply = routed(&mut s, 0, copies()).await;
     let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
         panic!("refused copies")
@@ -936,7 +945,7 @@ async fn t_ident_14_private_home() {
     drop(owner);
     drop(server);
     let other = tempfile::tempdir().unwrap();
-    copy_world(dir.path(), other.path());
+    stopped::copy_world(dir.path(), other.path());
     assert_eq!(
         private_world(dir.path(), &home, &consumer, "violet").await,
         private_world(other.path(), &home, &consumer, "purple").await

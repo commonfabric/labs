@@ -1,6 +1,5 @@
 /** Exercises the packaged sign-in screens against a disposable row deployment. */
 
-import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
 import { readBrowserDevice } from "./row-device.fixture.ts";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
@@ -10,10 +9,7 @@ import { mnemonicToEntropy } from "npm:@scure/bip39@^2.2.0";
 // deno-lint-ignore no-external-import -- Use the matching English word list.
 import { wordlist } from "npm:@scure/bip39@^2.2.0/wordlists/english.js";
 
-import {
-  DeviceIdentity,
-  recoveryPhraseFromSeed,
-} from "@commonfabric/lib-shell/row";
+import { recoveryPhraseFromSeed } from "@commonfabric/lib-shell/row";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
@@ -28,6 +24,9 @@ import {
   decodeDelegation,
   decodeDetachedDelegation,
   didFromPublicKey,
+  encodeDelegation,
+  fullScope,
+  issueDelegation,
   SigningKey,
 } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
@@ -124,7 +123,9 @@ async function checkDevice(page: Page, did: string, seed: Uint8Array) {
   expect(state.local).toEqual({});
   const stored = await page.evaluate(readBrowserDevice);
   expect(stored.principal).toBe(did);
-  expect(stored.deviceSeed).not.toBe(seed.toHex());
+  expect(stored.version).toBe(1);
+  expect(stored.deviceSeed).toBeUndefined();
+  expect(didFromPublicKey(Uint8Array.fromHex(stored.publicKey!))).not.toBe(did);
   expect(stored.chain).toHaveLength(1);
   const grant = decodeDelegation(Uint8Array.fromBase64(stored.chain[0]));
   expect(grant.expires).toBe(grant.notBefore + 30n * 86_400_000n);
@@ -142,27 +143,27 @@ function home(page: Page) {
 describe("row-auth-browser", () => {
   it("keeps the current device on cancel and renews it with the same owner", async () => {
     await withOwner(async (page, route, seed, did) => {
-      const disk = { getItem: () => null, removeItem: () => {} };
       const start = BigInt(Date.now()) - 60_000n;
       await page.goto(route.href);
       await page.getByLabel("Identity key file").waitFor();
       const { identity } = await (await fetch(
         new URL("/.well-known/cf-server", route),
       )).json();
-      await DeviceIdentity.link(
-        disk,
-        () => Promise.resolve(new SigningKey(seed)),
-        identity,
-        start + 1_800_000n,
-        () => Promise.resolve(),
-        () => start,
-      );
-      const saved = await savedDevice(disk);
+      const deviceSeed = crypto.getRandomValues(new Uint8Array(32));
+      const device = new SigningKey(deviceSeed);
+      const link = issueDelegation(new SigningKey(seed), {
+        kind: "represents",
+        delegate: device.did,
+        server: identity,
+        scope: fullScope,
+        notBefore: start,
+        expires: start + 1_800_000n,
+      });
       const storage = {
         "cf.row.device.v1": JSON.stringify({
-          ...saved,
-          deviceSeed: saved.deviceSeed.toHex(),
-          chain: [saved.chain[0].toBase64()],
+          principal: did,
+          deviceSeed: deviceSeed.toHex(),
+          chain: [encodeDelegation(link).toBase64()],
         }),
       };
       await page.evaluate((data) => {
@@ -178,9 +179,10 @@ describe("row-auth-browser", () => {
         await page.evaluate(() => localStorage.getItem("cf.row.device.v1")),
       )
         .toBeNull();
-      expect((await page.evaluate(readBrowserDevice)).deviceSeed).toBe(
-        saved.deviceSeed.toHex(),
-      );
+      // The page has replaced the seed with a key the browser holds.
+      const migrated = await page.evaluate(readBrowserDevice);
+      expect(migrated.deviceSeed).toBeUndefined();
+      expect(migrated.publicKey).toBe(device.publicKey.toHex());
       await page.reload();
       await page.getByText("Renew access on this device").waitFor();
       await button(page, "Use Passphrase").click();
@@ -272,6 +274,73 @@ describe("row-auth-browser", () => {
     });
   });
 
+  it("asks about a link that arrives while sign-in opens its session, and overwrites its key", async () => {
+    await withOwner(async (page, route, owner, did) => {
+      // Keeps the bytes that the page decodes from a link.
+      await page.addInitScript(() => {
+        const kept: Uint8Array[] = [];
+        Object.assign(globalThis, { decodedLinks: kept });
+        const from = Uint8Array.from;
+        Uint8Array.from = function (...args: unknown[]) {
+          const bytes = Reflect.apply(from, Uint8Array, args);
+          if (typeof args[0] === "string") kept.push(bytes);
+          return bytes;
+        } as typeof Uint8Array.from;
+      });
+      const seed = crypto.getRandomValues(new Uint8Array(32));
+      const other = new SigningKey(seed.slice()).did;
+      const socket = new URL("/ws", route);
+      socket.protocol = "ws:";
+      let opening = Promise.withResolvers<void>();
+      let release = Promise.withResolvers<void>();
+      await page.routeWebSocket(socket.href, async (ws) => {
+        opening.resolve();
+        await release.promise;
+        ws.connectToServer();
+      });
+      for (const accepted of [false, true]) {
+        opening = Promise.withResolvers();
+        release = Promise.withResolvers();
+        await page.goto(route.href);
+        // The owner is signed in at the end, so the page can open its address.
+        const [first, linked] = accepted ? [seed, owner] : [owner, seed];
+        await page.getByLabel("Identity key file").setInputFiles({
+          name: "identity.key",
+          mimeType: "application/octet-stream",
+          buffer: Buffer.from(first),
+        });
+        await opening.promise;
+        await page.evaluate((key) => {
+          location.hash = "k=" + key;
+        }, encoded(linked));
+        await page.waitForURL(route.href);
+        const question = page.getByText("Sign in with linked key?");
+        expect(await question.count()).toBe(0);
+        release.resolve();
+        await question.waitFor();
+        expect(await page.locator("dialog code").allTextContents())
+          .toEqual(accepted ? [did, other] : [other, did]);
+        await button(page, accepted ? "Sign in" : "Cancel").click();
+        await home(page);
+        await checkDevice(page, did, owner);
+        expect(
+          await page.evaluate(() =>
+            (globalThis as typeof globalThis & { decodedLinks: Uint8Array[] })
+              .decodedLinks.map((bytes) => bytes.every((byte) => byte === 0))
+          ),
+        ).toEqual([true]);
+        if (!accepted) {
+          await page.evaluate(async () => {
+            for (const { name } of await indexedDB.databases()) {
+              indexedDB.deleteDatabase(name!);
+            }
+            localStorage.clear();
+          });
+        }
+      }
+    });
+  });
+
   it("reports malformed links and bad checksums, then opens Home with the owner's phrase", async () => {
     await withOwner(async (page, route, seed, did) => {
       await page.goto(route.origin + "/#k=malformed");
@@ -332,6 +401,22 @@ describe("row-auth-browser", () => {
       await button(page, "Show source history").waitFor();
       expect(page.url()).toBe(route.href);
       await checkDevice(page, did, seed);
+    });
+  });
+
+  it("opens Home for a linked device with one connection and one worker", async () => {
+    await withOwner(async (page, route, seed) => {
+      await page.goto(route.href + "#k=" + encoded(seed));
+      await button(page, "Sign in").click();
+      await home(page);
+      let sockets = 0;
+      let workers = 0;
+      page.on("websocket", () => sockets++);
+      page.on("worker", () => workers++);
+      await page.reload();
+      await home(page);
+      expect(sockets).toBe(1);
+      expect(workers).toBe(1);
     });
   });
 

@@ -1,7 +1,7 @@
 # Lunch Poll
 
-The [original poll](../../../../patterns/apps/lunch-poll/main.tsx) and
-[participant card](../../../../patterns/apps/lunch-poll/participant-identity-card.tsx)
+The [original poll](../../../../patterns-legacy/apps/lunch-poll/main.tsx) and
+[participant card](../../../../patterns-legacy/apps/lunch-poll/participant-identity-card.tsx)
 share the roster, options, votes, host and visit history with readers. A reader
 can see the results before joining.
 
@@ -35,9 +35,9 @@ can see the results before joining.
 
 - Use ordinary rows for votes and reserve statements for roster entries. Keep
   the vote's author profile and option fixed after creation. Only the voter
-  changes a mark. Host removal acts on membership and leaves the mark's
-  authorship unchanged. Attribution at commit needs the writer-policy support
-  below.
+  changes a mark. Removing the vote writes its membership and all its fields.
+  Each field names the handlers that can cast or clear a vote, remove its
+  option, or reset the poll. Removing a vote does not stamp a new mark.
 - Use the context's UTC day for vote selection. The actor, vote timestamp and
   visit's `loggedAt` come from the handler context.
 - Require a live option on cast and accept only HTTP and HTTPS URLs for a
@@ -55,9 +55,9 @@ can see the results before joining.
   unavailable.
 - LANG-15 and LANG-44 leave statements with their issuers, including after a
   target disappears. Statement-shaped votes would prevent host reset and
-  cleanup. The ordinary mark and its collection occurrence need separate writer
-  declarations. The authoring module exports a single writer binding. It lacks a
-  multi-writer form and write-once field declarations.
+  cleanup. LANG-120 lets the vote fields name all four handlers with
+  `WritePolicyAnyOf`. The declaration does not distinguish removing a vote from
+  changing its mark. The handlers enforce that distinction.
 - LANG-47 and the context types provide a date and event time. The shared
   pending-to-aligned local five-minute clock, old raw-vote fallback, uncast
   timestamps and unaddressable legacy votes need a time and migration binding.

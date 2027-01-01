@@ -5,7 +5,7 @@ use super::*;
 use commonfabric_core_exec::runtime::{Change as Edit, Run, Staged};
 use commonfabric_core_store::schema::{
     BlobRef,
-    outcome::{Disposition, Reason, ReasonClass},
+    outcome::{Disposition, Reason, ReasonClass, Unsupported},
 };
 
 const HERE: [u8; 32] = [1; 32];
@@ -97,7 +97,7 @@ fn only_a_reader_of_the_file_learns_why_its_event_is_refused() {
     file.label = private;
     let secret = changed(&stored, vec![Edit::Set(key.clone(), *field, file)]);
     let policy = Disposition::Refused {
-        reason: Reason::new(ReasonClass::Policy),
+        reason: Reason::new(ReasonClass::Unsupported(Unsupported::File)),
     };
     for (run, viewer, expected) in [
         (&own, "alice", None),

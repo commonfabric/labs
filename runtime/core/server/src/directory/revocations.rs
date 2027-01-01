@@ -47,12 +47,14 @@ impl Known {
 
     /// Adds a home whose files were read after `state`. If a home was removed
     /// since, the files can hold more than was read, and the next check reads
-    /// them again.
-    pub fn insert_since(&self, id: SpaceId, state: State) {
+    /// them again before answering.
+    pub fn insert_since(&self, id: SpaceId, state: State) -> bool {
         let mut homes = self.0.lock().unwrap();
-        if homes.removals == state.removals {
-            homes.known.insert(id);
+        if homes.removals != state.removals {
+            return false;
         }
+        homes.known.insert(id);
+        true
     }
 
     pub fn forget(&self, id: SpaceId) {
@@ -89,6 +91,14 @@ impl Drop for Recording<'_> {
 }
 
 impl Shared {
+    /// Orders a withdrawal with every use of the authority it can end.
+    pub(super) fn begin_withdrawal(&self) -> std::sync::RwLockWriteGuard<'_, u64> {
+        let _turn = self.withdrawal.lock().expect("withdrawal order");
+        let mut epoch = self.authority.write().expect("revocation turn");
+        *epoch += 1;
+        epoch
+    }
+
     /// Puts the revocation of `event` on record while its home `id` is fenced
     /// and cannot store it. The sessions that use the revoked delegation end
     /// at once. The client gets `busy`, and repeats the event until the home
@@ -102,6 +112,7 @@ impl Shared {
         if event.handler != SpaceVerbId::RevokeDelegation as u32
             || peer.session.principal.0 != id
             || peer.session.acts_for
+            || peer.verified.write_bound().is_some()
             || !peer.verified.covers(&id)
             || peer.verified.cap() < views::required_role(SpaceVerbId::RevokeDelegation)
             || !peer.permits(SpaceVerbId::RevokeDelegation)
@@ -120,11 +131,24 @@ impl Shared {
         };
         let chain = peer.verified.chain();
         let now = crate::lifecycle::now();
-        if statement.issuer.digest() != id || statement.verify(chain, now, |_| false).is_err() {
+        if statement.issuer.digest() != id
+            || statement
+                .verify(chain, now, |link| peer.verified.revoked(link))
+                .is_err()
+        {
             return Ok(());
         }
         // As for a commit, no use of the delegation can overlap this.
-        let _exclusive = self.authority.write().expect("revocation turn");
+        let _exclusive = self.begin_withdrawal();
+        if !peer.active()
+            || !matches!(
+                super::create::read_registration(&self.space_root(id), id)?,
+                super::create::Registration::Active { owner, instance, .. }
+                    if owner == id && instance.as_slice() == event.instance
+            )
+        {
+            return Ok(());
+        }
         self.catalog
             .recover_revocations(id, std::slice::from_ref(bytes))
     }

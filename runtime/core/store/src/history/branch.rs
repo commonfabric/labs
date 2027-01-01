@@ -17,7 +17,10 @@ use crate::{
     labels::{self, ConsumedClaim, LabelStore, PolicyKey, PolicySet},
     log::{self, EventOutcome, LoggedEvent, PriorRowChange, RebuiltState, RefusalReason},
     members::Role,
-    schema::{RelationKey, outcome::ReasonClass},
+    schema::{
+        RelationKey,
+        outcome::{ReasonClass, Unsupported},
+    },
     sequencer::{EventOverlay, QueuedEvent, RowId},
     space::Provenance,
 };
@@ -140,9 +143,9 @@ pub(crate) fn replay_branch_inputs(
         } else if restored.insert(hash) {
             let data = binding::fetch_blob(source.db(), &hash)?.ok_or(missing)?;
             binding::retain_blob(writer.db(), &hash, &data)?;
-            retain_existing(writer.db(), &hash)?;
+            binding::retain_existing(writer.db(), &hash)?;
         } else {
-            retain_existing(writer.db(), &hash)?;
+            binding::retain_existing(writer.db(), &hash)?;
         }
     }
     let Entry::Event { event, .. } = entry else {
@@ -156,20 +159,6 @@ pub(crate) fn replay_branch_inputs(
         }
     }
     Ok(event.ingress)
-}
-
-/// Acquires another reference without copying a known blob into the journal.
-fn retain_existing(db: &binding::Database, hash: &[u8; 32]) -> binding::Result<()> {
-    if db.execute(
-        "UPDATE blobs SET refs = refs + 1 WHERE hash = ? AND refs < 9223372036854775807",
-        [hash],
-    )? != 1
-    {
-        return Err(binding::Error::Format(
-            "Missing branch blob or reference count overflow",
-        ));
-    }
-    Ok(())
 }
 
 // LIFE-21. A tombstone shadows the base even when the main row reappears.
@@ -362,7 +351,7 @@ impl Branch {
                 binding::steps::advance_ingress(writer.db(), event.ingress)?;
             }
             for hash in entry.blob_hashes()?.into_iter().collect::<BTreeSet<_>>() {
-                retain_existing(writer.db(), &hash)?;
+                binding::retain_existing(writer.db(), &hash)?;
             }
             writer.append_branch(self.id, self.next, &bytes)?;
             binding::steps::Step::ReferencedBranch(
@@ -579,14 +568,15 @@ impl Branch {
         self.append(store, |_| Ok(Entry::Policy(bytes)))
     }
 
-    /// Records one trusted executor decision. Authority changes require a
-    /// separate live turn. Only accepted rows and unsent effects survive.
+    /// Records one trusted executor decision and returns the outcome for the
+    /// sender. Authority changes require a separate live turn. Only accepted
+    /// rows and unsent effects survive.
     pub fn record(
         &mut self,
         store: &mut Store,
         event: QueuedEvent,
         overlay: EventOverlay,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         self.record_with_signer(store, event, overlay, None, None)
     }
 
@@ -598,7 +588,7 @@ impl Branch {
         mut overlay: EventOverlay,
         signed: Option<crate::signers::SignedBy>,
         provenance: Option<Provenance>,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         let actor = PrincipalId(event.principal);
         authorize(store, actor, Role::Writer)?;
         let mut policy = self.policy(store, actor)?;
@@ -609,7 +599,7 @@ impl Branch {
                 || !overlay.rule_firings.is_empty()
                 || !overlay.version_guards.is_empty()
             {
-                return Err(Error::InvalidBranch);
+                return Err(Error::UnsupportedOverlay);
             }
             for (relation, row) in overlay.upserts {
                 policy.prepare(
@@ -627,17 +617,22 @@ impl Branch {
                     if row.issuer.is_some_and(|issuer| issuer != actor.0) {
                         authorize(store, actor, Role::Owner)?;
                     }
-                    policy.delete(store, relation, row, &[])?;
+                    policy.delete(store, relation, row, None)?;
                 }
                 writes.insert((relation, id), None);
             }
             let rows = writes
                 .iter()
                 .filter_map(|(&(relation, _), row)| Some((relation, row.as_ref()?)));
-            if !policy.failures.is_empty() || store.read(|s| s.holds_foreign_file(rows, []))? {
-                overlay
-                    .commit_decision
-                    .refuse(RefusalReason::class(ReasonClass::Policy));
+            let refusal = if !policy.failures.is_empty() {
+                Some(ReasonClass::Policy)
+            } else if store.read(|s| s.holds_foreign_file(rows, []))? {
+                Some(ReasonClass::Unsupported(Unsupported::File))
+            } else {
+                None
+            };
+            if let Some(class) = refusal {
+                overlay.commit_decision.refuse(RefusalReason::class(class));
                 writes.clear();
                 overlay.outbox.clear();
             }
@@ -656,6 +651,7 @@ impl Branch {
                     }),
             );
         }
+        let decision = overlay.commit_decision;
         self.append(store, |writer| {
             // A complete prior image against absence is a self-contained overlay
             // entry. Capture retains its blobs under the branch log's ownership.
@@ -663,7 +659,7 @@ impl Branch {
                 .into_iter()
                 .map(|((relation, id), row)| log::capture(writer, relation, id, row, None))
                 .collect::<binding::Result<_>>()?;
-            let mut event = event.into_logged(overlay.commit_decision);
+            let mut event = event.into_logged(decision.clone());
             if let Some(proof) = signed {
                 event.signer_id = Some(crate::signers::intern(writer, &proof.key)?);
                 event.signature = Some(proof.signature);
@@ -678,7 +674,8 @@ impl Branch {
                 changes,
                 effects,
             })
-        })
+        })?;
+        Ok(decision)
     }
 }
 
@@ -767,7 +764,7 @@ pub fn merge_branch(
         let outcome = if role(store, PrincipalId(event.principal))?.is_some_and(Role::can_write) {
             execute(store, event)?
         } else {
-            EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+            EventOutcome::Refused(RefusalReason::class(ReasonClass::Role(Role::Writer)))
         };
         report.outcomes.push((event.ingress, outcome));
     }

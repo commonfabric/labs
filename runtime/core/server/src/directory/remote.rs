@@ -28,10 +28,10 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::{InstalledPlan, MemberResult};
 use tokio_util::sync::DropGuard;
 
-use super::{Shared, SpaceId, routing::Peer};
+use super::{Shared, SpaceId, routing::Peer, wave::MAX_DERIVATION_HOPS};
 use crate::{
     auth::did,
-    exec_core::composition::{Exported, Frame, ReferenceSite, Unreadable},
+    exec_core::composition::{Exported, Frame, ReferenceSite, SpaceAccess, Unreadable},
     interconnect::{GateRefusal, SpaceLocation},
 };
 
@@ -63,17 +63,22 @@ pub struct ImageKey {
     /// The spaces the derivation crossed on its way to `space`, from its first
     /// consumer to the space that reads (XSPACE-59).
     pub path: Arc<[SpaceId]>,
+    /// How many levels the derivation has open above the instance. Its source
+    /// can open what is left of them. This field stays the last one, so that the
+    /// keys that differ only in it are next to each other.
+    pub open_levels: u8,
 }
 
 impl ImageKey {
     /// Names `peer`'s image of `target` through one interface of `reader`,
-    /// at the end of `path`.
+    /// at the end of `path` and below `open_levels` others.
     pub(super) fn new(
         peer: &Peer,
         target: ExternalInstance,
         reader: &VerifiedPlan,
         interface: InterfaceId,
         path: Vec<SpaceId>,
+        open_levels: usize,
     ) -> Option<Self> {
         let required = &reader.interface.requires.get(&interface)?.outputs;
         let exports = required
@@ -88,11 +93,20 @@ impl ImageKey {
             authority: peer.verified.read_authority().ok()?,
             exports: Arc::new(exports),
             path: path.into(),
+            open_levels: open_levels.try_into().ok()?,
         })
     }
 
     fn read_by(&self) -> Viewer {
         (self.viewer, self.authority)
+    }
+
+    /// The same image for a reader below `open_levels` others.
+    pub fn below(&self, open_levels: u8) -> Self {
+        Self {
+            open_levels,
+            ..self.clone()
+        }
     }
 }
 
@@ -118,11 +132,20 @@ pub struct ExportImage {
     pub members: Option<Vec<SpaceMember>>,
     /// The cuts of other spaces that the exports were computed from.
     pub sources: Vec<RemoteBasisEntry>,
-    /// The number of edges on the longest path the provider followed.
-    pub hops: usize,
+    /// The most levels that the provider had open below the instance.
+    pub levels: usize,
 }
 
 impl ExportImage {
+    /// Whether an image that was asked for below `asked` levels also answers a reader
+    /// below `open` levels (XSPACE-59). The reader needs room for all levels of the
+    /// image. An image that used every level it had can lack an instance, which a
+    /// reader with more room would see.
+    pub fn answers(&self, asked: u8, open: u8) -> bool {
+        let left = |above: u8| MAX_DERIVATION_HOPS.saturating_sub(above.into());
+        asked == open || self.levels < left(asked) && self.levels <= left(open)
+    }
+
     pub(super) fn basis(&self, space: SpaceId) -> RemoteBasisEntry {
         RemoteBasisEntry {
             space_id: space,
@@ -160,17 +183,17 @@ impl ExportImage {
             && !self.audience.confidentiality.iter().any(Vec::is_empty)
     }
 
-    /// Projects the exports into the reader's world, under the checks that
-    /// a local provider's exports pass.
+    /// Projects the exports of an instance of `space` into the reader's world, under
+    /// the checks that a local provider's exports pass.
     pub(super) fn project(
         &self,
         peer: &Peer,
         reader: &VerifiedPlan,
         world: &mut World,
         session: &Session,
-        (handle, interface, known): (Id, InterfaceId, &mut TimedLabel),
+        (space, handle, interface, known): (SpaceId, Id, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
-    ) -> Option<crate::HostResult<()>> {
+    ) -> Option<()> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
             return None;
         }
@@ -179,13 +202,13 @@ impl ExportImage {
             world.project_sender(handle, &viewer, labels).ok()?;
             return None;
         }
-        if !self.visible() {
+        if !self.visible() || !peer.shares(&self.audience, session.clearance()) {
             return None;
         }
         let audience = labels.intern(self.audience.clone()).ok()?;
         *known = audience.clone();
         let plan = self.plan.verified();
-        let projected = Frame::project_exports(
+        Frame::project_exports(
             reader,
             ReferenceSite {
                 selected: None,
@@ -193,7 +216,7 @@ impl ExportImage {
                 interface,
                 audience: audience.clone(),
                 path: Label::default(),
-                role: Role::Reader,
+                access: SpaceAccess::new(Some(Role::Reader), false)?,
             },
             &plan,
             &viewer,
@@ -201,31 +224,30 @@ impl ExportImage {
             labels,
             world,
             session,
-            |name, ty, shape, labels| {
+            |name, ty, shape, _, labels| {
                 if self.pending.contains(name) {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
-                let export = value.map(|value| Exported {
-                    value,
-                    plain: false,
+                let export = value.map(|mut value| {
+                    member::rename(&mut value, &space);
+                    Exported {
+                        value,
+                        rows: Default::default(),
+                        plain: false,
+                    }
                 });
                 Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
-        );
-        if let Err(error) = projected {
-            // Only a provider that does not fit has a reason of its own. A plan
-            // that delegates stands for an owner that the viewer may not see.
-            let unfit = error.is::<crate::exec_core::composition::Unfit>();
-            return (unfit && plan.interface.delegate.is_none()).then_some(Err(error));
-        }
+        )
+        .ok()?;
         if reader.reads_space_members() {
             let members = MemberSnapshot::new(self.members.as_deref()?, audience);
             world
                 .instance_members
                 .insert(handle, (viewer.as_str().into(), members));
         }
-        Some(Ok(()))
+        Some(())
     }
 }
 
@@ -348,35 +370,49 @@ impl Arrivals {
 /// The immutable source of one space's rows in an evaluation.
 #[derive(Clone)]
 pub(super) enum SourceCut {
-    Local(Weak<crate::exec_core::PublishedSpaceHead>),
+    /// A head of a space on this server, and its position in the shared rows,
+    /// which is still known after the writer has retired the head.
+    Local(Weak<crate::exec_core::PublishedSpaceHead>, u64),
     Remote(Weak<ExportImage>),
 }
 
 impl SourceCut {
+    pub fn local(head: &Arc<crate::exec_core::PublishedSpaceHead>) -> Self {
+        Self::Local(Arc::downgrade(head), head.root.positions().space_position)
+    }
+
+    /// The position in the shared rows of a space on this server.
+    pub fn space_position(&self) -> Option<u64> {
+        match self {
+            Self::Local(_, position) => Some(*position),
+            Self::Remote(_) => None,
+        }
+    }
+
     /// Whether both name one cut, given that their positions agree. A local
     /// writer can publish two heads at one position. An image names its cut
     /// by the position alone.
     pub fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Local(a), Self::Local(b)) => a.ptr_eq(b),
+            (Self::Local(a, _), Self::Local(b, _)) => a.ptr_eq(b),
             _ => true,
         }
     }
 
     pub fn is_head(&self, head: &Arc<crate::exec_core::PublishedSpaceHead>) -> bool {
-        matches!(self, Self::Local(old) if old.ptr_eq(&Arc::downgrade(head)))
+        matches!(self, Self::Local(old, _) if old.ptr_eq(&Arc::downgrade(head)))
     }
 
     pub fn image(&self) -> Option<&Weak<ExportImage>> {
         match self {
-            Self::Local(_) => None,
+            Self::Local(..) => None,
             Self::Remote(image) => Some(image),
         }
     }
 
     pub fn head(&self) -> Option<Arc<crate::exec_core::PublishedSpaceHead>> {
         match self {
-            Self::Local(head) => head.upgrade(),
+            Self::Local(head, _) => head.upgrade(),
             Self::Remote(_) => None,
         }
     }
@@ -403,6 +439,10 @@ pub(super) struct Pass {
     /// decide a commit. A commit does not check that the remote cut is still
     /// current, so the remote values are withheld from that evaluation.
     pub display: bool,
+    /// Whether the result is a request to a service. The values of a space that
+    /// is in use are withheld from it, so that it does not depend on their
+    /// absence.
+    pub request: bool,
     /// Whose evaluation this is. One turn can evaluate for several viewers,
     /// whose images arrive separately and can show different cuts.
     viewer: Option<Viewer>,
@@ -621,7 +661,7 @@ impl Shared {
     }
 
     /// Whether `id` can only be read through the remote view.
-    pub(super) fn elsewhere(&self, id: SpaceId) -> bool {
+    pub(crate) fn elsewhere(&self, id: SpaceId) -> bool {
         self.remote.connected() && self.unserved(id)
     }
 

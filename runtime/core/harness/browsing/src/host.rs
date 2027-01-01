@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 
 use harness_loop::{Call, Fault};
 use harness_records::{
-    Attachment, Class, Content, Digest, Disposition, IngestSource, ModelView, Span, StatedOrigin,
-    ToolOutcome,
+    Attachment, Class, Content, Digest, Disposition, IngestSource, ModelView, SourceRead, Span,
+    StatedOrigin, ToolOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -186,6 +186,7 @@ impl Page {
         record["written"] = json!(self.written);
         record["credentialed"] = json!(policy.locked_down);
         let mut raw = Content::Inline(record);
+        let mut read = None;
         let digest = match (operation, &reply.result) {
             (
                 Operation::Observe {
@@ -203,6 +204,7 @@ impl Page {
                 && !text.contains('\0')
                 && !title.contains('\0') =>
             {
+                read = Some((Digest::of(text.as_bytes()), true));
                 view.text.push(Span::Text(text.clone()));
                 view.fields = Some(json!({"title":title}));
                 Digest::of(&serde_json::to_vec(&reply.result).unwrap())
@@ -224,6 +226,8 @@ impl Page {
                     bytes: *bytes,
                 });
                 raw = Content::File(file);
+                // A picture shows the part of the page that is on the screen.
+                read = Some((digest.clone(), false));
                 digest
             }
             (Operation::Observe { .. }, _) => return Ok(None),
@@ -257,6 +261,13 @@ impl Page {
             received_at,
             value_digest: digest,
         });
+        outcome.sources = read
+            .into_iter()
+            .map(|(digest, whole)| SourceRead {
+                whole,
+                ..SourceRead::page(self.url.clone(), digest)
+            })
+            .collect();
         outcome.view = Some(view);
         outcome.raw = Some(raw);
         Ok(Some(outcome))

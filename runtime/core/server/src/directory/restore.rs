@@ -1,19 +1,22 @@
 //! SERVER-48 recovery information survives replacing the database with an
 //! older backup. SQLite remains the authority during ordinary execution.
 use super::create::replace;
-use crate::HostResult;
+use crate::{HostResult, lifecycle::chain::SessionLimits};
 use commonfabric_core_exec::outbox::RequestId;
+use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::{
     binding::{self, Error},
     events::{EventTarget, PrincipalId},
     members::AuthorityRecord,
     outbox::{self, Attempt, Outbox},
+    two_commit::{decode_label, encode_label},
 };
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Default, Serialize, Deserialize)]
@@ -48,6 +51,11 @@ struct ListedAttempt {
 }
 
 impl Restore {
+    /// Whether the entries must hold an attempt to send a request.
+    pub fn attempted(&self) -> bool {
+        self.rows.get(ATTEMPT).is_some_and(|&count| count > 0)
+    }
+
     /// Requires the entries to hold as many rows as the lists named.
     fn count_lists(&mut self) {
         let attempts = std::mem::take(&mut self.attempts);
@@ -417,7 +425,7 @@ fn attempts(log: &Connection, id: RequestId) -> HostResult<Vec<Attempt>> {
 // attempt replaces a row, and a sweep removes the rows of old requests. Each
 // row names its original space ingress, even after a restore.
 use commonfabric_core_store::log::EventOutcome;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 
 #[cfg(test)]
 thread_local! {
@@ -442,7 +450,25 @@ fn append_bound(path: &Path, bound: u64) -> HostResult<()> {
     Ok(())
 }
 
-fn reader(path: &Path) -> HostResult<Connection> {
+/// The position of the last change of membership or invitations that the
+/// journal at `path` holds, or 0.
+pub(super) fn authority_position(path: &Path) -> HostResult<u64> {
+    let state = checkpoint_state(path)?;
+    let checkpoint = state.authority.last().map_or(0, |last| last.position);
+    // The entries can be one commit ahead of the checkpoint.
+    let entries = path.with_extension("entries");
+    if !entries.try_exists()? {
+        return Ok(checkpoint);
+    }
+    let entries: u64 = reader(&entries)?.query_row(
+        "SELECT coalesce(max(position),0) FROM history",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(checkpoint.max(entries))
+}
+
+pub(super) fn reader(path: &Path) -> HostResult<Connection> {
     #[cfg(test)]
     AUXILIARY_IO.set(AUXILIARY_IO.get() + 1);
     Ok(Connection::open_with_flags(
@@ -1125,6 +1151,30 @@ pub(super) fn transfer_engine_intent(
     Ok(cut)
 }
 
+/// The limits of a scan caused by a change in another instance.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Follow {
+    /// A run whose recorded answer continues the chain (VIEW-70).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<[u8; 32]>,
+    /// A read or a change in another space can start a chain without a
+    /// press in the local batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presses: Vec<String>,
+    /// An immediate scan has no timer to restore.
+    pub immediate: bool,
+    /// A forwarded event changed the instance itself.
+    pub changed: bool,
+    /// A superseded cause can send only the creator's events.
+    pub personal: bool,
+    /// The depth of the next event, also when a retry keeps only some rules.
+    pub depth: u32,
+    /// Other changes that happened while this scan waited. Only a call
+    /// that reads such a change follows it in the chain (VIEW-70).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<[u8; 32], u32>,
+}
+
 // The internal event retains the original batch and plan. Its ingress
 // identifies the exact candidates still eligible on a later projection.
 #[derive(Serialize, Deserialize)]
@@ -1136,8 +1186,9 @@ pub(super) struct DeferredScan {
     #[serde(default)]
     pub failed: BTreeSet<u32>,
     /// Whether a rule could not tell which of its events are due, because its
-    /// trigger query reads a Home that could not be read. The scan then runs
-    /// again as a whole, and `targets` and `failed` decide nothing.
+    /// trigger query reads a Home that could not be read, or because the calls
+    /// of a creator have not seen the refusals yet. The scan then runs again as a
+    /// whole. `failed` decides nothing, and `targets` only says what is held.
     #[serde(default)]
     pub again: bool,
     /// The Homes that rules of this scan need and that could not be read.
@@ -1146,7 +1197,21 @@ pub(super) struct DeferredScan {
     /// When the scan runs again even if none of `homes` can be read.
     #[serde(default)]
     pub due: Option<u64>,
+    /// The rule firings that a scan follows which runs as a whole (VIEW-70).
+    #[serde(default)]
+    pub depth: u32,
+    /// The rules that have rows of their list left for a later turn, and where each
+    /// of them goes on.
+    #[serde(default)]
+    pub unfinished: Unfinished,
+    /// The change that queued this scan. Positional records must keep
+    /// the writer, deadline and targets first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
 }
+
+/// For each rule, the last common row and the last other row that had a turn.
+pub(super) type Unfinished = BTreeMap<u32, [Option<[u8; 32]>; 2]>;
 
 // Only a still-pending local source identifies a withdrawn candidate.
 // Refused events consume the source and retain their writer pin.
@@ -1202,16 +1267,85 @@ pub(super) struct IssueWriter {
     /// Whether the event runs as the creator of its instance, whoever caused it.
     #[serde(default)]
     creator: bool,
+    /// The call, if no later act can send its event.
+    #[serde(default)]
+    pub call: Option<HeldCall>,
+    /// Whether a later change of the same space has replaced the one that caused
+    /// the event, which then can only be refused (VIEW-95).
+    #[serde(default)]
+    pub replaced: bool,
+}
+
+/// A call whose event can be refused after everybody who could evaluate the call
+/// has left. The refusal records these facts, so that the call reads as an
+/// error.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct HeldCall {
+    pub rule: u32,
+    /// The row that the call belongs to, or the instance or person if none.
+    pub owner: [u8; 32],
+    pub partition: u32,
+    label: Vec<u8>,
+}
+
+impl HeldCall {
+    pub fn new(
+        rule: u32,
+        owner: [u8; 32],
+        partition: u32,
+        label: &FactoredLabel,
+    ) -> HostResult<Self> {
+        Ok(Self {
+            rule,
+            owner,
+            partition,
+            label: encode_label(label)?,
+        })
+    }
+
+    /// The label of the call's event.
+    pub fn label(&self) -> HostResult<FactoredLabel> {
+        Ok(decode_label(&self.label)?)
+    }
+
+    /// What decides which allowance the event uses (VIEW-69).
+    pub fn charge(&self) -> (u32, &[u8]) {
+        (self.rule, &self.label)
+    }
 }
 
 impl IssueWriter {
-    fn new(writer: &super::routing::RuleWriter, depth: u32, creator: bool) -> Self {
+    fn new(
+        writer: &super::routing::RuleWriter,
+        depth: u32,
+        creator: bool,
+        call: Option<HeldCall>,
+    ) -> Self {
         Self {
             actor: writer.actor,
             session: writer.session,
             proof: writer.proof.clone(),
             depth,
             creator,
+            call,
+            replaced: false,
+        }
+    }
+
+    /// The bytes that are stored. They name the fields, because a release that
+    /// does not know one of them skips it then, and refuses a longer list.
+    fn encode(&self) -> HostResult<Vec<u8>> {
+        Ok(rmp_serde::to_vec_named(self)?)
+    }
+
+    pub fn writer(&self) -> super::routing::RuleWriter {
+        super::routing::RuleWriter {
+            actor: self.actor,
+            session: self.session,
+            proof: self.proof.clone(),
+            presses: vec![],
+            // Who refuses the event needs only their name.
+            limits: None,
         }
     }
 
@@ -1241,105 +1375,230 @@ pub(super) enum Holder {
     Cause(i64),
 }
 
-/// Gives up the events that `holder` has not sent and that run as the creator.
-/// The next evaluation sends them, whoever causes it. An event that runs as a
-/// person stays with the act that caused it.
-pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostResult<()> {
+impl Holder {
+    /// The events that this holds, each with the act that it waits for.
+    fn issues(&self, tx: &rusqlite::Transaction<'_>) -> HostResult<Vec<(Vec<u8>, IssueWriter)>> {
+        let (table, column, id) = match *self {
+            Holder::Batch(batch, _) => ("issue_sources", "source", batch.try_into()?),
+            Holder::Cause(cause) => ("queued_issues", "cause", cause),
+        };
+        let mut issues = Vec::new();
+        let mut query = tx.prepare(&format!(
+            "SELECT target,writer FROM {table} JOIN issue_writers USING(target)
+             WHERE {column}=? ORDER BY target"
+        ))?;
+        let mut rows = query.query([id])?;
+        while let Some(row) = rows.next()? {
+            let (target, writer): (Vec<u8>, Vec<u8>) = (row.get(0)?, row.get(1)?);
+            let held = match self {
+                Holder::Batch(_, instance) => target.starts_with(instance),
+                Holder::Cause(_) => true,
+            };
+            if held {
+                issues.push((target, rmp_serde::from_slice(&writer)?));
+            }
+        }
+        Ok(issues)
+    }
+}
+
+/// Gives up the events that `holder` has not sent and that run as the creator of
+/// the instance, so that the next evaluation can send them.
+pub(super) fn release_issues(database: &Path, holder: Holder) -> HostResult<()> {
     let mut db = space_writer(database)?;
     let tx = db.transaction()?;
-    let (table, column, id) = match holder {
-        Holder::Batch(batch, _) => ("issue_sources", "source", batch.try_into()?),
-        Holder::Cause(cause) => ("queued_issues", "cause", cause),
-    };
-    let held = tx
-        .prepare(&format!(
-            "SELECT target,writer FROM {table} JOIN issue_writers USING(target) WHERE {column}=?"
-        ))?
-        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<(Vec<u8>, Vec<u8>)>, _>>()?;
-    for (target, writer) in held {
-        if matches!(holder, Holder::Batch(_, instance) if !target.starts_with(&instance))
-            || !rmp_serde::from_slice::<IssueWriter>(&writer)?.creator
-        {
-            continue;
-        }
-        for table in [table, "issue_writers"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [&target])?;
+    for (target, pin) in holder.issues(&tx)? {
+        if pin.creator {
+            for table in ["issue_sources", "queued_issues", "issue_writers"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [&target])?;
+            }
         }
     }
     tx.commit()?;
     Ok(())
 }
 
-/// Gives up the pin of an event that runs as the creator where a server stored
-/// it that ran such an event as the person who caused it. Only the scan of that
-/// person's act could send the event, and that scan can have ended. Returns the
-/// depth of the event.
-fn release_older_pin(tx: &rusqlite::Transaction<'_>, key: &[u8]) -> HostResult<Option<u32>> {
-    use rusqlite::OptionalExtension;
-    let pin = "SELECT writer FROM issue_writers WHERE target=?";
-    let pin: Option<Vec<u8>> = tx.query_row(pin, [key], |r| r.get(0)).optional()?;
-    let pin = pin.map(|bytes| rmp_serde::from_slice::<IssueWriter>(&bytes));
-    let Some(pin) = pin.transpose()?.filter(|pin| !pin.creator) else {
+/// Leaves the events that `batch` caused in `instance` and that run as a person,
+/// if they have no call to refuse. A read or the next act of that person can send
+/// one of the user scope. A run of an agent that an older server stored without
+/// its call stays pending.
+pub(super) fn leave_issues(database: &Path, batch: u64, instance: [u8; 32]) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    for (target, pin) in Holder::Batch(batch, instance).issues(&tx)? {
+        if !pin.creator && pin.call.is_none() {
+            tx.execute("DELETE FROM issue_sources WHERE target=?", [&target])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Leaves what `earlier` still holds to `later`, a change of the same space that
+/// has replaced it.
+pub(super) fn replace_issues(database: &Path, earlier: i64, later: i64) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    for (target, mut pin) in Holder::Cause(earlier).issues(&tx)? {
+        if std::mem::replace(&mut pin.replaced, true) {
+            continue;
+        }
+        tx.execute(
+            "UPDATE issue_writers SET writer=? WHERE target=?",
+            params![pin.encode()?, target],
+        )?;
+    }
+    tx.execute(
+        "UPDATE queued_issues SET cause=? WHERE cause=?",
+        [later, earlier],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The events that `cause` holds for the changes that it has replaced. None of
+/// them runs as the creator of its instance: those are given up before a change
+/// is replaced.
+pub(super) fn replaced_issues(database: &Path, cause: i64) -> HostResult<Vec<EventTarget>> {
+    let mut db = reader(database)?;
+    let mut issues = Holder::Cause(cause).issues(&db.transaction()?)?;
+    issues.retain(|(_, pin)| pin.replaced);
+    let targets = issues.iter().map(|(target, _)| target);
+    let targets = targets.map(|target| EventTarget::decode(ValueRef::Blob(target)));
+    Ok(targets.collect::<Result<_, _>>()?)
+}
+
+/// Whose act each of the events `targets` waits for.
+pub(super) fn issue_pins(
+    database: &Path,
+    targets: &[EventTarget],
+) -> HostResult<Vec<Option<IssueWriter>>> {
+    let db = reader(database)?;
+    targets.iter().map(|t| pin(&db, &t.encode())).collect()
+}
+
+fn pin(db: &Connection, key: &[u8]) -> HostResult<Option<IssueWriter>> {
+    let mut query = db.prepare_cached("SELECT writer FROM issue_writers WHERE target=?")?;
+    let pin: Option<Vec<u8>> = query.query_row([key], |r| r.get(0)).optional()?;
+    Ok(pin.map(|pin| rmp_serde::from_slice(&pin)).transpose()?)
+}
+
+/// Those of the events `held` that no later act can send.
+pub(super) fn held_calls(
+    database: &Path,
+    held: &BTreeSet<Vec<u8>>,
+) -> HostResult<Vec<EventTarget>> {
+    let db = reader(database)?;
+    let mut calls = Vec::new();
+    for key in held {
+        if pin(&db, key)?.is_some_and(|pin| pin.call.is_some()) {
+            calls.push(EventTarget::decode(ValueRef::Blob(key))?);
+        }
+    }
+    Ok(calls)
+}
+
+/// Gives up the pin of an event that its writer does not send any more. A server
+/// that ran the events of a creator as the person who caused them stored such
+/// pins: only the scan of that person's act could send the event, and that scan
+/// can have ended. A scan also leaves an event that a read of the person can send,
+/// and so does a read whose session ends before the event is sent. The next act
+/// or read of the same person then sends the event with the authority of its own
+/// session. `reads` tells whether an open session waits to send what its read
+/// left. Returns the depth of the event, whose pin the caller then replaces.
+fn release_pin(
+    tx: &rusqlite::Transaction<'_>,
+    key: &[u8],
+    (writer, creator): (&super::routing::RuleWriter, bool),
+    reads: &impl Fn(&super::routing::RuleWriter) -> bool,
+) -> HostResult<Option<u32>> {
+    let Some(pin) = pin(tx, key)?.filter(|pin| !pin.creator) else {
         return Ok(None);
     };
-    for table in ["issue_sources", "queued_issues", "issue_writers"] {
-        tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [key])?;
+    if !creator {
+        if pin.actor != writer.actor {
+            return Ok(None);
+        }
+        if pin.call.is_none() {
+            // An older server did not take the event from a scan that had ended.
+            let scans = super::application::ISSUE_SCANS.map(|scan| scan.to_le_bytes());
+            tx.prepare_cached(
+                "DELETE FROM issue_sources WHERE target=?1 AND NOT EXISTS(
+                   SELECT 1 FROM events e WHERE e.batch=source AND e.outcome IS NULL
+                   AND substr(e.target,1,32)=substr(?1,1,32)
+                   AND substr(e.target,33,4) IN (?2,?3))",
+            )?
+            .execute(params![key, scans[0], scans[1]])?;
+        }
+        let mut waits = tx.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1)
+             OR EXISTS(SELECT 1 FROM queued_issues WHERE target=?1)",
+        )?;
+        // An event that this writer left is then stored as one of the new act.
+        let stays = match pin.is(writer) {
+            true => pin.call.is_some(),
+            false => reads(&pin.writer()),
+        };
+        if stays || waits.query_row([key], |r| r.get::<_, bool>(0))? {
+            return Ok(None);
+        }
+    } else {
+        for table in ["issue_sources", "queued_issues"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [key])?;
+        }
     }
     Ok(Some(pin.depth))
 }
 
 /// Pin a marker before checking the interval budget. Later scans may
-/// observe the same key but cannot substitute their own authority. The one
-/// exception is an event of the creator that an older server pinned to the
-/// person who caused it: it becomes the creator's.
+/// observe the same key but cannot substitute their own authority, except where
+/// `release_pin` says that nobody sends the event.
 pub(super) fn issue_writers(
     database: &Path,
     batch: Option<u64>,
     cause: Option<i64>,
     (writer, depth, creator): (&super::routing::RuleWriter, u32, bool),
-    targets: impl Iterator<Item = EventTarget>,
+    targets: impl IntoIterator<Item = (EventTarget, Option<HeldCall>)>,
+    reads: impl Fn(&super::routing::RuleWriter) -> bool,
 ) -> HostResult<Vec<(IssueWriter, bool)>> {
     let mut connection = space_writer(database)?;
     let tx = connection.transaction()?;
+    // A read can leave many events, and each later read of the same session finds
+    // them again. The pin of such an event is already the one of this writer.
+    let mut set_pin = tx.prepare_cached(
+        "INSERT INTO issue_writers VALUES(?1,?2) ON CONFLICT(target)
+         DO UPDATE SET writer=excluded.writer WHERE ?3 AND writer<>excluded.writer",
+    )?;
+    let mut hold_batch = tx.prepare_cached("INSERT OR IGNORE INTO issue_sources VALUES(?,?)")?;
+    let mut hold_cause = tx.prepare_cached("INSERT INTO queued_issues VALUES(?,?,?,?,?)")?;
+    // Even the same principal can have several cuts in flight. A
+    // response scan cannot take ownership of an earlier rule cause.
+    let mut get_pin = tx.prepare_cached(
+        "SELECT writer,
+            NOT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1 AND source IS NOT ?2)
+            AND NOT EXISTS(SELECT 1 FROM queued_issues WHERE target=?1 AND cause IS NOT ?3)
+         FROM issue_writers WHERE target=?1",
+    )?;
     let mut writers = Vec::new();
-    for target in targets {
+    for (target, call) in targets {
         let key = target.encode();
-        let older = match creator {
-            true => release_older_pin(&tx, &key)?,
-            false => None,
-        };
-        let pin = IssueWriter::new(writer, older.unwrap_or(depth), creator);
-        if tx.execute(
-            "INSERT OR IGNORE INTO issue_writers VALUES(?,?)",
-            params![key, rmp_serde::to_vec(&pin)?],
-        )? == 1
-        {
+        let released = release_pin(&tx, &key, (writer, creator), &reads)?;
+        let free = released.is_some();
+        let pin = IssueWriter::new(writer, released.unwrap_or(depth), creator, call);
+        if set_pin.execute(params![key, pin.encode()?, free])? == 1 || free {
             if let Some(batch) = batch {
-                tx.execute(
-                    "INSERT OR IGNORE INTO issue_sources VALUES(?,?)",
-                    params![key, batch],
-                )?;
+                hold_batch.execute(params![key, batch])?;
             }
             if let Some(id) = cause {
-                tx.execute(
-                    "INSERT INTO queued_issues VALUES(?,?,?,?,?)",
-                    params![key, id, target.instance, target.handler, target.owning_row],
-                )?;
+                let row = params![key, id, target.instance, target.handler, target.owning_row];
+                hold_cause.execute(row)?;
             }
         }
-        // Even the same principal can have several cuts in flight. A
-        // response scan cannot take ownership of an earlier rule cause.
-        let (stored, owns): (Vec<u8>, bool) = tx.query_row(
-            "SELECT writer,
-                NOT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1 AND source IS NOT ?2)
-                AND NOT EXISTS(SELECT 1 FROM queued_issues WHERE target=?1 AND cause IS NOT ?3)
-             FROM issue_writers WHERE target=?1",
-            params![key, batch, cause],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (stored, owns): (Vec<u8>, bool) =
+            get_pin.query_row(params![key, batch, cause], |r| Ok((r.get(0)?, r.get(1)?)))?;
         writers.push((rmp_serde::from_slice(&stored)?, owns));
     }
+    drop((set_pin, hold_batch, hold_cause, get_pin));
     tx.commit()?;
     Ok(writers)
 }
@@ -1362,14 +1621,38 @@ pub(super) fn unpin_issue(database: &Path, cause: i64, target: EventTarget) -> H
     Ok(())
 }
 
+/// As the commit does for the scans that it asks for. Some answers are committed
+/// where no batch can record more. The record is then written before the commit.
+pub(super) fn record_scan_limits(
+    database: &Path,
+    scans: &[(u64, Arc<SessionLimits>)],
+) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    // An earlier commit with such a record can have failed.
+    tx.execute(
+        "DELETE FROM scan_limits WHERE NOT EXISTS(
+           SELECT 1 FROM events e WHERE e.ingress=scan_limits.ingress)",
+        [],
+    )?;
+    for (ingress, limits) in scans {
+        let row = params![ingress, limits.name, limits.bytes];
+        tx.execute("INSERT OR REPLACE INTO scan_limits VALUES(?,?,?)", row)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Records that a chain that `person` began waits for the answers to `requests`.
+/// `person` can be the name of `limits`, those of the session that began it. The
+/// limits are stored with the record.
 /// A request is named by its stored response, or by the random seed of the event
 /// that made it. The record is written before the commit that makes a request, so
 /// the answer always finds it. If that commit fails, the record has no request.
 pub(super) fn record_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
-    person: PrincipalId,
+    (person, limits): (PrincipalId, Option<&SessionLimits>),
 ) -> HostResult<()> {
     let mut new = Vec::new();
     for request in requests {
@@ -1377,7 +1660,7 @@ pub(super) fn record_causes(
             new.push(request);
         }
     }
-    write_causes(store, &new, Some(person), false)
+    write_causes(store, &new, Some((person, limits)), false)
 }
 
 /// As `record_causes`, for `requests` that have no stored response and so have
@@ -1388,21 +1671,110 @@ pub(super) fn record_causes(
 pub(super) fn replace_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
-    person: Option<PrincipalId>,
+    person: Option<(PrincipalId, Option<&SessionLimits>)>,
 ) -> HostResult<()> {
     let mut stale = Vec::new();
     for request in requests {
-        if store.request_causes(request)? != person.as_slice() {
+        if store.request_causes(request)? != person.map(|(person, _)| person).as_slice() {
             stale.push(request);
         }
     }
     write_causes(store, &stale, person, true)
 }
 
+/// Forgets who waited for the answer that `event` has brought: those who waited
+/// for the row `row`, and those of the `acts` that can have made the request in
+/// `batch`, once the batch waits for no other answer. Limits that nothing names go
+/// too.
+pub(super) fn forget_causes(
+    store: &binding::Store,
+    (row, acts): (Option<[u8; 32]>, &[[u8; 32]]),
+    batch: u64,
+) -> HostResult<()> {
+    let mut db = space_writer(store.path())?;
+    let tx = db.transaction()?;
+    let waits = "SELECT EXISTS(
+           SELECT 1 FROM outbox WHERE binding IS NOT NULL AND state IN (0,1,2) AND batch=?1)
+         OR EXISTS(
+           SELECT 1 FROM outbox o JOIN outbox_responses r ON r.request_id=o.idempotency_key
+           JOIN events e USING(ingress)
+           WHERE o.binding IS NOT NULL AND o.state IN (3,4,5,6) AND o.batch=?1
+           AND e.outcome IS NULL)";
+    let waiting = acts.is_empty() || tx.query_row(waits, [batch], |r| r.get::<_, bool>(0))?;
+    let acts = if waiting { &[] } else { acts };
+    delete_causes(&tx, row.into_iter().chain(acts.iter().copied()))?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// As [`forget_causes`], when a space opens. A commit that failed, or a server that
+/// stopped after an answer, leaves records that no request needs.
+pub(crate) fn forget_unused_causes(outbox: &Outbox) -> HostResult<()> {
+    use commonfabric_core_store::{events::pending_internal, log::read_batch};
+    let store = outbox.store();
+    let mut requests = store.awaited_requests()?;
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let mut waiting = outbox.ready()?;
+    let mut reader = store.reader()?;
+    for entry in reader.read(pending_internal)? {
+        let answer = outbox.response_for_ingress(entry.event.ingress())?;
+        waiting.extend(answer.map(|answer| answer.request_id));
+    }
+    let mut batches = BTreeSet::new();
+    for id in waiting {
+        let Some(request) = outbox.request(id)? else {
+            continue;
+        };
+        if let Some(row) = &request.binding.owning_row {
+            requests.remove(row);
+        }
+        if !batches.insert(request.batch) {
+            continue;
+        }
+        let batch = reader.read(|s| {
+            let generation = s.image_positions()?.generation;
+            read_batch(s, generation, request.batch)
+        })?;
+        for act in batch.into_iter().flat_map(|batch| batch.events) {
+            requests.remove(&act.random_seed);
+        }
+    }
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let mut db = space_writer(store.path())?;
+    let tx = db.transaction()?;
+    delete_causes(&tx, requests)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn delete_causes(
+    tx: &rusqlite::Transaction<'_>,
+    requests: impl IntoIterator<Item = [u8; 32]>,
+) -> HostResult<()> {
+    let mut delete = tx.prepare("DELETE FROM request_causes WHERE request=? RETURNING person")?;
+    let mut limits = tx.prepare(
+        "DELETE FROM cause_limits WHERE name=?1
+         AND NOT EXISTS(SELECT 1 FROM request_causes WHERE person=?1)",
+    )?;
+    for request in requests {
+        let people = delete
+            .query_map([request], |r| r.get(0))?
+            .collect::<Result<Vec<[u8; 32]>, _>>()?;
+        for name in people {
+            limits.execute([name])?;
+        }
+    }
+    Ok(())
+}
+
 fn write_causes(
     store: &binding::Store,
     requests: &[&[u8; 32]],
-    person: Option<PrincipalId>,
+    person: Option<(PrincipalId, Option<&SessionLimits>)>,
     replace: bool,
 ) -> HostResult<()> {
     if requests.is_empty() {
@@ -1410,11 +1782,17 @@ fn write_causes(
     }
     let mut connection = space_writer(store.path())?;
     let tx = connection.transaction()?;
+    if replace {
+        delete_causes(&tx, requests.iter().map(|request| **request))?;
+    }
+    if let Some((_, Some(limits))) = person {
+        tx.execute(
+            "INSERT OR IGNORE INTO cause_limits VALUES(?,?)",
+            params![limits.name, limits.bytes],
+        )?;
+    }
     for request in requests {
-        if replace {
-            tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
-        }
-        if let Some(person) = person {
+        if let Some((person, _)) = person {
             tx.execute(
                 "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
                 params![request, person.0],
@@ -2112,10 +2490,10 @@ mod tests {
         let [first, second, third] = [3, 1, 2].map(|n| PrincipalId([n; 32]));
         let request = [7; 32];
         let requests = BTreeSet::from([request]);
-        replace_causes(&store, &requests, Some(first))?;
-        replace_causes(&store, &requests, Some(second))?;
-        record_causes(&store, &requests, third)?;
-        record_causes(&store, &requests, second)?;
+        replace_causes(&store, &requests, Some((first, None)))?;
+        replace_causes(&store, &requests, Some((second, None)))?;
+        record_causes(&store, &requests, (third, None))?;
+        record_causes(&store, &requests, (second, None))?;
         assert_eq!(store.request_causes(&request)?, [second, third]);
         replace_causes(&store, &requests, None)?;
         assert!(store.request_causes(&request)?.is_empty());
@@ -2205,6 +2583,71 @@ mod tests {
         let scan: DeferredScan = rmp_serde::from_slice(&bytes)?;
         assert_eq!((scan.deadline, scan.targets), (3, targets));
         assert!(scan.failed.is_empty());
+        assert!(scan.follow.is_none());
+        Ok(())
+    }
+
+    /// A server of an earlier release can start again with the files of this one,
+    /// and reads the writer of an event when it sends the event.
+    #[test]
+    fn an_older_server_reads_the_writer_of_a_held_call() -> HostResult<()> {
+        use commonfabric_core_store::{events::PrincipalId, space::Provenance};
+        #[derive(Serialize, Deserialize)]
+        struct Older {
+            actor: PrincipalId,
+            session: Option<super::super::SpaceId>,
+            proof: Option<Provenance>,
+            #[serde(default)]
+            depth: u32,
+            #[serde(default)]
+            creator: bool,
+        }
+        let mut writer = super::super::routing::RuleWriter::new(PrincipalId([1; 32]), None);
+        writer.session = Some([2; 32]);
+        writer.proof = Some(Provenance {
+            delegate: PrincipalId([3; 32]),
+            delegation_ids: vec![[4; 16]],
+        });
+        let call = HeldCall {
+            rule: 5,
+            owner: [6; 32],
+            partition: 7,
+            label: vec![8],
+        };
+        let mut pin = IssueWriter::new(&writer, 9, true, Some(call));
+        pin.replaced = true;
+
+        let older: Older = rmp_serde::from_slice(&pin.encode()?)?;
+        assert!(older.actor == writer.actor && older.session == writer.session);
+        assert!(older.proof == writer.proof);
+        assert_eq!((older.depth, older.creator), (9, true));
+
+        let newer: IssueWriter = rmp_serde::from_slice(&rmp_serde::to_vec(&older)?)?;
+        assert!(newer.is(&writer) && newer.call.is_none() && !newer.replaced);
+        Ok(())
+    }
+
+    /// The scan can have ended to which a server pinned an event of the creator,
+    /// also where the creator caused it.
+    #[test]
+    fn an_event_of_the_creator_leaves_the_scan_of_an_older_server() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("space.sqlite");
+        let mut store = binding::Store::open(&path)?;
+        store.install_origins()?;
+        let creator = commonfabric_core_store::events::PrincipalId([1; 32]);
+        let writer = super::super::routing::RuleWriter::new(creator, None);
+        let target = EventTarget {
+            instance: [3; 32],
+            handler: 4,
+            owning_row: Some([5; 32]),
+        };
+        for (batch, depth, creator) in [(10, 3, false), (20, 6, true)] {
+            let pin = (&writer, depth, creator);
+            let pins = issue_writers(&path, Some(batch), None, pin, [(target, None)], |_| false)?;
+            assert!(pins[0].1, "{batch}");
+            assert_eq!(pins[0].0.depth, 3);
+        }
         Ok(())
     }
 
@@ -2227,7 +2670,12 @@ mod tests {
         };
         // The first scan of this instance sees only marker 5. A later
         // scan sees two new markers and revisits the deferred one.
-        for (batch, markers) in [(10, vec![5]), (20, vec![5, 6, 7])] {
+        // Its writer then takes one of them from the scan that has ended.
+        for (batch, by, markers, first) in [
+            (10, 10, vec![5], (10, 10, true)),
+            (20, 20, vec![5, 6, 7], (10, 10, false)),
+            (30, 20, vec![6], (20, 20, true)),
+        ] {
             db.execute(
                 "INSERT INTO events VALUES(?,?,?,?,?,?)",
                 params![
@@ -2244,7 +2692,7 @@ mod tests {
                 params![batch + 1, actor, scan.encode(), batch],
             )?;
             let writer = super::super::routing::RuleWriter::new(
-                commonfabric_core_store::events::PrincipalId([batch as u8; 32]),
+                commonfabric_core_store::events::PrincipalId([by; 32]),
                 None,
             );
             let writers = issue_writers(
@@ -2252,10 +2700,11 @@ mod tests {
                 Some(batch),
                 None,
                 (&writer, batch as u32, false),
-                markers.into_iter().map(target),
+                markers.into_iter().map(|marker| (target(marker), None)),
+                |_| false,
             )?;
-            assert_eq!((writers[0].0.actor.0, writers[0].0.depth), ([10; 32], 10));
-            assert_eq!(writers[0].1, batch == 10);
+            let (pin, owns) = &writers[0];
+            assert_eq!((pin.actor.0[0], pin.depth, *owns), first);
             assert!(
                 writers
                     .iter()
@@ -2271,7 +2720,7 @@ mod tests {
         drop(db);
         store.install_origins()?;
         let db = space_writer(&path)?;
-        for (marker, writer, expected) in [(6, actor, 20), (7, [2; 32], 20), (5, actor, 10)] {
+        for (marker, writer, expected) in [(6, actor, 30), (7, [2; 32], 20), (5, actor, 10)] {
             let batch = 30 + marker;
             db.execute(
                 "INSERT INTO events VALUES(?,?,?,?,?,?)",
@@ -2392,6 +2841,35 @@ fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
         params![record.position, rmp_serde::to_vec(&record)?],
     )?;
     assert!(covers(&log, &state)?);
+    Ok(())
+}
+
+#[test]
+fn a_membership_change_without_a_pattern_covers_its_checkpoint() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = entries(&dir.path().join("log"))?;
+    // Positional history has eight fields for a change with no sending plan.
+    let mut change = (
+        1u64,
+        [0u8; 16],
+        None::<u8>,
+        "Everyone",
+        None::<u8>,
+        Some("Reader"),
+        "Projection",
+        None::<u8>,
+    );
+    let bytes = rmp_serde::to_vec(&([0u8; 32], 1u64, Some(change), None::<u8>))?;
+    let state = Restore {
+        authority: vec![rmp_serde::from_slice(&bytes)?],
+        ..Default::default()
+    };
+    log.execute("INSERT INTO history VALUES(1,?)", [bytes])?;
+    assert!(covers(&log, &state)?);
+    change.5 = Some("Writer");
+    let wrong = rmp_serde::to_vec(&([0u8; 32], 1u64, Some(change), None::<u8>))?;
+    log.execute("UPDATE history SET record=?", [wrong])?;
+    assert!(!covers(&log, &state)?);
     Ok(())
 }
 
@@ -2542,8 +3020,9 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
                         digest: [3; 32],
                         principal: id,
                         binding: Binding {
-                            grant: [4; 32],
                             idempotent: true,
+                            response_role: None,
+                            plan: None,
                             response_label: Default::default(),
                             instance: [5; 32],
                             handler: 0,

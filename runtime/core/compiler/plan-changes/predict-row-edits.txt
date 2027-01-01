@@ -1,0 +1,1 @@
+The browser can predict handlers that change individual rows and use the acting principal.

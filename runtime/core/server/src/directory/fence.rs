@@ -14,9 +14,9 @@ use super::SpaceId;
 /// space which keeps failing does not reopen more than once per delay.
 #[derive(Default)]
 pub(super) struct Faults {
-    /// SQLite found the space's files damaged. Only a restart, after an
+    /// When SQLite found the space's files damaged. Only a restart, after an
     /// operator's repair, reads them again.
-    pub corrupt: bool,
+    pub damaged_at: Option<Instant>,
     /// When to try reopening the space, while it is fenced.
     pub reopen_at: Option<Instant>,
     /// Failures since the last quiet interval.
@@ -32,8 +32,33 @@ pub(super) struct Faults {
 impl Faults {
     const FIRST_DELAY: Duration = Duration::from_millis(250);
     pub const LONGEST_DELAY: Duration = Duration::from_secs(30);
+    /// The longest delay for the clients of a damaged space.
+    const LONGEST_DAMAGED: Duration = Duration::from_secs(300);
     /// A space that has not failed for this long starts over at the first delay.
     const QUIET: Duration = Duration::from_secs(300);
+
+    /// How long the clients of a fenced space wait before they repeat a
+    /// request, if the space is tried again at `reopen_at`. Nothing opens a
+    /// damaged space before a restart, so its clients ask less often the longer
+    /// ago the damage was found.
+    pub fn client_delay(
+        reopen_at: Option<Instant>,
+        damaged_at: Option<Instant>,
+        now: Instant,
+    ) -> Duration {
+        match (reopen_at, damaged_at) {
+            (Some(at), _) => at.saturating_duration_since(now),
+            (None, Some(at)) => (now.saturating_duration_since(at) / 2)
+                .clamp(Self::LONGEST_DELAY, Self::LONGEST_DAMAGED),
+            (None, None) => Self::LONGEST_DELAY,
+        }
+    }
+
+    /// How long to wait after a failure that follows `count` others.
+    pub fn delay(count: u32) -> Duration {
+        let delay = Self::FIRST_DELAY * 2_u32.pow(count.min(16));
+        delay.min(Self::LONGEST_DELAY)
+    }
 
     /// Notes why the space is fenced. A turn can report one failure more than
     /// once, and its first cause counts.
@@ -42,16 +67,15 @@ impl Faults {
         {
             self.reported += 1;
         }
-        if self.corrupt || self.reopen_at.is_some() {
+        if self.damaged_at.is_some() || self.reopen_at.is_some() {
             return;
         }
         if self.last.is_none_or(|last| now - last > Self::QUIET) {
             self.count = 0;
         }
-        self.corrupt = corrupt(error);
-        if !self.corrupt {
-            let delay = Self::FIRST_DELAY * 2_u32.pow(self.count.min(16));
-            self.reopen_at = Some(now + delay.min(Self::LONGEST_DELAY));
+        self.damaged_at = corrupt(error).then_some(now);
+        if self.damaged_at.is_none() {
+            self.reopen_at = Some(now + Self::delay(self.count));
         }
         self.count += 1;
         self.last = Some(now);
@@ -73,7 +97,7 @@ impl Faults {
         let space = crate::auth::redacted_space(id);
         // An error from the file system can name the space's own files.
         let cause = crate::auth::scrub_log_text(&self.cause.replace(&crate::auth::hex(id), &space));
-        if self.corrupt {
+        if self.damaged_at.is_some() {
             format!("Damaged space {space} fenced until the server restarts: {cause}")
         } else {
             format!("Space {space} fenced: {cause}")
@@ -120,7 +144,7 @@ fn sqlite_failure(code: std::ffi::c_int) -> rusqlite::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         path::PathBuf,
         sync::{Arc, atomic::Ordering},
@@ -154,10 +178,10 @@ mod tests {
     /// The seed of the key that `connect` signs in with.
     const PERSON: u8 = 2;
 
-    struct Fixture {
-        directory: Directory,
-        id: SpaceId,
-        instance: SpaceId,
+    pub(in crate::directory) struct Fixture {
+        pub(in crate::directory) directory: Directory,
+        pub(in crate::directory) id: SpaceId,
+        pub(in crate::directory) instance: SpaceId,
         peer: Arc<Peer>,
         output: DeliveryQueue,
         _lease: Lease,
@@ -166,7 +190,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> HostResult<Self> {
+        pub(in crate::directory) fn new() -> HostResult<Self> {
             Self::with_key(3)
         }
 
@@ -183,6 +207,7 @@ mod tests {
                 root.path(),
                 CreationPolicy {
                     default: Some(2),
+                    invitation_lifetime_ms: 86_400_000,
                     ..Default::default()
                 },
             )?;
@@ -201,7 +226,7 @@ mod tests {
             })
         }
 
-        fn file(&self, tree: &str) -> HostResult<PathBuf> {
+        pub(in crate::directory) fn file(&self, tree: &str) -> HostResult<PathBuf> {
             layout::locate(&self.root.path().canonicalize()?.join(tree), self.id)
         }
 
@@ -241,9 +266,18 @@ mod tests {
 
         /// A signed grant, which the server writes to the space and then to
         /// the restore journal.
-        async fn grant(&self, event: u8) -> HostResult<EventMessage> {
+        pub(in crate::directory) async fn grant(&self, event: u8) -> HostResult<EventMessage> {
             let member = SigningKey::from_seed(&[event; 32]).did().digest();
             let verb = SpaceVerb::Grant(Subject::Principal(PrincipalId(member)), Role::Reader);
+            self.event(event, verb).await
+        }
+
+        /// The owner's signed event with the identifier `event` that runs `verb`.
+        pub(in crate::directory) async fn event(
+            &self,
+            event: u8,
+            verb: SpaceVerb<'_>,
+        ) -> HostResult<EventMessage> {
             let time = crate::lifecycle::now();
             let shared = &self.directory.shared;
             let mut turn = shared.turn(self.id).await?;
@@ -287,11 +321,13 @@ mod tests {
                 client_event_id: vec![event; 32],
                 plan: None,
                 created_at_ms: time as f64,
-                arguments: verb.arguments(),
+                arguments: commonfabric_core_abi::space::invitation_arguments(verb)
+                    .unwrap_or_else(|| verb.arguments()),
                 evidence: Some(evidence),
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             })
         }
 
@@ -319,6 +355,7 @@ mod tests {
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             })
         }
 
@@ -342,7 +379,10 @@ mod tests {
             Ok(self.output.try_recv()?.0)
         }
 
-        async fn send(&mut self, event: &EventMessage) -> HostResult<Outcome> {
+        pub(in crate::directory) async fn send(
+            &mut self,
+            event: &EventMessage,
+        ) -> HostResult<Outcome> {
             let event_request =
                 Request::View(ClientMessage::Event(event.clone()), Default::default());
             let (frame, _) = FrameMessage::decode_batch(&self.request(event_request).await?)?;
@@ -389,6 +429,28 @@ mod tests {
     }
 
     #[test]
+    fn clients_ask_less_often_the_longer_a_space_is_damaged() {
+        let mut faults = Faults::default();
+        let start = Instant::now();
+        faults.record(&damage(), start);
+        let delay = |seconds| {
+            let now = start + Duration::from_secs(seconds);
+            Faults::client_delay(faults.reopen_at, faults.damaged_at, now).as_secs()
+        };
+        assert_eq!(
+            [0, 60, 90, 300, 600, 6000].map(delay),
+            [30, 30, 45, 150, 300, 300]
+        );
+
+        let mut faults = Faults::default();
+        faults.record(&StoreError::WritePoisoned, start);
+        assert_eq!(
+            Faults::client_delay(faults.reopen_at, faults.damaged_at, start),
+            Faults::FIRST_DELAY
+        );
+    }
+
+    #[test]
     fn a_fence_is_logged_again_only_for_another_cause() {
         let mut faults = Faults::default();
         let mut lines = 0;
@@ -406,7 +468,7 @@ mod tests {
         let failed = |error: &(dyn Error + 'static)| {
             let mut faults = Faults::default();
             faults.record(error, Instant::now());
-            (faults.corrupt, faults.reopen_at.is_some())
+            (faults.damaged_at.is_some(), faults.reopen_at.is_some())
         };
         let code = |code| StoreError::Sqlite(sqlite_failure(code));
         assert_eq!(failed(&damage()), (true, false));
@@ -607,6 +669,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn files_that_something_else_holds_are_collected_later() -> HostResult<()> {
+        let space = Fixture::new()?;
+        let shared = &space.directory.shared;
+        let files = rusqlite::Connection::open(space.file("data")?.join("files.sqlite"))?;
+        files.execute_batch("BEGIN EXCLUSIVE")?;
+        let jobs = shared.root.join("file-jobs");
+        std::fs::create_dir_all(&jobs)?;
+        std::fs::write(jobs.join(crate::auth::hex(&space.id)), [])?;
+
+        let begun = crate::lifecycle::now();
+        // The server's own maintenance can have the turn of the space.
+        let next = || {
+            shared
+                .file_deadlines
+                .lock()
+                .unwrap()
+                .get(&space.id)
+                .copied()
+        };
+        let tried = async {
+            while next().is_none() {
+                space.directory.collect_files()?;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            HostResult::Ok(())
+        };
+        tokio::time::timeout(LIMIT, tried).await??;
+        assert!(!shared.fenced(space.id));
+        assert!(next().is_some_and(|at| at > begun && at < u64::MAX));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_space_with_damaged_files_stays_fenced() -> HostResult<()> {
         let mut space = Fixture::new()?;
         let grant = space.grant(5).await?;
@@ -614,6 +709,7 @@ mod tests {
         space.obstruct_journal()?;
         space.fail(&StoreError::WritePoisoned).await?;
         let shared = &space.directory.shared;
+        assert_eq!(shared.fenced_counts(), (1, 0));
         for _ in 0..3 {
             shared.reopen_fenced(shared.turn(space.id).await?);
             assert!(shared.fenced(space.id));
@@ -623,7 +719,9 @@ mod tests {
         // SQLite's own report rules out even an attempt.
         let mut space = Fixture::new()?;
         let grant = space.grant(5).await?;
+        assert_eq!(space.directory.shared.fenced_counts(), (0, 0));
         space.fail(&damage()).await?;
+        assert_eq!(space.directory.shared.fenced_counts(), (0, 1));
         assert_eq!(
             space.directory.shared.fenced_for_ms(space.id),
             Some(Faults::LONGEST_DELAY.as_millis() as u32)
@@ -712,6 +810,9 @@ mod tests {
         assert_eq!(answers(&space), (Some(true), Some(false)));
         space.obstruct_journal()?;
         known.forget(space.id);
+        let reading = known.state(space.id);
+        known.forget(space.id);
+        assert!(!known.insert_since(space.id, reading));
         assert_eq!(answers(&space), (Some(true), None));
         Ok(())
     }

@@ -6,13 +6,16 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/host.rs"]
+mod host;
+#[allow(dead_code)]
 #[path = "support/installed.rs"]
 mod installed;
 
 #[path = "support/socket.rs"]
 mod socket;
 
-use std::{fs, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 use commonfabric_core_ir::plan::{PlanHash, executable_hash};
 use commonfabric_core_server::protocol::*;
@@ -30,26 +33,31 @@ async fn submit(socket: &mut Socket, space: u8, hash: PlanHash) -> Outcome {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wakes_only_requested_spaces_and_parks_after_the_last_disconnect() {
-    timeout(LIMIT, exercise())
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    // The limit is for the service. Creating the spaces syncs many files to
+    // disk and takes as long as the disk needs.
+    let hash = create_spaces(&root);
+    timeout(LIMIT, exercise(&root, hash))
         .await
         .expect("Multi-space service stalled");
 }
 
-async fn exercise() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let public = root.join("public");
-    fs::create_dir(&public).unwrap();
+fn create_spaces(root: &Path) -> PlanHash {
+    fs::create_dir(root.join("public")).unwrap();
     let mut plan = fixture::fixture();
     // A confirmed-only gesture keeps the base relation on the server.
     fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
         commonfabric_core_ir::plan::Prediction::ConfirmedOnly;
-    let hash = executable_hash(&plan).unwrap();
     for n in 1..=10 {
-        installed::root(&root, n, &key(1), &plan);
-        installed::writer(&root, n, 2);
+        installed::root(root, n, &key(1), &plan);
+        installed::writer(root, n, 2);
     }
-    let (addr, stop, task) = installed::serve(&root).await;
+    executable_hash(&plan).unwrap()
+}
+
+async fn exercise(root: &Path, hash: PlanHash) {
+    let (addr, stop, task) = installed::serve(root).await;
     assert_eq!(
         get(addr, &format!("{}/health", installed::prefix(1)))
             .await
@@ -67,7 +75,7 @@ async fn exercise() {
     assert_eq!(first.positions.space, other.positions.space);
     assert_ne!(a.instance, b.instance);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    assert_eq!(open_files(&root).len(), 2);
+    assert_eq!(open_files(root).len(), 2);
     assert_eq!(
         get(addr, &format!("{}/api/bootstrap", installed::prefix(1)))
             .await
@@ -80,7 +88,7 @@ async fn exercise() {
     ));
     let receipt = submit(&mut a, 1, hash).await;
     assert!(matches!(receipt, Outcome::Committed { .. }), "{receipt:?}");
-    fs::write(installed::path(&root, 3), b"damaged").unwrap();
+    fs::write(installed::path(root, 3), b"damaged").unwrap();
     assert_eq!(get(addr, "/health").await.0, 200);
     assert!(matches!(
         submit(&mut b, 2, hash).await,
@@ -90,13 +98,13 @@ async fn exercise() {
     drop(b);
     // The store releases its writer lock after closing every SQLite connection.
     for n in [1, 2] {
-        let path = installed::path(&root, n);
+        let path = installed::path(root, n);
         tokio::task::spawn_blocking(move || installed::wait_for_park(path))
             .await
             .unwrap();
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    assert!(open_files(&root).is_empty());
+    assert!(open_files(root).is_empty());
     let (status, body) = get(addr, "/health").await;
     assert_eq!(status, 200);
     assert_eq!(
@@ -109,7 +117,7 @@ async fn exercise() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     for n in [1, 2] {
-        let store = Store::open(installed::path(&root, n)).unwrap();
+        let store = Store::open(installed::path(root, n)).unwrap();
         assert_eq!(
             store
                 .reader()
@@ -512,4 +520,128 @@ fn t_data_24_only_the_owner_can_change_the_durable_root() {
             .unwrap()
             .is_none()
     );
+}
+
+/// LANG-136, VIEW-90. A writer changes a board while the creator's own session
+/// is closed. Each rule records each key once, also after both spaces reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_follow_committed_changes_across_spaces_and_restarts() {
+    use commonfabric_core_client::{Entity, Read, TypedEdit, TypedValue, at, parse_lenient};
+    use commonfabric_core_exec::space_instance::Role;
+    use host::{Host, OWNER, administer, call, grant};
+    use serde_json::json;
+
+    const WRITER: u8 = 2;
+    let mut host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let board = host
+        .install(
+            &mut owner,
+            10,
+            r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {word: Default<string, "">};
+const set = handler<{word: string}, State>(({word}, s) => { s.word = word; });
+export const Board = pattern((s: PatternState<State>) => ({word: s.word, set: set(s)}));
+"#,
+        )
+        .await;
+    let list = host
+        .install(
+            &mut owner,
+            20,
+            r#"
+import {pattern, handler, once, type InstanceRef, type PatternState, type Default}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{word: string}>;
+type State = {board?: Board; saved: Default<string, "">};
+const connect = handler<{board: Board}, State>(({board}, s) => { s.board = board; });
+const save = handler<{word: string}, State>(({word}, s) => { s.saved = s.saved + word; });
+export const List = pattern((s: PatternState<State>) => {
+    const {board} = s;
+    const word = board === undefined ? "" : board.word;
+    const send = save(s);
+    return {
+        connect: connect(s), send, saved: s.saved,
+        first: once(send, word === "" ? undefined : {word: word + "1"}, word === "again" ? "a" : word).pending,
+        second: once(send, word === "" ? undefined : {word: word + "2"}, word).pending,
+    };
+});
+"#,
+        )
+        .await;
+    // The rules can store a public board's words in the other space.
+    // The empty subject names everyone.
+    administer(
+        &mut owner,
+        &format!("{}/grant", board.base),
+        json!({"subject": "", "role": Role::Reader as u8}),
+        29,
+    )
+    .await;
+    grant(&mut owner, &board, WRITER, Role::Writer, 30).await;
+    grant(&mut owner, &list, WRITER, Role::Reader, 31).await;
+    call(
+        &mut owner,
+        &format!("{}/connect", list.instance),
+        json!({"board": board.instance.to_string()}),
+        32,
+    )
+    .await;
+    drop(owner);
+
+    // The compiler assigns rule identifiers. Whichever rule runs first
+    // keeps its place after the restart. Only the second key is fresh for
+    // "again", and "b" supplies a fresh key for both.
+    let mut orders = vec![
+        ["a1a2", "a1a2again2", "a1a2again2b1b2"],
+        ["a2a1", "a2a1again2", "a2a1again2b2b1"],
+    ];
+    for (step, word) in ["a", "again", "b"].into_iter().enumerate() {
+        let address = |app: &host::Installed, field: &str| {
+            let base = format!("cf://localhost:{}/{}", host.addr.port(), app.name());
+            at(
+                &parse_lenient(&base, None).unwrap(),
+                Entity::Row(app.row()),
+                vec![field.into()],
+            )
+            .unwrap()
+        };
+        let mut writer = host.client(WRITER).await;
+        let set = address(&board, "set").to_string();
+        let saved = address(&list, "saved");
+        let mut changes = writer.follow_handle(&saved, Read::default()).await.unwrap();
+        call(&mut writer, &set, json!({"word": word}), 40 + step as u8).await;
+        timeout(host::LIMIT, async {
+            loop {
+                let next = changes.next().await.unwrap();
+                for edit in next.changes.values().flatten() {
+                    let TypedEdit::Update(row) = edit else {
+                        continue;
+                    };
+                    for field in &row.fields {
+                        if let Some(TypedValue::Text(value)) = &field.value {
+                            orders.retain(|order| order[step].starts_with(value));
+                            assert!(!orders.is_empty(), "{word} produced {value:?}");
+                            if value == orders[0][step] {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Expected the rules to record {word:?}"));
+        drop(changes);
+        drop(writer);
+        if word == "a" {
+            let dir = host.stop().await;
+            host = Host::start_in(dir, None, None).await;
+            for app in [&board, &list] {
+                host.gate.open(app.name(), 1);
+            }
+        }
+    }
+    host.stop().await;
 }

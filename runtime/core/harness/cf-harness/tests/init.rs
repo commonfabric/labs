@@ -11,6 +11,7 @@ use std::{
     sync::Arc,
 };
 
+use commonfabric_core_identity::{Delegation, Kind, Scope, SigningKey};
 use harness_kit::{
     gateway::{Gateway, Script},
     http::{Bind, Reply, Request, Response, Server},
@@ -44,6 +45,10 @@ impl User {
             .args(arguments)
             .env_clear()
             .env("HOME", self.root.path());
+        // An instrumented binary writes its coverage there.
+        if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", file);
+        }
         command
     }
 
@@ -96,6 +101,22 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+fn key(n: u8) -> SigningKey {
+    SigningKey::from_seed(&[n; 32])
+}
+
+/// The label of what each of `people` may read.
+fn readable(people: &[u8]) -> Value {
+    use commonfabric_core_kernel::{Atom, Label};
+    let clauses = people
+        .iter()
+        .map(|&n| vec![Atom::User(key(n).did().to_string())]);
+    json!(harness_records::Label(Label {
+        confidentiality: clauses.collect(),
+        ..Default::default()
+    }))
+}
+
 /// A gateway that answers one request with "Hello.".
 fn gateway(format: &str) -> Gateway {
     let script: Script = serde_json::from_value(json!({
@@ -139,7 +160,7 @@ fn t_run_16_an_empty_home_reaches_a_first_turn_with_a_stored_key() {
         assert!(said.contains("cf-harness run --profile main "), "{said}");
         assert_eq!(
             user.done(&["config", "check"]),
-            "1 gateways, 0 surfaces, and 1 profiles can be used.\n"
+            "1 gateways and 1 profiles can be used.\n"
         );
 
         user.store_key("main");
@@ -357,9 +378,10 @@ fn run_21_arguments_that_make_no_usable_file_are_refused_before_one_is_written()
 }
 
 #[test]
-fn run_21_the_starter_profile_is_public_and_bounded_and_takes_a_fabric_entry() {
+fn run_21_the_starter_profile_is_bounded_and_names_the_person_of_a_fabric_entry() {
     let user = User::new();
     let file = user.root.path().join("agent-provider.json");
+    let link = user.root.path().join("agent.link");
     let write = |value: &Value| std::fs::write(&file, value.to_string()).unwrap();
     let mut entry = json!({
         "name": "fabric", "trust": "mediator", "mediator": "server", "required": true,
@@ -368,7 +390,7 @@ fn run_21_the_starter_profile_is_public_and_bounded_and_takes_a_fabric_entry() {
             "target": "cf://127.0.0.1:8090/did:key:z6MkAda/~root",
             "deployment": "did:key:z6MkServer",
             "identity": "/home/ada/.cf/agent.key",
-            "delegation": ["/home/ada/.cf/agent.link"],
+            "delegation": [&link],
             "journal": "/home/ada/.cf/agent-journal",
         } } },
     });
@@ -395,7 +417,7 @@ fn run_21_the_starter_profile_is_public_and_bounded_and_takes_a_fabric_entry() {
 
     refused("There is no file");
     let mut endpoint = entry.clone();
-    endpoint["source"] = json!({ "tool_endpoint": {
+    endpoint["source"] = json!({ "tool_endpoint": { "recipient":"deployment",
         "connect": { "loopback": "127.0.0.1:1" }, "secret": { "value": "a-made-up-secret" } } });
     write(&endpoint);
     refused("no entry of the built-in provider `fabric`");
@@ -406,8 +428,25 @@ fn run_21_the_starter_profile_is_public_and_bounded_and_takes_a_fabric_entry() {
     let settings = entry["source"]["built_in"]["settings"].as_object_mut();
     settings.unwrap().remove("secret");
     write(&entry);
+    refused("agent.link");
+    let delegation = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        Scope::ALL,
+        0,
+        Some(1),
+    );
+    std::fs::write(&link, delegation.unwrap().encode().unwrap()).unwrap();
     let made = init();
     assert!(made.status.success(), "{}", text(&made.stderr));
+    let person = key(1).did().to_string();
+    let said = text(&made.stdout);
+    assert!(
+        said.contains(&format!("admits what {person} can read")),
+        "{said}"
+    );
     user.done(&["config", "check"]);
 
     let profile = user.profile("main");
@@ -415,15 +454,65 @@ fn run_21_the_starter_profile_is_public_and_bounded_and_takes_a_fabric_entry() {
         serde_json::to_value(&profile.providers).unwrap(),
         json!([entry])
     );
-    assert!(profile.ceiling.is_public());
+    let service = || {
+        let file: Value = serde_json::from_str(&user.file("configuration.json")).unwrap();
+        file["gateways"]["main"]["service"].clone()
+    };
+    assert_eq!(json!(profile.ceiling), readable(&[1]));
+    assert!(service().is_null());
     assert_eq!(
         serde_json::to_value(profile.enforcement).unwrap(),
         "enforce-strict"
     );
     assert_eq!(
-        serde_json::to_value(profile.network).unwrap(),
+        serde_json::to_value(&profile.network).unwrap(),
         json!({ "posture": "none" })
     );
     assert!(profile.mounts.is_empty() && profile.child_profiles.is_empty());
     assert_eq!(profile.model.model, "gpt-kit");
+
+    // Files with public labels are brought up to date by a command.
+    let set = |name: &str, pointer: &str| {
+        let mut json: Value = serde_json::from_str(&user.file(name)).unwrap();
+        *json.pointer_mut(pointer).unwrap() = readable(&[]);
+        std::fs::write(user.home().join(name), json.to_string()).unwrap();
+        json
+    };
+    let public = user.file("configuration.json");
+    set("profiles.json", "/profiles/main/ceiling");
+    let said = user.done(&["config", "person"]);
+    assert!(
+        said.contains(&person) && said.contains("model provider"),
+        "{said}"
+    );
+    assert_eq!(user.profile("main"), profile);
+    assert!(service().is_null());
+    assert_eq!(user.file("configuration.json"), public);
+    user.done(&["config", "check"]);
+    assert!(user.done(&["config", "person"]).contains("already name"));
+    for arguments in [
+        &["config", "person", "--profile", "other"][..],
+        &["config", "person", "--model", "m"],
+    ] {
+        assert!(!user.output(arguments).status.success(), "{arguments:?}");
+    }
+}
+
+#[test]
+fn run_21_a_profile_without_a_fabric_entry_is_public_and_names_no_person() {
+    let user = User::new();
+    let made = user.init(&[
+        "--adapter",
+        "openai-compatible",
+        "--format",
+        "responses",
+        "--address",
+        "https://gateway.example",
+    ]);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    assert!(user.profile("main").ceiling.is_public());
+    let refused = user.output(&["config", "person"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains("works for 0 people"));
+    assert!(user.profile("main").ceiling.is_public());
 }
