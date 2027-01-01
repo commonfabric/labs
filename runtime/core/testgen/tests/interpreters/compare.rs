@@ -14,9 +14,7 @@ use super::{Observation, Trace, executor, reference};
 /// `known.rs` and awaits a decision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Known {
-    /// A query is charged different fuel by its two evaluators. Neither the
-    /// charge nor a fault it causes is compared, between the interpreters or
-    /// between the executor's two runs.
+    /// A query is charged different fuel by its two evaluators.
     QueryFuel,
     /// A copied blob is charged for its fields by the executor only.
     BlobFuel,
@@ -106,13 +104,9 @@ pub fn check(case: &mut Case) -> (Vec<Finding>, Vec<Observation>) {
         ];
         for (check, left, right) in pairs {
             if left != right {
-                let known = (check == Check::ExecutorPair
-                    && queries(case)
-                    && (only_fuel_differs(left, right) || left.exhausted() || right.exhausted()))
-                .then_some(Known::QueryFuel);
                 findings.push(Finding {
                     check,
-                    known,
+                    known: None,
                     detail: format!("left {left:#?}\nright {right:#?}"),
                 });
             }
@@ -208,22 +202,13 @@ fn attribute(case: &mut Case, state: &State, reference: &Trace, executor: &Trace
         .then_some(Known::ExistenceLabel)
 }
 
-fn only_fuel_differs(left: &Observation, right: &Observation) -> bool {
-    left.delivered == right.delivered && left.changes == right.changes
-}
-
-fn queries(case: &Case) -> bool {
-    case.schema
-        .uses(|instruction| matches!(instruction.operation, Operation::Query { .. }))
-}
-
 /// Recognizes a known difference by the operations and the two records.
 fn known(case: &Case, reference: &Trace, executor: &Trace) -> Option<Known> {
     let uses = |names: &[&str]| {
         case.schema
             .uses(|instruction| names.contains(&variant(&instruction.operation).as_str()))
     };
-    let queries = queries(case);
+    let queries = uses(&["Query"]);
     let filters = case.schema.uses(|instruction| {
         matches!(&instruction.operation, Operation::Query { query, .. } if *query == FILTERED)
     });

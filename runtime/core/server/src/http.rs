@@ -2393,7 +2393,7 @@ fn valid_media(value: &str) -> bool {
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
     };
-    value.len() <= 255
+    value.len() <= commonfabric_core_exec::runtime::MAX_MEDIA_TYPE
         && value
             .split_once('/')
             .is_some_and(|(kind, sub)| token(kind) && token(sub))

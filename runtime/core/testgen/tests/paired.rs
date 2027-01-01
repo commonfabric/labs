@@ -8,6 +8,7 @@
 //!
 //! - `TESTGEN_CASES` is the number of cases, and `TESTGEN_FROM` the first
 //!   seed. Use them for a longer run or to repeat one seed.
+//! - `TESTGEN_LIMITS` is the number of cases that stop at every fuel limit.
 //! - `TESTGEN_KNOWN=fail` also fails on the differences that `known.rs` lists.
 //! - `TESTGEN_EXCHANGE=both` generates policies that hold both kinds of
 //!   exchange rule. The order of such rules awaits a ruling, so the default
@@ -29,6 +30,7 @@ use commonfabric_core_testgen::{
 use interpreters::{
     Outcome,
     compare::{Check, Finding, Known, check},
+    executor,
 };
 
 fn variable(name: &str) -> Option<String> {
@@ -151,6 +153,50 @@ fn t_core_4_t_core_5_a_viewer_and_both_interpreters_agree_on_generated_handlers(
         }
         assert!(batches * 100 >= 2 * count * 4, "{batches} readable batches");
     }
+}
+
+/// Runs a case at every fuel limit that one of its runs can reach. Returns the
+/// first limit at which the viewer tells the executor's two runs apart.
+fn limit_that_tells(case: &mut Case) -> Option<u64> {
+    let states = [case.pair.left.clone(), case.pair.right.clone()];
+    let mut run = |budget| {
+        states.each_ref().map(|state| {
+            let run = executor::run(&case.schema, &mut case.pair.catalog, state, budget);
+            run.expect("a run that no harness error ends")
+        })
+    };
+    let most = run(case.budget).iter().map(|run| run.0.fuel.0).max();
+    (0..=most.unwrap_or(0)).find(|&budget| {
+        let [left, right] = run(budget);
+        left.1 != right.1
+    })
+}
+
+/// A limit is public. So where a run reaches it must not depend on what the
+/// viewer cannot read, unless the run's failure is hidden too.
+#[test]
+fn t_core_5_no_fuel_limit_tells_a_viewer_what_it_cannot_read() {
+    let from = number("TESTGEN_FROM").unwrap_or(0);
+    let count = number("TESTGEN_LIMITS").unwrap_or(300);
+    let results = spread(count, |index| {
+        let seed = from + index;
+        let case = || {
+            // Every second handler starts with a query, which the host charges.
+            let focus = seed.is_multiple_of(2).then_some("Query");
+            let length = (seed % 6) as usize;
+            let shape = Shape { length, focus };
+            let mut case = Case::new(&mut Choices::seeded(seed), shape, Exchange::None);
+            case.budget = case.budget.min(1_000);
+            case
+        };
+        named(&format!("seed {seed}"), || limit_that_tells(&mut case()))?;
+        let mut case = case();
+        reduce(&mut case, |case| limit_that_tells(case).is_some());
+        let limit = limit_that_tells(&mut case);
+        Some(format!("seed {seed} {limit:?}\n{}", render::case(&case)))
+    });
+    let failed: Vec<_> = results.into_iter().flatten().collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
 /// A handler generated for one operation runs it on every path that

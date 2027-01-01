@@ -51,12 +51,6 @@ pub struct Observation {
     pub fuel: Option<u64>,
 }
 
-impl Observation {
-    pub fn exhausted(&self) -> bool {
-        self.delivered.contains("FuelExhausted")
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Outcome {
     Completed,

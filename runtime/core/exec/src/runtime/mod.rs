@@ -54,6 +54,8 @@ pub(crate) use machine::{ExecutionOrigin, Handed, KnownWrites, Positions, QueryI
 pub(crate) use value::ScanRows;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use value::join_nested_labels;
+
+pub use commonfabric_core_oplib::collections::MAX_MEDIA_TYPE;
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
 pub use withheld::{Source as WithheldSource, Withheld};
 pub use world::*;

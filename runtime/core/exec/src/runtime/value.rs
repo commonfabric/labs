@@ -118,6 +118,7 @@ impl LocalCollection {
             self.datum.height = child.height + 1;
         }
         self.datum.nested_aliases |= child.has_aliases();
+        self.datum.reasons |= child.reasons;
     }
 }
 
@@ -128,17 +129,20 @@ pub(super) struct CollectionIndex {
     pub scanned: usize,
     heights: [u16; commonfabric_core_oplib::collections::MAX_DEPTH],
     aliases: usize,
+    reasons: usize,
 }
 
 impl CollectionIndex {
     pub fn add(&mut self, value: &Datum) {
         self.heights[value.height] += 1;
         self.aliases += usize::from(value.has_aliases());
+        self.reasons += usize::from(value.reasons);
     }
 
     pub fn remove(&mut self, value: &Datum) {
         self.heights[value.height] -= 1;
         self.aliases -= usize::from(value.has_aliases());
+        self.reasons -= usize::from(value.reasons);
     }
 
     pub fn apply(&self, datum: &mut Datum) {
@@ -148,6 +152,7 @@ impl CollectionIndex {
             .rposition(|n| *n > 0)
             .map_or(0, |i| i + 1);
         datum.nested_aliases = self.aliases != 0;
+        datum.reasons = self.reasons != 0;
     }
 }
 
@@ -215,6 +220,8 @@ pub struct Datum {
     // Put the discriminant niche first on Wasm so Option and Result
     // can copy the remaining fields together.
     nested_aliases: bool,
+    /// Whether this value, or one that it holds, can be an unavailable reason.
+    reasons: bool,
     /// Not meaningful in a part of a container that has an `alias`: the
     /// collection behind the alias has the data (`held`).
     pub value: Rc<Value>,
@@ -222,6 +229,13 @@ pub struct Datum {
     height: usize,
     pub label: TimedLabel,
     pub(super) alias: Option<Weak<RefCell<LocalCollection>>>,
+}
+
+/// What a value keeps about everything that it holds.
+struct Shape {
+    height: usize,
+    aliases: bool,
+    reasons: bool,
 }
 
 impl fmt::Debug for Datum {
@@ -281,13 +295,18 @@ impl Datum {
 
     /// Labels a scalar or the shape of a compound value.
     pub fn new(value: Value, label: TimedLabel) -> Self {
-        let (height, nested_aliases) = value.shape();
+        let Shape {
+            height,
+            aliases,
+            reasons,
+        } = value.shape();
         Self {
             value: Rc::new(value),
             label,
             query_cursor: None,
             height,
-            nested_aliases,
+            nested_aliases: aliases,
+            reasons,
             alias: None,
         }
     }
@@ -300,6 +319,7 @@ impl Datum {
             query_cursor: self.query_cursor.clone(),
             height: self.height,
             nested_aliases: self.nested_aliases,
+            reasons: self.reasons,
             alias: self.alias.clone(),
         }
     }
@@ -308,6 +328,7 @@ impl Datum {
     pub(super) fn leaf(value: Rc<Value>, label: TimedLabel) -> Self {
         debug_assert!(value.children().next().is_none());
         Self {
+            reasons: matches!(*value, Value::Reason(_)),
             value,
             label,
             query_cursor: None,
@@ -338,6 +359,7 @@ impl Datum {
         self.value = other.value.clone();
         self.height = other.height;
         self.nested_aliases = other.nested_aliases;
+        self.reasons = other.reasons;
     }
 
     pub(super) fn fits_child(&self) -> bool {
@@ -345,7 +367,10 @@ impl Datum {
     }
 
     pub(super) fn refresh_shape(&mut self) {
-        (self.height, self.nested_aliases) = self.value.shape();
+        let shape = self.value.shape();
+        self.height = shape.height;
+        self.nested_aliases = shape.aliases;
+        self.reasons = shape.reasons;
     }
 
     /// Compares what equality leaves out, except for the collections that the
@@ -354,11 +379,18 @@ impl Datum {
     pub(super) fn same_shape(&self, other: &Self) -> bool {
         self.height == other.height
             && self.nested_aliases == other.nested_aliases
+            && self.reasons == other.reasons
             && self.query_cursor == other.query_cursor
     }
 
     pub(super) fn has_aliases(&self) -> bool {
         self.alias.is_some() || self.nested_aliases
+    }
+
+    /// Whether this value, or one that it holds, can be an unavailable reason. If
+    /// not, no walk through the value is needed to tell.
+    pub(crate) fn may_hold_reason(&self) -> bool {
+        self.reasons
     }
 
     /// The instance that this reference names, if it is one and is present.
@@ -428,14 +460,18 @@ impl Value {
     }
 
     /// Collects shape properties in one traversal of the immediate children.
-    fn shape(&self) -> (usize, bool) {
-        let mut height = 0;
-        let mut aliases = false;
+    fn shape(&self) -> Shape {
+        let mut shape = Shape {
+            height: 0,
+            aliases: false,
+            reasons: matches!(self, Self::Reason(_)),
+        };
         for child in self.children() {
-            height = height.max(child.height.saturating_add(1));
-            aliases |= child.has_aliases();
+            shape.height = shape.height.max(child.height.saturating_add(1));
+            shape.aliases |= child.has_aliases();
+            shape.reasons |= child.reasons;
         }
-        (height, aliases)
+        shape
     }
 
     /// Estimates the allocation of this value's own data and shared child slots.

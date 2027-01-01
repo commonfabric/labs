@@ -2566,20 +2566,10 @@ impl Read<'_, '_> {
                 stored,
                 self.labels,
             )?;
-            let mut remaining = self.fuel.remaining();
-            let reason = crate::availability::nested(&value, self.labels, &mut remaining, 0)
-                .map_err(|error| {
-                    use crate::availability::TraversalError;
-                    match error {
-                        TraversalError::Depth => self.bound(
-                            Limit::ValueDepth,
-                            commonfabric_core_oplib::collections::MAX_DEPTH as u64,
-                        ),
-                        TraversalError::Fuel => self.out_of_fuel(),
-                        TraversalError::Policy => Refusal::Refused,
-                    }
-                })?;
-            self.charge((self.fuel.remaining() - remaining).saturating_sub(1) as usize)?;
+            // The reader may not be allowed to know how long a list in this field
+            // is, so what it holds must not decide the charge.
+            let reason = crate::availability::within(&value, self.labels)
+                .map_err(crate::availability::TraversalError::refusal)?;
             if let Some(reason) = reason {
                 self.counts.unavailable = crate::availability::Unavailable::first(
                     self.counts.unavailable.take().into_iter().chain([reason]),
@@ -2983,10 +2973,11 @@ impl Read<'_, '_> {
             trace.extend_reads(run.observations);
         }
         self.counts.function_steps += run.fuel_used;
+        // What the function read decides the charge, so a limit depends on it too.
+        self.observe(&run.fuel_label)?;
         if self.fuel.charge(run.fuel_used).is_err() {
             return Err(self.out_of_fuel());
         }
-        self.observe(&run.fuel_label)?;
         if let Some((limit, value)) = run.bound {
             self.bound(limit, value);
         }

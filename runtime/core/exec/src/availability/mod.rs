@@ -126,6 +126,19 @@ impl TraversalError {
     }
 }
 
+/// The reason that a stored value, or one that it holds, is unavailable. A value
+/// that holds none costs the same whatever its size.
+pub(crate) fn within(
+    value: &Datum,
+    labels: &mut LabelDictionary,
+) -> Result<Option<Unavailable>, TraversalError> {
+    if !value.may_hold_reason() {
+        debug_assert!(value.reason().is_none());
+        return Ok(None);
+    }
+    nested(value, labels, &mut { u64::MAX }, 0)
+}
+
 /// Bounds traversal of an untrusted operand and preserves enclosing labels.
 pub(crate) fn nested(
     value: &Datum,
