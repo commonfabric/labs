@@ -3076,8 +3076,9 @@ children.
 A write to a field with `Confidential` or `MaxConfidentiality` shows at once if
 the readers of the new value fit the field. If they do not, the page shows
 nothing and the server decides about the write. A write waits for the server if
-the field records who wrote it (`AuthoredByCurrentUser`), limits which handlers
-may write it (`WriteAuthorizedBy`) or asks for other evidence about its value
+the field records who wrote it or for whom (`AuthoredByCurrentUser`,
+`AuthoredForCurrentUser`), limits which handlers may write it
+(`WriteAuthorizedBy`) or asks for other evidence about its value
 (`RequiresIntegrity`).
 
 A handler can use `ctx.time` (whole seconds) or `Date.now()` (those seconds
