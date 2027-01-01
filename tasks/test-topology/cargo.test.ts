@@ -2,10 +2,17 @@ import { removeDirectory } from "@commonfabric/test-support/remove-directory";
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
+import { census, standIn } from "@commonfabric/ci/selection/census";
+import { emptyManifest } from "@commonfabric/ci/selection/manifest";
+import { deriveDials } from "@commonfabric/ci/selection/policy";
+import { testIdentityKey } from "@commonfabric/test-support/records";
+import { LABS_DIALS } from "../ci-repository.ts";
 import { crateMembers, loadCargoSuites } from "./cargo.ts";
 
 /** The root of this checkout, wherever the tests run from. */
 const ROOT = fromFileUrl(new URL("../../", import.meta.url)).replace(/\/$/, "");
+
+const DIALS = deriveDials(LABS_DIALS);
 
 describe("cargo", () => {
   describe("loadCargoSuites()", () => {
@@ -78,6 +85,33 @@ describe("cargo", () => {
       const checks = reached("cargo-checks", "runtime/core/kernel/src/lib.rs");
       expect(checks).toContain("wasm-library-tests");
       expect(checks).toContain("native-compiler-agreement");
+      for (
+        const file of [
+          "runtime/core/store/src/binding/connection.rs",
+          "runtime/core/server/src/directory/routing.rs",
+          "patterns/apps/topics/board.ts",
+          "patterns/system/fabrichat/rows.tsx",
+          "patterns/apps/lunch-poll/main.tsx",
+          "patterns/system/home/model.ts",
+          "patterns/system/proposals/main.tsx",
+          "runtime/core/Cargo.lock",
+          "runtime/client/bench/work-limits.json",
+          "runtime/client/scripts/reviewed-actions.rs",
+          "runtime/client/src/trusted/interaction.ts",
+          "runtime/core/Cargo.toml",
+          "runtime/core/rust-toolchain.toml",
+          "deno.jsonc",
+          "deno.lock",
+          "runtime/client/deno.jsonc",
+          "runtime/client/integration/browser.ts",
+          "runtime/client/src/address/mod.ts",
+        ]
+      ) {
+        expect([file, reached("cargo-checks", file).includes("work-limits")])
+          .toEqual([file, true]);
+      }
+      expect(reached("cargo-checks", "patterns/apps/calendar/main.tsx"))
+        .not.toContain("work-limits");
       expect(checks).toContain("compare-row-plans");
       expect(checks).toContain("check-system-patterns");
       // A pattern's own change leaves the compiler as it is.
@@ -114,6 +148,65 @@ describe("cargo", () => {
       expect(checks).not.toContain("review-lockfile");
       expect(reached("cargo-checks", "runtime/core/oplib/Cargo.toml"))
         .toContain("review-lockfile");
+    });
+
+    it("makes a crate's integration tests mandatory where the crate or what they test changes", async () => {
+      const cargo = (await loadCargoSuites(ROOT))
+        .find((suite) => suite.id === "cargo")!;
+      const program = (file: string) => `runtime/core/${file}`;
+      const mutations = program("testgen/tests/mutations.rs");
+      const reached = (file: string) =>
+        cargo.unitsForChange!(new Set([program(file)]));
+      // The mandatory tests of a pull request that changes `file` alone.
+      const test = {
+        k: "unit",
+        s: "core",
+        n: `${mutations}::t_verify_2_every_reason_has_a_mutation`,
+      };
+      const mandatory = (file: string) =>
+        census(
+          [cargo],
+          {
+            ...emptyManifest(DIALS, new Map()),
+            entries: [{
+              ...standIn(cargo, mutations, [], DIALS),
+              test,
+            }],
+          },
+          new Set([program(file)]),
+          new Set(cargo.units),
+          DIALS,
+          new Map(),
+        ).mandatory;
+      for (
+        const file of [
+          "verify/src/plan.rs",
+          "testgen/src/mutations.rs",
+          "reference/src/lib.rs",
+          "ir/src/plan/function.rs",
+        ]
+      ) {
+        expect([file, mandatory(file).get(testIdentityKey(test))])
+          .toEqual([file, "changed"]);
+      }
+      for (const file of ["server/src/lib.rs", "testgen/tests/plans.rs"]) {
+        expect([file, mandatory(file).has(testIdentityKey(test))])
+          .toEqual([file, false]);
+      }
+      expect(reached("testgen/README.md")).toEqual([]);
+
+      const verify = ["compare", "static_derivations", "upgrade"]
+        .map((name) => program(`verify/tests/${name}.rs`));
+      expect(reached("verify/src/plan.rs")).toEqual(
+        expect.arrayContaining(verify),
+      );
+      // One of them is built from a module of the reference interpreter.
+      expect(reached("reference/src/plan_exec/mod.rs")).toContain(verify[1]);
+      expect(reached("abi/tests/source.hex")).toContain(
+        program("abi/tests/source.rs"),
+      );
+      // The score chooses among the tests of a crate that takes long.
+      expect(reached("server/src/lib.rs")).toEqual([]);
     });
 
     it("reaches the test programs that read or start what is outside their crate", async () => {

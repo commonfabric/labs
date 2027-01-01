@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{Datum, Value, runtime::Versioned};
 use commonfabric_core_kernel::{IntegrityPattern, Label};
+use std::collections::BTreeSet;
 
 type Floors = ir::PlanTable<ir::PolicyId, Vec<IntegrityPattern>>;
 
@@ -79,29 +80,28 @@ pub fn integrity_floor(
     Ok(floor)
 }
 
-/// Withholds each value that a page gives to an input of `part` without the
+/// Returns true if each value that a page gives to an input of `part` has the
 /// integrity that the input requires, by the floors of the part (§8.10.3,
-/// `08-10-validation-at-boundaries.md`). The rest of the part goes on without
-/// it, as without a value that its viewer may not read (VIEW-83).
-pub fn withhold_unmet(
+/// `08-10-validation-at-boundaries.md`).
+pub fn meets_requirements(
     part: &ir::ExecutablePlan,
     floors: &ir::PlanTable<ir::PolicyId, Clearance>,
-    inputs: &mut ir::PlanTable<ir::InputId, Datum>,
+    inputs: &ir::PlanTable<ir::InputId, Datum>,
     labels: &LabelDictionary,
-) {
-    for (id, value) in inputs.iter_mut() {
+) -> bool {
+    let met = inputs.iter().all(|(id, value)| {
         let required = part.inputs.get(id).and_then(|i| i.requires_integrity);
-        let met = required.is_none_or(|policy| {
+        required.is_none_or(|policy| {
             floors
                 .get(&policy)
                 .is_some_and(|floor| labels.satisfies_integrity_id(floor, &value.label) == Ok(true))
-        });
-        if !met && !value.withheld() {
-            super::Cause::Integrity.refused();
-            let reason = Value::Reason(ir::UnavailableReason::Refused);
-            *value = Datum::new(reason, value.label.clone());
-        }
+        })
+    });
+    if !met {
+        // Only the diagnosis needs it. The part shows nothing.
+        super::Cause::Integrity.refused();
     }
+    met
 }
 
 impl Session {
@@ -179,10 +179,67 @@ impl PartPolicies {
         &self.floors
     }
 
+    /// The declared label of a field of this part, including the floor of
+    /// its relation, as for a column in the browser's world.
+    pub fn field_label(
+        &self,
+        part: &ir::ExecutablePlan,
+        binding: &ir::FieldUse,
+        labels: &mut LabelDictionary,
+    ) -> Option<TimedLabel> {
+        let relation = part.relations.get(&binding.relation)?;
+        let field = relation.fields.get(&binding.field)?;
+        let public = labels.public();
+        let get = |id: Option<ir::PolicyId>| match id {
+            None => Some(&public),
+            Some(id) => self.ceilings.get(&id),
+        };
+        let floor = get(relation.policies.declared_floor)?;
+        super::join(labels, floor, get(field.floor)?).ok()
+    }
+
     /// Gives these policies to the world in which the part runs.
     pub fn enter(&self, world: &mut World) {
         world.policies = self.ceilings.clone();
         world.integrity = self.floors.clone();
+    }
+
+    /// Labels the lists that the page does not pass to the part, as `resolve` does
+    /// for a page. Each program numbers its own lists, so the label that the page
+    /// has under such a number can belong to another list. A list whose policy does
+    /// not resolve gets no label, and a read of it is then refused.
+    pub fn label_own_lists(
+        &self,
+        part: &ir::ExecutablePlan,
+        passed: &BTreeSet<ir::RelationId>,
+        world: &mut World,
+        labels: &LabelDictionary,
+    ) {
+        let public = labels.public();
+        let get = |policy: Option<ir::PolicyId>| match policy {
+            Some(policy) => self.ceilings.get(&policy),
+            None => Some(&public),
+        };
+        for (&relation, def) in &part.relations {
+            if passed.contains(&relation) && world.existence.contains_key(&relation) {
+                continue;
+            }
+            let policies = &def.policies;
+            let existence = get(policies.existence);
+            // PLAN-87 binds the default membership ceiling to the collection floor.
+            let ceiling = match policies.write_ceiling {
+                None if policies.existence == policies.declared_floor => existence,
+                ceiling => get(ceiling),
+            };
+            if let (Some(existence), Some(ceiling)) = (existence, ceiling) {
+                if world.existence.get(&relation) != Some(existence) {
+                    world.existence.insert(relation, existence.clone());
+                }
+                world.existence_ceilings.insert(relation, ceiling.clone());
+            } else {
+                world.existence.remove(&relation);
+            }
+        }
     }
 }
 
@@ -325,7 +382,12 @@ mod tests {
         let session = Session::authenticated(
             "viewer".into(),
             labels.public(),
-            Clearance::new(&make_principal(0, &user), &[], MemoPosition::default()),
+            Clearance::new(
+                &make_principal(0, &user),
+                &[],
+                MemoPosition::default(),
+                None,
+            ),
             Vec::new(),
             Vec::new(),
             0,

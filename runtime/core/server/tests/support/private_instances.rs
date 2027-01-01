@@ -1,8 +1,9 @@
 //! A page that shows its reader a value of an instance that only they can open.
 
 use super::{
-    instance_bindings::{designate, instance, open_view, pattern, save_as, space_for_root},
-    part_lookups::{call, paint, times},
+    instance_bindings::{designate, instance, open, pattern, save_as, space_for_root},
+    part_lookups::{call, times},
+    socket::paint,
     *,
 };
 use commonfabric_core_protocol::argument::Argument;
@@ -23,7 +24,6 @@ async fn a_private_value_of_another_space_leaves_the_rest_of_its_page() {
     let text = "<p>{s.mine.line}</p>";
     let button = "<cf-copy-button text={s.mine.line}/>";
     let tab = "<cf-tab value={s.mine.line}>One</cf-tab>";
-    let mut wrong = vec![];
     // The reader is the person who made the page, or another one.
     for (rooted, reader) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
         for (content, shown) in [
@@ -73,23 +73,13 @@ export const Page = pattern((s:PatternState<State>)=>({{
             };
             call(&mut person, app, "connect", 7, vec![("notebook", instance)]).await;
 
-            let view = lock.views.active["entry#Page.[UI]"];
-            let request = subscription(app.0, app.1, view);
-            let url = format!("ws://{}/ws", server.addr);
-            let mut page = socket::authenticate_url(url.clone(), reader).await;
-            let sent = open_view(&mut page, request.clone()).await;
-            let ServerMessage::First(_) = sent else {
-                wrong.push(format!("{case}: {sent:?}"));
-                continue;
-            };
+            let sent = open(&server, reader, app, &lock).await;
+            assert!(matches!(sent, ServerMessage::First(_)), "{case}: {sent:?}");
             let painted = paint(&mut Default::default(), &sent.encode().unwrap());
             let counts = ["Around", "a private line"].map(|text| times(&painted, text));
-            if counts != [1, shown] {
-                wrong.push(format!("{case}: painted {counts:?}"));
-            }
+            assert_eq!(counts, [1, shown], "{case}");
 
-            let mut page = socket::authenticate_url(url, 3).await;
-            let sent = open_view(&mut page, request).await.encode().unwrap();
+            let sent = open(&server, 3, app, &lock).await.encode().unwrap();
             let painted = paint(&mut Default::default(), &sent);
             assert_eq!(times(&painted, "Around"), 1, "{case}");
             assert_eq!(times(&sent, "a private line"), 0, "{case}");
@@ -97,5 +87,4 @@ export const Page = pattern((s:PatternState<State>)=>({{
             assert!(!sent.windows(line.len()).any(|part| part == line), "{case}");
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
 }

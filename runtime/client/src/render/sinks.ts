@@ -31,27 +31,6 @@ export class TrustedValue {
   }
 }
 
-/** Words that the page shows for a value that its reader may not see. */
-export const WITHHELD_TEXT = "Not shown to you";
-
-/**
- * Stands for a value that is unavailable. Decoders return it instead of a
- * string, so that a text that reads "refused" stays a text.
- */
-export class UnavailableValue {
-  readonly #reason: string;
-
-  /** Constructs an instance from the reason that the core sent. */
-  constructor(reason: string) {
-    this.#reason = reason;
-  }
-
-  /** Why the value is unavailable. */
-  get reason(): string {
-    return this.#reason;
-  }
-}
-
 /** Host hooks for properties and event arguments on registered components. */
 export interface ComponentBindingRegistry {
   /** Registers browser controls before the renderer clones its first template. */
@@ -210,12 +189,13 @@ const SAFE_PROPERTIES = new Set([
 const componentProperties = new Map<string, readonly string[]>([
   ["cf-avatar", "alt name size".split(" ")],
   ["cf-badge", "color removable size variant".split(" ")],
+  ["cf-author", ["value"]],
   ["cf-button", "color disabled name outline size type variant".split(" ")],
   ["cf-card", "clickable".split(" ")],
   ["cf-cell-link", "cell label link spaceName static".split(" ")],
   [
     "cf-cfc-authorship",
-    "allowLiteralText author authorName avatar badgePlacement requiredTextIntegrity value verifyTextIntegrity"
+    "allowLiteralText author authorName badgePlacement requiredTextIntegrity value verifyTextIntegrity"
       .split(" "),
   ],
   ["cf-cfc-label", "atom kind text value variant".split(" ")],
@@ -243,6 +223,7 @@ const componentProperties = new Map<string, readonly string[]>([
       .split(" "),
   ],
   ["cf-heading", "level noMargin".split(" ")],
+  ["cf-hover-reveal", ["revealed"]],
   [
     "cf-hstack",
     "align gap justify padding pb pl pr pt px py reverse wrap".split(" "),
@@ -262,10 +243,14 @@ const componentProperties = new Map<string, readonly string[]>([
     "allowRepeat alt code ctrl ignoreEditable meta name preventDefault shift stopPropagation"
       .split(" "),
   ],
-  ["cf-link-preview", "url".split(" ")],
   [
     "cf-list-item",
     "description disabled expandable expanded label".split(" "),
+  ],
+  [
+    "cf-access",
+    "accessAct accessSubject accessSpace accessRole accessLimit accessUntil accessMembers"
+      .split(" "),
   ],
   ["cf-principal", []],
   ["cf-principal-input", []],
@@ -294,6 +279,7 @@ const componentProperties = new Map<string, readonly string[]>([
   ],
   ["cf-people", "addresses max principals".split(" ")],
   ["cf-render", "cell variant".split(" ")],
+  ["cf-progress", "indeterminate max value".split(" ")],
   ["cf-resizable-handle", ["withHandle"]],
   [
     "cf-resizable-panel",
@@ -404,11 +390,6 @@ function textOrAttributeWriter(
 ): Write {
   if (name === undefined) {
     return (value) => {
-      if (value instanceof UnavailableValue) {
-        const withheld = sink.kind === "Text" && value.reason === "refused";
-        node.textContent = withheld ? WITHHELD_TEXT : "";
-        return true;
-      }
       const text = sink.kind === "Trusted"
         ? TrustedValue.read(value, sink.policy)
         : sink.kind === "Text"

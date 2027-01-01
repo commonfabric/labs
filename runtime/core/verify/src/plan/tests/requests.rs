@@ -192,3 +192,199 @@ fn a_list_can_leave_out_a_row_with_its_reply_but_not_a_reply() {
         plan.functions.pop();
     });
 }
+
+/// The rule receives a text and its digest. The consumer supplies only the
+/// text and reads the vector from the bytes in the fixed response row.
+#[test]
+fn an_embedding_request_checks_the_text_the_bound_vector_and_the_response_row() {
+    let mut plan = requests();
+    let bytes = TypeId(plan.types.len() as u32);
+    let vector = TypeId(bytes.0 + 1);
+    let signature = TypeId(vector.0 + 1);
+    let replies = plan.relations.get_mut(&REPLIES).unwrap();
+    let row = replies.row_type;
+    let column = replies.fields.remove(&ExecutablePlan::REPLY).unwrap();
+    let reply = column.ty.ty;
+    plan.types.extend([
+        TypeDef::Bytes,
+        TypeDef::Vector {
+            source: VectorSource::Embedding {
+                sink: "encoder".into(),
+                repeatable: true,
+            },
+        },
+        TypeDef::Signature {
+            parameters: vec![row],
+            result: UNIT,
+        },
+    ]);
+    let TypeDef::Record { fields } = &mut plan.types[reply.0 as usize] else {
+        unreachable!()
+    };
+    fields.get_mut(&2).unwrap().ty = vector;
+    let TypeDef::Row { fields } = &mut plan.types[row.0 as usize] else {
+        unreachable!()
+    };
+    fields.clear();
+    for i in 0..11 {
+        let ty = if matches!(i, 3 | 4 | 6 | 8 | 9) {
+            INT
+        } else {
+            bytes
+        };
+        let ty = FieldType {
+            optional: i >= 9,
+            ..field(ty)
+        };
+        fields.insert(FieldId(i), ty.clone());
+        replies.fields.insert(
+            FieldId(i),
+            FieldDef {
+                ty,
+                ..column.clone()
+            },
+        );
+    }
+    let receiver = HandlerId(3);
+    let receive = FunctionId(plan.functions.len() as u32 - 1);
+    plan.functions.insert(
+        receive.0 as usize,
+        function(signature, vec![row], FunctionKind::Handler),
+    );
+    plan.handlers.insert(
+        receiver,
+        HandlerDef {
+            function: receive,
+            argument_row_type: row,
+            bound: false,
+            ..plan.handlers[&RECEIVE].clone()
+        },
+    );
+    plan.effects.insert(
+        EffectId(RULE.0),
+        EffectDef {
+            response: row,
+            receiver,
+            sink: "encoder".into(),
+            ..plan.effects[&EFFECT].clone()
+        },
+    );
+    plan.queries.get_mut(&ASK).unwrap().parameters = [STRING, bytes]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ty)| Parameter {
+            id: ParameterId(i as u32),
+            ty,
+            source: ParameterSource::Caller,
+        })
+        .collect();
+    let constant = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String {
+            value: "needle".into(),
+        },
+    });
+    let key = ask(&mut plan);
+    key.effects.reads.fields = PlanKeys::from([FieldUse {
+        relation: REPLIES,
+        field: FieldId(10),
+    }]);
+    key.body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant }),
+        instruction(
+            Some(reply),
+            Operation::Request {
+                rule: RULE,
+                arguments: vec![ValueId(1)],
+                owner: Some(ValueId(0)),
+            },
+        ),
+    ];
+    key.body.exit = Exit::Return {
+        value: Some(ValueId(2)),
+    };
+
+    mutation(&plan, InvalidRule, |plan| {
+        let Operation::Request { arguments, .. } = &mut ask(plan).body.instructions[1].operation
+        else {
+            unreachable!()
+        };
+        arguments.clear();
+    });
+    mutation(&plan, OperandType, |plan| {
+        let Operation::Request { arguments, .. } = &mut ask(plan).body.instructions[1].operation
+        else {
+            unreachable!()
+        };
+        arguments[0] = ValueId(0);
+    });
+    mutation(&plan, ResultType, |plan| {
+        plan.effects.get_mut(&EffectId(RULE.0)).unwrap().sink = "other".into();
+    });
+    mutation(&plan, InvalidRule, |plan| {
+        let column = FieldId(10);
+        let TypeDef::Row { fields } = &mut plan.types[row.0 as usize] else {
+            unreachable!()
+        };
+        fields.get_mut(&column).unwrap().ty = INT;
+        plan.relations
+            .get_mut(&REPLIES)
+            .unwrap()
+            .fields
+            .get_mut(&column)
+            .unwrap()
+            .ty
+            .ty = INT;
+    });
+}
+
+#[test]
+fn an_agent_output_can_omit_the_class_but_cannot_change_its_meaning() {
+    use commonfabric_core_ir::agent::AgentFailure;
+    let mut plan = fixture();
+    let progress = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(STRING)), (1, field(NUMBER)), (2, field(NUMBER))].into(),
+    });
+    let class = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Enum {
+        cases: AgentFailure::ALL
+            .map(|c| (c as u32, Text::from(c.name())))
+            .into(),
+    });
+    let optional = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let output = TypeId(plan.types.len() as u32);
+    let mut fields = PlanTable::from([
+        (0, optional(STRING)),
+        (1, field(BOOL)),
+        (2, optional(progress)),
+        (3, optional(STRING)),
+    ]);
+    let check = |plan: &ExecutablePlan, fields: &PlanTable<u32, FieldType>, agent| {
+        let mut plan = plan.clone();
+        plan.types.push(TypeDef::Record {
+            fields: fields.clone(),
+        });
+        let budget = schema::Budget::default();
+        let schema = Schema::new(&plan, vec![], &budget, false).unwrap();
+        schema.rule_output(output, agent)
+    };
+    assert_eq!(check(&plan, &fields, true), Ok(()));
+    fields.insert(4, optional(class));
+    assert_eq!(check(&plan, &fields, true), Ok(()));
+    assert_eq!(check(&plan, &fields, false), Err(InvalidRule));
+    fields.insert(4, field(class));
+    assert_eq!(check(&plan, &fields, true), Err(InvalidRule));
+    fields.insert(4, optional(STRING));
+    assert_eq!(check(&plan, &fields, true), Err(InvalidRule));
+    fields.insert(4, optional(class));
+    let TypeDef::Enum { cases } = &mut plan.types[class.0 as usize] else {
+        unreachable!()
+    };
+    cases.insert(AgentFailure::Limit as u32, Text::from("retry"));
+    assert_eq!(check(&plan, &fields, true), Err(InvalidRule));
+}

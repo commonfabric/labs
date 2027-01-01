@@ -115,6 +115,7 @@ impl SubscriptionManager {
             refused: false,
         };
         let delivery = refresh(
+            id,
             &mut self.renderer,
             &mut entry,
             evaluator,
@@ -172,7 +173,7 @@ impl SubscriptionManager {
             evaluator.query_bindings = query_bindings;
             evaluator.audit = audit;
             evaluator.policies = policies.or(Some(&world.policies));
-            let delivery = refresh(&mut renderer, &mut entry, &evaluator, &mut frame)?;
+            let delivery = refresh(id, &mut renderer, &mut entry, &evaluator, &mut frame)?;
             pending.insert(id, (entry, delivery));
         }
         self.renderer = renderer;
@@ -260,13 +261,13 @@ impl BrowserMounts {
         if let Some(scene) = scene {
             entry.mounted = self
                 .renderer
-                .render(entry.mounted.as_deref(), scene, &mut batch)?
+                .render(id, entry.mounted.as_deref(), scene, &mut batch)?
                 .map(Rc::new);
             entry.refused = false;
         } else {
             entry.remove(&mut batch.changes);
             if !entry.refused {
-                batch.changes.push(Change::Refused { event: None });
+                batch.changes.push(Change::ViewRefused { subscription: id });
             }
             entry.refused = true;
         }
@@ -277,6 +278,16 @@ impl BrowserMounts {
         if let Some(mut entry) = self.entries.remove(&id) {
             entry.remove(changes);
         }
+    }
+
+    /// The texts that the person entered in the fields of the page.
+    pub(crate) fn typed(&self) -> &render::Typed {
+        &self.renderer.typed
+    }
+
+    /// Counts texts together with the rest of the page.
+    pub(crate) fn share_typed(&mut self, page: &Self) {
+        self.renderer.typed = page.renderer.typed.clone();
     }
 
     /// Moves the mounts of one subscription out.
@@ -369,26 +380,6 @@ fn shareable(plan: &ExecutablePlan, id: QueryId, seen: &mut PlanKeys<QueryId>) -
         })
 }
 
-fn output_readable(
-    output: &QueryOutput,
-    clearance: &Clearance,
-    labels: &mut LabelDictionary,
-) -> Result<bool, Refusal> {
-    let refused = |_| Refusal::Refused;
-    if !labels
-        .can_access_id(clearance, &output.existence)
-        .map_err(refused)?
-    {
-        return Ok(false);
-    }
-    for row in &output.rows {
-        if !cfc::readable(&row.record, clearance, labels).map_err(refused)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 struct Computation {
     query: QueryId,
     params: Vec<Datum>,
@@ -401,6 +392,36 @@ struct Frame<'a> {
     counters: &'a mut EvalCounters,
     fuel: u64,
     shared: Vec<Computation>,
+    releasing: bool,
+    missing_member: bool,
+}
+
+/// A provider may have other views that need the instance even when
+/// this one can draw from the plan alone (CLIENT-41).
+fn needs_member(plan: &ExecutablePlan, view: &ViewDef) -> bool {
+    let mut pending = vec![view];
+    let mut seen = PlanKeys::new();
+    while let Some(view) = pending.pop() {
+        for dependency in &view.inputs {
+            match dependency {
+                ViewInput::View { view } if seen.insert(*view) => pending.push(&plan.views[view]),
+                ViewInput::Relation { .. }
+                | ViewInput::ThroughField { .. }
+                | ViewInput::Override { .. }
+                | ViewInput::NextExpiry { .. }
+                | ViewInput::Members { .. } => return true,
+                ViewInput::Binding { input }
+                | ViewInput::BindingRelation { input, .. }
+                | ViewInput::MirrorPosition { input }
+                    if plan.inputs[input].wish.is_none() =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 impl<'a> Frame<'a> {
@@ -410,6 +431,8 @@ impl<'a> Frame<'a> {
             counters,
             fuel,
             shared: Vec::new(),
+            releasing: false,
+            missing_member: false,
         }
     }
 
@@ -431,10 +454,6 @@ impl<'a> Frame<'a> {
                         &computed.viewer,
                         self.labels,
                     )
-                    && let Ok(output) = &computed.output
-                    // A view replaces what its reader may not read, so another
-                    // person can use only a result that they may read whole.
-                    && output_readable(output, evaluator.session.clearance(), self.labels)?
                 {
                     return computed.output.clone();
                 }
@@ -499,6 +518,11 @@ impl<'a> Frame<'a> {
         args: &[Datum],
         display: &Clearance,
     ) -> Result<(), Refusal> {
+        // Check each view as the template selects it. A member's
+        // adapter can select a list or a region with its own inputs.
+        if self.missing_member && needs_member(evaluator.plan(), view) {
+            return Err(Refusal::Missing);
+        }
         let label = evaluator.view_label(&view.label, view.query, args, self.labels)?;
         if self.allowed(evaluator.session.clearance(), display, &label)? {
             Ok(())
@@ -573,42 +597,42 @@ impl<'a> Frame<'a> {
                 if cfc::readable(value, viewer, self.labels).map_err(|_| Refusal::Refused)?
                     && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
                 {
-                    // Each place checks the value again before it shows it. The row
-                    // loses a value only if no place of the view may show it.
-                    let mut shown = None;
+                    // The renderer checks each hole again. A denied property
+                    // cannot erase text the same row shows in another hole.
+                    let mut shown = false;
+                    let mut withheld = false;
+                    let mut remove_field = false;
                     if let Some((template_id, template, targets)) = &template {
-                        for (hole_id, _) in
+                        for (hole_id, hole) in
                             template.holes.iter().filter(|(_, hole)| hole.field.0 == id)
                         {
                             let target = targets.get(hole_id).copied().unwrap_or_default();
-                            let shows = target
-                                .display(
-                                    *template_id,
-                                    *hole_id,
-                                    value,
-                                    evaluator,
-                                    display,
-                                    self.labels,
-                                )?
-                                .is_some();
-                            shown = Some(shows || shown == Some(true));
+                            let value_at_hole = target.display(
+                                *template_id,
+                                *hole_id,
+                                value,
+                                evaluator,
+                                display,
+                                self.labels,
+                            )?;
+                            if value_at_hole.is_some() {
+                                shown = true;
+                            } else if target.public_property(hole) {
+                                withheld = true;
+                            } else if self.releasing && !target.text_control(evaluator.plan(), hole)
+                            {
+                                return Err(Refusal::Refused);
+                            } else {
+                                remove_field = true;
+                            }
                         }
                     }
-                    if shown != Some(false) {
+                    if !remove_field && (shown || !withheld) {
                         continue;
                     }
-                    let fields = row.fields()?;
-                    filtered.get_or_insert_with(|| fields.clone()).remove(&id);
-                    continue;
                 }
-                // The row stays and says that this value is withheld (VIEW-83).
-                let place = &row.record.label;
-                let withheld = cfc::withheld(place, evaluator.session, self.labels)
-                    .map_err(|_| Refusal::Refused)?;
                 let fields = row.fields()?;
-                filtered
-                    .get_or_insert_with(|| fields.clone())
-                    .insert(id, withheld);
+                filtered.get_or_insert_with(|| fields.clone()).remove(&id);
             }
             let mut checked = row.clone();
             if let Some(fields) = filtered {
@@ -621,6 +645,7 @@ impl<'a> Frame<'a> {
 }
 
 fn refresh(
+    id: u32,
     renderer: &mut Renderer,
     entry: &mut Entry,
     evaluator: &Evaluator<'_>,
@@ -631,7 +656,7 @@ fn refresh(
     match evaluate(evaluator, request, frame, entry.mounted.as_ref()) {
         Ok((rows, scene)) => {
             delivery.deltas = diff_rows(&entry.rows, &rows)?;
-            renderer.diff(&mut entry.mounted, scene, &mut delivery.render)?;
+            renderer.diff(id, &mut entry.mounted, scene, &mut delivery.render)?;
             entry.rows = rows;
             entry.refused = false;
         }
@@ -647,7 +672,7 @@ fn refresh(
                 delivery
                     .render
                     .changes
-                    .push(Change::Refused { event: None });
+                    .push(Change::ViewRefused { subscription: id });
             }
             entry.refused = true;
         }
@@ -673,6 +698,7 @@ pub(crate) fn checked_scene(
 ) -> Result<render::Scene, Refusal> {
     let mut counters = EvalCounters::default();
     let mut frame = Frame::new(labels, &mut counters, budget);
+    frame.releasing = true;
     evaluate(evaluator, request, &mut frame, None).map(|(_, scene)| scene)
 }
 
@@ -684,6 +710,19 @@ pub(crate) fn compose(
     budget: u64,
 ) -> Result<render::Scene, Refusal> {
     compose_from(evaluator, request, labels, counters, budget, None)
+}
+
+pub(crate) fn compose_slot(
+    evaluator: &Evaluator,
+    request: &Subscription,
+    labels: &mut LabelDictionary,
+    counters: &mut EvalCounters,
+    budget: u64,
+    missing_member: bool,
+) -> Result<render::Scene, Refusal> {
+    let mut frame = Frame::new(labels, counters, budget);
+    frame.missing_member = missing_member;
+    evaluate(evaluator, request, &mut frame, None).map(|(_, scene)| scene)
 }
 
 pub(crate) fn compose_from(
@@ -760,6 +799,7 @@ fn evaluate(
         },
         &mut |template, id, target, datum| {
             let mut frame = frame.borrow_mut();
+            let hole = &plan.templates[&template].holes[&id];
             if let Some(shown) = target.display(
                 template,
                 id,
@@ -768,7 +808,6 @@ fn evaluate(
                 &request.display,
                 frame.labels,
             )? {
-                let hole = &plan.templates[&template].holes[&id];
                 if let SinkClass::Trusted { policy } = hole.sink
                     && let Value::Text(text) = &*datum.value
                 {
@@ -778,6 +817,11 @@ fn evaluate(
                     )));
                 }
                 Ok(Some(shown))
+            } else if frame.releasing
+                && !target.text_control(plan, hole)
+                && !target.public_property(hole)
+            {
+                Err(Refusal::Refused)
             } else {
                 Ok(None)
             }

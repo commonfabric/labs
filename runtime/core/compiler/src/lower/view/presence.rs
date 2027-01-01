@@ -142,6 +142,8 @@ impl Lower<'_, '_> {
         let function = self.finish(local, result.ty, false)?;
         self.sinks.push(Sink {
             write: false,
+            membership: false,
+            observes_replaced: false,
             direct: None,
             destination: Trace::new(),
             site: InstructionSite {
@@ -154,6 +156,7 @@ impl Lower<'_, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             ceiling: vec![],
+            writers: None,
             dynamic: true,
         });
         let inputs: Set<_> = queries

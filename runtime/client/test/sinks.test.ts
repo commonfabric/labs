@@ -7,7 +7,6 @@ import { TrustedValue } from "../src/mod.ts";
 import {
   elementAttributes,
   safeUrl,
-  UnavailableValue,
   writeAttribute,
 } from "../src/render/sinks.ts";
 import {
@@ -221,6 +220,37 @@ describe("sinks", () => {
         "relative",
       ]
     ) expect(safeUrl(value), value).toBe(false);
+  });
+
+  // The host draws the field for the address of a picture (CLIENT-92).
+  it("writes no part of the address field on <cf-file>", () => {
+    for (
+      const [property, accepted] of [
+        ["address", false],
+        ["value", false],
+        ["addPicture", false],
+        ["transfer", false],
+        ["downloadUrl", false],
+        ["name", true],
+      ] as const
+    ) {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Component",
+          component: "cf-file",
+          properties: new Map([[property, { kind: "Hole", hole: 0 }]]),
+          children: [],
+          events: new Map(),
+        }, [{ kind: "ComponentProperty", property }]),
+      );
+      const issues = renderer.apply([mount(1, 1), setHole(1, 0, "x")]);
+      expect(issues.length === 0, property).toBe(accepted);
+      for (const file of root.elements("cf-file")) {
+        expect(Reflect.get(file, property) === "x", property).toBe(accepted);
+      }
+    }
   });
 
   // An address in `src` is requested as soon as the view is drawn, and can
@@ -1106,34 +1136,6 @@ describe("sinks", () => {
     expect(() => decodeServerMessage(bytes)).toThrow(
       "Invalid installation history",
     );
-  });
-
-  it("says that a text is withheld and leaves an attribute at its default", () => {
-    const { root, renderer } = fixture();
-    renderer.registerTemplate(
-      key(1),
-      template(
-        element("p", [{ kind: "Hole", hole: 0 }], [["title", {
-          kind: "Hole",
-          hole: 1,
-        }]]),
-        [{ kind: "Text" }, { kind: "Attribute" }],
-      ),
-    );
-    renderer.apply([mount(1, 1)]);
-    const [paragraph] = root.elements("p");
-    const cases: [unknown, string][] = [
-      ["refused", "refused"],
-      [new UnavailableValue("refused"), "Not shown to you"],
-      [new UnavailableValue("error"), ""],
-      ["9 euros", "9 euros"],
-      [undefined, ""],
-    ];
-    for (const [value, text] of cases) {
-      expect(renderer.apply([setHole(1, 0, value)])).toEqual([]);
-      expect(paragraph.textContent).toBe(text);
-      expect(paragraph.attributes.has("title")).toBe(false);
-    }
   });
 
   it("requires an actual trusted marker for the policy named by the sink", () => {

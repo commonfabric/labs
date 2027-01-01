@@ -14,12 +14,11 @@ the client cannot populate from a template.
   demonstrates editable fields.
 - A property that a component only draws, such as the `name` of a `cf-avatar`
   or the `label` of a `cf-chip`, takes what the viewer may read. A property
-  that loads, opens or sends its value, such as the `url` of a
-  `cf-link-preview` or the `text` of a `cf-copy-button`, takes public data
-  only, and the compiler refuses a `Confidential` value for it. A value that
-  turns out to be private when the page opens, such as one from a person's own
-  space, leaves that property empty. The rest of the page stays, and the
-  server's log names the component and the property.
+  that loads, opens or sends its value, such as the `text` of a
+  `cf-copy-button`, takes public data only, and the compiler refuses a
+  `Confidential` value for it. If a value turns out to be private at run
+  time, that property stays empty. The page can still show the same text
+  in a paragraph to a viewer who may read it.
   [`viewer_property`](../../../runtime/core/verify/src/plan/viewer.rs) decides.
 - Use [theme tokens](../patterns/style.md) to inherit host settings.
 - For a separate document, declare a [guest contract](../../../patterns/examples/guest-counter/contract.ts)

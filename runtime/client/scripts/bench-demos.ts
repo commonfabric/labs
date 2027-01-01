@@ -3,9 +3,14 @@
 import { parseArgs } from "@std/cli/parse-args";
 import { join, relative, resolve } from "@std/path";
 
-import { chrome, run } from "../integration/browser.ts";
+import { chrome, packagedAssets, run } from "../integration/browser.ts";
 import { chatLayout } from "./bench-chat.ts";
-import { browserSample, calibrate, type Network } from "./bench-chrome.ts";
+import {
+  browserSample,
+  calibrate,
+  type Network,
+  shellSample,
+} from "./bench-chrome.ts";
 import { core, entries, prepare } from "./bench-fixtures.ts";
 import {
   fixtureResources,
@@ -32,13 +37,14 @@ import { buildRelease, type Metrics, workloads } from "./bench-workloads.ts";
 const usage = `deno task bench-row-demos [--only server|browser] [--port 8360]
   [--suite core|stress|topics|all] [--skip-rust-workloads]
   [--iterations 7] [--rtt-ms 0 | --with-rtt] [--mbps N]
-  [--topics-snapshot FILE] [--topics-sizes 100,1000,10000]
-  [--history FILE] [--no-record] [--fail-on-regression] [--rebuild]
+  [--topics-snapshot FILE] [--topics-sizes 100,1000,10000] [--generated-only]
+  [--shell] [--history FILE] [--no-record] [--fail-on-regression] [--rebuild]
   [--quick | --refresh-figures]
 Default mode runs core and stress. The stress and topics suites omit Rust workloads.
 The topics suite runs the snapshot and generated boards. --topics-sizes sets
 the topic count of each generated board, with or without --quick. Sizes are
-distinct and at least 100.
+distinct and at least 100. --generated-only leaves out the snapshot board of
+the topics suite.
 CF_RELEASE_DIR reuses release binaries, ../browser/commonfabric_core_wasm.wasm
 and the demo fixture loader (CF_FIXTURE or RELEASE_DIR/fixture) without builds.
 Use --skip-rust-workloads when only demo executables are available.
@@ -47,7 +53,9 @@ Quick mode uses two demo samples, Gate A smoke and up to 100 local topics.
 An explicit snapshot always uses the entire board. One demo warmup is discarded.
 --with-rtt measures both 0 and 50 ms in separate browser contexts. --mbps
 limits the download rate of the page's socket in megabits a second. Its files
-are not limited. Without it, the size of a message costs almost no time.`;
+are not limited. Without it, the size of a message costs almost no time.
+--shell also opens each generated Topics board in the web shell, saves comments
+on it without a page, and opens it again after 33 quiet seconds.`;
 
 /** Validates mode, sample counts and the dedicated loopback port before spawning. */
 function options() {
@@ -72,6 +80,8 @@ function options() {
       "fail-on-regression",
       "rebuild",
       "refresh-figures",
+      "shell",
+      "generated-only",
     ],
     unknown() {
       throw new Error(usage);
@@ -101,7 +111,9 @@ function options() {
     (flags.only !== undefined && !["server", "browser"].includes(flags.only)) ||
     (flags["with-rtt"] && flags["rtt-ms"] !== undefined) ||
     (flags["refresh-figures"] && (flags.quick || flags.only === "browser")) ||
-    flags["topics-snapshot"] === "" || flags.history === ""
+    flags["topics-snapshot"] === "" || flags.history === "" ||
+    (flags["generated-only"] &&
+      (flags.suite !== "topics" || flags["topics-snapshot"] !== undefined))
   ) throw new Error(usage);
   return {
     ...flags,
@@ -202,6 +214,7 @@ async function demos(config: ReturnType<typeof options>, release: string) {
       config.suite,
       config.rebuild,
       config.sizes,
+      config["generated-only"],
     );
     const pattern = relative(resolve(core, "../.."), entries.topics);
     const topicsBoards = Object.fromEntries(
@@ -260,6 +273,9 @@ async function demos(config: ReturnType<typeof options>, release: string) {
     const network: Network[] = [];
     let chromeVersion;
     if (config.only !== "server") {
+      const shell = config.shell
+        ? await packagedAssets(join(temp, "shell"))
+        : undefined;
       await chrome(async (page) => {
         const driver = page.context().browser()!;
         chromeVersion = driver.version();
@@ -279,6 +295,26 @@ async function demos(config: ReturnType<typeof options>, release: string) {
             rtt === config.rtts.at(-1),
             (demo, url, i) => browserSample(driver, demo, url, net, i),
           );
+          if (shell) {
+            const runs: Samples[] = [];
+            for (let i = 0; i <= config.iterations; i++) {
+              const samples: Samples = {};
+              for (const demo of demos) {
+                if (demo.name !== "topics" || demo.scenario.kind !== "scale") {
+                  continue;
+                }
+                await demo.serve("shell." + link, false, async (url) => {
+                  Object.assign(
+                    samples,
+                    await shellSample(driver, demo, url, net),
+                  );
+                }, shell);
+              }
+              if (i) runs.push(samples);
+              console.error("Web shell", i || "warmup", samples);
+            }
+            Object.assign(metrics, aggregate(runs));
+          }
           for (const [name, metric] of Object.entries(metrics)) {
             browser[link + "." + name] = metric;
           }

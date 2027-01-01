@@ -9,10 +9,13 @@ import {
   addOption,
   cast,
   claimHost,
+  clear,
   join,
   logOption,
   type Poll,
+  removeOption,
   renameOption,
+  reset,
   selectOption,
 } from "./main.tsx";
 
@@ -24,8 +27,11 @@ export const HostActions = pattern((s: PatternState<Poll>) => ({
   select: selectOption(s),
   rename: renameOption(s),
   log: logOption(s),
-  // The policy on a vote names this writer.
+  // Bind every handler named by the vote fields.
   cast: cast(s),
+  clear: clear(s),
+  removeOption: removeOption(s),
+  reset: reset(s),
   options: s.options,
   visits: s.visits,
   [UI]: <div />,

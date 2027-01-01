@@ -1,5 +1,6 @@
 /** Adapts the browser CRAB payloads to the client host and renderer. */
 
+import { readReason } from "../../client/src/protocol/outcome.ts";
 import { readBlobRef, UploadedFile } from "../../client/src/protocol/blob.ts";
 import { deliveryFragment } from "../../client/src/protocol/binary.ts";
 import {
@@ -14,11 +15,8 @@ import type {
   SubmitResult,
 } from "../../client/src/host/core-codec.ts";
 import type { ValueShape } from "../../client/src/render/ir.ts";
-import { changedReview } from "../../client/src/render/renderer.ts";
-import {
-  TrustedValue,
-  UnavailableValue,
-} from "../../client/src/render/sinks.ts";
+import { changedReview, textLost } from "../../client/src/render/renderer.ts";
+import { TrustedValue } from "../../client/src/render/sinks.ts";
 import type {
   Attribute,
   Change,
@@ -93,11 +91,17 @@ function rowId(read: FrameReader): string {
 function parent(read: FrameReader): MountParent {
   switch (read.u8()) {
     case 0:
-      return { kind: "root" };
+      return { kind: "root", subId: read.u32() };
     case 1:
       return { kind: "list-item", list: listRef(read) };
     case 2:
       return { kind: "slot", instance: instance(read), slot: read.u32() };
+    case 3: {
+      const owner = instance(read);
+      const slot = read.u32();
+      const step = { template: read.u32(), row: rowId(read), slot };
+      return { kind: "slot", instance: owner, slot, step };
+    }
     default:
       throw new TypeError("Invalid parent tag");
   }
@@ -156,7 +160,7 @@ function value(read: FrameReader, depth = 0): unknown {
       const reason =
         ["pending", "syncing", "refused", "error", "obsolete"][read.u8()];
       if (reason === undefined) throw new TypeError("Invalid reason tag");
-      return new UnavailableValue(reason);
+      return reason;
     }
     case 21: {
       if (read.u8() !== 10) throw new TypeError("Expected a confirmed row");
@@ -285,7 +289,7 @@ function change(read: FrameReader): Change {
       return {
         kind: "Refused",
         event: optional(read, () => read.identifier()),
-        reason: { class: "policy" },
+        reason: readReason(read).reason,
       };
     case 9:
       return {
@@ -293,13 +297,6 @@ function change(read: FrameReader): Change {
         instance: instance(read),
         slot: read.u32(),
         text: optional(read, () => read.text()),
-      };
-    case 10:
-      return {
-        kind: "SlotError",
-        instance: instance(read),
-        slot: read.u32(),
-        reason: "error",
       };
     case 11:
       return {
@@ -328,6 +325,14 @@ function change(read: FrameReader): Change {
           : "failed",
       };
     }
+    case 15:
+      return { kind: "Refused", event: undefined, reason: textLost };
+    case 16:
+      return { kind: "ViewRefused", subId: read.u32() };
+    case 17:
+      return { kind: "Ended", subId: read.u32() };
+    case 18:
+      return { kind: "Unreturned", event: read.identifier() };
     default:
       throw new TypeError("Invalid render command tag");
   }
@@ -682,7 +687,7 @@ function publications(render: RenderBatch, tail: Bytes): RenderBatch {
 
 /** Encodes and decodes the browser core's v1 payloads for RowClientHost. */
 export const browserCoreCodec: HostCoreCodec = {
-  encodeGesture(event: RenderEvent, behind = 0): Bytes {
+  encodeGesture(event: RenderEvent, behind = 0, waited = 0): Bytes {
     const write = new FrameWriter();
     writeInstance(write, event.instance);
     write.u32(event.bindingIndex);
@@ -690,19 +695,65 @@ export const browserCoreCodec: HostCoreCodec = {
     gestures(write, event.handles, writeHandle);
     gestures(write, event.payload ?? {}, writeValue);
     write.u32(behind);
+    write.u32(waited);
     return write.finish();
+  },
+
+  encodeLocate(painted): Bytes {
+    const write = new FrameWriter();
+    write.u64(0xffff_ffff_ffff_fffdn);
+    write.list(painted, (instance) => writeInstance(write, instance));
+    return write.finish();
+  },
+
+  decodeLocate(payload) {
+    const read = new FrameReader(payload, "payload");
+    const places = read.list(() =>
+      optional(read, () => ({
+        subId: read.u32(),
+        space: read.identifier(),
+        instance: read.identifier(true),
+        path: read.list(() => ({
+          template: read.u32(),
+          row: rowId(read),
+          slot: read.u32(),
+        })),
+        planHash: rowId(read),
+        view: read.u32(),
+        template: read.u32(),
+        row: optional(read, () => rowId(read)),
+      }))
+    );
+    read.end();
+    return places;
   },
 
   decodeSubmit(payload: Bytes): SubmitResult {
     const read = new FrameReader(payload, "payload");
     const render = batch(read);
-    if (!read.bool()) {
-      return publications(render, read.rest());
-    }
+    const outcome = read.u8();
+    if (outcome === 0) return publications(render, read.rest());
+    if (outcome > 2) throw new TypeError("Invalid gesture outcome");
     const subId = read.u32();
+    if (outcome === 2) {
+      const wait = {
+        subId,
+        number: read.u32(),
+        id: read.identifier(),
+        repeats: read.bool(),
+        earlier: read.list(() => read.identifier()),
+      };
+      return { ...publications(render, read.rest()), wait };
+    }
     const event = decodeClientMessage(read.blob());
     if (event.kind !== "event") throw new TypeError("Expected core event");
-    return { ...publications(render, read.rest()), subId, event };
+    const independentOf = read.list(() => read.identifier());
+    return {
+      ...publications(render, read.rest()),
+      subId,
+      event,
+      independentOf,
+    };
   },
 
   decodeChanges(payload: Bytes): RenderBatch {
@@ -718,17 +769,20 @@ export const browserCoreCodec: HostCoreCodec = {
     return publications({ ...render, deadlineMs }, deadline.rest());
   },
 
-  encodeDelivery(bytes, ordinal, mode) {
+  encodeDelivery(bytes, ordinal, mode, recovered) {
     return deliveryFragment(
       bytes,
       ({
         live: 0,
+        answer: 0x60,
+        answerWithMounts: 0x70,
         mountReuse: 0x50,
         replacement: 0x10,
         replay: 0x20,
         windowRefusal: 0x30,
       })[mode],
       ordinal,
+      recovered,
     );
   },
 

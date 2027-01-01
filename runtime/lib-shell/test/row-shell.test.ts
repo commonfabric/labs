@@ -1,15 +1,25 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
-import type { PendingEvents } from "../../client/src/host/pending-events.ts";
-import { changedReview } from "@commonfabric/client";
-import { holderLocation, refusalMessage } from "../src/row/mount.ts";
+import {
+  EVENT_WINDOW,
+  type PendingEvents,
+  PendingEventsStore,
+} from "../../client/src/host/pending-events.ts";
+import { changedReview, type UnseenReview } from "@commonfabric/client";
+import {
+  filesForView,
+  holderLocation,
+  mountPattern,
+  refusalMessage,
+} from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
-import { stub } from "@std/testing/mock";
+import { spy, stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 
 import { sha256 } from "@commonfabric/content-hash";
 import {
   type Bytes,
+  type Control,
   coseToBeSigned,
   decodeClientMessage,
   decodeControl,
@@ -20,6 +30,7 @@ import {
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
+  FrameWriter,
   joseToBeSigned,
   jws,
   readCoseSign1,
@@ -42,6 +53,7 @@ import {
   decodeRevocation,
   descriptionStatement,
   detachDelegation,
+  DeviceKey,
   encodeDelegation,
   fullScope,
   issueDelegation,
@@ -54,22 +66,29 @@ import {
   welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import {
+  AnotherVersionNeeded,
   browserDeployment,
+  claimUpdate,
   connectDevice,
   createRoom,
   deviceChannel,
   DeviceHandshakeInterrupted,
   DeviceIdentity,
   DirectoryBusy,
+  drawingFor,
   exchangeGenesis,
   guestChannel,
   hostChannel,
   interfaceView,
+  mintPersona,
   mountAddress,
   type RecoveryPeer,
+  registerHome,
   RowSession,
+  ServerUnavailable,
   signGenesis,
   type UnconfirmedAction,
+  whenAvailable,
 } from "../src/row/mod.ts";
 
 const origin = new URL("https://server.invalid/");
@@ -89,6 +108,9 @@ function disk() {
     write(key: string, records: Queue | undefined) {
       if (records === undefined) queues.delete(key);
       else queues.set(key, records);
+    },
+    update(key: string, change: (records?: Queue) => Queue | undefined) {
+      return this.write(key, change(this.read(key)));
     },
     getItem: (key: string) => data.get(key) ?? null,
     setItem(key: string, value: string) {
@@ -152,6 +174,8 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
   const listening = Promise.withResolvers<void>();
   const genesis = Promise.withResolvers<Bytes | undefined>();
   const closed = Promise.withResolvers<void>();
+  const renewed = Promise.withResolvers<string | undefined>();
+  let signingKey: Bytes | undefined;
   class Handshake extends EventTarget {
     override addEventListener(
       ...args: Parameters<EventTarget["addEventListener"]>
@@ -171,9 +195,19 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
     },
     send(bytes: Bytes) {
       const open = decodeControl(bytes);
+      if (open.kind === "renew" && signingKey) {
+        const statement = encoder.encode("cf-row/renew-v2\0");
+        renewed.resolve(verifyCose(
+          signingKey,
+          Uint8Array.of(...statement, ...nonce),
+          open.signature,
+        ));
+        return;
+      }
       if (open.kind !== "open" || open.clientKind !== "engine") {
         throw new Error("Expected engine proof");
       }
+      signingKey = open.signingKey;
       genesis.resolve(open.home);
       deliver(boundWelcome(
         {
@@ -205,6 +239,8 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
     listening: listening.promise,
     genesis: genesis.promise,
     closed: closed.promise,
+    /** The key that signed the renewal, as an identifier. */
+    renewed: renewed.promise,
     device,
     deliver,
     welcome: () =>
@@ -220,6 +256,7 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
       base: origin,
       identity: key.did,
       channels: {
+        inUse: false,
         open: () => Promise.resolve({ socket: socket as WebSocket }),
         refresh: () => Promise.resolve(),
         close: () => socket.close(),
@@ -346,19 +383,158 @@ function first(generation: bigint, subId = 1): FirstMessage {
   };
 }
 
+const unseen = (unseen: UnseenReview["unseen"], value?: string) =>
+  ({ class: "evidence", unseen, value }) satisfies UnseenReview;
+
+describe("filesForView()", () => {
+  it("reads from each instance with the token of the current connection", async () => {
+    const base = new URL("https://shell.invalid/page");
+    let token = "first";
+    const current = () => token;
+    const page = filesForView(base, current, {
+      space: "page",
+      instance: "one",
+    });
+    const part = filesForView(base, current, {
+      space: "other",
+      instance: "two",
+    });
+    const requests: unknown[] = [];
+    using _fetch = stub(globalThis, "fetch", (url, init) => {
+      const headers = new Headers(init?.headers);
+      requests.push([
+        String(url),
+        headers.get("Authorization"),
+        headers.get("X-CF-Space"),
+        JSON.parse(String(init?.body)),
+      ]);
+      return Promise.resolve(new Response("picture"));
+    });
+    const location = { view: 3, row: "row", column: 4 };
+    const { signal } = new AbortController();
+    await page!.read(location, signal);
+    token = "renewed";
+    await part!.read(location, signal);
+    expect(requests).toEqual([
+      ["https://shell.invalid/api/fetch", "Bearer first", "page", {
+        space: "page",
+        instance: "one",
+        ...location,
+      }],
+      ["https://shell.invalid/api/fetch", "Bearer renewed", "other", {
+        space: "other",
+        instance: "two",
+        ...location,
+      }],
+    ]);
+  });
+
+  it("offers no file session for a branch or a view without an instance", () => {
+    const base = new URL("https://shell.invalid/");
+    const current = () => "token";
+    expect(
+      filesForView(base, current, {
+        space: "page",
+        instance: "one",
+        branch: 0n,
+      }),
+    ).toBeUndefined();
+    expect(filesForView(base, current, { space: "page" })).toBeUndefined();
+  });
+});
+
 describe("Compiled-row shell", () => {
   it("explains a changed page and keeps server guard details private", () => {
     expect(refusalMessage(changedReview)).toBe(
+      "The page changed while you pressed. Look again and press once more.",
+    );
+    expect(refusalMessage(unseen("covered"))).toBe(
+      "Nothing happened, because a part of this control is hidden or hard to read. Your press would confirm it.",
+    );
+    expect(refusalMessage(unseen("covered", " 20 euros\n to Ana "))).toBe(
+      "Nothing happened, because “20 euros to Ana” is hidden or hard to read. Your press would confirm it.",
+    );
+    expect(refusalMessage(unseen("away", "a".repeat(80)))).toBe(
+      `Nothing happened, because “${
+        "a".repeat(59)
+      }…” was out of view. Look at it and press once more.`,
+    );
+    expect(refusalMessage({ class: "evidence" })).toBe(
       "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
-      "The action could not be completed (guard).",
+      "Something changed at the same time. Look again and try once more.",
     );
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
-      "Choose a room",
+      "The pattern says: Choose a room",
+    );
+    expect(refusalMessage({ class: "handler" })).toBe(
+      "The pattern refused this action.",
     );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
+    );
+  });
+
+  it("keeps the details of earlier or invalid actions out of the notice", () => {
+    expect(refusalMessage({ class: "dependency", detail: "private" })).toBe(
+      "An earlier action did not succeed, so this one was not done.",
+    );
+    expect(refusalMessage({ class: "invalid", detail: 123 })).toBe(
+      "This action does not accept what the page sent.",
+    );
+  });
+
+  it("suggests no retry after a refusal with an unknown reason (CONN-28)", () => {
+    expect(refusalMessage({ class: "unknown" })).toBe(
+      "The server refused this action for a reason that this version of the page does not know.",
+    );
+  });
+
+  it("suggests a retry for a late action or a temporary outage", () => {
+    expect(refusalMessage({ class: "expired", detail: 123n })).toBe(
+      "This action arrived too late. Try it again.",
+    );
+    expect(refusalMessage({ class: "unavailable" })).toBe(
+      "Something that this action needs cannot be reached now. Try it again later.",
+    );
+    expect(refusalMessage({ class: "not-found" })).toBe(
+      "What this action needs does not exist, or you cannot open it.",
+    );
+  });
+
+  it("names a server limit only when the reason supplies one", () => {
+    expect(refusalMessage({ class: "budget" })).toBe(
+      "This action reached a limit of the server.",
+    );
+    expect(refusalMessage({
+      class: "budget",
+      detail: { limit: "rows", value: 65_536n },
+    })).toBe("This action reached the limit “rows” (65536).");
+  });
+
+  it("says who may act, and tells a missing sign-in from a missing right", () => {
+    expect(refusalMessage({ class: "role", case: "owner" })).toBe(
+      "Only an owner of this space can do this.",
+    );
+    expect(refusalMessage({ class: "role", case: "writer" })).toBe(
+      "Only people who can edit this space can do this.",
+    );
+    expect(refusalMessage({ class: "session", case: "ended" })).toBe(
+      "You were signed out. Sign in to continue.",
+    );
+    expect(refusalMessage({ class: "session", case: "scope" })).toBe(
+      "The access that this session was given does not cover this action.",
+    );
+    expect(refusalMessage({ class: "unsupported", case: "branch" })).toBe(
+      "This action is not supported yet.",
+    );
+    // A later server can state something that this page does not know.
+    expect(refusalMessage({ class: "role" })).toBe(
+      "Your role in this space does not allow this.",
+    );
+    expect(refusalMessage({ class: "session" })).toBe(
+      "This session cannot do this.",
     );
   });
 
@@ -401,6 +577,14 @@ describe("Compiled-row shell", () => {
       ],
     };
     expect(interfaceView(page, api)?.view).toBe(5);
+    // The page draws the server's changes before its worker is ready.
+    const drawn = interfaceView(page, api)!;
+    expect(drawn.includeChanges).toBe(true);
+    expect(drawingFor(drawn, ["first-view", "first-drawing"])).toEqual(drawn);
+    const plain = { ...drawn, includeChanges: false };
+    expect(drawingFor(drawn, ["first-view"])).toEqual(plain);
+    expect(drawingFor(drawn)).toEqual(plain);
+    expect(drawingFor(plain, ["first-drawing"])).toEqual(plain);
     const wrapped: Described = {
       ...api,
       delegated: true,
@@ -562,7 +746,9 @@ describe("Compiled-row shell", () => {
       globalThis.fetch = original.request;
       const server = await browserDeployment(origin);
       const channels = server.channels!;
+      expect(channels.inUse).toBe(false);
       const { socket: old } = await deviceChannel(server);
+      expect(channels.inUse).toBe(true);
       let attempts = 0;
       globalThis.fetch = (input) =>
         ++attempts === 1
@@ -571,6 +757,7 @@ describe("Compiled-row shell", () => {
       const refresh = channels.refresh();
       expect(channels.refresh()).toBe(refresh);
       expect(old.readyState).toBe(WebSocket.CLOSED);
+      expect(channels.inUse).toBe(false);
       const { socket: replacement } = await deviceChannel(server);
       expect(attempts).toBe(2);
       expect(endpoints).toEqual([
@@ -650,6 +837,119 @@ describe("Compiled-row shell", () => {
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
   });
 
+  it("sends no proof on a socket that closed while the device signed it", async () => {
+    const { server, device, socket, listening, welcome } = await handshake();
+    using opened = spy(device, "open");
+    using sent = spy(socket, "send");
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    socket.close();
+
+    await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+    await opened.calls[0].returned;
+    expect(sent.calls).toHaveLength(0);
+  });
+
+  it("renews a device session with the device's key halfway to its end", async () => {
+    const { server, device, socket, listening, renewed, welcome } =
+      await handshake();
+    using time = new FakeTime();
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    await opening;
+
+    time.tick(15_000);
+
+    expect(await renewed).toBe(device.did);
+    socket.close();
+  });
+
+  for (const removed of [true, false]) {
+    const name = removed
+      ? "unsubscribes a view that left before its first screen arrived"
+      : "unsubscribes a view whose first screen names another instance";
+    it(name, async () => {
+      const { server, device, socket, listening, welcome } = await handshake();
+      const pending = connectDevice(
+        server,
+        device,
+        device.principal,
+        () => Promise.resolve(),
+      );
+      await listening;
+      welcome();
+      const connection = await pending;
+      const { original } = run(disk());
+      try {
+        using sent = stub(socket, "send", () => {});
+        const root = { isConnected: true };
+        const opening = mountPattern(
+          root as HTMLElement,
+          {
+            space: "aa".repeat(32),
+            instance: "bb".repeat(32),
+            view: 1,
+            subId: 1,
+            includeChanges: false,
+            parameters: new Uint8Array(),
+            window: { cursor: new Uint8Array(), count: 10 },
+          },
+          { worker: "/worker.js", wasm: "/core.wasm" },
+          server,
+          device,
+          original,
+          connection,
+          reportError,
+        );
+        const request = decodeClientMessage(sent.calls[0].args[0]);
+        if (request.kind !== "subscribe" || !request.instance) {
+          throw new Error("Expected a view of an instance");
+        }
+        root.isConnected = !removed;
+        const ids = new FrameWriter("payload");
+        ids.identifier("cc");
+        ids.text(device.principal);
+        ids.identifier(request.space);
+        ids.identifier(removed ? request.instance : "dd".repeat(32));
+        const screen = {
+          ...first(1n, request.subId),
+          requestId: request.requestId,
+          identifiers: ids.finish(),
+        };
+        connection.engine.receive(screen, encodeMessage(screen));
+
+        if (removed) {
+          expect(await opening).toBeUndefined();
+        } else {
+          await expect(opening).rejects.toThrow(
+            "Unexpected pattern subscription target",
+          );
+        }
+        expect(sent.calls).toHaveLength(2);
+        expect(decodeClientMessage(sent.calls[1].args[0])).toEqual({
+          kind: "unsubscribe",
+          subId: request.subId,
+        });
+        expect(socket.readyState).toBe(WebSocket.OPEN);
+      } finally {
+        original.close();
+        socket.close();
+      }
+    });
+  }
+
   it("rejects a mount that cannot open, and does not call that a lost connection", async () => {
     const { server, device, socket, listening } = await handshake();
     const connections: boolean[] = [];
@@ -682,6 +982,85 @@ describe("Compiled-row shell", () => {
     await expect(opening).rejects.toThrow(DeviceHandshakeInterrupted);
     expect(drawn).toEqual([]);
     expect(connections).toEqual([]);
+  });
+
+  it("waits before each further attempt of a mount's first session as long as the server asks (CONN-11)", async () => {
+    const { server, device } = await handshake();
+    using time = new FakeTime();
+    const start = Date.now();
+    const attempts: number[] = [];
+    const connections: boolean[] = [];
+    const element = { isConnected: true, replaceChildren() {} };
+    const opening = mountAddress(
+      element as unknown as HTMLElement,
+      "cf://" + origin.host + "/" + device.principal,
+      {
+        deployment: {
+          ...server,
+          channels: {
+            ...server.channels,
+            open() {
+              attempts.push(Date.now() - start);
+              const socket = Object.assign(new EventTarget(), {
+                readyState: Number(WebSocket.OPEN),
+                close() {
+                  socket.readyState = WebSocket.CLOSED;
+                },
+              });
+              setTimeout(() =>
+                socket.dispatchEvent(
+                  new MessageEvent("message", {
+                    data: encodeControl({
+                      kind: "refused",
+                      reason: "unavailable",
+                      features: [],
+                      retryAfterMs: 3000,
+                    }).slice().buffer,
+                  }),
+                )
+              );
+              return Promise.resolve({
+                socket: socket as unknown as WebSocket,
+              });
+            },
+          },
+        },
+        device,
+        assets: { worker: "/worker.js", wasm: "/core.wasm" },
+        onConnectionChange: (connected) => connections.push(connected),
+      },
+    );
+    let over = false;
+    const failed = expect(opening).rejects.toThrow("The element left the page")
+      .finally(() => over = true);
+    while (attempts.length < 3) await time.nextAsync();
+    for (const [i, attempt] of attempts.slice(1).entries()) {
+      expect(attempt - attempts[i]).toBeGreaterThanOrEqual(3000);
+      expect(attempt - attempts[i]).toBeLessThanOrEqual(6000);
+    }
+    element.isConnected = false;
+    while (!over) await time.nextAsync();
+    await failed;
+    expect(attempts).toHaveLength(3);
+    expect(connections).toEqual([]);
+  });
+
+  it("says which socket ended when no connection is ready", async () => {
+    const { server, device, socket, listening, deliver } = await handshake();
+    const ended: unknown[] = [];
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message, of) => {
+        ended.push(message.reason, of === socket);
+        return Promise.resolve();
+      },
+    );
+    await listening;
+    deliver({ kind: "closing", reason: "protocol" });
+    await expect(pending).rejects.toThrow("Session ended (protocol)");
+    expect(ended).toEqual(["protocol", true]);
   });
 
   it("rejects a device welcome that arrives before the challenge", async () => {
@@ -767,6 +1146,55 @@ describe("Compiled-row shell", () => {
     expect(went).toEqual([]);
   });
 
+  it("asks the device for one delegation and hides why it fails", async () => {
+    const statement = { payload: Uint8Array.of(7) };
+    const asked: unknown[] = [];
+    let fails = false;
+    const bindings = {
+      navigate() {},
+      device: {
+        delegate(...input: unknown[]) {
+          asked.push(input);
+          return fails
+            ? Promise.reject(new Error("sensitive diagnostics"))
+            : Promise.resolve(statement);
+        },
+      } as unknown as DeviceIdentity,
+      prompt: () => Promise.reject(new Error("Unexpected prompt")),
+      record: () => Promise.reject(new Error("Unexpected record")),
+      lifetimeMs: 1000n,
+    };
+    const request = {
+      kind: "delegate",
+      space: "did:key:z6MkSpace",
+      key: Uint8Array.of(1),
+      signature: Uint8Array.of(2),
+    };
+    const { kind: _, ...input } = request;
+    const port = hostChannel("https://host.invalid", bindings);
+    expect(await port.receive(request)).toEqual({
+      kind: "delegation",
+      statement,
+    });
+    expect(asked).toEqual([[
+      {
+        ...input,
+        origin: "https://host.invalid",
+        challenge: port.challenge,
+        lifetimeMs: 1000n,
+      },
+      bindings.prompt,
+      bindings.record,
+    ]]);
+    expect(await port.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(1);
+
+    fails = true;
+    const other = hostChannel("https://host.invalid", bindings);
+    expect(await other.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(2);
+  });
+
   it("locates a guest holder on the page's origin only where one is named", () => {
     const assets = { worker: "/worker.js", wasm: "/core.wasm" };
     const original = Object.getOwnPropertyDescriptor(globalThis, "location");
@@ -807,6 +1235,110 @@ describe("Compiled-row shell", () => {
     expect(socket.readyState).toBe(WebSocket.CLOSED);
   });
 
+  it("leaves a refusal of an unavailable server to the caller (CONN-11)", async () => {
+    const { server, device, socket, listening, deliver } = await handshake();
+    const ended: string[] = [];
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message) => {
+        ended.push(message.reason);
+        return Promise.resolve();
+      },
+    );
+    await listening;
+    deliver({
+      kind: "refused",
+      reason: "unavailable",
+      features: [],
+      retryAfterMs: 1000,
+    });
+    const error = await opening.catch((error) => error);
+    expect(error).toBeInstanceOf(ServerUnavailable);
+    expect(error.retryAfterMs).toBe(1000);
+    expect(ended).toEqual([]);
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  for (const retryAfterMs of [undefined, 1000]) {
+    const stated = retryAfterMs === undefined ? "no time" : "a time";
+    it(
+      "handles a refusal with an unknown reason that states " + stated +
+        " (T-CONN-18)",
+      async () => {
+        const { server, device, listening, deliver } = await handshake();
+        const ended: string[] = [];
+        const opening = connectDevice(
+          server,
+          device,
+          device.principal,
+          (message) => {
+            ended.push(message.reason);
+            return Promise.resolve();
+          },
+        ).catch((error) => error);
+        await listening;
+        deliver({
+          kind: "refused",
+          reason: "unknown",
+          features: [],
+          ...(retryAfterMs !== undefined && { retryAfterMs }),
+        });
+        const error = await opening;
+        if (retryAfterMs === undefined) {
+          expect(error).not.toBeInstanceOf(ServerUnavailable);
+          expect(error.message).toBe("Session ended (unknown)");
+          expect(ended).toEqual(["unknown"]);
+        } else {
+          expect(error).toBeInstanceOf(ServerUnavailable);
+          expect(error.retryAfterMs).toBe(retryAfterMs);
+          expect(ended).toEqual([]);
+        }
+      },
+    );
+  }
+
+  it("rejects with the stated time when the owner's session is unavailable (CONN-11)", async () => {
+    const listening = Promise.withResolvers<(event: MessageEvent) => void>();
+    const socket = {
+      readyState: Number(WebSocket.OPEN),
+      onclose: () => {},
+      set onmessage(listener: (event: MessageEvent) => void) {
+        listening.resolve(listener);
+      },
+      close() {
+        socket.readyState = WebSocket.CLOSED;
+        socket.onclose();
+      },
+    };
+    const registering = registerHome({
+      base: origin,
+      identity: new SigningKey().did,
+      channels: {
+        inUse: false,
+        open: () => Promise.resolve({ socket: socket as unknown as WebSocket }),
+        refresh: () => Promise.resolve(),
+        close() {},
+      },
+    }, new SigningKey()).catch((error) => error);
+    const receive = await listening.promise;
+    receive(
+      new MessageEvent("message", {
+        data: encodeControl({
+          kind: "refused",
+          reason: "unavailable",
+          features: [],
+          retryAfterMs: 1000,
+        }).buffer,
+      }),
+    );
+    const error = await registering;
+    expect(error).toBeInstanceOf(ServerUnavailable);
+    expect(error.retryAfterMs).toBe(1000);
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
   it("reports a refused engine before exposing the driver", async () => {
     const { server, device, listening, deliver } = await handshake();
     const ended: string[] = [];
@@ -823,6 +1355,78 @@ describe("Compiled-row shell", () => {
     deliver({ kind: "refused", reason: "authentication", features: [] });
     await expect(opening).rejects.toThrow("Session ended (authentication)");
     expect(ended).toEqual(["authentication"]);
+  });
+
+  it("waits to create a persona while the server refuses sessions as unavailable (T-CONN-5)", async () => {
+    using time = new FakeTime();
+    const { fetch: request, WebSocket: transport } = globalThis;
+    const original = deployment();
+    const refusals: Control[] = [
+      {
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 5000,
+      },
+      {
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 700,
+      },
+      { kind: "refused", reason: "authentication", features: [] },
+    ];
+    const opened: number[] = [];
+    let closed = 0;
+    try {
+      globalThis.fetch = original.request;
+      globalThis.WebSocket = new Proxy(transport, {
+        construct() {
+          const refusal = encodeControl(refusals[opened.length]);
+          opened.push(Date.now());
+          const socket = {
+            readyState: Number(WebSocket.OPEN),
+            onmessage(_event: MessageEvent) {},
+            onclose() {},
+            send() {},
+            close() {
+              closed++;
+              socket.readyState = WebSocket.CLOSED;
+              socket.onclose();
+            },
+          };
+          setTimeout(() =>
+            socket.onmessage(
+              new MessageEvent("message", { data: refusal.slice().buffer }),
+            )
+          );
+          return socket;
+        },
+      });
+      const { did: rootPrincipal } = new SigningKey();
+      let waiting = true;
+      const minted = mintPersona(
+        original,
+        { rootPrincipal } as DeviceIdentity,
+        () => Promise.reject(new Error("Not asked")),
+        "Work",
+        whenAvailable,
+      ).finally(() => waiting = false);
+      const refused = expect(minted).rejects.toThrow("authentication");
+      while (waiting) {
+        if (!await time.nextAsync() && waiting) {
+          throw new Error("The setup waits for an answer that never comes");
+        }
+      }
+      await refused;
+      expect(opened).toHaveLength(3);
+      expect(opened[1] - opened[0]).toBeGreaterThanOrEqual(5000);
+      expect(opened[2] - opened[1]).toBeGreaterThanOrEqual(700);
+      expect(closed).toBeGreaterThanOrEqual(3);
+    } finally {
+      globalThis.fetch = request;
+      globalThis.WebSocket = transport;
+    }
   });
 
   it("releases waiting devices immediately when closed during backoff", async () => {
@@ -893,6 +1497,153 @@ describe("Compiled-row shell", () => {
     original.close();
   });
 
+  it("sends an action again when the server cannot open its space yet", async () => {
+    using time = new FakeTime();
+    const { original, peer, events } = run(disk());
+    let attempts = 0;
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      return ++attempts === 1
+        ? Promise.reject(new DirectoryBusy(250))
+        : Promise.resolve({
+          kind: "undisclosed",
+          generation: 1n,
+          clientEventId: event.clientEventId,
+        });
+    };
+    await original.boot();
+    const receipt = original.invoke(events[0], "Edit");
+    await time.tickAsync(249);
+    expect([attempts, original.pending.length]).toEqual([1, 1]);
+    await time.tickAsync(1);
+    expect((await receipt).kind).toBe("undisclosed");
+    expect(attempts).toBe(2);
+    original.close();
+  });
+
+  it("answers a call whose action goes with an earlier one", async () => {
+    const { original, peer, events } = run(disk());
+    peer.send = () => true;
+    await original.boot();
+    const first = original.invoke(events[0], "Edit");
+    const later = original.invoke(events[1], "Edit");
+    expect(original.discard("e1")).toBe(2);
+    expect((await first).kind).toBe("rejected");
+    expect(await later).toEqual({
+      kind: "rejected",
+      clientEventId: "e2",
+      reason: { class: "dependency" },
+    });
+    original.close();
+  });
+
+  it("answers a call whose action goes with an earlier one after a reconnection", async () => {
+    const { original, peer, events } = run(disk());
+    peer.report = () => {};
+    peer.send = () => true;
+    peer.queryOutcome = ({ clientEventId }) =>
+      Promise.resolve({
+        kind: "found",
+        outcome: {
+          kind: "refused",
+          clientEventId,
+          generation: 1n,
+          reason: { class: "handler", detail: "No" },
+        },
+      });
+    await original.boot();
+    const first = original.invoke(events[0], "Edit");
+    const later = original.invoke(events[1], "Edit");
+    await original.reconnected();
+    expect((await first).kind).toBe("refused");
+    expect(original.pending).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(await Promise.race([later, undefined])).toEqual({
+      kind: "rejected",
+      clientEventId: "e2",
+      reason: { class: "dependency" },
+    });
+    original.close();
+  });
+
+  it("reports the saved actions before there is a connection", async () => {
+    const storage = disk();
+    const { original, peer, events, server } = run(storage);
+    const saved = new PendingEventsStore(
+      server.identity,
+      "actor",
+      "tab",
+      storage,
+    );
+    saved.track(events[0], "Edit");
+    await saved.persist();
+
+    peer.connect = () => new Promise(() => {});
+    const seen: number[] = [];
+    original.watch(() => seen.push(original.waiting.length));
+    original.boot();
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(seen).toEqual([1]);
+    original.close();
+  });
+
+  it("gives up one waiting action with those that depend on it, and sends the others", async () => {
+    using time = new FakeTime(1000);
+    const { original, peer, events } = run(disk());
+    const sent: string[] = [];
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind === "event") sent.push(event.clientEventId);
+      return true;
+    };
+    const shown: EventOutcome[] = [];
+    const detach = original.attach((outcome) => shown.push(outcome));
+    let changes = 0;
+    original.watch(() => changes++);
+    await original.boot();
+    expect(original.waiting).toEqual([]);
+    // The second action depends on the first.
+    for (const event of events) original.submit(event, "Edit");
+    original.submit(
+      { ...events[2], clientEventId: "e4", space: "cc" },
+      "Elsewhere",
+    );
+    await original.settle({
+      kind: "busy",
+      clientEventId: "e1",
+      retryAfterMs: 30_000,
+    });
+    time.tick(500);
+    // The first one waits after its answer, and the third one behind it.
+    expect(original.hasUnsent).toBe(true);
+    const [here, elsewhere] = original.waiting;
+    expect([here.space, here.first.clientEventId, here.count, here.since])
+      .toEqual(["aa", "e1", 3, 1000]);
+    expect([elsewhere.space, elsewhere.count]).toEqual(["cc", 1]);
+    expect(changes).toBeGreaterThan(0);
+
+    sent.length = 0;
+    changes = 0;
+    expect(original.discard("e1")).toBe(2);
+    expect(sent).toEqual(["e3"]);
+    expect(shown.map(({ kind, clientEventId }) => [kind, clientEventId]))
+      .toEqual([["rejected", "e1"]]);
+    expect([original.discarded("e1"), original.discarded("e3")]).toEqual([
+      true,
+      false,
+    ]);
+    expect(original.waiting.map(({ count }) => count)).toEqual([1, 1]);
+    // Both are on their way.
+    expect(original.hasUnsent).toBe(false);
+    expect(changes).toBeGreaterThan(0);
+
+    detach();
+    expect(original.discard("e1")).toBe(0);
+    expect(shown).toHaveLength(1);
+    original.close();
+  });
+
   it("T-CLIENT-38: works off a long burst in order across a reconnection", async () => {
     const { original, peer, events } = run(disk());
     const burst = Array.from({ length: 45 }, (_, i) => ({
@@ -955,6 +1706,19 @@ describe("Compiled-row shell", () => {
     expect(sent).toEqual(burst.map(encodeMessage));
   });
 
+  it("leaves room to unsubscribe the page and both parts at close", async () => {
+    const { original, events, sent } = run(disk());
+    await original.boot();
+    const burst = Array.from({ length: 30 }, (_, i) => ({
+      ...events[0],
+      clientEventId: i.toString(16).padStart(2, "0"),
+    }));
+    for (const event of burst) original.submit(event, "Step");
+    expect(sent).toHaveLength(16);
+    original.close(3);
+    expect(sent).toEqual(burst.slice(0, 27).map(encodeMessage));
+  });
+
   it("reports a failure to send the waiting events of a closing tab", async () => {
     const { original, peer, events } = run(disk());
     const reported: unknown[] = [];
@@ -1009,6 +1773,130 @@ describe("Compiled-row shell", () => {
     }
   });
 
+  it("reports a saved action with an unknown answer after a page load, and does not wait for it (T-CONN-19)", async () => {
+    const storage = disk();
+    const { original, open, peer, events, sent } = run(storage);
+    const reported: string[] = [];
+    let lookups = 0;
+    peer.report = (error) => reported.push(String(error));
+    peer.queryOutcome = () => {
+      lookups++;
+      return Promise.resolve({ kind: "unknown" });
+    };
+    await original.boot();
+    original.submit(events[0], "Edit");
+    await original.reload();
+    original.close();
+
+    const next = open();
+    try {
+      await next.boot();
+      expect(reported).toEqual([
+        "Error: The server’s answer is one that this version of the page " +
+        "does not know. The action may or may not have been saved.",
+      ]);
+      expect(next.waiting).toEqual([]);
+      expect(next.hasPendingReplay(() => {})).toBe(false);
+      expect(next.pending).toHaveLength(1);
+
+      // The session goes on after a gap, so the action is left alone.
+      await next.reconnected();
+      expect(lookups).toBe(1);
+      expect(sent).toHaveLength(1);
+      expect(reported).toHaveLength(1);
+
+      // Views that move to one new session ask about it once in all.
+      const heard: string[] = [];
+      const socket = new EventTarget() as WebSocket;
+      const view = ({ kind }: EventOutcome) => void heard.push(kind);
+      await next.reconnected(view, socket);
+      await next.reconnected(view, socket);
+      expect(lookups).toBe(2);
+      expect(heard).toEqual(["unknown"]);
+      // No view of this page made it, so the session tells the person again.
+      expect(reported).toHaveLength(2);
+      expect(sent).toHaveLength(1);
+    } finally {
+      next.close();
+    }
+  });
+
+  it("reports a saved action whose answer becomes unknown while a view is open (T-CONN-19)", async () => {
+    const { original, open, peer, events } = run(disk());
+    const reported: string[] = [];
+    let state: "busy" | "unknown" = "busy";
+    peer.report = (error) => reported.push(String(error));
+    peer.queryOutcome = () =>
+      Promise.resolve(
+        state === "busy"
+          ? { kind: state, retryAfterMs: 60_000 }
+          : { kind: state },
+      );
+    await original.boot();
+    original.submit(events[0], "Edit");
+    await original.reload();
+    original.close();
+
+    const next = open();
+    try {
+      await next.boot();
+      // The busy space does not hold back an action in another one.
+      next.submit({ ...events[2], space: "cc" }, "Edit");
+      expect(reported).toEqual([]);
+      state = "unknown";
+      const heard: string[] = [];
+      await next.reconnected(
+        ({ clientEventId }) => void heard.push(clientEventId),
+        new EventTarget() as WebSocket,
+      );
+      // The view that made the second action says so itself.
+      expect(heard).toEqual(["e1", "e3"]);
+      expect(reported).toHaveLength(1);
+      expect(reported[0]).toContain("may or may not have been saved");
+    } finally {
+      next.close();
+    }
+  });
+
+  it("reports an unknown answer to an action that is sent without a view (T-CONN-19)", async () => {
+    const { original, peer, events } = run(disk());
+    const reported: string[] = [];
+    peer.report = (error) => reported.push(String(error));
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const { clientEventId } = event;
+      return Promise.resolve({ kind: "unknown", clientEventId });
+    };
+    try {
+      await original.boot();
+      // The caller gets this answer, and says what became of its action.
+      expect((await original.invoke(events[0], "Edit")).kind).toBe("unknown");
+      expect(reported).toEqual([]);
+      original.submit(events[2], "Edit");
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(reported).toHaveLength(1);
+      expect(original.waiting).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  it("stops waiting for an action when its answer is unknown (T-CONN-19)", async () => {
+    const { original, events } = run(disk());
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      let woke = false;
+      expect(original.hasPendingReplay(() => woke = true)).toBe(true);
+      await original.settle({ kind: "unknown", clientEventId: "e1" });
+      expect(woke).toBe(true);
+      expect(original.pending).toHaveLength(1);
+    } finally {
+      original.close();
+    }
+  });
+
   it("gives a recovered result to every view that moved at the same time", async () => {
     const { original, peer, events } = run(disk());
     peer.queryOutcome = ({ clientEventId }) =>
@@ -1033,6 +1921,233 @@ describe("Compiled-row shell", () => {
       original.submit(events[1], "Edit");
       await original.reconnected(second);
       expect(recovered.slice(2)).toEqual(["second e2"]);
+    } finally {
+      original.close();
+    }
+  });
+
+  for (const close of [false, true]) {
+    const what = close
+      ? "stops looking up actions if the session closes while a view joins"
+      : "gives a view that joins during recovery the earlier receipts too";
+    it(what, async () => {
+      const { original, peer, events } = run(disk());
+      const second = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<void>();
+      const subscribed = Promise.withResolvers<void>();
+      const settled = Promise.withResolvers<void>();
+      let ready = false;
+      const asked: string[] = [];
+      peer.queryOutcome = async ({ clientEventId }) => {
+        if (clientEventId === "e3") expect(ready).toBe(true);
+        asked.push(clientEventId);
+        if (clientEventId === "e2") {
+          second.resolve();
+          await reply.promise;
+        }
+        return {
+          kind: "found",
+          outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+        };
+      };
+      try {
+        await original.boot();
+        original.submit(events[0], "Edit");
+        original.submit(events[1], "Edit", ["e1"]);
+        original.submit(events[2], "Edit", ["e1", "e2"]);
+        const detach = original.watch(() => {
+          if (original.pending.length === 1) settled.resolve();
+        });
+        const early: string[] = [];
+        const late: string[] = [];
+        const moving = original.reconnected(
+          (answer) => {
+            early.push(answer.clientEventId);
+          },
+          undefined,
+          Promise.resolve(),
+        );
+        await second.promise;
+        expect(original.awaitingOutcome("e1")).toBe(false);
+        expect(original.awaitingOutcome("e2")).toBe(true);
+        const joined = original.reconnected(
+          (answer) => {
+            late.push(answer.clientEventId);
+          },
+          undefined,
+          subscribed.promise,
+        );
+        expect(joined).toBe(moving);
+        reply.resolve();
+        await settled.promise;
+        detach();
+        expect(asked).toEqual(["e1", "e2"]);
+        expect(late).toEqual([]);
+        if (close) {
+          original.close();
+        } else {
+          ready = true;
+          subscribed.resolve();
+        }
+        await joined;
+        expect(asked).toEqual(close ? ["e1", "e2"] : ["e1", "e2", "e3"]);
+        expect(early).toEqual(asked);
+        expect(late).toEqual(asked);
+        expect(original.awaitingOutcome("e2")).toBe(false);
+      } finally {
+        reply.resolve();
+        subscribed.resolve();
+        original.close();
+      }
+    });
+  }
+
+  it("can flush after a failed reload interrupts the last subscription", async () => {
+    const { original, peer, events, commits } = run(disk(), true);
+    const waiting = Promise.withResolvers<void>();
+    const joining = Promise.withResolvers<void>();
+    peer.queryOutcome = ({ clientEventId }) => {
+      original.reconnected(() => {}, undefined, waiting.promise);
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      const detach = original.watch(() => {
+        if (!original.pending.length) joining.resolve();
+      });
+      const moved = original.reconnected();
+      await joining.promise;
+      detach();
+      await expect(original.reload()).rejects.toThrow("digest mismatch");
+      await moved;
+      original.submit(events[2], "Edit", ["e1"]);
+      expect(commits).toEqual(["e1", "e3"]);
+    } finally {
+      waiting.resolve();
+      original.close();
+    }
+  });
+
+  it("keeps one waiter per action and releases it when the session closes", async () => {
+    const { original, events } = run(disk());
+    await original.boot();
+    expect(original.paused).toBe(false);
+    const seen: number[] = [];
+    const detach = original.watch(() => seen.push(original.pending.length));
+    const pending = original.invoke(events[0], "Edit");
+    await expect(original.invoke(events[0], "Edit")).rejects.toThrow(
+      "Duplicate submission",
+    );
+    detach();
+    original.submit(events[1], "Next edit");
+    expect(seen).toEqual([1]);
+    original.close();
+    await expect(pending).rejects.toThrow("Session closed");
+    expect(original.paused).toBe(true);
+  });
+
+  it("does not restart recovery after the last view closes", async () => {
+    const { original, peer, events } = run(disk());
+    let asked = 0;
+    peer.queryOutcome = ({ clientEventId }) => {
+      asked++;
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    await original.boot();
+    original.submit(events[0], "Edit");
+    const view = Promise.withResolvers<void>();
+    const moved = original.reconnected(() => {}, undefined, view.promise);
+    original.close();
+    view.resolve();
+    await moved;
+    expect(asked).toBe(0);
+  });
+
+  it("releases a subscription that arrives after close", async () => {
+    const { original, events } = run(disk());
+    await original.boot();
+    original.submit(events[0], "Edit");
+    original.close();
+    const view = Promise.withResolvers<void>();
+    try {
+      await original.reconnected(() => {}, undefined, view.promise);
+      expect(original.pending).toHaveLength(1);
+    } finally {
+      view.resolve();
+    }
+  });
+
+  it("gives an existing view the receipt recovered during boot", async () => {
+    const { original, peer, events } = run(disk());
+    peer.queryOutcome = ({ clientEventId }) =>
+      Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    try {
+      await original.boot();
+      const receipts: string[] = [];
+      await original.reconnected((outcome) => {
+        receipts.push(outcome.clientEventId);
+      });
+      original.submit(events[0], "Edit");
+      await original.boot();
+      expect(receipts).toEqual(["e1"]);
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  it("reconnects before the view is ready when no action needs an answer", async () => {
+    const { original, events, commits } = run(disk());
+    const view = Promise.withResolvers<void>();
+    try {
+      await original.boot();
+      original.disconnected();
+      await original.reconnected(undefined, undefined, view.promise);
+      view.resolve();
+      original.submit(events[0], "Edit");
+      expect(commits).toEqual(["e1"]);
+    } finally {
+      view.resolve();
+      original.close();
+    }
+  });
+
+  it("asks for outcomes only after every view that moves has subscribed", async () => {
+    const { original, peer, events } = run(disk());
+    let asked = 0;
+    peer.queryOutcome = ({ clientEventId }) => {
+      asked++;
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    const views = [0, 1].map(() => Promise.withResolvers<void>());
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      const moved = Promise.all(
+        views.map((view) =>
+          original.reconnected(() => {}, undefined, view.promise)
+        ),
+      );
+      views[0].resolve();
+      await Promise.all([views[0].promise]);
+      expect(asked).toBe(0);
+      views[1].resolve();
+      await moved;
+      expect(asked).toBe(1);
+      expect(original.pending).toEqual([]);
     } finally {
       original.close();
     }
@@ -1123,8 +2238,7 @@ describe("Compiled-row shell", () => {
     const data = await savedDevice(storage);
     expect(data.chain).toEqual(records);
     expect(data.principal).toBe(root.did);
-    expect(data.deviceSeed).not.toEqual(seed);
-    const device = new SigningKey(data.deviceSeed);
+    const device = DeviceKey.restore(data.deviceKey);
     const link = decodeDelegation(records[0]);
     expect(link.kind).toBe("represents");
     expect(
@@ -1138,7 +2252,7 @@ describe("Compiled-row shell", () => {
     ).toBe(root.did);
     const restored = (await DeviceIdentity.restore(storage))!;
     const nonce = new Uint8Array(16);
-    const handshake = restored.open(origin, server.did, {
+    const handshake = await restored.open(origin, server.did, {
       kind: "challenge",
       identity: server.did,
       nonce,
@@ -1181,7 +2295,7 @@ describe("Compiled-row shell", () => {
       verifyCose(
         device.publicKey,
         Uint8Array.of(...encoder.encode("cf-row/renew-v2\0"), ...nonce),
-        restored.renew(nonce).signature,
+        (await restored.renew(nonce)).signature,
       ),
     ).toBe(device.did);
     expect(prompts).toBe(1);
@@ -1200,18 +2314,32 @@ describe("Compiled-row shell", () => {
     expect(prompts).toBe(2);
     const key = "cf.row.device.v1";
     await DeviceIdentity.unlink(storage);
+    const oldSeed = crypto.getRandomValues(new Uint8Array(32));
+    const old = new SigningKey(oldSeed);
+    const statement = encodeDelegation(issueDelegation(new SigningKey(seed), {
+      ...link,
+      delegate: old.did,
+    }));
     storage.setItem(
       key,
       JSON.stringify({
-        ...data,
-        deviceSeed: data.deviceSeed.toHex(),
-        chain: [records[0].toBase64()],
+        principal: root.did,
+        deviceSeed: oldSeed.toHex(),
+        chain: [statement.toBase64()],
       }),
     );
-    expect((await DeviceIdentity.restore(storage))?.principal).toBe(root.did);
+    expect((await DeviceIdentity.restore(storage))?.did).toBe(old.did);
     expect(storage.getItem(key)).toBeNull();
-    expect(await savedDevice(storage)).toEqual(data);
-    await binaryRecords(storage).write(key, { ...data, deviceSeed: seed });
+    const moved = await savedDevice(storage);
+    expect(moved.principal).toBe(root.did);
+    expect(moved.chain).toEqual([statement]);
+    expect(DeviceKey.restore(moved.deviceKey).did).toBe(old.did);
+    // A record whose link names another key opens nothing.
+    await binaryRecords(storage).write(key, {
+      principal: root.did,
+      deviceSeed: seed,
+      chain: moved.chain,
+    });
     await expect(DeviceIdentity.restore(storage)).rejects.toThrow();
     storage.setItem(key, "unreadable");
     await DeviceIdentity.unlink(storage);
@@ -1353,6 +2481,9 @@ describe("Compiled-row shell", () => {
         test.submit();
         await test.original.end(update);
         expect(test.snapshots).toEqual([]);
+        // Nothing is stored, so the page may not go without a question yet.
+        expect(test.original.paused).toBe(true);
+        expect(test.original.leaving).toBe(false);
         expect(test.prompts[0].actions).toEqual(
           test.events.map(({ clientEventId, space, instance }, i) => ({
             clientEventId,
@@ -1361,12 +2492,267 @@ describe("Compiled-row shell", () => {
             label: "Action " + i,
           })),
         );
+        // The person can close the list and ask for the page again.
+        await test.original.reload();
+        expect(test.prompts).toHaveLength(2);
+        expect(test.prompts[1].actions).toEqual(test.prompts[0].actions);
+        expect(test.snapshots).toEqual([]);
         test.prompts[0].proceed();
+        expect(test.original.leaving).toBe(true);
         test.prompts[0].proceed();
         expect(test.snapshots).toHaveLength(1);
       },
     );
   }
+
+  it("stores the actions on a later reload when the storage works again", async () => {
+    const storage = disk();
+    const { write } = storage;
+    storage.write = () => {
+      throw new Error("quota");
+    };
+    const test = run(storage);
+    await test.original.boot();
+    test.submit();
+    await test.original.reload();
+    expect(test.prompts).toHaveLength(1);
+    expect(() => test.submit()).toThrow("paused");
+    storage.write = write;
+    expect(await test.original.reload()).toBe(true);
+    expect(test.prompts).toHaveLength(1);
+    expect(test.original.leaving).toBe(true);
+    expect(test.snapshots).toHaveLength(1);
+    expect(test.snapshots[0][0].map((r) => r.clientEventId))
+      .toEqual(["e1", "e2", "e3"]);
+  });
+
+  it("stores the actions of a session that ended without an update, and loads the page once", async () => {
+    const test = run(disk());
+    await test.original.boot();
+    test.submit();
+    expect(await test.original.end({ kind: "closing", reason: "authority" }))
+      .toBe(false);
+    expect(test.snapshots).toEqual([]);
+    expect(test.original.leaving).toBe(false);
+    expect(await test.original.reload()).toBe(true);
+    expect(test.original.leaving).toBe(true);
+    expect(test.snapshots).toHaveLength(1);
+    expect(test.snapshots[0][0].map((r) => r.bytes)).toEqual(
+      test.events.map(encodeMessage),
+    );
+    // The page is being replaced already, with everything stored.
+    expect(await test.original.reload()).toBe(true);
+    expect(test.snapshots).toHaveLength(1);
+  });
+
+  describe("forget()", () => {
+    const stored = (storage: ReturnType<typeof disk>) =>
+      [...storage.queues.values()].map((queue) =>
+        queue.map((action) => action.clientEventId)
+      );
+
+    const ids = ({ pending }: RowSession) =>
+      new Set(pending.map((action) => action.clientEventId));
+
+    it("gives up the actions of this page and of the pages before it, for good", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      next.submit({ ...test.events[0], clientEventId: "e4" }, "Later");
+      expect(await next.end({ kind: "closing", reason: "protocol" }))
+        .toBe(false);
+      expect(next.pending).toHaveLength(4);
+      expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
+      expect(next.unsaved.map((action) => action.clientEventId))
+        .toEqual(["e4"]);
+
+      let changes = 0;
+      next.watch(() => changes++);
+      await next.forget(ids(next));
+      expect(next.pending).toEqual([]);
+      expect(changes).toBe(1);
+      expect(stored(storage)).toEqual([]);
+      const { length } = test.sent;
+      next.close();
+      await test.open().boot();
+      expect(test.sent).toHaveLength(length);
+    });
+
+    it("stores what is left before either of two reloads replaces the page", async () => {
+      for (const forgetFirst of [true, false]) {
+        const storage = disk();
+        const test = run(storage);
+        await test.original.boot();
+        test.submit();
+        const reload = () => test.original.reload();
+        const forget = () => test.original.forget(new Set(["e3"]));
+        const calls = forgetFirst
+          ? [forget().then(reload), reload()]
+          : [reload(), forget().then(reload)];
+        expect(await Promise.all(calls)).toEqual([true, true]);
+        expect(stored(storage)).toEqual([["e1", "e2"]]);
+        expect(test.snapshots).toHaveLength(1);
+      }
+    });
+
+    it("does not store again what the person gives up while a reload runs", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const removed = Promise.withResolvers<void>();
+      const { update } = storage;
+      storage.update = (key, change) =>
+        removed.promise.then(() => update.call(storage, key, change));
+      const reloading = next.reload();
+      const forgetting = next.forget(new Set(["e1", "e2"]));
+      await reloading;
+      expect(test.snapshots.at(-1)![0].map((r) => r.clientEventId))
+        .toEqual(["e3"]);
+      removed.resolve();
+      await forgetting;
+      expect(stored(storage)).toEqual([["e3"]]);
+    });
+
+    it("can reload again after the build could not be verified", async () => {
+      const storage = disk();
+      const test = run(storage, true);
+      test.submit();
+      const calls = [test.original.reload(), test.original.reload()];
+      for (const { status } of await Promise.allSettled(calls)) {
+        expect(status).toBe("rejected");
+      }
+      expect(test.original.pending).toHaveLength(3);
+      await expect(test.original.reload()).rejects.toThrow();
+      test.original.close();
+      expect(await test.original.reload()).toBe(false);
+    });
+
+    it("keeps what another page has stored under the same name", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const [one, other] = [test.open(), test.open()];
+      await one.boot();
+      await other.boot();
+      other.submit({ ...test.events[0], clientEventId: "e4" }, "Other");
+      await other.reload();
+      await one.forget(ids(one));
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("keeps what another page stores during the removal", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const [key, [first]] = [...storage.queues][0];
+      const { read, update } = storage;
+      // The other page writes as soon as this one leaves the record free.
+      const other = () => {
+        const records = storage.queues.get(key) ?? [];
+        storage.queues.set(key, [...records, {
+          ...first,
+          clientEventId: "e4",
+        }]);
+      };
+      storage.read = (name) => {
+        const records = read(name);
+        other();
+        return records;
+      };
+      storage.update = (name, change) => {
+        update.call({ ...storage, read }, name, change);
+        other();
+      };
+      await next.forget(ids(next));
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("keeps an action that arrives while the person reads the list", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const listed = ids(next);
+      next.submit({ ...test.events[0], clientEventId: "e4" }, "Late");
+      await next.forget(listed);
+      expect([...ids(next)]).toEqual(["e4"]);
+      expect(stored(storage)).toEqual([]);
+      await next.reload();
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("lists no action once the connection that carried it is lost", async () => {
+      const test = run(disk());
+      await test.original.boot();
+      test.submit();
+      expect(test.original.unread).toHaveLength(3);
+      test.original.disconnected();
+      expect(test.original.unread).toEqual([]);
+      expect(test.original.pending).toHaveLength(3);
+      expect(test.commits).toEqual(["e1", "e2", "e3"]);
+    });
+
+    it("sends an action that the page held back, after the others are given up", async () => {
+      const test = run(disk());
+      const { original, commits } = test;
+      await original.boot();
+      const names = Array.from(
+        { length: EVENT_WINDOW + 1 },
+        (_, i) => "f0" + i.toString(16).padStart(2, "0"),
+      );
+      for (const clientEventId of names) {
+        original.submit({ ...test.events[0], clientEventId }, clientEventId);
+      }
+      expect(commits).toEqual(names.slice(0, EVENT_WINDOW));
+
+      const listed = original.unread.map((action) => action.clientEventId);
+      expect(listed).toEqual(names.slice(0, EVENT_WINDOW));
+      await original.forget(new Set(listed));
+      expect(commits).toHaveLength(EVENT_WINDOW);
+      await original.reload();
+      await test.open().boot();
+      expect(commits).toEqual(names);
+    });
+
+    it("does not need the storage when nothing is stored", async () => {
+      const storage = disk();
+      const test = run(storage);
+      storage.read = () => {
+        throw new Error("Blocked");
+      };
+      await test.original.boot();
+      test.submit();
+      await test.original.forget(ids(test.original));
+      expect(test.original.pending).toEqual([]);
+    });
+
+    it("keeps the actions when the storage cannot be changed", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      storage.write = () => {
+        throw new Error("Full");
+      };
+      await expect(next.forget(ids(next))).rejects.toThrow("Full");
+      expect(next.pending).toHaveLength(3);
+      expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
+    });
+  });
 
   it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
     const test = run(disk(), true);
@@ -1378,6 +2764,54 @@ describe("Compiled-row shell", () => {
     );
     expect(test.original.pending).toHaveLength(3);
     expect(test.snapshots).toEqual([]);
+  });
+
+  describe("a server that asks for a newer build again", () => {
+    beforeEach(() => sessionStorage.clear());
+    afterEach(() => sessionStorage.clear());
+
+    it("loads each build once, and keeps the actions for the person's own reload (CONN-21)", async () => {
+      const test = run(disk());
+      test.submit();
+      expect(await test.original.end(updates[0], claimUpdate)).toBe(true);
+      expect(test.snapshots).toHaveLength(1);
+
+      const next = test.open();
+      await next.boot();
+      for (const update of updates) {
+        await expect(next.end(update, claimUpdate)).rejects.toThrow(
+          AnotherVersionNeeded,
+        );
+      }
+      expect(test.snapshots).toHaveLength(1);
+      expect(next.pending).toHaveLength(3);
+      expect(next.leaving).toBe(false);
+      expect(await next.reload()).toBe(true);
+      expect(test.snapshots).toHaveLength(2);
+      expect(test.snapshots[1][0]).toHaveLength(3);
+    });
+
+    it("loads a build that the server lists later", async () => {
+      await run(disk()).original.end(updates[0], claimUpdate);
+      const { manifest } = run(disk()).server;
+      const later = { ...manifest, identifier: "later" };
+      const build = { manifest: later } as Parameters<typeof claimUpdate>[0];
+      expect(() => claimUpdate(build)).not.toThrow();
+      expect(() => claimUpdate(build)).toThrow(AnotherVersionNeeded);
+    });
+
+    it("stays on the page if the tab cannot record the build", async () => {
+      const test = run(disk());
+      test.submit();
+      using _set = stub(Storage.prototype, "setItem", () => {
+        throw new DOMException("Full", "QuotaExceededError");
+      });
+      await expect(test.original.end(updates[0], claimUpdate)).rejects.toThrow(
+        AnotherVersionNeeded,
+      );
+      expect(test.snapshots).toEqual([]);
+      expect(test.original.pending).toHaveLength(3);
+    });
   });
 
   describe("a browser core that cannot read a plan", () => {
@@ -1508,6 +2942,40 @@ describe("Compiled-row shell", () => {
     expect(moved).toBe(false);
     expect(order).toEqual(["regression aa", "fresh aa"]);
     expect(original.baseline("aa", 1)).toBeUndefined();
+  });
+
+  it("settles an action only after the frame has one generation", async () => {
+    const { original, events } = run(disk());
+    try {
+      await original.boot();
+      await original.receive("aa", first(1n));
+      original.submit(events[0], "Edit");
+      const frame = {
+        ...first(1n),
+        kind: "frame" as const,
+        deltas: [1n, 2n].map((generation, index) => ({
+          subId: index + 1,
+          positions: { generation, space: 9n },
+          delta: Uint8Array.of(5),
+        })),
+        outcomes: [{
+          kind: "undisclosed" as const,
+          generation: 1n,
+          clientEventId: "e1",
+        }],
+      };
+      await expect(original.receive("aa", frame)).rejects.toThrow(
+        "Invalid store generation",
+      );
+      expect(original.pending).toHaveLength(1);
+      await original.receive("aa", {
+        ...frame,
+        deltas: frame.deltas.slice(0, 1),
+      });
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
   });
 
   it("follows the positions of a frame and drops refused and released baselines", async () => {
@@ -1759,7 +3227,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -1906,7 +3374,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -1934,7 +3402,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 25 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
 
     // 4. Ignores unrelated replies, aborts retry backoff on socket close or
@@ -2003,7 +3471,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 0 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
     {
       // Already-closing socket aborts retry backoff immediately.

@@ -1,7 +1,5 @@
 //! Imports test vectors and their initial rows into a stopped demo directory.
 
-#[path = "../scripts/reviewed-actions.rs"]
-mod reviews;
 #[path = "../scripts/source-bundle.rs"]
 mod source;
 
@@ -203,25 +201,26 @@ fn chat() -> HostResult<()> {
             commonfabric_core_server::auth::hex(key.id.as_bytes())
         })
         .collect();
-    let actions = reviews::reviewed_actions(&plan);
     // Delete and reply share this handler. Select a binding for the
     // main composer by its two reviewed constants (erase, inThread).
-    let (send, template, binding) = actions
-        .iter()
-        .filter(|a| a["verb"] == submit)
-        .find_map(|send| {
-            let template = plan.templates.values().find(|t| {
-                commonfabric_core_server::auth::hex(&template_hash(t).unwrap()) == send["template"]
-            })?;
-            let binding = template.reviewed(send["action"].as_str()?.parse().ok()?)?;
-            (binding.arguments.len() == 2
-                && binding.arguments.values().all(|arg| {
-                    matches!(arg, EventArgument::Constant {value} if matches!(
-                        plan.constants[value.0 as usize],
-                        Constant::Value {value: Literal::Bool {value:false},..}
-                    ))
-                }))
-            .then_some((send, template, binding))
+    let composer = |argument: &EventArgument| {
+        matches!(argument, EventArgument::Constant { value } if matches!(
+            plan.constants[value.0 as usize],
+            Constant::Value { value: Literal::Bool { value: false }, .. }
+        ))
+    };
+    let (node, template, binding) = plan
+        .templates
+        .values()
+        .flat_map(|template| {
+            (0..).map_while(move |node| {
+                template.reviewed(node).map(|binding| (node, template, binding))
+            })
+        })
+        .find(|(_, _, binding)| {
+            matches!(binding.target, EventBindingTarget::Reviewed { handler, .. } if handler.0 == submit)
+                && binding.arguments.len() == 2
+                && binding.arguments.values().all(composer)
         })
         .ok_or("Missing reviewed room send")?;
     let EventBindingTarget::Reviewed { discloses, .. } = &binding.target else {
@@ -238,8 +237,11 @@ fn chat() -> HostResult<()> {
         "{}",
         serde_json::json!({
             "rows": rows,
-            "actions": actions,
-            "send": send,
+            "send": {
+                "template": commonfabric_core_server::auth::hex(&template_hash(template).unwrap()),
+                "action": node.to_string(),
+                "verb": submit,
+            },
             "holes": holes,
             "title": {"view": template.view.0, "column": column},
         })

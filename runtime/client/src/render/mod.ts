@@ -25,12 +25,18 @@ export type {
   TemplateKey,
   TemplateNode,
 } from "./ir.ts";
-export { changedReview, Renderer, type RendererOptions } from "./renderer.ts";
+export {
+  changedReview,
+  isUnseenReview,
+  type PaintedTemplate,
+  Renderer,
+  type RendererOptions,
+  type UnseenReview,
+} from "./renderer.ts";
 export {
   type ComponentBinding,
   type ComponentBindingRegistry,
   type HandleRead,
   TrustedValue,
-  UnavailableValue,
 } from "./sinks.ts";
 export { isUrlParameter, type UrlParameters } from "./url-parameter.ts";

@@ -51,7 +51,11 @@ reason. Until a server starts that can update the pattern, `/health` returns its
 name and the rule that refused it:
 
 ```json
-{ "status": "ready", "refused_updates": { "Home": "upgrade" } }
+{
+  "status": "ready",
+  "spaces": { "waiting": 0, "damaged": 0 },
+  "refused_updates": { "Home": "upgrade" }
+}
 ```
 
 The start fails if a pattern without an installed version cannot be installed,
@@ -72,22 +76,22 @@ can join existing spaces but cannot create one.
 }
 ```
 
-The optional booleans `sender_role` and `invitation_by_secret` default to false.
-Set `invitation_lifetime_ms` to a positive bound for invitations.
+Owners can grant the `sender` role and issue invitation links. Set
+`invitation_lifetime_ms` to a positive bound for invitations. The server accepts
+`sender_role` and `invitation_by_secret` in `creation.json`, logs each key it
+finds and ignores its value.
 
-The temporary `require_plan_endorsement` flag in `creation.json` defaults to
-false. Any pattern can declare a trusted action in its verified template. To
-restrict these actions to approved plans or bindings, set the flag to true and
-configure
-[reviewed pattern actions](../../../docs/development/cf.md#reviewed-pattern-actions).
-Both modes require the person's signed confirmation.
+A pattern declares
+[reviewed actions](../../../docs/development/cf.md#reviewed-pattern-actions) in
+its verified template. Each action requires the person's signed confirmation.
+Before deploying, remove `require_plan_endorsement`, `endorsed_plans` and
+`reviewed_actions` from `data/creation.json`. The server cannot start with
+unknown keys in that file.
 
-The `record_delegate_authors` flag in `creation.json` defaults to false. An
-agent's session acts for a person, and what it writes never carries that
-person's authorship. Set the flag to true to store a claim that names both of
-them, as
-[Experimental flags](../../../docs/development/EXPERIMENTAL_OPTIONS.md#recording-what-a-delegate-writes)
-describes.
+On a field that declares authorship, a direct write from a person's session
+carries that person's `AuthoredBy` claim. A write from an agent's session
+carries `AuthoredFor`, which names the agent and the person it acts for, even
+when the agent copies the text unchanged (LABEL-112).
 
 To enable file uploads, set positive values for `max_file_bytes`,
 `max_pending_file_bytes` (per principal per space), and `upload_lifetime_ms` in
@@ -100,8 +104,35 @@ database. A space backup alone cannot restore collected bytes.
 A writer sends a raw body to `POST /api/upload` with the session token in
 `Authorization: Bearer …`, the hexadecimal space ID in `X-CF-Space`, and the
 media type in `Content-Type`. Supply the returned receipt with the file in the
-event. For `POST /api/fetch`, use the same authorization header and a JSON body
-with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
+event.
+
+A session can instead send `{"address":"https://…"}` to
+`POST /api/upload/address` with the same authorization and space headers. The
+server downloads a PNG, JPEG, GIF or WebP picture of at most `max_file_bytes`
+from that address and returns the receipt of an upload. It connects only to
+public addresses, also after a redirect, and sends no cookie, credential or
+referrer. An address that is malformed or not public, more than five redirects,
+a host that does not answer within 30 seconds, and a reply with an error status
+all get 422. A host with no direct route to the internet answers 422, since the
+server uses no proxy.
+
+An agent's session can do this too. **The server does not check whether the
+address that an agent sends holds private data that the agent has read.** A tool
+that sends one makes that check first, as `web_fetch` does (EFFECT-76).
+
+| Status | Meaning                                                                       |
+| ------ | ----------------------------------------------------------------------------- |
+| 400    | The space or the body is malformed, or the body is over 10,000 bytes.         |
+| 401    | The session is not open.                                                      |
+| 403    | Uploads are off, or the role is below `writer`.                               |
+| 413    | The picture is larger than `max_file_bytes`.                                  |
+| 415    | The reply is not a picture of a listed type.                                  |
+| 422    | No picture came from the address. The answer does not say why.                |
+| 429    | The person's quota is used, a download for them is running, or 16 are in all. |
+| 503    | The space is busy. Repeat the request.                                        |
+
+For `POST /api/fetch`, use the same authorization header and a JSON body with
+the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
 `path`. A single byte range is optional. The session must still have that
 subscription and permission to read the value. If the file belongs to another
 space, the session also needs a role that reads there. The server cannot yet
@@ -131,7 +162,9 @@ the responses of external services, and the checkpoint `restore/ab/cd/<id>`,
 which counts the entries. Back up and move both, with the files that SQLite
 keeps beside the entries, such as `<id>.entries-wal`. Each leaf uses the full
 64-character lowercase hexadecimal ID. Readers also accept flat entries directly
-under each tree. A deleted space keeps its registration tombstone and, in the
+under each tree. The server moves the database directory of a deleted space to
+`data/.tmp-<id>` before it removes the files, and a start removes what a stop
+left there. A deleted space keeps its registration tombstone and, in the
 checkpoint, the revocations that it signed.
 
 The entries keep the response of an external service for some time after its
@@ -186,10 +219,12 @@ because an older catalog can lack later revocations.
 
 A directory without a catalog requires a one-time scan to import registrations
 and recover writers. The server logs this. Subsequent starts reconcile only
-marked writers, interrupted creations and deletions, and pending effects.
-Disabling connectors leaves pending effects marked for recovery. The catalog
-also holds creator counts, revocations, one-shot wake deadlines and follow
-subscriptions. Deleting the catalog loses schedules and subscriptions.
+marked writers, interrupted creations and deletions, and pending effects. A
+pending effect whose service has no entry any more waits until its time is over
+(`request_ms`, one hour by default) and then ends with an error. If the entry
+comes back before that, the server sends it. The catalog also holds creator
+counts, revocations, one-shot wake deadlines and follow subscriptions. Deleting
+the catalog loses schedules and subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates
@@ -211,10 +246,18 @@ booleans, arrays and objects. For example,
 `CF_DEV_ORIGINS='["http://localhost:8090"]'` adds a loopback origin.
 `CF_FEATURES` accepts the object and `CF_OFFERS` and `CF_REQUIRES` replace
 individual lists. By default, the server requires `base` and offers `base`,
-`acts-for-write-bound`, `lock-edits`, `d52-compact` and `first-view`. Include
+`acts-for-write-bound`, `lock-edits`, `d52-compact`, `first-view`, `held-plans`,
+`editor-occurrence`, `event-provenance` and `signed-acts`. Every signed session
+receives `signed-acts` in its welcome, even with a custom offer list. Clients
+sign membership acts and send recovery as an ordinary event. Include
 `first-view` in a custom offer list to let an engine request a view during the
-handshake. Use `CF_CREATION_FILE` to select a policy file or `CF_CREATION` to
-supply the policy as JSON.
+handshake, and `editor-occurrence` to let people type in shared editors in an
+instance's own view, including its conditions and lists, even when another page
+shows that instance. Editors in patterns that the view applies stay read-only.
+With `event-provenance`, sessions state where the values of an event are from.
+Include `held-plans` to let a browser name the plans that it kept, so that the
+server does not send their bytes again. Use `CF_CREATION_FILE` to select a
+policy file or `CF_CREATION` to supply the policy as JSON.
 
 `CF_COMPILE` accepts the entire compiler configuration. Each field also has an
 individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
@@ -268,16 +311,22 @@ engine collects the checked deliveries in session order before releasing the
 batch. Spaces without separate readers run on the engine thread.
 
 Set `CF_WORK_LOG` to a file path to record the store work of each request to a
-space. The server appends one JSON line for each request: its kind (`subscribe`,
-`window`, `event` or `other`), its time in `micros` from acquiring the worker
-with the space turn held to its outcome (including wake and any wait for an
+space. The server appends one JSON line per turn. A one-time read also records a
+`subscribe` line for each evaluation on a copy, even if the server has to
+evaluate it again. Sum the lines for the total work. Each line gives the kind
+(`subscribe`, `window`, `event` or `other`), the time in `micros` spent
+evaluating the copy or holding the turn (including wake and any wait for an
 engine worker, excluding waits for the turn and the lookup queue), the
-`rows_read`, `rows_decoded` and `pages_read` that the store binding counted on
-the space's projection reader while the request was served, and under `writer`
-the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
-`transactions` it counted on the space's writer connection and auxiliary
-projection readers. A line holds no content of the space. The setting has no
-field in the configuration file and is read once at startup.
+`rows_read`, `rows_decoded`, `pages_read` and `read_steps` (SQLite virtual
+machine instructions in read statements) that the store binding counted on the
+space's projection reader while the request was served, and under `writer` the
+`rows_read`, `read_steps`, `pages_read`, `bytes_read`, `bytes_written`, `syncs`
+and `transactions` it counted on the space's writer connection and auxiliary
+projection readers. `projections` is how often the server collected the rows of
+an instance of the space with `project_with()`. It includes the instances that a
+page refers to. It does not grow with the pages that other people have open. A
+line holds no content of the space. The setting has no field in the
+configuration file and is read once at startup.
 
 Each space decodes and verifies a plan before it first runs it, and keeps the
 verified plan in memory by its hash. Two spaces that run the same plan hold a
@@ -295,10 +344,13 @@ Each recipient still passes its own authority and release checks.
 A viewer's projection can retain up to 256 decoded storage rows with an
 estimated size of up to 1 MiB. These rows count toward the projection's existing
 limits. Each read still selects live IDs and checks visibility and references
-before building a fresh page. An edit to an inspected relation invalidates the
-projection. For a scoped ID lookup, the expiry index can prove that no row has
-expired on the same snapshot. Otherwise SQLite filters expired rows before
-applying the limit.
+before building a fresh page. An edit to a relation that is only read in this
+way invalidates the projection. If the projection has loaded the whole relation,
+the server reads the changed rows and replaces them in it. It loads the relation
+again after some changes, for example if a row that the viewer could read was
+removed, or if more rows changed than the projection holds. For a scoped ID
+lookup, the expiry index can prove that no row has expired on the same snapshot.
+Otherwise SQLite filters expired rows before applying the limit.
 
 Each release to a subscriber records the last second of the periods that its
 page or export read. A period is a date, a time bucket, a freshness interval, or
@@ -323,14 +375,28 @@ no timer for that page.
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
 the rows loaded for a rule with a full load of the instance. The server panics
 if the two evaluations disagree on rows, labels, positions, dependencies,
-bounds, or the events of the rule. It also evaluates each rule that a commit
-skips because nothing that its query reads has changed, and panics if that rule
-has an event to send. It also computes each open page that a commit leaves out
-because nothing that the page shows has changed, and panics if the page differs
-from what the browser has. The comparison deliberately scans relations and
+bounds, or the events of the rule. For a handler it compares the results and
+omits the set of spaces read, because a full load can read more spaces. For a
+rule it skips the event comparison if either evaluation could not read a space
+that the narrowed evaluation needed, for example because it was in use. The
+events can then differ without an error. It also evaluates each rule that a
+commit skips because nothing that its query reads has changed, and panics if
+that rule has an event to send. It also computes pages that a commit skips
+because their inputs did not change. When a change concerns only another
+instance or another person's rows, the comparison leaves out pages that depend
+on another space, which can change between reads. The server panics if a skipped
+page would change or end. The comparison deliberately scans relations and
 disables page reuse. Leave it unset when measuring indexed read costs. It does
 not apply to projections over already resident inputs. The server reads the
 setting once at startup. It has no field in the configuration file.
+
+Within one paint of a page, the server can reuse a pure call for the same viewer
+and label dictionary. The arguments, their labels, the control label and the
+label of work already done must match. Set `CF_CHECK_CALLS` to any value to
+compute these later calls too. The server panics if one of them differs from the
+kept result in its value, labels, fuel or allocation. A build with debug
+assertions, such as that of the tests, always does so. Leave it unset when
+measuring what a page costs. It also has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
@@ -342,11 +408,11 @@ origin, and draws patterns in its own document, lists that origin in
 `host_origins`, for example `CF_HOST_ORIGINS='["https://host.example.ts.net"]'`.
 A page there opens `/ws` at this server's authority and signs that authority in
 `open`. Its description, its build, and the token routes `/api/upload`,
-`/api/fetch` and `/spaces/{space}/api/bootstrap` answer such a page with
-`Access-Control-Allow-Origin` set to its origin, and every other origin gets no
-such header. Write an origin as a browser sends it: lowercase, and with a port
-only where it is not the scheme's default. An origin cannot be both a host
-origin and a development origin.
+`/api/upload/address`, `/api/fetch` and `/spaces/{space}/api/bootstrap` answer
+such a page with `Access-Control-Allow-Origin` set to its origin, and every
+other origin gets no such header. Write an origin as a browser sends it:
+lowercase, and with a port only where it is not the scheme's default. An origin
+cannot be both a host origin and a development origin.
 
 To allow pages on every machine in one tailnet, set
 `CF_HOST_ORIGINS='["https://*.example.ts.net"]'` with the tailnet's DNS name.
@@ -358,32 +424,26 @@ setting only when every machine in that tailnet may host pages.
 
 ## Local harness requests
 
-Install `directory::system::REQUESTS_SOURCE` with the lock from
-`REQUESTS.compiled.updated_lock` and instantiate it in the requesting space.
-Register that instance and the workers' signing keys with
-`Registry::register_harness` before opening `Directory::with_effects`. Bind the
-originating executable and effect as for any other M9 site. Use a
-non-repeatable, idempotent sink with a sink integrity stamp and a live send
-grant. Workers also need write access to the instance.
+The service `harness` takes agent requests in every space. Every person who can
+read the space can follow their own `requests` on its space instance. The option
+`all` lists the space, request ID and visible state in every space on this
+server that the session covers. A session that acts for the person can use the
+verbs its delegation names.
 
-A handler enqueues text. A direct read of a text field of the person's event
-preserves authorship. The server writes the request locally and releases the
-writer. Workers sign with their configured keys in sessions for the row's
-`requester` and follow `requests`. Each claim appends the signing key and
-timestamp to `claimants`. Both `claim` and `renew` take `requestId` and a
-positive `leaseMs` (default 30,000). The connector refuses durations above
-`max_lease_ms`, which `Harness::new` sets to 300,000. Supply an explicit
-duration if the configured maximum is below 30,000. Only the current signing key
-can renew a live lease. Once it expires, another worker can claim the row. A
-session's write floor must fit the request's response label. Only the current
-claimant can call `recordResult` with `requestId` and the text `result`.
+A worker takes a waiting request with `claim-request`. The lease lasts 30
+seconds by default and at most five minutes. Only its signing key can call
+`renew-request`, `report-request` or `settle-request` until it expires. Another
+worker may then claim the request if the one-day deadline for the answer has not
+passed. The answer and progress carry the limits of the run.
 
-The requester can call `cancel` on a pending or claimed row and `remove` on a
-completed or canceled one, both with `requestId`. The server admits them only in
-the requester's own session and refuses one that acts for them. Cancellation
-settles the original effect with a `canceled` error. `remove` returns busy until
-the effect has its response. See `tests/support/harness_delivery.rs` for the
-complete server and worker setup.
+The first of `cancel-request` and `settle-request` to commit stands. After the
+pattern has received the outcome, `remove-request` clears the prompt, progress
+and answer but keeps the request key. See `tests/support/harness_delivery.rs`
+for the server and worker setup.
+
+Before changing a deployment that uses a separate pattern queue, check that
+queue for outstanding requests. Finish or cancel them there. The service does
+not import pattern rows into the outbox.
 
 ## Standalone delivery
 
@@ -396,8 +456,10 @@ first delivery, updates and resume.
 
 1. Fetch the signed description at `/.well-known/cf-server`. Check the
    deployment identity and authority. The liveness endpoint `/health` returns
-   `{"status":"ready"}`. After a refused update of a system pattern it also has
-   `refused_updates`, which maps the pattern's name to the kind of reason.
+   the status `ready` and two counts of the spaces that the server cannot open
+   now: `{"status":"ready","spaces":{"waiting":0,"damaged":0}}`. After a refused
+   update of a system pattern it also has `refused_updates`, which maps the
+   pattern's name to the kind of reason.
 2. Upgrade `/ws` with the `cf-row-v1` WebSocket subprotocol. Read the binary
    CRAB `challenge` and sign the module 17 opening statement for that nonce,
    deployment and authority.
@@ -410,6 +472,14 @@ first delivery, updates and resume.
    lineage in genesis and instantiate that lineage with `root` set to true. An
    invited principal can redeem through `~space`. The server checks membership
    and scope for subsequent requests.
+
+A browser can also offer `cf-row-v1.deflate` alongside `cf-row-v1` on `/ws`. If
+the server selects it, a binary WebSocket message from the server is either an
+ordinary CRAB frame or a zero byte, the four-byte little-endian length of the
+frame, and one independent zlib stream containing that frame. The server
+compresses only routed first deliveries and updates of at least 4 KiB, and only
+when the result is smaller. The frame limit applies before compression. Requests
+and handshake messages use plain CRAB frames.
 
 For browser boot, a live unrestricted reader can send its session token as
 `Authorization: Bearer <hex token>` to

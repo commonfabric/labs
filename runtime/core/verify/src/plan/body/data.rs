@@ -650,9 +650,19 @@ impl InstructionCheck<'_, '_, '_> {
                 s.search_record(*self.array_result()?, fields, None)?;
                 0
             }
-            // In a view, a reason can stand in place of a value of any type.
             Operation::ReasonIs { value, .. } => {
-                self.value(*value)?;
+                let ty = self.value(*value)?.ty;
+                let ty = match s.ty(ty)? {
+                    TypeDef::Optional { value } => *value,
+                    _ => ty,
+                };
+                require(
+                    matches!(
+                        s.ty(ty)?,
+                        TypeDef::UnavailableReason | TypeDef::Available { .. }
+                    ),
+                    OperandType,
+                )?;
                 self.result_kind(kind::BOOL)?;
                 0
             }
@@ -768,15 +778,77 @@ impl InstructionCheck<'_, '_, '_> {
                 .get(entry.field)
                 .ok_or(UnknownField(FieldId(entry.field)))?;
             require(duplicate != Some(index), OperandType)?;
-            supplied += usize::from(!field.optional);
-            let value = self.field_value(entry.value, field)?;
+            let value = self.value(entry.value)?;
+            if value.ty != field.ty {
+                // On creation an optional operand can leave a column absent
+                // (LANG-19). The same default and use checks apply as when
+                // the column does not occur in the record at all.
+                require(
+                    (field.optional
+                        || (matches!(fields, RecordFields::Row(_))
+                            && !matches!(
+                                self.schema().ty(field.ty)?,
+                                TypeDef::Optional { .. } | TypeDef::Available { .. }
+                            )))
+                        && matches!(self.schema().ty(value.ty)?, TypeDef::Optional { value } if *value == field.ty),
+                    OperandType,
+                )?;
+            } else {
+                supplied += usize::from(!field.optional);
+            }
             origins |= value.provenance.origins;
         }
-        require(
-            !complete || supplied == self.schema().required_fields(ty),
-            OperandType,
-        )?;
+        if complete && supplied != self.schema().required_fields(ty) {
+            self.defaults_fill(ty, entries)?;
+        }
         Ok(origins)
+    }
+
+    /// Whether a checked record of a new row leaves out a required field.
+    pub(super) fn partial(&self, ty: TypeId, entries: &[RecordEntry]) -> bool {
+        let Ok(TypeDef::Row { fields }) = self.schema().ty(ty) else {
+            return false;
+        };
+        let supplied = entries.iter().filter(|entry| {
+            fields
+                .get(&FieldId(entry.field))
+                .is_some_and(|field| !field.optional && self.supplied(entry, field))
+        });
+        supplied.count() != self.schema().required_fields(ty)
+    }
+
+    fn supplied(&self, entry: &RecordEntry, field: &FieldType) -> bool {
+        self.slot(entry.value)
+            .is_some_and(|value| value.ty == field.ty)
+    }
+
+    /// Requires a default for each field that the record of a new row leaves
+    /// out, in every relation that can hold the row (LANG-19).
+    fn defaults_fill(&self, ty: TypeId, entries: &[RecordEntry]) -> Check {
+        let TypeDef::Row { fields } = self.schema().ty(ty)? else {
+            return Err(OperandType);
+        };
+        let relations = self.schema().relations_for(ty)?;
+        require(!relations.is_empty(), OperandType)?;
+        for &id in relations {
+            let relation = self.schema().relation(id)?;
+            self.schema()
+                .charge(scan_work(fields.len() * entries.len()))?;
+            for (id, field) in fields.iter() {
+                require(
+                    field.optional
+                        || entries
+                            .iter()
+                            .any(|entry| entry.field == id.0 && self.supplied(entry, field))
+                        || relation
+                            .fields
+                            .get(id)
+                            .is_some_and(|field| field.default.is_some()),
+                    OperandType,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn array(&self, id: ValueId) -> Check<(&Value, TypeId)> {

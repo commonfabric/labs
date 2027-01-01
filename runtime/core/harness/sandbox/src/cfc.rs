@@ -128,11 +128,6 @@ pub(super) fn result(bytes: &[u8], id: &str) -> Option<Label> {
     Some(label)
 }
 
-pub(super) fn admits(input: &Label, ceiling: &Label, release: Option<&Label>) -> bool {
-    kernel::within_ceiling(&input.0, &ceiling.0)
-        && release.is_none_or(|target| kernel::within_ceiling(&input.0, &target.0))
-}
-
 /// A reusable guest has to attest to public native reads. The host
 /// accounts for the inputs sent over the lifetime of that guest separately.
 pub(super) fn observation(

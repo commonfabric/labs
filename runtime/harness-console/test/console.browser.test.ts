@@ -84,7 +84,6 @@ async function harness(home: string, address: string) {
         adapter: "openai-compatible",
         format: "chat-completions",
         address: "http://" + address,
-        service: ceiling,
         credential: {
           kind: "api-key",
           variable: "MODEL_KEY",
@@ -94,7 +93,6 @@ async function harness(home: string, address: string) {
         stream: false,
       },
     },
-    destinations: { open_internet: ceiling, tool_endpoint: ceiling },
     connections: {
       socket: { viewer: {}, private: { default_label: ceiling } },
     },
@@ -120,6 +118,7 @@ async function harness(home: string, address: string) {
           name: "bakery",
           source: {
             tool_endpoint: {
+              recipient: "deployment",
               connect: { loopback: address },
               secret: { value: "fixture" },
               caller: {},
