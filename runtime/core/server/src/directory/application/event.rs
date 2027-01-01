@@ -1444,7 +1444,7 @@ impl Live {
                     label: argument_class,
                 }];
                 // A browser invocation retains its session captures for replay.
-                // The last argument in either form holds overlay candidate keys.
+                // The last argument in each form holds overlay candidate keys.
                 if ui.is_some() {
                     let Some(label) = supplied else {
                         release(&mut self.application)?;
@@ -1644,7 +1644,7 @@ impl Live {
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
                         (self.core.into_store()?, rejected(ReasonClass::ENDED), false)
                     }
-                    (Ok((overlay, _, _)), Some((view, _))) => {
+                    (Ok((overlay, _, _)), Some((view, image))) => {
                         let id = view.branch_id;
                         // Contextual rows move into the branch log below. Session
                         // edits have already been removed from the overlay.
@@ -1652,36 +1652,43 @@ impl Live {
                             !overlay.upserts.is_empty() || !overlay.deletes.is_empty();
                         let mut decision = overlay.commit_decision.clone();
                         let provenance = peer.provenance();
-                        let mut record = |mut queued: QueuedEvent,
-                                          mut overlay: EventOverlay|
-                         -> HostResult<_> {
-                            // A refusal keeps the input for replay and has no
-                            // contextual edits or candidate rows of its own.
-                            if ui.is_some() {
-                                let edits = super::context::extract(&installed.plan, &mut overlay);
+                        let mut record =
+                            |mut queued: QueuedEvent, mut overlay: EventOverlay| -> HostResult<_> {
+                                // A refusal keeps the input for replay and has no
+                                // contextual edits or candidate rows of its own.
+                                let edits = match super::context::extract(
+                                    self.core.store(),
+                                    &installed.plan,
+                                    &image.edits,
+                                    &mut overlay,
+                                ) {
+                                    Ok(edits) => edits,
+                                    Err(error) => return Ok(Err(AdminError::History(error))),
+                                };
+                                if ui.is_some() || !edits.is_empty() {
+                                    queued.arguments.push(LoggedArgument {
+                                        value: crate::persistence::encode(&edits)?,
+                                        label: 0,
+                                    });
+                                }
+                                let candidates = overlay
+                                    .upserts
+                                    .iter()
+                                    .map(|(key, row)| (row.owner, key.relation.0, row.id))
+                                    .collect::<Vec<_>>();
                                 queued.arguments.push(LoggedArgument {
-                                    value: crate::persistence::encode(&edits)?,
+                                    value: crate::persistence::encode(&candidates)?,
                                     label: 0,
                                 });
-                            }
-                            let candidates = overlay
-                                .upserts
-                                .iter()
-                                .map(|(key, row)| (row.owner, key.relation.0, row.id))
-                                .collect::<Vec<_>>();
-                            queued.arguments.push(LoggedArgument {
-                                value: crate::persistence::encode(&candidates)?,
-                                label: 0,
-                            });
-                            Ok(self.core.branch_event_with_signer(
-                                peer.session,
-                                id,
-                                queued,
-                                overlay,
-                                signed.clone(),
-                                provenance.clone(),
-                            ))
-                        };
+                                Ok(self.core.branch_event_with_signer(
+                                    peer.session,
+                                    id,
+                                    queued,
+                                    overlay,
+                                    signed.clone(),
+                                    provenance.clone(),
+                                ))
+                            };
                         let mut recorded = record(queued.clone(), overlay)?;
                         if let Err(error) = &recorded
                             && let Some(class) = unrecorded(error)
@@ -5434,9 +5441,14 @@ impl Execution<'_> {
         let mut not_kept = vec![];
         let mut written = vec![];
         for part in &mut participants {
-            written.push(std::mem::take(&mut part.changed));
+            written.push((
+                std::mem::take(&mut part.changed),
+                std::mem::take(&mut part.contextual),
+            ));
         }
-        for (at, (part, mut changed)) in participants.iter().zip(written).enumerate() {
+        for (at, (part, (mut changed, mut contextual))) in
+            participants.iter().zip(written).enumerate()
+        {
             let Participant {
                 instance,
                 installed,
@@ -5487,18 +5499,17 @@ impl Execution<'_> {
                 );
                 let keys = changed
                     .keys()
-                    .filter(|k| {
-                        installed.ui.is_none() || !super::context::contextual(plan, k.relation)
-                    })
-                    .map(|k| (relation_key(k.relation), *k.id.as_bytes()));
+                    .map(|k| (relation_key(k.relation), *k.id.as_bytes()))
+                    .filter(|&(relation, id)| contextual.get(relation, id).is_none());
                 let rows = self
                     .core
                     .ok_or(ReasonClass::Invalid)?
                     .branch_rows(actor, view.branch_id, &clearance, keys)
                     .map_err(|_| ReasonClass::NotFound)?;
-                let mut stored = part.contextual.clone();
-                stored.extend(rows.into_iter().map(|(key, row)| ((key, row.id), row)));
-                Some(stored)
+                for (key, row) in rows {
+                    contextual.insert(key, row);
+                }
+                Some(contextual)
             } else {
                 None
             };
@@ -5762,7 +5773,7 @@ impl Execution<'_> {
                 } else if fresh && lender.is_none() {
                     None
                 } else if let Some(rows) = &mut branch_rows {
-                    rows.remove(&(relation, id))
+                    rows.remove(relation, id)
                 } else if let Some(found) =
                     sought.take_if(|found| found.0 == relation && found.1.id == id)
                 {
@@ -8007,8 +8018,6 @@ fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
         AdminError::History(error) => error,
     };
     match history {
-        // A branch holds no row of a relation that declares authorship or
-        // writers. The check precedes any write.
         HistoryError::PolicyUnavailable(_) | HistoryError::UnsupportedOverlay => {
             Some(ReasonClass::Unsupported(Unsupported::Branch))
         }
