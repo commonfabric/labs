@@ -441,13 +441,18 @@ impl Read<'_, '_> {
         let mut readable = BTreeMap::new();
         let mut known = BTreeSet::new();
         let mut classes = BTreeMap::new();
-        for (at, part) in sources.iter().enumerate() {
-            let held = if at < selected.len() {
-                source.snapshot.text_classes_for(site.index, part.equality)
-            } else {
-                source.snapshot.text_presence(site.index, part.equality)
-            };
+        for key in &selected {
+            let held = source.snapshot.text_classes_for(site.index, key);
             classes.extend(held.map_err(|_| Refusal::Missing)?);
+        }
+        for (key, parameter) in &tested {
+            let held = source.snapshot.text_presence(site.index, key);
+            let held = held.map_err(|_| Refusal::Missing)?;
+            // A parameter matters only if a row reached its comparison.
+            if let Some(parameter) = parameter.filter(|_| !held.is_empty()) {
+                self.observe(&parameter.label)?;
+            }
+            classes.extend(held);
         }
         for (class, components) in classes {
             known.extend(components.first());
@@ -465,16 +470,13 @@ impl Read<'_, '_> {
                     labels[&(site.relation, field)].clone()
                 });
                 for next in stored.iter().chain(&declared) {
-                    let joined = self.labels.join_ids(&label, next);
-                    label = joined?;
+                    label = self.labels.join_ids(&label, next)?;
                 }
             }
-            if self
-                .labels
-                .can_access_id(self.evaluator.session.clearance(), &label)?
-            {
-                readable.insert(class, label);
-            }
+            // A strict search reads every contributor and every comparison
+            // the filter made, including those on rows it left out.
+            self.observe(&label)?;
+            readable.insert(class, label);
         }
         let relation = commonfabric_core_store::schema::RelationKey {
             lineage: self.evaluator.plan.header.lineage,
@@ -505,18 +507,6 @@ impl Read<'_, '_> {
                     Some(_) => Ok(None),
                     None => scan(self),
                 };
-            }
-        }
-        // Whether a row is in the filtered collection depends on every
-        // value that the filter compared, also for the rows left out.
-        for (key, parameter) in &tested {
-            let held = source.snapshot.text_presence(site.index, key);
-            let held = held.map_err(|_| Refusal::Missing)?;
-            for (class, _) in &held {
-                self.observe(readable.get(class).ok_or(Refusal::Unavailable)?)?;
-            }
-            if let Some(parameter) = parameter.filter(|_| !held.is_empty()) {
-                self.observe(&parameter.label)?;
             }
         }
         if counts(self.evaluator.plan, query) {
