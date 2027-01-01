@@ -10,13 +10,17 @@ import { ServedPage, turns } from "./mounted-view.fixture.ts";
 /** The server cannot read a message, which ends the mount. */
 const unreadable: EndSession = { kind: "closing", reason: "protocol" };
 
-/** Runs `test` with a mounted page whose button is on the screen. */
+/**
+ * Runs `test` with a mounted page whose button is on the screen. `prepare`
+ * runs before the page is mounted.
+ */
 async function withMount(
   test: (
     page: ServedPage,
     mount: Awaited<ReturnType<typeof mountAddress>>,
     errors: unknown[],
   ) => Promise<void>,
+  prepare?: (page: ServedPage) => void,
 ) {
   const person = new SigningKey();
   using page = new ServedPage(person);
@@ -27,6 +31,7 @@ async function withMount(
     BigInt(Date.now() + 60_000),
     () => Promise.resolve(),
   );
+  prepare?.(page);
   const errors: unknown[] = [];
   const mount = await mountAddress(page.root, page.address, {
     deployment: page.deployment,
@@ -35,12 +40,91 @@ async function withMount(
     onError: (error) => errors.push(error),
   });
   try {
-    await mount.whenSettled();
+    // A page does not settle while it sends the text of an earlier one.
+    if (!prepare) await mount.whenSettled();
     await test(page, mount, errors);
   } finally {
     await mount.close();
   }
 }
+
+describe("An embedded page that gets text of an earlier page", () => {
+  const key = "cf.row.unsaved.1";
+  const typed = (page: ServedPage) => page.keepText("Water the basil");
+
+  it("sends the text and forgets it once the server has it", async () => {
+    await withMount(async (page) => {
+      await page.received.promise;
+      await turns();
+      expect(page.events).toEqual(["ee".repeat(16)]);
+      expect(sessionStorage.getItem(key)).toBe(null);
+      expect(page.text).not.toContain("Water the basil");
+    }, (page) => {
+      page.confirms = true;
+      typed(page);
+    });
+  });
+
+  it("shows the text when the server refuses it, and does not send it again", async () => {
+    await withMount(async (page, mount) => {
+      await page.received.promise;
+      expect(sessionStorage.getItem(key)).toContain("Water the basil");
+      page.refuse();
+      await turns();
+      expect(page.text).toContain("This text was not saved:Water the basil");
+      expect(sessionStorage.getItem(key)).toBe(null);
+
+      page.end(unreadable);
+      expect((await mount.ended).unconfirmed).toEqual([]);
+    }, typed);
+  });
+
+  it("asks the server about the text in the session after a restart", async () => {
+    await withMount(async (page, _mount, errors) => {
+      await page.received.promise;
+      page.end({ kind: "closing", reason: "restart", retryAfterMs: 0 });
+      await page.asked.promise;
+      expect(sessionStorage.getItem(key)).toContain("Water the basil");
+
+      page.confirm();
+      await turns();
+      expect(sessionStorage.getItem(key)).toBe(null);
+      expect(page.events).toHaveLength(1);
+      expect(page.drawn).toBe(true);
+      expect(errors).toEqual([]);
+    }, typed);
+  });
+
+  it("stays open off the page until the server has the text", async () => {
+    await withMount(async (page, mount) => {
+      await page.received.promise;
+      let closed = false;
+      const closing = mount.close().then(() => closed = true);
+      await turns();
+      expect(page.drawn).toBe(false);
+      expect(closed).toBe(false);
+
+      page.confirm();
+      await closing;
+      expect(sessionStorage.getItem(key)).toBe(null);
+      expect(page.text).toBe("");
+    }, typed);
+  });
+
+  it("shows a text on the page that the server refuses after the view has gone", async () => {
+    await withMount(async (page, mount) => {
+      await page.received.promise;
+      const closing = mount.close();
+      await turns();
+      expect(page.text).toBe("");
+
+      page.refuse();
+      await closing;
+      expect(page.text).toContain("This text was not saved:Water the basil");
+      expect(sessionStorage.getItem(key)).toBe(null);
+    }, typed);
+  });
+});
 
 describe("The end of an embedded page", () => {
   it("names a press that the worker still had when the session ended (CONN-21)", async () => {
