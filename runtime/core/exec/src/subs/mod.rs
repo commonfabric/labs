@@ -601,7 +601,6 @@ impl<'a> Frame<'a> {
                     // cannot erase text the same row shows in another hole.
                     let mut shown = false;
                     let mut withheld = false;
-                    let mut remove_field = false;
                     if let Some((template_id, template, targets)) = &template {
                         for (hole_id, hole) in
                             template.holes.iter().filter(|(_, hole)| hole.field.0 == id)
@@ -621,17 +620,17 @@ impl<'a> Frame<'a> {
                             )?;
                             if value_at_hole.is_some() {
                                 shown = true;
-                            } else if target.public_property(hole) {
-                                withheld = true;
-                            } else if self.releasing && !target.text_control(evaluator.plan(), hole)
+                            } else if self.releasing
+                                && !target.text_control(evaluator.plan(), hole)
+                                && !target.public_property(hole)
                             {
                                 return Err(Refusal::Refused);
                             } else {
-                                remove_field = true;
+                                withheld = true;
                             }
                         }
                     }
-                    if !remove_field && (shown || !withheld) {
+                    if shown || !withheld {
                         continue;
                     }
                 }

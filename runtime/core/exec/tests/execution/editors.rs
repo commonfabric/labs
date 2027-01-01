@@ -333,6 +333,85 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
     }
 }
 
+/// Local rendering checks each destination separately. A readable text hole
+/// keeps its field even if a copy button cannot take it. Releasing a button
+/// selected by a private row still fails.
+#[test]
+fn a_private_row_keeps_its_readable_text_but_cannot_release_a_copy_button() {
+    let (mut plan, relation) = display_plan(
+        "cf-copy-button",
+        "text",
+        SinkClass::ComponentProperty {
+            property: "text".into(),
+        },
+    );
+    let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    let mut text = template.holes[&HoleId(0)].clone();
+    text.sink = SinkClass::Text;
+    template.holes.insert(HoleId(1), text);
+    template.root = TemplateNode::Fragment {
+        children: vec![
+            template.root.clone(),
+            TemplateNode::Hole { hole: HoleId(1) },
+        ],
+    };
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("owner".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let reader = session(&labels, "owner", 1);
+    let mut data = world(&labels);
+    let line = Value::Text("private".into());
+    insert_ordered(
+        &mut data,
+        relation,
+        &identity,
+        &labels,
+        1,
+        [(KEY, line.clone())],
+    );
+    data.existence.insert(relation, private.clone());
+    data.field_labels.insert((relation, KEY), private);
+    let inputs = Default::default();
+    let authority = Default::default();
+    let eval = Evaluator::new(&verified, &data, &reader, &identity, &inputs, &authority);
+    let delivery = SubscriptionManager::default()
+        .subscribe(
+            0,
+            request(&verified, reader.clone()),
+            &eval,
+            &mut labels,
+            &mut Default::default(),
+            65536,
+        )
+        .unwrap();
+    let filled: Vec<_> = delivery
+        .render
+        .changes
+        .iter()
+        .filter_map(|change| match change {
+            Change::SetHole { hole, value, .. } => Some((*hole, &*value.value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(filled, [(HoleId(1), &line)]);
+    assert_eq!(
+        views::check(
+            eval,
+            &baseline(&plan).subscription,
+            reader.clearance().clone(),
+            &Default::default(),
+            &mut labels,
+        ),
+        Err(Refusal::Refused)
+    );
+}
+
 #[test]
 fn release_blanks_private_component_properties_and_refuses_unsafe_fetches_and_styles() {
     use commonfabric_core_exec::cfc::{Cause, SinkKind, diagnose, withheld_properties};

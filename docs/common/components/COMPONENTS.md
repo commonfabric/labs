@@ -19,8 +19,8 @@ the client cannot populate from a template.
   `Confidential` value for it. If a value turns out to be private at run
   time, that property stays empty if the component's presence is public.
   The page can still show the same text in a paragraph to a viewer who may
-  read it. A private condition or list cannot decide whether the button
-  appears.
+  read it. If a private condition or list decides whether that button
+  appears, the server refuses to release the whole page.
   [`viewer_property`](../../../runtime/core/verify/src/plan/viewer.rs) decides.
 - Use [theme tokens](../patterns/style.md) to inherit host settings.
 - For a separate document, declare a [guest contract](../../../patterns/examples/guest-counter/contract.ts)
