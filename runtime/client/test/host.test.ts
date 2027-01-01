@@ -256,17 +256,6 @@ function first(request: SubscribeMessage, seq = 1n): FirstMessage {
   };
 }
 
-const welcome = {
-  kind: "welcome",
-  principal: "viewer",
-  expires: 1000n,
-  renewalNonce: empty,
-  retryWindowMs: 100n,
-  limits: { message: 100000, window: 100, eventsPerSecond: 10 },
-  token: empty,
-  serverSignature: empty,
-} as const;
-
 /** A baseline's rows: one row whose first field has a text and a label. */
 function disclosedRow(value: string, label: number): Bytes {
   const w = new FrameWriter("payload");
@@ -345,6 +334,8 @@ function fixture(
       editor?: boolean;
       prepare?: boolean | "error" | "stall";
       commit?: CoreBridge["submit"];
+      /** The core's reply when it learns whether the server reads called values. */
+      calledValuesReply?: Promise<Bytes>;
     },
 ) {
   const {
@@ -357,6 +348,7 @@ function fixture(
     editor,
     prepare,
     commit,
+    calledValuesReply,
     ...limits
   } = options ?? {};
   const { document, root } = testDom();
@@ -366,6 +358,7 @@ function fixture(
   const deliveries: KnownServerMessage[] = [];
   const modes: string[] = [];
   const recovered: (readonly boolean[])[] = [];
+  const calledValues: boolean[] = [];
   const times: { entry: string; now: number }[] = [];
   const targets: UnsubscribeTarget[] = [];
   const notices: unknown[] = [];
@@ -505,6 +498,13 @@ function fixture(
   const core: CoreBridge = {
     deliver(bytes) {
       const { kind, body } = readEnvelope(bytes);
+      if (kind === 0x48) {
+        calledValues.push(body[0] === 1);
+        if (calledValuesReply) return calledValuesReply;
+        const writer = new FrameWriter();
+        writer.u8(0);
+        return writer.finish();
+      }
       if (kind === 0x47) {
         const named = body.length
           ? new FrameReader(body, "payload").u32()
@@ -707,6 +707,7 @@ function fixture(
     resumed,
     modes,
     recovered,
+    calledValues,
     targets,
     notices,
     loading,
@@ -1278,6 +1279,21 @@ describe("host", () => {
       expect(states).toEqual(["held", "retry", "done"]);
       expect(f.notices).toEqual([outdated]);
       expect(f.errors).toEqual([]);
+    });
+
+    it("takes back its preview if it ends without an event", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.gestures.push({ wait: wait(2, "two", "gone"), changes: [] });
+      f.submit({ wait: wait(3, "three", "gone"), changes: [] });
+      expect(f.text()).toBe("pending");
+      f.committedReply.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.text()).toBe("confirmed");
+      expect(f.transport.events()).toEqual([]);
+      expect(f.notices).toHaveLength(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
     });
 
     it("drops a wait that arrives after the view has ended", async () => {
@@ -2901,6 +2917,87 @@ describe("host", () => {
       }
     });
 
+    const welcome = (offers: ("base" | "called-values")[]) => ({
+      kind: "welcome" as const,
+      offers,
+      principal: "viewer",
+      expires: 1000n,
+      renewalNonce: empty,
+      retryWindowMs: 100n,
+      limits: { message: 100000, window: 100, eventsPerSecond: 10 },
+      token: empty,
+      serverSignature: empty,
+    });
+    const reconnect = (
+      f: ReturnType<typeof fixture>,
+      offers: ("base" | "called-values")[],
+    ) => {
+      f.transport.setConnected(false);
+      f.transport.welcome = welcome(offers);
+      f.transport.setConnected(true);
+      f.transport.receive(first(f.transport.subscriptions().at(-1)!, 1n));
+    };
+
+    it("tells the core on each connection whether the server reads the values of called instances", () => {
+      const f = fixture();
+
+      f.show();
+      // A new core expects no offer.
+      expect(f.calledValues).toEqual([]);
+      reconnect(f, ["base", "called-values"]);
+      expect(f.calledValues).toEqual([true]);
+      reconnect(f, ["base", "called-values"]);
+      expect(f.calledValues).toEqual([true]);
+      // An earlier server can follow a later one.
+      reconnect(f, ["base"]);
+      expect(f.calledValues).toEqual([true, false]);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("delivers a view before the core has answered about called values", async () => {
+      const reply = Promise.withResolvers<Bytes>();
+      const f = fixture(undefined, { calledValuesReply: reply.promise });
+      f.show();
+      const before = f.deliveries.length;
+      reconnect(f, ["base", "called-values"]);
+      await Promise.resolve();
+      expect(f.calledValues).toEqual([true]);
+      expect(f.deliveries.slice(before).map(({ kind }) => kind))
+        .toEqual(["first"]);
+      reply.resolve(success());
+      await reply.promise;
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("releases a caller's core after its answer about called values", async () => {
+      const reply = Promise.withResolvers<Bytes>();
+      const f = fixture(undefined, {
+        callerOwnedCore: true,
+        calledValuesReply: reply.promise,
+      });
+      f.show();
+      f.transport.setConnected(false);
+      f.transport.welcome = welcome(["base", "called-values"]);
+      f.transport.setConnected(true);
+      await f.host.close();
+      expect(f.targets).toEqual([]);
+      reply.resolve(success());
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.targets.map(({ kind }) => kind)).toEqual(["session"]);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("ends the session if the core fails on the message about called values", async () => {
+      const reply = Promise.withResolvers<Bytes>();
+      const f = fixture(undefined, { calledValuesReply: reply.promise });
+      f.show();
+      reconnect(f, ["base", "called-values"]);
+      reply.reject(new Error("core failed"));
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.errors).toEqual([new Error("core failed")]);
+    });
+
     it("delivers an unsolicited First without a mount reuse tag", () => {
       const f = fixture();
       f.transport.welcome = {
@@ -2948,7 +3045,10 @@ describe("host", () => {
               return { payload, key: empty, signature: empty };
             },
           });
-          f.transport.welcome = { ...welcome, interaction: Uint8Array.of(1) };
+          f.transport.welcome = {
+            ...welcome([]),
+            interaction: Uint8Array.of(1),
+          };
           f.show();
           /** Delivers the view with one row and paints it. */
           const deliver = (

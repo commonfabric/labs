@@ -35,7 +35,10 @@ import {
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { hasRoute, routeFrame } from "../../client/src/protocol/codec.ts";
-import { commitGesture } from "../../client/scripts/browser-transfers.ts";
+import {
+  browserFrame,
+  commitGesture,
+} from "../../client/scripts/browser-transfers.ts";
 import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import {
   decodeDelegation,
@@ -169,7 +172,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               page.on("websocket", (socket) => {
                 socket.on("framereceived", ({ payload }) => {
                   if (typeof payload === "string") return;
-                  const msg = decodeServerMessage(new Uint8Array(payload));
+                  const msg = decodeServerMessage(browserFrame(payload));
                   if (msg.kind !== "first") return;
                   const ids = new FrameReader(msg.identifiers, "payload");
                   ids.identifier(); // Session ID changes across reload.
@@ -478,7 +481,7 @@ async function exerciseInstance(
           socket.on("close", () => disconnects++);
           socket.on("framereceived", ({ payload }) => {
             if (typeof payload === "string") return;
-            const message = decodeServerMessage(new Uint8Array(payload));
+            const message = decodeServerMessage(browserFrame(payload));
             if (message.kind !== "editors") return;
             for (const { update, editors } of message.updates) {
               if (update.kind === "presence" && update.admitted) {
@@ -613,12 +616,19 @@ async function cutConnections(
     });
     server.onMessage((bytes) => {
       if (ended) return;
-      const reply = !cut || typeof bytes === "string"
+      // Edits inspect CRAB frames. Keep the original wire packet when the
+      // probe only observed the delivery.
+      const frame = typeof bytes !== "string" && bytes[0] === 0
+        ? Buffer.from(browserFrame(bytes))
+        : bytes;
+      const reply = !cut || typeof frame === "string"
         ? undefined
-        : decodeControl(new Uint8Array(bytes));
+        : decodeControl(new Uint8Array(frame));
       if (!cut || reply?.kind !== "welcome") {
-        const edited = edit(bytes);
-        if (edited !== undefined) socket.send(edited);
+        const edited = edit(frame);
+        if (edited !== undefined) {
+          socket.send(edited === frame ? bytes : edited);
+        }
         return;
       }
       ended = true;
@@ -949,10 +959,19 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const add = page.getByRole("button", { name: "Add" });
         const tasks = page.locator("p", { hasText: "Task" });
         const press = page.getByRole("button", { name: "Press 2" });
+        // The page shows its own rows before the server has them. The server's
+        // drawing has only stored rows, and so does another tab.
+        const stored = async (row: string) => {
+          const reader = await page.context().newPage();
+          await reader.goto(page.url());
+          await reader.getByText(row).waitFor();
+          await reader.close();
+        };
         await add.click();
         await page.getByText("Task 1: 0").waitFor();
         await add.click();
         await page.getByText("Task 2: 0").waitFor();
+        await stored("Task 2: 0");
 
         let drawing: Uint8Array<ArrayBuffer> | undefined;
         let old: Uint8Array<ArrayBuffer> | undefined;
@@ -976,6 +995,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
           // the new row has the number of the pressed one.
           await add.click();
           await page.getByText("Task 3: 0").waitFor();
+          await stored("Task 3: 0");
           old = drawing;
         }
         expect(drawing).toBeDefined();
@@ -1075,8 +1095,9 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         });
         server.onMessage((bytes) => {
           if (typeof bytes !== "string") {
-            if (bytes[5] === 5 && !spoiled) answered.resolve();
-            if (bytes[5] === 19) reasons.push(bytes.at(-1));
+            const frame = browserFrame(bytes);
+            if (frame[5] === 5 && !spoiled) answered.resolve();
+            if (frame[5] === 19) reasons.push(frame.at(-1));
           }
           socket.send(bytes);
         });
@@ -2397,7 +2418,7 @@ export default pattern((s:PatternState<Open>)=>({
           sockets.push(route);
           server.onMessage((data) => {
             if (typeof data !== "string") {
-              const message = decodeServerMessage(new Uint8Array(data));
+              const message = decodeServerMessage(browserFrame(data));
               // The page also gets frames that only answer its own requests.
               if (message.kind === "frame") {
                 reused = Math.max(reused, reusedParts(message));
@@ -2671,7 +2692,7 @@ export default pattern((s:PatternState<Open>)=>({
             server.send(message);
           });
           server.onMessage((message) => {
-            const bytes = new Uint8Array(message as Buffer);
+            const bytes = browserFrame(message as Buffer);
             if (hasRoute(bytes[5])) {
               if (held) return;
             } else {

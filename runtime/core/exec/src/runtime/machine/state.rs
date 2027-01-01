@@ -1455,12 +1455,10 @@ impl Machine<'_, '_, '_> {
                 }
                 if matches!(entry.change, Change::Remove(_)) {
                     for (&field, column) in &relation.fields {
-                        if column.write_ceiling.is_some_and(|id| {
-                            plan.policies[&id].has_write_conditions()
-                                || plan.policies[&id]
-                                    .condition(atom_kind::REVIEWED_HANDLER)
-                                    .is_some()
-                        }) {
+                        if column
+                            .write_ceiling
+                            .is_some_and(|id| plan.policies[&id].authorized_writers.is_some())
+                        {
                             self.conditions(key, Some(field), column.write_ceiling)?;
                             if !self.writer_allowed(&Destination::Field(key.relation, field)) {
                                 return Err(Failure::write_refused(&entry.site));

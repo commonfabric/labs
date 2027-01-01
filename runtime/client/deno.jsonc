@@ -2,6 +2,7 @@
   "name": "@commonfabric/client",
   "imports": {
     "@node/os": "node:os",
+    "@node/zlib": "node:zlib",
     "esbuild": "npm:esbuild@^0.25.12",
     "playwright-core": "npm:playwright-core@1.66.1"
   },

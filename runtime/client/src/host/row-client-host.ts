@@ -531,8 +531,12 @@ export class RowClientHost {
   #drainingDeferredFrame = false;
   #running = false;
   #inFlight: Promise<void> | undefined;
+  /** The core's reply about called values, for which the queue does not wait. */
+  #calledValuesReply: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
   #connected = false;
+  /** Whether the core sends the values of called instances (CLIENT-53). */
+  #calledValues = false;
   #restoringConnection = false;
   #lastSeq = 0n;
   #sessionId?: string;
@@ -1568,6 +1572,8 @@ export class RowClientHost {
             wait = result.wait;
             this.#held.push({ wait, run, end });
             observer?.waiting(true);
+            // A signed press is signed again when it comes back.
+            if (entered && this.#pressed === entered) this.#pressed = earlier;
             return this.#apply(result);
           }
           // A guest needs the outcome even when the page omits its notice.
@@ -1864,12 +1870,13 @@ export class RowClientHost {
       this.#options.transport.close();
       this.#renderer.dispose();
 
-      if (this.#inFlight) {
+      const inFlight = this.#inFlight ?? this.#calledValuesReply;
+      if (inFlight) {
         // An owned worker can terminate now. A caller-owned core needs its
         // current entry to settle before it can release the session.
         if (!releaseCore) {
           const unsubscribe = () => this.#unsubscribeSession();
-          this.#inFlight.then(unsubscribe, unsubscribe).catch((error) => {
+          inFlight.then(unsubscribe, unsubscribe).catch((error) => {
             onError?.(error);
           });
         }
@@ -2142,6 +2149,29 @@ export class RowClientHost {
       return;
     }
     if (reason !== "positionReset") this.#pending.nextSession();
+    const calledValues = welcome?.offers?.includes("called-values") === true;
+    if (calledValues !== this.#calledValues) {
+      this.#calledValues = calledValues;
+      this.#enqueue(() => {
+        const control = new FrameWriter();
+        control.messageKind(0x48);
+        control.u8(calledValues ? 1 : 0);
+        // The core takes messages in order and this reply holds nothing, so the
+        // queue goes on. A first drawing then shows before the core has loaded.
+        const reply = this.#enter(
+          "deliver",
+          () => core.deliver(control.finishMessage()),
+          () => {},
+        );
+        if (!reply) return;
+        const settled = reply.catch((error) => this.#fail(error)).then(() => {
+          if (this.#calledValuesReply === settled) {
+            this.#calledValuesReply = undefined;
+          }
+        });
+        this.#calledValuesReply = settled;
+      });
+    }
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {
       // A sequence gap or a position reset keeps the socket session. Only

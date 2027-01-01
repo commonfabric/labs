@@ -43,6 +43,7 @@ on:
     workflows:
       - "CI"
       - "Topics page timing"
+      - "Topics web page timing"
       - "Server timing"
       - "Pattern timing"
       - "Apps timing"
