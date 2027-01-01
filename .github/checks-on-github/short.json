@@ -1,23 +1,29 @@
 [
-    {
-        "pulls": [
-            "11789",
-            "11207",
-            "11063",
-            "11214"
-        ],
-        "main": "c30602d0c66a0ec1dc169cfda9f25807e34c3829",
-        "kinds": [
-            "clippy",
-            "rust 1/2",
-            "rust 2/2",
-            "previous deployment",
-            "servers",
-            "browser 1/2",
-            "browser 2/2"
-        ],
-        "previous": [
-            "ee344685b8"
-        ]
-    }
+  {
+    "pulls": [
+      "11789",
+      "11207",
+      "11063",
+      "11214"
+    ],
+    "main": "c30602d0c66a0ec1dc169cfda9f25807e34c3829",
+    "kinds": [
+      "clippy",
+      "rust 1/2",
+      "rust 2/2",
+      "previous deployment",
+      "servers",
+      "browser 1/2",
+      "browser 2/2"
+    ],
+    "previous": [
+      "ee344685b8"
+    ]
+  },
+  {
+    "prs": [
+      11328,
+      11336
+    ]
+  }
 ]
