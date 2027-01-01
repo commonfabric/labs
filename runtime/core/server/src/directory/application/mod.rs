@@ -17,7 +17,7 @@ pub(crate) use demand::{Askers, Missing, Requests};
 pub(crate) mod inputs;
 mod layout;
 mod pattern;
-pub(super) use context::Edit;
+pub(super) use context::Edits;
 mod event;
 pub(super) use event::calls::{Answer, Delivered, Delivery, SentCalls};
 pub(crate) mod exports;
@@ -29,6 +29,7 @@ pub(super) use root::event_reads_home;
 mod selected;
 use selected::{Selected, Wanted};
 mod subscription;
+pub(super) mod unanswered;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
 
@@ -101,6 +102,21 @@ pub(super) type RuleRun = (
 pub(in crate::directory) struct Reach {
     shared: std::sync::Weak<super::create::Shared>,
     copied: Option<Copied>,
+}
+
+/// The server's own session for the creator of instances, and what their rules
+/// read. It has no subscription that says so.
+pub(super) struct Creator {
+    peer: Arc<Peer>,
+    /// The handles of the instances of other spaces that each rule of an
+    /// instance last read.
+    reads: BTreeMap<[u8; 32], BTreeMap<RuleId, std::collections::BTreeSet<Id>>>,
+}
+
+impl Creator {
+    pub(super) fn forget_reads(&mut self) {
+        self.reads.clear();
+    }
 }
 
 impl Reach {
@@ -239,7 +255,7 @@ pub(super) struct Worker {
     /// person have run. The rest of their events is sent in later rounds.
     served_causes: std::collections::BTreeSet<i64>,
     /// The server's own session for each creator whose rules have run.
-    pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
+    pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Creator>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
     /// The fields for which the operator was told that an instance on an
@@ -1058,6 +1074,8 @@ struct Projection {
     page: Option<crate::exec_core::window::Inputs>,
     mount_members: Option<commonfabric_core_store::members::Members>,
     preview_rows: Option<subscription::PreviewRows>,
+    /// The relations of which every row that this reader can have was loaded.
+    complete: std::collections::BTreeSet<RelationId>,
     historical: Option<Box<HistoricalRender>>,
     provider_rows: Option<Vec<ConfirmedRow>>,
     provider_expiry: ProviderExpiry,
@@ -1632,7 +1650,8 @@ impl Execution<'_> {
                 if self.capture.is_none()
                     && self.creation.is_none()
                     && let Some(labels) = self.event_labels.and_then(|slot| slot.take())
-                    && labels.current_at(s)
+                    && let Some(core) = self.core
+                    && labels.current_for_event(s, core.store())
                 {
                     return Ok(Some((*labels, s.image_positions()?, None)));
                 }
@@ -1654,13 +1673,13 @@ impl Execution<'_> {
         // Headless verbs address the same storage as the mounted template.
         // Looking up its bindings here does not give the verb UI evidence.
         let root = if installed.ui.is_none()
-            && installed.branch.is_none()
             && let Some(core) = self.core
         {
             Some(Ui::load(core.store(), plan, installed.hash, instance)?).filter(Ui::configured)
         } else {
             None
         };
+        let mut branch_ui = None;
         let ui = installed.ui.as_ref().or(root.as_ref());
         let configured = ui.is_some_and(Ui::configured);
         let other_owners = if configured {
@@ -1902,7 +1921,8 @@ impl Execution<'_> {
         let mut restricted = BTreeMap::new();
         let mut member_branch = None;
         let mut branch_keys = None;
-        let mut contextual = context::Rows::new();
+        let mut complete = std::collections::BTreeSet::new();
+        let mut contextual = context::Rows::default();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
         let mut pending_windows = Vec::new();
@@ -1974,47 +1994,59 @@ impl Execution<'_> {
             let branch =
                 commonfabric_core_store::history::Branch::open(core.store(), actor, view.branch_id)
                     .ok()?;
-            if installed.ui.is_some() {
-                context::public_base(&branch, core.store(), plan, &mut base, |k, r| {
-                    collect(k, r.into())
-                })?;
-            }
+            context::public_base(&branch, core.store(), plan, &mut base, |k, r| {
+                collect(k, r.into())
+            })?;
             let mut keys = base
                 .iter()
                 .flat_map(|(&key, rows)| rows.keys().map(move |&id| (key, id)))
                 .collect::<std::collections::BTreeSet<_>>();
-            if installed.ui.is_some() {
-                contextual = context::resolve(&branch, actor, installed, &store, base, limit)?;
-                for (&(key, _), row) in &contextual {
-                    collect(key, row.clone().into());
-                }
-            }
-            keys.extend(image.candidates.iter().filter_map(|&(owner, number, id)| {
-                let relation = RelationId(number);
-                (plan.relations.contains_key(&relation) && owns(relation, owner)).then_some((
-                    RelationKey {
-                        lineage: plan.header.lineage,
-                        relation,
-                    },
-                    id,
-                ))
-            }));
+            let lineage = plan.header.lineage;
+            let candidates = image.candidates.iter();
+            let candidates = candidates.map(|&(owner, number, id)| (owner, RelationId(number), id));
+            let written = candidates.chain(image.edits.owned(lineage));
+            keys.extend(
+                written
+                    .filter(|&(owner, relation, _)| {
+                        plan.relations.contains_key(&relation) && owns(relation, owner)
+                    })
+                    .map(|(_, relation, id)| (RelationKey { lineage, relation }, id)),
+            );
             branch_keys = Some(keys.clone());
-            if installed.ui.is_some() {
-                keys.retain(|(key, _)| !context::contextual(plan, key.relation));
-            }
+            complete.extend(plan.relations.keys());
             let clearance = crate::describe::clearance_at(actor, &store, time, limit);
             let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
-            for (key, id) in keys {
-                if let Some(row) = reader.get(key, &id).ok()? {
-                    collect(key, row.clone().into());
-                }
-            }
+            contextual = context::read(
+                core.store(),
+                &branch,
+                installed,
+                &store,
+                &mut reader,
+                keys,
+                |key, row| collect(key, row.into()),
+            )?;
             let bindings = core
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
                 .ok()?;
             if configured && inputs::member_input(plan).is_some() {
                 member_branch = Some(branch);
+            }
+            // The installation describes the plan of the main line. The branch can
+            // have another one (LIFE-21).
+            if configured
+                && core.store().active_plan(plan.header.lineage).ok()? != Some(installed.hash)
+                && let Some(lock) = &installed.lock
+            {
+                let lock = PlanLock::parse(std::str::from_utf8(lock).ok()?).ok()?;
+                let id = Id::from_bytes(instance);
+                let inputs = crate::exec_core::install::branch_columns(
+                    core.store(),
+                    plan,
+                    &lock,
+                    id,
+                    &bindings,
+                );
+                branch_ui = Some(Ui::with_inputs(inputs.ok()?));
             }
             let position = view.event_count as u64;
             (
@@ -2188,6 +2220,7 @@ impl Execution<'_> {
                                     .is_none_or(|end| end >= time as i64)
                                 {
                                     if site.scan_only {
+                                        complete.insert(relation);
                                         for row in relation_rows(snapshot, key, &|row, field| {
                                             belongs(key, row, field)
                                         })? {
@@ -2198,6 +2231,7 @@ impl Execution<'_> {
                                 } else {
                                     // An unpublished site or uncollected expiry cannot
                                     // supply the live statistics for this snapshot.
+                                    complete.insert(relation);
                                     for row in relation_rows(snapshot, key, &|row, field| {
                                         belongs(key, row, field)
                                     })? {
@@ -2254,6 +2288,7 @@ impl Execution<'_> {
                                     append_positions.insert(relation, position);
                                     continue;
                                 }
+                                complete.insert(relation);
                                 for row in relation_rows(snapshot, key, &|row, field| {
                                     belongs(key, row, field)
                                 })? {
@@ -2266,6 +2301,7 @@ impl Execution<'_> {
                             pending_windows.push((key, window.clone()));
                             continue;
                         }
+                        complete.insert(relation);
                         let wanted: &Wanted<'_> = &|row, field| {
                             collection.map_or_else(
                                 || belongs(key, row, field),
@@ -2345,6 +2381,17 @@ impl Execution<'_> {
                 grant.limit.as_ref(),
             )
         });
+        // A subscription and its preview carry the labels through to the
+        // display. Use the evaluator's delivery mode for both readers.
+        let (clearance, as_person) =
+            if matches!(self.capture, Some(Capture::Window(_) | Capture::Preview)) {
+                (
+                    clearance.for_labeled_delivery(),
+                    as_person.map(commonfabric_core_kernel::Clearance::for_labeled_delivery),
+                )
+            } else {
+                (clearance, as_person)
+            };
         // The page that reads the root can hold a grant for its person's home alone,
         // and such a grant does not extend to the rows of this space.
         let home_only = root_read
@@ -2485,7 +2532,7 @@ impl Execution<'_> {
         }
         if uses_roles {
             inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
-        } else if let Some(ui) = ui {
+        } else if let Some(ui) = branch_ui.as_ref().or(ui) {
             ui.bind(plan, &mut policy, &store, actor)?;
         } else if root_read
             || inputs::uses_principal(plan)
@@ -2499,6 +2546,7 @@ impl Execution<'_> {
             Ui {
                 inputs: None,
                 edits: Default::default(),
+                named: Default::default(),
                 returned: Default::default(),
             }
             .bind(plan, &mut policy, &store, actor)?;
@@ -2668,10 +2716,13 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
+        // The walk answers every reference in these stored rows. Values that
+        // arrive later from the tab can name other rows and need a full scan.
+        let mut stored_targets = std::borrow::Cow::Borrowed(&complete);
         if let Some(loaded) = &loaded
             && !loaded.referenced.is_empty()
         {
-            let complete = reader
+            let followed = reader
                 .read(|s| {
                     // A release can introduce a relation that has no table yet.
                     let stored = s.relations();
@@ -2710,13 +2761,14 @@ impl Execution<'_> {
                     })
                 })
                 .ok()?;
-            if !complete {
+            if !followed {
                 // A long chain is cheaper to scan. Retry the full projection
                 // with every normal admission check.
                 drop(reader);
                 return self
                     .project_with(actor, peer, instance, installed, skip, labels, None, limit);
             }
+            stored_targets.to_mut().extend(&loaded.referenced);
         }
         reader
             .read(|s| layout::fit_earlier_plan(plan, s, &mut rows))
@@ -2931,6 +2983,7 @@ impl Execution<'_> {
                     let directory = self.application.directory.upgrade()?;
                     preview_rows = Some(subscription::PreviewRows::capture(
                         &rows,
+                        &complete,
                         &policy,
                         &directory.preview_bytes,
                     )?);
@@ -2975,6 +3028,7 @@ impl Execution<'_> {
             (
                 Some(crate::exec_core::window::Inputs {
                     rows,
+                    stored_targets: stored_targets.into_owned(),
                     classes: std::mem::take(&mut classes),
                 }),
                 World::default(),
@@ -2982,26 +3036,42 @@ impl Execution<'_> {
                 BTreeMap::new(),
             )
         } else {
-            let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
+            let (caller, _) = policy.session(&session, 0, labels).ok()?;
+            let missing = client::MissingTarget::Gone {
+                loaded: &|r| stored_targets.contains(&r),
+                reader: caller.clearance(),
+            };
+            let mut world = client::materialize_restricted(
+                &policy,
+                plan,
+                rows,
+                labels,
+                &classes,
+                missing,
+                |world, labels| {
+                    for (&relation, readers) in &restricted {
+                        readers.restrict(relation, world, labels)?;
+                    }
+                    for (relation, id) in grouped_labels {
+                        let value = labels
+                            .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)
+                            .ok()?;
+                        let joined = labels
+                            .join_ids(world.existence.get(&relation)?, &value)
+                            .ok()?;
+                        world.existence.insert(relation, joined);
+                    }
+                    for (relation, class) in withheld_membership {
+                        let label = labels
+                            .join_ids(world.existence.get(&relation)?, &classes[&class])
+                            .ok()?;
+                        world.existence.insert(relation, label);
+                    }
+                    Some(())
+                },
+            )
+            .ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
-            for (&relation, readers) in &restricted {
-                readers.restrict(relation, &mut world, labels)?;
-            }
-            for (relation, id) in grouped_labels {
-                let value = labels
-                    .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)
-                    .ok()?;
-                let joined = labels
-                    .join_ids(world.existence.get(&relation)?, &value)
-                    .ok()?;
-                world.existence.insert(relation, joined);
-            }
-            for (relation, class) in withheld_membership {
-                let label = labels
-                    .join_ids(world.existence.get(&relation)?, &classes[&class])
-                    .ok()?;
-                world.existence.insert(relation, label);
-            }
             *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = pattern::Origins::default();
@@ -3054,7 +3124,6 @@ impl Execution<'_> {
                 .keys()
                 .any(|&id| plan.response_field(id).is_some())
             {
-                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 let host = std::rc::Rc::new(Requests::new(
                     &installed.plan.verified(),
                     &policy,
@@ -3218,6 +3287,7 @@ impl Execution<'_> {
             page,
             mount_members,
             preview_rows,
+            complete,
             historical,
             member_branch,
             provider_rows,

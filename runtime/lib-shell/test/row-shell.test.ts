@@ -1739,6 +1739,43 @@ describe("Compiled-row shell", () => {
     expect(reported).toEqual([closed]);
   });
 
+  it("sends an action that names an earlier one again only with all its values", async () => {
+    const { original, peer, events } = run(disk());
+    const sent: EventMessage[] = [];
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind === "event") sent.push(event);
+      return true;
+    };
+    const [first, , named] = events;
+    const { clientEventId } = named;
+    const stated = { ...named, sessionValues: Uint8Array.of(9) };
+    try {
+      await original.boot();
+      original.submit(first, "Edit");
+      original.submit(named, "Send", [], true);
+      expect(sent).toEqual([first, named]);
+      await original.settle({
+        kind: "busy",
+        clientEventId: first.clientEventId,
+        retryAfterMs: 0,
+      });
+      expect(sent).toEqual([first, named, first]);
+      await original.settle({
+        kind: "busy",
+        clientEventId,
+        retryAfterMs: Infinity,
+      });
+      original.flush();
+      expect(sent).toHaveLength(3);
+      original.restate(stated);
+      expect(sent.slice(3)).toEqual([stated]);
+      expect(original.pending).toHaveLength(2);
+    } finally {
+      original.close();
+    }
+  });
+
   it("requires a fresh gesture for a review queued behind a busy write", async () => {
     const { original, peer, events, sent } = run(disk());
     const queries: string[] = [];
@@ -2262,12 +2299,15 @@ describe("Compiled-row shell", () => {
     }, browserSupport);
     const open = decodeControl(encodeControl(handshake.message));
     if (open.kind !== "open") throw new Error("Expected open");
+    expect(open.understands).toContain("removed-rows");
+    expect(open.understands).toContain("compact-views");
     expect(open.chain).toEqual(
       records.map((record) => detachDelegation(record).statement),
     );
     expect(open.keys).toEqual([root.publicKey]);
     // Only a session with a browser core can read what a called verb wrote.
     expect(open.understands).toContain("called-values");
+    expect(open.understands).toContain("unanswered-events");
     expect(
       verifySignature(
         open.signingKey,
@@ -2754,6 +2794,68 @@ describe("Compiled-row shell", () => {
       expect(next.pending).toHaveLength(3);
       expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
     });
+  });
+
+  it("keeps a replacement sender's edit while removing its saved copy", async () => {
+    const storage = disk();
+    const test = run(storage);
+    test.submit();
+    await test.original.reload();
+    const next = test.open();
+    await next.boot();
+    const removing = next.drop("e3");
+    next.submit(test.events[2], "Replacement");
+    await removing;
+    expect(next.pending.map((action) => action.clientEventId))
+      .toEqual(["e1", "e2", "e3"]);
+    const records = [...storage.queues.values()].flat();
+    expect(records.map((action) => action.clientEventId)).toEqual(["e1", "e2"]);
+  });
+
+  it("finishes a journal write before removing an edit handed over during the write", async () => {
+    const storage = disk();
+    const test = run(storage);
+    await test.original.boot();
+    test.submit();
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const write = storage.write;
+    storage.write = async (key, records) => {
+      started.resolve();
+      await resume.promise;
+      write(key, records);
+    };
+    const reload = test.original.reload();
+    await started.promise;
+    const removed = test.original.drop("e3");
+    resume.resolve();
+    await Promise.all([reload, removed]);
+    expect(test.snapshots[0][0].map((event) => event.clientEventId))
+      .toEqual(["e1", "e2"]);
+    const records = [...storage.queues.values()].flat();
+    expect(records.map((event) => event.clientEventId)).toEqual(["e1", "e2"]);
+  });
+
+  it("leaves an event that another sender takes over out of the journal", async () => {
+    const test = run(disk());
+    await test.original.boot();
+    test.submit();
+    let settled = false;
+    test.original.hasPendingReplay(() => settled = true);
+    test.original.beforeReload(() => {
+      void test.original.drop("e3");
+    });
+    await test.original.end(updates[0]);
+    expect(test.snapshots[0][0].map((r) => r.clientEventId))
+      .toEqual(["e1", "e2"]);
+    for (const id of ["e1", "e2"]) {
+      expect(settled).toBe(false);
+      await test.original.drop(id);
+    }
+    expect(settled).toBe(true);
+    const next = test.open();
+    await next.boot();
+    expect(next.pending).toEqual([]);
   });
 
   it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {

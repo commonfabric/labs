@@ -38,6 +38,58 @@ const GRANTED: u32 = 3;
 const WITHHELD: u32 = 7;
 
 #[test]
+fn a_reader_keeps_positions_only_at_the_same_read_mark() -> binding::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("positions");
+    let mut store = Store::open(&path)?;
+    let mut reader = store.reader()?;
+    let other = Connection::open(&path)?;
+    let head = reader.read(|s| s.image_positions())?;
+    reader.take_work();
+    reader.read(|s| {
+        assert_eq!(s.image_positions()?, head);
+        other.execute("INSERT INTO partitions VALUES(7, zeroblob(32), 9)", [])?;
+        assert_eq!(s.image_positions()?, head);
+        Ok(())
+    })?;
+    assert_eq!(reader.take_work().rows_read, 0);
+    let next = reader.read(|s| s.image_positions())?;
+    assert_eq!(next.batch, head.batch);
+    assert_eq!(next.partitions.get(&7), Some(&9));
+    store.write(|_| Ok(()))?;
+    reader.take_work();
+    assert_eq!(reader.read(|s| s.image_positions())?, next);
+    assert!(reader.take_work().rows_read > 1);
+    Ok(())
+}
+
+#[test]
+fn an_external_commit_leaves_an_older_snapshot_private() -> binding::Result<()> {
+    use std::cell::RefCell;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("epochs");
+    let store = Store::open(&path)?;
+    let other = Connection::open(&path)?;
+    let reader = RefCell::new(store.reader()?);
+    let epoch = || reader.borrow_mut().read(|s| Ok(s.stable_epoch())).unwrap();
+    let before = epoch().unwrap();
+    store.reader()?.read(|older| {
+        assert_eq!(older.stable_epoch(), Some(before));
+        other.execute("INSERT INTO meta VALUES ('marker', X'01')", [])?;
+        let after = Reader::with_snapshot(&reader, 0, || {
+            let after = epoch().unwrap();
+            assert_ne!(after, before);
+            assert_eq!(epoch(), Some(after));
+            after
+        })?;
+        assert_eq!(older.stable_epoch(), None);
+        assert_eq!(epoch(), Some(after));
+        Ok(())
+    })
+}
+
+#[test]
 fn a_pinned_reader_shares_one_catalog_and_instance_until_its_snapshot_ends() {
     use commonfabric_core_ir::{identity::Id, plan::PlanHash};
     use commonfabric_core_store::instances::Instance;
@@ -73,7 +125,7 @@ fn a_pinned_reader_shares_one_catalog_and_instance_until_its_snapshot_ends() {
         for _ in 0..10 {
             assert_eq!(read(), (Some(root), None, vec![]));
         }
-        assert_eq!(reader.borrow().take_work().rows_read, 1);
+        assert_eq!(reader.borrow().take_work().rows_read, 0);
         other
             .execute("UPDATE instances SET plan=?", [next.plan.0])
             .unwrap();
@@ -132,7 +184,7 @@ fn image_counters_read_one_row_and_reject_malformed_values() {
     // on the first read of the catalog.
     assert_eq!(reader.take_work().rows_read, 2);
     reader.read(|s| s.image_positions()).unwrap();
-    assert_eq!(reader.take_work().rows_read, 2);
+    assert_eq!(reader.take_work().rows_read, 0);
     store.take_work();
     let (generation, batch, _) = store.plan_cache_position().unwrap();
     assert_eq!((generation, batch), (3, 42));
@@ -385,8 +437,8 @@ fn repeated_collection_reads_seek_once_per_snapshot() -> binding::Result<()> {
     for reader in &readers {
         work += reader.take_work();
     }
-    // Ten snapshot versions, one count and fifty IDs.
-    assert_eq!(work.rows_read, 61, "{work:?}");
+    // One count and fifty IDs.
+    assert_eq!(work.rows_read, 51, "{work:?}");
     assert!(work.read_steps < 1_300, "{work:?}");
 
     let mut reader = readers.pop().unwrap();
@@ -500,10 +552,7 @@ fn measure_windows(store: &Store, indexes: &[Index], checksum: u64) {
         );
         assert!(rows.iter().all(|row| row.visibility[&index] == GRANTED));
         assert_eq!(work.rows_decoded, 50);
-        assert_eq!(
-            work.rows_read, 51,
-            "50 data rows and one row of snapshot versions: {work:?}"
-        );
+        assert_eq!(work.rows_read, 50, "{work:?}");
         assert!((1..=70).contains(&work.pages_read), "{work:?}");
         assert!(work.read_steps < 4_000, "{work:?}");
         assert_eq!(work.read_sorts, 0, "{work:?}");
@@ -650,7 +699,7 @@ fn t_store_9_window_stays_proportional_to_50_after_restart() {
                     assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
                     let work = reader.take_work();
                     let n = expected.len() as u64;
-                    assert_eq!((work.rows_read, work.rows_decoded), (n + 1, n), "{work:?}");
+                    assert_eq!((work.rows_read, work.rows_decoded), (n, n), "{work:?}");
                     assert!((1..=n + 12).contains(&work.pages_read), "{work:?}");
                     assert!(work.bytes_read > 0, "{work:?}");
                     assert!(work.read_steps < 100 + n * 80, "{work:?}");
@@ -1025,14 +1074,48 @@ fn t_store_9_windows_seek_past_repeated_external_keys() {
             assert_eq!(work.rows_decoded, 50, "{work:?}");
             assert_eq!(
                 work.rows_read,
-                1 + 50 + 2 * distinct,
-                "Schema version, 50 relation rows, one index key and one blob per distinct value: {work:?}"
+                50 + 2 * distinct,
+                "50 relation rows, one index key and one blob per distinct value: {work:?}"
             );
             assert!(work.read_steps < 4_000, "{work:?}");
             assert!((1..=100).contains(&work.pages_read), "{work:?}");
             assert_eq!(work.read_sorts, 0, "{work:?}");
         }
     }
+}
+
+#[test]
+fn a_row_that_is_written_again_starts_from_its_stored_fields() {
+    /// A field that only a later plan has.
+    const LATER: u32 = 7;
+    let plan = plan();
+    let relation = &plan.relations[&RELATION.relation];
+    let mut stored = row(1, GRANTED);
+    stored.fields.insert(LATER, Value::number(1.0));
+    stored.field_labels = [(2, WITHHELD), (LATER, GRANTED)].into();
+    let reference = ReferenceLabels {
+        link: GRANTED,
+        supplier: GRANTED,
+        requirement: GRANTED,
+    };
+    stored.reference_labels = [(2, reference), (LATER, reference)].into();
+
+    let mut row = stored.clone();
+    row.rewrite(relation, false);
+    assert_eq!(row, stored);
+    row.fields.remove(&2);
+    // An optional field can be stored as absent. Its label says so.
+    assert_eq!([2, 25, LATER].map(|id| row.has_stored(id, true)), [true; 3]);
+    assert!(!row.has_stored(2, false));
+
+    // An event that replaces the row writes all fields that its plan has.
+    let mut row = stored;
+    row.rewrite(relation, true);
+    assert_eq!(
+        [2, 25, LATER].map(|id| row.has_stored(id, true)),
+        [false, false, true]
+    );
+    assert_eq!(row.reference_labels, [(LATER, reference)].into());
 }
 
 #[test]
@@ -1283,8 +1366,8 @@ fn projection_classes_are_shared_but_admission_and_expiry_belong_to_the_reader()
         assert_eq!(s.projection_classes(RELATION, ORDERED, 11, owner)?, [0]);
         Ok(())
     })?;
-    // Only the snapshot version. The second viewer ran its own admission.
-    assert_eq!(reader.take_work().rows_read, 1);
+    // The second viewer ran its own admission.
+    assert_eq!(reader.take_work().rows_read, 0);
     reader.read(|s| {
         let empty = binding::RowScope {
             partition: 1,
@@ -1549,6 +1632,47 @@ fn an_append_position_follows_the_rows_of_its_owner_and_partition() {
     assert_eq!(next(13, 0), Some(0), "an owner with no rows");
     assert_eq!(next(11, 0), None, "a row has no position");
     assert_eq!(next(12, 0), None, "a row can expire");
+}
+
+/// A page may load a part of a list only while every reference in the list names
+/// a row that is there, and that no clock can remove.
+#[test]
+fn the_references_of_a_list_resolve_until_a_row_that_they_name_is_removed() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan()).unwrap();
+    let scope = binding::RowScope::space(id(99));
+    let resolve = |store: &Store, field| {
+        store
+            .read(|read| read.collection_references(RELATION, scope, field, RELATION, scope))
+            .unwrap()
+    };
+    let size = |store: &Store| {
+        let ids = store.read(|read| read.collection_ids(RELATION, scope));
+        let len = store.read(|read| read.collection_len(RELATION, scope));
+        assert_eq!(ids.unwrap().len(), len.unwrap());
+        store.read(|read| read.collection_len(RELATION, scope))
+    };
+    // Each row names row 74.
+    let rows = [1, 2, 74].map(|number| row(number, 0));
+    store
+        .write(|write| rows.iter().try_for_each(|row| write.upsert(RELATION, row)))
+        .unwrap();
+    assert!(resolve(&store, 25));
+    assert!(!resolve(&store, 2), "a number is not a reference");
+    assert_eq!(size(&store).unwrap(), 3);
+
+    store
+        .write(|write| write.delete(RELATION, &id(74)))
+        .unwrap();
+    assert!(!resolve(&store, 25));
+    assert_eq!(size(&store).unwrap(), 2);
+
+    let mut expiring = row(74, 0);
+    expiring.expiry = Some(commonfabric_core_store::TimestampSecs(63));
+    store
+        .write(|write| write.upsert(RELATION, &expiring))
+        .unwrap();
+    assert!(!resolve(&store, 25), "the row can expire");
 }
 
 fn append_fallback(position: Option<u64>, expiry: Option<i64>) {
@@ -2764,9 +2888,9 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
             Ok(())
         })
         .unwrap();
-    // One version pair, one row per ID, and one lookup per distinct blob.
+    // One row per ID, and one lookup per distinct blob.
     let work = reader.take_work();
-    assert_eq!(work.rows_read, 1 + rows.len() as u64 + 2000);
+    assert_eq!(work.rows_read, rows.len() as u64 + 2000);
     assert_eq!(work.rows_decoded, rows.len() as u64);
     assert!(work.bytes_read > 0);
     assert_eq!(
@@ -3452,6 +3576,13 @@ fn external_handles_share_a_snapshot_and_skip_an_empty_mapping() {
         reader.read(|s| s.external_instance(last.handle())).unwrap(),
         Some(last)
     );
+
+    reader.take_work();
+    assert_eq!(
+        reader.read(|s| s.external_instance(last.handle())).unwrap(),
+        Some(last)
+    );
+    assert_eq!(reader.take_work().rows_read, 0);
 
     Connection::open(dir.path().join("space.sqlite"))
         .unwrap()

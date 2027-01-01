@@ -144,23 +144,6 @@ impl<'a> Lower<'a, '_> {
                     self.member(f, std::rc::Rc::unwrap_or_clone(v), &name, open.span)?
                 }
                 (Binding::Local(v), None) => std::rc::Rc::unwrap_or_clone(v),
-                (Binding::Row(rel, row), Some(name)) | (Binding::Column(rel, row, name), None)
-                    if p.item =>
-                {
-                    let field = FieldId(
-                        *self.lock.fields[&rel.0]
-                            .active
-                            .get(&name)
-                            .ok_or_else(|| f.fail("missing pattern field"))?,
-                    );
-                    let def = self.plan.relations[&rel].fields[&field].clone();
-                    let ty = self.read_type(&def.ty);
-                    f.push(
-                        ty,
-                        Operation::RowGet { row, field },
-                        [self.influence(f, &name, open.span, def.floor, true)].into(),
-                    )
-                }
                 _ => return Err(f.fail("expected a pattern reference path")),
             };
             return self.reference_site(f, p, &path, value, args);
@@ -237,8 +220,22 @@ impl<'a> Lower<'a, '_> {
         let start = c.span.start;
         let provider = self
             .applications
-            .remove(&(f.file.clone(), start))
+            .get(&(f.file.clone(), start))
+            .cloned()
             .ok_or_else(|| f.fail("expected a named provider"))?;
+        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&provider.site]);
+        if matches!(
+            self.pending.get(&sub_plan),
+            Some(PendingUse {
+                mode: SubPlanMode::PerRow { .. },
+                ..
+            })
+        ) {
+            return Err(f.fail(
+                "An instance that computes values can be passed to one part only, from a place \
+                 that runs once. Create another instance for another part.",
+            ));
+        }
         let key = &self.graph.facts.applications[&(f.file.clone(), start)];
         let Some(Expression::CallExpression(decl)) = self.graph.initializer(key) else {
             return Err(f.fail("expected a provider declaration"));
@@ -315,7 +312,6 @@ impl<'a> Lower<'a, '_> {
             },
             trace,
         );
-        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&provider.site]);
         let site = self
             .lock
             .site_id(&provider.site)

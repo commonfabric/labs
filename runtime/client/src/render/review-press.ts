@@ -29,7 +29,7 @@ export function ownsActivationPath(
   return true;
 }
 
-type Capture = () => (() => boolean) | undefined;
+type Capture = () => (() => boolean | undefined) | undefined;
 
 /** Why a press on a reviewed control does not count. */
 export interface PressRefusal {
@@ -68,7 +68,7 @@ function sendsText({ element, eventType }: Control, event: KeyboardEvent) {
 
 interface Press {
   control?: Control;
-  unchanged: () => boolean;
+  unchanged: () => boolean | undefined;
   stale: boolean;
 
   /** Why the press did not count from the start. */
@@ -145,7 +145,7 @@ export class ReviewPresses {
   validate() {
     if (!this.#keyboard && !this.#pointers.size) return;
     for (const press of this.#pending()) {
-      if (!press.stale && !press.unchanged()) this.#invalidate(press);
+      if (!press.stale && press.unchanged() === false) this.#invalidate(press);
     }
   }
 

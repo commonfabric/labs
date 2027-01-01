@@ -869,7 +869,7 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// The type of the value beside absence and `null`.
-    fn payload(&self, ty: TypeId) -> TypeId {
+    pub(super) fn payload(&self, ty: TypeId) -> TypeId {
         let ty = match self.plan.types[ty.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => ty,

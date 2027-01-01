@@ -503,13 +503,25 @@ communicate.
   access adds no limit to a call. The call then depends on the person's access
   when it runs, and not on that session or its key.
 
-  The runtime does not support these calls yet, and refuses them with a class
-  the person is shown: one from a rule, a response, a branch or a replayed
-  event, or from an event with a paired edit. Other exclusions are an
-  argument that holds a reference, a file, an opaque value, a vector or
-  reviewed text, a verb that needs a reviewed gesture, and a space that
-  this server does not hold. As after a
-  direct call, a called verb can call other instances of its space, read the
+  A rule calls as the person it runs for (VIEW-90). A rule, a response and
+  a merge record their own outcomes with the calls they make. A branch sends
+  nothing until its events replay at merge. The limits for the replay are
+  those of VIEW-90. Opening either space continues a waiting call, including
+  when the called space opens as a Home.
+
+  An argument can contain instance references and numeric vectors, including
+  inside records and arrays. XSPACE-68 applies to each value. The call records
+  the space and identity of each referenced instance. In that space it has its
+  local handle again. Elsewhere the receiving space binds the address to its
+  handle when it commits. Passing a reference gives no access to the target.
+  Reading through it uses the acting session's access (CFC §8.2.1).
+  A numeric vector keeps its component bits.
+
+  The runtime does not support a call from an event with a paired edit, an
+  argument that holds another kind of reference, a file, an opaque value, a
+  model vector or reviewed text, a verb that needs a reviewed gesture, and a
+  space that this server does not hold. As after a direct call, a called
+  verb can call other instances of its space, read the
   exports of other instances, create instances, and store a pattern with
   arguments. A call to another instance of its space keeps the label of the
   argument and of what decided the call. For example, data that the calling

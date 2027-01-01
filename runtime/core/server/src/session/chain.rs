@@ -302,10 +302,15 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    /// Whether the client takes a window whose parent has another ordinal.
+    pub(crate) mount_moves: bool,
+    /// Whether the browser can read the rows that a policy names as removed.
+    pub(crate) removed_rows: bool,
     pub(crate) views: commonfabric_core_abi::ViewEncoding,
     /// Whether the browser can show that a sub-pattern is not drawn.
     pub(crate) failed_parts: bool,
     pub(crate) called_values: bool,
+    pub(crate) unanswered_events: bool,
     pub(crate) list_reason: bool,
     pub(crate) parts: bool,
     pub(crate) tab_list_changes: bool,
@@ -325,6 +330,9 @@ pub struct Verified {
     read: Option<(ReadDelegation, ReadAuthority)>,
     links: Vec<Delegation>,
     policy: Option<Policy>,
+    /// How many firings of rules lead from an act of a person to the request
+    /// that the session said it works on (VIEW-70).
+    pub(crate) hops: u32,
 }
 
 /// The public keys one connection has presented (CONN-8). A later `open` on
@@ -430,9 +438,12 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        mount_moves: false,
+        removed_rows: false,
         views: Default::default(),
         failed_parts: false,
         called_values: false,
+        unanswered_events: false,
         list_reason: false,
         parts: false,
         tab_list_changes: false,
@@ -448,6 +459,7 @@ pub(crate) fn direct(
         read: None,
         links: vec![],
         policy: policy.cloned(),
+        hops: 0,
     })
 }
 
@@ -653,9 +665,12 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        mount_moves: false,
+        removed_rows: false,
         views: Default::default(),
         failed_parts: false,
         called_values: false,
+        unanswered_events: false,
         list_reason: false,
         parts: false,
         tab_list_changes: false,
@@ -671,6 +686,7 @@ pub(crate) fn verify_delegated(
         read,
         links,
         policy: policy.cloned(),
+        hops: 0,
     })
 }
 

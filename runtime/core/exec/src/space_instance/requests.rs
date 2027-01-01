@@ -87,6 +87,7 @@ pub const VIEW: (u32, &str, Columns) = (
         ("milestoneAtMs?", "int"),
         ("result?", "text"),
         ("space?", "text"),
+        ("hops?", "int"),
     ],
 );
 

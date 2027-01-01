@@ -7,7 +7,7 @@ use commonfabric_core_exec::{
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
         ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, Provenance,
-        RowEdit, SessionFields, Settlement, TabLists, TabValues, tab_lists::TabRow,
+        RowEdit, SessionFields, Settlement, TabLists, TabValues, Unanswered, tab_lists::TabRow,
     },
     render::{Change, InstanceRef},
     subs::ViewWindow,
@@ -117,6 +117,7 @@ impl Core {
                             for id in &result.independent_of {
                                 blob_out(&mut output, id)?;
                             }
+                            output.byte(u8::from(!event.session_values.after.is_empty()))?;
                         } else if let Some(wait) = result.wait {
                             output.byte(2)?;
                             output.u32(wait.subscription)?;
@@ -192,7 +193,13 @@ impl Core {
         let result = (|| {
             let mut read = Reader::new(bytes)?;
             let now_ms = time(&mut read)?;
+            let behind = if read.remaining().is_empty() {
+                0
+            } else {
+                read.u32()?
+            };
             read.finish()?;
+            self.browser.wait_for(behind);
             let deadline = self.browser.next_deadline(now_ms);
             let mut output = self
                 .browser
@@ -249,8 +256,11 @@ impl Core {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
         }
         if fragment == 0x48 {
-            let offered = match read.byte()? {
-                byte @ (0 | 1) => byte == 1,
+            // An event names earlier ones only beside the values of instances.
+            let (called, unanswered) = match read.byte()? {
+                0 => (false, false),
+                1 => (true, false),
+                3 => (true, true),
                 _ => return Err(Error::Encoding),
             };
             // No optional field follows.
@@ -258,7 +268,8 @@ impl Core {
                 return Err(Error::Encoding);
             }
             read.finish()?;
-            self.browser.send_called_values(offered);
+            self.browser.send_called_values(called);
+            self.browser.name_unanswered_events(unanswered);
             return Ok(Writer::success());
         }
         if fragment == 0x47 {
@@ -497,7 +508,7 @@ impl Core {
                         Response::decode(Some(id.clone()), blob(read)?).ok_or(Error::Encoding)?;
                     let outcome = match response {
                         Response::Busy { .. } => Outcome::Busy,
-                        Response::Rejected { reason } => Outcome::Refused(reason),
+                        Response::Rejected { reason } => Outcome::NotRun(reason),
                         // The event may have taken effect, so it refuses no other.
                         Response::Unknown => Outcome::Undisclosed,
                         Response::Settled(receipt) => match receipt.disposition {
@@ -642,6 +653,13 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
 }
 
 use evidence::decode as decode_binary;
+
+/// Stands in place of a window's parent and precedes an ordinal of the policy before.
+/// That window follows here unchanged.
+pub const SAME_WINDOW: u32 = u32::MAX;
+
+/// As [`SAME_WINDOW`], but the ordinal of its parent precedes that of the window.
+pub const MOVED_WINDOW: u32 = u32::MAX - 1;
 
 // Only the trusted host marks a negotiated live frame. Match both tables
 // before allowing a reference to allocate a copy of a confirmed window.
@@ -799,6 +817,16 @@ fn read_policy(
     } else {
         vec![]
     };
+    let removed = if read.remaining().starts_with(&(u32::MAX - 4).to_le_bytes()) {
+        read.u32()?;
+        let rows = list(read, |r| Ok(id_from_bytes(&r.fixed()?)))?;
+        if !rows.is_sorted_by(|a, b| a < b) {
+            return Err(Error::Encoding);
+        }
+        rows
+    } else {
+        vec![]
+    };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
         record(read.remaining().len());
@@ -807,14 +835,17 @@ fn read_policy(
         let mut next = 0;
         Some(list(read, |r| {
             let parent = r.u32()?;
-            if parent == u32::MAX {
+            if parent == SAME_WINDOW || parent == MOVED_WINDOW {
+                let moved = (parent == MOVED_WINDOW).then(|| r.u32()).transpose()?;
                 let index = r.u32()? as usize;
                 if index < next {
                     return Err(Error::Encoding);
                 }
                 let mount = prior.and_then(|p| p.get(index)).ok_or(Error::Encoding)?;
                 next = index + 1;
-                return Ok(mount.clone());
+                let mut mount = mount.clone();
+                mount.parent = moved.unwrap_or(mount.parent);
+                return Ok(mount);
             }
             let mount = commonfabric_core_exec::client::views::Mount {
                 parent,
@@ -836,6 +867,7 @@ fn read_policy(
     Ok(BrowserPolicy {
         mounts,
         undrawn,
+        removed,
         space_members,
         viewer_role,
         inputs,
@@ -1294,10 +1326,12 @@ fn resumed_values(values: SessionFields) -> Result<SessionFields> {
 
 /// Encodes the values of a tab that an event carries. The lists follow the
 /// fields, those of other instances follow the lists, and the names of the fields
-/// that called verbs wrote come last.
+/// that called verbs wrote come next. The earlier events without an answer come
+/// last.
 fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
     let fields = session_values(&values.fields, causes)?;
-    let given = !values.given.is_empty();
+    let after = !values.after.is_empty();
+    let given = after || !values.given.is_empty();
     if values.lists.is_empty() && values.called.is_empty() && !given {
         return Ok(fields);
     }
@@ -1330,6 +1364,23 @@ fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
             for use_ in fields {
                 output.u32(use_.relation.0)?;
                 output.u32(use_.field.0)?;
+            }
+        }
+    }
+    if after {
+        count(&mut output, values.after.len())?;
+        for named in &values.after {
+            blob_out(&mut output, &named.event)?;
+            count(&mut output, named.fields.len())?;
+            for (row, field) in &named.fields {
+                output.u32(row.relation.0)?;
+                output.bytes(row.id.as_bytes())?;
+                output.u32(field.0)?;
+            }
+            count(&mut output, named.lists.len())?;
+            for (instance, relation) in &named.lists {
+                output.bytes(instance)?;
+                output.u32(relation.0)?;
             }
         }
     }
@@ -1622,8 +1673,19 @@ impl NewRows {
     }
 }
 
-/// Without `NewRows`, a row that a waiting event creates has a zero identifier.
-struct Inputs<'a>(Option<&'a NewRows>, bool);
+/// The identifier of a row that an earlier event creates.
+enum Created<'a> {
+    Known(&'a NewRows),
+    /// The row has a zero identifier until the event has run.
+    #[cfg(not(target_arch = "wasm32"))]
+    Unknown,
+    /// The row has a stand-in, under which its name is kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    Named(&'a std::cell::RefCell<Causes>),
+}
+
+/// How to read the values of an event, and whether they can have uploads.
+struct Inputs<'a>(Created<'a>, bool);
 
 impl Inputs<'_> {
     fn row(&self, read: &mut Reader, tag: u8) -> Result<commonfabric_core_exec::RowKey> {
@@ -1632,9 +1694,18 @@ impl Inputs<'_> {
             10 => read.fixed()?,
             20 => {
                 let cause = read_cause(read)?;
-                match self.0 {
-                    Some(created) => created.get(&cause).ok_or(Error::Arguments)?,
-                    None => [0; 32],
+                match &self.0 {
+                    Created::Known(created) => created.get(&cause).ok_or(Error::Arguments)?,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Created::Unknown => [0; 32],
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Created::Named(causes) => {
+                        let mut name = Writer::payload();
+                        self::cause(&mut name, &cause)?;
+                        let id = commonfabric_core_ir::bundle::content_hash(&name.finish());
+                        causes.borrow_mut().insert(id_from_bytes(&id), cause);
+                        id
+                    }
                 }
             }
             _ => return Err(Error::Encoding),
@@ -1787,11 +1858,34 @@ impl Inputs<'_> {
                 Ok((instance, fields.into_keys().collect::<PlanSet<_>>()))
             })?;
         }
+        let mut after = vec![];
+        if !read.remaining().is_empty() {
+            after = list(read, |read| {
+                let event = identifier(read)?.to_vec();
+                let fields = list(read, |read| {
+                    let relation = RelationId(read.u32()?);
+                    let id = id_from_bytes(&read.fixed()?);
+                    let row = commonfabric_core_exec::RowKey { relation, id };
+                    Ok((row, FieldId(read.u32()?)))
+                })?;
+                let lists = list(read, |read| Ok((read.fixed()?, RelationId(read.u32()?))))?;
+                Ok(Unanswered {
+                    event,
+                    fields: fields.into_iter().collect(),
+                    lists: lists.into_iter().collect(),
+                })
+            })?;
+            let events: PlanSet<_> = after.iter().map(|named| &named.event).collect();
+            if after.is_empty() || events.len() != after.len() {
+                return Err(Error::Encoding);
+            }
+        }
         Ok(TabValues {
             fields,
             lists,
             called,
             given,
+            after,
         })
     }
 }
@@ -1830,7 +1924,7 @@ impl Core {
         uploads: bool,
     ) -> Option<Datum> {
         let mut read = Reader::payload(bytes);
-        let value = Inputs(Some(created), uploads)
+        let value = Inputs(Created::Known(created), uploads)
             .fields_value(&mut read, 0, label)
             .ok()?;
         read.finish().ok()?;
@@ -1846,7 +1940,7 @@ impl Core {
         slot: impl Fn(u32) -> Option<u32>,
     ) -> Option<Vec<u8>> {
         // A row that a waiting event creates has no identifier yet.
-        let inputs = Inputs(None, true);
+        let inputs = Inputs(Created::Unknown, true);
         let mut read = Reader::payload(bytes);
         let mut fields = BTreeMap::new();
         for _ in 0..read.count(MAX_ITEMS, 5).ok()? {
@@ -1899,11 +1993,39 @@ impl Core {
             return Some(TabValues::default());
         }
         let mut read = Reader::payload(bytes);
-        let values = Inputs(Some(created), false)
+        let values = Inputs(Created::Known(created), false)
             .tab_values(&mut read, label)
             .ok()?;
         read.finish().ok()?;
         Some(values)
+    }
+
+    /// As `tab_values`, before the rows of earlier events have their identifiers.
+    /// The second table has the names of these rows, for `encode_tab_values`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn unresolved_tab_values(
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+    ) -> Option<(
+        TabValues,
+        PlanTable<commonfabric_core_ir::identity::Id, AllocationCause>,
+    )> {
+        let causes = Default::default();
+        let mut read = Reader::payload(bytes);
+        let values = Inputs(Created::Named(&causes), false)
+            .tab_values(&mut read, label)
+            .ok()?;
+        read.finish().ok()?;
+        Some((values, causes.into_inner()))
+    }
+
+    /// Encodes the tab's fields and lists as an event carries them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn encode_tab_values(
+        values: &TabValues,
+        causes: &PlanTable<commonfabric_core_ir::identity::Id, AllocationCause>,
+    ) -> Option<Vec<u8>> {
+        tab_values(values, causes).ok()
     }
 
     /// As `tab_values`, for a message that has no lists.
@@ -1917,9 +2039,11 @@ impl Core {
             lists,
             called,
             given,
+            after,
             fields,
         } = values;
-        (lists.is_empty() && called.is_empty() && given.is_empty()).then_some(fields)
+        let empty = lists.is_empty() && called.is_empty() && given.is_empty() && after.is_empty();
+        empty.then_some(fields)
     }
 }
 
@@ -2422,11 +2546,19 @@ mod tests {
                 lists: [(RelationId(8), rows.clone())].into(),
                 called: [([7; 32], [(RelationId(8), Some(rows))].into())].into(),
                 given: [([7; 32], [slot(8, 1)].into())].into(),
+                after: vec![],
             };
             (arguments.finish(), values)
         };
         let (arguments, mut values) = encode(row(6));
         let tab = tab_values(&values, &causes).unwrap();
+        // Values can be added before the row has its identifier.
+        let (unresolved, names) = Core::unresolved_tab_values(&tab, &label).unwrap();
+        assert_eq!(names.len(), 1);
+        assert_eq!(
+            Core::encode_tab_values(&unresolved, &names),
+            Some(tab.clone())
+        );
         let mut rows = NewRows::default();
         assert_eq!(Core::resolve_rows(&arguments, &tab, &rows), None);
         rows.insert(
@@ -2558,17 +2690,35 @@ mod tests {
                 ([6; 32], PlanSet::from([field(1), field(4)])),
                 ([7; 32], PlanSet::from([field(2)])),
             ]);
-            for (lists, called, given) in [
-                (lists.clone(), PlanTable::new(), PlanTable::new()),
-                (TabLists::new(), of_others.clone(), PlanTable::new()),
-                (lists.clone(), of_others, given.clone()),
-                (TabLists::new(), PlanTable::new(), given),
+            let row = RowKey {
+                relation: RelationId(3),
+                id: id_from_bytes(&[8; 32]),
+            };
+            let named = |event| Unanswered {
+                event: vec![event; 24],
+                fields: [(row.clone(), FieldId(1)), (row.clone(), FieldId(2))].into(),
+                lists: [([7; 32], RelationId(5))].into(),
+            };
+            let after = vec![named(9), named(1)];
+            for (lists, called, given, after) in [
+                (lists.clone(), PlanTable::new(), PlanTable::new(), vec![]),
+                (TabLists::new(), of_others.clone(), PlanTable::new(), vec![]),
+                (lists.clone(), of_others.clone(), given.clone(), vec![]),
+                (TabLists::new(), PlanTable::new(), given.clone(), vec![]),
+                (
+                    TabLists::new(),
+                    PlanTable::new(),
+                    PlanTable::new(),
+                    after.clone(),
+                ),
+                (lists.clone(), of_others, given, after),
             ] {
                 let values = TabValues {
                     fields: fields.clone(),
                     lists,
                     called,
                     given,
+                    after,
                 };
                 let bytes = tab_values(&values, &Causes::new()).unwrap();
                 assert_eq!(decode(&bytes), Some(values));
@@ -2577,6 +2727,12 @@ mod tests {
                 let session = Core::session_inputs(&bytes, &label, &NewRows::default());
                 assert_eq!(session, None);
             }
+            // An event names an earlier one once.
+            let twice = TabValues {
+                after: vec![named(9), named(9)],
+                ..Default::default()
+            };
+            assert_eq!(decode(&tab_values(&twice, &Causes::new()).unwrap()), None);
         }
     }
 
@@ -2674,7 +2830,7 @@ mod tests {
             core.deliver(&request),
             b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0"
         );
-        let tick = b"CRAB\x01\0\0\0\0\0\0\0\0";
+        let tick = b"CRAB\x01\0\0\0\0\0\0\0\0\0\0\0\0";
         assert_eq!(
             core.tick(tick),
             b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x11\x07\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"

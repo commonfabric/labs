@@ -20,7 +20,7 @@ enum Lookup {
 /// What there was before a body that can be lowered more than once.
 pub(super) struct Checkpoint {
     plan: ExecutablePlan,
-    applications: Map<(String, u32), Application>,
+    pending: Map<SubPlanUseId, PendingUse>,
     allocation: usize,
     sinks: usize,
     notices: usize,
@@ -507,7 +507,7 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn checkpoint(&self, f: &Frame) -> Checkpoint {
         Checkpoint {
             plan: self.plan.clone(),
-            applications: self.applications.clone(),
+            pending: self.pending.clone(),
             allocation: f.next_allocation.get(),
             sinks: self.sinks.len(),
             notices: self.notices.len(),
@@ -525,8 +525,7 @@ impl<'a> Lower<'a, '_> {
         let types = std::mem::take(&mut self.plan.types);
         self.plan = before.plan.clone();
         self.plan.types = types;
-        // The use of a library pattern takes its application.
-        self.applications = before.applications.clone();
+        self.pending = before.pending.clone();
         let kept = |id: FunctionId| (id.0 as usize) < before.plan.functions.len();
         self.operations.retain(|&id, _| kept(id));
         self.dates.retain(|_, date| kept(date.function));
@@ -938,6 +937,10 @@ impl<'a> Lower<'a, '_> {
             let message = "A comparator cannot give a default. Test for `undefined` in its body, \
                            as in `(a ?? 0) - (b ?? 0)`.";
             return Err(self.graph.error(&module, param.span, "PLAN-61", message));
+        }
+        if body.params.items.len() != 2 {
+            let message = "use a comparator with two parameters";
+            return Err(self.graph.error(file, cb.span(), "PLAN-61", message));
         }
         let mut f = self.frame(&module, true);
         f.in_turn = true;

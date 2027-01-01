@@ -11,6 +11,9 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
 
+#[path = "lowering/lists.rs"]
+mod lists;
+
 const COUNTER: &str = r#"
 import {handler,pattern,type PatternState,UI,type Default,type PerSpace,type PerUser,type PerSession,type Verb} from '@commonfabric/pattern-language';
 interface State { count:PerSpace<Default<number,0>>; step:PerUser<Default<number,1>>; seen:PerSession<Default<boolean,false>> }
@@ -2893,6 +2896,99 @@ fn several_places_in_a_handler_can_use_one_value_library() {
     }
 }
 
+/// Each call has its own code, and the plan has one entry for the library.
+#[test]
+fn a_function_with_a_value_library_can_be_called_again() {
+    let function = format!("const first=()=>{{ {} }};", sorted_by("3"));
+    let handler =
+        ["first();", "first();first();"].map(|calls| linked(&sorts(&[&*function, calls].concat())));
+    let by = "const by=(a:number,b:number)=>(b-a)*Scale({by:3}).result;";
+    let shared = ["s.first=s.ns.toSorted(by).at(0)??0;"; 2];
+    let comparator = [1, 2].map(|n| linked(&sorts(&[by, &shared[..n].concat()].concat())));
+    let pattern = ["{one:first()}", "{one:first(),two:first()}"].map(|result| {
+        linked(&request(&format!(
+            r#"
+import {{pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{{by:number}}>)=>({{result:s.by*2}}));
+export default pattern((s:PatternState<{{by:Default<number,1>}}>)=>{{
+    const first=()=>Scale({{by:s.by}}).result;
+    return {result};
+}});
+"#
+        )))
+    });
+    for [one, two] in [handler, comparator, pattern] {
+        let [first, second] = [&one, &two].map(|(build, _)| {
+            let sites = &build.updated_lock.derived_sites.active;
+            let sites = sites.iter().filter(|(name, _)| name.contains("Scale"));
+            sites.collect::<Vec<_>>()
+        });
+        assert!(!first.is_empty());
+        assert_eq!(second, first);
+        assert_eq!(two.1.sub_plans, one.1.sub_plans);
+    }
+}
+
+/// The instance has neither a view nor a title. The part allows for that.
+#[test]
+fn a_part_takes_an_instance_that_only_gives_values() {
+    let (_, plan) = linked(&request(
+        r#"
+import {pattern,UI,type InstanceRef,type JSX,type PatternState} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by*2}));
+const Shown=pattern((s:PatternState<{scale:InstanceRef<{result:number;[UI]?:JSX.Element}>}>)=>({[UI]:<p>{s.scale.result}</p>}));
+export default pattern((s:PatternState<{}>)=>{
+    const scale=Scale({by:3});
+    return {[UI]:<Shown scale={scale}/>};
+});
+"#,
+    ));
+    assert_eq!(plan.sub_plans.len(), 2);
+}
+
+#[test]
+fn an_instance_that_only_gives_values_goes_to_one_part() {
+    let source = request(
+        r#"
+import {pattern,UI,type InstanceRef,type JSX,type PatternState} from '@commonfabric/pattern-language';
+type Given={scale:InstanceRef<{result:number;[UI]?:JSX.Element}>};
+const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by*2}));
+const Shown=pattern((s:PatternState<Given>)=>({[UI]:<p>{s.scale.result}</p>}));
+const Other=pattern((s:PatternState<Given>)=>({[UI]:<b>{s.scale.result}</b>}));
+export default pattern((s:PatternState<{}>)=>{
+    const scale=Scale({by:3});
+    return {[UI]:<div><Shown scale={scale}/><Other scale={scale}/></div>};
+});
+"#,
+    );
+    refused_with(
+        &source,
+        "Create another instance for another part",
+        "two parts",
+    );
+}
+
+#[test]
+fn a_value_library_is_refused_in_an_outside_function_and_in_another_library() {
+    let function = "function other(by:number):number{ return Scale({by}).result; }";
+    let library =
+        "const Other=pattern((s:PatternState<{by:number}>)=>({result:Scale({by:s.by}).result+1}));";
+    for (other, used) in [
+        (function, "other(s.by)"),
+        (library, "Other({by:s.by}).result"),
+    ] {
+        let source = request(&format!(
+            r#"
+import {{pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{{by:number}}>)=>({{result:s.by*2}}));
+{other}
+export default pattern((s:PatternState<{{by:Default<number,1>}}>)=>({{one:{used}}}));
+"#
+        ));
+        refused_with(&source, "in a function declared there", used);
+    }
+}
+
 #[test]
 fn value_library_carries_caller_influences_into_outputs() {
     let mut req = request(
@@ -5205,7 +5301,7 @@ fn for_each_does_not_authorize_state_writes_in_a_projection() {
 }
 
 #[test]
-fn indexed_query_results_require_an_explicit_snapshot() {
+fn a_callback_with_an_index_reads_the_whole_collection() {
     let source = r#"
         import {pattern,type PatternState} from '@commonfabric/pattern-language';
         interface Item {n:number}
@@ -5213,11 +5309,18 @@ fn indexed_query_results_require_an_explicit_snapshot() {
             result:s.items.slice(1).map((x,i)=>i+x.n)
         }));
     "#;
-    let diagnostic = refused(&request(source), "PLAN-61");
-    assert!(diagnostic.message.contains("Array.from"));
-    accepted(&request(
-        &source.replace("s.items.slice", "Array.from(s.items).slice"),
-    ));
+    let operators = |source: &str| {
+        let (analyzed, plan) = accepted(&request(source));
+        assert!(analyzed.diagnostics.iter().any(|d| d.rule == "VIEW-11"));
+        let nodes = plan.queries.values().flat_map(|query| &query.nodes);
+        nodes
+            .map(|node| std::mem::discriminant(&node.operator))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        operators(source),
+        operators(&source.replace("s.items.slice", "Array.from(s.items).slice"))
+    );
 }
 
 #[test]

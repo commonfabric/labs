@@ -685,6 +685,176 @@ async fn a_call_carries_a_structured_argument() {
     spaces.stop().await;
 }
 
+/// A board can keep an instance without reading it, or read it in the call.
+const SHELF: &str = r#"
+import {handler,pattern,type PatternState,type InstanceRef,type Vector,type Default,principalOf}
+    from "@commonfabric/pattern-language";
+type Page = InstanceRef<{n:number}>;
+type State = {saved?:Page;point?:Vector<"numbers">;n:Default<number,7>};
+type Item = {page:Page;point:Vector<"numbers">};
+const keep = handler<{items:Item[]},State>(({items},s)=>{
+    for (const item of items) {
+        s.saved=item.page;
+        s.point=item.point;
+    }
+});
+const see = handler<{page?:Page},State>(({page},s)=>{s.n=page===undefined ? -1 : page.n;});
+export const Shelf = pattern((s:PatternState<State>)=>({
+    keep:keep(s),see:see(s),saved:s.saved,point:s.point,n:s.n,seen:s.saved?.n,
+    signed:principalOf(s.point,"authored-by")!==undefined
+}));
+"#;
+
+const SHARING: &str = r#"
+import {handler,pattern,type PatternState,type InstanceRef,type Verb,type Vector,toVector,type Default}
+    from "@commonfabric/pattern-language";
+type Page = InstanceRef<{n:number}>;
+type Item = {page:Page;point:Vector<"numbers">};
+type Board = InstanceRef<{n:number;keep:Verb<{items:Item[]}>;see:Verb<{page?:Page}>}>;
+type State = {board?:Board;previous?:Page;stored:Default<number,9>};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const share = handler<{page:Page},State>(({page},s)=>{
+    if (s.board!==undefined) s.board.keep({items:[{page,point:toVector([-2,0.125,3])}]});
+});
+const shareStored = handler<{page:Page},State>(({page},s)=>{
+    if (s.board!==undefined) s.board.keep({items:[{page,point:toVector([s.stored,1])}]});
+});
+const see = handler<{page:Page},State>(({page},s)=>{
+    if (s.board!==undefined) s.board.see({page:s.previous});
+    s.previous=page;
+});
+export const View = pattern((s:PatternState<State>)=>({
+    connect:connect(s),share:share(s),shareStored:shareStored(s),see:see(s),n:42
+}));
+"#;
+
+#[tokio::test]
+async fn a_call_returns_a_reference_to_its_space_with_a_vector() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let called = spaces.verb("share", [spaces.receiver()]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces
+        .board_shows("saved", Value::Ref(spaces.board.1))
+        .await;
+    let bits = [-2.0f32, 0.125, 3.0].map(f32::to_bits);
+    spaces
+        .board_shows("point", Value::Vector(bits.into()))
+        .await;
+    spaces.board_shows("signed", Value::Bool(false)).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_vector_in_a_call_keeps_the_label_of_its_components() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let called = spaces.verb("shareStored", [spaces.receiver()]).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    spaces.restart(Spaces::open_view).await;
+    find(
+        spaces.server.as_ref().unwrap(),
+        &mut spaces.tab,
+        spaces.board,
+    )
+    .await;
+    let called = spaces.verb("shareStored", [spaces.receiver()]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let bits = [9.0f32, 1.0].map(f32::to_bits);
+    spaces
+        .board_shows("point", Value::Vector(bits.into()))
+        .await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_carries_a_local_reference_without_giving_access_to_its_space() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let (space, row) = spaces.view;
+    let page = Argument::Handle(row);
+    let called = spaces.verb("share", [page]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let target = ExternalInstance {
+        space,
+        instance: Id::from_bytes(row),
+    };
+    let saved = Value::Ref(*target.handle().as_bytes());
+    spaces.restart(|_| {}).await;
+    spaces.board_shows("saved", saved).await;
+    spaces
+        .board_shows("seen", Value::Number(42f64.to_bits()))
+        .await;
+    let nonce = spaces.next();
+    commit(
+        &mut spaces.owner,
+        spaces.home,
+        nonce,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let mut reader = spaces.server.as_ref().unwrap().connect(3).await;
+    let field = |name| export(&spaces.board_shape, name).id;
+    let shown = read_rows(&mut reader, spaces.board, field("n")).await;
+    assert_value(&shown, Value::Number(7f64.to_bits()));
+    assert_hidden(&mut reader, spaces.board, field("seen")).await;
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        spaces.server.as_ref().unwrap().addr,
+        did(&space),
+        hex::encode(row)
+    );
+    assert_eq!(
+        lookup_address(&mut reader, address).await,
+        Resolved::NotFound
+    );
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_keeps_the_address_of_a_third_space_and_checks_access_at_read_time() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let server = spaces.server.as_ref().unwrap();
+    let (home, other, _) = installed(server, 12, BOARD, &[]).await;
+    find(server, &mut spaces.tab, other).await;
+    let (space, instance) = other;
+    let page = Argument::ExternalInstance { space, instance };
+    let called = spaces.verb("share", [page]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let target = ExternalInstance {
+        space,
+        instance: Id::from_bytes(instance),
+    };
+    spaces
+        .board_shows("saved", Value::Ref(*target.handle().as_bytes()))
+        .await;
+    let seen = export(&spaces.board_shape, "seen").id;
+    let shown = read_rows(&mut spaces.tab, spaces.board, seen).await;
+    assert_value(&shown, Value::Number(0f64.to_bits()));
+    spaces.role_in(home, None).await;
+    assert_hidden(&mut spaces.tab, spaces.board, seen).await;
+    spaces
+        .board_shows("seen", Value::Number(0f64.to_bits()))
+        .await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_called_verb_reads_an_optional_instance_when_present() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    spaces.restart(Spaces::open_view).await;
+    find(
+        spaces.server.as_ref().unwrap(),
+        &mut spaces.tab,
+        spaces.view,
+    )
+    .await;
+    for expected in [-1., 42.] {
+        let page = Argument::Handle(spaces.view.1);
+        let called = spaces.verb("see", [page]).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(expected).await;
+    }
+    spaces.stop().await;
+}
+
 /// The view with a draft, and a button that sends it.
 fn drafting() -> String {
     VIEW.replace("type Default,", "type Default,type PerSession,")
@@ -1919,13 +2089,34 @@ export const Page = pattern((s:PatternState<State>)=>({
     let page = lock.views.active["entry#Page.[UI]"];
     let view = spaces.view_lock.views.active["entry#View.[UI]"];
     let addr = spaces.server.as_ref().unwrap().addr;
-    let mut tab = Harness::visit(addr, &[(spaces.view, view, 2), (spaces.view, view, 2)]).await;
+    let mut tab = Harness::visit(addr, &[(spaces.view, view, 2); 4]).await;
     let draft = |tab: &Harness, index| tab.view(index).one("b").text.clone();
 
     let policy = Some(ReasonClass::Policy);
     tab.turn(0, caller, page).await;
     let sent = tab.fire(0, click("Both")).await.outcome.unwrap();
     assert_eq!(refused(&sent), policy, "{sent:?}");
+    // A press can name one whose answer is on its way (CLIENT-53). The server then puts
+    // the draft in and states where it is from, also in a session that did not fill it.
+    for reconnected in [false, true] {
+        let index = 2 + usize::from(reconnected);
+        // The tab holds a draft, so the press knows that the other one can change it.
+        tab.fire(index, click("Edit")).await;
+        tab.turn(index, caller, page).await;
+        let [fill, ask] = ["Fill", "Ask"].map(|name| tab.submit(index, click(name)));
+        assert!(ask.event.is_some());
+        tab.miss_reply(&fill).await;
+        if reconnected {
+            tab.reconnect_at(index, caller, page).await;
+            // The page sends both again. The first one has run already.
+            tab.send(&fill).await;
+            let filled = tab.answer(&fill).await;
+            assert_eq!(refused(&filled), None, "{filled:?}");
+        }
+        tab.send(&ask).await;
+        let sent = tab.answer(&ask).await;
+        assert_eq!(refused(&sent), policy, "{reconnected}: {sent:?}");
+    }
     let filled = tab.fire(0, click("Fill")).await.outcome.unwrap();
     assert_eq!(refused(&filled), None, "{filled:?}");
     tab.turn(0, spaces.view, view).await;
@@ -2930,10 +3121,16 @@ export const View = pattern((s:PatternState<State>)=>({
 async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
     let both = || scope(&[10, 11], Covered::All, Ceiling::Writer);
     let view = scope(&[11], Covered::All, Ceiling::Writer);
-    for (scope, revoked, refusal) in [
-        (both(), false, None),
-        (view, false, Some(ReasonClass::NotFound)),
-        (both(), true, Some(ReasonClass::ENDED)),
+    enum Restart {
+        Keep,
+        Revoke,
+        LoseLimits,
+    }
+    for (scope, restart, refusal) in [
+        (both(), Restart::Keep, None),
+        (view.clone(), Restart::Keep, Some(ReasonClass::NotFound)),
+        (both(), Restart::Revoke, Some(ReasonClass::ENDED)),
+        (view, Restart::LoseLimits, Some(ReasonClass::Unavailable)),
     ] {
         let mut spaces = Spaces::new(VIEW).await;
         // Create the queue, then hold the agent's call behind its first entry.
@@ -2943,7 +3140,7 @@ async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
         let event = spaces.exported("addOne", []);
         send(&mut spaces, &event).await;
         assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
-        if revoked {
+        if matches!(restart, Restart::Revoke) {
             let agent = key(4).did().clone();
             spaces.revoked = vec![commonfabric_core_identity::Target::Delegate(agent)];
         }
@@ -2951,10 +3148,14 @@ async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
             .restart(|s| {
                 let remove = "DELETE FROM outgoing_calls WHERE record=x''";
                 assert_eq!(s.database(s.view).execute(remove, []).unwrap(), 1);
+                if matches!(restart, Restart::LoseLimits) {
+                    let forget = "DELETE FROM outgoing_limits";
+                    assert_eq!(s.database(s.view).execute(forget, []).unwrap(), 1);
+                }
             })
             .await;
-        // The person's own session asks where the agent has none any more.
-        if !revoked {
+        // A retry from the person's own session cannot replace missing limits.
+        if matches!(restart, Restart::Keep) {
             spaces.tab = agent(&spaces, scope.clone()).await;
         }
         let called = reply(&mut spaces.tab, event).await;
@@ -2963,6 +3164,120 @@ async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
             .count(if refusal.is_none() { 2.0 } else { 1.0 })
             .await;
         spaces.stop().await;
+    }
+}
+
+const REMINDER: &str = r#"
+import {pattern,handler,once,type PatternState,type InstanceRef,type Verb,type Default}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{add:Verb<{by:number}>}>;
+type State = {board?:Board; due:Default<boolean,false>};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const remind = handler<void,State>((_,s)=>{s.due=true;});
+const send = handler<{by:number},State>(({by},s)=>{
+    if (s.board!==undefined) s.board.add({by});
+});
+export const View = pattern((s:PatternState<State>)=>{
+    const notify=send(s);
+    const sent=once(notify,s.due?{by:1}:undefined);
+    return {connect:connect(s),remind:remind(s),notify,pending:sent.pending};
+});
+"#;
+
+/// The creator can write to the board. The agent that changes the view can
+/// write only in the view's space.
+#[tokio::test]
+async fn a_rule_calls_the_board_once_as_its_creator() {
+    let mut spaces = Spaces::new(REMINDER).await;
+    // The board can show everyone that the reminder came due.
+    spaces.restart(Spaces::open_view).await;
+    let mut watcher = spaces.server.as_ref().unwrap().connect(1).await;
+    let count = export(&spaces.board_shape, "n").id;
+    subscribe(&mut watcher, spaces.board, count).await;
+    spaces.tab = agent(&spaces, scope(&[11], Covered::All, Ceiling::Writer)).await;
+    let remind = spaces.exported("remind", []);
+    assert_eq!(refused(&reply(&mut spaces.tab, remind).await), None);
+    receive(&mut watcher).await;
+    let remind = spaces.exported("remind", []);
+    assert_eq!(refused(&reply(&mut spaces.tab, remind).await), None);
+    spaces.count(1.0).await;
+    let creator = Text::from(did(&id(1)).as_str());
+    spaces
+        .board_shows("last", Value::Opaque(creator.index_key().to_vec()))
+        .await;
+    spaces.restart(|_| ()).await;
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+/// A grant to read for the creator leaves the event in the user's name.
+#[tokio::test]
+async fn a_rule_calls_as_its_user_while_reading_for_the_creator() {
+    let source = REMINDER
+        .replace("type Default}", "type Default,type PerUser}")
+        .replace("once(notify", "once<PerUser<boolean>>(notify");
+    let mut spaces = Spaces::new(&source).await;
+    spaces.restart(Spaces::open_view).await;
+    let server = spaces.server.as_ref().unwrap();
+    let mut watcher = server.connect(1).await;
+    let count = export(&spaces.board_shape, "n").id;
+    subscribe(&mut watcher, spaces.board, count).await;
+    let url = format!("ws://{}/ws", server.addr);
+    let grant = observations::read_grant_for(&[10, 11], false);
+    spaces.tab = socket::open_with_scope(url, 2, Some(&grant), None).await;
+    let remind = spaces.exported("remind", []);
+    assert_eq!(refused(&reply(&mut spaces.tab, remind).await), None);
+    receive(&mut watcher).await;
+    spaces.count(1.0).await;
+    let user = Text::from(did(&id(2)).as_str());
+    spaces
+        .board_shows("last", Value::Opaque(user.index_key().to_vec()))
+        .await;
+    spaces.stop().await;
+}
+
+/// Both branches are written by the owner with full access. The session
+/// that merges the second one cannot reach the board.
+#[tokio::test]
+async fn a_branch_sends_its_calls_only_on_merge_and_with_the_mergers_limits() {
+    for limited in [false, true] {
+        let mut spaces = Spaces::new(VIEW).await;
+        let target = spaces.view_home;
+        let n = spaces.next();
+        let branch = instance_bindings::fork_now(&mut spaces.owner, target, n).await;
+        let edit = ClientMessage::Event(spaces.exported("addOne", []));
+        let request = edit.encode_scoped(Some(branch)).unwrap();
+        let bytes = exchange(&mut spaces.owner, request).await;
+        let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
+        assert_eq!(result(&frame), &Value::Unit);
+        spaces.count(0.0).await;
+        let merge = event(
+            target,
+            spaces.next(),
+            SpaceVerbId::Merge,
+            one(branch.to_le_bytes()),
+            None,
+        );
+        let server = spaces.server.as_ref().unwrap();
+        let mut merger = if limited {
+            let limit = scope(&[11], Covered::All, Ceiling::Owner);
+            server
+                .scoped(1, vec![], Some(limit.encode().unwrap()))
+                .await
+                .0
+        } else {
+            server.connect(1).await
+        };
+        let merged = invoke(&mut merger, merge.clone()).await;
+        assert_merge(result(&merged), &[None]);
+        assert_eq!(invoke(&mut merger, merge).await.replies, merged.replies);
+        // Another call along the same route waits for the merge's call to
+        // settle, including when the board refuses it.
+        let next = spaces.exported("addOne", []);
+        assert_eq!(refused(&reply(&mut spaces.owner, next).await), None);
+        spaces.count(if limited { 1.0 } else { 2.0 }).await;
+        spaces.stop().await;
+        assert_receipts(&spaces, 2);
     }
 }
 
@@ -3460,6 +3775,105 @@ async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
     spaces.stop().await;
 }
 
+/// CLIENT-53. The call of a press waits for a closed space. The browser cannot tell
+/// what else that press calls, so the next one names it. The page sends that one
+/// again when the call has its outcome. Until then the person can use the rest of the
+/// page.
+#[tokio::test]
+async fn a_press_behind_a_call_into_a_closed_space_stops_no_other() {
+    for leaves_a_value in [true, false] {
+        press_behind_a_call(leaves_a_value, Role::Writer).await;
+    }
+}
+
+/// The board refuses the call when it opens. The next press then runs with the
+/// values that the page had.
+#[tokio::test]
+async fn a_press_behind_a_refused_call_into_a_closed_space_runs() {
+    press_behind_a_call(true, Role::Reader).await;
+}
+
+async fn press_behind_a_call(leaves_a_value: bool, role: Role) {
+    use super::gesture::{Harness, click};
+    let left = if leaves_a_value { "s.asked=1;" } else { "" };
+    let source = VIEW
+        .replace("type Default,", "type Default,type PerSession,")
+        .replace(
+            "type State = {",
+            r#"type SlipState = {seen:Default<string,"">;mark:PerSession<Default<string,"none">>};
+            const take = handler<void,SlipState>((_,s)=>{s.seen=`${s.seen}${s.mark} `;s.mark="taken";});
+            const Slip = pattern((s:PatternState<SlipState>)=>({take:take(s),[UI]:<p>{s.seen}</p>}));
+            type State = {slip?:InstanceRef<{take:Verb<void>}>;asked:PerSession<Default<number,0>>;"#,
+        )
+        .replace(
+            "const reset =",
+            "const make = handler<void,State>((_,s)=>{const slip:InstanceRef<{take:Verb<void>}>=Slip({});s.slip=slip;});
+            const press = handler<void,State>((_,s)=>{if (s.slip) s.slip.take();});
+            const save = handler<void,State>((_,s)=>{s.saved=6;});
+            const reset =",
+        )
+        .replace("reset:reset(s),", "reset:reset(s), make:make(s),")
+        .replace(
+            "[UI]:<div>",
+            "[UI]:<div>{s.slip}<button onClick={press(s)}>Take</button>
+            <button onClick={save(s)}>Save</button><b>{s.saved}</b>",
+        )
+        .replace(
+            "addOne = handler<void,State>((_,{board})=>{",
+            "addOne = handler<void,State>((_,s)=>{const {board}=s;LEFT",
+        )
+        .replace("LEFT", left);
+    let mut spaces = Spaces::new(&source).await;
+    let made = spaces.verb("make", []).await;
+    assert_eq!(refused(&made), None, "{made:?}");
+    spaces.role(Some(role)).await;
+    let (mut spaces, [file, aside]) = close_the_board(spaces).await;
+    let view = spaces.view_lock.views.active["entry#View.[UI]"];
+    let addr = spaces.server.as_ref().unwrap().addr;
+    let mut tab = Harness::visit(addr, &[(spaces.view, view, 2)]).await;
+
+    let [call, take] = ["Handler", "Take"].map(|name| tab.submit(0, click(name)));
+    tab.send_to_closed_space(&call).await;
+    let lacking = tab.settle(take).await;
+    let answer = lacking.outcome.unwrap();
+    assert_eq!(
+        refused(&answer),
+        Some(ReasonClass::Dependency),
+        "{answer:?}"
+    );
+    // Another press of the page waits for its turn (SERVER-21) for at most five
+    // seconds, and not until the board reopens.
+    let start = std::time::Instant::now();
+    let mut saving = tab.submit(0, click("Save"));
+    let saved = loop {
+        let answer = tab.settle(saving).await;
+        match answer.outcome.unwrap() {
+            Outcome::Busy { retry_after_ms } if start.elapsed().as_secs() < 20 => {
+                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+                saving = answer.submission;
+            }
+            outcome => break outcome,
+        }
+    };
+    assert_eq!(refused(&saved), None, "{saved:?}");
+    assert_eq!(tab.view(0).one("b").text, "6");
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    // This request opens the board.
+    let count = export(&spaces.board_shape, "n").id;
+    read_rows(&mut spaces.owner, spaces.board, count).await;
+    let called = tab.answer(&call).await;
+    let needs = (role < Role::Writer).then_some(ReasonClass::Role(Role::Writer));
+    assert_eq!(refused(&called), needs, "{called:?}");
+    let again = tab.restated(lacking.submission);
+    let taken = tab.settle(again).await.outcome.unwrap();
+    assert_eq!(refused(&taken), None, "{taken:?}");
+    assert_eq!(tab.view(0).one("p").text, "none ");
+    spaces.count(if needs.is_none() { 1.0 } else { 0.0 }).await;
+    spaces.stop().await;
+}
+
 const TRANSFERS: &str = r#"
 import {pattern,handler,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
 type State = {shown:Default<string,"none">};
@@ -3658,10 +4072,53 @@ export const Board"
     }
 }
 
-/// Reading the board opens it. The view gets no request.
+#[tokio::test]
+async fn a_waiting_call_runs_when_a_request_opens_only_the_caller() {
+    let mut spaces = Spaces::new(VIEW).await;
+    assert_eq!(refused(&spaces.verb("addOne", []).await), None);
+    spaces.restart(|s| stuck(s, 2, s.board.0, 1)).await;
+    let event = spaces.exported("addOne", []);
+    send(&mut spaces, &event).await;
+    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    spaces
+        .restart(|s| {
+            let remove = "DELETE FROM outgoing_calls WHERE record=x''";
+            assert_eq!(s.database(s.view).execute(remove, []).unwrap(), 1);
+            let catalog = s.dir.path().join("spaces/catalog.sqlite");
+            let catalog = rusqlite::Connection::open(catalog).unwrap();
+            for space in [s.view, s.board] {
+                catalog
+                    .execute("DELETE FROM active WHERE space_id=?", [space.0])
+                    .unwrap();
+            }
+        })
+        .await;
+    // Asking about the original press reaches only the view.
+    assert_eq!(refused(&reply(&mut spaces.tab, event).await), None);
+    spaces.count(2.0).await;
+    spaces.stop().await;
+}
+
 #[tokio::test]
 async fn a_waiting_call_runs_when_a_request_opens_the_board() {
+    opened_board(Spaces::new(VIEW).await, 2).await;
+}
+
+#[tokio::test]
+async fn a_waiting_call_runs_when_the_called_board_is_a_home() {
     let mut spaces = Spaces::new(VIEW).await;
+    let server = spaces.server.as_ref().unwrap();
+    let (_, board, _) = installed(server, 1, BOARD, &[]).await;
+    spaces.board = board;
+    find(server, &mut spaces.owner, board).await;
+    let receiver = spaces.receiver();
+    let connect = spaces.exported("connect", [receiver]);
+    assert_eq!(refused(&reply(&mut spaces.owner, connect).await), None);
+    opened_board(spaces, 1).await;
+}
+
+/// Reading the board opens it. The view gets no request.
+async fn opened_board(mut spaces: Spaces, actor: u8) {
     let file = spaces.file(spaces.board);
     let away = file.with_extension("away");
     let closed = |s: &Spaces| {
@@ -3673,6 +4130,7 @@ async fn a_waiting_call_runs_when_a_request_opens_the_board() {
         fs::rename(&file, &away).unwrap();
     };
     spaces.restart(closed).await;
+    spaces.tab = spaces.server.as_ref().unwrap().connect(actor).await;
     let event = spaces.exported("addOne", []);
     send(&mut spaces, &event).await;
     assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);

@@ -158,9 +158,16 @@ named features.
   unchanged policy or reference unchanged child windows in the preceding
   confirmed policy on that socket. A parent ordinal of `0xffffffff` followed
   by a zero-based index copies that complete window, including its parent
-  and labels. Indices increase strictly. A first delivery establishes a new
+  and labels. Indices increase strictly. With `mount-moves` as well, a parent
+  ordinal of `0xfffffffe` followed by a new parent ordinal and an index copies
+  that window with the new parent, so that a row added to a list does not send
+  the parts inside the other rows again. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `removed-rows`, a browser's policy can name the removed rows that
+  optional references of the page lead to (DATA-15). A page without it goes
+  on showing such a reference as present, and so does a page whose session
+  another server routes.
   With `failed-parts`, the policy of a browser delivery also names the places
   of sub-patterns that the server could not draw
   ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
@@ -173,6 +180,10 @@ named features.
   it the call runs all the same, and the tab keeps the values of the called
   instance that it has. The server of a client that comes through a router does not learn the
   feature.
+  With `unanswered-events`, an event can name earlier events of the session that
+  the page has no answer to yet, and the server puts in the values per tab that
+  they left (CLIENT-53). Without it the page waits for those answers first. The
+  server offers it only to a session that also understands `called-values`.
   An engine client that lists `first-drawing` draws the change list of a
   `first` before its core has rendered
   ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in
@@ -322,6 +333,11 @@ closes that connection without an `open`.
   2,048 UTF-8 bytes). This requests reads on the authenticated session.
   The address grants no authority and does not enter the signature or
   the session anchor.
+  A harness states the number of firings that led to its run in tag 18 of
+  `open` (VIEW-70), a positive four-byte little-endian unsigned integer.
+  The server counts at most 32 and uses zero if the field is absent. The
+  count carries no authority and is outside the signature. A router or
+  another server that omits this field starts a new count.
   When `challenge` offers `held-plans`, an engine client that lists it in
   `understands` may name in tag 17 of `open` the hashes of plans that it
   keeps ([REPLICA-59](30-client-replica.md#kept-plans)): 1 to 64 distinct
@@ -754,6 +770,7 @@ client does not follow CONN-28.
   | Which builds a tab loaded because a server asked for a newer one | The tab closes |
   | Which builds a page loaded because its core could not read a plan | The tab closes |
   | An unsettled event and its bytes | It settles or is rejected, or its person gives it up ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
+  | Text typed into an editor that the server has not confirmed, by principal, in one browser tab ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)) | The server confirms or refuses it, it is a week old, or the tab closes. A tab keeps at most 1,048,576 characters |
 
   An engine client keeps these in its replica, which
   [Client replica](30-client-replica.md) specifies. A browser with no

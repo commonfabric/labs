@@ -7281,6 +7281,8 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/absent_lists.rs"]
 mod absent_lists;
+#[path = "support/branched_instances.rs"]
+mod branched_instances;
 #[path = "support/edited_roles.rs"]
 mod edited_roles;
 #[path = "support/editor_page_instances.rs"]
@@ -7331,6 +7333,8 @@ mod part_requirements;
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
 mod prediction_rows;
+#[path = "support/private_instances.rs"]
+mod private_instances;
 #[path = "support/recompiled_plans.rs"]
 mod recompiled_plans;
 #[path = "support/refused_plans.rs"]

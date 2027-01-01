@@ -338,6 +338,12 @@ impl LabelCache {
             self.position.policy,
             self.position.grants,
         ];
+        // Equal lengths alone cannot validate a replacement in place.
+        if kept == heads[0]
+            && let (Some((old, _)), Some((data, _))) = (self.version, version)
+        {
+            return Ok(old == data);
+        }
         Ok(kept.iter().zip(&heads[0]).all(|(kept, head)| kept <= head))
     }
 }
@@ -350,6 +356,7 @@ pub type Shapes = Arc<HashMap<FactoredLabel, LabelClassId>>;
 #[derive(Default)]
 pub struct LabelStore {
     path: Option<PathBuf>,
+    writer: Option<binding::WriterMark>,
     identity: Option<DatabaseIdentity>,
     dictionary: LabelDictionary,
     classes: Vec<ClassEntry>,
@@ -369,6 +376,7 @@ struct ClassEntry {
 impl LabelStore {
     /// Rebuilds the label state from a stable snapshot of the sequencer's store.
     pub fn open(store: &Store) -> Result<Self> {
+        let writer = store.writer_mark()?;
         let mut rejected = None;
         let mut labels = store
             .read(|snapshot| binding_result(Self::load(snapshot), &mut rejected))
@@ -379,14 +387,45 @@ impl LabelStore {
             ));
         }
         labels.path = Some(store.path().to_owned());
+        labels.writer = writer;
         Ok(labels)
     }
 
-    /// Checks whether a writer dictionary still describes this snapshot.
+    /// Checks the database identity and lengths of the four label tables.
+    /// Only [`Self::current_for_event`] checks for replacements in place.
     /// A restore changes the database generation even when every table has
     /// the same length. A read-only dictionary can have provisional classes.
     pub fn current_at(&self, snapshot: &Snapshot<'_>) -> bool {
         self.path.is_some() && self.check_head(snapshot.db()).is_ok()
+    }
+
+    /// Checks the same heads for an event that holds the writer. Only the
+    /// writer can distinguish its own commit from a later external change.
+    pub fn current_for_event(&self, snapshot: &Snapshot<'_>, store: &Store) -> bool {
+        if !self.current_at(snapshot) {
+            return false;
+        }
+        let db = snapshot.db();
+        if !self
+            .writer
+            .as_ref()
+            .is_some_and(|mark| snapshot.writer_unchanged(store, mark).unwrap_or(false))
+        {
+            db.labels.take();
+            return false;
+        }
+        let mut kept = db.labels.borrow_mut();
+        if let Some(version) = db.snapshot_version()
+            && let Some((_, before)) = kept.version
+            && before != version.1
+            && kept.identity == self.identity
+            && kept.atoms.len() == self.atoms.len()
+            && kept.classes.len() == self.classes.len()
+            && kept.position == self.position
+        {
+            kept.version = Some(version);
+        }
+        true
     }
 
     /// Rebuilds a read-only label state from the same snapshot as its rows.
@@ -406,7 +445,7 @@ impl LabelStore {
 
     fn load_cached(db: &binding::ReadOnlyDb<'_>, reader: Option<&Database>) -> Result<Self> {
         let identity = db.identity()?;
-        let version = reader.and_then(Database::label_version);
+        let version = reader.and_then(Database::snapshot_version);
         let cache = reader.map(|db| &db.labels);
         // A load that fails leaves nothing behind.
         let mut kept = cache.map(|cache| cache.take()).unwrap_or_default();
@@ -433,64 +472,10 @@ impl LabelStore {
                 class: class.clone(),
             });
         }
-        let atoms = &mut kept.atoms;
-        let last = atoms.len().checked_sub(1);
-        scan_after(db, "label_atoms", "atom", last, |record| {
-            let id = check_id(record, atoms.len())?;
-            let atom = codec::decode_atom(record)?;
-            let ids = Arc::make_mut(&mut labels.atoms);
-            if ids.insert(atom.clone(), id).is_some() {
-                return Err(record.error(0, "duplicate canonical atom"));
-            }
-            atoms.push(atom);
-            Ok(())
-        })?;
-        let classes = &mut kept.classes;
-        let last = classes.len().checked_sub(1);
-        scan_after(db, "label_dict", "class", last, |record| {
-            let id = check_id(record, labels.classes.len())?;
-            let class = codec::decode_class(record, atoms, &labels.atoms)?;
-            let handle = labels
-                .dictionary
-                .intern(class.label.clone())
-                .map_err(|_| record.error(1, "kernel class interning failed"))?;
-            if (id == 0) != (handle.class_id() == labels.dictionary.public().class_id()) {
-                return Err(record.error(1, "public class must have ID zero"));
-            }
-            if labels.class_ids.contains_key(&handle.class_id()) {
-                return Err(record.error(1, "duplicate canonical class"));
-            }
-            let class = Arc::new(class);
-            classes.push(class.clone());
-            labels.add_class(id, class, handle);
-            Ok(())
-        })?;
-
-        let after = |position: u64| (position != 0).then_some(position as usize);
-        let last = after(labels.position.policy);
-        scan_after(db, "policies", "policy", last, |record| {
-            let position = check_position(record, labels.position.policy)?;
-            let (id, policy) = codec::decode_policy(record)?;
-            Arc::make_mut(&mut labels.policies).insert(id, policy);
-            labels.position.policy = position;
-            Ok(())
-        })?;
-
-        let mut grants = GrantDelta::default();
-        let start = labels.position.grants;
-        scan_after(db, "grants", "record", after(start), |record| {
-            let position = check_position(record, labels.position.grants)?;
-            let grant = codec::decode_grant(record)?;
-            grants
-                .stage(&labels.grant_state, grant, |class| {
-                    labels.class_shape(class)
-                })
-                .map_err(|failure| codec::grant_replay_error(record, failure))?;
-            labels.position.grants = position;
-            Ok(())
-        })?;
-        if start != labels.position.grants {
-            grants.apply(Arc::make_mut(&mut labels.grant_state));
+        // At the same committed read mark each table ends at its saved
+        // prefix. The dictionary above still gives this load its own handles.
+        if version.is_none() || version != kept.version {
+            labels.read_suffix(db, &mut kept.atoms, &mut kept.classes)?;
         }
         if let Some(cache) = cache {
             cache.replace(LabelCache {
@@ -506,6 +491,70 @@ impl LabelStore {
         }
         labels.dictionary.advance_positions(labels.position)?;
         Ok(labels)
+    }
+
+    fn read_suffix(
+        &mut self,
+        db: &binding::ReadOnlyDb<'_>,
+        atoms: &mut Vec<StoredAtom>,
+        classes: &mut Vec<Arc<Class>>,
+    ) -> Result<()> {
+        let last = atoms.len().checked_sub(1);
+        scan_after(db, "label_atoms", "atom", last, |record| {
+            let id = check_id(record, atoms.len())?;
+            let atom = codec::decode_atom(record)?;
+            let ids = Arc::make_mut(&mut self.atoms);
+            if ids.insert(atom.clone(), id).is_some() {
+                return Err(record.error(0, "duplicate canonical atom"));
+            }
+            atoms.push(atom);
+            Ok(())
+        })?;
+        let last = classes.len().checked_sub(1);
+        scan_after(db, "label_dict", "class", last, |record| {
+            let id = check_id(record, self.classes.len())?;
+            let class = codec::decode_class(record, atoms, &self.atoms)?;
+            let handle = self
+                .dictionary
+                .intern(class.label.clone())
+                .map_err(|_| record.error(1, "kernel class interning failed"))?;
+            if (id == 0) != (handle.class_id() == self.dictionary.public().class_id()) {
+                return Err(record.error(1, "public class must have ID zero"));
+            }
+            if self.class_ids.contains_key(&handle.class_id()) {
+                return Err(record.error(1, "duplicate canonical class"));
+            }
+            let class = Arc::new(class);
+            classes.push(class.clone());
+            self.add_class(id, class, handle);
+            Ok(())
+        })?;
+
+        let after = |position: u64| (position != 0).then_some(position as usize);
+        let last = after(self.position.policy);
+        scan_after(db, "policies", "policy", last, |record| {
+            let position = check_position(record, self.position.policy)?;
+            let (id, policy) = codec::decode_policy(record)?;
+            Arc::make_mut(&mut self.policies).insert(id, policy);
+            self.position.policy = position;
+            Ok(())
+        })?;
+
+        let mut grants = GrantDelta::default();
+        let start = self.position.grants;
+        scan_after(db, "grants", "record", after(start), |record| {
+            let position = check_position(record, self.position.grants)?;
+            let grant = codec::decode_grant(record)?;
+            grants
+                .stage(&self.grant_state, grant, |class| self.class_shape(class))
+                .map_err(|failure| codec::grant_replay_error(record, failure))?;
+            self.position.grants = position;
+            Ok(())
+        })?;
+        if start != self.position.grants {
+            grants.apply(Arc::make_mut(&mut self.grant_state));
+        }
+        Ok(())
     }
 
     /// Returns the kernel dictionary that owns the resolved IDs.
