@@ -2996,6 +2996,7 @@ impl Execution<'_> {
             principal: did(&principal),
             id: peer.map_or_else(Vec::new, |p| p.id.to_vec()),
         };
+        policy.unlent = crate::exec_core::demand::unlent(plan, &borrowed);
         // A self-contained page can be decoded and updated entirely on
         // the engine worker. Composed sources need the host's live turns.
         let direct = matches!(self.capture, Some(Capture::Window(_)))

@@ -1225,6 +1225,20 @@ pub(crate) fn include_type_targets(
     type_targets(plan, work, Some(relations)).map(|_| ())
 }
 
+/// See `BrowserPolicy::unlent`. `borrowed` has the lender of each borrowed list.
+pub(crate) fn unlent(
+    plan: &ExecutablePlan,
+    borrowed: &BTreeMap<RelationId, [u8; 32]>,
+) -> std::sync::Arc<BTreeSet<RelationId>> {
+    let mut unlent = BTreeSet::new();
+    for (&list, owner) in borrowed {
+        let mut named = [list].into();
+        include_targets(plan, &mut named);
+        unlent.extend(named.into_iter().filter(|r| borrowed.get(r) != Some(owner)));
+    }
+    unlent.into()
+}
+
 /// Whether a stored field can supply a provider handle, including a handle
 /// nested inside a compound value. Row references name separate relations.
 pub(super) fn carries_instances(plan: &ExecutablePlan, relation: &RelationDef) -> Option<bool> {

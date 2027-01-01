@@ -805,6 +805,7 @@ pub fn resolve(
     world: &mut World,
 ) -> Result<(), Refusal> {
     use crate::runtime::{Destination, WritePolicy};
+    world.unlent = policy.unlent.clone();
     install_exchange(plan, policy, labels)?;
     for (&id, def) in &plan.policies {
         // A dynamic binding supplies its own clause. Independent module

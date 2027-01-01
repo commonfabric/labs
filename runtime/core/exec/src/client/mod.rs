@@ -71,6 +71,10 @@ pub struct BrowserPolicy {
     /// Rows that optional references in the values of the page name and that
     /// this reader does not find (DATA-15), in ascending order.
     pub removed: Vec<Id>,
+    /// Lists that a row of a borrowed list can name and that its lender does not
+    /// lend. A row that is missing here can exist there, so a reference to it does
+    /// not read as absent. Always empty in a browser.
+    pub unlent: std::sync::Arc<std::collections::BTreeSet<RelationId>>,
     /// The instance owning the subscription's session rows.
     pub instance: [u8; 32],
     /// Durable event targets for independently installed children.

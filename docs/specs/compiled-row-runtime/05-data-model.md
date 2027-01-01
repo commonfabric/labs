@@ -190,6 +190,12 @@ A _reference_ is a value that names something. There are seven kinds:
   it removed. An event keeps the stored value and label of each field that it
   does not write, whether or not it could read the field.
 
+  A reference reads as absent only where the server can say that the row is
+  gone. A list that an instance borrows can name rows of a list that its
+  lender keeps to itself. The borrower cannot say whether such a row is there,
+  so the reference stays present, and what a view reads through it is
+  unavailable in that place.
+
   A browser cannot tell by itself which rows are gone. For the views that
   it evaluates, the server names the rows that optional references in the
   values of the page lead to and that this reader does not find, if the

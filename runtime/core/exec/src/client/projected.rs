@@ -458,6 +458,7 @@ impl PartialEq for Basis {
             mounts: _,
             undrawn: _,
             removed,
+            unlent,
             instance,
             targets,
             inputs,
@@ -483,6 +484,7 @@ impl PartialEq for Basis {
             && *floors == new.floors
             && *targets == new.targets
             && *removed == new.removed
+            && *unlent == new.unlent
             && *inputs == new.inputs
             && *children == new.children
             && *members == new.members
