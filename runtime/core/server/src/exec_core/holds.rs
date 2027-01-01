@@ -75,6 +75,7 @@ impl Holds {
                 // No view reads the control itself. It selects a region with
                 // a list, and only a window says that the list is there.
                 holds.clear();
+                break;
             }
         }
         Self {

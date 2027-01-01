@@ -2617,8 +2617,11 @@ impl BrowserCore {
                 Some(Unpredicted::Verb)
             } else if remote.is_some() || binding.prediction == Prediction::ConfirmedOnly {
                 Some(Unpredicted::Server)
+            } else if capture_declared {
+                Some(Unpredicted::Rows)
             } else {
-                capture_declared.then_some(Unpredicted::Rows)
+                // The handler can take another branch at the server's time.
+                (observed.time && edits.is_empty()).then_some(Unpredicted::Server)
             };
         }
         let independent_of;

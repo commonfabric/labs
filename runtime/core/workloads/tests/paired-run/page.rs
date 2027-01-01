@@ -78,10 +78,12 @@ struct Renderer(Child);
 
 impl Renderer {
     fn new() -> Result<Self> {
-        let server = concat!(env!("CARGO_MANIFEST_DIR"), "/../server");
+        let renderer = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../server/tests/support/renderer.ts"
+        );
         Command::new("deno")
-            .current_dir(server)
-            .args(["run", "--frozen", "tests/support/renderer.ts"])
+            .args(["run", "--frozen", renderer])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

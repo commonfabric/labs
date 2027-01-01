@@ -3,7 +3,7 @@
 
 use super::*;
 use commonfabric_core_abi::space::{CreateResult, Genesis};
-use commonfabric_core_exec::Reference;
+use commonfabric_core_exec::{Reference, instances::rename_references};
 use commonfabric_core_identity::{SigningKey, derive_child_seed};
 use commonfabric_core_ir::identity::{Id, SiteId};
 use commonfabric_core_server::directory::{CreationPolicy, Directory, sharded_path};
@@ -213,18 +213,14 @@ impl<'a> Fixture<'a> {
 
 /// Puts the server's identifiers in the place of those that steps created here.
 fn rename(value: &mut Datum, created: &Map<Id, Id>) {
-    match std::rc::Rc::make_mut(&mut value.value) {
-        Value::Reference(Reference::Handle(id)) => {
-            *id = *created.get(id).unwrap_or(id);
-        }
-        Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
-            row.id = *created.get(&row.id).unwrap_or(&row.id);
-        }
-        Value::Record(fields) => fields.values_mut().for_each(|value| rename(value, created)),
-        Value::Array(items) => items.iter_mut().for_each(|value| rename(value, created)),
-        Value::Some(value) | Value::Union { payload: value, .. } => rename(value, created),
-        _ => {}
-    }
+    rename_references(value, &|reference| {
+        let id = match reference {
+            Reference::Handle(id) => id,
+            Reference::Row(row) | Reference::Field { row, .. } => &mut row.id,
+            _ => return,
+        };
+        *id = *created.get(id).unwrap_or(id);
+    });
 }
 
 fn add_names(value: &Datum, names: &mut BTreeSet<[u8; 32]>) {
