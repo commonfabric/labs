@@ -57,7 +57,7 @@ use commonfabric_core_store::{
     members::Members,
     schema::RelationKey,
     sequencer::{
-        BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer,
+        BatchLimits, BatchOptions, BatchReport, CallCommit, EventOverlay, QueuedEvent, Sequencer,
         SequencerState,
     },
     signers::SignedBy,
@@ -1109,7 +1109,7 @@ impl Live {
             let ended = ReasonClass::ENDED;
             return Ok((self, Some(rejected(ended)), None));
         }
-        if branch.is_none() && self.await_call(peer, message)? {
+        if branch.is_none() && self.await_call(peer, message, opened)? {
             return Ok((self, None, None));
         }
         if branch.is_some() {
@@ -1339,6 +1339,8 @@ impl Live {
         let mut others = Vec::new();
         let previous_members = self.core.membership_position();
         let mut journal_guard = None;
+        let mut waiting = false;
+        let mut removed = Default::default();
         let mut outcome = match decision {
             Admission::Redelivery { outcome, .. } => {
                 let EventOutcome::Invocation { receipt, .. } = EventOutcome::decode(&outcome)?
@@ -1509,9 +1511,21 @@ impl Live {
                     execution.run(input, &installed, instance, handler, &queued, registry)
                 };
                 let prepared = prepared.and_then(|writes| {
-                    crate::exec_core::columns::fits(&peer.columns, [&writes.2.session_columns])
-                        .then_some(writes)
-                        .ok_or(ReasonClass::Budget)
+                    if !writes.2.session_columns.is_empty() {
+                        let directory = self
+                            .application
+                            .directory
+                            .upgrade()
+                            .ok_or(ReasonClass::Unavailable)?;
+                        if !directory.columns.fits(
+                            &peer.columns,
+                            [&writes.2.session_columns],
+                            !writes.2.calls.is_empty(),
+                        ) {
+                            return Err(ReasonClass::Budget);
+                        }
+                    }
+                    Ok(writes)
                 });
                 let over_day = execution.over_day.get();
                 // A busy source or conflicting source cuts require a fresh
@@ -1585,36 +1599,23 @@ impl Live {
                         return Ok((self, Some(outcome), None));
                     }
                 }
-                if let Ok((overlay, _, effects)) = &mut prepared
-                    && let Some(call) = effects.call.take()
-                {
-                    release(&mut self.application)?;
-                    let review = overlay
-                        .plane_records
-                        .iter()
-                        .find_map(|record| match record {
-                            PlaneRecord::ConsumedClaim { claim } => Some(*claim),
-                            _ => None,
-                        });
-                    let made = (overlay.commit_decision.clone(), std::mem::take(effects));
-                    let admitted = (queued, admitted_at_ms);
-                    let edits = ui.map(|ui| {
-                        calls::Edits::new(ui, controls, instance, installed.hash, message)
-                    });
-                    let (live, outcome) = self.make_call(
+                if let Ok(prepared) = &mut prepared {
+                    self.dispatch(
                         peer,
-                        message,
-                        admitted,
-                        signed,
-                        (call, review),
-                        made,
-                        edits,
+                        target,
+                        &queued,
+                        (message.created_at_ms as i64, admitted_at_ms),
+                        signed.as_ref(),
+                        None,
+                        prepared,
                     )?;
-                    return Ok((live, outcome, None));
                 }
+                let sends = prepared
+                    .as_ref()
+                    .is_ok_and(|(_, _, effects)| effects.dispatch.is_some());
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
-                let session_columns = prepared
+                let mut session_columns = prepared
                     .as_mut()
                     .ok()
                     .map(|(_, _, effects)| std::mem::take(&mut effects.session_columns));
@@ -1834,6 +1835,10 @@ impl Live {
                             let press = press_id(self.application.space_id, ingress);
                             self.application.pressed(&report.durable, &[press]);
                         }
+                        waiting = sends && report.outcomes.last().is_some_and(|(_, o)| o.applied());
+                        if waiting {
+                            removed = report.removed.clone();
+                        }
                         let mut outcomes = std::mem::take(&mut report.outcomes);
                         let Some((_, EventOutcome::Invocation { mut receipt, .. })) =
                             outcomes.pop()
@@ -1849,7 +1854,7 @@ impl Live {
                             && others.iter().all(|&id| id == instance)
                             && !consumes_claim
                             && changes_one_person(&report, &installed.plan);
-                        if applied {
+                        if applied && !waiting {
                             // The answer to a paired edit is read from the log,
                             // which does not keep this notice (CALL-31).
                             for (_, outcome) in &outcomes {
@@ -1857,7 +1862,7 @@ impl Live {
                                     receipt.not_kept.extend_from_slice(&edit.not_kept);
                                 }
                             }
-                            if let Some(flags) = session_columns
+                            if let Some(flags) = session_columns.take()
                                 && !flags.is_empty()
                             {
                                 self.application
@@ -1935,7 +1940,19 @@ impl Live {
                     self.core = SpaceInstance::open(store, settings.sender_role)?;
                     settings.configure(&mut self.core);
                 }
-                if applied && let (Some(ui), Some(controls)) = (ui, controls) {
+                if waiting {
+                    let sequence = self.sent(actor, target, &message.client_event_id)?;
+                    let mut columns = session_columns.unwrap_or_default();
+                    columns.retain(|key, _| !removed.contains(&key.3));
+                    let edits = (ui.is_some() || !columns.is_empty()).then(|| {
+                        calls::Edits::new(ui, controls, instance, installed.hash, message, columns)
+                    });
+                    let notices = match &outcome {
+                        Outcome::Receipt(receipt) => receipt.not_kept.clone(),
+                        _ => vec![],
+                    };
+                    self.wait_for_answers(peer, message, sequence, edits, opened, notices)?;
+                } else if applied && let (Some(ui), Some(controls)) = (ui, controls) {
                     let edits = ui.edits.take();
                     session_changed |= !edits.is_empty() || returned.is_some();
                     let mut mount = controls.lock().expect("live controls");
@@ -1973,11 +1990,13 @@ impl Live {
         if let Some((controls, kept)) = left {
             self.give_back(peer, &kept, Some(&controls));
         }
-        self.application
-            .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
-        self.name_lost_fields(peer, &mut outcome)?;
-        if opened {
-            self.open_reply(peer, &mut outcome);
+        if !waiting {
+            self.application
+                .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
+            self.name_lost_fields(peer, &mut outcome)?;
+            if opened {
+                self.open_reply(peer, &mut outcome);
+            }
         }
         let publication = if !ended.is_empty() {
             Some(Publication::DepartedWithWrites(peer.id, ended))
@@ -1997,7 +2016,7 @@ impl Live {
         // CLIENT-16 keeps the author's reply with this batch even when
         // follow-up issues advance the same Engine subscription again.
         if frames.is_empty() {
-            return Ok((self, Some(outcome), publication));
+            return Ok((self, (!waiting).then_some(outcome), publication));
         }
         let event = crate::protocol::EventOutcome {
             client_event_id: message.client_event_id.clone(),
@@ -2006,7 +2025,7 @@ impl Live {
         let replies = self
             .paired_reply(peer, message)?
             .into_iter()
-            .chain([event])
+            .chain((!waiting).then_some(event))
             .map(|outcome| (peer, outcome));
         self.release_frames(
             replies,
@@ -2765,7 +2784,7 @@ impl Live {
         mut outcome: Outcome,
     ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
         // One whose call still waits for another space gets that outcome.
-        if self.await_call(peer, message)? {
+        if self.await_call(peer, message, false)? {
             return Ok((self, None, None));
         }
         let key = Retry::from_message(peer.session.principal, message);
@@ -2798,7 +2817,6 @@ fn causes_rules(overlay: &EventOverlay, requests: &[OutboxRequest], effects: &Ef
         || !overlay.parts.is_empty()
         || !requests.is_empty()
         || effects.editor.is_some()
-        || effects.call.is_some()
         || !effects.children.is_empty()
 }
 
@@ -4575,22 +4593,6 @@ impl Execution<'_> {
         }
 
         effects.external = external;
-        effects.call = self.outgoing(
-            input,
-            installed,
-            (instance, handler),
-            &run,
-            &given,
-            &world,
-            &home_inputs,
-            &effects.external,
-            prefix.is_some(),
-            &mut labels,
-        )?;
-        // The other space receives the call after this event is durable.
-        if effects.call.is_some() {
-            run.changes.clear();
-        }
         let access = match self.core {
             Some(core) => core.role(actor),
             None => commonfabric_core_exec::space_instance::role(self.store.members(), actor),
@@ -4716,6 +4718,7 @@ impl Execution<'_> {
                 policy,
                 caller,
                 world,
+                home_inputs,
                 origins,
                 state,
                 changes,
@@ -4760,6 +4763,7 @@ impl Execution<'_> {
             // What each request discloses, with its nested values and what decided that
             // it is made.
             let mut disclosed = BTreeMap::new();
+            let mut call_page = None;
             for (index, entry) in run.changes.iter().enumerate() {
                 if let Change::Enqueue(_, payload) = &entry.change {
                     let label =
@@ -5053,7 +5057,33 @@ impl Execution<'_> {
                     Change::Collection(_) => {
                         return Err(ReasonClass::Unsupported(Unsupported::Linked));
                     }
-                    Change::SendMember(..) => pending.push_back((at, entry.clone())),
+                    Change::SendMember(..) => {
+                        if direct && matches!(input, Input::Verb(..)) && call_page.is_none() {
+                            call_page = Some(self.call_page(
+                                installed,
+                                (instance, handler),
+                                world,
+                                home_inputs,
+                            )?);
+                        }
+                        let (outgoing, stored) = self.outgoing(
+                            input,
+                            installed,
+                            call_page.as_ref(),
+                            &run,
+                            entry,
+                            &given,
+                            world,
+                            &effects.external,
+                            prefix.is_some(),
+                            &mut labels,
+                        )?;
+                        if let Some(call) = outgoing {
+                            effects.calls.push(call);
+                        } else {
+                            pending.push_back((at, entry.clone(), stored));
+                        }
+                    }
                     Change::Send(..) | Change::SendVerb(..) => {
                         return Err(ReasonClass::Unsupported(Unsupported::Call));
                     }
@@ -5192,7 +5222,7 @@ impl Execution<'_> {
                 made.extend(ran);
             }
 
-            let Some((from, entry)) = pending.pop_front() else {
+            let Some((from, entry, stored)) = pending.pop_front() else {
                 break;
             };
             let sent = deliver::Sent {
@@ -5226,6 +5256,8 @@ impl Execution<'_> {
             seen.replace(Some(observation.clone()));
             fuel = fuel.saturating_sub(called.run.fuel_used.max(1));
             required = required.max(called.role);
+            given = called.given;
+            given.stored |= stored;
             run = called.run;
             (at, handler, direct) = (called.at, called.handler, false);
         }
@@ -7624,6 +7656,19 @@ fn commit_batch(
         BatchOptions {
             signatures,
             signer_keys,
+            call: if effects.received {
+                Some(CallCommit::Receiving {
+                    through_ms: time
+                        .saturating_add_unsigned(commonfabric_core_store::calls::RECEIPT_MS),
+                })
+            } else if effects.settles.is_some() {
+                Some(CallCommit::Settling)
+            } else {
+                effects
+                    .dispatch
+                    .is_some()
+                    .then_some(CallCommit::Sending { ingress })
+            },
             remote_basis: effects.basis.clone(),
             derive: Some(&mut prepare),
             write_plane: Some(Box::new(|writer, records| {
@@ -7657,6 +7702,13 @@ fn commit_batch(
                 }
                 effects.commit(writer, ingress, actor, creator_delegate)?;
                 if let Some(settled) = &effects.settles {
+                    commonfabric_core_store::calls::answer(
+                        writer,
+                        settled.first,
+                        settled.sequence,
+                        &settled.answer,
+                        time,
+                    )?;
                     commonfabric_core_store::calls::remove(
                         writer,
                         settled.sequence,
