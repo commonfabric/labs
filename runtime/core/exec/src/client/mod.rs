@@ -461,8 +461,11 @@ struct Snapshot {
     awaiting_resume: bool,
     // A replacement keeps the previous mounts until publication succeeds.
     needs_paint: bool,
-    // A new clearance can withdraw data from every earlier paint.
+    // A new clearance can withdraw data from every earlier paint. It often
+    // withdraws nothing: an event of anybody can advance the grant position.
     clearance_changed: bool,
+    // What the person could read at the last paint.
+    rights: Option<Rights>,
     // A refused window consumes its ID but leaves the confirmed window in place.
     confirmed_request_id: u32,
     latest_request_id: u32,
@@ -600,6 +603,43 @@ struct Earlier {
     shown: std::ops::Range<u32>,
     mounts: BrowserMounts,
     trees: slots::Trees,
+}
+
+impl Earlier {
+    /// Forgets what the page showed. A gesture that was made on it finds no element.
+    fn forget(&mut self) {
+        self.mounts = Default::default();
+        self.trees = Default::default();
+    }
+}
+
+/// What decides which values the person may read in a view.
+struct Rights {
+    access: crate::cfc::Access,
+    role: Option<commonfabric_core_store::schema::Role>,
+    floors: PlanTable<PolicyId, Vec<commonfabric_core_kernel::IntegrityPattern>>,
+    /// The label of each audience, or nothing if the server did not send it.
+    audiences: PlanTable<PolicyId, Option<TimedLabel>>,
+    /// The policies whose audience has the person.
+    readable: Vec<PolicyId>,
+}
+
+impl Rights {
+    /// Whether the person can still read all that they could read with `old`. The
+    /// labels of a page do not say so: a new audience is a new label.
+    fn cover(&self, old: &Self) -> bool {
+        fn all<T: PartialEq>(old: &[T], new: &[T]) -> bool {
+            old.iter().all(|it| new.contains(it))
+        }
+        all(&old.access.facts, &self.access.facts)
+            && all(&old.access.display, &self.access.display)
+            && old.access.required == self.access.required
+            && (self.access.limit.is_none() || old.access.limit == self.access.limit)
+            && old.access.granted == self.access.granted
+            && old.role <= self.role
+            && old.floors == self.floors
+            && all(&old.readable, &self.readable)
+    }
 }
 
 fn same_row(a: &Option<OutputRow>, b: &Option<OutputRow>) -> bool {
@@ -1186,13 +1226,9 @@ impl BrowserCore {
         let (deadlines, classes) =
             self.snapshot_labels(&decoded.index, &first.policy, &views, None, &plans)?;
         let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
-        let clearance_changed = old.is_some_and(|old| {
-            old.clearance_changed
-                || old.policy.position != first.policy.position
-                || old.policy.access != first.policy.access
-        });
         let snapshot = Snapshot {
-            clearance_changed,
+            // The numbers of the audiences can belong to another session.
+            clearance_changed: old.is_some(),
             held_lists: views::held_lists(plan.executable(), &first.policy, request.view, &views),
             views,
             delivered,
@@ -1200,6 +1236,7 @@ impl BrowserCore {
             classes,
             awaiting_resume: false,
             needs_paint: old.is_some(),
+            rights: None,
             confirmed_request_id: first.request_id,
             latest_request_id,
             request,
@@ -1222,7 +1259,9 @@ impl BrowserCore {
             self.reconnect();
         }
         self.presence.retain(|(sub, _), _| *sub != id);
-        let replaced = self.snapshots.insert(id, snapshot);
+        let mut replaced = self.snapshots.insert(id, snapshot);
+        let rights = replaced.as_mut().and_then(|old| old.rights.take());
+        self.snapshots.get_mut(&id).expect("replacement").rights = rights;
         if replaced.as_ref().is_some_and(|old| {
             let next = &self.snapshots[&id];
             old.request.space != next.request.space
@@ -1230,10 +1269,8 @@ impl BrowserCore {
                 || old.request.plan != next.request.plan
                 || old.request.view != next.request.view
         }) {
-            self.snapshots
-                .get_mut(&id)
-                .expect("replacement")
-                .clearance_changed = true;
+            // The next paint keeps the emptied page. No gesture from an earlier
+            // page gets past it to the new view.
             self.trees.remove(id);
             self.subscriptions.unsubscribe(id, &mut self.staged);
             self.drop_misfits(id, &plans[&self.snapshots[&id].request.plan].verified());
@@ -1822,7 +1859,10 @@ impl BrowserCore {
                     policy.targets = std::mem::take(&mut snapshot.policy.targets);
                 }
                 snapshot.clearance_changed |= snapshot.policy.position != policy.position
-                    || snapshot.policy.access != policy.access;
+                    || snapshot.policy.access != policy.access
+                    || snapshot.policy.bindings != policy.bindings
+                    || snapshot.policy.viewer_role != policy.viewer_role
+                    || snapshot.policy.floors != policy.floors;
                 let changes = std::mem::take(&mut policy.links);
                 policy.links = std::mem::take(&mut snapshot.policy.links);
                 views::change_links(&mut policy.links, changes);
@@ -2120,13 +2160,16 @@ impl BrowserCore {
                 key.id = self.confirmed_id(key.id);
             }
         }
-        let Some(place) = self.occurrence(&gesture.instance, made) else {
-            return publish(outdated());
+        let withdrawn = match self.occurrence(&gesture.instance, made) {
+            Some(place) => self.withdrawn(place.subscription, time),
+            None => true,
         };
-        let (id, plan) = (place.subscription, place.plan);
-        if self.snapshots[&id].clearance_changed {
+        if withdrawn {
             return publish(outdated());
         }
+        let place = self.occurrence(&gesture.instance, made);
+        let place = place.ok_or(Refusal::Missing)?;
+        let (id, plan) = (place.subscription, place.plan);
         let source_template = place.template;
         let (receiver, path) = self.receiver(&place);
         let receiver = receiver.to_vec();
@@ -3531,33 +3574,39 @@ impl BrowserCore {
             snapshot.deadlines.painted_at = Some(time);
             snapshot.needs_paint = false;
         }
-        for &id in replaced {
-            let history = self.earlier.entry(id).or_default();
-            let snapshot = self.snapshots.get_mut(&id).expect("painted subscription");
+        let ids: Vec<_> = self.snapshots.keys().copied().collect();
+        let mut withdrawn = Vec::new();
+        for id in ids {
+            let snapshot = &self.snapshots[&id];
             let high = self.watermarks[&snapshot.request.space];
             let position = snapshot.policy.position;
-            if std::mem::take(&mut snapshot.clearance_changed)
-                || high.policy > position.policy
-                || high.grants > position.grants
-            {
-                // Preserve only the boundary. A queued gesture cannot fall
-                // through to a control with the same address on the new page.
-                history.clear();
-                history.push(Earlier {
-                    shown: next..next,
-                    mounts: BrowserMounts::default(),
-                    trees: slots::Trees::default(),
-                });
-                self.baselines = next;
+            let stale = high.policy > position.policy || high.grants > position.grants;
+            if snapshot.rights.is_some() && !snapshot.clearance_changed && !stale {
                 continue;
             }
+            if self.withdrawn(id, time) || stale {
+                withdrawn.push(id);
+            }
+            let rights = self.rights(id, time);
+            let snapshot = self.snapshots.get_mut(&id).expect("painted subscription");
+            snapshot.rights = rights;
+            snapshot.clearance_changed = false;
+        }
+        for &id in replaced {
+            let mut history = self.earlier.remove(&id).unwrap_or_default();
             let start = history.last().map_or(0, |e| e.shown.end);
             history.retain(|e| e.shown.end > oldest);
             history.push(Earlier {
                 shown: start..next,
                 mounts: mounts.take(id),
-                trees: children.take(id),
+                trees: children.take(id).painted(),
             });
+            if withdrawn.contains(&id) {
+                // Keep only the boundaries. A queued gesture cannot fall through
+                // to a control with the same address on the new page.
+                history.iter_mut().for_each(Earlier::forget);
+            }
+            self.earlier.insert(id, history);
             self.baselines = next;
         }
         self.painted = Some((self.last_sequence, time));
@@ -3713,6 +3762,54 @@ impl BrowserCore {
             .advance_positions(policy.position)
             .map_err(|_| Refusal::Refused)?;
         Ok(policy)
+    }
+
+    /// The rights of the person in a view now, or nothing if the newest policy of
+    /// the space has not arrived.
+    fn rights(&mut self, id: u32, time: i64) -> Option<Rights> {
+        let policy = self.delivery_policy(id).ok()?;
+        let snapshot = &self.snapshots[&id];
+        // Another session can give the same number to another audience.
+        let audiences = policy.bindings.iter().map(|(&policy, class)| {
+            let public = (*class == 0).then(|| self.labels.public());
+            let label = public.or_else(|| snapshot.classes.get(class).cloned());
+            (policy, label)
+        });
+        let mut rights = Rights {
+            access: policy.access.clone(),
+            role: policy.viewer_role,
+            floors: policy.floors.clone(),
+            audiences: audiences.collect(),
+            readable: Vec::new(),
+        };
+        if let Some(old) = &snapshot.rights
+            && old.access == rights.access
+            && old.audiences == rights.audiences
+        {
+            rights.readable.clone_from(&old.readable);
+            return Some(rights);
+        }
+        let browser = self.session.as_ref()?;
+        let (_, display) = policy.session(browser, time, &self.labels).ok()?;
+        // A nested pattern or another view can have replaced the records.
+        let plan = self.plans[&snapshot.request.plan].verified();
+        crate::cfc::install_exchange(plan.executable(), &policy, &mut self.labels).ok()?;
+        for (&policy, label) in &rights.audiences {
+            let label = label.as_ref();
+            if label.is_some_and(|it| self.labels.can_access_id(&display, it) == Ok(true)) {
+                rights.readable.push(policy);
+            }
+        }
+        Some(rights)
+    }
+
+    /// Whether a policy that is not painted yet took a right from the person.
+    fn withdrawn(&mut self, id: u32, time: i64) -> bool {
+        self.snapshots[&id].clearance_changed && {
+            let rights = self.rights(id, time);
+            let old = self.snapshots[&id].rights.as_ref();
+            !rights.zip(old).is_some_and(|(new, old)| new.cover(old))
+        }
     }
 
     /// The world of the page that a subscription shows.
