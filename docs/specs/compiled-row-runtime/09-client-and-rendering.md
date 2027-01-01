@@ -890,9 +890,12 @@ the only source of confirmed state.
     ([REPLICA-10](30-client-replica.md#holds)). The server decides this for
     each view. A view with a value that only the server checks, such as the
     address of a link, or with a reviewed control comes finished, and the
-    views beside it do not. If one row or field becomes unreadable, that same
-    frame removes the rows and supplies the finished windows of the views that
-    read them. The page keeps using these windows for the rest of the
+    views beside it do not. A value that an input was given goes with the
+    row of the instance, under its own label. The row stays on the server if
+    an input in it is a link or a reference, because the server checks those
+    again at each read. If one row or field becomes unreadable, that same
+    frame removes the rows and supplies the finished windows of the views
+    that read them. The page keeps using these windows for the rest of the
     subscription.
   - A view stage whose inputs the client holds is computed again by the
     recomputing evaluator.

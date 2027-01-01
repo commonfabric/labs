@@ -2611,11 +2611,13 @@ impl BrowserCore {
             });
             self.unpredicted = if projected {
                 Some(Unpredicted::Part)
-            } else if handler.as_ref().is_some_and(lacks_input) {
-                Some(Unpredicted::Inputs)
             } else if let Target::Verb(_) = target {
                 Some(Unpredicted::Verb)
-            } else if remote.is_some() || binding.prediction == Prediction::ConfirmedOnly {
+            } else if binding.prediction == Prediction::ConfirmedOnly {
+                Some(Unpredicted::Server)
+            } else if handler.as_ref().is_some_and(lacks_input) {
+                Some(Unpredicted::Inputs)
+            } else if remote.is_some() {
                 Some(Unpredicted::Server)
             } else if capture_declared {
                 Some(Unpredicted::Rows)

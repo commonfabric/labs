@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
 
-const SPACE: u8 = 7;
+pub(super) const SPACE: u8 = 7;
 
 /// The inputs of a compiled pattern that a fixture binds to stored fields.
 pub fn stored_inputs(compiled: &CompiledPlan, plan: &ExecutablePlan) -> Vec<[u32; 3]> {
@@ -459,7 +459,7 @@ pub struct Harness {
     hash: PlanHash,
     root: u32,
     viewers: Vec<Viewer>,
-    providers: BTreeMap<String, ([u8; 32], u32)>,
+    pub(super) providers: BTreeMap<String, ([u8; 32], u32)>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<HostResult<()>>,
     _dir: tempfile::TempDir,

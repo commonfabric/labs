@@ -55,22 +55,29 @@ pages on a server. It reaches 907 presses:
 
 | What the page shows before the answer | Presses |
 | --- | ---: |
-| Everything that the answer changes | 303 |
-| A part of it | 58 |
-| Nothing | 480 |
-| The answer changes nothing on the page either | 66 |
+| Everything that the answer changes | 343 |
+| A part of it | 56 |
+| Nothing | 441 |
+| The answer changes nothing on the page either | 67 |
 | Something that the answer then changes | 0 |
 
-For the 538 presses with a missing part it names what the browser lacked:
+For the 497 presses with a missing part it names what the browser lacked:
 
 | Missing | Presses |
 | --- | ---: |
-| Inputs of the handler | 359 |
-| A view that comes finished | 109 |
-| Rows or labels | 45 |
-| Work that only the server does | 25 |
+| Work that only the server does | 208 |
+| Inputs of the handler | 144 |
+| A view that comes finished | 108 |
+| Rows or labels | 37 |
 
-Most of the first line has one cause, which R2.6 removes.
+The inputs of a handler are missing for three reasons. The numbers also count the
+presses whose answer changes nothing:
+
+| Why the page did not get the inputs | Presses | Change |
+| --- | ---: | --- |
+| The directory evaluates the page, and it sends no rows for views | 94 | R2.8 |
+| No view that the browser computes reads them | 58 | R2.7 |
+| The view that reads them has a link or another checked value | 49 | R2.2 |
 
 What exists and what this plan replaces:
 
@@ -343,7 +350,9 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.3 | Looked-up values as inputs | `holds.rs` (`inputs`), `demand.rs`, `exec/src/client/views.rs`, `abi/src/browser/` | A list that mixes own rows with names from Home shows a press at once |
 | R2.4 | Relative places, then longer lists | `holds.rs`, `exec_core.rs`, `abi/src/browser/`, `exec/src/client/` | Removing one row sends one row. 1,000 rows and 512 KiB for a page. The first message stays below that of the finished page, or the list is not held |
 | R2.5 | Keep the last pages open | `shell/src/row/{navigation,pattern-history,entry}.ts`, `client/src/host/row-client-host.ts` | Going back shows the page within one frame of the screen, with its scroll position |
-| R2.6 | Presses of an instance that got its inputs when it was made | `server/src/exec_core/install.rs`, `exec_core.rs`, `holds.rs` | A counter that was made with a value shows a press at once |
+| R2.6 | Presses of an instance that got its inputs when it was made. Built | `server/src/exec_core/{install,holds}.rs` | A counter that was made with a value shows a press at once |
+| R2.7 | Send the inputs of a handler that no view needs | `server/src/exec_core/holds.rs`, `exec/src/client/{views,mod}.rs` | A button that saves a draft shows the result at once, also if no view reads the saved row |
+| R2.8 | Rows for pages that the directory evaluates | `server/src/directory/application/`, `server/src/exec_core/holds.rs` | A list on a page with embedded instances changes before the answer |
 
 **R2.1.** A page starts from finished views if `finished` in `demand.rs` finds a
 reason for it. `Holds::new` then decides for each view whether its rows go
@@ -428,12 +437,28 @@ streams and provisional output to it. A session can have 256 subscriptions. When
 new page needs more, or the server is short of memory, the subscriptions of hidden
 pages end first, and such a page then opens as today.
 
-**R2.6.** `DirectoryInputs::unbound_fields` lets the server send the own fields of
-an instance only if nobody gave the instance an input, because a link to another
-instance needs the server. An input that was given as a plain value when the
-instance was made is stored with the instance. The server can send it with its label, as it
-sends the other fields. Every pattern that another one makes with a starting value
-has this form, such as `Counter({ value: 2 })`.
+**R2.6.** An instance can get its inputs from the pattern that makes it, as in
+`Counter({ value: 2 })`. The store has such a value with its label. The server
+fills it into the row of the instance, checks the row for the person and the
+display as it checks every other, and sends it. The row stays on the server if an
+input in it is a link to another instance or a reference, because the server
+checks those again at each read. This is decided for each row, so a link in the
+row that a space shares does not keep the person's own row on the server.
+
+**R2.7.** The rows for a press reach the page only with a view. If no view reads
+an input of the handler, or only a view that comes finished, the press waits. All
+views also keep their windows if the browser cannot say which choices of the tab
+the server needs for them (`Holds::new`). After the change the server sends the
+inputs of the handlers on the page with the same checks as for a view, and the
+browser states its choices also for a view that it computes itself.
+
+**R2.8.** `DeliveryKind::select` in `server/src/exec_core/window.rs` chooses who
+evaluates a page: the engine of the space, or the directory if the page mounts or
+reads other instances or shows the responses of rules. More than half of the presses
+of the paired run are on pages of the directory. It sends finished views, and a
+row for a press only if a view shows every field of the row (`project` in
+`application/bindings.rs`). After the change it decides with `Holds` as the engine
+does, for the views that read nothing but rows of the instance.
 
 ### R3. One store in memory
 
@@ -754,11 +779,11 @@ not keep a space awake (REPLICA-28).
 ## Order
 
 ```text
-R1.4 ─ R2.1 ─ R2.6 ─ R2.2 ─ R2.3 ─ R2.4 ─┐
-R1.3 ─ R3.1 ─────────────────────────────┴─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─┬─ R4 ─ R9
-R1.1, R1.2 ─ before R4                                                 ├─ R6 (after R6.0)
-R2.5 ─ at any time                                                     ├─ R7
-12.5, 9.2 ─ before R5                                                  └─ R5 ─ R8
+R1.4 ─ R2.1 ─ R2.6 ─ R2.7 ─ R2.8 ─ R2.2 ─ R2.3 ─ R2.4 ─┐
+R1.3 ─ R3.1 ───────────────────────────────────────────┴─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─┬─ R4 ─ R9
+R1.1, R1.2 ─ before R4                                                               ├─ R6 (after R6.0)
+R2.5 ─ at any time                                                                   ├─ R7
+12.5, 9.2 ─ before R5                                                                └─ R5 ─ R8
 ```
 
 R1 to R4 come first and in this order. R2 and R3.1 can run at the same time. R3.2

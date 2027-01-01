@@ -140,7 +140,8 @@ impl Holds {
         for relation in requested {
             let singleton = policy.inputs.values().any(|f| f.relation == relation);
             if directory.is_some_and(|d| {
-                d.borrowed.contains_key(&relation) || singleton && !d.unbound_fields()
+                d.borrowed.contains_key(&relation)
+                    || singleton && !d.gives_values(relation, &policy.inputs)
             }) {
                 continue;
             }
