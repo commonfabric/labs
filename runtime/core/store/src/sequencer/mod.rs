@@ -336,6 +336,8 @@ pub struct BatchOptions<'a> {
     pub signatures: BTreeMap<u64, crate::log::LoggedSignature>,
     /// Verified invocation keys indexed by this submission's ingress IDs.
     pub signer_keys: BTreeMap<u64, Box<commonfabric_core_identity::PublicKey>>,
+    /// IDENT-16 applies to a refusal as well, including a retry at the page limit.
+    pub delegates: BTreeMap<u64, crate::space::Provenance>,
     pub coarse_time_ms: i64,
     pub remote_basis: Vec<RemoteBasisEntry>,
     /// Owners of new user partitions when the acting principal is different.
@@ -865,6 +867,13 @@ impl<'a> Sequencer<'a> {
         {
             return Err(Error::Format("Signer has no event in this batch"));
         }
+        if options
+            .delegates
+            .keys()
+            .any(|id| events.binary_search_by_key(id, |e| e.ingress).is_err())
+        {
+            return Err(Error::Format("Delegate has no event in this batch"));
+        }
         if events.is_empty() {
             return Ok(BatchReport {
                 durable: self.state.durable.clone(),
@@ -1051,7 +1060,13 @@ impl<'a> Sequencer<'a> {
                         });
                     }
                 }
-                prepared.commit(writer, self.state.epoch, plane, &mut options.derive)
+                prepared.commit(
+                    writer,
+                    self.state.epoch,
+                    plane,
+                    &mut options.derive,
+                    &options.delegates,
+                )
             });
             match outcome {
                 Ok(mut report) => {

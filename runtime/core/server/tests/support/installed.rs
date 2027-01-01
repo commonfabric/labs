@@ -24,15 +24,29 @@ pub fn prefix(n: u8) -> String {
     format!("/spaces/{}", hex(&id(n)))
 }
 pub fn create(dir: &Path, n: u8, owner: &SigningKey, p: &ExecutablePlan) {
+    create_with_root(dir, n, owner, Some(p.header.lineage));
+}
+
+/// The local directory checks a delegation against its issuer's Home.
+#[allow(dead_code)]
+pub fn home(dir: &Path, person: u8) {
+    create_with_root(dir, person, &SigningKey::from_seed(&[person; 32]), None);
+}
+
+fn create_with_root(
+    dir: &Path,
+    n: u8,
+    owner: &SigningKey,
+    root: Option<commonfabric_core_ir::plan::LineageId>,
+) {
     let file = path(dir, n);
     let principal = PrincipalId(owner.did().digest());
-    let lineage = p.header.lineage;
     if !file.exists() {
         let signing = SigningKey::from_seed(&[n; 32]);
         let mut genesis = Genesis {
             space_id: id(n),
             first_owner: principal.0,
-            root: Some(lineage),
+            root,
             created_at_ms: 7,
             space_key: vec![],
             signature: vec![],

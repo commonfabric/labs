@@ -685,7 +685,11 @@ impl Execution<'_> {
                 &installed,
                 labels,
                 &Trail::new(id),
-                ProjectionFor::Handler(PrincipalId(calls.event.principal), calls.written),
+                ProjectionFor::Handler(
+                    PrincipalId(calls.event.principal),
+                    calls.written,
+                    calls.limit.as_ref(),
+                ),
             )
             .ok_or(ReasonClass::Policy)?;
         *labels = std::mem::take(&mut projection.labels);

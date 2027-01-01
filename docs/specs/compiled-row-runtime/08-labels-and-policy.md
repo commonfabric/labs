@@ -624,15 +624,14 @@ timing the engine reports, and an audit record.
   Any other caller receives the uniform refusal of LABEL-33, with no site.
   The record holds positions in the plan and label identifiers, and never a
   value of a row.
-- **LABEL-96.** A reader or writer in their own unrestricted session may
-  read the source of a version that runs on an instance they can see in
-  the space (LIFE-15). An owner may also read an unused pattern (LIFE-72).
+- **LABEL-96.** A session that can read the space may read the source of
+  a version that runs on an instance it can see (LIFE-15). A session with
+  the owner role may also read an unused pattern (LIFE-72).
   The server checks at each request, independently of subscriptions and of
   the plans the client holds. The rule covers the bundle, lock, guest files,
   source record and debug section, including linked declarations in the
-  bundle. An agent acting for a member, including an owner, cannot read
-  source. A revision has no recorded label, so a session with a read bound
-  cannot read it. A request outside this rule gets the uniform refusal of
+  bundle. The same checks apply to an agent within its delegated role,
+  spaces and read limit. A request outside this rule gets the refusal of
   LABEL-33, whether or not the space holds the plan. A bundle gives its plan
   no integrity. A gesture on the template names the plan by hash (CLIENT-70).
 - **LABEL-126.** When a server compiles a bundle again under the
@@ -1290,9 +1289,9 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   write. The record contains no value of any row.
 - **T-LABEL-31. Reading source.** A reader with a visible instance fetches
   its source, lock, guest files and debug section before, during and after a
-  subscription. An owner also reads an unused pattern. A stranger, a removed
-  member, a reader's agent and a session with a read bound get the uniform
-  refusal. The refusal for a plan the space holds and the refusal for a hash
+  subscription. The reader's agent does the same within its scope.
+  An owner also reads an unused pattern. A stranger, a removed member
+  and a session whose limit excludes the space get the uniform refusal. The refusal for a plan the space holds and the refusal for a hash
   the space does not hold are equal in bytes, in counts and in fuel.
 - **T-LABEL-32. A gesture after a change of source.** The signed gesture
   names the installed plan by hash (CLIENT-70). After an edit changes that

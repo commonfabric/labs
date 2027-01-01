@@ -75,16 +75,23 @@ fn selection() -> Selection {
 
 #[tokio::test]
 async fn editors_receive_version_steps_and_only_live_authenticated_siblings() {
-    exercise_editors(r#"
-        import { type Text, type Default, type PatternState, pattern, UI } from "@commonfabric/pattern-language";
-        interface Note { body: Default<Text,"abc"> }
-        export default pattern((s: PatternState<Note>)=>({body:s.body,[UI]:<cf-code-editor $value={s.body}/>}));
-    "#).await;
+    exercise_editors(false, NOTE).await;
 }
 
 #[tokio::test]
+async fn a_delegated_edit_names_the_person_and_the_agent_on_the_submission() {
+    exercise_editors(true, NOTE).await;
+}
+
+const NOTE: &str = r#"
+        import { type Text, type Default, type PatternState, pattern, UI } from "@commonfabric/pattern-language";
+        interface Note { body: Default<Text,"abc"> }
+        export default pattern((s: PatternState<Note>)=>({body:s.body,[UI]:<cf-code-editor $value={s.body}/>}));
+    "#;
+
+#[tokio::test]
 async fn generation_keeps_the_editor_stream_attached_to_the_session() {
-    exercise_editors(r#"
+    exercise_editors(false, r#"
         import { type Text, type Default, type PatternState, pattern, generateText, UI } from "@commonfabric/pattern-language";
         interface Note { body: Default<Text, "abc"> }
         export default pattern((s: PatternState<Note>) => {
@@ -97,13 +104,13 @@ async fn generation_keeps_the_editor_stream_attached_to_the_session() {
     "#).await;
 }
 
-async fn exercise_editors(source: &str) {
+async fn exercise_editors(delegated: bool, source: &str) {
     for directory in [false, true] {
-        exercise_writer(source, directory).await;
+        exercise_writer(delegated, source, directory).await;
     }
 }
 
-async fn exercise_writer(source: &str, directory: bool) {
+async fn exercise_writer(delegated: bool, source: &str, directory: bool) {
     let dir = tempfile::tempdir().unwrap();
     let CompileResponse::Analyzed {
         executable: Some(executable),
@@ -151,6 +158,9 @@ async fn exercise_writer(source: &str, directory: bool) {
         batch
     };
     let before = durable_batch();
+    if delegated {
+        installed::home(dir.path(), 3);
+    }
     let forced = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let policy = commonfabric_core_server::directory::CreationPolicy {
         force_directory: directory.then(|| forced.clone()),
@@ -234,7 +244,12 @@ async fn exercise_writer(source: &str, directory: bool) {
             records: vec![]
         }
     );
-    let (mut bob, _) = connect(3).await;
+    let (mut bob, _) = if delegated {
+        let open = socket::agent(addr, 3, commonfabric_core_identity::Scope::ALL).await;
+        socket::view_in(open, addr, 1, hash, false, view.0).await
+    } else {
+        connect(3).await
+    };
     send(&mut bob, request(Action::Snapshot)).await;
     assert!(matches!(
         next(&mut bob).await,
@@ -272,6 +287,37 @@ async fn exercise_writer(source: &str, directory: bool) {
         .encode()
         .unwrap()
     };
+    if delegated {
+        use commonfabric_core_identity::{Covered, Role, Scope};
+        use commonfabric_core_server::protocol::ReasonClass;
+        let reader = Scope {
+            role: Role::Reader,
+            ..Scope::ALL
+        };
+        let named = Scope {
+            verbs: Covered::Only(vec![([1; 32], "save".into())]),
+            ..Scope::ALL
+        };
+        for (id, scope) in [(68, reader), (69, named)] {
+            let open = socket::agent(addr, 3, scope).await;
+            let (mut limited, _) = socket::view_in(open, addr, 1, hash, false, view.0).await;
+            send(&mut limited, request(Action::Snapshot)).await;
+            assert!(matches!(
+                next(&mut limited).await,
+                Update::Snapshot { version: 0, .. }
+            ));
+            send(&mut limited, edit(id, 0)).await;
+            if id == 68 {
+                assert!(matches!(
+                    next(&mut limited).await,
+                    Update::Snapshot { version: 0, .. }
+                ));
+            }
+            assert!(matches!(outcome(&mut limited).await,
+                Outcome::Rejected { reason } | Outcome::Refused { reason }
+                if reason.class() == ReasonClass::SCOPE));
+        }
+    }
     {
         let (author, other) = (&mut alice, &mut bob);
         send(author, edit(65, 0)).await;
@@ -433,10 +479,35 @@ async fn exercise_writer(source: &str, directory: bool) {
         .expect("waiting for the server to stop")
         .unwrap()
         .unwrap();
-    // The two edits and the refused submission each settle once.
+    // The directory also settles the reader's refused edit. A named verb
+    // limit excludes the editor before admission.
     installed::wait_for_park(installed::path(dir.path(), 1));
-    assert_eq!(durable_batch(), before + 3);
+    assert_eq!(durable_batch(), before + 3 + u64::from(delegated));
     if directory {
         assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+    if delegated {
+        use commonfabric_core_kernel::IntegrityAtom;
+        use commonfabric_core_store::{binding::Store, labels::LabelStore, log::read_batch};
+        let store = Store::open(installed::path(dir.path(), 1)).unwrap();
+        let (ingress, class) = store
+            .read(|snapshot| {
+                let head = snapshot.image_positions()?;
+                let batch = read_batch(snapshot, head.generation, head.batch - 1)?.unwrap();
+                let event = &batch.events[0];
+                assert_eq!(event.principal, installed::id(3));
+                Ok((event.ingress, event.arguments[0].label))
+            })
+            .unwrap();
+        let proof = store.event_provenance(ingress).unwrap().unwrap();
+        assert_eq!(proof.delegate.0, installed::id(socket::AGENT));
+        let labels = LabelStore::open(&store).unwrap();
+        assert_eq!(
+            labels.class_shape(class).unwrap().integrity(),
+            &[IntegrityAtom::AuthoredFor {
+                principal: socket::key(3).did().as_str().into(),
+                delegate: socket::key(socket::AGENT).did().as_str().into(),
+            }]
+        );
     }
 }

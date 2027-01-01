@@ -331,11 +331,13 @@ enum Covered<T> { All, Only(Vec<T>) }
   a view or a handler derives from it carries that label as any derived
   value does, so no other principal is sent it. A wish from `home`
   ([DATA-91](05-data-model.md)) reads the profile's home space, and where
-  that exports nothing under the name, the person's. The delegation conveys
-  no role for an event: the session's events run as the profile, with the
-  profile's role, and nothing is written as the person. It is revoked as any
-  delegation is (IDENT-18), and the server shows it to nobody (IDENT-12). It
-  holds in every deployment, with no setting (D37).
+  that exports nothing under the name, the person's. The session's scope
+  and read limit apply to the profile's Home. The grant's scope and limit
+  apply to the person's Home, even if the profile cannot read its own.
+  The delegation conveys no role for an event. The session's events run as
+  the profile, with the profile's role, and nothing is written as the person.
+  It is revoked as any delegation is (IDENT-18), and the server shows it to
+  nobody (IDENT-12). It holds in every deployment, with no setting (D37).
 
 ### Linking a device through the root key's holder
 
@@ -464,7 +466,8 @@ to enter on a device, and IDENT-10 alone would let them link none.
   record is, and no policy of a pattern reads it. A label shows the
   difference in one place: a value the delegate wrote lacks the issuer's
   `AuthoredBy`, and holds `AuthoredFor` on fields that declare authorship
-  (LABEL-112).
+  (LABEL-112). For collaborative text the submitted edit names its writer.
+  Text from earlier edits can have other authors.
 - **IDENT-17.** A session may narrow itself. When it opens, a client may
   state a scope for the session
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)), and

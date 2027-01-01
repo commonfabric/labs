@@ -521,7 +521,9 @@ async fn only_a_source_reader_learns_which_field_an_older_instance_does_not_keep
     let sent = unit_event(&mut sender, card, "send", 70).await;
     assert_eq!(not_kept(&mut sender, sent).await, []);
 
-    // An agent of the owner, and a browser of the owner with a limited scope.
+    // The owner's agent and browser can both read the card's source with
+    // the writer role, even without opening the page.
+    let named = [NotKept::Named("note".into())];
     let scope = Scope {
         role: Ceiling::Writer,
         ..Scope::ALL
@@ -546,18 +548,16 @@ async fn only_a_source_reader_learns_which_field_an_older_instance_does_not_keep
         let (mut socket, control, _) =
             open_enrolled(addr, n, socket::browser(), chain, scope, vec![], base, None).await;
         assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
-        // Such a session can watch the lines of the card, but not its page.
         subscribe(&mut socket, card, lines).await;
         let fill = unit_event(&mut older.owner, card, "fill", nonce).await;
         let reply = not_kept(&mut socket, fill).await;
-        assert_eq!(reply, [NotKept::Unnamed], "{n}");
+        assert_eq!(reply, named, "{n}");
     }
 
     // The owner gets the name before and after opening the page.
     let url = format!("ws://{}/ws", older.server.addr);
     let mut page = socket::authenticate_url(url, 1).await;
     let fill = unit_event(&mut older.owner, card, "fill", 80).await;
-    let named = [NotKept::Named("note".into())];
     assert_eq!(not_kept(&mut page, fill).await, named);
     let (space, instance) = (card.0.to_vec(), card.1.to_vec());
     let (mut page, _) = socket::subscription(page, space, instance, false, ui).await;

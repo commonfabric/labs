@@ -140,6 +140,45 @@ async fn install(s: &mut Socket, target: Space) -> (Vec<u8>, [u8; 32]) {
 }
 
 #[tokio::test]
+async fn a_session_that_can_save_can_retrieve_the_receipt_of_a_save() {
+    use commonfabric_core_protocol::outcome_query::installation_target;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (_owner, target) = setup(&server).await;
+    let scope = Scope {
+        reads: Some(vec![key(1).did().clone()]),
+        ..Scope::ALL
+    };
+    let (mut owner, welcome) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(welcome, Control::Welcome { .. }));
+    let (_, hash) = install(&mut owner, target).await;
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: target.0,
+        target: installation_target(None),
+        client_event_id: [1; 32],
+    };
+    let answer = exchange(&mut owner, query.encode().unwrap()).await;
+    let SettledState::Found(receipt) = Settled::decode(&answer).unwrap().state else {
+        panic!("Missing installation receipt");
+    };
+    let call::Disposition::Committed {
+        result: call::Shown::Value(Value::Bytes(bytes)),
+        ..
+    } = receipt.disposition
+    else {
+        panic!("Missing installation result");
+    };
+    assert!(matches!(SourceMessage::decode(&bytes),
+        Some(SourceMessage::SavePatternResult { result: SaveResult::Accepted { plan_hash, .. }, .. })
+        if plan_hash == hash));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn conditional_save_check_and_redelivery_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let server = Binary::launch(dir.path(), serde_json::json!({}));
@@ -2349,7 +2388,7 @@ async fn invoke_unit(socket: &mut Socket, target: Space, name: &str, nonce: u8) 
 }
 
 /// The message holds only the name in the pattern. It is the same for every
-/// cause, so it tells nothing about what the source of the wish offers.
+/// unavailable offer in scope, so it reveals nothing about the source.
 fn assert_wish_refused(reply: &FrameMessage, name: &str) {
     use commonfabric_core_store::schema::outcome::Detail;
     let message = format!("The wish \"{name}\" is not available.");
@@ -3048,11 +3087,10 @@ export const Page = pattern((s: PatternState<State>) => ({
     server.stop().await;
 }
 
-/// A session that is limited to the space may not read the person's home. A
-/// handler that can go on without the profile still runs, as it does for a
-/// person who has none.
+/// A missing profile can give a handler a default. A session that does
+/// not cover Home cannot ask whether the profile is missing (DATA-93).
 #[tokio::test]
-async fn a_session_limited_to_the_space_calls_a_handler_with_an_optional_profile() {
+async fn a_session_limited_to_the_space_cannot_read_even_an_optional_home_profile() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let home = r#"
@@ -3095,7 +3133,7 @@ export const Page = pattern((s: PatternState<State>) => ({
     let app = (id(10), instance.as_slice().try_into().unwrap());
     let mut owner = server.connect(1).await;
     invoke_unit(&mut owner, app, "sign", 1).await;
-    let mut seen = "nobody,Ada".to_string();
+    let seen = "nobody,Ada";
 
     let scope = Scope {
         spaces: commonfabric_core_identity::Covered::Only(vec![key(10).did().clone()]),
@@ -3135,7 +3173,7 @@ export const Page = pattern((s: PatternState<State>) => ({
             )
             .await;
             assert!(matches!(control, Control::Welcome { .. }), "{case}");
-            // The server opens no page for a browser with such a session.
+            // The row client can ask for the offer as a separate view.
             if !browser {
                 let offer = lock.views.active["entry#Page.offer"];
                 let shown = rows(&mut limited, app, offer, None).await;
@@ -3150,16 +3188,15 @@ export const Page = pattern((s: PatternState<State>) => ({
             }
             for (name, call) in calls {
                 let reply = invoke(&mut limited, call).await;
-                if name == "need" {
-                    assert_wish_refused(&reply, "profile");
-                } else {
-                    assert_eq!(result(&reply), &Value::Unit, "{case}");
-                    seen += ",guest";
-                }
+                assert_eq!(
+                    cross_space_verbs::refused(&reply.replies[0].kind),
+                    Some(ReasonClass::SCOPE),
+                    "{case} {name}: {reply:?}"
+                );
             }
             let view = lock.views.active["entry#Page.seen"];
             let shown = rows(&mut owner, app, view, None).await;
-            assert_value(&shown, Value::text(&seen.as_str().into()));
+            assert_value(&shown, Value::text(&seen.into()));
         }
     }
     server.stop().await;

@@ -2,15 +2,23 @@
 //! the predecessor. The ordinary live checks still decide each use.
 
 use crate::lifecycle::chain::Verified;
-use commonfabric_core_exec::space_instance::SpaceInstance;
+use commonfabric_core_exec::space_instance::following;
 use commonfabric_core_identity::releases::{Action, ReplacementMap, SignedStatement, Statement};
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_store::binding::{Snapshot, Store};
+
+/// Source of the committed verb pairs for this request. A queued event
+/// already holds its read transaction.
+pub(crate) enum Revisions<'a, 's> {
+    Store(&'a Store),
+    Snapshot(&'a Snapshot<'s>),
+}
 
 fn mapped(
-    core: &SpaceInstance,
+    snapshot: &Snapshot<'_>,
     lineage: LineageId,
 ) -> Option<(PlanHash, ExecutablePlan, ReplacementMap)> {
-    let bytes = core.replacement_map(lineage).ok()??;
+    let bytes = following::replacement_map(snapshot, lineage).ok()??;
     let (hash, statement) = bytes.split_first_chunk::<32>()?;
     let hash = PlanHash(*hash);
     let Statement::Publication(publication) =
@@ -25,7 +33,7 @@ fn mapped(
     else {
         return None;
     };
-    let old = decode_executable(&core.executable_bytes(hash).ok()??).ok()?;
+    let old = decode_executable(&following::executable_bytes(snapshot, hash).ok()??).ok()?;
     if old.header.lineage.0 != publication.lineage
         || pointer.lineage != lineage.0
         || executable_hash(&old).ok()? != hash
@@ -36,7 +44,7 @@ fn mapped(
 }
 
 pub(in crate::directory) fn permits(
-    core: Option<&SpaceInstance>,
+    revisions: Revisions<'_, '_>,
     session: &Verified,
     plan: &ExecutablePlan,
     verb: VerbId,
@@ -53,12 +61,18 @@ pub(in crate::directory) fn permits(
             })
         })
     };
-    allows(plan, verb)
-        || core
-            .and_then(|c| mapped(c, plan.header.lineage))
-            .is_some_and(|(_, old, map)| {
-                map.verbs
-                    .iter()
-                    .any(|&(from, to)| to == verb.0 && allows(&old, VerbId(from)))
-            })
+    if allows(plan, verb) {
+        return true;
+    }
+    let carried = |snapshot: &Snapshot<'_>| {
+        mapped(snapshot, plan.header.lineage).is_some_and(|(_, old, map)| {
+            map.verbs
+                .iter()
+                .any(|&(from, to)| to == verb.0 && allows(&old, VerbId(from)))
+        })
+    };
+    match revisions {
+        Revisions::Store(store) => store.read(|s| Ok(carried(s))).unwrap_or(false),
+        Revisions::Snapshot(snapshot) => carried(snapshot),
+    }
 }

@@ -1623,6 +1623,9 @@ collaboration were compared against the real-time targets:
   Both forms carry authority tag 4 on the wire and neither follows nor
   seals a burst. The server looks up the verb by its export ID
   even when the caller has mounted a handler with the same number.
+  The same mount test applies to every session. A delegation that lists
+  verbs covers a control only if its handler exports a verb in that list
+  (IDENT-14). A delegation supplies no evidence of a press (IDENT-15).
   An installing `save` signs `"cf-save-v2\0"` over `session_anchor`,
   `space_digest` (and optional branch), `client_event_id`,
   `be64(event_seq)`, `be64(created_at_ms)`, `SHA256(abi(bundle,

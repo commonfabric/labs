@@ -7,6 +7,7 @@ mod event;
 mod exchange;
 pub(super) mod recompile;
 mod stage;
+pub(crate) use carry::Revisions;
 pub(super) use carry::permits;
 
 use super::{

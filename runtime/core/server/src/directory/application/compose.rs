@@ -1841,10 +1841,7 @@ impl Live {
         if external.is_some()
             && (!target.plan.interface.requires.is_empty() || target.plan.reads_home())
         {
-            for person in [Some(peer.session.principal), peer.verified.read_home()]
-                .into_iter()
-                .flatten()
-            {
+            for person in peer.homes() {
                 exports.homes.insert(
                     person.0,
                     self.application
@@ -2543,7 +2540,7 @@ impl Trail {
 /// rows and reads as the person who sent the event (CALL-15).
 pub(super) enum ProjectionFor<'a> {
     View(Option<&'a ReadLimit>),
-    Handler(PrincipalId, Option<[u8; 32]>),
+    Handler(PrincipalId, Option<[u8; 32]>, Option<&'a ReadLimit>),
 }
 
 impl Execution<'_> {
@@ -2634,7 +2631,7 @@ impl Execution<'_> {
     ) -> Option<Projection> {
         let (actor, skip, written, limit) = match purpose {
             ProjectionFor::View(limit) => (peer.session.principal, true, None, limit),
-            ProjectionFor::Handler(actor, written) => (actor, false, written, None),
+            ProjectionFor::Handler(actor, written, limit) => (actor, false, written, limit),
         };
         #[cfg(feature = "measure")]
         COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

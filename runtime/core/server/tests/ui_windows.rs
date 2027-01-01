@@ -268,6 +268,57 @@ fn seed_items(
 }
 
 #[tokio::test]
+async fn a_page_checks_the_issuers_membership_and_the_delegated_space_and_read_limit() {
+    use commonfabric_core_identity::{Covered, Scope};
+    let data = tempfile::tempdir().unwrap();
+    let (lock, hash) = seed_page(data.path(), 20);
+    installed::home(data.path(), 1);
+    installed::home(data.path(), 6);
+    let (addr, stop, task) = installed::serve(data.path()).await;
+    let view = lock.views.active["entry#Inbox.[UI]"];
+    let (person, page) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let limited = Scope {
+        reads: Some(vec![socket::key(2).did().clone()]),
+        ..Scope::ALL
+    };
+    for scope in [Scope::ALL, limited] {
+        let agent = socket::agent(addr, 1, scope).await;
+        let (tab, first) = socket::view_in(agent, addr, 7, hash, false, view).await;
+        assert_eq!(tab.instance, person.instance);
+        assert_eq!(
+            projection(&first.rows, None).0,
+            projection(&page.rows, None).0
+        );
+    }
+    let elsewhere = Scope {
+        spaces: Covered::Only(vec![socket::key(8).did().clone()]),
+        ..Scope::ALL
+    };
+    let public = Scope {
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    for (issuer, scope) in [(6, Scope::ALL), (1, elsewhere), (1, public)] {
+        let (mut tab, token) = socket::agent(addr, issuer, scope).await;
+        let (status, _) = socket::get_with_bearer(
+            addr,
+            &format!("{}/api/bootstrap", installed::prefix(7)),
+            Some(&socket::hex(&token)),
+        )
+        .await;
+        assert_ne!(status, 200);
+        tab.instance = person.instance;
+        assert_eq!(
+            page_refusal(&mut tab, view, vec![]).await,
+            Refusal::NotFound
+        );
+    }
+    drop(person);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn an_unreadable_field_outside_the_page_hides_the_scan_limit() {
     use commonfabric_core_server::protocol::call;
 

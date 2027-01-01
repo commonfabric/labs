@@ -2731,6 +2731,35 @@ fn a_refused_recovery_leaves_history_unchanged() {
 }
 
 #[test]
+fn a_root_event_records_the_delegate_of_the_owner() {
+    use commonfabric_core_store::{log::read_batch, space::Provenance};
+    let source = Fixture::new("delegated-root");
+    let mut live = source.create();
+    install(&mut live, 1, &plan(), "original");
+    let id = live
+        .instantiate(session(OWNER), LINEAGE, &Default::default(), false, 100)
+        .unwrap()
+        .instance_id;
+    let proof = Provenance {
+        delegate: PrincipalId([5; 32]),
+        delegation_ids: vec![[6; 16]],
+    };
+    assert!(
+        live.designate_root_with_provenance(OWNER, &[3; 32], id, Some(proof.clone()))
+            .unwrap()
+    );
+    let ingress = live
+        .store()
+        .read(|s| {
+            let head = s.image_positions()?;
+            let record = read_batch(s, head.generation, head.batch)?.unwrap();
+            Ok(record.events[0].ingress)
+        })
+        .unwrap();
+    assert_eq!(live.store().event_provenance(ingress).unwrap(), Some(proof));
+}
+
+#[test]
 fn replay_reopens_the_saved_source_designated_root_and_branch_image() {
     let source = Fixture::new("live-admin");
     let dest = Fixture::new("replayed-admin");

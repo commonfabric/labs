@@ -406,6 +406,18 @@ impl Delivery {
         maker.filter(|peer| self.call.limited || peer.verified.has_read_grant())
     }
 
+    /// Only a Home the call can read may hold up its delivery.
+    pub(in crate::directory) fn homes(
+        &self,
+        maker: Option<&Arc<Peer>>,
+    ) -> [Option<PrincipalId>; 2] {
+        let session = self.session(maker);
+        if self.call.limited && session.is_none() {
+            return [None, None];
+        }
+        crate::exec_core::roots::Homes::sources(self.principal(), session.map(|p| &p.verified))
+    }
+
     /// Whose authority a rule in a third space has if it reads what the call
     /// changed. The session that made the call loads what the rule reads, and
     /// its grant limits the rule too.

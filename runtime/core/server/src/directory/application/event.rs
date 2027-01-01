@@ -4,6 +4,7 @@
 //! space has answered.
 
 use super::{Execution, Live, Peer, Projection, Ui, owner};
+use crate::directory::follow::Revisions;
 use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
@@ -134,7 +135,11 @@ pub(super) enum Input<'a> {
     ),
     Member(RuleId, commonfabric_core_ir::identity::Id),
     Demand(&'a super::demand::Reader<'a>, &'a super::demand::Activation),
-    Edit(&'a Peer, &'a EventMessage),
+    Edit(
+        &'a Peer,
+        &'a EventMessage,
+        Option<&'a commonfabric_core_kernel::Label>,
+    ),
     Verb(&'a Peer, &'a EventMessage, Role, Origin<'a>),
     Call(&'a calls::Received<'a>),
     Response(&'a ResponseEvent),
@@ -639,7 +644,8 @@ impl Live {
             if peer.engine
                 || !peer.direct()
                 || peer.provenance().is_some()
-                || statement::read(&m.statement).is_err()
+                || !statement::read(&m.statement)
+                    .is_ok_and(|stated| statement::write_floor(None, stated.as_ref()).is_none())
                 || !peer.verified.covers(&self.core.space_id())
                 || m.instance != instance
                 || m.evidence.is_some()
@@ -953,6 +959,17 @@ impl Live {
             let class = peer.missing_role(&self, required);
             return Ok((self, Some(rejected(class)), None));
         }
+        if installed.ui.is_some()
+            && !crate::exec_core::is_refresh(message)
+            && !permits_control(
+                &peer.verified,
+                &installed.plan,
+                handler,
+                Revisions::Store(self.core.store()),
+            )
+        {
+            return Ok((self, Some(rejected(ReasonClass::SCOPE)), None));
+        }
         let mut staged_issues = false;
         let editor = message.handler == EDIT && native && installed.ui.is_some();
         if editor
@@ -1154,8 +1171,16 @@ impl Live {
                 });
         let mut argument_class = self.application.public;
         let mut capture_class = None;
+        let submission = ui.and_then(|_| {
+            page_submission(
+                actor,
+                peer.provenance().map(|proof| proof.delegate),
+                bound.as_ref(),
+            )
+        });
         // Replay uses the label on the logged argument, including on a branch.
-        if bound.is_some()
+        if submission.is_some()
+            || bound.is_some()
             || (branch.is_none() && (home || direct_prompt || !certificates.is_empty()))
         {
             let (mut store, resume) = self.core.pause_rows()?;
@@ -1169,18 +1194,15 @@ impl Live {
             }
             if let Some(floor) = &bound {
                 certificates.push(floor.clone());
-                if ui.is_some() {
-                    let mut capture = authored(actor);
-                    capture.confidentiality = floor.confidentiality.clone();
-                    certificates.push(capture);
-                }
+            }
+            if let Some(label) = &submission {
+                certificates.push(label.clone());
             }
             if direct_prompt {
                 certificates.push(authored(actor));
             }
             let mut ids = labels.intern_labels(&mut store, &certificates)?;
-
-            if bound.is_some() && ui.is_some() {
+            if submission.is_some() {
                 capture_class = ids.pop();
             }
             if bound.is_some() || direct_prompt {
@@ -1438,22 +1460,18 @@ impl Live {
                 // A browser invocation retains its session captures for replay.
                 // The last argument in either form holds overlay candidate keys.
                 if ui.is_some() {
-                    let Some(label) = supplied else {
+                    let Some(label) = capture_class.or(supplied) else {
                         release(&mut self.application)?;
                         return Ok((self, Some(rejected(ReasonClass::Policy)), None));
                     };
                     // RULING-PENDING(LABEL-92) The same authenticated session
                     // supplies the arguments and session inputs (CLIENT-53).
-                    // IDENT-26 floors and delegate provenance remain separate.
-                    if bound.is_none() && !peer.session.acts_for {
-                        arguments[0].label = label;
-                    }
-                    // A text submission carries the author's label on its
-                    // bytes, but has no tab controls to replay.
+                    arguments[0].label = label;
+                    // Text submissions carry no tab controls to replay.
                     if !editor {
                         arguments.push(LoggedArgument {
                             value: message.session_values.clone(),
-                            label: capture_class.unwrap_or(label),
+                            label,
                         });
                     }
                 }
@@ -1504,7 +1522,7 @@ impl Live {
                     })?
                 } else {
                     let input = if editor {
-                        Input::Edit(peer, message)
+                        Input::Edit(peer, message, bound.as_ref())
                     } else {
                         Input::Verb(peer, message, required, Origin::Live(settings))
                     };
@@ -2474,7 +2492,7 @@ impl Live {
         plan: &ExecutablePlan,
     ) -> Result<(HandlerId, Role), ReasonClass> {
         let members = self.core.store().members();
-        verb_access(peer, handler, plan, members, Some(&self.core))
+        verb_access(peer, handler, plan, members, self.core.store())
     }
 
     /// Checks a bound action without interpreting a colliding verb number.
@@ -2487,8 +2505,6 @@ impl Live {
         mut installed: InstancePlan,
     ) -> Option<(SpaceId, InstancePlan, HandlerId, Role)> {
         if !peer.engine
-            || !peer.verified.unrestricted()
-            || peer.session.acts_for
             || message.plan != Some(installed.hash.0)
             || !self.has_presentation(peer, branch.unwrap_or(0), instance, &installed)
         {
@@ -2720,7 +2736,7 @@ impl ExecSpaceCore {
                 if message.plan.is_some_and(|hash| hash != installed.hash.0)
                     && live.has_presentation(peer, 0, instance, &installed)
                 {
-                    if !peer.engine || !peer.verified.unrestricted() || peer.session.acts_for {
+                    if !peer.engine {
                         None
                     } else if let Some(applied) = live.applied_action(peer, message, None) {
                         let handler = HandlerId(message.handler);
@@ -2820,6 +2836,28 @@ fn causes_rules(overlay: &EventOverlay, requests: &[OutboxRequest], effects: &Ef
         || !effects.children.is_empty()
 }
 
+/// A scope lists verbs. Match the handler's own export, even where another
+/// verb has the same number as the control.
+pub(crate) fn permits_control(
+    session: &crate::lifecycle::chain::Verified,
+    plan: &ExecutablePlan,
+    handler: HandlerId,
+    revisions: Revisions<'_, '_>,
+) -> bool {
+    session.all_verbs()
+        || plan
+            .handlers
+            .get(&handler)
+            .and_then(|h| h.exported_verb)
+            .is_some_and(|verb| {
+                plan.interface
+                    .verbs
+                    .get(&verb)
+                    .is_some_and(|v| v.handler == handler)
+                    && crate::directory::follow::permits(revisions, session, plan, verb)
+            })
+}
+
 /// Returns the handler of a verb and the role that it needs, if the access that
 /// the session was given covers the verb.
 fn verb_access(
@@ -2827,7 +2865,7 @@ fn verb_access(
     handler: u32,
     plan: &ExecutablePlan,
     members: &Members,
-    core: Option<&SpaceInstance>,
+    store: &Store,
 ) -> Result<(HandlerId, Role), ReasonClass> {
     let verb = VerbId(handler);
     let handler = plan
@@ -2841,7 +2879,7 @@ fn verb_access(
                 .is_some_and(|def| def.exported_verb == Some(verb))
         })
         .ok_or(ReasonClass::NotFound)?;
-    if !crate::directory::follow::permits(core, &peer.verified, plan, verb) {
+    if !crate::directory::follow::permits(Revisions::Store(store), &peer.verified, plan, verb) {
         // Only a session that can read learns which verbs there are (DATA-61).
         let members = SpaceRoles::new(members);
         let reads = roles::role(peer.session.principal, &members)
@@ -2989,7 +3027,7 @@ impl Execution<'_> {
     /// The decision to store nothing for an event.
     fn declined(&self, input: Input<'_>, disposition: Disposition) -> Prepared {
         let outcome = match input {
-            Input::Edit(_, m) | Input::Verb(_, m, ..) => {
+            Input::Edit(_, m, _) | Input::Verb(_, m, ..) => {
                 invocation(self.generation, m, disposition, false)
             }
             Input::Call(call) => calls::receipt(self.generation, call.key, disposition, false),
@@ -3010,6 +3048,7 @@ impl Execution<'_> {
         installed: &InstancePlan,
         instance: SpaceId,
         verified: &commonfabric_core_exec::VerifiedPlan<'_>,
+        floor: Option<&commonfabric_core_kernel::Label>,
     ) -> Result<Prepared, ReasonClass> {
         use crate::exec_core::{
             bound_columns, collaborative, composition::mapped_edit, default_singleton,
@@ -3052,6 +3091,7 @@ impl Execution<'_> {
             classes,
             external_fields,
             borrowed,
+            configured,
             positions,
             ..
         } = if let Some(part) = part {
@@ -3104,15 +3144,25 @@ impl Execution<'_> {
         if !world.may_receive_presence(&mut labels, &viewer, input) {
             return Err(ReasonClass::Policy);
         }
+        let delegate = peer.provenance().map(|proof| did(&proof.delegate.0));
+        let trigger = floor
+            .cloned()
+            .map(|label| labels.intern(label))
+            .transpose()
+            .map_err(|_| ReasonClass::Policy)?;
+        let bindings = Default::default();
+        let authority = Default::default();
+        let mut editor = Evaluator::new(
+            verified,
+            &world,
+            &caller,
+            &self.application.identity,
+            &bindings,
+            &authority,
+        );
+        crate::exec_core::editor_writer(&mut editor, delegate.as_deref(), trigger.as_ref());
         let (mut run, version) = mapped_edit(
-            &Evaluator::new(
-                verified,
-                &world,
-                &caller,
-                &self.application.identity,
-                &Default::default(),
-                &Default::default(),
-            ),
+            &editor,
             &mut labels,
             input,
             (submission.base, submission.changes),
@@ -3227,11 +3277,14 @@ impl Execution<'_> {
                     Some(child) => s.authenticated_bindings(child)?,
                     None => s.bindings(id)?,
                 };
-                Ok(Some(bound_columns(&policy.inputs, &bindings)))
+                Ok(Some((
+                    bound_columns(&policy.inputs, &bindings),
+                    s.indexes(field.relation)?,
+                )))
             })
             .map_err(|_| ReasonClass::Unavailable)?;
-        if let Some(bound) = missing {
-            let row = default_singleton(
+        if let Some((bound, indexes)) = missing {
+            let mut row = default_singleton(
                 plan,
                 &policy,
                 relation,
@@ -3239,6 +3292,22 @@ impl Execution<'_> {
                 personal.then_some(actor),
                 &classes,
                 &bound,
+            )
+            .map_err(|_| ReasonClass::Policy)?;
+            // Configured roots key a personal row by its reader. A directory
+            // instance also distinguishes that reader's row in every sibling.
+            if !configured {
+                row.owner = owner(instance, actor.0, scope);
+            }
+            // The projected default has no indexes. Its first durable copy
+            // needs the same visibility classes as an ordinary assignment.
+            row.visibility
+                .extend(indexes.into_iter().map(|index| (index, 0)));
+            crate::exec_core::index_classes(
+                &mut row,
+                &plan.relations[&relation],
+                &classes,
+                |shape| classes.find_class(shape),
             )
             .map_err(|_| ReasonClass::Policy)?;
             overlay.upserts.push((field.relation, row));
@@ -3341,10 +3410,11 @@ impl Execution<'_> {
         let actor = PrincipalId(event.principal);
         let declined = |d| Ok(self.declined(input, d));
         let (peer, definition, required) = match input {
-            Input::Edit(peer, message) => {
+            Input::Edit(peer, message, floor) => {
                 // Offsets are checked against the version in the writer.
                 // Keep its refusal for a retry even if the text moves on.
-                return match self.prepare_edit(peer, message, installed, instance, &verified) {
+                return match self.prepare_edit(peer, message, installed, instance, &verified, floor)
+                {
                     Err(class @ (ReasonClass::Invalid | ReasonClass::Expired)) => {
                         declined(Disposition::Refused {
                             reason: call::Reason::new(class),
@@ -7649,6 +7719,9 @@ fn commit_batch(
             signer_keys.insert(event.ingress, Box::new(proof.key));
         }
     }
+    let delegates = proof
+        .map(|proof| events.iter().map(|e| (e.ingress, proof.clone())).collect())
+        .unwrap_or_default();
     let mut pair_expired = false;
     let report = check.submit_using(
         &mut sequencer,
@@ -7656,6 +7729,7 @@ fn commit_batch(
         BatchOptions {
             signatures,
             signer_keys,
+            delegates,
             call: if effects.received {
                 Some(CallCommit::Receiving {
                     through_ms: time
@@ -7690,12 +7764,6 @@ fn commit_batch(
                     labels
                         .consume_in_batch(writer, ConsumedClaim { class: 0, id: *id })
                         .map_err(|_| binding::Error::Format("Cannot consume review nonce"))?;
-                }
-                if let Some(proof) = proof {
-                    if let Some(first) = paired_ingress {
-                        writer.record_provenance(first, &proof)?;
-                    }
-                    writer.record_provenance(ingress, &proof)?;
                 }
                 for (scan, limits) in &scans {
                     writer.record_scan_limits(*scan, &limits.name, &limits.bytes)?;
@@ -7996,7 +8064,14 @@ impl Live {
         };
         let (handler, required) = if event.arguments.len() == 4 {
             let handler = HandlerId(verb);
-            if !peer.verified.unrestricted() || peer.session.acts_for {
+            if !peer.verified.cap().is_owner()
+                || !permits_control(
+                    &peer.verified,
+                    &installed.plan,
+                    handler,
+                    Revisions::Store(store),
+                )
+            {
                 return Err(ReasonClass::SCOPE.into());
             }
             // A merge has only the values of the tab that merges.
@@ -8017,7 +8092,7 @@ impl Live {
             );
             (handler, Role::Owner)
         } else {
-            verb_access(peer, verb, &installed.plan, store.members(), None)?
+            verb_access(peer, verb, &installed.plan, store.members(), store)?
         };
         if !peer.active() || peer.verified.live(now()).is_err() {
             return Err(ReasonClass::ENDED.into());
@@ -8193,6 +8268,50 @@ impl Live {
 
 pub(super) fn authored(actor: PrincipalId) -> commonfabric_core_kernel::Label {
     client::supplied_label(did(&actor.0))
+}
+
+/// A signed statement can limit a direct press too. Only an unbounded
+/// direct press uses the page's existing author class.
+fn page_submission(
+    actor: PrincipalId,
+    delegate: Option<PrincipalId>,
+    bound: Option<&commonfabric_core_kernel::Label>,
+) -> Option<commonfabric_core_kernel::Label> {
+    if let Some(delegate) = delegate {
+        return Some(crate::exec_core::submission_label(actor, delegate, bound));
+    }
+    let floor = bound?;
+    let mut label = authored(actor);
+    label.confidentiality.clone_from(&floor.confidentiality);
+    Some(label)
+}
+
+#[test]
+fn a_page_keeps_the_stated_caveat_with_the_writer_of_the_press() {
+    use commonfabric_core_kernel::{Atom, PROMPT_RISK};
+    use commonfabric_core_protocol::statement::Statement;
+
+    let actor = PrincipalId([1; 32]);
+    let delegate = PrincipalId([2; 32]);
+    let mut signed = Statement::default();
+    let risk = vec![Atom::caveat(PROMPT_RISK, [3; 32]).unwrap()];
+    signed.provenance.trigger.push(risk.clone());
+    let floor = statement::write_floor(None, Some(&signed)).unwrap();
+    assert!(page_submission(actor, None, None).is_none());
+    for (writer, expected) in [
+        (None, authored(actor)),
+        (
+            Some(delegate),
+            crate::exec_core::delegate_labels(actor, delegate)[0].clone(),
+        ),
+    ] {
+        let label = page_submission(actor, writer, Some(&floor)).unwrap();
+        assert_eq!(
+            label.confidentiality.as_slice(),
+            std::slice::from_ref(&risk)
+        );
+        assert_eq!(label.integrity, expected.integrity);
+    }
 }
 
 impl Live {

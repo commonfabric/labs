@@ -487,18 +487,14 @@ impl SourceRead<'_> {
     fn homes(&self, installed: &InstancePlan) -> BTreeMap<SpaceId, Option<Weak<Snapshot>>> {
         let reads_home =
             !installed.plan.interface.requires.is_empty() || installed.plan.reads_home();
-        [
-            Some(self.peer.session.principal),
-            self.peer.verified.read_home(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|_| reads_home)
-        .map(|person| {
-            let home = self.live.application.homes.get(person.0);
-            (person.0, home.as_ref().map(Arc::downgrade))
-        })
-        .collect()
+        self.peer
+            .homes()
+            .filter(|_| reads_home)
+            .map(|person| {
+                let home = self.live.application.homes.get(person.0);
+                (person.0, home.as_ref().map(Arc::downgrade))
+            })
+            .collect()
     }
 }
 

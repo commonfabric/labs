@@ -222,7 +222,10 @@ impl DirectoryInputs {
     pub fn readable(
         &self,
         reader: &str,
-        admits: impl Fn(&FactoredLabel) -> bool,
+        (local, borrowed): (
+            impl Fn(&FactoredLabel) -> bool,
+            impl Fn(&FactoredLabel) -> bool,
+        ),
         labels: &LabelStore,
         time: u64,
         root_read: bool,
@@ -234,8 +237,8 @@ impl DirectoryInputs {
         bindings.iter().all(|(id, b)| match &b.source {
             Source::Reference(_) => references
                 .get(id)
-                .is_some_and(|r| root_read || r.readable(reader, &admits, time)),
-            _ => inputs::readable(b, labels, &admits, || keeps_readers(id)).is_some(),
+                .is_some_and(|r| root_read || r.readable(reader, &borrowed, time)),
+            _ => inputs::readable(b, labels, &local, || keeps_readers(id)).is_some(),
         })
     }
 

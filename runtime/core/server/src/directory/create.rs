@@ -3439,7 +3439,7 @@ impl Shared {
         let id = turn.id;
         self.wake_as(&mut turn.slot, id, peer, None).ok()?;
         let live = turn.slot.live.as_ref()?;
-        if !peer.read_access(live)?.can_read() || !peer.verified.unrestricted() {
+        if !peer.read_access(live)?.can_read() {
             return None;
         }
         let root = live

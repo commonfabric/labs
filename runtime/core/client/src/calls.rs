@@ -196,9 +196,6 @@ impl Client {
         if target.description.plan_hash.0 != plan {
             return Err(crate::Failure(json!({"status":"plan-changed"})).into());
         }
-        if target.export.needs_person {
-            return Err(usage("This verb requires a person").into());
-        }
         Box::pin(
             lease.submit_target(&mut outage, target, args, limits, id, None, &mut |_| {
                 Ok(false)

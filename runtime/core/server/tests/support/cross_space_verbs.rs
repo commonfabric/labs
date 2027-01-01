@@ -1538,6 +1538,26 @@ async fn a_called_verb_that_reads_no_home_runs_while_the_home_is_closed() {
     spaces.stop().await;
 }
 
+#[tokio::test]
+async fn a_called_verb_does_not_wait_for_a_home_outside_the_session() {
+    let (mut spaces, _) = beside_a_closed_home().await;
+    let limit = scope(&[10, 11], Covered::All, Ceiling::Owner);
+    let server = spaces.server.as_ref().unwrap();
+    let (mut limited, _) = server
+        .scoped(1, vec![], Some(limit.encode().unwrap()))
+        .await;
+    let event = spaces.exported("addOne", []);
+    let called = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        reply(&mut limited, event),
+    )
+    .await
+    .expect("The closed Home is outside the session");
+    assert_eq!(refused(&called), Some(ReasonClass::SCOPE), "{called:?}");
+    spaces.count(0.0).await;
+    spaces.stop().await;
+}
+
 /// The call is delivered as soon as the Home opens again. The person need not
 /// call twice.
 #[tokio::test]

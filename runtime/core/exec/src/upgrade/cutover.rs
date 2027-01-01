@@ -635,6 +635,7 @@ impl<'s> UpgradeSpace<'s> {
         };
         let options = BatchOptions {
             signer_keys: options.signer_keys,
+            delegates: options.delegates,
             signatures: options.signatures,
             call: options.call,
             coarse_time_ms: options.coarse_time_ms,

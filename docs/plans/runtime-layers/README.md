@@ -58,7 +58,7 @@ These give people the most:
 | 1.5 | The shopping list opens, and one private price reads "Not shown to you" | nothing |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2; specs#178, specs#158 |
 | 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 3.4 |
-| 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.2, 8.2 |
+| 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.2 |
 
 ## The order
 
@@ -92,13 +92,10 @@ only a part of the change needs it.
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
 | 2.2 | Data of a space carries the clause | 2.1 |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 3.2 | The kernel's release | 2.1 | specs#178, specs#158 | No caller |
-| 8.2 (part 2) | Pages for every session | Deploy the `cf` and harness that sign `Authority::Export` |  |  |
 | 13.2 | One text for each refusal |  |  | Its first text lands with 3.4, because it names `ReleasedByAction`. The check for a wished collection goes only after 1.6 |
 | 11.5b, 11.5c | `commonfabric/infra` removes both keys, then the fields go | 11.5a on every host | | 11.5a is the oldest build to go back to |
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
 | 17.2 | An approved function may read what it counts | 1.5, 17.1 |  | Somebody who watches a total sees it change when Ana votes. After 2.2, a released total may leave the space until 17.3. Until 17.4, review all code that calls such a function |
-
-Change 1.3 and the server part of 8.2 both edit `event.rs`. Land 1.3 first.
 
 ### Step 3
 
@@ -109,9 +106,9 @@ Change 1.3 and the server part of 8.2 both edit `event.rs`. Land 1.3 first.
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
 | 3.11 | A cursor reaches whoever may read it | 2.2 |  |  |
-| 8.12 | An agent finds what its person has | 8.2 |  |  |
+| 8.12 | An agent finds what its person has |  |  |  |
 | 10.5 | `sender` ends | 2.1, 2.2 | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
-| 8.9 | An agent states what it releases or whom it invites | 3.2, 8.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
+| 8.9 | An agent states what it releases or whom it invites | 3.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
 | 17.3 | A rule releases to the readers of the space | 3.2, 17.2 |  |  |
 | 17.4 | A function can ask for the whole list | 17.2 |  |  |
 | 14.3 | The address is shown | 2.1, 2.2, 3.2 | specs#172 | A private value in a Markdown link leaves unseen until this change. Open pages reload |
@@ -132,7 +129,7 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 13.3 | One word leaves rows out | 1.6 | A, E |  |
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
 | 7.2 | The harness asks | 3.4, 2.2 | specs#158 | Delegations that name `propose` need `ask` and `withdraw` |
-| 11.8 | Revisions have a label | 2.1, 8.2 | D | A save that would close a pattern for somebody who can open it is refused with `label` until 11.9 |
+| 11.8 | Revisions have a label | 2.1 | D | A save that would close a pattern for somebody who can open it is refused with `label` until 11.9 |
 | 14.4 | A private map draws no background | 14.3 | specs#172 | No pattern in the repository uses `cf-map` |
 
 In `calls.rs`, land 2.4 before 3.5. In `state.rs`, land 1.4 before 2.5.
@@ -171,7 +168,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 7.3 | Remove the proposals pattern | 7.2 | specs#158 | Drop the proposals in existing Homes; none ever ran. Removes the case of this pattern in `follow/recompile.rs` (LIFE-99) |
 | 7.4 | Remove the rest of the recognition | 7.3 | specs#158 |  |
 | 11.6b | Remove `Surface` and the endorsements | 7.3 | specs#158 |  |
-| 8.4 | A browser that belongs to an agent | 8.2, 3.5, [labs#10917](https://github.com/commonfabric/labs/pull/10917) |  |  |
+| 8.4 | A browser that belongs to an agent | 3.5, [labs#10917](https://github.com/commonfabric/labs/pull/10917) |  |  |
 | 8.8 | Standing instructions | 7.2 | §18.3.1.1 | A command covers one turn |
 | 8.10 | `agent()` checks that the words ask for the act | 8.9, 7.2 | F | Measure how often it asks without need |
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |

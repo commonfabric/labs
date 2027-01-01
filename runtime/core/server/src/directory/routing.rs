@@ -431,8 +431,16 @@ impl Peer {
         relay.replace(self.id, space, combined);
     }
 
+    pub(super) fn homes(
+        &self,
+    ) -> impl Iterator<Item = commonfabric_core_store::events::PrincipalId> {
+        crate::exec_core::roots::Homes::sources(self.session.principal, Some(&self.verified))
+            .into_iter()
+            .flatten()
+    }
+
     pub(super) fn uses_home(&self, id: SpaceId) -> bool {
-        self.session.principal.0 == id || self.verified.read_home().is_some_and(|p| p.0 == id)
+        self.homes().any(|p| p.0 == id)
     }
 
     pub(super) fn reader(
@@ -604,7 +612,11 @@ impl Peer {
     }
 
     pub(super) fn permits_save(&self) -> bool {
-        !self.verified.bounded() && self.verified.permits(views::LINEAGE.0, "save")
+        self.verified.owner_metadata()
+            && self.verified.write_bound().is_none()
+            && self
+                .verified
+                .permits_role(views::LINEAGE.0, "save", Role::Owner)
     }
 
     pub(super) fn permits_follow(&self, name: &str) -> bool {
@@ -3256,10 +3268,7 @@ impl Shared {
             admission.outside = None;
             // How long a Home that this instance reads stays closed.
             let mut closed_for = None;
-            for source in [Some(peer.session.principal), peer.verified.read_home()]
-                .into_iter()
-                .flatten()
-            {
+            for source in peer.homes() {
                 if source.0 != id {
                     if let Err(error) = self.load_home(source.0) {
                         if error.is::<crate::interconnect::GateRefusal>()
@@ -5252,7 +5261,8 @@ impl Shared {
 
         let branch = extensions.branch;
         let membership = match &request {
-            Request::Describe(_)
+            Request::Editor(_)
+            | Request::Describe(_)
             | Request::Resolve(..)
             | Request::View(
                 ClientMessage::Subscribe(_)
@@ -5383,15 +5393,17 @@ impl Shared {
                 .and_then(|bytes| SpaceId::try_from(bytes).ok());
             if branch.is_none()
                 && access.is_owner()
-                && peer.verified.unrestricted()
-                && !peer.session.acts_for
+                && peer.verified.all_verbs()
+                && peer.verified.owner_metadata()
+                && peer.verified.write_bound().is_none()
                 && peer.verified.live(crate::lifecycle::now()).is_ok()
                 && let Some(target) = target
                 && live.inspect_plan(peer, target, |_, _| ()).is_some()
-                && live.core.designate_root(
+                && live.core.designate_root_with_provenance(
                     actor,
                     client_event_id,
                     commonfabric_core_ir::identity::Id::from_bytes(target),
+                    peer.provenance(),
                 )?
             {
                 let mut frames = BTreeMap::new();
@@ -5426,12 +5438,7 @@ impl Shared {
             return Ok(());
         }
         if let Request::Editor(control) = &request {
-            if peer.engine
-                && branch.is_none()
-                && access.can_read()
-                && peer.verified.unrestricted()
-                && !peer.session.acts_for
-            {
+            if peer.engine && branch.is_none() && access.can_read() {
                 let mut refused = None;
                 slot.update(|live| {
                     live.editor_turn(peer, control.clone(), &self.policy, permit, &mut refused)
@@ -5482,6 +5489,40 @@ impl Shared {
                         && !live.readers(instance)?.is_empty()
                     {
                         invocation = Some(super::engine::Invocation::Action);
+                    }
+                    if invocation.is_none() && !crate::exec_core::is_refresh(event) {
+                        let edit = event.handler == commonfabric_core_abi::collaborative::EDIT;
+                        let handler = commonfabric_core_ir::plan::HandlerId(event.handler);
+                        let refusal = if peer.verified.all_verbs() {
+                            None
+                        } else if edit {
+                            Some(ReasonClass::SCOPE)
+                        } else {
+                            let permitted = event
+                                .instance
+                                .as_slice()
+                                .try_into()
+                                .ok()
+                                .and_then(|id| live.instance_plan(peer, id, None))
+                                .is_some_and(|installed| {
+                                    super::application::permits_control(
+                                        &peer.verified,
+                                        &installed.plan,
+                                        handler,
+                                        super::follow::Revisions::Store(live.core.store()),
+                                    )
+                                });
+                            (!permitted).then_some(ReasonClass::SCOPE)
+                        };
+                        if let Some(class) = refusal {
+                            let mut batch = frame();
+                            batch.outcomes.push(EventOutcome {
+                                client_event_id: event.client_event_id.clone(),
+                                kind: crate::queue::rejected(class),
+                            });
+                            peer.send(batch.encode_batch(live.generation, &[])?);
+                            return Ok(());
+                        }
                     }
                     // Only dispatch diverts a press. The check for a Home
                     // dependency can classify it again before it runs.
@@ -5562,7 +5603,7 @@ impl Shared {
                 _ => false,
             };
             if session {
-                if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
+                if !access.can_read() {
                     peer.refuse(&request);
                     return Ok(());
                 }
@@ -5693,7 +5734,6 @@ impl Shared {
         // classes, including on the first one-shot read by a new member.
         if branch.is_none()
             && access.can_read()
-            && !peer.session.acts_for
             && let Request::View(ClientMessage::Subscribe(m), _) = &request
             && m.instance != live.instance
             && let Ok(instance) = m.instance.as_slice().try_into()
@@ -5930,10 +5970,8 @@ impl Shared {
                     let Some(rows) = rows else {
                         // A view that needs the closed Home for all that it
                         // shows opens when the Home does.
-                        let homes = [Some(actor), peer.verified.read_home()];
-                        let mut homes = homes.into_iter().flatten().map(|home| home.0);
                         if let Some(space) = demand.unread()
-                            && homes.any(|home| home == space)
+                            && peer.uses_home(space)
                         {
                             let wait = self.home_closed_for_ms(space);
                             peer.defer_for(&request, wait.unwrap_or(peer.limits.retry_after_ms));
@@ -7173,15 +7211,19 @@ impl Live {
                             if branch != demand.branch && !touched {
                                 return true;
                             }
-                            // A session can read the Home of the person it represents.
-                            // An incomplete page may recover on any change.
+                            // A personal row belongs to the viewer or the person
+                            // they read for in this space. An incomplete page
+                            // may recover on any change.
                             let complete = demand.branch.is_none()
                                 && !read.deferred
                                 && read.limit.is_none()
                                 && read.overlay.is_none()
                                 && read.missing_requests.is_empty()
                                 && !read.expiry.passed((crate::lifecycle::now() / 1000) as i64);
-                            spared = complete && person.is_some_and(|p| !peer.uses_home(p.0));
+                            spared = complete
+                                && person.is_some_and(|p| {
+                                    p != peer.session.principal && peer.reader(self) != Some(p)
+                                });
                             if !spared && !touched {
                                 if branch.is_some() {
                                     return true;
@@ -7846,12 +7888,7 @@ impl Peer {
     }
 
     pub(crate) fn provenance(&self) -> Option<commonfabric_core_store::space::Provenance> {
-        self.verified
-            .provenance()
-            .map(|p| commonfabric_core_store::space::Provenance {
-                delegate: PrincipalId(self.verified.principal().digest()),
-                delegation_ids: p.delegations,
-            })
+        self.verified.stored_provenance()
     }
 }
 
@@ -13444,7 +13481,7 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
     fn conditional_editor(before: &str, second: &str, show: bool) -> String {
         format!(
             r#"
-import {{handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type Text}} from "@commonfabric/pattern-language";
+import {{handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerUser,type Text}} from "@commonfabric/pattern-language";
 type Private = Confidential<Default<Text,"">,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
 interface PageState {{ a: Default<Text,"">; b: {second}; show: Default<boolean,{show}>; title: Default<string,"Page"> }}
 const fill = handler<{{value:string}},Pick<PageState,"b">>(({{value}},s)=>{{s.b=value;}});
@@ -14102,6 +14139,51 @@ export const Page=pattern((s:PatternState<State>)=>({
             verb: card.verb,
             plan: live.instance_plan(owner, instance, None).unwrap(),
         })
+    }
+
+    #[test]
+    fn a_reader_can_edit_the_text_in_their_own_editor() -> HostResult<()> {
+        let source = conditional_editor("", r#"PerUser<Default<Text,"">>"#, true);
+        with_editor_page(
+            &source,
+            |shared, turn, [(owner, inbox), (reader, messages)], page| {
+                grant_role(
+                    turn.slot.live.as_mut().unwrap(),
+                    owner,
+                    2,
+                    reader,
+                    Role::Reader,
+                )?;
+                let root = crate::http::root_view(&page.plan.plan).unwrap().0;
+                open_view(shared, turn, reader, messages, page.instance, root, 1)?;
+                let editor = &placed_editors(turn.id, &page, 1)[0];
+                assert!(type_into(
+                    shared,
+                    turn,
+                    reader,
+                    messages,
+                    &page,
+                    editor,
+                    (51, "typed")
+                )?);
+                assert_eq!(
+                    ask_editor(shared, turn, reader, messages, editor, Action::Snapshot)?,
+                    Update::Snapshot {
+                        version: 1,
+                        value: "typed".encode_utf16().collect(),
+                    }
+                );
+                open_view(shared, turn, owner, inbox, page.instance, root, 1)?;
+                assert_eq!(
+                    ask_editor(shared, turn, owner, inbox, editor, Action::Snapshot)?,
+                    Update::Snapshot {
+                        version: 0,
+                        value: vec![],
+                    }
+                );
+                Ok(())
+            },
+        )
     }
 
     #[test]
@@ -15130,14 +15212,36 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
             )?;
             Ok(output.try_recv()?.0)
         };
-        for (case, principal) in [
-            (AuthorityCase::UnboundedDelegate, 5),
-            (AuthorityCase::UnboundedDelegate, 2),
-            (AuthorityCase::Bound(&[2]), 2),
-            (AuthorityCase::Direct, 6),
+        for (case, permitted) in [
+            (AuthorityCase::UnboundedDelegate, true),
+            (AuthorityCase::Bound(&[2]), true),
+            (AuthorityCase::Bound(&[]), false),
+            (AuthorityCase::DelegateWriter, false),
+        ] {
+            let (_lease, peer, _) = connect_as(&host, case, 2);
+            assert_eq!(peer.permits_save(), permitted);
+        }
+        for (case, principal, visible) in [
+            (AuthorityCase::UnboundedDelegate, 5, true),
+            (AuthorityCase::UnboundedDelegate, 2, true),
+            (AuthorityCase::Bound(&[2]), 2, true),
+            (AuthorityCase::Bound(&[]), 2, false),
+            (AuthorityCase::UnboundedDelegate, 6, false),
+            (AuthorityCase::Direct, 6, false),
         ] {
             let (_lease, peer, mut denied) = connect_as(&host, case, principal);
             for plan_hash in [hash, [0; 32]] {
+                if visible && plan_hash == hash {
+                    let reply = request(&mut turn, &peer, &mut denied, 8, plan_hash)?;
+                    assert!(matches!(
+                        SourceMessage::decode(&reply),
+                        Some(SourceMessage::SourceReply {
+                            result: SourceResult::Found { .. },
+                            ..
+                        })
+                    ));
+                    continue;
+                }
                 assert_eq!(
                     request(&mut turn, &peer, &mut denied, 8, plan_hash)?,
                     SourceMessage::SourceReply {

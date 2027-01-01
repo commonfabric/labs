@@ -309,8 +309,9 @@ impl Live {
         actor: PrincipalId,
         peer: Option<&Peer>,
     ) -> BTreeMap<SpaceId, u64> {
-        let person = peer.and_then(|peer| peer.verified.read_home());
-        let homes = [Some(actor), person].into_iter().flatten();
+        let homes = crate::exec_core::roots::Homes::sources(actor, peer.map(|p| &p.verified))
+            .into_iter()
+            .flatten();
         let homes = homes.filter(|home| home.0 != self.core.space_id());
         let directory = self.application.directory.upgrade();
         let closed = homes.filter_map(|home| {

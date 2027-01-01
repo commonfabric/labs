@@ -509,7 +509,19 @@ pub(crate) fn execute(
     };
     let (ingress, branch, legacy_reasons) = match origin {
         #[cfg(not(target_arch = "wasm32"))]
-        ExecutionOrigin::Editor(_) | ExecutionOrigin::Setter(_) => (0, Observed::default(), false),
+        ExecutionOrigin::Editor(_) => {
+            let trigger = evaluator.trigger.map(|label| labels.observed(label));
+            (
+                0,
+                trigger
+                    .transpose()
+                    .map_err(|_| crate::Refusal::Refused)?
+                    .unwrap_or_default(),
+                false,
+            )
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        ExecutionOrigin::Setter(_) => (0, Observed::default(), false),
         ExecutionOrigin::Event(ingress, _) => {
             let trigger = evaluator.trigger.map(|label| labels.observed(label));
             let trigger = trigger.transpose().map_err(|_| crate::Refusal::Refused)?;

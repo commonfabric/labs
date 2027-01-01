@@ -713,8 +713,9 @@ identifier and the step, and it keeps no journal.
   instance on an earlier version writes to a field that a save removed. Only
   the reply to that event says that a value is not kept (CALL-31). It names
   the field for a reader of that revision, including a program without an
-  open page. A session with a read bound gets no name. A `sender` whose row does not name them
-  gets no such notice. Refuse too many names and names that are too long.
+  open page. A session whose read limit excludes the source gets no name.
+  A `sender` whose row does not name them gets no such notice. Refuse too
+  many names and names that are too long.
 
 ## Interfaces to other modules
 

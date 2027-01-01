@@ -1231,12 +1231,7 @@ pub(super) fn invocation(
     sender: bool,
 ) -> Option<Invocation> {
     let export = Invocation::Export(VerbId(event.handler));
-    if sender
-        || !peer.engine
-        || peer.session.acts_for
-        || !peer.verified.unrestricted()
-        || peer.verified.calls_export(event)
-    {
+    if sender || !peer.engine || peer.verified.calls_export(event) {
         return Some(export);
     }
     let Ok(instance) = event.instance.as_slice().try_into() else {
@@ -1258,8 +1253,17 @@ pub(super) fn invocation(
     if crate::exec_core::is_refresh(event) {
         return directory_mounted.then_some(Invocation::Action);
     }
+    // The queue commits only the events of writers. The directory checks
+    // the role each field needs, including a reader's own text.
+    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer);
+    // The directory writer joins the signed caveats to the session floor
+    // for the trigger, supplied values and recorded arguments.
+    let stated = crate::lifecycle::statement::read(&event.statement)
+        .ok()
+        .flatten();
+    let caveats = crate::lifecycle::statement::write_floor(None, stated.as_ref()).is_some();
     if event.handler == commonfabric_core_abi::collaborative::EDIT {
-        return directory_mounted.then_some(Invocation::Action);
+        return (directory_mounted || admits_reader || caveats).then_some(Invocation::Action);
     }
     if event.plan != Some(installed.hash.0) && applied_control(event).is_some() {
         return Some(Invocation::Action);
@@ -1331,9 +1335,8 @@ pub(super) fn invocation(
             .upgrade()
             .is_some_and(|directory| directory.remote.connected())
         && live.has_presentation(peer, 0, instance, &installed);
-    // The queue commits only the events of writers.
-    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer);
     (directory_only
+        || caveats
         || admits_reader
         || directory_mounted
         || live.embedding_keys_enabled(&installed.plan)
@@ -1521,6 +1524,18 @@ impl Connecting<'_> {
                 .core
                 .get_mut()
                 .prepare_writer(&mut store, paused.labels_mut(), actor)?;
+            if writing && let Some(proof) = peer.provenance() {
+                let mut classes = crate::exec_core::delegate_labels(actor, proof.delegate).to_vec();
+                if let Some(bound) = peer.verified.write_bound() {
+                    classes.push(crate::exec_core::submission_label(
+                        actor,
+                        proof.delegate,
+                        Some(&bound),
+                    ));
+                    classes.push(bound);
+                }
+                paused.labels_mut().intern_labels(&mut store, &classes)?;
+            }
         }
         let queue = &engine.queue;
         engine.clients.retain(|_, c| {

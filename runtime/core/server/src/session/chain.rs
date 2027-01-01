@@ -864,6 +864,7 @@ impl Verified {
 
     pub(crate) fn read_home(&self) -> Option<PrincipalId> {
         self.reader(&self.read.as_ref()?.1.reads_for_principal.digest())
+            .filter(|_| self.admits_read_home())
     }
 
     pub(crate) fn admits_read_label(&self, label: &Label) -> bool {
@@ -966,6 +967,15 @@ impl Verified {
         scope.spaces == Covered::All && scope.role == Ceiling::Owner
     }
 
+    /// Whether a scan can see every space and label that its principal can.
+    pub(crate) fn reads_every_space(&self) -> bool {
+        let scope = &self.authority.scope;
+        self.cap().can_read()
+            && scope.spaces == Covered::All
+            && scope.reads.is_none()
+            && !self.has_read_grant()
+    }
+
     pub(crate) fn unrestricted(&self) -> bool {
         let scope = &self.authority.scope;
         !self.authority.acts_for
@@ -984,6 +994,11 @@ impl Verified {
             .scope
             .spaces
             .contains(&crate::auth::did(id).parse().expect("canonical DID"))
+    }
+
+    /// An action without an exported verb is outside any list of named verbs.
+    pub(crate) fn all_verbs(&self) -> bool {
+        self.authority.scope.verbs == Covered::All
     }
 
     pub(crate) fn permits(&self, lineage: LineageId, verb: &str) -> bool {
@@ -1011,7 +1026,7 @@ impl Verified {
     }
 
     /// Whether the read delegation admits what the person's home governs.
-    pub(crate) fn admits_read_home(&self) -> bool {
+    fn admits_read_home(&self) -> bool {
         self.read.as_ref().is_some_and(|(_, r)| {
             r.scope
                 .reads
@@ -1285,6 +1300,15 @@ impl Verified {
             return Err(ReasonClass::SCOPE);
         }
         Ok(self.provenance())
+    }
+
+    /// The last delegate and the chain that authorized the stored event.
+    pub(crate) fn stored_provenance(&self) -> Option<commonfabric_core_store::space::Provenance> {
+        self.provenance()
+            .map(|proof| commonfabric_core_store::space::Provenance {
+                delegate: PrincipalId(self.principal().digest()),
+                delegation_ids: proof.delegations,
+            })
     }
 
     pub(crate) fn provenance(&self) -> Option<Provenance> {

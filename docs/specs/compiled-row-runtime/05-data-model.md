@@ -460,6 +460,9 @@ core reads the wish from a _root instance_.
   says, whether the root exports the list as one value or as a view with a
   row for each item. Any other wish takes the whole value of a field, so a
   record inside it has exactly the wisher's type.
+  A handler that reads a wish from `home` outside the session's space
+  scope gets `scope`, even for an optional input. The server does not open
+  that Home or wait for it to reopen to answer the wish.
   Where the source space does not exist, has no root instance, or exports
   no such name, the space offers nothing: the input reads as `undefined`
   if its type includes that, and is unavailable otherwise. Where the

@@ -63,6 +63,16 @@ fn release_bytes_in(s: &Snapshot<'_>, hash: PlanHash) -> binding::Result<Option<
     }
 }
 
+/// Reads the committed replacement for a lineage in the event's snapshot.
+pub fn replacement_map(s: &Snapshot<'_>, lineage: LineageId) -> binding::Result<Option<Vec<u8>>> {
+    Ok(
+        match projection::get_in(s, MAPS, lineage.0)?.and_then(|mut r| r.fields.remove(&1)) {
+            Some(Value::Bytes(bytes)) => Some(bytes),
+            _ => None,
+        },
+    )
+}
+
 /// The bytes of a plan that the space holds. A part of a release can be stored
 /// with the release alone.
 pub fn executable_bytes(s: &Snapshot<'_>, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
@@ -307,14 +317,7 @@ impl SpaceInstance {
     }
 
     pub fn replacement_map(&self, lineage: LineageId) -> binding::Result<Option<Vec<u8>>> {
-        Ok(
-            match projection::get(&self.store, MAPS, lineage.0)?
-                .and_then(|mut r| r.fields.remove(&1))
-            {
-                Some(Value::Bytes(bytes)) => Some(bytes),
-                _ => None,
-            },
-        )
+        self.store.read(|s| replacement_map(s, lineage))
     }
 
     pub fn running(&self, lineage: LineageId) -> Option<Saved> {

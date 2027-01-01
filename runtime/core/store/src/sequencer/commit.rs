@@ -130,6 +130,7 @@ impl PreparedBatch {
         epoch: u64,
         plane: PlaneApplication<'_, '_>,
         derive: &mut Option<&mut dyn super::DeriveHook>,
+        delegates: &BTreeMap<u64, crate::space::Provenance>,
     ) -> Result<BatchReport> {
         // Only the settlement's direct writes need a second journal. The
         // sequencer already captures the row overlay and its prior images.
@@ -229,6 +230,9 @@ impl PreparedBatch {
 
         for (event, retry_key) in &self.events {
             write_event(writer, batch, event, retry_key.as_deref())?;
+            if let Some(proof) = delegates.get(&event.ingress) {
+                writer.record_provenance(event.ingress, proof)?;
+            }
             if event.outcome.applied() {
                 report.accepted += 1;
             } else {

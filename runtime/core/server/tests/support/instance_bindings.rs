@@ -828,14 +828,17 @@ fn bound_labels(first: &FirstMessage) -> Vec<Label> {
         .unwrap()
 }
 
+fn shared_with(other: u8) -> Label {
+    Label {
+        confidentiality: vec![vec![Atom::User(did(&id(1))), Atom::User(did(&id(other)))]],
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn a_read_only_field_requires_both_the_edge_and_provider_clauses() {
     let dir = tempfile::tempdir().unwrap();
-    let readers = |other| Label {
-        confidentiality: vec![vec![Atom::User(did(&id(1))), Atom::User(did(&id(other)))]],
-        ..Default::default()
-    };
-    let link = field_reference(dir.path(), readers(2), Some(readers(3))).await;
+    let link = field_reference(dir.path(), shared_with(2), Some(shared_with(3))).await;
     let first = shows(link.read(1).await, "bound");
     let labels = bound_labels(&first);
     assert_eq!(labels.len(), 1);
@@ -844,6 +847,30 @@ async fn a_read_only_field_requires_both_the_edge_and_provider_clauses() {
         assert!(matches!(link.read(viewer).await, ServerMessage::Refusal(_)));
     }
     link.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_reference_checks_the_sessions_limit_on_the_edge_and_the_field() {
+    // The limit names the second person. In the second case it covers
+    // the link but still leaves the field above the limit.
+    for (edge, field) in [(alice(), None), (shared_with(2), Some(shared_with(3)))] {
+        let dir = tempfile::tempdir().unwrap();
+        let link = field_reference(dir.path(), edge, field).await;
+        let (space, instance) = link.consumer;
+        let view = link.page.views.active["entry#Page.[UI]"];
+        for (name, private, mut tab) in programs(&link.server).await {
+            let reply = open_view(&mut tab, subscription(space, instance, view)).await;
+            if private {
+                shows(reply, "bound");
+            } else {
+                assert!(
+                    matches!(reply, ServerMessage::Refusal(_)),
+                    "{name}: {reply:?}"
+                );
+            }
+        }
+        link.server.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -3256,8 +3283,7 @@ async fn a_program_reads_the_texts_of_the_main_page_on_another_page() {
     server.stop().await;
 }
 
-/// Exports that each read one export of the main page. An agent can read these, and not a
-/// page with a template.
+/// Each output reads one export of the main page.
 const EXPORTS_PRIVATE_TEXTS: &str = r#"
 import {isUnavailable,pattern,type Confidential,type PatternState,type Wish} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
@@ -7476,10 +7502,10 @@ async fn a_button_does_not_write_a_field_that_needs_a_reviewed_press() {
     server.stop().await;
 }
 
-// SHARE-22. A reader can send a declared verb from a page. A session that acts
-// for that reader gets no page, and cannot send the page's event without one.
+// SHARE-22. The reader and the session acting for them can use the
+// declared sender verb from a page. Both need the control for a press.
 #[tokio::test]
-async fn a_session_that_acts_for_a_reader_presses_no_button() {
+async fn a_reader_and_their_agent_can_press_a_mounted_vote_button() {
     let source = r#"
 import {type AdmitsSender,handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
 type State={votes:Default<{text:string}[],[]>};
@@ -7514,27 +7540,30 @@ export const Page=pattern((s:PatternState<State>)=>{
     assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
     let reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
     let view = lock.views.active["entry#Page.[UI]"];
-    assert_hidden(&mut agent, app, view).await;
-    let (space, instance) = (app.0.to_vec(), app.1.to_vec());
-    let (mut page, _) = socket::subscription(reader, space, instance, false, view).await;
-    let mut outcomes = vec![];
-    for (n, socket) in [(11, &mut agent), (12, &mut page)] {
+    let vote = |n| {
         let mut press = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
         press.plan = Some(plan.0);
         press.handler = lock.handlers.active["entry#vote"];
-        outcomes.push(invoke(socket, press).await.outcomes.remove(0).kind);
+        press
+    };
+    let unmounted = invoke(&mut agent, vote(10)).await;
+    assert!(
+        matches!(&unmounted.outcomes[0].kind, Outcome::Refused { reason }
+            if reason.class() == ReasonClass::NotFound),
+        "{unmounted:?}"
+    );
+    for (n, session) in [(11, agent), (12, reader)] {
+        let (mut tab, _) =
+            socket::subscription(session, app.0.to_vec(), app.1.to_vec(), false, view).await;
+        let reply = invoke(&mut tab, vote(n)).await;
+        assert!(
+            matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+            "{reply:?}"
+        );
     }
-    assert!(
-        matches!(&outcomes[0], Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
-        "{outcomes:?}"
-    );
-    assert!(
-        matches!(outcomes[1], Outcome::Committed { .. }),
-        "{outcomes:?}"
-    );
     let count = lock.views.active["entry#Page.count"];
     let count = rows(&mut owner, app, count, None).await;
-    assert_value(&count, Value::number(1.));
+    assert_value(&count, Value::number(2.));
     server.stop().await;
 }
 
@@ -13993,10 +14022,8 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
     for (name, app, lock) in &pages {
         // The owner, the owner's agent, a reader of both spaces, and a session of
         // that reader which reads the first space for the owner. A limit names the
-        // reader or the owner, and the limit of a grant nobody. An agent and a
-        // session with a limit are programs,
-        // because the server opens no page for them in a browser (change 8.2 of
-        // docs/plans/runtime-layers).
+        // reader or the owner, and the limit of a grant nobody. The agent
+        // and the sessions with a limit use the row protocol here.
         let sessions = [
             (1, vec![], None, None),
             (1, vec![], limit(second()), None),

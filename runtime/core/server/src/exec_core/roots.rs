@@ -73,6 +73,15 @@ pub(crate) struct Homes {
 const MISFITS: usize = 1024;
 
 impl Homes {
+    /// The Homes a wish can read, in lookup order. A read grant has its own
+    /// scope and limit. An inaccessible Home cannot delay a wish or shadow
+    /// the answer from the other Home.
+    pub(crate) fn sources(actor: PrincipalId, auth: Option<&Verified>) -> [Option<PrincipalId>; 2] {
+        let own =
+            auth.is_none_or(|v| v.covers(&actor.0) && v.cap().can_read() && v.owner_metadata());
+        [own.then_some(actor), auth.and_then(Verified::read_home)]
+    }
+
     /// For a read on a copy of a space. It offers no home, and the copy notes
     /// when a plan looks for one.
     pub(crate) fn reading_copy(&self, copied: commonfabric_core_store::binding::Copied) -> Self {
@@ -173,10 +182,7 @@ impl Homes {
         auth: Option<&Verified>,
         handle: Id,
     ) -> Option<ExternalInstance> {
-        for principal in [Some(actor), auth.and_then(Verified::read_home)]
-            .into_iter()
-            .flatten()
-        {
+        for principal in Self::sources(actor, auth).into_iter().flatten() {
             if let Some(home) = self.get(principal.0)
                 && let Some(&target) = home.externals.get(&handle)
             {
@@ -205,8 +211,7 @@ impl Homes {
         labels: &mut LabelStore,
     ) -> HostResult<()> {
         let mut missing = Vec::new();
-        let person = auth.and_then(Verified::read_home);
-        for principal in [Some(actor), person].into_iter().flatten() {
+        for principal in Self::sources(actor, auth).into_iter().flatten() {
             if let Some(home) = self.get(principal.0) {
                 for label in home.classes.values() {
                     if class(labels, label.clone()).is_err() {
@@ -233,7 +238,7 @@ impl Homes {
         plan: &ExecutablePlan,
         parts: &[lookups::Lookup],
     ) -> Option<PrincipalId> {
-        let person = auth.read_home().filter(|_| auth.admits_read_home())?;
+        let person = auth.read_home()?;
         plan.inputs
             .values()
             .filter_map(|i| i.wish.as_ref())
@@ -278,16 +283,16 @@ impl Homes {
             copied.refuse(commonfabric_core_store::binding::Refused::Missing("a home"));
         }
         let address = address(actor);
-        let covered = verified.is_none_or(|v| v.covers(&actor.0));
-        let waits = self.waits(actor.0);
-        if waits && covered && verified.is_none_or(Verified::owner_metadata) {
+        let [own, _] = Self::sources(actor, verified);
+        if own.is_some() && self.waits(actor.0) {
             world.wishes.close(address, actor.0);
             return WishInputs::default();
         }
         // Only a directory lookup can establish that this principal has no
         // home yet. A missing snapshot or a refused export stays unavailable.
-        if self.heads.get(actor.0).is_none()
-            && verified.is_some_and(|auth| auth.unrestricted() && !auth.has_read_grant())
+        if own.is_some()
+            && self.heads.get(actor.0).is_none()
+            && verified.is_some_and(|auth| !auth.has_read_grant())
             && plan.inputs.values().any(|def| optional_home(plan, def))
             && matches!(
                 self.snapshots.read().expect("home snapshots").get(&actor.0),
@@ -302,10 +307,7 @@ impl Homes {
         }
         // A session that may not read the home does not learn whether it
         // offers something.
-        let offers = match covered && !waits {
-            true => self.find(actor.0),
-            false => Offers::Unknown,
-        };
+        let offers = own.map_or(Offers::Unknown, |principal| self.find(principal.0));
         let nothing = matches!(offers, Offers::Nothing);
         let own = match offers {
             Offers::From(home) => Some(home),
@@ -339,16 +341,16 @@ impl Homes {
                 };
             }
         }
-        if let Some(root) = own
-            && verified.is_none_or(Verified::owner_metadata)
-        {
+        if let Some(root) = own {
             world.wishes.designate(address, root.clone());
             return WishInputs {
                 root: Some(root),
                 ..Default::default()
             };
         }
-        if nothing {
+        if verified.is_some_and(|v| !v.covers(&actor.0)) {
+            world.wishes.outside_scope(address);
+        } else if nothing {
             world.wishes.no_root(address);
         } else {
             world.wishes.unread(address);
@@ -1381,8 +1383,9 @@ impl Roots {
         actor: ActingSession,
         labels: &LabelStore,
         time: u64,
+        limit: Option<&ReadLimit>,
     ) -> impl Fn(&FactoredLabel) -> bool + use<> {
-        let own = crate::describe::clearance_at(actor.principal, labels, time, None);
+        let own = crate::describe::clearance_at(actor.principal, labels, time, limit);
         let granted = self.reader(actor).map(|person| {
             let grant = self.sessions[&actor.id].reading_as(person, self.space, &self.roles);
             let principal = commonfabric_core_kernel::make_principal(time, &grant.facts);
@@ -1553,14 +1556,11 @@ impl Roots {
             policy.space_members = self.roles.participants(actor.principal).unwrap_or_default();
         }
         if let Some(person) = self.reader(actor).or_else(|| {
-            auth.read_home()?;
+            let [own, person] = Homes::sources(actor.principal, Some(auth));
+            person?;
+            let profile = own.and_then(|p| self.homes.get(p.0));
             self.homes
-                .fallback(
-                    self.homes.get(actor.principal.0).as_deref(),
-                    auth,
-                    plan,
-                    &parts(),
-                )
+                .fallback(profile.as_deref(), auth, plan, &parts())
                 .map(|(p, _)| p)
         }) {
             policy.access.granted = Some(auth.reading_as(person, self.space, &self.roles));
@@ -1690,8 +1690,8 @@ impl Roots {
 
     /// What the Homes that a page of this session can read offer now.
     pub(super) fn home_offers(&self, actor: ActingSession) -> [Option<Arc<Snapshot>>; 2] {
-        let person = self.sessions.get(&actor.id).and_then(Verified::read_home);
-        [Some(actor.principal), person].map(|id| self.homes.get(id?.0))
+        Homes::sources(actor.principal, self.sessions.get(&actor.id))
+            .map(|id| self.homes.get(id?.0))
     }
 
     /// Whether a Home published another snapshot while a page was loading.

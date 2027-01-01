@@ -1163,7 +1163,7 @@ impl Destinations {
         {
             return Some(());
         }
-        if installed.branch.is_some() || !peer.direct() {
+        if installed.branch.is_some() || peer.direct_read(live).is_none() {
             *self = Self::default();
             live.release_links(peer, plan, image, dependencies);
             return Some(());

@@ -106,7 +106,12 @@ struct Board<'a> {
 }
 
 impl Board<'_> {
-    async fn run(&self, root: &Path, force_directory: Option<Arc<AtomicUsize>>) -> ResultOfPress {
+    async fn run(
+        &self,
+        root: &Path,
+        force_directory: Option<Arc<AtomicUsize>>,
+        scope: Option<commonfabric_core_identity::Scope>,
+    ) -> ResultOfPress {
         let policy = CreationPolicy {
             force_directory,
             ..Default::default()
@@ -143,7 +148,12 @@ impl Board<'_> {
                 assert_ne!(hash, self.hash);
             }
         }
-        let (mut page, _) = socket::connect_view(addr, 7, hash, self.person, false, view).await;
+        let (mut page, _) = if let Some(scope) = scope {
+            let open = socket::agent(addr, self.person, scope).await;
+            socket::view_in(open, addr, 7, hash, false, view).await
+        } else {
+            socket::connect_view(addr, 7, hash, self.person, false, view).await
+        };
         let name = match self.press {
             Press::Button(name) => name,
             Press::Older => "add",
@@ -315,8 +325,8 @@ async fn compare(
     stopped::copy_world(dir.path(), other.path());
     let count = Arc::new(AtomicUsize::new(0));
     let runs = async {
-        let ordinary = board.run(dir.path(), None).await;
-        let directory = board.run(other.path(), Some(count.clone())).await;
+        let ordinary = board.run(dir.path(), None, None).await;
+        let directory = board.run(other.path(), Some(count.clone()), None).await;
         // The dependency case sends the earlier press as well.
         let earlier = usize::from(matches!(press, Press::Dependent));
         assert_eq!(
@@ -641,6 +651,42 @@ async fn a_button_calls_a_member_in_the_space() {
     let [queue, directory] = compare(CARDS, 1, Press::Member, true).await;
     queue.commits();
     assert_eq!(queue, directory);
+}
+
+#[tokio::test]
+async fn a_delegated_button_needs_the_verb_it_calls_on_a_member() {
+    use commonfabric_core_identity::{Covered, Scope};
+    let source = CARDS.replace(
+        "return { [UI]: <div>\n    {s.cards",
+        "return { pin, [UI]: <div>\n    {s.cards",
+    );
+    let plan = compile_board(&source);
+    let dir = tempfile::tempdir().unwrap();
+    let members = gesture::Harness::seed_members(dir.path(), &plan, &[1, 2], None);
+    installed::home(dir.path(), 1);
+    let (reader, hash) = decode_hashed_executable(&plan.plan_bytes).unwrap();
+    let board = Board {
+        source: &source,
+        hash,
+        lock: plan.updated_lock,
+        person: 1,
+        press: Press::Member,
+        member: Some(members["Note"].0),
+    };
+    let scope = Scope {
+        verbs: Covered::Only(vec![(reader.header.lineage.0, "pin".into())]),
+        ..Scope::ALL
+    };
+    let other = tempfile::tempdir().unwrap();
+    stopped::copy_world(dir.path(), other.path());
+    board
+        .run(dir.path(), None, Some(scope))
+        .await
+        .refuses(ReasonClass::SCOPE);
+    board
+        .run(other.path(), None, Some(Scope::ALL))
+        .await
+        .commits();
 }
 
 #[tokio::test]

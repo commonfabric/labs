@@ -178,6 +178,7 @@ async fn source_visibility() {
         store.park().unwrap();
     }
     let source = source.unwrap();
+    installed::home(&root, 6);
     let (addr, stop, task) = installed::serve(&root).await;
     let (mut a, first) = connect(addr, 1, hash, 1, true).await;
     let (mut b, plain) = connect(addr, 2, hash, 1, true).await;
@@ -227,6 +228,39 @@ async fn source_visibility() {
             ..
         }
     ));
+    use commonfabric_core_identity::{Role, Scope};
+    let reader = Scope {
+        role: Role::Reader,
+        ..Scope::ALL
+    };
+    let bounded = Scope {
+        reads: Some(vec![socket::key(1).did().clone()]),
+        ..reader.clone()
+    };
+    let public = Scope {
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    for (person, scope, visible) in [
+        (1, Scope::ALL, true),
+        (1, reader, true),
+        (1, bounded, true),
+        (1, public, false),
+        (6, Scope::ALL, false),
+    ] {
+        let (mut agent, _) = socket::agent(addr, person, scope).await;
+        let reply = exchange(&mut agent, fetch(1, hash)).await;
+        let SourceMessage::SourceReply { result, .. } = reply else {
+            panic!("Expected source reply")
+        };
+        if visible {
+            assert!(
+                matches!(result, SourceResult::Found { bundle_hash, .. } if bundle_hash == source.bundle_hash)
+            );
+        } else {
+            assert!(matches!(result, SourceResult::Refused));
+        }
+    }
     let (mut c, _) = connect(addr, 3, parent_hash, 1, true).await;
     assert!(matches!(
         exchange(&mut c, fetch(3, child_hash)).await,

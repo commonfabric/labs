@@ -46,10 +46,11 @@ statement about one plan holds for the next. Production makes none. Following a
 release writes a row into `release_succession`, which only tests read.
 
 **Source.** `SpaceInstance::readable_revision` selects the revision for a
-source request, guest file or field name in a receipt. A reader or writer in
-their own unrestricted session can read the source of a pattern with a visible
-instance. An owner can also read an unused pattern. Revisions have no recorded
-label, so a session with a read bound can neither read nor save source
+source request, guest file or field name in a receipt. A session that can read
+the space can read the source of a pattern with a visible instance. An owner
+can also read an unused pattern. Saving and retrieving a save receipt require
+the owner's metadata and the save verb at the owner role. A session with a
+write bound cannot save a revision, which has no recorded label
 (`Live::source_revision`, `Peer::permits_save`, `save_recorded`).
 
 **Recovery.** Undo and recovery preserve the evidence of values from the
@@ -183,8 +184,9 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    source independently of any subscription. _Tests:_ `server/tests/source.rs`,
    `plan_files.rs`, `cf/tests`. A reader with `cf` reads source, lock and debug
    section of a pattern in use. Only an owner reads an unused pattern. A
-   stranger, a removed member, a member's agent and a session with a read
-   bound get the bytes of an unknown hash. _A person notices:_ `cf` and
+   member's agent reads within the same limits. A stranger, a removed member
+   and a session whose limit excludes the space get the bytes of an unknown
+   hash. _A person notices:_ `cf` and
    "New room" work for a member.
 8. **Revisions have a label.** Items 1 to 5 and 7 of the target, without the
    draft and the release: the class in the admin log, branch log and release
@@ -194,8 +196,8 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    source of a pattern (`report_trigger` in `event/issues.rs`,
    `connectors/http.rs`, `fits` in `compose.rs`), and gets the identifiers of
    the instance and of the event in their place. It gets no hash of the plan
-   either, because the hash depends on the text. Then `bounded` goes from
-   `source_request`, `permits_save` and `save_recorded`. Until change 9 an agent
+   either, because the hash depends on the text. Then `permits_save` can admit a session
+   with a write bound. Until change 9 an agent
    without a limit saves as `Unknown`, and a save that needs a release is
    refused with the reason `label`. _Tests:_ `source.rs`: an agent limited to
    the space saves, and Ben gets it; an agent limited to Ada saves in Ada's

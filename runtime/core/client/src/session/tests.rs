@@ -1207,7 +1207,7 @@ async fn an_event_takes_exactly_the_values_of_the_shared_file() -> Result<()> {
 
 /// Resolves one instance with an empty verb and a query backed by a separate view.
 async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
-    describe_export(peer, space, items_query()).await
+    describe_export(peer, space, items_query(), false).await
 }
 
 /// Describes a target with `query` and a verb.
@@ -1215,6 +1215,7 @@ async fn describe_export(
     peer: &mut Socket,
     space: Id,
     query: commonfabric_core_protocol::describe::Export,
+    needs_person: bool,
 ) -> Result<()> {
     use commonfabric_core_ir::plan::{LineageId, PlanHash};
     use commonfabric_core_protocol::{
@@ -1244,6 +1245,7 @@ async fn describe_export(
         event: Some(Type::Record(vec![])),
         result: Some(Type::Record(vec![])),
         callable: Some(Callable::Meets),
+        needs_person,
         ..query.clone()
     };
     let description = Described {
@@ -2004,6 +2006,28 @@ async fn signed_call(peer: &mut Socket) -> Result<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn a_pinned_call_leaves_press_evidence_to_the_server() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let target = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["reset".into()],
+    )?;
+    let id = [7; 32];
+    let principal = client.principal().digest();
+    let respond = async {
+        describe_export(&mut peer, principal, items_query(), true).await?;
+        assert_eq!(signed_call(&mut peer).await?, id);
+        send(&mut peer, 0, event_reply(3, id, committed())).await
+    };
+    let call = client.call_pinned(&target, json!({}), id, [5; 32], &[]);
+    let ((), reply) = timeout(TIMEOUT, async { tokio::try_join!(respond, call) }).await??;
+    assert_eq!(reply.json["status"], "committed");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_busy_call_is_resent_with_its_event_id_after_the_requested_delay() -> Result<()> {
     use commonfabric_core_protocol::protocol::Outcome;
     let dir = tempfile::tempdir()?;
@@ -2370,7 +2394,7 @@ async fn listed_items(
         vec!["items".into()],
     )?;
     let respond = async {
-        describe_export(&mut peer, client.principal().digest(), export).await?;
+        describe_export(&mut peer, client.principal().digest(), export, false).await?;
         let sub = subscription(&mut peer).await?;
         assert_eq!(sub.window.count, client.limits.window);
         send(&mut peer, 0, listed(3, &sub, ids, more)).await

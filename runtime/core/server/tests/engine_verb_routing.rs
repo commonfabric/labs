@@ -130,6 +130,10 @@ async fn expect_frame(
     let ServerMessage::Frame(frame) = message else {
         panic!("{message:?}")
     };
+    check_frame(frame, subscriptions, author)
+}
+
+fn check_frame(frame: FrameMessage, subscriptions: &[u32], author: Option<u8>) -> FrameMessage {
     assert_eq!(
         frame.outcomes.len(),
         usize::from(author.is_some()),
@@ -251,7 +255,14 @@ fn seed_source(source: &str, collide: bool) -> (tempfile::TempDir, PlanHash, Pla
         PlanAssets::load(&[path]).unwrap(),
         &[1, 2],
         Bootstrap {
-            inputs: bundle::singleton_inputs(&lock),
+            inputs: bundle::singleton_inputs(&lock)
+                .into_iter()
+                .filter(|[input, _, _]| {
+                    plan.inputs[&commonfabric_core_ir::plan::InputId(*input)]
+                        .wish
+                        .is_none()
+                })
+                .collect(),
             ..Default::default()
         },
     );
@@ -326,6 +337,7 @@ async fn a_template_writer_does_not_require_a_press_for_a_colliding_export() {
     let (plan, _) = decode_hashed_executable(&bytes).unwrap();
     let file = lock.handlers.active["entry#close"];
     assert!(plan.interface.reviewed_writers.contains(&HandlerId(file)));
+    installed::home(dir.path(), 1);
     let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
     let mut caller = board_caller(addr).await;
     let mut call = socket::browser_event(&caller, 7, hash, &[1; 32]);
@@ -335,6 +347,25 @@ async fn a_template_writer_does_not_require_a_press_for_a_colliding_export() {
     let outcome = receipt(&mut caller, &call).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     drop(caller);
+    let open = socket::agent(addr, 1, commonfabric_core_identity::Scope::ALL).await;
+    let (mut tab, _) = socket::view_in(
+        open,
+        addr,
+        7,
+        hash,
+        false,
+        lock.views.active["entry#Topics.[UI]"],
+    )
+    .await;
+    let mut press = socket::browser_event(&tab, 7, hash, &[2; 32]);
+    press.handler = HandlerId(file);
+    press.arguments.clear();
+    send(&mut tab, &press).await;
+    let refused = receipt(&mut tab, &press).await;
+    assert!(
+        matches!(&refused, Outcome::Rejected {reason} | Outcome::Refused {reason} if reason.class() == ReasonClass::Evidence),
+        "{refused:?}"
+    );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -448,14 +479,33 @@ async fn both_ordinary_and_explicit_calls_reach_an_unambiguous_verb() {
     signed_calls(false).await;
 }
 
+#[tokio::test]
+async fn a_delegated_browser_distinguishes_a_control_from_the_verb_with_its_number() {
+    let link = socket::delegation(1, commonfabric_core_identity::Scope::ALL);
+    signed_session_calls(true, socket::AGENT, &[link]).await;
+}
+
 async fn signed_calls(collide: bool) {
+    signed_session_calls(collide, 1, &[]).await;
+}
+
+async fn signed_session_calls(collide: bool, signer: u8, chain: &[Vec<u8>]) {
     use commonfabric_core_identity::sha256;
     use commonfabric_core_protocol::interaction as wire;
 
     let (dir, hash, lock, _) = seed_export(collide);
+    installed::home(dir.path(), 1);
     let (addr, stop, task) = installed::serve(dir.path()).await;
-    let (mut browser, session) =
-        socket::signed_view(addr, 7, hash, 1, lock.views.active["entry#Topics.[UI]"]).await;
+    let (tab, token, session) = socket::signed_session(addr, signer, chain).await;
+    let (mut browser, _) = socket::view_in(
+        (tab, token),
+        addr,
+        7,
+        hash,
+        false,
+        lock.views.active["entry#Topics.[UI]"],
+    )
+    .await;
     let close = lock.handlers.active["entry#close"];
     let file = if collide {
         close
@@ -500,7 +550,7 @@ async fn signed_calls(collide: bool) {
             }),
             signature: vec![],
         };
-        signed.signature = socket::key(1)
+        signed.signature = socket::key(signer)
             .try_sign_cose(
                 &signed
                     .payload(session.session_anchor, None, sha256)
@@ -515,6 +565,217 @@ async fn signed_calls(collide: bool) {
         expect_update(&mut browser, Some(id), title).await;
     }
     drop(browser);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_control_uses_the_role_and_verb_of_its_own_handler() {
+    use commonfabric_core_identity::{Covered, Role as Ceiling, Scope};
+    let source = BOARD.replace(
+        "<button onClick={close(s)}>",
+        "<button onClick={file(s)}>File</button><button onClick={close(s)}>",
+    );
+    let (dir, hash, lock, file) = seed_source(&source, true);
+    let bytes = fs::read(dir.path().join(format!("{}.plan", socket::hex(&hash.0)))).unwrap();
+    let (plan, _) = decode_hashed_executable(&bytes).unwrap();
+    installed::home(dir.path(), 1);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let close = HandlerId(lock.handlers.active["entry#close"]);
+    let reader = Scope {
+        role: Ceiling::Reader,
+        ..Scope::ALL
+    };
+    let only_file = Scope {
+        verbs: Covered::Only(vec![(plan.header.lineage.0, "file".into())]),
+        ..Scope::ALL
+    };
+    for (id, scope, handler, allowed) in [
+        (1, reader, close, false),
+        (2, only_file.clone(), close, false),
+        (3, only_file, file, true),
+        (4, Scope::ALL, close, true),
+    ] {
+        let agent = socket::agent(addr, 1, scope).await;
+        let (mut tab, _) = socket::view_in(agent, addr, 7, hash, false, view).await;
+        let mut action = socket::browser_event(&tab, 7, hash, &[id; 32]);
+        action.arguments.clear();
+        action.handler = handler;
+        send(&mut tab, &action).await;
+        if allowed {
+            expect_update(
+                &mut tab,
+                Some(id),
+                if handler == close { "Closed" } else { "Filed" },
+            )
+            .await;
+        } else {
+            let refused = receipt(&mut tab, &action).await;
+            assert!(
+                matches!(&refused, Outcome::Rejected {reason} | Outcome::Refused {reason} if reason.class() == ReasonClass::SCOPE),
+                "{refused:?}"
+            );
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+fn board_that_wishes_for_a_topic() -> String {
+    BOARD
+        .replace("type BlobRef", "type Wish, type BlobRef")
+        .replace(
+            "type Board = {",
+            r#"type Board = { topic?: Wish<string,"home","topic">;"#,
+        )
+        .replace(
+            r#"Pick<Board, "title">>((_, s) => {
+  s.title = "Closed";"#,
+            r#"Pick<Board, "title" | "topic">>((_, s) => {
+  s.title = s.topic ?? "No topic";"#,
+        )
+}
+
+#[tokio::test]
+async fn an_optional_wish_distinguishes_a_missing_home_from_one_outside_the_session() {
+    use commonfabric_core_identity::{Covered, Scope};
+    let source = board_that_wishes_for_a_topic();
+    let (dir, hash, lock, _) = seed_source(&source, false);
+    installed::home(dir.path(), 1);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let here = Scope {
+        spaces: Covered::Only(vec![socket::key(7).did().clone()]),
+        ..Scope::ALL
+    };
+    for (id, scope) in [(1, here), (2, Scope::ALL)] {
+        let open = socket::agent(addr, 1, scope).await;
+        let (mut tab, _) = socket::view_in(
+            open,
+            addr,
+            7,
+            hash,
+            false,
+            lock.views.active["entry#Topics.[UI]"],
+        )
+        .await;
+        let mut action = socket::browser_event(&tab, 7, hash, &[id; 32]);
+        action.handler = HandlerId(lock.handlers.active["entry#close"]);
+        action.arguments.clear();
+        if id == 1 {
+            let denied = settle(&mut tab, &action).await;
+            assert!(
+                matches!(&denied, Outcome::Refused {reason} if reason.class() == ReasonClass::SCOPE),
+                "{denied:?}"
+            );
+        } else {
+            // The first turn can still hold the Home. Send the same press
+            // again when the server says the Home can answer.
+            let start = std::time::Instant::now();
+            let frame = loop {
+                send(&mut tab, &action).await;
+                let ServerMessage::Frame(frame) = socket::receive(&mut tab).await else {
+                    panic!("Expected the outcome of the press")
+                };
+                let Outcome::Busy { retry_after_ms } = frame.outcomes[0].kind else {
+                    break check_frame(frame, &[1], Some(id));
+                };
+                assert_eq!(frame.outcomes.len(), 1);
+                assert_eq!(frame.outcomes[0].client_event_id, action.id);
+                assert!(frame.deltas.is_empty());
+                assert!(start.elapsed().as_secs() < 90, "Home stayed busy");
+                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+            };
+            assert!(contains(&frame.deltas[0].delta, "No topic"), "{frame:?}");
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_read_limit_hides_even_the_absence_of_a_home_export() {
+    let source = board_that_wishes_for_a_topic()
+        .replace(
+            r#"title: Default<string, "">"#,
+            r#"title: Default<string, "Board">"#,
+        )
+        .replace("{s.draft}", r#"{s.topic ?? "No topic"}"#);
+    let (dir, hash, lock, _) = seed_source(&source, false);
+    installed::home(dir.path(), 1);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (owner, first) = socket::connect_view(addr, 7, hash, 1, true, view).await;
+    assert!(contains(&first.rows, "No topic"));
+
+    // Person 2 reads the board, but the Home of person 1 is private.
+    let limited = commonfabric_core_identity::Scope {
+        reads: Some(vec![socket::key(2).did().clone()]),
+        ..commonfabric_core_identity::Scope::ALL
+    };
+    let (mut agent, _) = socket::agent(addr, 1, limited).await;
+    let request = socket::subscribe(
+        installed::id(7).to_vec(),
+        owner.instance.to_vec(),
+        true,
+        view,
+    );
+    agent
+        .send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    // Only the part of the page that reads the wish is withheld.
+    let ServerMessage::First(page) = socket::receive(&mut agent).await else {
+        panic!("Expected the readable part of the board");
+    };
+    assert!(contains(&page.rows, "Board"));
+    assert!(!contains(&page.rows, "No topic"));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_wish_outside_scope_does_not_wait_for_a_closed_home() {
+    use commonfabric_core_identity::{Covered, Scope};
+    let source = board_that_wishes_for_a_topic();
+    let (dir, hash, lock, _) = seed_source(&source, false);
+    installed::home(dir.path(), 1);
+    let file = installed::path(dir.path(), 1);
+    fs::rename(&file, file.with_extension("aside")).unwrap();
+    fs::create_dir(&file).unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let scope = Scope {
+        spaces: Covered::Only(vec![socket::key(7).did().clone()]),
+        ..Scope::ALL
+    };
+    let url = format!("ws://{addr}/ws");
+    let (caller, token, _) = socket::open_session(
+        url,
+        1,
+        socket::browser(),
+        &[],
+        None,
+        vec!["base".into()],
+        Some(scope.encode().unwrap()),
+    )
+    .await;
+    let (mut caller, _) = socket::view_in(
+        (caller, token),
+        addr,
+        7,
+        hash,
+        false,
+        lock.views.active["entry#Topics.[UI]"],
+    )
+    .await;
+    let mut event = socket::browser_event(&caller, 7, hash, &[1; 32]);
+    event.handler = HandlerId(lock.handlers.active["entry#close"]);
+    event.arguments.clear();
+    let denied = settle(&mut caller, &event).await;
+    assert!(
+        matches!(&denied, Outcome::Refused {reason} if reason.class() == ReasonClass::SCOPE),
+        "{denied:?}"
+    );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -542,11 +803,43 @@ export const Topics = pattern((s:PatternState<Settings>)=>({
 }));
 "#;
     let (dir, hash, lock, file) = seed_source(source, false);
+    installed::home(dir.path(), 1);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let view = lock.views.active["entry#Topics.[UI]"];
     let (mut tab, first) = socket::connect_view(addr, 7, hash, 1, true, view).await;
     assert!(contains(&first.rows, "Initial"));
     assert!(!contains(&first.rows, "Unrelated"));
+    let limited = commonfabric_core_identity::Scope {
+        reads: Some(vec![socket::key(2).did().clone()]),
+        ..commonfabric_core_identity::Scope::ALL
+    };
+    // The only input on this page needs the private name. A limit to the
+    // other member covers the space but cannot supply that input.
+    let (mut agent, _) = socket::agent(addr, 1, limited).await;
+    let request = socket::subscribe(
+        socket::key(7).did().digest().to_vec(),
+        tab.instance.to_vec(),
+        true,
+        view,
+    );
+    agent
+        .send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(socket::receive(&mut agent).await, ServerMessage::Refusal(reply) if reply.reason == Refusal::Refused)
+    );
+    drop(agent);
+    // An agent with access to just this space sees the person's own rows
+    // here, including later changes, without access to the person's Home.
+    let here = commonfabric_core_identity::Scope {
+        spaces: commonfabric_core_identity::Covered::Only(vec![socket::key(7).did().clone()]),
+        ..commonfabric_core_identity::Scope::ALL
+    };
+    let open = socket::agent(addr, 1, here).await;
+    let (mut scoped, page) = socket::view_in(open, addr, 7, hash, true, view).await;
+    assert!(contains(&page.rows, "Initial"));
+    assert!(!contains(&page.rows, "Unrelated"));
     let mut update = socket::browser_event(&tab, 7, hash, &[1; 32]);
     update.handler = file;
     update.arguments.clear();
@@ -554,6 +847,10 @@ export const Topics = pattern((s:PatternState<Settings>)=>({
     let frame = expect_subscription_update(&mut tab, &[1], Some(1), "Updated").await;
     assert!(!contains(&frame.deltas[0].delta, "Unrelated"));
     deliver(first, frame);
+    let frame = expect_subscription_update(&mut scoped, &[1], None, "Updated").await;
+    assert!(!contains(&frame.deltas[0].delta, "Unrelated"));
+    deliver(page, frame);
+    drop(scoped);
     drop(tab);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
