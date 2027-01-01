@@ -39,6 +39,7 @@ use tokio::time::{Instant, timeout};
 use super::{
     cluster::{AUTHORITY, Cluster, Page, Peers, Session, browser},
     host::{DEPLOYMENT, Host, Installed, OWNER, grant, key, now},
+    socket,
 };
 
 /// Bounds the wait for an answer. A value of a server that does not answer
@@ -738,6 +739,61 @@ impl Stage {
         answer(&session.outcome().await)
     }
 
+    /// Opens the part on its space's stream with the page's session evidence.
+    /// Across deployments only the page server can forward the request.
+    async fn part(
+        &self,
+        person: Person,
+        evidence: &ForwardedSession,
+        first: &commonfabric_core_server::protocol::FirstMessage,
+    ) -> Result<Session, Answer> {
+        use commonfabric_core_exec::client::views::Opening;
+        use commonfabric_core_server::protocol::{Choice, ClientMessage, ReadOptions};
+        use futures_util::SinkExt;
+        let parts = [&first.rows, &first.dictionaries.identifiers]
+            .into_iter()
+            .flat_map(|bytes| socket::part_addresses(bytes))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parts,
+            [(Opening::Public, self.pattern.space(), self.pattern.row())]
+        );
+        let (_, space, instance) = parts[0];
+        let ClientMessage::Subscribe(mut request) =
+            socket::subscribe(space.to_vec(), instance.to_vec(), false, 0)
+        else {
+            unreachable!()
+        };
+        request.sub_id = 2;
+        let bytes = request
+            .encode_read(&ReadOptions {
+                page: Some(Choice::Public),
+                ..Default::default()
+            })
+            .unwrap();
+        if self.place == TwoServers {
+            let url = format!("ws://localhost:{}/ws", self.near.addr.port());
+            let (mut tab, _) = socket::open_engine(url, person.signer()).await;
+            tab.send(tokio_tungstenite::tungstenite::Message::Binary(
+                bytes.into(),
+            ))
+            .await
+            .unwrap();
+            let reply = socket::receive(&mut tab).await;
+            assert!(
+                matches!(reply, ServerMessage::Refusal(ref r) if r.reason == Refusal::NotSupported),
+                "{reply:?}"
+            );
+            return Err(Refused(ReasonClass::Unavailable));
+        }
+        let (host, installed) = self.at(false);
+        let mut part = host
+            .session(evidence, person.signer(), &browser(), installed)
+            .await;
+        part.send(bytes).await;
+        Ok(part)
+    }
+
     /// Reads the output of `step` until the page shows `expected` or `better`. A
     /// page that ends as not found is opened again for as long as `patience`,
     /// because its value can be on its way.
@@ -795,6 +851,18 @@ impl Stage {
                 }
                 let answer = if step.act == Act::Look {
                     page.receive(&mut message);
+                    if self.place != Alone
+                        && let ServerMessage::First(first) = &message
+                        && first.sub_id == 1
+                    {
+                        // Each routed stream starts with its own label dictionary.
+                        page = Page::default();
+                        session = match self.part(step.person, &evidence, first).await {
+                            Ok(part) => part,
+                            Err(answer) => return answer,
+                        };
+                        continue;
+                    }
                     // The page can still show the answer of an exception beside the
                     // one that every place owes.
                     let shown = [better, Some(expected)].into_iter().flatten();

@@ -1276,7 +1276,7 @@ async fn an_offer_gives_the_version_that_the_space_runs() {
     let n = room.next();
     let chats = ["left", "right"].map(|name| (name, Value::Ref(room.chat.0.1)));
     let page = instance(&mut room.owner, room.space, &host, n, &chats).await;
-    let (mut tab, render) = Tab::open(&room.server, "both chats", page, &host).await;
+    let (_open, render) = Tab::open(&room.server, "both chats", page, &host).await;
     assert_eq!(times(&render, "Reds"), 2);
     room.remove(own.sender).await;
     let next = changed(
@@ -1290,8 +1290,12 @@ async fn an_offer_gives_the_version_that_the_space_runs() {
         ],
     );
     own.save(&next).await;
-    tab.follow("both chats", vec!["Team "]).await;
+    // Saving the chat ends both of its subscriptions. Reopen the page as
+    // a browser does after its connection ends.
     let room = &mut own.room;
+    let (_reopened, render) = Tab::open(&room.server, "both chats", page, &host).await;
+    assert_eq!(times(&render, "Team "), 2);
+    assert_eq!(times(&render, "Reds"), 2);
     assert_eq!(room.page(&["one", "Team ", "Reds"]).await, [1; 3]);
     room.open("one").await;
     assert_eq!(room.export("titles", &["The Reds"]).await, [1]);

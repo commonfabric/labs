@@ -640,6 +640,7 @@ async fn a_button_calls_the_instance_in_a_stored_field() {
 async fn a_button_calls_a_member_in_the_space() {
     let [queue, directory] = compare(CARDS, 1, Press::Member, true).await;
     queue.commits();
+    assert!(queue.frames[0].deltas.is_empty());
     assert_eq!(queue, directory);
 }
 
@@ -651,6 +652,7 @@ async fn a_button_calls_another_instance_twice() {
     );
     let [queue, directory] = compare(&source, 1, Press::Member, true).await;
     queue.commits();
+    assert!(queue.frames[0].deltas.is_empty());
     assert_eq!(queue, directory);
 }
 

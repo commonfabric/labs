@@ -2661,12 +2661,14 @@ impl BrowserBindings {
                     revisions: &self.revisions,
                     store,
                 };
-                let settles = demand.projected_only
-                    && frame
-                        .settlements
-                        .iter()
-                        .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
-                let silent = edits.is_empty() && !settles && !returned.contains_key(&sub);
+                // Confirming an allocation needs the subscription's release.
+                // An acknowledgment alone leaves an unchanged view silent (VIEW-50).
+                let allocates = demand.projected_only
+                    && frame.settlements.iter().any(|s| {
+                        !s.allocations.is_empty()
+                            && peer.recipient.pending_subscription(&s.id) == Some(sub)
+                    });
+                let silent = edits.is_empty() && !allocates && !returned.contains_key(&sub);
                 // The rows beside the views come with a projection, and a
                 // delta of the page has to name them.
                 let kept = request.is_none()
@@ -2843,7 +2845,7 @@ impl BrowserBindings {
                     && edits.is_empty()
                     && session.is_empty()
                     && !projections.contains_key(&sub)
-                    && !settles
+                    && !allocates
                 {
                     continue;
                 }

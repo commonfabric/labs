@@ -83,8 +83,7 @@ exception names the change that removes it.
 | See why a value is hidden | All five places | `not-found` | 1.5 |
 | Read while the peer is away | Both peer cases | `not-found` | 1.5 |
 | Store a change from a rule's source | Two spaces on one node | `policy` | 2.5 |
-| Draw a page inside another | Two spaces on one node | Page missing | 12.3 |
-| Draw a page inside another | Both peer cases | Page missing | 12.6 |
+| Draw a page inside another | Another deployment | Not supported yet | 12.6 |
 
 The inventory above also covers paths outside the five tests.
 

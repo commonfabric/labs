@@ -7490,12 +7490,16 @@ impl Live {
     fn send_batch(
         &self,
         peer: &Peer,
-        batch: FrameMessage,
+        mut batch: FrameMessage,
         ended: &[(u32, u32)],
         policies: &[std::ops::Range<usize>],
         mut subscriber: Option<&mut Subscriber>,
         release: &Release,
     ) -> HostResult<()> {
+        // A receipt without a delta needs no plan dictionary.
+        if batch.deltas.is_empty() && batch.dictionaries.plans == [0; 4] {
+            batch.dictionaries.plans.clear();
+        }
         let mut message = ServerMessage::Frame(batch);
         let mut changes = vec![];
         if peer.verified.live_edits

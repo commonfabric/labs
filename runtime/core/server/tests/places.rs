@@ -8,11 +8,17 @@
 #[path = "support/cluster.rs"]
 mod cluster;
 #[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
 #[path = "support/host.rs"]
 mod host;
 #[allow(clippy::module_inception)]
 #[path = "support/places.rs"]
 mod places;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
 
 use commonfabric_core_exec::space_instance::Role;
 use commonfabric_core_ir::plan::UnavailableReason;
@@ -57,12 +63,9 @@ export const Board = pattern<State, Output>((s: PatternState<State>) => ({
   add: add(s),
   write: write(s),
   reset: reset(s),
-  [UI]: <ul>{s.notes.map((row) => <li>{row.text}</li>)}</ul>,
+  [UI]: <ul>{s.notes.length === 0 && <li>No notes</li>}{s.notes.map((row) => <li>{row.text}</li>)}</ul>,
 }));
 "#;
-
-/// What a page shows in place of a page that it cannot draw.
-const NOT_DRAWN: &str = "This page does not exist, or you cannot open it.";
 
 /// The other server cannot use the session opened on the page's server.
 fn scalar(person: Person, output: &'static str, value: serde_json::Value) -> Step {
@@ -117,9 +120,9 @@ async fn an_output_reads_alike_in_every_place() {
             .except(TwoNodes, Refused(ReasonClass::NotFound), "9.8")
             .except(TwoServers, Refused(ReasonClass::NotFound), "9.6 and 9.8"),
         look(Reader, "**two**")
-            .except(TwoSpaces, Shown(NOT_DRAWN.into()), "12.3")
-            .except(TwoNodes, Shown(NOT_DRAWN.into()), "12.6")
-            .except(TwoServers, Shown(NOT_DRAWN.into()), "12.6"),
+            // The board opens on the other node, but neither write reached it.
+            .except(TwoNodes, Shown("No notes".into()), "9.7")
+            .except(TwoServers, Refused(ReasonClass::Unavailable), "12.6"),
     ];
     let outputs = [("secret", "string"), ("notes", "string[]")];
     places(BOARD, &outputs, &steps).await;
