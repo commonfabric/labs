@@ -53,8 +53,6 @@ struct Delivered {
     connections: u64,
     /// How many refused events the session has logged.
     refusals_logged: Arc<AtomicUsize>,
-    /// Set on a routed session's table alone, for its drop.
-    _registration: Option<Registration>,
 }
 
 /// The client session a router opened a stream for: the router's certificate
@@ -87,53 +85,56 @@ impl RoutedSession {
     }
 }
 
-type RoutedTables = HashMap<RoutedSession, Weak<Mutex<Delivered>>>;
+type OpenSessions = HashMap<RoutedSession, Weak<OpenSession>>;
 
-/// The tables of the routed sessions with a stream on this server. A table
-/// lasts as long as one of its session's streams.
+/// The routed sessions with a stream on this server.
 #[derive(Default)]
-pub(crate) struct RoutedSessions(Arc<Mutex<RoutedTables>>);
+pub(crate) struct RoutedSessions(Arc<Mutex<OpenSessions>>);
+
+/// A routed session that has a stream open. Each of its streams holds one
+/// reference until it leaves the session. Work that a stream started can keep
+/// the table for longer, but no stream joins the table once the last of these
+/// references drops.
+pub(crate) struct OpenSession {
+    session: RoutedSession,
+    table: Arc<Mutex<Delivered>>,
+    sessions: Weak<Mutex<OpenSessions>>,
+}
 
 impl RoutedSessions {
-    /// Joins a new stream to the other streams of `session`.
-    pub(crate) fn join(&self, session: RoutedSession) -> SessionIds {
-        let mut tables = self.0.lock().expect("routed sessions");
-        let table = match tables.get(&session).and_then(Weak::upgrade) {
-            Some(table) => table,
+    /// Joins a new stream to the other streams of `session`. The stream holds
+    /// the [`OpenSession`] until it leaves the session.
+    pub(crate) fn join(&self, session: RoutedSession) -> (Arc<OpenSession>, SessionIds) {
+        let mut sessions = self.0.lock().expect("routed sessions");
+        let open = match sessions.get(&session).and_then(Weak::upgrade) {
+            Some(open) => open,
             None => {
-                let table = Arc::new(Mutex::new(Delivered {
-                    _registration: Some(Registration {
-                        session: session.clone(),
-                        tables: Arc::downgrade(&self.0),
-                    }),
-                    ..Default::default()
-                }));
-                tables.insert(session, Arc::downgrade(&table));
-                table
+                let open = Arc::new(OpenSession {
+                    session: session.clone(),
+                    table: Default::default(),
+                    sessions: Arc::downgrade(&self.0),
+                });
+                sessions.insert(session, Arc::downgrade(&open));
+                open
             }
         };
-        drop(tables);
-        SessionIds::connect(table)
+        drop(sessions);
+        let ids = SessionIds::connect(open.table.clone());
+        (open, ids)
     }
 }
 
-/// A table's entry in [`RoutedSessions`], removed when the table drops.
-struct Registration {
-    session: RoutedSession,
-    tables: Weak<Mutex<RoutedTables>>,
-}
-
-impl Drop for Registration {
+impl Drop for OpenSession {
     fn drop(&mut self) {
-        if let Some(tables) = self.tables.upgrade()
-            && let Ok(mut tables) = tables.lock()
-            // A stream may have joined and registered a new table since the
-            // last one left this table.
-            && tables
+        if let Some(sessions) = self.sessions.upgrade()
+            && let Ok(mut sessions) = sessions.lock()
+            // A stream may have opened the session again since the last one
+            // left it.
+            && sessions
                 .get(&self.session)
-                .is_some_and(|table| table.strong_count() == 0)
+                .is_some_and(|open| open.strong_count() == 0)
         {
-            tables.remove(&self.session);
+            sessions.remove(&self.session);
         }
     }
 }
@@ -1657,8 +1658,28 @@ mod visibility_tests {
         }
     }
 
-    fn join(sessions: &RoutedSessions, header: &StreamOpenHeader) -> SessionIds {
-        sessions.join(RoutedSession::new(&router(1), header).unwrap())
+    /// A stream of a routed session, with the identifiers its work uses.
+    struct Stream {
+        open: Arc<OpenSession>,
+        ids: SessionIds,
+    }
+
+    impl std::ops::Deref for Stream {
+        type Target = SessionIds;
+        fn deref(&self) -> &SessionIds {
+            &self.ids
+        }
+    }
+
+    impl std::ops::DerefMut for Stream {
+        fn deref_mut(&mut self) -> &mut SessionIds {
+            &mut self.ids
+        }
+    }
+
+    fn join(sessions: &RoutedSessions, header: &StreamOpenHeader) -> Stream {
+        let (open, ids) = sessions.join(RoutedSession::new(&router(1), header).unwrap());
+        Stream { open, ids }
     }
 
     #[test]
@@ -1720,6 +1741,56 @@ mod visibility_tests {
         assert_eq!(sessions.0.lock().unwrap().len(), 1);
     }
 
+    /// An event that a stream sent can run, and its effects can be delivered,
+    /// after the stream has ended.
+    #[test]
+    fn work_that_outlives_the_last_stream_shares_no_identifiers_with_a_later_one() {
+        let (space, before, after) = ([4; 32], [5; 32], [6; 32]);
+        let sessions = RoutedSessions::default();
+        let Stream {
+            open,
+            ids: mut work,
+        } = join(&sessions, &header());
+        work.sent(space, before);
+        drop(open);
+        assert!(sessions.0.lock().unwrap().is_empty());
+
+        let mut reopened = join(&sessions, &header());
+        assert!(!reopened.contains(space, before));
+        assert!(work.contains(space, before));
+        work.sent(space, after);
+        assert!(!reopened.contains(space, after));
+
+        reopened.sent(space, after);
+        drop(work);
+        assert!(join(&sessions, &header()).contains(space, after));
+    }
+
+    #[test]
+    fn a_session_that_ends_late_leaves_a_reopened_one_registered() {
+        let sessions = RoutedSessions::default();
+        let Stream { open, ids: _ids } = join(&sessions, &header());
+        let (session, ended) = (open.session.clone(), Arc::downgrade(&open));
+        let reopened = Arc::new(OpenSession {
+            session: session.clone(),
+            table: Default::default(),
+            sessions: Weak::new(),
+        });
+        std::thread::scope(|scope| {
+            let mut registered = sessions.0.lock().unwrap();
+            scope.spawn(move || drop(open));
+            while ended.strong_count() > 0 {
+                std::thread::yield_now();
+            }
+            registered.insert(session.clone(), Arc::downgrade(&reopened));
+        });
+        let registered = sessions.0.lock().unwrap();
+        assert!(Weak::ptr_eq(
+            &registered[&session],
+            &Arc::downgrade(&reopened)
+        ));
+    }
+
     #[test]
     fn streams_with_different_authority_never_share_identifiers() {
         let (space, id) = ([4; 32], [5; 32]);
@@ -1766,7 +1837,7 @@ mod visibility_tests {
         }
         // The other router's certificate has the same name.
         let other_router = RoutedSession::new(&router(2), &base).unwrap();
-        assert!(!sessions.join(other_router).contains(space, id));
+        assert!(!sessions.join(other_router).1.contains(space, id));
 
         // A zero session identifier does not say which session it means.
         let unnamed = StreamOpenHeader {

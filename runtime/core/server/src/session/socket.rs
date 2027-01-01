@@ -2267,6 +2267,16 @@ async fn multiplex(
     result
 }
 
+/// Resolves when the client resets `recv` or its connection fails, or never
+/// once everything the client sent has been read.
+async fn abandoned(recv: &mut quinn::RecvStream) -> std::io::Error {
+    match recv.received_reset().await {
+        Ok(Some(_)) => std::io::ErrorKind::ConnectionReset.into(),
+        Ok(None) => std::future::pending().await,
+        Err(error) => std::io::Error::other(error),
+    }
+}
+
 /// Serves one interconnect stream under a lease of its own: the header's
 /// principal acting as itself, confined to the header's space, while `gate`
 /// admits that space at the header's epoch. The stream shares the identifiers
@@ -2427,12 +2437,14 @@ pub(super) async fn routed(
                 let remote = state.directory.shared.remote.as_ref();
                 routing.peer.lend(remote, evidence);
             }
-            if let Some(session) = routed_session {
-                routing.peer.share_ids(state.routed_sessions.join(session));
-            }
-            Some((lease, routing))
+            let open_session = routed_session.map(|session| {
+                let (open, ids) = state.routed_sessions.join(session);
+                routing.peer.share_ids(ids);
+                open
+            });
+            Some((lease, routing, open_session))
         });
-    let Some((lease, routing)) = opened else {
+    let Some((lease, routing, open_session)) = opened else {
         let last = revocation();
         log_refused(match last {
             Some(_) => "delegation revoked",
@@ -2468,7 +2480,12 @@ pub(super) async fn routed(
             let recv = &mut recv;
             async move {
                 while let Some(frame) = read_frame(recv, MAX_FRAME_BYTES).await? {
-                    if incoming.send(frame.into()).await.is_err() {
+                    let sent = tokio::select! {
+                        biased;
+                        sent = incoming.send(frame.into()) => sent,
+                        error = abandoned(recv) => return Err(error),
+                    };
+                    if sent.is_err() {
                         break;
                     }
                 }
@@ -2476,10 +2493,31 @@ pub(super) async fn routed(
             }
         };
         let writer = {
+            let mut stopped = Box::pin(send.stopped());
             let (send, packets, scope, revocation) = (&mut send, &mut packets, &scope, &revocation);
+            // The stream leaves its session once its client stops reading, and
+            // before the router can see that the server ended it. Events that
+            // the server accepted can still be waiting then.
+            let mut open_session = open_session;
+            let mut reading = true;
             async move {
-                while let Some(packet) = packets.recv().await {
+                loop {
+                    let packet = tokio::select! {
+                        packet = packets.recv() => packet,
+                        _ = &mut stopped, if reading => {
+                            reading = false;
+                            open_session = None;
+                            let _ = send.reset(refused);
+                            continue;
+                        }
+                    };
+                    let Some(packet) = packet else {
+                        break;
+                    };
                     let last = packet.end.is_some();
+                    if last {
+                        open_session = None;
+                    }
                     let lost = matches!(packet.end, Some(End::Session(Closing::Authority)));
                     if !last || lost && revocation().is_some() {
                         write_frame(send, &HostMsg::Crab(packet.bytes).encode()).await?;
@@ -2488,6 +2526,7 @@ pub(super) async fn routed(
                         break;
                     }
                 }
+                drop(open_session);
                 if let Some(refusal) = scope.refused.get() {
                     let last = revocation().unwrap_or(HostMsg::Refused(*refusal));
                     write_frame(send, &last.encode()).await?;
