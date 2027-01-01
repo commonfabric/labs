@@ -15,3 +15,4 @@ export type {
   WaitingActions,
 } from "../../../client/src/host/pending-events.ts";
 export * from "./space-run.ts";
+export { unsavedTexts } from "./unsaved-texts.ts";

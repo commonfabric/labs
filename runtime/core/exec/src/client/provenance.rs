@@ -308,10 +308,17 @@ impl BrowserCore {
                 mount: *slots::explicit(&mut painted),
                 space: location.space.to_vec(),
                 instance: location.instance.to_vec(),
-                path: location.path.to_vec(),
+                path: location
+                    .path
+                    .iter()
+                    .map(|step| Step {
+                        row: self.confirmed_id(step.row),
+                        ..*step
+                    })
+                    .collect(),
                 plan: location.plan,
                 template: location.template,
-                row: location.row,
+                row: location.row.map(|id| self.confirmed_id(id)),
             },
             around: around
                 .iter()

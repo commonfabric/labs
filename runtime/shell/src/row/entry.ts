@@ -26,6 +26,7 @@ import {
   ServerUnavailable,
   spaceDigest,
   type UnconfirmedAction,
+  unsavedTexts,
   verifiedBuild,
   whenAvailable,
 } from "@commonfabric/lib-shell/row";
@@ -56,6 +57,7 @@ import {
 import { buildAssets, importMainModule } from "./build-module.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
+import { holdNavigation } from "./hold-navigation.ts";
 import { hasPendingInvitation } from "./join-link.ts";
 import { joinRowSpace } from "./leave.ts";
 import {
@@ -84,7 +86,9 @@ import {
   bootRowShell,
   choosesToForget,
   type Runtime,
+  showUnsaved,
   startSession,
+  unsavedShown,
 } from "./update-controller.ts";
 import { askBeforeLeaving, findObstacle, showWaiting } from "./waiting.ts";
 
@@ -861,6 +865,37 @@ async function browserRuntime(
       : undefined,
     listen(active) {
       session = active;
+      const status = element("p", "");
+      status.setAttribute("role", "status");
+      const say = (text: string) => {
+        status.textContent = text;
+        (document.querySelector(".row-shell") ?? document.body).append(status);
+      };
+      const keep = (leaving = false) => {
+        const saved = !unsavedShown();
+        const kept = pattern?.keepTexts(leaving && saved) ?? true;
+        return saved && kept;
+      };
+      const stopHolding = holdNavigation({
+        saved() {
+          return pattern?.textSaved();
+        },
+        keep,
+        unsent: () =>
+          unsavedShown() ||
+          !!unsavedTexts(server.identity, device.principal)?.waiting,
+        waiting() {
+          say("Saving what you typed… Press again to leave now.");
+          return () => status.remove();
+        },
+        stays: () =>
+          say(
+            "Some of what you typed was not saved. This page shows it, so that you can copy it before you leave.",
+          ),
+      });
+      // A browser can end a hidden page without another event.
+      const keepNow = () => void keep();
+      document.addEventListener("visibilitychange", keepNow);
       const stopWaiting = showWaiting(
         session,
         obstacle,
@@ -877,6 +912,8 @@ async function browserRuntime(
         stopped = true;
         stopWaiting();
         stopAsking();
+        stopHolding();
+        document.removeEventListener("visibilitychange", keepNow);
         release();
         server.channels?.close();
       };
@@ -955,6 +992,7 @@ async function browserRuntime(
                     spaceNames = undefined;
                   },
                 ),
+                onUnsavedText: showUnsaved,
                 onSubmit: history.preserve,
                 onCommit: history.changed,
                 onWithdrawn(code) {
@@ -1007,6 +1045,7 @@ async function browserRuntime(
             return {
               whenSettled: active.whenSettled,
               async close() {
+                if (pattern === active) await active.leave();
                 if (pattern === active) await closePattern();
               },
             };
