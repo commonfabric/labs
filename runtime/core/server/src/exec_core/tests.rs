@@ -13,6 +13,38 @@ fn write(dir: &std::path::Path, plan: &ExecutablePlan) -> PlanHash {
 }
 
 #[test]
+fn waiting_columns_reserve_room_across_spaces_until_their_calls_end() {
+    use commonfabric_core_store::{instances::Labeled, schema::Value};
+    use std::sync::Mutex;
+
+    let sessions = columns::Sessions::default();
+    let connection = Arc::new(Mutex::new(columns::SessionColumns::new()));
+    let write = |space| {
+        let field = FieldUse {
+            relation: RelationId(1),
+            field: FieldId(1),
+        };
+        let key = ([space; 32], [2; 32], PlanHash([3; 32]), [4; 32], field);
+        let value = Labeled {
+            value: Value::Bytes(vec![0; 600_000]),
+            label: 0,
+        };
+        columns::SessionColumns::from([(key, value)])
+    };
+    let first = write(1);
+    let second = write(2);
+    assert!(sessions.fits(&connection, [&first], true));
+    let pending = Arc::new(Mutex::new(first));
+    sessions.wait(&connection, 1, &pending);
+    assert!(!sessions.fits(&connection, [&second], true));
+    assert!(!sessions.fits(&connection, [&second], false));
+    // Two writes to the same field can never take up two places.
+    assert!(sessions.fits(&connection, [&write(1)], true));
+    drop(pending);
+    assert!(sessions.fits(&connection, [&second], true));
+}
+
+#[test]
 fn standalone_projection_requires_the_deployment_key_and_matches_a_verified_session() {
     use commonfabric_core_abi::session::{ClientKind, Open};
     let host = SigningKey::from_seed(&[99; 32]);
@@ -1361,6 +1393,22 @@ fn counts_loads(place: bool) -> HostResult<()> {
         let shown = &core.bindings.peers[&actor.id].recipient.views(1).unwrap()[&(VIEW, 0)];
         assert_eq!(shown.rows.len(), rows, "{case}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_reference_in_a_field_outside_the_plan_names_no_removed_row() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let nested = NestedProvider::write(dir.path(), fixture());
+    let mut demand = nested.demand(&nested.catalog(dir.path())?);
+    demand.targets.insert(REL);
+    let mut row = image::Row::default();
+    row.fields.insert(42, Stored::Ref([7; 32]));
+    let rows = [confirmed_row(REL, row)];
+    let image = MemoryImage::new(Default::default());
+    let reader = Reader::from(PrincipalId([1; 32]));
+    let removed = demand.removed(image.sequenced(), &nested.root, &reader, |_| true, &rows)?;
+    assert!(removed.is_empty());
     Ok(())
 }
 

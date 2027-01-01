@@ -273,3 +273,72 @@ impl ExportSeal {
         .into_bytes()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Call, CallError, ExportParams, ExportResult, Request, Response};
+    use serde_json::json;
+    use std::error::Error;
+
+    #[test]
+    fn a_transfer_in_a_child_belongs_to_that_child_in_the_export() {
+        let mut seal: ExportSeal =
+            serde_json::from_str(include_str!("../examples/ExportSeal.session.json")).unwrap();
+        let event = Digest::of(include_bytes!("../examples/Event.sink.json"));
+        seal.digest =
+            ExportSeal::chain(&[("children/one/events.jsonl".into(), event.clone())].into());
+        let statement = seal.statement();
+        seal.digest = ExportSeal::chain(&[("events.jsonl".into(), event)].into());
+        assert_ne!(statement, seal.statement());
+        let other = seal.statement();
+        seal.session = "another".into();
+        assert_ne!(other, seal.statement());
+    }
+
+    #[test]
+    fn a_transfer_export_keeps_the_revision_it_was_written_with() {
+        let current = Stamp::<ExportSeal>::default();
+        assert_eq!(current.name(), "ExportSeal");
+        let read = |revision| {
+            serde_json::from_value::<Stamp<ExportSeal>>(
+                json!({"name":"ExportSeal","revision":revision}),
+            )
+        };
+        assert!(read(0).is_err());
+        let earlier = read(1).unwrap();
+        assert_ne!(earlier, current);
+        assert_eq!(format!("{earlier:?}"), "ExportSeal@1");
+    }
+
+    #[test]
+    fn a_transfer_export_request_keeps_its_session_and_refuses_missing_parameters() {
+        let call = Call::Export(ExportParams {
+            session: "one".into(),
+            directory: "out".into(),
+        });
+        let mut request = Request::new("first".into(), &call).unwrap();
+        assert_eq!(request.call().unwrap(), call);
+        let result = ExportResult {
+            directory: "out".into(),
+            files: vec!["children/one/events.jsonl".into()],
+        };
+        let response = Response::result(request.id.clone(), &result).unwrap();
+        assert_eq!(response.id, request.id);
+        assert_eq!(
+            response.result.unwrap().decode::<ExportResult>().unwrap(),
+            result
+        );
+
+        request.params = crate::RawJson::encode(&json!({"directory":"out"})).unwrap();
+        let params = request.call().unwrap_err();
+        assert!(matches!(params, CallError::Params(_)));
+        assert!(params.source().is_some());
+        assert!(params.to_string().contains("session"));
+        request.method = "unknown".into();
+        let method = request.call().unwrap_err();
+        assert!(matches!(method, CallError::UnknownMethod(_)));
+        assert!(method.source().is_none());
+        assert!(method.to_string().contains("unknown"));
+    }
+}

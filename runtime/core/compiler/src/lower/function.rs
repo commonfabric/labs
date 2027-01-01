@@ -732,30 +732,13 @@ impl<'a> Lower<'a, '_> {
     /// Omits each state argument that no instruction uses, as if the author
     /// had left the field out of the handler's state type. A browser holds
     /// only some of an instance's inputs and refuses a handler that asks for
-    /// another. An input or a member of an instance that requires integrity
-    /// (LABEL-93) keeps its argument, and so does a captured row.
+    /// another. A captured row keeps its argument.
     fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
-        let requires_integrity =
-            |input: &InputId| self.plan.inputs[input].requires_integrity.is_some();
-        let required = |name: &str| {
-            self.state
-                .get(name)
-                .is_some_and(|slot| requires_integrity(&slot.input))
-                || self.projections.iter().any(|((source, label), input)| {
-                    requires_integrity(input)
-                        && name
-                            .strip_prefix(source.as_str())
-                            .and_then(|rest| rest.strip_prefix('.'))
-                            == Some(label.as_str())
-                })
-        };
         let candidates = f
             .slots
-            .iter()
-            .filter(|(name, value)| {
-                (value.id.0 as usize) < f.block.parameters.len() && !required(name)
-            })
-            .map(|(_, value)| value.id)
+            .values()
+            .map(|value| value.id)
+            .filter(|id| (id.0 as usize) < f.block.parameters.len())
             .collect();
         view::compact_arguments(&mut f.block, candidates)
     }
@@ -996,13 +979,6 @@ impl<'a> Lower<'a, '_> {
                             let v = f.param(self.plan.inputs[&input].ty);
                             state.insert(ParameterId(v.id.0), input);
                             f.slots.insert(name.clone(), v);
-                            for ((source, label), &member) in &self.projections {
-                                if input == slot.input && name == source {
-                                    let value = f.param(self.plan.inputs[&member].ty);
-                                    state.insert(ParameterId(value.id.0), member);
-                                    f.slots.insert(format!("{source}.{label}"), value);
-                                }
-                            }
                         }
                     }
                     patterns.push((&p.pattern, Binding::State));
@@ -1480,6 +1456,7 @@ impl<'a> Lower<'a, '_> {
         .collect();
         Sink {
             write: true,
+            observes_replaced: false,
             direct: None,
             destination: Trace::new(),
             site,
@@ -1489,6 +1466,8 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             ceiling,
+            // A collection's writers govern membership. Each field has its own.
+            writers: def.map_or(policies.authorized_writers, |field| field.write_ceiling),
             dynamic: policies.authorized_writers.is_some(),
         }
     }
@@ -1561,13 +1540,16 @@ impl<'a> Lower<'a, '_> {
             })?
             .id;
         let slot = &self.state[name];
-        let rel = &self.plan.relations[&slot.relation];
-        let def = rel.fields[&slot.field.ok_or_else(|| f.fail("use a singleton field"))?].clone();
-        let policies = rel.policies.clone();
+        let relation = slot.relation;
+        let field = slot.field.ok_or_else(|| f.fail("use a singleton field"))?;
+        let rel = &self.plan.relations[&relation];
+        let (def, policies) = (rel.fields[&field].clone(), rel.policies.clone());
         let ty = self.read_type(&def.ty);
         let value = self.cast_value(f, value, ty, span)?;
         self.graph.budget.charge(&f.file, 8 * f.calls.len())?;
+        let observes = self.plan.observes_replaced(relation, field);
         let sink = self.sink(f, span, name, value.trace, &policies, Some(&def))?;
+        sink.observes_replaced = observes;
         sink.direct = Some(flow::Assignment {
             span,
             field: name.into(),
@@ -3258,14 +3240,15 @@ impl<'a> Lower<'a, '_> {
             value.trace.append(&mut inner.return_trace);
         }
         inner.restore_call_heap(f, self.graph.budget)?;
-        // A capture supplies every slot of the state, or every value of the
-        // context. Keep only what the helper uses, so that a caller depends on
-        // its actual inputs.
-        if inner.pure && !(inner.slots.is_empty() && inner.context.is_empty()) {
-            view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
-        } else if !inner.pure
-            && let Some(ids) = self.compact_state(&mut inner)?
-        {
+        if inner.pure {
+            if inner.slots.is_empty() && inner.context.is_empty() {
+                view::compact_frames(&mut inner.block)?;
+            } else {
+                // A capture supplies every slot of the state or context. Keep only
+                // the inputs the helper uses so the caller depends on those alone.
+                view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
+            }
+        } else if let Some(ids) = self.compact_state(&mut inner)? {
             view::prune(&mut arguments, &ids);
         }
         // The result exists only where the jumps in the helper let it return.
@@ -3895,10 +3878,12 @@ impl<'a> Lower<'a, '_> {
         (name, span): (&str, Span),
         value: Value,
     ) -> Result<()> {
+        let observes = self.plan.observes_replaced(relation, field);
         let relation = &self.plan.relations[&relation];
         let (def, policies) = (relation.fields[&field].clone(), relation.policies.clone());
-        self.sink(f, span, name, value.trace, &policies, Some(&def))?
-            .destination = row.trace.clone();
+        let sink = self.sink(f, span, name, value.trace, &policies, Some(&def))?;
+        sink.observes_replaced = observes;
+        sink.destination = row.trace.clone();
         f.effect(Operation::RowSet {
             row: row.id,
             field,

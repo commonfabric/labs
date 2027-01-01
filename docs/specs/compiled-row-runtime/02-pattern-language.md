@@ -445,6 +445,10 @@ states that the verb admits a principal whose role is `sender`, and
   through the written type of its `const` (LANG-102). A write by any
   other handler is a compile error at the write (LANG-80), and the commit
   check refuses it in a plan the compiler did not emit (LABEL-103).
+  A child drawn in a page can read such a field in its view and its handlers.
+  When only handlers of the page may write it, the child changes it through
+  a verb bound to one of them. For a separate instance that receives a list
+  at creation, the owner's writer requirement is checked at commit (LABEL-47).
   When a handler creates a row and leaves out such a field, the row starts
   with the field's declared default. Nobody writes that value (§8.15.4), so
   it needs neither the named writer, nor the gesture of LANG-121, nor the
@@ -865,7 +869,11 @@ ends.
   attributes are its inputs. Applied inside a `map`, it is applied per row,
   with its own state and its own handlers, and its state follows the row
   through a reorder
-  ([Data model](05-data-model.md#state-owned-by-a-row)).
+  ([Data model](05-data-model.md#state-owned-by-a-row)). When a page names
+  the sub-pattern directly and leaves out an optional input, the sub-pattern
+  reads its declared default or, without a default, `undefined`. Absence
+  needs no evidence and supplies none (LABEL-92). Fields kept for a person
+  or a tab, wishes and instance members have their own sources.
 - **LANG-55.** An element name that resolves to none of a known component,
   a pattern, a pattern reference (LANG-89), and a member of a collection
   of instances (LANG-84) is a compile error.

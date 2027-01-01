@@ -183,8 +183,9 @@ A _reference_ is a value that names something. There are seven kinds:
   that runs on the server. A field that is not optional has no absent
   value, so what a view reads through it is unavailable in that place
   (VIEW-79). That place is a whole list where the filter or the order of
-  the list reads through the field. A handler that reads through it is
-  refused (LANG-44). Everything that does not read through the reference
+  the list reads through the field. A handler can test the result with
+  `isUnavailable`. A handler that needs the value is refused (LANG-44).
+  Everything that does not read through the reference
   keeps its value, and the reference can be replaced and the row that holds
   it removed. An event keeps the stored value and label of each field that it
   does not write, whether or not it could read the field.
@@ -622,6 +623,11 @@ name.
   requested from the home. While the home cannot be reached and the space
   lacks the plan, the instance cannot be made and a per-row application
   is unavailable (XSPACE-1, VIEW-79).
+  Where a view cannot resolve a stored reference, its field has the reason
+  error (VIEW-79), and the other fields of the row keep their values. A
+  handler that reads the field is refused. Another one can write the other
+  fields, and the reference stays with its label, or it can replace the
+  reference.
 - **DATA-73.** Binding gives the row for the old bindings and the new ones
   together. An input that is bound is refused a second binding, and an
   input the plan does not have is refused. Each bound value or reference

@@ -121,6 +121,49 @@ async fn a_handler_stores_what_it_reads_from_a_list_of_the_tab() {
     }
 }
 
+/// A later edit changes the list that the page shows. A press that waits for
+/// the value of the note still sees the list as it was at the press.
+#[tokio::test]
+async fn a_waiting_press_reads_the_list_before_later_edits() {
+    for page in pages(LIST, "s.saved = s.note; s.count = s.lines.length;") {
+        let page = page.replace(
+            "s.count = 1;\n  s.lines.push({ text: \"both\" });",
+            "s.note = s.count === 0 ? \"first\" : \"next\"; s.count = s.count + 1;",
+        );
+        let mut app = press(&page, &["Write"]).await;
+        let first = app.submit(0, click("Both"));
+        let saved = app.submit(0, click("Act"));
+        assert!(saved.event.is_none());
+        assert!(app.submit(0, click("Drop")).event.is_none());
+        committed(&app.settle(first).await);
+        committed(&app.settle(saved).await);
+        assert_eq!(texts(app.view(1), "p"), ["1", "first"]);
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(1), "p"), ["0", "first"]);
+        app.shutdown().await;
+
+        // Typing goes out at once. Its prediction is still pending when
+        // the first answer lets the press through.
+        let page = page.replace(
+            "if (detail.value",
+            "s.saved = detail.value; if (detail.value",
+        );
+        let mut app = press(&page, &["Write"]).await;
+        let first = app.submit(0, click("Both"));
+        let saved = app.submit(0, click("Act"));
+        assert!(saved.event.is_none());
+        let typed = app.submit(0, edit("later"));
+        assert!(typed.event.is_some());
+        committed(&app.settle(first).await);
+        committed(&app.settle(saved).await);
+        assert_eq!(texts(app.view(1), "p"), ["1", "first"]);
+        committed(&app.settle(typed).await);
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(1), "p"), ["2", "first"]);
+        app.shutdown().await;
+    }
+}
+
 /// The server's run decides the values that the tab gets, so it has to know the
 /// list, and what the handler changes in the list stays in the tab.
 #[tokio::test]

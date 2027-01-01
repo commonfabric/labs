@@ -301,8 +301,9 @@ impl Store {
 
     /// Installs the space's composition tables before opening readers.
     pub fn prepare_instances(&mut self) -> Result<()> {
-        // Wake can reuse the current schema. A legacy root journal still
-        // needs its founder migration even when every object is present.
+        // Check current and obsolete objects in one pass over the schema.
+        // A legacy root journal needs its founder migration even when every
+        // object is present.
         if self.db().query(
             "SELECT count(*) FROM sqlite_schema WHERE name IN (
                 'pattern_refs','pattern_gestures','pattern_installs',
@@ -314,11 +315,12 @@ impl Store {
                 'captured_children','owner_state','owner_text','part_owners','parts_of_instance','overrides',
                 'override_marks','interface_rows','interface_versions','interface_inputs',
                 'interface_keys','interface_asc','interface_desc',
-                'interface_classes','interface_add','interface_remove')
+                'interface_classes','interface_add','interface_remove',
+                'pattern_references','upgrade_instances')
              AND (name!='instances' OR instr(lower(sql),'created_batch')>0)
              AND (name!='linked_instances' OR instr(lower(sql),'moved_batch')>0)
              AND (name!='root_events' OR instr(lower(sql),'actor blob')>0)
-             AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('pattern_references','upgrade_instances'))",
+             HAVING count(*) FILTER (WHERE name IN ('pattern_references','upgrade_instances'))=0",
             [],
             |r| r.get::<_, usize>(0),
         )? == [34]
@@ -842,14 +844,23 @@ impl Snapshot<'_> {
         Ok(held.into_keys().collect())
     }
 
-    /// Returns the physical owners sharing a schema, including retained rows
-    /// of instances that no longer participate in the live directory.
-    pub fn instance_owners(&self, lineage: LineageId) -> Result<Vec<[u8; 32]>> {
-        self.db().query(
-            "SELECT id FROM instances WHERE lineage=? AND owner IS NULL",
-            [lineage.0],
-            |row| row.get(0),
-        )
+    /// The physical owners beside the configured instance, including retained
+    /// rows of instances that no longer participate in the live directory.
+    pub fn other_instance_owners(
+        &self,
+        lineage: LineageId,
+        instance: [u8; 32],
+    ) -> Result<BTreeSet<[u8; 32]>> {
+        let mut others = BTreeSet::new();
+        self.db().scan(
+            "SELECT id FROM instances WHERE lineage=? AND owner IS NULL AND id<>?",
+            [lineage.0, instance],
+            |row| {
+                others.insert(row.get(0)?);
+                Ok(true)
+            },
+        )?;
+        Ok(others)
     }
 
     /// Reads the installed inputs of one instance.
@@ -1232,6 +1243,26 @@ fn current_pattern(db: &Database, reference: &PatternReference) -> Result<PlanHa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_legacy_trigger_does_not_stand_in_for_a_missing_index() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("space");
+        let mut store = Store::open(&path)?;
+        store.prepare_instances()?;
+        rusqlite::Connection::open(&path)?.execute_batch(
+            "DROP INDEX instances_lineage;
+             CREATE TRIGGER upgrade_instances AFTER INSERT ON instances BEGIN SELECT 1; END",
+        )?;
+        store.prepare_instances()?;
+        let names = store.db().query(
+            "SELECT name FROM sqlite_schema WHERE name IN ('instances_lineage','upgrade_instances')",
+            [],
+            |row| row.get::<_, String>(0),
+        )?;
+        assert_eq!(names, ["instances_lineage"]);
+        Ok(())
+    }
 
     #[test]
     fn migrating_an_owned_instance_leaves_its_creation_batch_unknown() -> Result<()> {

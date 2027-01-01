@@ -721,8 +721,9 @@ computation never receives an unavailable value as if it were data.
 - **VIEW-84.** A handler is not run while its event, or a state input that
   its code uses, is unavailable. Its event is refused, with the reason and
   the input named as LABEL-50 allows. An input that the handler's state type
-  lists and its code never uses decides nothing, except as LABEL-93 says for
-  required integrity. A derived relation stores no row for an unavailable
+  lists and its code never uses decides nothing. A handler reads a member of an
+  instance when its code gets there, and its event is refused then if the member
+  is unavailable. A derived relation stores no row for an unavailable
   result, except as VIEW-85 says for an interface relation, and keeps the
   reason beside the view, so a transient reason
   writes nothing durable.
@@ -810,11 +811,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   principal of the person whose event began the chain that made it due, because
   a run works for one person. For this the chain goes on through the events and
   the answers that an event leads to, also through those of the creator, while
-  VIEW-70 counts from each answer anew. Where a rule or one of its events waits
-  for a request, the host records who began the chain, so the answer makes
-  `agent` calls due for that person and not for the creator. An evaluation
-  starts every `agent` call that is due in the instance for one person, also a
-  call that somebody else's event made due and that has not started. Where
+  VIEW-70 counts from each model or service answer anew. A run of an agent
+  keeps the count when the harness records its result. Where a rule or one of
+  its events waits for a request, the host records who began the chain. The
+  answer makes `agent` calls due for that person and not for the creator.
+  An evaluation starts every `agent` call due in the instance for one person,
+  including calls somebody else's event made due that have yet to start. Where
   several people's chains wait for one answer, that person is the first of them
   who may write. If this person waits for the answer in several sessions, one
   without limits counts before one with limits. The answer to a request that
@@ -875,6 +877,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   was revoked, the firing waits, and the events that run as the creator do not.
   The person's own access is checked when the firing runs. A server that cannot
   read the stored limits sends nothing for that session.
+  A firing can read the exports of another instance after the tab closes.
+  For an act with no session limits the server uses a session of its own for
+  the person. It keeps no device link. Unlinking the device or letting the
+  link expire does not end this work.
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
@@ -1007,12 +1013,19 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
-  firing past a stated limit is refused and recorded. A change that wakes a
-  rule in another space passes its number on, so a chain through several
-  spaces has the same limit. An evaluation reads the last state of every space
-  that it watches. If changes of other spaces wait, it counts from the least
-  number among the change it runs for, the earlier ones of the same space that
-  this change replaced, and those that arrived after it.
+  firing past a stated limit is refused and recorded. Recording the answer of
+  an `agent` run continues the chain from the firing that made the request.
+  The server keeps the request and the depth with the waiting evaluation,
+  including across a restart. A model or service response starts a new count.
+  A change that wakes a rule in another space passes its number on, so a
+  chain through several spaces has the same limit. A chain of calls between
+  spaces counts one step per crossing. The server records the count with the
+  call, so a restart cannot start the count over. A call past the limit
+  receives `budget`. An evaluation reads the
+  last state of every space that it watches. If changes of other spaces wait,
+  it counts from the least number among the change it runs for, the earlier
+  ones of the same space that this change replaced, and those that arrived
+  after it.
 - **VIEW-71.** A rule with a schedule records the time it is next due. When
   its space parks, that time and the spaces its trigger watches are written
   to the directory of parked spaces (STORE-60), so the rule fires in a space

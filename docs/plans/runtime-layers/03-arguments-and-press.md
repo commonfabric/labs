@@ -16,15 +16,19 @@ of the guide, for events.
   nobody can tell the difference. Text that code moves keeps its label.
 - A guest frame gets private data in every browser.
 
-**Assumes:**
+**The rule for a reviewed release (CFC §8.12.7)**
 
-- A press also releases that the control was shown, when the limits of that
-  condition are limits of a disclosed value. If a press should release any
-  condition that the presser holds, drop the restriction. If none, a button that
-  exists only while there is a draft cannot post.
-- The audience is part of the signed record. No control has to show it, and `cf`
-  tells the author when no part of the control names it. Otherwise that notice
-  becomes an error.
+- Release the condition that decided whether the control was shown only
+  when every clause of the condition is a clause of a value the control
+  disclosed. Otherwise the condition keeps its label.
+- The signed evidence names the audience. If the audience changes after
+  the press, refuse the event.
+
+**Assumption about the authoring tools**
+
+The control need not display the audience. When it does not name the
+audience, `cf` gives the author a notice. If the control has to display it,
+that notice becomes an error.
 
 ## Today
 
@@ -157,7 +161,7 @@ it in between. Otherwise composers store posts that nobody else can read.
 | Change | Needs | Lines | Removed | Tests | A person notices |
 | --- | --- | --- | --- | --- | --- |
 | 1. Carry provenance | nothing | +900, −50 | nothing | Round trips in `server/tests/protocol.rs`. A debug assertion that a reviewed event's provenance equals `captures`, if both have the same delivery number | nothing |
-| 2. The kernel's release | specs#157, specs#158, change 1 of plan 2 | +250 | nothing | The cases of both, beside `release.rs` | nothing |
+| 2. The kernel's release | specs#178, specs#158, change 1 of plan 2 | +250 | nothing | The cases of specs#158 beside the new file `release.rs`. The cases of specs#178 are beside `exchange.rs` | nothing |
 | 4. Declare and use the release | 2 and 3. The tests in another space follow change 2 of plan 2, the embedded ones change 1 of plan 12 | +1,300, −250 | The setting `release_by_gesture`: `server/src/directory/create.rs`, `server/src/launch.rs`, `workloads/chat-extensions/tests.rs`, `client/test/chat-extensions/` | `server/tests/gesture_delivery.rs`, `compiler/tests/lowering.rs`: each row under [Risks](#risks), with `push`, with evidence, and with the control and its list in the same space, in another space and on another server. In the last two, the page embeds the control of the other pattern | "Post" publishes a private draft with one press |
 | 5. Use provenance, and remove rules 1 and 2 | 1, 4, and in this order change 2 of plan 4 and change 5 of plan 2. Change 3 of plan 4 follows | +670, −900 | What applies rules 1 and 2 (see [Today](#today)), and `drawn_properties`. `TextEditor` stays only to restore the cursor and the edit | With two people, in `server/tests/engine_verb_routing.rs`, `exec/tests/execution/row_events.rs` and `session_draft.rs`: private text in `cf-select`, `cf-textarea` and a chart; private text in a `cf-input` whose handler writes that field and others, also as one of two handlers that a condition chooses (SIDE-311); the same text passed by a click into an open field, which the other person cannot read; Ben's text in a field, whose argument names Ben if Ana sends it unedited, and nobody if Ana edits it; a button that exists only if a private value is true; an agent that sends `typed` | Private text is no longer blank in a menu, a form or a chart |
 | 6. Remove the page analysis | 5 | +60, −4,000 | `across/page.rs` with `Inputs`, `exec/tests/call_pages.rs`, `Given` and `Reads` in `event/calls.rs`. Change 4 of plan 2 has removed `returned` and `holds` there | The existing calls into another space give the same readers | nothing |
@@ -187,7 +191,7 @@ plan 5 lands first, `exec_core.rs` drops out.
    decodes and logs provenance, with a class for each value, and does not use it
    yet.
 2. **The kernel's release.** `release` and `may_lift`, with the rule of
-   specs#157 for several alternatives. No caller.
+   CFC §4.4.5 for several alternatives. No caller.
 3. **A press names an act that the person could see.** The browser tests the
    control and the values that it discloses (`client/src/render/visible.ts`,
    CLIENT-65). Change 1 of plan 10 adds each component that names an act
@@ -202,13 +206,13 @@ plan 5 lands first, `exec_core.rs` drops out.
    apply `release` to each disclosed argument, and to `trigger` if each of its
    clauses is a clause of a disclosed value. All other reads keep their labels,
    and the ordinary write check follows. Until change 5 of plan 2, `commit` in
-   both copies of the machine also joins the label of each value that a write
-   replaces (`previous_field_label`). For a disclosed field that still has the
-   displayed value, use the released label there. Without that, a handler that
-   posts a draft and clears it would be refused if the draft was filled from
-   another private field. After change 5b of plan 2, only a draft of type `Text`
-   needs this. The browser predicts with the same function. In
-   `cf test`, `.presses()` releases and `.sends()` does not.
+   both copies of the machine also joins the label of a value that a write
+   replaces, if it is a `Text` or can belong to another person
+   (`observes_replaced`). For a disclosed `Text` that still has the displayed
+   value, use the released label there. Without that, a handler that posts a
+   draft and clears it would be refused if the draft was filled from another
+   private field. The browser predicts with the same function. In `cf test`,
+   `.presses()` releases and `.sends()` does not.
    _Converted:_ the composers under `patterns/`,
    `patterns/examples/cfc-staged-publish` and
    `docs/common/patterns/compiled.md`.
@@ -336,7 +340,7 @@ plan 5 lands first, `exec_core.rs` drops out.
   no author. LABEL-106: who gets an entry (11). LANG-122: a released argument
   has to be displayed. Remove the public-only rules around CLIENT-62, and
   `release_by_gesture` from modules 08 and 16.
-- CFC: specs#157 and specs#158 need their rulings. specs#158 states the rule of
+- CFC: specs#178 covers releases of whole clauses. specs#158 states the rule of
   `release` and `may_lift`, the audience of a field without readers, when a
   press releases that the control was shown, and that the evidence names the
   audience.

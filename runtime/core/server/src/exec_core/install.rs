@@ -64,10 +64,7 @@ impl Selection {
         actor: PrincipalId,
     ) -> Option<[u8; 32]> {
         if let Some(inputs) = &self.directory {
-            let instance = inputs.collection_instance(relation);
-            Some(crate::directory::application::owner(
-                instance, actor.0, scope,
-            ))
+            Some(inputs.collection_scope(relation, scope, actor).owner)
         } else {
             (scope == Scope::PerUser).then_some(actor.0)
         }
@@ -156,6 +153,17 @@ impl DirectoryInputs {
     pub(super) fn unbound_fields(&self) -> bool {
         self.bindings.as_ref().is_some_and(BTreeMap::is_empty)
             && self.references.as_ref().is_some_and(|refs| refs.is_empty())
+    }
+
+    /// Directory rows are keyed by the supplying instance. Configured rows
+    /// have no DirectoryInputs and use the actor directly in Selection::owner.
+    pub(super) fn collection_scope(
+        &self,
+        relation: RelationId,
+        scope: Scope,
+        actor: PrincipalId,
+    ) -> commonfabric_core_store::binding::RowScope {
+        crate::directory::application::row_scope(self.collection_instance(relation), actor, scope)
     }
 
     /// A borrowed collection belongs to the supplying instance.
@@ -1282,11 +1290,7 @@ impl BrowserBindings {
                 },
             };
             let excluded = if self.directory_instances.is_some() {
-                store
-                    .read(|s| s.instance_owners(lineage))?
-                    .into_iter()
-                    .filter(|&id| id != owner)
-                    .collect()
+                store.read(|s| s.other_instance_owners(lineage, owner))?
             } else {
                 BTreeSet::new()
             };

@@ -375,9 +375,9 @@ closes that connection without an `open`.
   [SERVER-24](11-server-host.md#the-sequencers-queue), and the bounds on
   presence of [SERVER-59](11-server-host.md#presence) and on unsealed
   micro-frame chains of [CLIENT-115 and CLIENT-116](09-client-and-rendering.md),
-  and, to a session that listed `replica`, the bounds on holding, on the
-  queue of unsent events, and the lifetime of an unconfirmed hold of
-  [REPLICA-26, REPLICA-34, and REPLICA-40](30-client-replica.md)),
+  and, to a session that listed `replica`, the bounds on holding and on
+  the queue of unsent events of
+  [REPLICA-26 and REPLICA-34](30-client-replica.md)),
   the session's key slot and transport key material for zero-round-trip
   signed interactions (CONN-26), a keyed token for
   requests outside the socket (CONN-13), and a signature by the
@@ -1012,7 +1012,3 @@ client does not follow CONN-28.
   that says nothing about whether the space exists.
 - **The lifetime of a session, of a build, and of the description** are
   configuration with no default.
-- **A client with no network at start.** An engine client that starts
-  from stored assets and rows shows them without a session
-  ([REPLICA-13, REPLICA-14](30-client-replica.md#starting-from-the-replica)).
-  How long it may go on doing so has no default (REPLICA-40).

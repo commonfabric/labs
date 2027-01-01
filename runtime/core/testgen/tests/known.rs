@@ -174,7 +174,6 @@ impl Fixed {
         self.constant(ty, Literal::String { value: text.into() })
     }
 
-    /// Runs the handler, which ends in `exit`, and expects one difference.
     /// The findings of a handler that ends with `exit`.
     fn findings(mut self, exit: Exit) -> Vec<Finding> {
         let plan = &mut self.case.schema.plan;

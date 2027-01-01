@@ -71,10 +71,10 @@ handlers and the key of an absent field. This plan covers the filters of views.
    that the selected rows name, and not those of the whole list. The labels of
    the reference and of the row that it names count as they do today.
 
-   `sorted_window_for` has two more limits. When a window is present,
-   it needs constant bounds. FabriChat's window grows with a value of the
-   page. The lookup also needs a per-space list. Each person has their own
-   list of rooms in FabriChat's manager.
+   `sorted_window_for` needs constant bounds when a window is present.
+   FabriChat's window grows with a value of the page. A directory lookup
+   can read a per-space or per-user list. Each seek fixes both the owner
+   and the partition before it orders or limits the rows.
 2. **A filter without a window.** A final projection can draw the selected
    rows without a window when it does not need another scan. The evaluator
    presents the matches in input order. On a page with a scalar input

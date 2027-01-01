@@ -333,9 +333,9 @@ impl<'a> Lower<'a, '_> {
             || self.plan.field_actions(id).next().is_some()
     }
 
-    /// Reports whether a function, or one that it calls, uses an operation
-    /// that the browser build leaves out.
-    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+    /// Reports whether a function, or one that it calls, uses a library
+    /// operation that `test` accepts.
+    fn uses(&self, function: FunctionId, test: impl Fn(LibraryOpId) -> bool) -> bool {
         let mut pending = vec![function];
         let mut seen = Set::new();
         let mut found = false;
@@ -344,11 +344,17 @@ impl<'a> Lower<'a, '_> {
                 let function = &self.plan.functions[id.0 as usize];
                 pending.extend(&function.calls);
                 function.body.operations(&mut |op| {
-                    found |= matches!(op, Operation::Library { op, .. } if Op::server_only(op.0));
+                    found |= matches!(op, Operation::Library { op, .. } if test(*op));
                 });
             }
         }
         found
+    }
+
+    /// Reports whether a function, or one that it calls, uses an operation
+    /// that the browser build leaves out.
+    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+        self.uses(function, |op| Op::server_only(op.0))
     }
 
     /// Reports whether a handler changes state of the session. Only the
@@ -392,6 +398,7 @@ impl<'a> Lower<'a, '_> {
                 self.plan.inputs[id].wish.is_some()
                     || self.plan.inputs[id].requires_integrity.is_some()
             })
+            || self.uses(h.function, |op| op.member_parts().is_some())
         {
             return Prediction::ConfirmedOnly;
         }
@@ -3361,6 +3368,7 @@ impl<'a> Lower<'a, '_> {
             site.instruction -= if mapped { 1 } else { 2 };
             self.sinks.push(Sink {
                 write: false,
+                observes_replaced: false,
                 direct: None,
                 destination: Trace::new(),
                 site,
@@ -3370,6 +3378,7 @@ impl<'a> Lower<'a, '_> {
                 branch: f.branch.clone(),
                 earlier: f.earlier.clone(),
                 ceiling,
+                writers: None,
                 dynamic,
             });
             let mut bound = vec![];
@@ -3936,6 +3945,14 @@ pub(super) fn compact_arguments(
     compact_slots(Compaction::Arguments(&unused), block, Set::new()).map(Some)
 }
 
+/// Gives each arm and loop of a pure helper only the values that it uses. The
+/// lowering forwards the whole frame, and each value costs a copy and a join of
+/// its label whenever the arm runs.
+pub(super) fn compact_frames(block: &mut Block) -> Result<()> {
+    let parameters = (0..block.parameters.len() as u32).map(ValueId).collect();
+    compact_slots(Compaction::Frames, block, parameters).map(drop)
+}
+
 // Handler arms and loops forward the frame in slot order. A loop can add
 // slots after it, such as the accumulator of `reduce`. A parameter used
 // anywhere keeps its transfers on every path, including their labels.
@@ -4022,6 +4039,8 @@ enum Compaction<'a> {
         callback: Option<&'a std::cell::Cell<usize>>,
     },
     Arguments(&'a Set<ValueId>),
+    /// Keeps every instruction and every parameter of the function.
+    Frames,
 }
 
 /// Compacts forwarded arguments along with the receiving block. Unchanged
@@ -4078,6 +4097,18 @@ fn compact_slots(
             if let Some(callback) = callback {
                 let before = &kept[..callback.get()];
                 callback.set(before.iter().filter(|kept| **kept).count());
+            }
+        }
+        Compaction::Frames => {
+            let mut next = block.parameters.len() as u32;
+            for ins in &mut block.instructions {
+                block_operands(&mut ins.operation, false, |id| {
+                    live.insert(*id);
+                })?;
+                if ins.result.is_some() {
+                    live.insert(ValueId(next));
+                    next += 1;
+                }
             }
         }
         Compaction::Arguments(unused) => {

@@ -1,6 +1,7 @@
 //! Installs verified instances and sequences their authenticated events.
 
 pub(crate) mod answers;
+mod calls;
 pub(crate) mod collaborative;
 pub(crate) mod columns;
 pub mod composition;
@@ -123,6 +124,7 @@ pub(crate) use text::PublishedText;
 pub(crate) use text::tests::{assert_matches_scan, search_plan};
 mod world;
 use commonfabric_core_exec::client::views;
+pub(crate) use world::EventRows;
 pub use world::Worlds;
 pub(crate) use world::loaders;
 
@@ -1043,6 +1045,7 @@ impl AnswerReaders {
 #[derive(Clone)]
 struct Reader {
     principal: PrincipalId,
+    instance: Option<[u8; 32]>,
     answers: Option<AnswerReaders>,
     selection: Arc<install::Selection>,
 }
@@ -1051,6 +1054,7 @@ impl From<PrincipalId> for Reader {
     fn from(principal: PrincipalId) -> Self {
         Self {
             principal,
+            instance: None,
             answers: None,
             selection: Default::default(),
         }
@@ -1059,6 +1063,10 @@ impl From<PrincipalId> for Reader {
 
 impl Reader {
     fn visible(&self, plan: &ExecutablePlan, r: RelationId, row: &image::Row) -> bool {
+        if let Some((_, scope)) = calls::caller(plan, r) {
+            let of = |instance| calls::belongs(scope, row, &instance, self.principal);
+            return self.instance.is_some_and(of);
+        }
         if let Some(visible) = self
             .answers
             .and_then(|readers| readers.includes(plan, r, row))
@@ -1079,6 +1087,7 @@ impl BrowserBindings {
     fn reader(&self, principal: PrincipalId, instance: [u8; 32]) -> Reader {
         Reader {
             principal,
+            instance: Some(instance),
             answers: None,
             selection: self.installations[&instance].selection.clone(),
         }
@@ -1471,8 +1480,7 @@ impl BrowserBindings {
             &trail,
         )?;
         let projection = &mut *guard;
-        self.roots
-            .check_local(actor, labels, projection.classes.keys().copied())?;
+        self.roots.check_projection(actor, labels, projection)?;
         self.bind_local_roles(
             plan,
             self.roots.access(actor),
@@ -2016,7 +2024,10 @@ impl BrowserBindings {
             worlds.invalidate_instance(request.target.instance);
             return finish(disposition);
         }
-        if !self.columns.fits(actor.id, overlay, &self.directory_links) {
+        if !self
+            .columns
+            .fits(&self.sessions, actor.id, overlay, &self.directory_links)
+        {
             return decline(ReasonClass::Budget);
         }
         if let Disposition::Committed { positions, .. } = &mut disposition {
@@ -2211,7 +2222,7 @@ impl BrowserBindings {
                 demand::include_targets(plan, &mut relations);
                 let (lists, rest): (BTreeSet<_>, BTreeSet<_>) = relations.iter().partition(|r| {
                     let relation = &plan.relations[r];
-                    relation.scope == Scope::PerSpace
+                    matches!(relation.scope, Scope::PerSpace | Scope::PerUser)
                         && !policy.inputs.values().any(|f| f.relation == **r)
                         && demand::carries_instances(plan, relation) == Some(false)
                 });
@@ -2298,9 +2309,12 @@ impl BrowserBindings {
         };
         let mut rows = self.reader_rows(
             image.sequenced(),
-            plan,
-            &policy,
-            actor.principal,
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &session,
+            },
+            actor,
             read.labels,
             &demand.relations,
         )?;
@@ -2629,6 +2643,25 @@ impl BrowserBindings {
                 let mut edits = Vec::new();
                 if !demand.projected_only {
                     let viewer = self.reader(peer.actor.principal, instance);
+                    let release = Release {
+                        plan: &verified,
+                        policy: &policy,
+                        session: &peer.session,
+                    };
+                    let states =
+                        self.call_states(release, peer.actor, labels, &demand.relations)?;
+                    // A changed right to read also changes what the page may hold
+                    // of the states that stay as they are.
+                    let prior = peer.recipient.policy(sub);
+                    let state_deleted = |&(k, id): &commonfabric_core_store::sequencer::RowKey| {
+                        k.lineage == plan.header.lineage
+                            && demand.relations.contains(&k.relation)
+                            && calls::caller(plan, k.relation).is_some()
+                            && root.relation(k).is_some_and(|r| r.slot(&id).is_none())
+                    };
+                    // Nothing names the page's row for a state that is deleted.
+                    let stale = prior.is_none_or(|prior| !calls::same_access(prior, &policy))
+                        || states.is_some() && changed.iter().any(state_deleted);
                     for &(k, id) in changed {
                         if k.lineage != plan.header.lineage
                             || !demand.relations.contains(&k.relation)
@@ -2636,12 +2669,22 @@ impl BrowserBindings {
                             continue;
                         }
                         let source = root.relation(k).ok_or("Missing loaded relation")?;
-                        let current = source
-                            .slot(&id)
-                            .and_then(|slot| source.row(slot))
+                        let current = source.slot(&id).and_then(|slot| source.row(slot));
+                        if calls::caller(plan, k.relation).is_some() {
+                            // The page holds a state under another identifier.
+                            if let Some(states) = states.as_ref().filter(|_| !stale)
+                                && let Some(row) = current
+                                && viewer.visible(plan, k.relation, &row)
+                            {
+                                let row = confirmed_row(k.relation, row);
+                                states.change(&row, &peer.recipient, sub, &mut edits);
+                            }
+                            continue;
+                        }
+                        let current = current
                             .filter(|row| viewer.visible(plan, k.relation, row))
-                            .map(|row| {
-                                let mut row = confirmed_row(k.relation, row);
+                            .map(|row| confirmed_row(k.relation, row))
+                            .map(|mut row| {
                                 demand.mask_editor(
                                     plan,
                                     &self.installations[&instance].inputs,
@@ -2659,6 +2702,11 @@ impl BrowserBindings {
                             }),
                             _ => {}
                         }
+                    }
+                    if let Some(states) = &states
+                        && stale
+                    {
+                        states.update(root, &viewer, &peer.recipient, sub, &mut edits)?;
                     }
                     let moved = changed.iter().any(|(k, _)| {
                         k.lineage == plan.header.lineage
@@ -2689,12 +2737,17 @@ impl BrowserBindings {
                     // A change of rights can hide a target named only in a
                     // stored row. Recheck all sources of references together.
                     moved |= !same || demand.reference_expiry.passed(policy.time as i64);
+                    // A call state contains no references and has its own delivery path.
+                    let reference_rows = || {
+                        let relations = demand.relations.iter().copied();
+                        let relations = relations.filter(|&r| calls::caller(plan, r).is_none());
+                        world::rows(root, plan, viewer.clone(), relations)
+                    };
                     if tracks && !moved {
                         let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
                         policy.removed.clone_from(&shown.removed);
                         if named && cursor::check_loads() {
-                            let relations = demand.relations.iter().copied();
-                            let rows = world::rows(root, plan, viewer.clone(), relations)?;
+                            let rows = reference_rows()?;
                             let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
                             let support =
                                 demand.support(root, plan, viewer.clone(), &knows, &rows)?;
@@ -2706,12 +2759,7 @@ impl BrowserBindings {
                             );
                         }
                     } else if tracks {
-                        let rows = world::rows(
-                            root,
-                            plan,
-                            viewer.clone(),
-                            demand.relations.iter().copied(),
-                        )?;
+                        let rows = reference_rows()?;
                         let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
                         let support = demand.support(root, plan, viewer.clone(), &knows, &rows)?;
                         if named {
@@ -3441,13 +3489,10 @@ impl Bindings for BrowserBindings {
                         .values()
                         .filter(|s| s.lineage == provider.header.lineage)
                         .flat_map(|s| s.inputs.values());
-                    world::promote(
-                        &self.publication.dependencies,
-                        image,
-                        store,
-                        &provider,
-                        inputs.map(|f| f.relation).collect(),
-                    )?;
+                    let mut relations = calls::read_by_views(&provider);
+                    relations.extend(inputs.map(|f| f.relation));
+                    let dependencies = &self.publication.dependencies;
+                    world::promote(dependencies, image, store, &provider, relations)?;
                 }
             }
         }

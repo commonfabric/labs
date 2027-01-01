@@ -90,7 +90,9 @@ impl Machine<'_, '_, '_> {
             None if self.environment.in_scope(key) => {
                 stored().or_else(|| self.overlay.fetched.get(key))
             }
-            None => None,
+            // A partial world omits the partition of a sought row. The
+            // seek checked its partition before admitting it to this run.
+            None => self.overlay.fetched.get(key),
         }
     }
 
@@ -372,10 +374,20 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// Reads the field from the current overlay.
+    /// Reads the field from the current overlay. A handler cannot read a pattern
+    /// that is not resolved, not even in a guard (VIEW-84). Elsewhere the reason
+    /// stands in place of the pattern: a guard and a comparison with `undefined`
+    /// answer, and every other use fails.
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let stored = self.overlay.reads.stored;
         let value = self.read_stored_field(key, field, link)?;
+        let column = FieldUse {
+            relation: key.relation,
+            field,
+        };
+        if self.handler.is_some() && crate::client::unresolved(self.plan, &column, &value) {
+            return Err(Failure::read_refused());
+        }
         let supplied = self
             .supplied
             .is_some_and(|inputs| inputs.contains_key(&(key.clone(), field)));
@@ -585,6 +597,34 @@ impl Machine<'_, '_, '_> {
             self.check_event_field(field, values.get(&id.0))?;
         }
         Ok(())
+    }
+
+    /// Marks the state inputs that require integrity. The instruction that uses
+    /// one tests it, however the value got there (LABEL-93). A wish with no
+    /// binding was checked when it resolved.
+    pub(super) fn mark_state(&self, id: HandlerId, slots: &mut [Slot]) -> Step<()> {
+        let (plan, world) = (self.plan, self.environment.world);
+        for (input, slot) in plan.handlers[&id].state.values().zip(slots) {
+            let def = plan.inputs.get(input).ok_or_else(Failure::invalid_plan)?;
+            if def.wish.is_none() || world.inputs.contains_key(input) {
+                slot.requires = def.requires_integrity;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tests a state input before an instruction uses it. An absent value meets
+    /// every requirement here, while a view refuses one whose label lacks the
+    /// integrity.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn check_use(&mut self, requirement: Option<PolicyId>, value: &Datum) -> Step<()> {
+        // RULING-PENDING(LABEL-93) Absence is an observation too.
+        self.branch_on()?;
+        if matches!(*value.value, Value::Undefined) {
+            return Ok(());
+        }
+        self.check_integrity(requirement, &value.label)?;
+        self.remember_representation(value)
     }
 
     fn check_event_field(&mut self, field: &FieldType, value: Option<&Datum>) -> Step<()> {
@@ -1380,10 +1420,13 @@ impl Machine<'_, '_, '_> {
             }
         }
         let attempted = self.operation_label()?;
-        // Prior field labels bound the observation of atomic admission.
         let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
+                && self
+                    .lent(key.relation)
+                    .map_or(self.plan, Lent::plan)
+                    .observes_replaced(key.relation, *field)
                 && let Some(previous) = previous_field_label(self.snapshot, key, *field)
                     .cloned()
                     .or_else(|| {
@@ -1551,6 +1594,19 @@ impl Machine<'_, '_, '_> {
         let lent = self.lent(relation);
         let plan = lent.map_or(self.plan, Lent::plan);
         let world = lent.map_or(self.environment.world, Lent::rules);
+        // A personal field's declaration protects the stored value and the
+        // receipt. It says nothing about the event's other writes.
+        if let Some(field) = field
+            && !plan.shared_place(relation, Some(field))
+        {
+            let declared = world
+                .field_labels
+                .get(&(relation, field))
+                .ok_or_else(Failure::policy_unavailable)?;
+            self.observe(declared)?;
+            *label = self.labels.declare(label, declared)?;
+            return Ok(());
+        }
         let mut bind_collection = true;
         if let Some(row) = row
             && let Some(collection) = plan.stored_readers(relation, None).next()

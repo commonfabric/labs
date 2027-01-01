@@ -689,11 +689,33 @@ pub(super) fn keep_readers(
     bindings: &mut BTreeMap<InputId, Binding>,
     actor: PrincipalId,
 ) -> Result<()> {
+    if places.is_empty() {
+        return Ok(());
+    }
+    let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
+    bind_readers(
+        plan,
+        places,
+        bindings,
+        actor,
+        &mut classes,
+        |classes, label| stored_class(store, classes, label),
+    )
+}
+
+/// Applies the same readers while a creation is staged and when it commits.
+pub(super) fn bind_readers(
+    plan: &ExecutablePlan,
+    places: &BTreeMap<InputId, FieldUse>,
+    bindings: &mut BTreeMap<InputId, Binding>,
+    actor: PrincipalId,
+    classes: &mut LabelStore,
+    mut intern: impl FnMut(&mut LabelStore, &FactoredLabel) -> Result<u32>,
+) -> Result<()> {
     for (input, place) in places {
-        let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
         let field = Some(place.field);
         let readers = stored_readers(plan, None, place.relation, field, actor, || {
-            Ok(roles(plan, bindings, Some(&classes)))
+            Ok(roles(plan, bindings, Some(classes)))
         })?;
         let class = match bindings.get_mut(input).map(|binding| &mut binding.source) {
             Some(Source::Value(value)) => &mut value.label,
@@ -708,7 +730,7 @@ pub(super) fn keep_readers(
         };
         let label = FactoredLabel::new(label, given.exchange_units().to_vec());
         let label = label.map_err(|_| invalid())?;
-        *class = stored_class(store, &mut classes, &label)?;
+        *class = intern(classes, &label)?;
     }
     Ok(())
 }
@@ -1035,7 +1057,10 @@ fn people_in(
             continue;
         }
         // An instance has one shared row of a relation that holds inputs.
-        let rows = snapshot.collection_ids(key, instance.as_bytes())?;
+        let rows = snapshot.collection_ids(
+            key,
+            commonfabric_core_store::binding::RowScope::space(*instance.as_bytes()),
+        )?;
         let row = rows.first().map(|id| snapshot.get(key, id)).transpose()?;
         let row = row.flatten().map(commonfabric_core_store::image::Row::from);
         if let Some(found) = row.and_then(|row| stored_people(&row, place.field)) {
@@ -2011,8 +2036,23 @@ impl Live {
         &self,
         peer: &Peer,
         person: &crate::resolve::PathReader,
+        id: [u8; 32],
+        name: &ExportName,
+    ) -> Result<Passed<([u8; 32], InstancePlan)>> {
+        self.member_owner_with(peer, person, id, name, None, None)
+    }
+
+    /// The first instance can be a creation in this event. Its captured
+    /// endpoints already name retained instances. On a branch, follow each
+    /// wrapper through the inputs it had at the fork.
+    pub(super) fn member_owner_with(
+        &self,
+        peer: &Peer,
+        person: &crate::resolve::PathReader,
         mut id: [u8; 32],
         name: &ExportName,
+        mut creation: Option<(InstancePlan, &super::compose::Child, &[FactoredLabel])>,
+        branch: Option<u64>,
     ) -> Result<Passed<([u8; 32], InstancePlan)>> {
         let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
             match error.downcast::<commonfabric_core_store::binding::Error>() {
@@ -2024,22 +2064,58 @@ impl Live {
         let mut path = crate::resolve::ExportPath::new(person);
         let mut hidden = None;
         let owner = loop {
-            let Some(owner) = self.instance_plan(peer, id, None) else {
+            let (owner, initial) = if let Some((plan, child, staged)) = creation.take() {
+                path.enter(plan.existence.clone());
+                (plan, Some((&child.bindings, staged)))
+            } else if let Some(plan) = self.instance_plan(peer, id, branch) {
+                (plan, None)
+            } else {
                 break None;
             };
             if owner.plan.interface.delegate.is_none() {
                 break Some((id, owner));
             }
-            let locks = crate::resolve::lock::retained(
-                self.core.store(),
-                owner.hash,
-                owner.plan.header.lineage,
-            )
-            .map_err(failure)?;
+            // A later release can reserve a name that was free at the fork.
+            let locks = match branch {
+                Some(_) if owner.lock.is_none() => Vec::new(),
+                Some(_) => owner
+                    .part_lock(self.core.store())
+                    .map_err(failure)?
+                    .into_iter()
+                    .collect(),
+                None => crate::resolve::lock::retained(
+                    self.core.store(),
+                    owner.hash,
+                    owner.plan.header.lineage,
+                )
+                .map_err(failure)?,
+            };
             if crate::resolve::lock::owns_member(&owner.plan, &locks, &token).map_err(failure)? {
                 break Some((id, owner));
             }
-            let next = path.next(self.core.store(), id, owner.hash, &owner.plan);
+            let next = if let Some((bindings, staged)) = initial {
+                path.created(
+                    self.core.store(),
+                    id,
+                    owner.hash,
+                    &owner.plan,
+                    bindings,
+                    staged,
+                )
+            } else if let Some((view, _)) = &owner.branch {
+                let bindings = self.core.bindings_at(
+                    peer.session.principal,
+                    Id::from_bytes(id),
+                    view.base_batch,
+                )?;
+                let inputs = crate::resolve::BranchInputs {
+                    bindings,
+                    lock: locks.first(),
+                };
+                path.next_at(self.core.store(), id, owner.hash, &owner.plan, Some(inputs))
+            } else {
+                path.next(self.core.store(), id, owner.hash, &owner.plan)
+            };
             let Some(next) = next.map_err(failure)? else {
                 hidden = path.hidden().then_some((id, owner));
                 break None;

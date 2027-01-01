@@ -450,7 +450,7 @@ export interface Options {
   /** The version of the last run that passed. */
   passed?: string;
 
-  /** The minutes that the search may take. */
+  /** The minutes that the search may take, without confirming its result. */
   searchMinutes: number;
 
   /** Whether a slowdown is only reported. */
@@ -465,7 +465,7 @@ export function readOptions(
   accepted: string,
 ): Options | undefined {
   const { baseline = accepted, output, finding, passed } = flags;
-  const searchMinutes = Number(flags["search-minutes"] ?? 150);
+  const searchMinutes = Number(flags["search-minutes"] ?? 190);
   const commit = /^[0-9a-f]{40}$/;
   if (
     !commit.test(baseline) || output === "" || finding === "" ||
@@ -480,6 +480,19 @@ export function readOptions(
     searchMinutes,
     reportOnly: flags["report-only"],
   };
+}
+
+/**
+ * The minutes after the start of a search at which the timings that search, and
+ * those that confirm the result, must have ended. The two versions that confirm a
+ * commit have time of their own, so a search that uses all of its time can still
+ * be confirmed.
+ */
+export function timeLimits(
+  { versionMinutes }: Pick<Benchmark, "versionMinutes">,
+  searchMinutes: number,
+): { search: number; check: number } {
+  return { search: searchMinutes, check: searchMinutes + 2 * versionMinutes };
 }
 
 /** Prints the text, and adds it to the summary of a CI run. */
@@ -566,6 +579,7 @@ export async function guard(benchmark: Benchmark, options: Options) {
     if (!commits.length) return;
 
     const started = Date.now();
+    const minutes = timeLimits(benchmark, options.searchMinutes);
     let longest = benchmark.versionMinutes * 60_000;
     type Timed = Map<string, Promise<{ runs: Run[]; beside: Run[] }>>;
     // The actions share timings. Those that confirm a cause are taken anew.
@@ -587,7 +601,7 @@ export async function guard(benchmark: Benchmark, options: Options) {
       }
       return { runs, beside };
     };
-    const timer = (timed: Timed, change: Change): Timer => ({
+    const timer = (timed: Timed, change: Change, limit: number): Timer => ({
       slowness: async (sha) => {
         if (!timed.has(sha)) timed.set(sha, time(sha));
         const { runs, beside } = await timed.get(sha)!;
@@ -595,7 +609,7 @@ export async function guard(benchmark: Benchmark, options: Options) {
       },
       hasTime: (sha) =>
         timed.has(sha) ||
-        Date.now() - started + longest <= options.searchMinutes * 60_000,
+        Date.now() - started + longest <= limit * 60_000,
     });
     const passed = options.passed &&
       await lastRelated(root, options.passed, paths);
@@ -608,8 +622,8 @@ export async function guard(benchmark: Benchmark, options: Options) {
             commits: commits.map(({ sha }) => sha),
             ...(passed && { passed }),
           },
-          timer(searched, change),
-          timer(checked, change),
+          timer(searched, change, minutes.search),
+          timer(checked, change, minutes.check),
         ),
       );
       await write();

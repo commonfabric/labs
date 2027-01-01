@@ -441,7 +441,8 @@ impl Edits {
                     continue;
                 }
                 // The event may have read less than is stored: it reads a
-                // reference to a removed row as absent (DATA-15).
+                // reference to a removed row as absent (DATA-15) and may
+                // lack the pattern a stored reference names (DATA-72).
                 if !written && row.has_stored(field.0, plan.relations[&r].fields[field].ty.optional)
                 {
                     continue;
