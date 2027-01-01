@@ -1319,30 +1319,39 @@ const FIXED: &str = r#"
 import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
 type Drawn = {[UI]:JSX.Element};
 type Fixed = PatternRef<{},Drawn>;
-type State = {kinds:Default<{name:string;kind:Fixed}[],[]>;made:Default<{use:InstanceRef<Drawn>}[],[]>};
+type State = {kinds:Default<{name:string;kind:Fixed}[],[]>;made:Default<{name:string;use:InstanceRef<Drawn>}[],[]>};
 const Rule = pattern((_:PatternState<{}>)=>({[UI]:<i>a rule</i>}));
 const Help = pattern((_:PatternState<{}>)=>({[UI]:<b>some help</b>}));
 const rule = handler<void,State>((_,s)=>{s.kinds.push({name:"first",kind:Rule.bind({})});});
 const help = handler<void,State>((_,s)=>{s.kinds.push({name:"second",kind:Help.bind({})});});
+const drop = handler<void,State>((_,s)=>{
+    const last = s.kinds[1];
+    if (last===undefined) throw new Error("Missing kind.");
+    s.kinds.remove(last);
+});
 const make = handler<void,State>((_,s)=>{
     const chosen = s.kinds[0];
     if (chosen===undefined) throw new Error("Missing kind.");
-    s.made.push({use:chosen.kind({})});
+    s.made.push({name:"chosen",use:chosen.kind({})});
     s.kinds.remove(chosen);
 });
 const direct = handler<void,State>((_,s)=>{
+    const earlier = s.made[0];
+    if (earlier===undefined) throw new Error("Missing instance.");
+    s.made.remove(earlier);
     const use:InstanceRef<Drawn> = Rule({});
-    s.made.push({use});
+    s.made.push({name:"direct",use});
 });
 export const Page = pattern((s:PatternState<State>)=>({
-    rule:rule(s), help:help(s), make:make(s), direct:direct(s),
-    [UI]:<main>{s.kinds.map(k=><p>{k.name}<k.kind/></p>)}<hr/>{s.made.map(m=><p>made {m.use}</p>)}</main>
+    rule:rule(s), help:help(s), drop:drop(s), make:make(s), direct:direct(s),
+    [UI]:<main>{s.kinds.map(k=><p>{k.name}<k.kind/></p>)}<hr/>{s.made.map(m=><p>{m.name}{m.use}</p>)}</main>
 }));
 "#;
 
 /// A chosen pattern can have no input, no verb and no field. Its place shows it,
 /// also after the source was saved again (DATA-78), and a handler can make an
-/// instance of it.
+/// instance of it. A page names a fixed text once, however many places show it, so
+/// each text here has one place.
 #[tokio::test]
 async fn a_chosen_pattern_that_has_only_a_view_is_shown() {
     let mut room = Room::new().await;
@@ -1371,10 +1380,12 @@ async fn a_chosen_pattern_that_has_only_a_view_is_shown() {
     );
     assert!(room.save(&field, &mut saved).await);
     assert_eq!(room.page(&texts).await, [1, 1, 1, 0, 1]);
-    // This one is chosen while the pattern has the field.
-    let n = room.next();
-    call(&mut room.owner, app, "help", n, vec![]).await;
-    assert_eq!(room.page(&texts).await, [1, 2, 1, 0, 2]);
+    // Another one is chosen while the pattern has the field.
+    for (verb, shown) in [("drop", [1, 0, 1, 0, 0]), ("help", [1, 1, 1, 0, 1])] {
+        let n = room.next();
+        call(&mut room.owner, app, verb, n, vec![]).await;
+        assert_eq!(room.page(&texts).await, shown, "{verb}");
+    }
     assert!(
         room.save_without(
             FIXED,
@@ -1383,7 +1394,7 @@ async fn a_chosen_pattern_that_has_only_a_view_is_shown() {
         )
         .await
     );
-    assert_eq!(room.page(&texts).await, [1, 2, 1, 2, 0]);
+    assert_eq!(room.page(&texts).await, [1, 1, 1, 1, 0]);
 
     // The source can also stop having it. Only its place is empty then.
     let less = changed(
@@ -1397,16 +1408,15 @@ async fn a_chosen_pattern_that_has_only_a_view_is_shown() {
         ],
     );
     assert!(room.save_without(&less, &mut saved, &["entry#Help"]).await);
-    assert_eq!(room.page(&texts).await, [1, 2, 1, 0, 0]);
+    assert_eq!(room.page(&texts).await, [1, 1, 1, 0, 0]);
 
-    // The handler also takes the row away, so only the instance shows the text.
-    let n = room.next();
-    call(&mut room.owner, app, "make", n, vec![]).await;
-    assert_eq!(room.page(&["first", "made ", "a rule"]).await, [0, 1, 1]);
-    // It can also make one of the pattern itself.
-    let n = room.next();
-    call(&mut room.owner, app, "direct", n, vec![]).await;
-    assert_eq!(room.page(&["first", "made ", "a rule"]).await, [0, 2, 2]);
+    // Each handler also takes the earlier place of the text away.
+    let texts = ["first", "chosen", "direct", "a rule"];
+    for (verb, shown) in [("make", [0, 1, 0, 1]), ("direct", [0, 0, 1, 1])] {
+        let n = room.next();
+        call(&mut room.owner, app, verb, n, vec![]).await;
+        assert_eq!(room.page(&texts).await, shown, "{verb}");
+    }
 }
 
 /// The verb `install`, which takes references to patterns, links the two.
