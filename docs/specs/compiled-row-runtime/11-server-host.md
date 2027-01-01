@@ -84,6 +84,10 @@ Each thread that may run pattern code has a stack of 8 MiB.
   continuation `micro` frame resolved from the session's open-burst table,
   CLIENT-113), and a request identifier on messages that pair a request with
   a response or outcome (`micro` frames carry no request identifier).
+  A socket can negotiate [independent zlib compression](../../../runtime/core/server/README.md#open-a-session)
+  of first deliveries and updates. The server compresses one routed frame
+  at a time, after redaction. The client bounds the expansion by the frame
+  limit and restores the complete frame before routing it to a session.
 - **SERVER-9.** Every message kind has one specified byte encoding. A test
   encodes and decodes each kind. A size the server reports for a message is
   the length of its encoding.

@@ -307,6 +307,7 @@ pub struct Verified {
     pub(crate) views: commonfabric_core_abi::ViewEncoding,
     /// Whether the browser can show that a sub-pattern is not drawn.
     pub(crate) failed_parts: bool,
+    pub(crate) called_values: bool,
     pub(crate) list_reason: bool,
     pub(crate) parts: bool,
     pub(crate) tab_list_changes: bool,
@@ -434,6 +435,7 @@ pub(crate) fn direct(
         mount_moves: false,
         views: Default::default(),
         failed_parts: false,
+        called_values: false,
         list_reason: false,
         parts: false,
         tab_list_changes: false,
@@ -657,6 +659,7 @@ pub(crate) fn verify_delegated(
         mount_moves: false,
         views: Default::default(),
         failed_parts: false,
+        called_values: false,
         list_reason: false,
         parts: false,
         tab_list_changes: false,

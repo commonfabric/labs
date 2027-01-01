@@ -370,11 +370,18 @@ impl SessionIds {
 
     /// Provisional owners are validated against predecessor receipts by the
     /// executor. A literal identifier always needs a prior delivery.
-    pub fn permits(&self, event: &EventMessage) -> bool {
-        self.permits_arguments(event, false)
+    ///
+    /// `partition` is that of the actor. The session fields of the event's own
+    /// instance need a live view. Those of another instance, whose verb the
+    /// handler can call, are checked where that verb runs.
+    pub fn permits(&self, event: &EventMessage, partition: u32) -> bool {
+        self.permits_arguments(event, partition, false)
     }
 
-    fn permits_arguments(&self, event: &EventMessage, installed: bool) -> bool {
+    fn permits_arguments(&self, event: &EventMessage, partition: u32, installed: bool) -> bool {
+        let Ok(instance) = Identifier::try_from(event.instance.as_slice()) else {
+            return false;
+        };
         let Ok(space) = Identifier::try_from(event.space.as_slice()) else {
             return false;
         };
@@ -393,17 +400,23 @@ impl SessionIds {
         let Some(tab) = Core::tab_values(&event.session_values, &label, &Default::default()) else {
             return false;
         };
-        let own = tab.lists.iter().flat_map(|(&relation, rows)| {
+        // An event can bring fields of an instance that its handler calls.
+        let called = |row: &RowKey| *row != client::session_key(instance, row.relation, partition);
+        let lists = tab.called.values().flatten();
+        let lists = lists.filter_map(|(id, rows)| Some((id, rows.as_ref()?)));
+        let own = tab.lists.iter().chain(lists).flat_map(|(&relation, rows)| {
             rows.iter().map(move |row| RowKey {
                 relation,
                 id: row.id,
             })
         });
         let own: BTreeSet<_> = own.collect();
-        let mut listed = tab.lists.values().flatten().flat_map(|r| r.fields.values());
+        let rows = tab.lists.values().flatten().chain(tab.called_rows());
+        let mut listed = rows.flat_map(|row| row.fields.values());
         if !listed.all(|value| table.known(space, value, &own))
             || !tab.fields.iter().all(|((row, _), value)| {
-                table.contains(space, *row.id.as_bytes()) && table.known(space, value, &own)
+                (called(row) || table.contains(space, *row.id.as_bytes()))
+                    && table.known(space, value, &own)
             })
         {
             return false;
@@ -425,6 +438,41 @@ pub(crate) fn valid_principals(value: &Datum) -> bool {
             .is_some(),
         _ => value.children().all(valid_principals),
     }
+}
+
+/// Takes out the fields and lists of other instances, which an event brings for
+/// the verbs that its handler calls. The call checks them. Returns nothing if
+/// the handler calls no other instance.
+pub(crate) fn take_called(
+    plan: &ExecutablePlan,
+    handler: &HandlerDef,
+    policy: &client::BrowserPolicy,
+    values: &mut client::TabValues,
+) -> Option<client::TabValues> {
+    let declared = client::session_reads(plan, handler, policy);
+    let (own, fields) =
+        std::mem::take(&mut values.fields)
+            .into_iter()
+            .partition(|((row, field), _)| {
+                let (relation, field) = (row.relation, *field);
+                *row == client::session_key(policy.instance, relation, policy.partition)
+                    && declared.contains(&FieldUse { relation, field })
+            });
+    values.fields = own;
+    let mut sends = handler.effects.sends.iter();
+    let calls = sends.any(|target| {
+        matches!(
+            target,
+            commonfabric_core_ir::plan::EventTarget::Member { .. }
+        )
+    });
+    let called = client::TabValues {
+        fields,
+        called: std::mem::take(&mut values.called),
+        given: std::mem::take(&mut values.given),
+        ..Default::default()
+    };
+    (calls || called == client::TabValues::default()).then_some(called)
 }
 
 /// Checks the tab's values that came with an event against the plan of its
@@ -486,7 +534,7 @@ impl Resolver<'_> {
         // Each reference among the arguments is resolved under `access`.
         if self.writes_as(store).is_none()
             || event.space != self.space
-            || !ids.permits_arguments(event, installed)
+            || !ids.permits_arguments(event, crate::exec_core::partition(self.actor), installed)
         {
             return Err(NotFound);
         }
@@ -924,7 +972,7 @@ impl Visible {
                 self.edits(&mut input, delivered)?;
                 continue;
             }
-            if matches!(tag, 4 | 5) {
+            if matches!(tag, 4..=6) {
                 let named = commonfabric_core_abi::resolve::session_rows(tag, &mut input)?;
                 delivered.extend(named);
                 continue;
@@ -1295,30 +1343,44 @@ mod visibility_tests {
     #[test]
     fn a_returned_session_value_names_its_rows_and_hides_no_other_row() {
         let (chosen, stored) = ([5; 32], [6; 32]);
-        // One value without a label or a reference table, for one event.
-        let mut result = 1u32.to_le_bytes().to_vec();
-        result.push(8);
-        result.extend([3; 32]);
-        for word in [1u32, 2, 4] {
-            result.extend(word.to_le_bytes());
+        for tag in [4, 6] {
+            // One value without a label or a reference table, for one event.
+            let mut result = 1u32.to_le_bytes().to_vec();
+            result.push(8);
+            result.extend([3; 32]);
+            for word in [1u32, 2, 4] {
+                result.extend(word.to_le_bytes());
+            }
+            result.extend([0, 1, 6]);
+            result.extend(chosen);
+            result.extend([0; 8]);
+            if tag == 6 {
+                // The result of a called instance names it, and the fields that
+                // its verbs wrote.
+                let mut called = vec![2; 32];
+                called.push(4);
+                called.extend((result.len() as u32).to_le_bytes());
+                called.extend(result);
+                for word in [1u32, 2, 4] {
+                    called.extend(word.to_le_bytes());
+                }
+                result = called;
+            }
+            // A stored row without fields follows in the same delta.
+            let mut delta = 2u32.to_le_bytes().to_vec();
+            delta.push(tag);
+            delta.extend((result.len() as u32).to_le_bytes());
+            delta.extend(result);
+            delta.push(0);
+            delta.extend(7u32.to_le_bytes());
+            delta.extend(stored);
+            delta.extend([0; 18]);
+            let mut view = Visible::default();
+            let mut delivered = vec![];
+            view.apply(&delta, true, &mut delivered).unwrap();
+            assert_eq!(delivered, [chosen, stored]);
+            assert!(view.contains(stored));
         }
-        result.extend([0, 1, 6]);
-        result.extend(chosen);
-        result.extend([0; 8]);
-        // A stored row without fields follows in the same delta.
-        let mut delta = 2u32.to_le_bytes().to_vec();
-        delta.push(4);
-        delta.extend((result.len() as u32).to_le_bytes());
-        delta.extend(result);
-        delta.push(0);
-        delta.extend(7u32.to_le_bytes());
-        delta.extend(stored);
-        delta.extend([0; 18]);
-        let mut view = Visible::default();
-        let mut delivered = vec![];
-        view.apply(&delta, true, &mut delivered).unwrap();
-        assert_eq!(delivered, [chosen, stored]);
-        assert!(view.contains(stored));
     }
 
     #[test]
@@ -1431,6 +1493,7 @@ mod visibility_tests {
                 .into(),
                 ..Default::default()
             },
+            spare_values: Default::default(),
             created_at: 0.,
             owning_row: None,
             provenance: Default::default(),
@@ -1459,19 +1522,19 @@ mod visibility_tests {
             ids.target(space, sub_id, instance);
             ids.session_inputs(space, sub_id, [input].into());
         }
-        assert!(ids.permits(&draft));
+        assert!(ids.permits(&draft, 4));
         for n in 0..=65_536u32 {
             let mut other = [4; 32];
             other[..4].copy_from_slice(&n.to_le_bytes());
             ids.sent(space, other);
         }
-        assert!(ids.permits(&draft));
+        assert!(ids.permits(&draft, 4));
         ids.session_inputs(space, 2, BTreeSet::new());
-        assert!(ids.permits(&draft));
+        assert!(ids.permits(&draft, 4));
         ids.end(space, 1);
         assert!(ids.contains(space, instance));
         assert!(!ids.contains(space, input));
-        assert!(!ids.permits(&draft));
+        assert!(!ids.permits(&draft, 4));
     }
 
     #[test]
@@ -1523,7 +1586,7 @@ mod visibility_tests {
             evidence: None,
             statement: vec![],
         };
-        assert!(ids.permits(&event));
+        assert!(ids.permits(&event, 4));
         let mut delta = 1u32.to_le_bytes().to_vec();
         delta.push(1);
         delta.extend(1u32.to_le_bytes());
@@ -1541,7 +1604,7 @@ mod visibility_tests {
                 ..Default::default()
             }),
         );
-        assert!(ids.permits(&event));
+        assert!(ids.permits(&event, 4));
         ids.end(space, 2);
         assert!(!ids.contains(space, id));
         assert!(ids.contains(space, instance));

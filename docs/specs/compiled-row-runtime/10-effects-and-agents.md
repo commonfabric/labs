@@ -904,8 +904,10 @@ to them.
 - **EFFECT-59.** A client fetches bytes by naming where it was sent the
   reference: the instance, the view, the row, and the column, with the
   session's token in a header. The server evaluates that value for the
-  session's principal at that moment (DATA-11) and returns the bytes of
-  the reference it holds, whole or as a range. Where the value was read
+  session's principal at that moment (DATA-11), resolving the reader's
+  wishes and using the controls of the subscription that sent the
+  reference. If it still holds that reference, the server returns its
+  bytes, whole or as a range. Where the value was read
   from another space (XSPACE-56), the bytes come from the store of the
   space the reference belongs to (EFFECT-56), and the principal needs a
   role that reads in that space at that same moment. If the server

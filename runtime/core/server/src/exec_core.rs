@@ -54,7 +54,7 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     /// Whether an external read has lost the recipient of this session.
     fn departed(&self) -> bool;
 
-    fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
+    fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionValues>>>;
     fn busy(&self) -> bool;
     /// After how many milliseconds an event that needs `space` can be sent
     /// again, or `None` if this host cannot serve the space.
@@ -253,8 +253,10 @@ impl Peer {
     fn give_back(&mut self, kept: answers::Kept) -> bool {
         let answers::Kept {
             instance,
-            result,
+            plan,
+            results,
             subscription,
+            ..
         } = kept;
         let member = Id::from_bytes(instance);
         let shown = self.demand.iter().filter_map(|(&sub, d)| {
@@ -265,7 +267,7 @@ impl Peer {
                 0
             } else if d.applied.contains_key(&member) {
                 1
-            } else if d.children.contains(&result.plan) {
+            } else if d.children.contains(&plan) {
                 2
             } else {
                 return None;
@@ -274,7 +276,7 @@ impl Peer {
         });
         let shown = shown.min();
         if let Some((_, sub)) = shown {
-            self.returned.entry(sub).or_default().push(result);
+            self.returned.entry(sub).or_default().extend(results);
         }
         shown.is_some()
     }
@@ -327,12 +329,15 @@ pub struct BrowserBindings {
     answers: Arc<answers::Answers>,
     // Authenticated verb batches supply their own receipts. A session
     // field can change even when the report has no durable row edits.
-    session_change: Option<(SessionId, Option<[u8; 32]>)>,
     /// The space that the last event needs and that cannot be read now.
     unread: std::sync::Mutex<Option<[u8; 32]>>,
+    session_change: Option<(SessionId, BTreeSet<[u8; 32]>)>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
-    session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
+    session_results:
+        BTreeMap<commonfabric_core_store::events::IngressId, Vec<client::SessionResult>>,
+    /// Session fields that an event wrote and that the server keeps.
+    session_fields: BTreeMap<commonfabric_core_store::events::IngressId, Vec<dispatch::Left>>,
     identity: Option<SpaceIdentity>,
     connections: Arc<SpaceIdentity>,
     installations: BTreeMap<[u8; 32], install::State>,
@@ -667,6 +672,7 @@ impl BrowserBindings {
             unread: Default::default(),
             session_edits: Default::default(),
             session_results: Default::default(),
+            session_fields: Default::default(),
             identity: None,
             installations: Default::default(),
             root: None,
@@ -1716,12 +1722,16 @@ impl BrowserBindings {
         } else {
             None
         };
-        let Some(values) =
+        let Some(mut values) =
             commonfabric_core_abi::Core::tab_values(&message.session_values, &supplied, &created)
         else {
             return unnamed(ReasonClass::Invalid);
         };
         let definition = &plan.handlers[&handler];
+        let Some(carried) = crate::resolve::take_called(plan, definition, &policy, &mut values)
+        else {
+            return decline(ReasonClass::Invalid);
+        };
         if !crate::resolve::valid_tab_values(plan, definition, &policy, world, &values) {
             return decline(ReasonClass::Invalid);
         }
@@ -1730,6 +1740,21 @@ impl BrowserBindings {
         if !values.lists.is_empty() {
             let world = stated.to_mut();
             client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
+        }
+        // The browser holds no session field of an instance that the server draws
+        // inside a page.
+        let from_tab = rule.is_none() && self.event_demands(actor).is_some();
+        let drawn_by_server =
+            from_tab && !self.browser_holds(actor.id, policy.instance, verified.hash());
+        if drawn_by_server {
+            let mount = (policy.instance, verified.hash());
+            let fields = self.session_fields(actor.id, mount, Some(overlay));
+            for (slot, field) in fields.unwrap_or_default() {
+                let key = client::session_key(policy.instance, slot.relation, policy.partition);
+                let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+                let held = checked(field.restore(plan, ty, dictionary))?;
+                values.fields.entry((key, slot.field)).or_insert(held);
+            }
         }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
@@ -1821,7 +1846,7 @@ impl BrowserBindings {
         )) {
             return decline(ReasonClass::Unsupported(Unsupported::Linked));
         }
-        if !client::tab_lists::knew_reads(plan, &run, &values)
+        if !client::tab_lists::knew_reads(plan, &run, &values, drawn_by_server)
             || client::tab_lists::leaves_row(plan, &run)
         {
             return decline(ReasonClass::Invalid);
@@ -1831,68 +1856,9 @@ impl BrowserBindings {
         {
             return finish(disposition);
         }
-        // Stage only the session portion of a mixed handler. A declined
-        // transaction must leave every subscription on its prior controls.
-        if let Some(demands) = self.event_demands(actor) {
-            let inputs = views::session_fields(
-                plan,
-                &policy,
-                demands
-                    .values()
-                    .filter(|d| {
-                        d.subscription.instance == request.target.instance && !d.remote.is_empty()
-                    })
-                    .flat_map(|d| {
-                        views::controllers(plan, d.subscription.view, d.remote.iter().copied())
-                    }),
-            );
-            for entry in &run.changes {
-                if let Change::Set(key, field, value) = &entry.change {
-                    let input = FieldUse {
-                        relation: key.relation,
-                        field: *field,
-                    };
-                    if inputs.contains(&input) && !plan.relations[&key.relation].presence() {
-                        let ty = &plan.relations[&key.relation].fields[field].ty;
-                        let packed = checked(views::Field::pack(plan, ty, value, dictionary))?;
-                        self.session_edits
-                            .entry(request.ingress())
-                            .or_default()
-                            .insert(input, packed);
-                    }
-                }
-            }
-            let peer = self.roots.sessions.get(&actor.id);
-            let returned = client::tab_changes(
-                plan,
-                handler,
-                world,
-                &run,
-                (policy.instance, policy.partition),
-                dictionary,
-                client::ListDelivery {
-                    told: peer.map_or(client::Told::Nothing, |peer| peer.told()),
-                    bytes: commonfabric_core_abi::list_change_bytes,
-                },
-            );
-            if let Some(changes) = returned {
-                self.session_results.insert(
-                    request.ingress(),
-                    client::SessionResult {
-                        event: message.client_event_id.clone(),
-                        plan: verified.hash(),
-                        changes,
-                    },
-                );
-            }
-        }
-        run.changes.retain(|entry| match &entry.change {
-            Change::Create(k, _)
-            | Change::Remove(k)
-            | Change::Set(k, ..)
-            | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
-            _ => true,
-        });
+        let mut tab = columns::Tab::of_event(&values);
+        let sends = (run.changes.iter()).any(|e| matches!(e.change, Change::SendMember(..)));
+        let own_changes = tab.record(plan, handler, &mut run, |_| false).to_vec();
         // Upload evidence is specific to a receipt. Stage the exact shapes
         // that survived execution, including any destination confidentiality.
         if upload.is_some() {
@@ -1918,10 +1884,6 @@ impl BrowserBindings {
             allocations: &allocations,
         };
         let mut edits = dispatch::Edits::default();
-        let sends = run
-            .changes
-            .iter()
-            .any(|e| matches!(e.change, Change::SendMember(..)));
         let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let staged = match edits.apply(world, policy.partition, &run, None) {
             Err(error) => {
@@ -1931,28 +1893,69 @@ impl BrowserBindings {
             Ok(()) if sends => {
                 // An uncommitted provider write must never survive a refusal in the
                 // writer's projection cache. Isolate every participant until commit.
-                let parent = std::mem::take(projection);
+                let mut parent = std::mem::take(projection);
                 drop(guard);
+                // A member can call back into this instance, in the same tab.
+                let world = &mut parent.world;
+                for ((key, field), value) in values.fields {
+                    if let Some(row) = world.rows.get_mut(&key) {
+                        row.fields.insert(field, value);
+                    }
+                }
+                client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
+                let brought = tab.carry(
+                    &carried,
+                    None,
+                    plan,
+                    &policy,
+                    world,
+                    &session,
+                    &supplied,
+                    &mut parent.dictionary,
+                );
+                if brought.is_none() {
+                    worlds.invalidate_instance(request.target.instance);
+                    return decline(ReasonClass::Invalid);
+                }
+                let partition = policy.partition.to_le_bytes();
+                commonfabric_core_exec::runtime::apply_rows(world, &own_changes, &partition);
                 tx.deliver(
                     worlds,
-                    verified.hash(),
-                    dispatch::Participant {
-                        projection: parent,
-                        edits,
-                    },
+                    (
+                        verified.hash(),
+                        dispatch::Participant {
+                            projection: parent,
+                            edits,
+                            tab,
+                        },
+                    ),
                     run,
+                    // A page can send its event again after it has moved on.
+                    (from_tab || carried != Default::default()).then_some(&carried),
                     fuel,
                     &mut result,
                 )
             }
             Ok(()) => {
+                let instance = policy.instance;
+                let world::Projection {
+                    world, dictionary, ..
+                } = &mut *projection;
+                let left = self.left_in_tab(actor, instance, &verified, &tab, world, dictionary)?;
                 let persisted = edits.persist(&tx, plan, projection, &mut result);
                 drop(guard);
-                persisted.map(|()| None)
+                persisted.map(|()| left.map(|left| vec![left]).map_err(refused))
             }
         };
+        let mut left = vec![];
         let refusal = match staged {
-            Ok(refusal) => refusal,
+            Ok(Ok(all)) => {
+                left = all;
+                // The results begin with the one of the event's own instance.
+                left.sort_by_key(|left| left.instance != policy.instance);
+                None
+            }
+            Ok(Err(refusal)) => Some(refusal),
             Err(error) if error.is::<binding::Error>() => return Err(error),
             Err(error) if error.is::<dispatch::NewClasses>() => {
                 worlds.batch.decide(false);
@@ -1973,8 +1976,61 @@ impl BrowserBindings {
             worlds.invalidate_instance(request.target.instance);
             return finish(disposition);
         }
-        if !self.columns.fits(actor.id, overlay, &self.directory_links) {
+        // A refused event leaves every subscription on its prior controls.
+        if let Some(demands) = self.event_demands(actor).filter(|_| from_tab) {
+            let shown = demands.values().filter(|d| {
+                d.subscription.instance == request.target.instance && !d.remote.is_empty()
+            });
+            let controllers = shown.flat_map(|d| {
+                views::controllers(plan, d.subscription.view, d.remote.iter().copied())
+            });
+            let inputs = views::session_fields(plan, &policy, controllers);
+            let own = left.iter_mut().find(|l| l.instance == policy.instance);
+            let mut edits = own.map_or_else(BTreeMap::new, |l| std::mem::take(&mut l.edits));
+            edits.retain(|slot, _| {
+                inputs.contains(slot) && !plan.relations[&slot.relation].presence()
+            });
+            if !edits.is_empty() {
+                self.session_edits.insert(request.ingress(), edits);
+            }
+            let results = left.iter_mut().filter_map(|left| {
+                let changes = left.changes.take()?;
+                let named = left.instance != policy.instance || !changes.given.is_empty();
+                Some(client::SessionResult {
+                    event: message.client_event_id.clone(),
+                    called: named.then_some(left.instance),
+                    plan: left.plan,
+                    changes,
+                })
+            });
+            let results: Vec<_> = results.collect();
+            if !results.is_empty() {
+                self.session_results.insert(request.ingress(), results);
+            }
+        }
+        left.retain(|left| {
+            from_tab && !(left.fields.is_empty() && left.lists.is_empty() && left.given.is_empty())
+        });
+        for left in &left {
+            let mount = (self.roots.space, left.instance, left.plan);
+            let values = columns::SessionValues {
+                fields: [(mount, left.fields.clone())].into(),
+                lists: left.lists.iter().map(|&id| (mount, id)).collect(),
+                given: left.given.iter().map(|f| (mount, f.clone())).collect(),
+                ..Default::default()
+            };
+            self.columns
+                .stage_values(actor.id, request.ingress(), values);
+        }
+        if !self
+            .columns
+            .fits(&self.sessions, actor.id, overlay, &self.directory_links)
+        {
+            worlds.invalidate_instance(request.target.instance);
             return decline(ReasonClass::Budget);
+        }
+        if !left.is_empty() {
+            self.session_fields.insert(request.ingress(), left);
         }
         if let Disposition::Committed { positions, .. } = &mut disposition {
             let mut touched = result
@@ -2083,11 +2139,45 @@ impl BrowserBindings {
         actor: ActingSession,
         request: &SubscribeMessage,
     ) -> HostResult<FirstMessage> {
+        let (reply, demand) = self.open_view(image, read, actor, request, None)?;
+        let peer = self.peers.get_mut(&actor.id).expect("subscribing peer");
+        if !demand.missing_requests.is_empty() {
+            self.pending_requests
+                .entry(actor.id)
+                .or_default()
+                .insert(request.sub_id);
+        }
+        self.publication
+            .dependencies
+            .lock()
+            .expect("handle table")
+            .replace(
+                engine::Owner::Subscription(actor.id, request.sub_id),
+                demand.targets_read.clone(),
+            );
+        peer.demand.insert(request.sub_id, demand);
+        peer.presence_dirty = true;
+        Ok(reply)
+    }
+
+    /// Checks the first delivery without installing the subscription. A file
+    /// fetch reads the plan and controls of just the delivering subscription.
+    fn open_view(
+        &mut self,
+        image: &mut MemoryImage,
+        read: &mut CoreRead,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+        fetch: Option<(PlanHash, &mut Recipient)>,
+    ) -> HostResult<(FirstMessage, Demand)> {
         if !self.roots.can_read(actor) {
             return Err("Space read refused".into());
         }
         let row = self.resolve_root(read.store(), &request.instance)?;
         let hash = row.plan;
+        if fetch.as_ref().is_some_and(|(plan, _)| *plan != hash) {
+            return Err("The page changed plans".into());
+        }
         let verified = self
             .assets
             .root(hash)
@@ -2130,11 +2220,12 @@ impl BrowserBindings {
             .map(|(field, value)| (field, (batch, value)));
         demand.controls.extend(resumed);
         if let Some(peer) = self.peers.get(&actor.id) {
-            for other in peer
-                .demand
-                .values()
-                .filter(|d| d.subscription.instance == subscription.instance)
-            {
+            for (&sub, other) in &peer.demand {
+                if other.subscription.instance != subscription.instance
+                    || (fetch.is_some() && sub != request.sub_id)
+                {
+                    continue;
+                }
                 // A sibling subscription can hold a newer value.
                 demand.controls.extend(other.controls.clone());
                 if other.subscription.plan == demand.subscription.plan {
@@ -2352,24 +2443,12 @@ impl BrowserBindings {
             &mut checked_first,
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )?;
-        checked(peer.recipient.admit(&checked_first))?;
-        if !demand.missing_requests.is_empty() {
-            self.pending_requests
-                .entry(actor.id)
-                .or_default()
-                .insert(request.sub_id);
-        }
-        self.publication
-            .dependencies
-            .lock()
-            .expect("handle table")
-            .replace(
-                engine::Owner::Subscription(actor.id, request.sub_id),
-                demand.targets_read.clone(),
-            );
-        peer.demand.insert(request.sub_id, demand);
-        peer.presence_dirty = true;
-        Ok(reply)
+        let recipient = match fetch {
+            Some((_, recipient)) => recipient,
+            None => &mut peer.recipient,
+        };
+        checked(recipient.admit(&checked_first))?;
+        Ok((reply, demand))
     }
 
     /// Preserves the viewer's checked reader alternative when the private
@@ -2981,7 +3060,9 @@ impl BrowserBindings {
             }
             peer.presence_dirty |= presence_dirty;
             for (sub, applied) in applied_updates {
-                peer.demand.get_mut(&sub).expect("active demand").applied = applied;
+                let demand = peer.demand.get_mut(&sub).expect("active demand");
+                demand.members_changed |= demand.applied != applied;
+                demand.applied = applied;
             }
             Ok(FrameDelivery {
                 dictionaries: reply.dictionaries,
@@ -4095,16 +4176,17 @@ impl BrowserBindings {
         exports_changed: bool,
     ) -> HostResult<BatchDelivery> {
         let mut delivery = BatchDelivery::default();
-        let changed_session = self.session_change.take().map(|(id, instance)| {
+        let changed_session = self.session_change.take().map(|(id, instances)| {
             // Editor controls are overlaid and restored for every projection.
             // Stored occurrence columns are part of the decoded rows.
-            if let Some(instance) = instance {
+            for instance in instances {
                 resources.worlds.invalidate_instance(instance);
             }
             id
         });
         let mut session_edits = std::mem::take(&mut self.session_edits);
         let mut session_results = std::mem::take(&mut self.session_results);
+        let mut session_fields = std::mem::take(&mut self.session_fields);
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
         let mut submitted = events.iter();
         for (ingress, decision) in report.outcomes {
@@ -4116,19 +4198,34 @@ impl BrowserBindings {
             let Outcome::Receipt(stored) = &outcome else {
                 return Err("Missing durable receipt".into());
             };
-            if matches!(stored.disposition, Disposition::Committed { .. })
-                && let Some(result) = session_results.remove(&ingress)
-                && always_shown(resources.sequencer.store(), &request.message)?
-            {
-                let kept = answers::Kept::new(&request.message, request.target.instance, result);
-                if let Some(session) = self.roots.sessions.get(&request.session.id)
-                    && let Some(asked) =
-                        answers::Asked::by(session, request.session.principal, &request.message)
-                {
-                    self.answers.keep(asked, kept.clone());
-                }
+            if matches!(stored.disposition, Disposition::Committed { .. }) {
+                let kept = session_fields.remove(&ingress).unwrap_or_default();
                 if let Some(peer) = self.peers.get_mut(&request.session.id) {
-                    peer.give_back(kept);
+                    for left in kept {
+                        for demand in peer.demand.values_mut() {
+                            demand.commit_fields(
+                                (left.instance, left.plan),
+                                report.durable.batch,
+                                Some(&left.fields),
+                                None,
+                            );
+                        }
+                    }
+                }
+                if let Some(results) = session_results.remove(&ingress)
+                    && always_shown(resources.sequencer.store(), &request.message)?
+                    && let Some(session) = self.roots.sessions.get(&request.session.id)
+                {
+                    let origin = (request.target.instance, version);
+                    let kept = answers::Kept::new(&request.message, origin, results);
+                    if let Some(asked) =
+                        answers::Asked::by(session, request.session.principal, &request.message)
+                    {
+                        self.answers.keep(asked, kept.clone());
+                    }
+                    if let Some(peer) = self.peers.get_mut(&request.session.id) {
+                        peer.give_back(kept.for_session(session));
+                    }
                 }
             }
             if !matches!(stored.disposition, Disposition::PlanChanged)
@@ -4586,14 +4683,47 @@ impl ExecSpaceCore {
             .collect()
     }
 
+    /// The session rows that events of this subscription can name: those of its
+    /// instance, and those of the members that the page shows. The tab can hold
+    /// values of a member that the server draws now, from a page that drew it.
     pub(crate) fn session_inputs(&self, id: SessionId, sub: u32) -> BTreeSet<[u8; 32]> {
-        self.bindings
-            .peers
-            .get(&id)
-            .and_then(|peer| peer.demand.get(&sub))
-            .filter(|d| d.withdrawn.is_none())
-            .map(|d| d.session_inputs.clone())
-            .unwrap_or_default()
+        let Some(peer) = self.bindings.peers.get(&id) else {
+            return BTreeSet::new();
+        };
+        let Some(d) = peer.demand.get(&sub).filter(|d| d.withdrawn.is_none()) else {
+            return BTreeSet::new();
+        };
+        let partition = partition(peer.actor.principal);
+        let mut inputs = d.session_inputs.clone();
+        for (member, hash) in &d.applied {
+            let Some(asset) = self.assets.entries.get(hash) else {
+                continue;
+            };
+            let plan = asset.installed.verified();
+            let session = plan
+                .relations
+                .iter()
+                .filter(|(_, def)| def.scope == Scope::PerSession && !def.presence());
+            inputs.extend(session.map(|(&relation, _)| {
+                let key = client::session_key(*member.as_bytes(), relation, partition);
+                *key.id.as_bytes()
+            }));
+        }
+        inputs
+    }
+
+    /// The same rows, if the members changed since the last call.
+    pub(crate) fn changed_session_inputs(
+        &mut self,
+        id: SessionId,
+        sub: u32,
+    ) -> Option<BTreeSet<[u8; 32]>> {
+        let demand = self.bindings.peers.get_mut(&id)?.demand.get_mut(&sub)?;
+        std::mem::take(&mut demand.members_changed).then(|| self.session_inputs(id, sub))
+    }
+
+    pub(crate) fn has_page(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
+        self.bindings.browser_holds(id, instance, hash)
     }
 
     pub(crate) fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
@@ -4659,7 +4789,12 @@ impl ExecSpaceCore {
                         })
                     })
             })
-            .then(Default::default)
+            .then(|| {
+                let mount = (instance, hash);
+                self.bindings
+                    .session_fields(id, mount, None)
+                    .unwrap_or_default()
+            })
     }
 
     /// The mounts of a session that show an instance under one plan.
@@ -4706,7 +4841,8 @@ impl ExecSpaceCore {
 
     /// Applies session edits from an authenticated writer before releasing
     /// the batch to any of this session's mounts. `call` is the call that left
-    /// them, if one did.
+    /// them, if one did. `columns` names the instances with a changed
+    /// occurrence column.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_controls(
         &mut self,
@@ -4717,24 +4853,78 @@ impl ExecSpaceCore {
         edits: Option<&crate::directory::application::Controls>,
         call: Option<u64>,
         returned: Option<answers::Kept>,
-        columns_changed: bool,
+        columns: &BTreeSet<[u8; 32]>,
     ) {
-        self.bindings.session_change = Some((id, columns_changed.then_some(instance)));
+        let changed = &mut self.bindings.session_change;
+        if !matches!(changed, Some((session, _)) if *session == id) {
+            *changed = Some((id, BTreeSet::new()));
+        }
+        if let Some((_, instances)) = changed {
+            instances.extend(columns);
+        }
         if let Some(peer) = self.bindings.peers.get_mut(&id) {
             if let Some(kept) = returned {
                 peer.give_back(kept);
             }
             for demand in peer.demand.values_mut() {
-                if let Some(edits) = edits
-                    && demand.subscription.instance == instance
-                    && demand.subscription.plan == hash
-                {
-                    demand.commit_controls(batch, edits, call);
-                } else {
-                    // An occurrence can be displayed through nested providers.
-                    demand.cache.park();
-                }
+                demand.commit_fields((instance, hash), batch, edits, call);
             }
+        }
+    }
+
+    /// Releases the view to a temporary recipient. A download cannot advance
+    /// the page's delivery position or change the sources it watches.
+    pub(crate) fn check_file(
+        &mut self,
+        mut read: CoreRead,
+        actor: ActingSession,
+        at: &crate::directory::files::Location,
+        delivery: crate::directory::files::Delivery,
+    ) -> crate::directory::files::Rechecked {
+        use crate::directory::files::Rechecked;
+        let request = &delivery.request;
+        let sub = (actor.id, request.sub_id);
+        let previous = read.worlds.active.get(&sub).copied();
+        let Some(image) = self.image.as_mut() else {
+            return Rechecked::Unavailable;
+        };
+        let Some(peer) = self.bindings.peers.get(&actor.id) else {
+            return Rechecked::Missing;
+        };
+        let mut recipient = Recipient::new(peer.session.clone());
+        let result = self.bindings.open_view(
+            image,
+            &mut read,
+            actor,
+            request,
+            Some((delivery.hash, &mut recipient)),
+        );
+        read.worlds.set_subscription(sub, previous);
+        self.bindings.publish(image.sequenced());
+        let demand = match result {
+            Ok((_, demand)) => demand,
+            Err(error) => {
+                if error
+                    .downcast_ref::<roots::WishRefused>()
+                    .is_some_and(|wish| wish.waits.is_some())
+                {
+                    return Rechecked::Unavailable;
+                }
+                diagnostics::subscription(request, "fetch", &*error);
+                return Rechecked::Missing;
+            }
+        };
+        let current = crate::directory::application::delivered_file(
+            &recipient,
+            request.sub_id,
+            at,
+            demand.subscription.view,
+            false,
+        );
+        if current == Some(&delivery.file) {
+            Rechecked::Released(delivery.file)
+        } else {
+            Rechecked::Missing
         }
     }
 
@@ -4758,7 +4948,6 @@ impl ExecSpaceCore {
             )?;
             Some(crate::directory::files::Delivery {
                 hash: s.plan,
-                controls: demand.control_values(),
                 request: SubscribeMessage {
                     sub_id: sub,
                     request_id: demand.request_id,

@@ -851,7 +851,7 @@ pub(crate) struct Facts<'a> {
     pub never_relax: Set<(String, u32)>,
     pub issue_attributes: Map<(String, u32), Attributes>,
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
-    pub decorated_records: Set<(String, u32)>,
+    pub decorated_records: Map<(String, u32), String>,
     pub sender_handlers: Set<(String, u32)>,
     /// The operand of each `return` of a handler, and whether it calls `open`.
     pub handler_returns: Map<(String, u32, u32), bool>,

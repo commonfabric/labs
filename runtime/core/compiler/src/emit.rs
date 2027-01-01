@@ -79,6 +79,8 @@ pub(crate) fn with_debug<T>(
     imports: &[&InstalledPlan],
     inspect: impl FnOnce(&VerifiedPlan) -> T,
 ) -> Result<(Artifact, Vec<u8>, T), EmitError> {
+    // A server would replace such a plan with the one that this compiler gives.
+    debug_assert!(!executable.wraps_stored_field());
     let (artifact, found) = emit_with_imports(&executable, imports, inspect)?;
     let bytes = encode_plan(&Plan {
         executable,
