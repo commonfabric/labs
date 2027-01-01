@@ -377,6 +377,24 @@ fn release_blanks_private_component_properties_and_refuses_unsafe_fetches_and_st
             "private",
         ),
         (
+            "cf-message-input",
+            "value",
+            SinkClass::ComponentProperty {
+                property: "value".into(),
+            },
+            SinkKind::Property,
+            "private",
+        ),
+        (
+            "cf-submit-input",
+            "value",
+            SinkClass::ComponentProperty {
+                property: "value".into(),
+            },
+            SinkKind::Property,
+            "private",
+        ),
+        (
             "cf-select",
             "value",
             SinkClass::ComponentProperty {
@@ -449,9 +467,9 @@ fn release_blanks_private_component_properties_and_refuses_unsafe_fetches_and_st
             )
         };
         let ((result, cause), named) = withheld_properties(|| diagnose(check));
-        if kind == SinkKind::Property {
+        if kind == SinkKind::Property && !matches!(tag, "cf-message-input" | "cf-submit-input") {
             assert_eq!(result, Ok(()));
-            assert_eq!(named, [(tag.into(), name.into())].into());
+            assert_eq!(named, [(verified.hash(), (tag.into(), name.into()))].into());
         } else {
             assert_eq!(result, Err(Refusal::Refused));
             assert!(named.is_empty());

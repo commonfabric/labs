@@ -1,6 +1,6 @@
 //! Scoped, value-free diagnostics for trusted executor callers.
 
-use super::ir::{HoleId, SinkClass, TemplateId, ViewId};
+use super::ir::{HoleId, PlanHash, SinkClass, TemplateId, ViewId};
 use crate::Refusal;
 use std::{
     cell::{Cell, RefCell},
@@ -52,10 +52,11 @@ impl From<&SinkClass> for SinkKind {
 
 /// A component and one of its properties, as a template names them.
 pub type ComponentProperty = (String, String);
+type Withheld = BTreeSet<(PlanHash, ComponentProperty)>;
 
 thread_local! {
     static FIRST: Cell<Option<Option<Cause>>> = const { Cell::new(None) };
-    static WITHHELD: RefCell<Option<BTreeSet<ComponentProperty>>> = const { RefCell::new(None) };
+    static WITHHELD: RefCell<Option<Withheld>> = const { RefCell::new(None) };
 }
 
 /// Collects the first denied check within one synchronous operation, including
@@ -73,8 +74,8 @@ pub fn diagnose<T>(run: impl FnOnce() -> T) -> (T, Option<Cause>) {
 
 /// Collects the component properties that did not get their value within one
 /// synchronous operation, for the log of the trusted host.
-pub fn withheld_properties<T>(run: impl FnOnce() -> T) -> (T, BTreeSet<ComponentProperty>) {
-    struct Restore(Option<BTreeSet<ComponentProperty>>);
+pub fn withheld_properties<T>(run: impl FnOnce() -> T) -> (T, Withheld) {
+    struct Restore(Option<Withheld>);
     impl Drop for Restore {
         fn drop(&mut self) {
             WITHHELD.set(self.0.take());
@@ -86,10 +87,10 @@ pub fn withheld_properties<T>(run: impl FnOnce() -> T) -> (T, BTreeSet<Component
 
 /// Reports a component property that does not get its value. Finds its name only
 /// if somebody collects them.
-pub(crate) fn withhold_property(name: impl FnOnce() -> Option<ComponentProperty>) {
+pub(crate) fn withhold_property(plan: PlanHash, name: impl FnOnce() -> Option<ComponentProperty>) {
     WITHHELD.with_borrow_mut(|withheld| {
         if let Some(withheld) = withheld {
-            withheld.extend(name());
+            withheld.extend(name().map(|property| (plan, property)));
         }
     });
 }

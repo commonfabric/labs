@@ -137,6 +137,7 @@ impl Target {
         !self.native
             && !self.local
             && !self.style
+            && !self.entered
             && !self.text_value
             && matches!(&hole.sink, SinkClass::ComponentProperty { property }
                 if commonfabric_core_verify::safe_property(property)
@@ -218,7 +219,7 @@ impl Target {
             }
             .refused();
             if self.public_property(hole) {
-                cfc::withhold_property(|| component_property(&def.root, id));
+                cfc::withhold_property(plan.hash(), || component_property(&def.root, id));
             }
         }
         if allowed && self.author {

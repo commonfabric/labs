@@ -2,7 +2,11 @@
 
 use super::{InputId, PlanHash, SubscribeMessage, ViewId};
 use crate::protocol::{self, call::Limit};
-use commonfabric_core_exec::{Refusal, cfc::ComponentProperty, eval::member::Member};
+use commonfabric_core_exec::{
+    Refusal,
+    cfc::{ComponentProperty, withheld_properties},
+    eval::member::Member,
+};
 use std::{
     collections::BTreeSet,
     error::Error,
@@ -208,14 +212,17 @@ fn misfit_line(plan: PlanHash, input: InputId, unchecked: Option<u32>) -> String
     format!("Wish unavailable plan={hash} input={} {reason}", input.0)
 }
 
-/// Reports a component property that stays empty, because it takes public data
-/// only and the page has a private value for it (CLIENT-62). The page shows only
-/// a gap.
-pub(super) fn withheld(page: PlanHash, property: &ComponentProperty) {
-    eprintln!(
-        "{}",
-        crate::auth::scrub_log_text(&withheld_line(page, property))
-    );
+/// One delivery can check several plans and visit a property more than once.
+/// Name each withheld property once per plan without logging its value (CLIENT-62).
+pub(super) fn report_withheld<T>(deliver: impl FnOnce() -> T) -> T {
+    let (result, properties) = withheld_properties(deliver);
+    for (page, property) in properties {
+        eprintln!(
+            "{}",
+            crate::auth::scrub_log_text(&withheld_line(page, &property))
+        );
+    }
+    result
 }
 
 fn withheld_line(page: PlanHash, (component, property): &ComponentProperty) -> String {

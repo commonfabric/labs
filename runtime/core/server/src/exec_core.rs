@@ -147,7 +147,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     Value,
-    cfc::{integrity_floor, unwrap_singleton, with_release_reader, withheld_properties},
+    cfc::{integrity_floor, unwrap_singleton, with_release_reader},
     client::{
         self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
         release::{CheckedFirst, CheckedFrame, Recipient, Release},
@@ -2346,16 +2346,10 @@ impl BrowserBindings {
             .map(|(hash, asset)| (hash, asset.installed.clone()))
             .collect::<Vec<_>>();
         let paint = request.include_changes.then_some(verified_plans.as_slice());
-        let (checked_first, withheld) = with_release_reader(reader.clone(), || {
-            withheld_properties(|| {
-                release.first_views(&first, &support, &classes, paint, projected)
-            })
-        });
-        let mut checked_first =
-            checked_first.map_err(|error| Failure::new("first_views", error))?;
-        for property in &withheld {
-            diagnostics::withheld(hash, property);
-        }
+        let mut checked_first = with_release_reader(reader.clone(), || {
+            release.first_views(&first, &support, &classes, paint, projected)
+        })
+        .map_err(|error| Failure::new("first_views", error))?;
         let reply = encode_first(
             view_encoding(&self.roots, peer),
             &mut checked_first,
@@ -2487,7 +2481,7 @@ impl BrowserBindings {
         let mut states = Vec::new();
         let mut previous_holds = Vec::new();
         let mut returned = std::mem::take(&mut peer.returned);
-        let result: HostResult<FrameDelivery> = (|| {
+        let result: HostResult<FrameDelivery> = diagnostics::report_withheld(|| {
             if !self.roots.can_read(peer.actor) {
                 return Err("Space read refused".into());
             }
@@ -2996,7 +2990,7 @@ impl BrowserBindings {
                 dictionaries: reply.dictionaries,
                 deltas: reply.deltas,
             })
-        })();
+        });
         if let Err(error) = &result {
             for (&sub, demand) in &peer.demand {
                 if active.map_or_else(
@@ -3885,7 +3879,8 @@ impl Bindings for BrowserBindings {
         let sub = (actor.id, request.sub_id);
         let previous = read.worlds.active.get(&sub).copied();
         self.refused.remove(&sub);
-        Ok(match self.first(image, &mut read, actor, &request) {
+        let first = diagnostics::report_withheld(|| self.first(image, &mut read, actor, &request));
+        Ok(match first {
             Ok(reply) => {
                 let page = refused::Page::requested(&request);
                 self.waits.end(actor.id, page);

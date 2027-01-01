@@ -1769,6 +1769,17 @@ impl ExecSpaceCore {
         requested: crate::protocol::Positions,
         held: Option<&[[u8; 32]]>,
     ) -> HostResult<crate::protocol::FrameMessage> {
+        diagnostics::report_withheld(|| self.resume_delivery(read, actor, sub, requested, held))
+    }
+
+    fn resume_delivery(
+        &self,
+        read: CoreRead,
+        actor: ActingSession,
+        sub: u32,
+        requested: crate::protocol::Positions,
+        held: Option<&[[u8; 32]]>,
+    ) -> HostResult<crate::protocol::FrameMessage> {
         let host = &self.bindings;
         let peer = host
             .peers
