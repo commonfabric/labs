@@ -538,14 +538,12 @@ impl Windows {
             })
     }
 
-    /// Forgets what an earlier paint showed and `now` does not, and what only the
-    /// next paint would need.
-    pub(super) fn keep(&mut self, now: &Self, same: render::Same<'_>) {
+    /// Forgets what only the next paint would need.
+    pub(super) fn painted(&mut self) {
         self.painted = None;
         for entry in &mut self.entries {
             entry.changes = Default::default();
             entry.delivered = Default::default();
-            self.renderer.keep(entry.id, &now.renderer, same);
         }
     }
 

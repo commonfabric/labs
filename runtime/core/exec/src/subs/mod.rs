@@ -309,16 +309,6 @@ impl BrowserMounts {
         }
     }
 
-    /// Forgets what an earlier paint of a view showed and `now` does not.
-    pub(crate) fn keep(&mut self, id: u32, now: &Self, same: render::Same<'_>) {
-        if let Some(entry) = self.entries.get_mut(&id)
-            && let Some(root) = &mut entry.mounted
-            && !Rc::make_mut(root).keep(&now.nodes(id), same)
-        {
-            entry.mounted = None;
-        }
-    }
-
     pub(crate) fn root(&self, id: u32) -> Option<&Mounted> {
         self.entries.get(&id)?.mounted.as_deref()
     }

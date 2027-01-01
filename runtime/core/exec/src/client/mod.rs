@@ -601,27 +601,13 @@ struct Rights {
     access: crate::cfc::Access,
     role: Option<commonfabric_core_store::schema::Role>,
     floors: PlanTable<PolicyId, Vec<commonfabric_core_kernel::IntegrityPattern>>,
-    bindings: PlanTable<PolicyId, u32>,
+    /// The label of each audience, or nothing if the server did not send it.
+    audiences: PlanTable<PolicyId, Option<TimedLabel>>,
     /// The policies whose audience has the person.
     readable: Vec<PolicyId>,
 }
 
 impl Rights {
-    fn new(policy: &BrowserPolicy) -> Self {
-        Self {
-            access: policy.access.clone(),
-            role: policy.viewer_role,
-            floors: policy.floors.clone(),
-            bindings: policy.bindings.clone(),
-            readable: Vec::new(),
-        }
-    }
-
-    /// Whether the audiences are still the ones that `readable` was made from.
-    fn same_audiences(&self, policy: &BrowserPolicy) -> bool {
-        self.access == policy.access && self.bindings == policy.bindings
-    }
-
     /// Whether the person can still read all that they could read with `old`. The
     /// labels of a page do not say so: a new audience is a new label.
     fn cover(&self, old: &Self) -> bool {
@@ -631,9 +617,9 @@ impl Rights {
         all(&old.access.facts, &self.access.facts)
             && all(&old.access.display, &self.access.display)
             && old.access.required == self.access.required
-            && old.access.limit == self.access.limit
+            && (self.access.limit.is_none() || old.access.limit == self.access.limit)
             && old.access.granted == self.access.granted
-            && old.role == self.role
+            && old.role <= self.role
             && old.floors == self.floors
             && all(&old.readable, &self.readable)
     }
@@ -1219,14 +1205,9 @@ impl BrowserCore {
         let (deadlines, classes) =
             self.snapshot_labels(&decoded.index, &first.policy, &views, None, &plans)?;
         let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
-        let clearance_changed = old.is_some_and(|old| {
-            old.clearance_changed
-                || old.policy.position != first.policy.position
-                || old.policy.access != first.policy.access
-                || old.policy.bindings != first.policy.bindings
-        });
         let snapshot = Snapshot {
-            clearance_changed,
+            // The numbers of the audiences can belong to another session.
+            clearance_changed: old.is_some(),
             held_lists: views::held_lists(plan.executable(), &first.policy, request.view, &views),
             views,
             delivered,
@@ -3483,7 +3464,7 @@ impl BrowserCore {
             .snapshots
             .iter()
             .filter_map(|(&id, snapshot)| {
-                let changed = render::Mounted::root_changed(
+                let changed = crate::render::Mounted::root_changed(
                     subscriptions.root(id),
                     self.subscriptions.root(id),
                 ) || trees.changed(id, &self.trees);
@@ -3563,32 +3544,12 @@ impl BrowserCore {
             history.push(Earlier {
                 shown: start..next,
                 mounts: mounts.take(id),
-                trees: children.take(id),
+                trees: children.take(id).painted(),
             });
-            let same = |now: &render::Mounted, old: &render::Mounted| {
-                // The server can give a row that this tab created another ID.
-                let created = old.row.as_ref().is_some_and(|row| {
-                    let mut pending = self.pending.iter();
-                    pending.any(|event| event.allocations.contains_key(&row.id))
-                });
-                (now.plan, now.template) == (old.plan, old.template)
-                    && same_arm(now.arm.as_ref(), old.arm.as_ref())
-                    && (created
-                        || same_row(
-                            &self.confirmed_row(now.row.as_ref()),
-                            &self.confirmed_row(old.row.as_ref()),
-                        ))
-            };
-            for earlier in &mut history {
-                // Keep the boundary of a page without its content. A queued
-                // gesture cannot fall through to a control with the same address
-                // on the new page.
-                if withdrawn.contains(&id) {
-                    earlier.forget();
-                } else {
-                    earlier.mounts.keep(id, &self.subscriptions, &same);
-                    earlier.trees.keep(id, &self.trees, &same);
-                }
+            if withdrawn.contains(&id) {
+                // Keep only the boundaries. A queued gesture cannot fall through
+                // to a control with the same address on the new page.
+                history.iter_mut().for_each(Earlier::forget);
             }
             self.earlier.insert(id, history);
             self.baselines = next;
@@ -3753,20 +3714,31 @@ impl BrowserCore {
     fn rights(&mut self, id: u32, time: i64) -> Option<Rights> {
         let policy = self.delivery_policy(id).ok()?;
         let snapshot = &self.snapshots[&id];
-        let mut rights = Rights::new(&policy);
+        // Another session can give the same number to another audience.
+        let audiences = policy.bindings.iter().map(|(&policy, class)| {
+            let public = (*class == 0).then(|| self.labels.public());
+            let label = public.or_else(|| snapshot.classes.get(class).cloned());
+            (policy, label)
+        });
+        let mut rights = Rights {
+            access: policy.access.clone(),
+            role: policy.viewer_role,
+            floors: policy.floors.clone(),
+            audiences: audiences.collect(),
+            readable: Vec::new(),
+        };
         if let Some(old) = &snapshot.rights
-            && old.same_audiences(&policy)
+            && old.access == rights.access
+            && old.audiences == rights.audiences
         {
             rights.readable.clone_from(&old.readable);
             return Some(rights);
         }
         let browser = self.session.as_ref()?;
         let (_, display) = policy.session(browser, time, &self.labels).ok()?;
-        for (&policy, class) in &policy.bindings {
-            let label = snapshot.classes.get(class);
-            if *class == 0
-                || label.is_some_and(|it| self.labels.can_access_id(&display, it) == Ok(true))
-            {
+        for (&policy, label) in &rights.audiences {
+            let label = label.as_ref();
+            if label.is_some_and(|it| self.labels.can_access_id(&display, it) == Ok(true)) {
                 rights.readable.push(policy);
             }
         }
@@ -5186,52 +5158,6 @@ mod tests {
         .unwrap();
         assert!(!read(&mut core, 0).rows.contains_key(&key(1)));
         assert!(core.snapshots[&1].classes.is_empty());
-    }
-
-    /// A row that leaves the page also leaves the earlier pages (CLIENT-21).
-    #[test]
-    fn an_earlier_page_keeps_only_the_rows_that_the_page_still_shows() {
-        use crate::browser_fixture as fixture;
-        let mut core = BrowserCore::default();
-        let mut plan = fixture::fixture();
-        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
-        let mut first = fixture::baseline(&plan);
-        first.rows = vec![fixture::confirmed(1, 1)];
-        core.first(first).unwrap();
-        core.tick(0.).unwrap();
-        let change = |sequence, edits| {
-            let mut policy = BrowserPolicy::default();
-            policy.position.grants = sequence;
-            Frame {
-                sequence,
-                plans: vec![],
-                settlements: vec![],
-                deltas: vec![ConfirmedDelta {
-                    session: vec![],
-                    window: None,
-                    policy: Some(policy),
-                    request_id: None,
-                    subscription: 1,
-                    space_position: sequence,
-                    user_position: None,
-                    edits,
-                }],
-            }
-        };
-        let other = RowEdit::Put(Box::new(fixture::confirmed(2, 1)));
-        core.frame(change(2, vec![other])).unwrap();
-        core.wait_for(0);
-        core.tick(0.).unwrap();
-        let earlier = |core: &BrowserCore| core.earlier[&1][0].mounts.root(1).is_some();
-        assert!(earlier(&core));
-        let removed = RowEdit::Remove {
-            relation: fixture::REL,
-            id: [1; 32],
-        };
-        core.frame(change(3, vec![removed])).unwrap();
-        core.wait_for(1);
-        core.tick(0.).unwrap();
-        assert!(!earlier(&core));
     }
 
     #[test]

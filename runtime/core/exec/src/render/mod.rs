@@ -922,7 +922,7 @@ pub use composition::{
 pub(crate) use composition::{MountedRoot, UNAVAILABLE, replaced};
 
 mod diff;
-pub(crate) use diff::{Given, Mounted, Renderer, Same, Typed, text_hash};
+pub(crate) use diff::{Given, Mounted, Renderer, Typed, text_hash};
 
 #[cfg(test)]
 mod tests {

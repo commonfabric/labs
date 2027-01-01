@@ -302,31 +302,27 @@ impl Trees {
         })
     }
 
-    /// Forgets what an earlier paint of a subscription showed and `now` does not.
-    /// A gesture on the earlier paint uses the data that a part has now.
-    pub(super) fn keep(&mut self, id: u32, now: &Self, same: render::Same<'_>) {
-        let (Some(tree), now) = (self.trees.get_mut(&id), now.trees.get(&id)) else {
-            return;
-        };
-        let empty = Tree::default();
-        let now = now.unwrap_or(&empty);
-        tree.composition.keep(&now.composition, same);
-        let none = projected::Windows::default();
-        if let Some(windows) = &mut tree.windows {
-            windows.keep(now.windows.as_ref().unwrap_or(&none), same);
+    /// Keeps what an earlier page showed in its parts, without the data behind it.
+    /// A gesture on that page uses the data that the part has now.
+    pub(super) fn painted(mut self) -> Self {
+        for tree in self.trees.values_mut() {
+            tree.windows
+                .iter_mut()
+                .for_each(projected::Windows::painted);
+            for context in &mut tree.active {
+                *context = Rc::new(Context {
+                    view: context.view,
+                    key: context.key.clone(),
+                    hash: context.hash,
+                    instance: context.instance.clone(),
+                    world: Default::default(),
+                    visible: None,
+                    arrays: Default::default(),
+                    verbs: context.verbs.clone(),
+                });
+            }
         }
-        for context in &mut tree.active {
-            *context = Rc::new(Context {
-                view: context.view,
-                key: context.key.clone(),
-                hash: context.hash,
-                instance: context.instance.clone(),
-                world: Default::default(),
-                visible: None,
-                arrays: Default::default(),
-                verbs: context.verbs.clone(),
-            });
-        }
+        self
     }
 
     pub fn remove(&mut self, id: u32) {

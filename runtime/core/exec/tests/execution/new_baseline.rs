@@ -283,16 +283,16 @@ fn a_press_does_not_count_after_the_person_left_an_audience() {
         confidentiality: vec![names.iter().map(|&it| Atom::User(it.into())).collect()],
         ..Default::default()
     };
+    let mut plan = cards(true);
+    let mut policy = review_policy(atom_kind::REVIEWED_HANDLER);
+    policy.authorized_writers = None;
+    plan.policies.insert(PolicyId(0), policy);
+    verify_plan(&plan).unwrap();
     for (audience, expected) in [
         (vec!["owner"], None),
         (vec!["owner", "guest", reader.as_str()], Some(7)),
     ] {
-        for painted in [false, true] {
-            let mut plan = cards(true);
-            let mut policy = review_policy(atom_kind::REVIEWED_HANDLER);
-            policy.authorized_writers = None;
-            plan.policies.insert(PolicyId(0), policy);
-            verify_plan(&plan).unwrap();
+        for (reconnects, painted) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut first = view(&plan, 1, &[(1, 7)]);
             first.policy.bindings = [(PolicyId(0), 1)].into();
             let mut policy = first.policy.clone();
@@ -302,16 +302,56 @@ fn a_press_does_not_count_after_the_person_left_an_audience() {
             let button = hole(&core.tick(0.).unwrap(), 7);
 
             policy.position.policy = 1;
-            policy.bindings = [(PolicyId(0), 2)].into();
-            let mut update = delta(2, vec![put(1, 8)]);
-            update.deltas[0].policy = Some(policy);
-            core.frame_with_labels(update, vec![(2, label(&audience))])
-                .unwrap();
+            if reconnects {
+                // The new session gives the old number to the new audience.
+                core.reconnect();
+                let mut next = reconnected(&plan, &[(1, 8)]);
+                next.policy = policy;
+                core.first_with_labels(next, vec![(1, label(&audience))])
+                    .unwrap();
+            } else {
+                policy.bindings = [(PolicyId(0), 2)].into();
+                let mut update = delta(2, vec![put(1, 8)]);
+                update.deltas[0].policy = Some(policy);
+                core.frame_with_labels(update, vec![(2, label(&audience))])
+                    .unwrap();
+            }
             if painted {
                 core.tick(0.).unwrap();
             }
             let submission = press(&mut core, button, painted.into());
-            assert_eq!(sent(&submission), expected, "{audience:?} {painted}");
+            let case = format!("{audience:?} {reconnects} {painted}");
+            assert_eq!(sent(&submission), expected, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_press_counts_after_the_person_got_a_higher_role() {
+    use commonfabric_core_store::schema::Role;
+    for (before, after, expected) in [
+        (Role::Reader, Role::Writer, Some(7)),
+        (Role::Writer, Role::Reader, None),
+    ] {
+        for painted in [false, true] {
+            let plan = cards(true);
+            let mut first = view(&plan, 1, &[(1, 7)]);
+            first.policy.viewer_role = Some(before);
+            let mut policy = first.policy.clone();
+            let mut core = BrowserCore::default();
+            core.first(first).unwrap();
+            let button = hole(&core.tick(0.).unwrap(), 7);
+            policy.position.policy = 1;
+            policy.viewer_role = Some(after);
+            let mut update = delta(2, vec![put(1, 8)]);
+            update.deltas[0].policy = Some(policy);
+            core.frame(update).unwrap();
+            if painted {
+                core.tick(0.).unwrap();
+            }
+            let submission = press(&mut core, button, painted.into());
+            let case = format!("{before:?} {after:?} {painted}");
+            assert_eq!(sent(&submission), expected, "{case}");
         }
     }
 }
