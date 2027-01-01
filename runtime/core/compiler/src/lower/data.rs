@@ -1941,11 +1941,6 @@ impl<'a> Lower<'a, '_> {
             return self.first_row(f, e, ty);
         }
         let e = e.get_inner_expression();
-        if let Expression::CallExpression(call) = e
-            && matches!(self.graph.operation(&f.file,call)?, Ty::Method(t,n) if n=="bind" && matches!(**t,Ty::Pattern(..)))
-        {
-            return self.instantiate(f, call, Some(ty));
-        }
         let payload = if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
             if self.undefined(f, e) {
                 return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
@@ -1961,6 +1956,14 @@ impl<'a> Lower<'a, '_> {
         } else {
             ty
         };
+        if let Expression::CallExpression(call) = e
+            && let Ty::Method(owner, method) = self.graph.operation(&f.file, call)?
+            && method == "bind"
+            && matches!(owner.as_ref(), Ty::Pattern(..))
+        {
+            let bound = self.instantiate(f, call, Some(payload))?;
+            return self.cast_value(f, bound, ty, e.span());
+        }
         if let Expression::ConditionalExpression(c) = e {
             let condition = self.expr(f, &c.test)?;
             let branches = [&c.consequent, &c.alternate];
