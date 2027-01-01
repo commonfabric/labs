@@ -9,7 +9,11 @@ use commonfabric_core_ir::plan::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Index, RelationKey, Value, key::Kind, semantic::FieldTypeShape};
+use super::{
+    Index, RelationKey, Value,
+    key::Kind,
+    semantic::{FieldTypeShape, SemanticType},
+};
 
 pub(crate) const TEXT_TABLES: &str = r"
 CREATE TABLE IF NOT EXISTS text_heads (field BLOB PRIMARY KEY, source BLOB NOT NULL,
@@ -212,16 +216,25 @@ impl Access {
 }
 
 impl Field {
+    /// The type of a stored value, and whether a row can be without one. A
+    /// field whose own type is optional is optional too (LANG-96). Both forms
+    /// store the same values.
+    fn held(&self) -> (&SemanticType, bool) {
+        match &self.shape.ty {
+            SemanticType::Optional(ty) => (ty, true),
+            ty => (ty, self.shape.optional),
+        }
+    }
+
     pub(crate) fn requires_top_level_value(&self) -> bool {
-        self.path.is_none() && !self.shape.optional
+        self.path.is_none() && !self.held().1
     }
 
     /// Whether each stored value of `earlier`, and its absence, is one of this
     /// field too. An optional field stores a value as a required one does.
     pub(crate) fn keeps_values(&self, earlier: &Self) -> bool {
-        self.shape.ty == earlier.shape.ty
-            && (self.shape.optional || !earlier.shape.optional)
-            && self.collaborative == earlier.collaborative
+        let ((ty, optional), (before, was_optional)) = (self.held(), earlier.held());
+        ty == before && (optional || !was_optional) && self.collaborative == earlier.collaborative
     }
 
     pub(crate) fn accepts(&self, value: &Value) -> bool {

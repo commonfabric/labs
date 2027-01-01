@@ -3707,6 +3707,20 @@ export const Page = pattern((s:PatternState<State>)=>({status:status(s)}));
 "#;
     let lock = pattern(&mut owner, space, consumer, 11).await;
     let app = instance(&mut owner, space, &lock, 12, &[]).await;
+    // Home names only the suggestion fields of the provider. Each reader asks
+    // the instance itself for the fields it uses (DATA-95).
+    let panes = r#"
+import {pattern,isUnavailable,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type Resources = {calendarStatus:string;inboxStatus:string;count:number};
+type ResourceInput = {resources?:Wish<InstanceRef<Resources>,"home","resources">};
+export const Page = pattern((s:PatternState<ResourceInput>)=>({
+    summary:s.resources===undefined ? "unregistered"
+        : `${s.resources.calendarStatus} ${s.resources.inboxStatus} ${isUnavailable(s.resources.count) ? "wrong type" : "readable"}`
+}));
+"#;
+    let panes = pattern(&mut owner, space, panes, 20).await;
+    let reader = instance(&mut owner, space, &panes, 21, &[]).await;
+    let summary = panes.views.active["entry#Page.summary"];
     let check = async |viewer, nonce, expected: &str| {
         let mut socket = server.connect(viewer).await;
         let event = unit_event(&mut socket, app, "status", nonce).await;
@@ -3739,7 +3753,10 @@ export const Page = pattern((s:PatternState<State>)=>({status:status(s)}));
 import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
 type State={status:Default<"missing"|"unavailable"|"stale"|"fresh","STATUS">;
     cards?:{id:string;card_revision:string;title:string;body:string}[]};
-export const Page=pattern((s:PatternState<State>)=>({suggestionsStatus:s.status,suggestions:s.cards}));
+export const Page=pattern((s:PatternState<State>)=>({
+    suggestionsStatus:s.status,suggestions:s.cards,
+    calendarStatus:"calendar STATUS",inboxStatus:"inbox STATUS",count:"private text"
+}));
 "#
         .replace("STATUS", status);
         let resources = pattern(&mut caller, home, &provider, 13).await;
@@ -3753,6 +3770,11 @@ export const Page=pattern((s:PatternState<State>)=>({suggestionsStatus:s.status,
         )
         .await;
         check(viewer, 17, expected).await;
+        let request = subscription(reader.0, reader.1, summary);
+        let read = open_view(&mut caller, request).await;
+        let expected = format!("calendar {status} inbox {status} wrong type");
+        assert!(carries(&read, &expected), "{read:?}");
+        assert!(!carries(&read, "private text"));
         if viewer == 2 {
             super::part_lookups::call(&mut caller, target, "setResources", 18, vec![]).await;
             check(viewer, 19, "unregistered").await;
@@ -10483,6 +10505,588 @@ export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
     server.stop().await;
 }
 
+/// CLIENT-54: a value per tab belongs to the tab that the event comes from, also
+/// when a button of one instance calls the verb of another. The page of this view
+/// shows the board in one case and only calls it in the other.
+#[tokio::test]
+async fn a_verb_of_another_instance_uses_the_values_of_the_calling_tab() {
+    use super::gesture::{Harness, click};
+    let board = r#"
+import {handler,pattern,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSession,type PerUser,UI} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State={free:Default<string,"in use">;note:Default<string,"">;held:PerSession<Default<string,"held">>;own:PerUser<Confidential<Default<string,"private">,Own>>;secret:PerSession<Confidential<Default<string,"">,Own>>;kept:PerUser<Confidential<Default<string,"">,Own>>};
+const keep=handler<{text:string},Pick<State,"secret">>(({text},s)=>{s.secret=text;});
+const stash=handler<void,Pick<State,"secret"|"kept">>((_,s)=>{s.kept=s.secret;});
+const finish=handler<void,State>((_,s)=>{s.free="free";s.held="called";});
+const pull=handler<void,State>((_,s)=>{s.secret=s.own;});
+const mark=handler<void,Pick<State,"held">>((_,s)=>{s.held="marked";});
+const copy=handler<void,State>((_,s)=>{s.note=s.held;});
+const refuse=handler<void,State>((_,s)=>{s.held="refused";s.free="refused";if(s.note!=="never")throw new Error("no");});
+export const Page=pattern((s:PatternState<State>)=>{const hold=keep(s);return {
+    free:s.free, note:s.note, finish:finish(s), copy:copy(s), refuse:refuse(s), stash:stash(s),
+    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><i>{s.own}</i><h2>{s.secret}</h2><h3>{s.kept}</h3><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button><button onClick={mark(s)}>Mark</button><button onClick={pull(s)}>Pull</button><button onClick={()=>hold({text:s.own})}>Hold</button></section>
+};});
+"#;
+    let view = |shown: &str| {
+        format!(
+            r#"
+import {{handler,type InstanceRef,pattern,type PatternState,UI,type Verb}} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{{free:string;note:string;finish:Verb<void>;copy:Verb<void>;refuse:Verb<void>;stash:Verb<void>}}>;
+type None={{none?:boolean}};
+const ask=handler<None,{{board:Board}}>((_,s)=>{{s.board.copy();}});
+const Inner=pattern((s:PatternState<{{ask:Verb<None>}}>)=>({{
+    [UI]:<button onClick={{()=>s.ask({{}})}}>Inner copy</button>
+}}));
+const Part=pattern((s:PatternState<{{ask:Verb<None>}}>)=>({{
+    [UI]:<div><button onClick={{()=>s.ask({{}})}}>Part copy</button><Inner ask={{s.ask}}/></div>
+}}));
+export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
+    [UI]:<div>{shown}<p>{{s.board.free}}/{{s.board.note}}</p>
+    <button onClick={{()=>s.board.finish()}}>There</button>
+    <button onClick={{()=>s.board.copy()}}>Copy</button>
+    <button onClick={{()=>s.board.refuse()}}>Refuse</button>
+    <button onClick={{()=>s.board.stash()}}>Stash</button><Part ask={{ask(s)}}/></div>
+}}));
+"#
+        )
+    };
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let mut n = 1;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    for shown in [true, false] {
+        let board = instance(&mut owner, space, &lock, next(), &[]).await;
+        let source = view(if shown { "{s.board}" } else { "" });
+        let paper = pattern(&mut owner, space, &source, next()).await;
+        let bound = [("board", Value::Ref(board.1))];
+        let page = instance(&mut owner, space, &paper, next(), &bound).await;
+        let at = |lock: &PlanLock| lock.views.active["entry#Page.[UI]"];
+        // A page can draw the private field once its owner has opened the board.
+        shows(open(&server, 1, board, &lock).await, "in use");
+        // Two tabs with the page, and one with the board alone.
+        let mut app = Harness::visit(
+            server.addr,
+            &[
+                (page, at(&paper), 1),
+                (page, at(&paper), 1),
+                (board, at(&lock), 1),
+            ],
+        )
+        .await;
+        let held = |app: &Harness, tab: usize| app.view(tab).one("em").text.clone();
+        let stored = |app: &Harness, tab: usize| app.view(tab).one("p").text.clone();
+
+        let refused = app.fire(0, click("Refuse")).await;
+        assert!(!matches!(refused.outcome, Some(Outcome::Committed { .. })));
+        app.fire(0, click("Copy")).await;
+        assert_eq!(stored(&app, 0), "in use/held", "shown: {shown}");
+
+        let pressed = app.fire(0, click("There")).await;
+        assert!(
+            matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+            "shown: {shown}: {:?}",
+            pressed.outcome
+        );
+        assert_eq!(stored(&app, 0), "free/held", "shown: {shown}");
+        if shown {
+            assert_eq!(held(&app, 0), "called");
+            assert_eq!(held(&app, 1), "held");
+        }
+        assert_eq!(held(&app, 2), "held", "shown: {shown}");
+
+        // The next call reads what the last one left in the same tab.
+        // The place of the button does not matter.
+        for button in ["Copy", "Part copy", "Inner copy"] {
+            let copied = app.fire(1, click(button)).await.outcome;
+            assert_eq!(
+                stored(&app, 0),
+                "free/held",
+                "shown: {shown}: {button}: {copied:?}"
+            );
+            app.fire(0, click(button)).await;
+            assert_eq!(stored(&app, 1), "free/called", "shown: {shown}: {button}");
+        }
+
+        let missing = |outcome: &Option<Outcome>| {
+            matches!(outcome, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
+                if reason.class() == ReasonClass::Unavailable)
+        };
+        // The connection drops, and the tab continues with a new session, which
+        // starts without the value. The browser sends one that it can read. If
+        // the page does not show the board, the server refuses the call.
+        app.fire(1, click("Copy")).await;
+        app.reconnect_at(0, page, at(&paper)).await;
+        let copied = app.fire(0, click("Copy")).await.outcome;
+        assert_eq!(missing(&copied), !shown, "shown: {shown}: {copied:?}");
+        let expected = if shown { "free/called" } else { "free/held" };
+        assert_eq!(stored(&app, 1), expected, "shown: {shown}");
+
+        // The same tab opens the board, which its page may not have shown. The
+        // tab still has the value.
+        app.turn(0, board, at(&lock)).await;
+        assert_eq!(held(&app, 0), "called", "shown: {shown}");
+        app.fire(0, click("Own copy")).await;
+        assert_eq!(
+            app.view(0).one("strong").text,
+            "free/called",
+            "shown: {shown}"
+        );
+        // The browser held the value. It comes with the call of the next page.
+        app.fire(0, click("Mark")).await;
+        assert_eq!(held(&app, 0), "marked", "shown: {shown}");
+        app.turn(0, page, at(&paper)).await;
+        app.fire(0, click("Copy")).await;
+        assert_eq!(stored(&app, 1), "free/marked", "shown: {shown}");
+
+        // The own buttons of the board follow the same rule.
+        app.fire(2, click("Own copy")).await;
+        assert_eq!(stored(&app, 0), "free/held", "shown: {shown}");
+        app.fire(2, click("Own")).await;
+        assert_eq!(held(&app, 2), "called", "shown: {shown}");
+        if shown {
+            app.fire(1, click("Own copy")).await;
+            assert_eq!(stored(&app, 0), "free/held");
+            app.fire(1, click("Own")).await;
+            assert_eq!(held(&app, 1), "called");
+            app.fire(1, click("Own copy")).await;
+            assert_eq!(stored(&app, 0), "free/called");
+        }
+
+        // A tab that has left the board's page does not know how to add the label
+        // of a private value again, so it may not send one that it still holds. The
+        // server refuses the call, and reads no older value or default instead.
+        let secret = |app: &Harness| {
+            let view = app.view(1);
+            (view.one("h2").text.clone(), view.one("h3").text.clone())
+        };
+        app.turn(1, board, at(&lock)).await;
+        app.fire(1, click("Hold")).await;
+        assert_eq!(secret(&app), ("private".into(), "".into()));
+        app.turn(1, page, at(&paper)).await;
+        let stashed = app.fire(1, click("Stash")).await.outcome;
+        assert!(missing(&stashed), "shown: {shown}: {stashed:?}");
+        app.turn(1, board, at(&lock)).await;
+        assert_eq!(secret(&app), ("private".into(), "".into()));
+
+        // The server returns a value only if it can add the label again. So the
+        // tab may send one that the server's run of the board's own handler left.
+        app.fire(1, click("Pull")).await;
+        app.turn(1, page, at(&paper)).await;
+        let stashed = app.fire(1, click("Stash")).await.outcome;
+        assert!(
+            matches!(stashed, Some(Outcome::Committed { .. })),
+            "shown: {shown}: {stashed:?}"
+        );
+        app.turn(1, board, at(&lock)).await;
+        assert_eq!(secret(&app), ("private".into(), "private".into()));
+
+        // A tab can have the board's own page and the other one open together.
+        app.open_beside(2, page, at(&paper)).await;
+        app.fire(2, click("Copy")).await;
+        assert_eq!(stored(&app, 0), "free/called", "shown: {shown}");
+    }
+
+    // A caller without a tab has no value, and leaves none.
+    let board = instance(&mut owner, space, &lock, next(), &[]).await;
+    for (verb, free, note) in [
+        ("copy", "in use", "held"),
+        ("finish", "free", "held"),
+        ("copy", "free", "held"),
+    ] {
+        invoke_unit(&mut owner, board, verb, next()).await;
+        let page = shows(open(&server, 1, board, &lock).await, free);
+        assert_value(&page.rows, text(note));
+    }
+    server.stop().await;
+}
+
+/// CLIENT-41 and CLIENT-53: the page draws a board, and the board draws a card.
+/// The tab keeps its values of the board when the card is removed. Then only a
+/// verb that reads the card is refused.
+#[tokio::test]
+async fn a_shown_board_keeps_the_values_of_the_tab_without_its_card() {
+    use super::gesture::{Harness, click};
+    let card = r#"
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{title:string}>)=>({title:s.title,[UI]:<i>{s.title}</i>}));
+"#;
+    let board = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+type State={card:Card;cards:Default<{card:Card}[],[]>;note:Default<string,"">;held:PerSession<Default<string,"none">>};
+const list=handler<void,State>((_,s)=>{s.cards.push({card:s.card});});
+const take=handler<void,State>((_,s)=>{s.note="after "+s.held;s.held="taken";});
+const quote=handler<void,State>((_,s)=>{for(const {card} of s.cards)s.note=card.title+" "+s.held;s.held="quoted";});
+export const Page=pattern((s:PatternState<State>)=>({
+    note:s.note, list:list(s), take:take(s), quote:quote(s),
+    [UI]:<section><strong>{s.note}</strong><em>{s.held}</em>{s.cards.map(row=><p>{row.card}</p>)}</section>
+}));
+"#;
+    let page = r#"
+import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{note:string;take:Verb<void>;quote:Verb<void>}>;
+export const Page=pattern((s:PatternState<{board:Board}>)=>({
+    [UI]:<div>{s.board}<button onClick={()=>s.board.take()}>Take</button>
+    <button onClick={()=>s.board.quote()}>Quote</button></div>
+}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, card, 1).await;
+    let card = instance(&mut owner, space, &lock, 2, &[("title", text("Card"))]).await;
+    let lock = pattern(&mut owner, space, board, 3).await;
+    let named = [("card", Value::Ref(card.1))];
+    let board = instance(&mut owner, space, &lock, 4, &named).await;
+    invoke_unit(&mut owner, board, "list", 5).await;
+    let lock = pattern(&mut owner, space, page, 6).await;
+    let named = [("board", Value::Ref(board.1))];
+    let page = instance(&mut owner, space, &lock, 7, &named).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut app = Harness::visit(server.addr, &[(page, view, 1), (page, view, 1)]).await;
+    let show = |app: &Harness, tab: usize| {
+        let view = app.view(tab);
+        ["strong", "em"].map(|tag| view.one(tag).text.clone())
+    };
+
+    app.fire(0, click("Take")).await;
+    assert_eq!(show(&app, 0), ["after none", "taken"]);
+    let quoted = app.fire(0, click("Quote")).await.outcome;
+    assert_eq!(show(&app, 0), ["Card taken", "quoted"], "{quoted:?}");
+    assert_eq!(show(&app, 1), ["Card taken", "none"]);
+
+    let remove = event(space, 8, SpaceVerbId::Remove, one(card.1), None);
+    assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+    for tab in 0..2 {
+        app.wait(tab, |view| view.all("i").next().is_none()).await;
+    }
+    assert_eq!(show(&app, 0), ["Card taken", "quoted"]);
+    let refused = app.fire(0, click("Quote")).await.outcome;
+    assert!(
+        matches!(
+            &refused,
+            Some(Outcome::Refused { .. } | Outcome::Rejected { .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(show(&app, 0), ["Card taken", "quoted"]);
+    let taken = app.fire(0, click("Take")).await.outcome;
+    assert!(
+        matches!(taken, Some(Outcome::Committed { .. })),
+        "{taken:?}"
+    );
+    assert_eq!(show(&app, 0), ["after quoted", "taken"]);
+    assert_eq!(show(&app, 1), ["after quoted", "none"]);
+    server.stop().await;
+}
+
+/// A page that shows a board with fields and a list of the tab. The server draws
+/// the board there. The page's own button calls it.
+async fn page_with_drawn_board() -> (tempfile::TempDir, Server, super::gesture::Harness) {
+    let board = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type State={note:Default<string,"">;held:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
+const add=handler<void,Pick<State,"lines">>((_,s)=>{s.lines.push({text:"line"});});
+const mark=handler<void,Pick<State,"held">>((_,s)=>{s.held="marked";});
+const clear=handler<void,Pick<State,"lines">>((_,s)=>{for(const line of s.lines)s.lines.remove(line);});
+const take=handler<void,State>((_,s)=>{s.note=`${s.held}${s.lines.length}`;});
+export const Page=pattern((s:PatternState<State>)=>({
+    note:s.note, take:take(s),
+    [UI]:<section><strong>{s.note}</strong><em>{s.held}</em>{s.lines.map(line=><i>{line.text}</i>)}
+    <button onClick={add(s)}>Add</button><button onClick={mark(s)}>Mark</button>
+    <button onClick={clear(s)}>Clear</button></section>
+}));
+"#;
+    let page = r#"
+import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{note:string;take:Verb<void>}>;
+export const Page=pattern((s:PatternState<{board:Board}>)=>({
+    [UI]:<div>{s.board}<button onClick={()=>s.board.take()}>Take</button></div>
+}));
+"#;
+    let (dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, page, 3).await;
+    let named = [("board", Value::Ref(board.1))];
+    let page = instance(&mut owner, space, &lock, 4, &named).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let app = super::gesture::Harness::visit(server.addr, &[(page, view, 1)]).await;
+    (dir, server, app)
+}
+
+/// CLIENT-53: the browser cannot run the buttons of a board that the server
+/// draws. A press that calls the board then waits for the answer to one that can
+/// change what the call reads.
+#[tokio::test]
+async fn a_press_waits_for_a_press_of_the_drawn_instance_that_it_calls() {
+    use super::gesture::click;
+    let (_dir, server, mut app) = page_with_drawn_board().await;
+    for (button, note) in [("Add", "none1"), ("Mark", "marked1")] {
+        let first = app.submit(0, click(button));
+        let take = app.submit(0, click("Take"));
+        assert!(take.waits_for(&first), "{button}");
+        let pressed = app.settle(first).await.outcome;
+        let taken = app.settle(take).await.outcome;
+        for outcome in [pressed, taken] {
+            let committed = matches!(outcome, Some(Outcome::Committed { .. }));
+            assert!(committed, "{button}: {outcome:?}");
+        }
+        assert_eq!(app.view(0).one("strong").text, note, "{button}");
+    }
+    server.stop().await;
+}
+
+/// DATA-23: a list of the tab is there for the view and the buttons of a board
+/// that the server draws.
+#[tokio::test]
+#[ignore = "a part that the server draws has no lists of the tab yet"]
+async fn a_drawn_board_shows_and_empties_a_list_of_the_tab() {
+    use super::gesture::click;
+    let (_dir, server, mut app) = page_with_drawn_board().await;
+    for (button, rows) in [("Add", 1), ("Clear", 0)] {
+        let outcome = app.fire(0, click(button)).await.outcome;
+        let committed = matches!(outcome, Some(Outcome::Committed { .. }));
+        assert!(committed, "{button}: {outcome:?}");
+        assert_eq!(app.view(0).all("i").count(), rows, "{button}");
+    }
+    server.stop().await;
+}
+
+/// The tab of a press that creates an instance and calls it has what those calls
+/// left there. The next press reads it (CLIENT-54).
+#[tokio::test]
+async fn a_new_instance_keeps_the_values_of_the_tab_that_created_it() {
+    use super::gesture::{Harness, click};
+    let source = r#"
+import {handler,type InstanceRef,pattern,type Default,type PatternState,type PerSession,UI,type Verb} from "@commonfabric/pattern-language";
+type SlipState={seen:Default<string,"">;mark:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
+const take=handler<void,SlipState>((_,s)=>{
+    s.seen=`${s.seen}${s.mark}${s.lines.length} `; s.mark="taken"; s.lines.push({text:"line"});
+});
+const Slip=pattern((s:PatternState<SlipState>)=>({take:take(s),[UI]:<p><b>{s.seen}</b><i>{s.mark}</i></p>}));
+type State={slips:Default<{slip:InstanceRef<{take:Verb<void>}>}[],[]>};
+const make=handler<void,State>((_,s)=>{
+    const slip:InstanceRef<{take:Verb<void>}>=Slip({});
+    s.slips.push({slip}); slip.take(); slip.take();
+});
+const again=handler<void,State>((_,s)=>{for(const row of s.slips)row.slip.take();});
+export const Page=pattern((s:PatternState<State>)=>({
+    [UI]:<div>{s.slips.map(row=><p>{row.slip}</p>)}
+    <button onClick={make(s)}>Make</button><button onClick={again(s)}>Again</button></div>
+}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let page = instance(&mut owner, space, &lock, 2, &[]).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut app = Harness::visit(server.addr, &[(page, view, 1), (page, view, 1)]).await;
+    for (tab, button, seen, mark) in [
+        (0, "Make", "none0 taken1 ", "taken"),
+        (0, "Again", "none0 taken1 taken2 ", "taken"),
+        (1, "Again", "none0 taken1 taken2 none0 ", "taken"),
+    ] {
+        let pressed = app.fire(tab, click(button)).await.outcome;
+        let committed = matches!(pressed, Some(Outcome::Committed { .. }));
+        assert!(committed, "{button}: {pressed:?}");
+        app.wait(tab, |view| view.all("b").any(|b| b.text == seen))
+            .await;
+        assert_eq!(app.view(tab).one("i").text, mark, "{button} in {tab}");
+        if button == "Make" {
+            app.wait(1, |view| view.all("i").next().is_some()).await;
+            assert_eq!(app.view(1).one("i").text, "none");
+        }
+    }
+    server.stop().await;
+}
+
+/// The tab has values of an instance whose pattern then gets a new version. Its
+/// verbs run without the values that have no place there (CLIENT-53).
+#[tokio::test]
+async fn a_button_works_after_an_update_of_the_pattern_that_it_calls() {
+    use super::gesture::{Harness, click};
+    let board = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type State={note:Default<string,"">;kept:PerSession<Default<string,"none">>;gone:PerSession<Default<string,"none">>;
+    lines:PerSession<Default<{text:string}[],[]>>;old:PerSession<Default<{text:string}[],[]>>};
+const mark=handler<void,State>((_,s)=>{s.kept="kept";s.gone="gone";s.lines.push({text:"line"});s.old.push({text:"old"});});
+const take=handler<void,State>((_,s)=>{s.note=`${s.kept} ${s.gone} ${s.lines.length} ${s.old.length}`;});
+export const Page=pattern((s:PatternState<State>)=>({
+    note:s.note, version:"first", mark:mark(s), take:take(s),
+    [UI]:<section><button onClick={mark(s)}>Own mark</button></section>
+}));
+"#;
+    let changed = board
+        .replace(r#"gone:PerSession<Default<string,"none">>;"#, "")
+        .replace("old:PerSession<Default<{text:string}[],[]>>", "")
+        .replace(r#"s.gone="gone";"#, "")
+        .replace(r#"s.old.push({text:"old"});"#, "")
+        .replace(" ${s.gone}", "")
+        .replace(" ${s.old.length}", "")
+        .replace("first", "second");
+    let page = r#"
+import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{note:string;version:string;mark:Verb<void>;take:Verb<void>}>;
+export const Page=pattern((s:PatternState<{board:Board}>)=>({
+    [UI]:<div>{s.board}<b>{s.board.version}</b><p>{s.board.note}</p>
+    <button onClick={()=>s.board.mark()}>Mark</button>
+    <button onClick={()=>s.board.take()}>Take</button></div>
+}));
+"#;
+    let mut wrong = vec![];
+    for button in ["Own mark", "Mark"] {
+        let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+        let lock = pattern(&mut owner, space, board, 1).await;
+        let made = instance(&mut owner, space, &lock, 2, &[]).await;
+        let paper = pattern(&mut owner, space, page, 3).await;
+        let bound = [("board", Value::Ref(made.1))];
+        let paper_at = instance(&mut owner, space, &paper, 4, &bound).await;
+        let view = paper.views.active["entry#Page.[UI]"];
+        let mut app = Harness::visit(server.addr, &[(paper_at, view, 1)]).await;
+        let marked = app.fire(0, click(button)).await.outcome;
+        let taken = app.fire(0, click("Take")).await.outcome;
+        let note = app.view(0).one("p").text.clone();
+        assert_eq!(note, "kept gone 1 1", "{button}: {marked:?} {taken:?}");
+
+        accepted(upgrade(&mut owner, space, &changed, &lock, 5, 1).await);
+        app.wait(0, |view| view.one("b").text == "second").await;
+        for _ in 0..2 {
+            let taken = app.fire(0, click("Take")).await.outcome;
+            let note = app.view(0).one("p").text.clone();
+            if note != "kept 1" {
+                wrong.push(format!("{button}: {note}: {taken:?}"));
+            }
+        }
+        server.stop().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// CLIENT-53 and CLIENT-54: one press calls the note and the poll, and the note
+/// calls the poll again. Each call reads what the earlier ones left in the tab,
+/// and only this tab gets what they wrote.
+#[tokio::test]
+async fn the_calls_of_a_press_share_the_values_of_the_tab() {
+    // The first engine serves one page. The directory serves the other, because
+    // it asks a model.
+    let model = r#"<h1>{generateText({prompt:""}).result??"idle"}</h1>"#;
+    tokio::join!(calls_of_a_press(""), calls_of_a_press(model));
+}
+
+async fn calls_of_a_press(model: &str) {
+    use super::gesture::{Harness, click};
+    let poll = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type State={sent:Default<number,0>;mark:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
+const write=handler<void,State>((_,s)=>{s.lines.push({text:"draft"});});
+const take=handler<void,State>((_,s)=>{s.sent=s.sent*10+s.lines.length;for(const line of s.lines)s.lines.remove(line);s.lines.push({text:"again"});});
+const count=handler<void,State>((_,s)=>{s.sent=s.lines.length;});
+const flag=handler<void,State>((_,s)=>{s.mark=s.mark+" flagged";});
+const empty=handler<void,State>((_,s)=>{s.sent=0;for(const line of s.lines)s.lines.remove(line);});
+export const Page=pattern((s:PatternState<State>)=>({
+    take:take(s), empty:empty(s), count:count(s), flag:flag(s),
+    [UI]:<p><b>{s.sent}</b><i>{s.mark}</i><button onClick={write(s)}>Poll line</button></p>
+}));
+"#;
+    let note = r#"
+import {handler,type InstanceRef,pattern,type Default,type PatternState,type PerSession,UI,type Verb} from "@commonfabric/pattern-language";
+type State={poll:InstanceRef<{take:Verb<void>}>;sent:Default<number,0>;mark:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
+const write=handler<void,State>((_,s)=>{s.lines.push({text:"draft"});});
+const pass=handler<void,State>((_,s)=>{s.sent=s.lines.length;for(const line of s.lines)s.lines.remove(line);s.mark="passed";s.poll.take();});
+export const Page=pattern((s:PatternState<State>)=>({
+    pass:pass(s),
+    [UI]:<p><strong>{s.sent}</strong><code>{s.mark}</code><button onClick={write(s)}>Note line</button></p>
+}));
+"#;
+    let page = r#"
+import {type Default,generateText,handler,type InstanceRef,pattern,type PatternState,type PerSession,UI,type Verb} from "@commonfabric/pattern-language";
+type State={note:InstanceRef<{pass:Verb<void>}>;poll:InstanceRef<{take:Verb<void>;empty:Verb<void>;count:Verb<void>;flag:Verb<void>}>;mine:PerSession<Default<{text:string}[],[]>>};
+const send=handler<void,State>((_,s)=>{s.poll.take();s.note.pass();s.mine.push({text:"sent"});});
+export const Page=pattern((s:PatternState<State>)=>({
+    send:send(s),
+    [UI]:<main>{s.note}{s.poll}<h3>{s.mine.length}</h3><button onClick={send(s)}>Send</button>
+    <button onClick={()=>s.poll.empty()}>Empty</button>
+    <button onClick={()=>s.poll.count()}>Count</button><button onClick={()=>s.poll.flag()}>Flag</button>MODEL</main>
+}));
+"#;
+    let page = &page.replace("MODEL", model);
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, poll, 1).await;
+    let poll = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, note, 3).await;
+    let named = [("poll", Value::Ref(poll.1))];
+    let note = instance(&mut owner, space, &lock, 4, &named).await;
+    let lock = pattern(&mut owner, space, page, 5).await;
+    let named = [("note", Value::Ref(note.1)), ("poll", Value::Ref(poll.1))];
+    let page = instance(&mut owner, space, &lock, 6, &named).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut app = Harness::visit(server.addr, &[(page, view, 1), (page, view, 1)]).await;
+    let show = |app: &Harness, tab: usize| {
+        let view = app.view(tab);
+        ["strong", "code", "b", "h3"].map(|tag| view.one(tag).text.clone())
+    };
+    async fn press(app: &mut Harness, tab: usize, name: &str) {
+        let pressed = app.fire(tab, click(name)).await.outcome;
+        let committed = matches!(pressed, Some(Outcome::Committed { .. }));
+        assert!(committed, "{name}: {pressed:?}");
+    }
+    // The page has no value of the poll yet, and draws it inside of its own view.
+    let first = app.submit(0, click("Flag"));
+    let second = app.submit(0, click("Flag"));
+    assert!(second.waits_for(&first));
+    for press in [first, second] {
+        let flagged = app.settle(press).await.outcome;
+        let committed = matches!(flagged, Some(Outcome::Committed { .. }));
+        assert!(committed, "{flagged:?}");
+    }
+    assert_eq!(app.view(0).one("i").text, "none flagged flagged");
+
+    app.fire(0, click("Note line")).await;
+    for tab in [0, 0, 0, 1] {
+        app.fire(tab, click("Poll line")).await;
+    }
+    press(&mut app, 0, "Send").await;
+    assert_eq!(show(&app, 0), ["1", "passed", "31", "1"]);
+    app.wait(1, |view| view.one("b").text == "31").await;
+    assert_eq!(show(&app, 1), ["1", "none", "31", "0"]);
+
+    // The rows that a called verb added come with the next press, and on a new
+    // session of the tab as well.
+    app.reconnect_at(0, page, view).await;
+    app.fire(0, click("Poll line")).await;
+    press(&mut app, 0, "Send").await;
+    assert_eq!(show(&app, 0), ["0", "passed", "3121", "2"]);
+
+    // The button empties the list of the poll in this tab and in no other.
+    press(&mut app, 0, "Empty").await;
+    for (tab, lines) in [(0, "0"), (1, "1")] {
+        press(&mut app, tab, "Count").await;
+        assert_eq!(app.view(tab).one("b").text, lines);
+    }
+
+    // Nothing that a space stores changes here.
+    for flags in [3, 4] {
+        press(&mut app, 0, "Flag").await;
+        let marks = format!("none{}", " flagged".repeat(flags));
+        assert_eq!(app.view(0).one("i").text, marks);
+    }
+    press(&mut app, 1, "Count").await;
+    assert_eq!(app.view(1).one("i").text, "none");
+
+    // A program has no tab. Its calls start with empty lists and share them, and
+    // no tab gets what they leave.
+    invoke_unit(&mut owner, page, "send", 7).await;
+    for tab in 0..2 {
+        app.wait(tab, |view| view.one("b").text == "101").await;
+    }
+    for (tab, lines) in [(0, "0"), (1, "1")] {
+        press(&mut app, tab, "Count").await;
+        assert_eq!(app.view(tab).one("b").text, lines);
+    }
+    server.stop().await;
+}
+
 // Handlers create notes from the page's own bundle. The page imports their plan
 // as a library, and each note also runs it as an instance.
 const NOTES: &str = r#"
@@ -10637,8 +11241,9 @@ export const Page = pattern((s:PatternState<State>)=>{{
     for (viewer, view) in [(1, hidden), (1, open), (2, open)] {
         sees(&server, viewer, app, view, "done").await;
     }
+    // This person may not know that the owner's request was sent (LANG-136).
+    sees(&server, 2, app, hidden, "waiting").await;
     let mut reader = server.connect(2).await;
-    assert_hidden(&mut reader, app, hidden).await;
 
     let updated = upgrade(&mut owner, target, &source("", ""), &before, 4, 1).await;
     let SaveResult::Accepted { lock, .. } = updated else {
@@ -11148,6 +11753,29 @@ async fn a_merge_refuses_a_step_that_needs_too_many_pages() {
     let edit = options(9, Condition::ExpectedRevision(1));
     let (_, saved) = save_message(&mut owner, update, edit).await;
     assert_eq!(saved.revision, Some(2));
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "opening a page does not store the labels of the instances that it draws yet"]
+async fn a_page_draws_a_private_field_of_a_board_that_nobody_has_opened() {
+    let board = r#"
+import {pattern,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerUser,UI} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State={free:Default<string,"in use">;own:PerUser<Confidential<Default<string,"private">,Own>>};
+export const Page=pattern((s:PatternState<State>)=>({free:s.free,[UI]:<p>{s.free}<i>{s.own}</i></p>}));
+"#;
+    let page = r#"
+import {type InstanceRef,pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{board:InstanceRef<{free:string}>}>)=>({[UI]:<div><b>{s.board.free}</b>{s.board}</div>}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, page, 3).await;
+    let bound = [("board", Value::Ref(board.1))];
+    let page = instance(&mut owner, space, &lock, 4, &bound).await;
+    shows(open(&server, 1, page, &lock).await, "in use");
     server.stop().await;
 }
 
@@ -13745,6 +14373,287 @@ export const Page=pattern((s:PatternState<State>)=>({
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Creates a page whose button calls the verb of a card, which writes a value per
+/// tab. With a text on the page, the other server engine runs the call.
+async fn leaving(
+    dir: &Path,
+    editing: bool,
+) -> (
+    PlanLock,
+    ([u8; 32], [u8; 32]),
+    ([u8; 32], [u8; 32]),
+    [u8; 32],
+) {
+    let card = r#"
+import {handler,pattern,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type State={draft?:PerSession<string>};
+const write=handler<void,State>((_,s)=>{s.draft="left";});
+export const Page=pattern((s:PatternState<State>)=>({draft:s.draft,write:write(s)}));
+"#;
+    let source = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,type Text,type Verb,UI} from "@commonfabric/pattern-language";
+type Card={write:Verb<void>};
+type State={card:InstanceRef<Card>;body:Default<Text,"">};
+const call=handler<void,State>((_,s)=>{s.card.write();});
+export const Page=pattern((s:PatternState<State>)=>({
+    [UI]:<div>EDITOR<button onClick={call(s)}>Call</button></div>
+}));
+"#;
+    let server = Server::start(dir, 99).await;
+    let mut owner = server.connect(1).await;
+    let place = space_for_root(&mut owner).await;
+    let lock = pattern(&mut owner, place, card, 11).await;
+    let note = instance(&mut owner, place, &lock, 12, &[]).await;
+    let editor = if editing {
+        "<cf-code-editor $value={s.body}/>"
+    } else {
+        ""
+    };
+    let page = pattern(&mut owner, place, &source.replace("EDITOR", editor), 13).await;
+    let bound = [("card", Value::Ref(note.1))];
+    let app = instance(&mut owner, place, &page, 14, &bound).await;
+    let plan = describe_app(&mut owner, app).await.plan_hash.0;
+    drop(owner);
+    server.stop().await;
+    (page, app, note, plan)
+}
+
+/// Whether the rows of a frame contain a text.
+fn frame_holds(frame: &FrameMessage, text: &str) -> bool {
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut deltas = frame.deltas.iter();
+    deltas.any(|d| d.delta.windows(bytes.len()).any(|w| w == bytes))
+}
+
+// LABEL-32. The values that a called verb leaves in the caller's tab are read of its
+// instance too. They tell that it is there.
+#[tokio::test]
+async fn what_a_call_leaves_in_the_tab_tells_of_a_protected_instance() {
+    let [clause] = &alice().confidentiality[..] else {
+        panic!()
+    };
+    let [Atom::User(reader)] = &clause[..] else {
+        panic!()
+    };
+    let mut wrong = vec![];
+    for editing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (page, app, note, plan) = leaving(dir.path(), editing).await;
+        for protected in [false, true] {
+            if protected {
+                protect(dir.path(), note);
+            }
+            let server = Server::start(dir.path(), 99).await;
+            let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+            let view = page.views.active["entry#Page.[UI]"];
+            open_view(&mut tab, subscription(app.0, app.1, view)).await;
+
+            // The page's own handler, as its button names it.
+            let nonce = 20 + u8::from(protected);
+            let mut press = event(app, nonce, SpaceVerbId::Leave, vec![0; 4], None);
+            press.handler = page.handlers.active["entry#call"];
+            press.plan = Some(plan);
+            let frame = invoke(&mut tab, press).await;
+            let committed = matches!(frame.outcomes[0].kind, Outcome::Committed { .. });
+            let labeled = frame_holds(&frame, reader);
+            if !committed || !frame_holds(&frame, "left") || labeled != protected {
+                wrong.push((editing, protected, format!("{frame:?}")));
+            }
+            drop(tab);
+            server.stop().await;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What a called verb leaves in a tab on a branch stays off the main line. A merge
+/// runs the event with the values that its writer's tab named, and not with those of
+/// the tab that merges.
+#[tokio::test]
+async fn a_branch_and_the_main_line_share_no_value_that_a_call_leaves_in_the_tab() {
+    let card = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type State={draft?:PerSession<string>;log:Default<string,"log">};
+const write=handler<void,State>((_,s)=>{s.draft="left";});
+const note=handler<void,State>((_,s)=>{s.log=`${s.log}<${s.draft??"nothing"}>`;});
+export const Page=pattern((s:PatternState<State>)=>({log:s.log,write:write(s),note:note(s)}));
+"#;
+    let source = r#"
+import {handler,pattern,type InstanceRef,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+type State={card:InstanceRef<{write:Verb<void>;note:Verb<void>}>};
+const write=handler<void,State>((_,s)=>{s.card.write();});
+const note=handler<void,State>((_,s)=>{s.card.note();});
+export const Page=pattern((s:PatternState<State>)=>({
+    [UI]:<div><button onClick={write(s)}>Write</button><button onClick={note(s)}>Note</button></div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let place = space_for_root(&mut owner).await;
+    let lock = pattern(&mut owner, place, card, 11).await;
+    let card = instance(&mut owner, place, &lock, 12, &[]).await;
+    let page = pattern(&mut owner, place, source, 13).await;
+    let app = instance(
+        &mut owner,
+        place,
+        &page,
+        14,
+        &[("card", Value::Ref(card.1))],
+    )
+    .await;
+    let plan = describe_app(&mut owner, app).await.plan_hash.0;
+    let branch = fork_now(&mut owner, place, 15).await;
+    let log = lock.views.active["entry#Page.log"];
+
+    let url = format!("ws://{}/ws", server.addr);
+    let mut tab = socket::authenticate_url(url.clone(), 1).await;
+    let mut rehearsal = socket::authenticate_url(url, 1).await;
+    let view = subscription(app.0, app.1, page.views.active["entry#Page.[UI]"]);
+    for (tab, on) in [(&mut tab, None), (&mut rehearsal, Some(branch))] {
+        let request = ClientMessage::decode(&view).unwrap().encode_scoped(on);
+        let reply = open_view(tab, request.unwrap()).await;
+        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+    }
+    for (n, handler, on, shown) in [
+        (16, "write", Some(branch), "log"),
+        (17, "note", None, "log<nothing>"),
+        (18, "write", None, "log<nothing>"),
+        (19, "note", Some(branch), "log<nothing>"),
+        (20, "note", None, "log<nothing><left>"),
+    ] {
+        let mut press = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
+        press.handler = page.handlers.active[&format!("entry#{handler}")];
+        press.plan = Some(plan);
+        let press = ClientMessage::Event(press).encode_scoped(on).unwrap();
+        let tab = on.map_or(&mut tab, |_| &mut rehearsal);
+        let reply = FrameMessage::decode_batch(&exchange(tab, press).await);
+        let reply = reply.unwrap().0;
+        let kind = &reply.outcomes[0].kind;
+        assert!(matches!(kind, Outcome::Committed { .. }), "{n}: {kind:?}");
+        assert!(
+            holds(&rows(&mut owner, card, log, None).await, shown),
+            "{n}"
+        );
+    }
+    let merge = one(branch.to_le_bytes());
+    let merge = event(place, 21, SpaceVerbId::Merge, merge, None);
+    // A merge ends the connections that have a page of the space, also this one.
+    exchange(&mut tab, ClientMessage::Event(merge).encode().unwrap()).await;
+    let merged = rows(&mut owner, card, log, None).await;
+    assert!(holds(&merged, "log<nothing><left><nothing>"));
+    server.stop().await;
+}
+
+// LABEL-32. A tab field of the board that everyone may read cannot hold a reference to
+// a protected instance, whichever instance's handler writes it. So a verb of the board
+// that a later press calls cannot tell everyone that there is one.
+#[tokio::test]
+async fn a_called_verb_does_not_tell_of_a_protected_instance_through_the_tab() {
+    use super::gesture::{Harness, click};
+    let board = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+type State={log:Default<string,"none">;picked:PerSession<Default<{card:Card}[],[]>>;one?:PerSession<Card>};
+const pick=handler<{card:Card},State>(({card},s)=>{s.one=card;});
+const add=handler<{card:Card},State>(({card},s)=>{s.picked.push({card});});
+const tell=handler<void,State>((_,s)=>{s.log=s.one===undefined?"nothing":"one";});
+const count=handler<void,State>((_,s)=>{for(const p of s.picked){s.log=p.card===undefined?"nothing":"some";}});
+export const Page=pattern((s:PatternState<State>)=>({
+    log:s.log, pick:pick(s), add:add(s), tell:tell(s), count:count(s), [UI]:<p>{s.log}</p>
+}));
+"#;
+    let page = r#"
+import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+type Board=InstanceRef<{log:string;pick:Verb<{card:Card}>;add:Verb<{card:Card}>;tell:Verb<void>;count:Verb<void>}>;
+export const Page=pattern((s:PatternState<{board:Board;card:Card}>)=>({
+    [UI]:<div>{s.board}
+    <button onClick={()=>s.board.pick({card:s.card})}>Pick</button>
+    <button onClick={()=>s.board.add({card:s.card})}>Add</button>
+    <button onClick={()=>s.board.tell()}>Tell</button>
+    <button onClick={()=>s.board.count()}>Count</button></div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let place = space_for_root(&mut owner).await;
+    let titled = pattern(&mut owner, place, TITLED, 11).await;
+    let card = instance(&mut owner, place, &titled, 12, &[("title", text("first"))]).await;
+    let lock = pattern(&mut owner, place, board, 13).await;
+    let board = instance(&mut owner, place, &lock, 14, &[]).await;
+    let lock = pattern(&mut owner, place, page, 15).await;
+    let bound = [("board", Value::Ref(board.1)), ("card", Value::Ref(card.1))];
+    let app = instance(&mut owner, place, &lock, 16, &bound).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    drop(owner);
+    server.stop().await;
+
+    let mut wrong = vec![];
+    for protected in [false, true] {
+        if protected {
+            protect(dir.path(), card);
+        }
+        let server = Server::start(dir.path(), 99).await;
+        for [fill, read] in [["Pick", "Tell"], ["Add", "Count"]] {
+            let mut tab = Harness::visit(server.addr, &[(app, view, 1)]).await;
+            let filled = tab.fire(0, click(fill)).await.outcome;
+            for again in [false, true] {
+                if again {
+                    tab.reconnect_at(0, app, view).await;
+                }
+                tab.fire(0, click(read)).await;
+                let log = tab.view(0).one("p").text.clone();
+                let expected = match (read, protected) {
+                    ("Tell", false) => "one",
+                    (_, false) => "some",
+                    // The other button finds an empty list and leaves the log.
+                    (_, true) => "nothing",
+                };
+                if log != expected {
+                    wrong.push(format!("{protected} {fill} {again}: {filled:?} {log}"));
+                }
+            }
+        }
+        server.stop().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// CLIENT-54. A browser of an earlier build cannot read a result that names the
+// called instance. Its answer comes without one, so the next press works too.
+#[tokio::test]
+async fn a_session_that_does_not_name_called_values_gets_the_outcome_without_them() {
+    let mut wrong = vec![];
+    for editing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (page, app, _, plan) = leaving(dir.path(), editing).await;
+        let server = Server::start(dir.path(), 99).await;
+        let url = format!("ws://{}/ws", server.addr);
+        let view = page.views.active["entry#Page.[UI]"];
+        for (named, nonces) in [(false, [30, 31]), (true, [32, 33])] {
+            let mut tab = match named {
+                true => socket::authenticate_url(url.clone(), 1).await,
+                false => socket::authenticate_earlier(url.clone(), 1).await,
+            };
+            open_view(&mut tab, subscription(app.0, app.1, view)).await;
+            for nonce in nonces {
+                let mut press = event(app, nonce, SpaceVerbId::Leave, vec![0; 4], None);
+                press.handler = page.handlers.active["entry#call"];
+                press.plan = Some(plan);
+                let frame = invoke(&mut tab, press).await;
+                let committed = matches!(frame.outcomes[0].kind, Outcome::Committed { .. });
+                if !committed || frame_holds(&frame, "left") != named {
+                    wrong.push((editing, named, nonce, format!("{frame:?}")));
+                }
+            }
+        }
+        server.stop().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // LABEL-32. An event can name an instance that only some people may know of, if the
 // sender is one of them. The reference in the argument then has the label of the
 // instance's existence, also inside of a list. So the handler can keep the reference
@@ -13990,13 +14899,9 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
     let second = || vec![key(2).did().clone()];
     let mut seen = vec![];
     for (name, app, lock) in &pages {
-        // The owner, the owner's agent, a reader of both spaces, and a session of
-        // that reader which reads the first space for the owner. A limit names the
-        // reader or the owner, and the limit of a grant nobody. An agent and a
-        // session with a limit are programs,
-        // because the server opens no page for them in a browser (change 8.2 of
-        // docs/plans/runtime-layers).
-        let sessions = [
+        // The owner, the owner's agent and a member. With a read grant the
+        // member reads for the owner, with or without a public-only limit.
+        let mut sessions = vec![
             (1, vec![], None, None),
             (1, vec![], limit(second()), None),
             (1, vec![], limit(first()), None),
@@ -14007,11 +14912,16 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
             (2, vec![], None, Some(false)),
             (2, vec![], None, Some(true)),
         ];
+        // A third person has no role of their own in the space.
+        if matches!(*name, "main page" | "lookup") {
+            sessions.extend([false, true].map(|limited| (3, vec![], None, Some(limited))));
+        }
         let mut shown = vec![];
         for (signer, chain, scope, grant) in sessions {
             let mut tab = if let Some(limited) = grant {
                 let url = format!("ws://{}/ws", server.addr);
-                let grant = super::observations::read_grant(10, limited);
+                let grant =
+                    super::observations::read_grant_to(signer, &[10], limited.then(Vec::new));
                 let kind = socket::browser();
                 let open = socket::open_with_reader(url, signer, kind, Some(&grant));
                 open.await.0
@@ -14028,7 +14938,7 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
             };
             let view = lock.views.active["entry#Page.[UI]"];
             let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
-            shown.push(match reply {
+            let text = match &reply {
                 ServerMessage::First(page) => {
                     let has = |text: &&str| {
                         let text: Vec<u8> =
@@ -14041,18 +14951,26 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
                     texts.into_iter().find(has).unwrap_or("nothing")
                 }
                 _ => "refused",
-            });
+            };
+            // Nothing beside the page carries a text that the page withholds.
+            assert_eq!(
+                carries(&reply, "secret"),
+                text == "secret",
+                "{name}, signer {signer}"
+            );
+            shown.push(text);
         }
         let [owner, agent, reader, profile] =
-            [0..3, 3..6, 6..7, 7..9].map(|who| shown[who].join(" "));
+            [0..3, 3..6, 6..7, 7..shown.len()].map(|who| shown[who].join(" "));
         seen.push(format!("{name}: {owner} | {agent} | {reader} | {profile}"));
     }
     // The sessions in the order above. The main page has the private text as an input,
     // so nobody without access to the text opens it. A page that looks the text up
-    // shows the rest.
+    // shows the rest if the session may read the space. A nonmember with a
+    // public-only grant cannot read the space (IDENT-17).
     let expected = [
-        "main page: secret refused secret | secret refused secret | refused | secret refused",
-        "lookup: secret nothing secret | secret nothing secret | none | secret none",
+        "main page: secret refused secret | secret refused secret | refused | secret refused secret refused",
+        "lookup: secret nothing secret | secret nothing secret | none | secret none secret refused",
         "near: secret withheld secret | secret withheld secret | withheld | secret withheld",
         "far: secret withheld secret | secret withheld secret | withheld | withheld withheld",
     ];

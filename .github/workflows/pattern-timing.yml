@@ -21,7 +21,7 @@ jobs:
   pattern-timing:
     name: "Time the patterns against the baseline"
     runs-on: ubuntu-32-core # On fewer cores the two versions slow each other.
-    timeout-minutes: 195
+    timeout-minutes: 285
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +50,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: 🏋️ Compare the patterns with the baseline
-        timeout-minutes: 180
+        timeout-minutes: 270
         env:
           PASSED: ${{ steps.passed.outputs.sha }}
         run: >

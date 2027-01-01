@@ -14,7 +14,7 @@ use commonfabric_core_store::{binding::Error, log::LoggedArgument};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-// The owner identifies the instance and, for per-user rows, the principal.
+/// The owner identifies the instance and, for per-user rows, the principal.
 type Candidate = ([u8; 32], u32, [u8; 32]);
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -49,7 +49,7 @@ pub(super) struct Image {
     pub versions: Vec<Version>,
     pub removed: Vec<[u8; 32]>,
     #[serde(skip)]
-    pub edits: Vec<super::application::Edit>,
+    pub edits: super::application::Edits,
     #[serde(default)]
     pub candidates: BTreeSet<Candidate>,
 }
@@ -90,7 +90,7 @@ impl Image {
         }
         Ok(Self {
             candidates: BTreeSet::new(),
-            edits: vec![],
+            edits: Default::default(),
             position: 0,
             versions,
             removed: vec![],
@@ -140,18 +140,19 @@ impl Image {
                     if event.outcome.applied()
                         && let [_, .., arg] = event.arguments.as_slice()
                     {
-                        if let [_, _, edits, _] = event.arguments.as_slice() {
-                            image.edits.extend(
-                                crate::persistence::decode::<Vec<super::application::Edit>>(
-                                    &edits.value,
-                                )
-                                .map_err(|_| INVALID)?,
+                        // Only an event of a page has the values of its session.
+                        if let [_, _, edits, _] | [_, edits, _] = event.arguments.as_slice() {
+                            image.edits.add(
+                                crate::persistence::decode(&edits.value).map_err(|_| INVALID)?,
                             );
                         }
                         let keys: Vec<Candidate> =
                             crate::persistence::decode(&arg.value).map_err(|_| INVALID)?;
                         image.candidates.extend(keys);
                     }
+                    // The candidate list carries owners for enumeration. Only the
+                    // journal also names every removal and the exact lineage.
+                    image.edits.supersede(&event.written);
                     image.position += 1;
                 }
             }
@@ -230,7 +231,7 @@ mod storage_tests {
                 imports: vec![],
             }],
             removed: vec![[224; 32]],
-            edits: vec![],
+            edits: Default::default(),
             candidates: [([225; 32], 3, [226; 32])].into(),
         };
         let mut bytes = encode(&record).unwrap();

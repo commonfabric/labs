@@ -116,7 +116,9 @@ impl Requirements {
                     | "live-edits"
                     | "restore-gap"
                     | "mount-reuse"
+                    | "mount-moves"
                     | "failed-parts"
+                    | "called-values"
                     | COMPACT_VIEWS
                     | FIRST_DRAWING
                     | "list-reason"
@@ -521,8 +523,10 @@ impl Deployment {
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
+        let mount_moves = mount_reuse && supports("mount-moves");
         let compact_views = supports(COMPACT_VIEWS);
         let failed_parts = supports("failed-parts");
+        let called_values = supports("called-values");
         let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
@@ -625,8 +629,10 @@ impl Deployment {
             live_edits,
             restore_gap,
             mount_reuse,
+            mount_moves,
             compact_views,
             failed_parts,
+            called_values,
             first_drawing,
             list_reason,
             tab_list_changes,
@@ -825,8 +831,10 @@ impl Deployment {
             live_edits: false,
             restore_gap: false,
             mount_reuse: false,
+            mount_moves: false,
             compact_views: false,
             failed_parts: false,
+            called_values: false,
             first_drawing: false,
             list_reason: false,
             tab_list_changes: false,
@@ -859,8 +867,10 @@ pub(crate) struct Lease {
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
+    pub mount_moves: bool,
     pub compact_views: bool,
     pub failed_parts: bool,
+    pub called_values: bool,
     pub first_drawing: bool,
     /// The page can show why a list has no rows.
     pub list_reason: bool,

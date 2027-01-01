@@ -643,8 +643,14 @@ the positions it was computed at, and writes do not touch it.
 - **VIEW-58.** If a position differs, the view reads the change index for
   its registered key ranges from its recorded positions. That index is
   ordered by relation, index, label class, key, and position, so the view
-  finds the changes in its own ranges by seeks, and its work is proportional
-  to those changes and not to the commits made since. For large keys
+  finds its own ranges by seeks and visits the retained entries in them, also
+  those older than its position. A range without key bounds grows with every
+  change that the store retains. Where it holds many more entries than the
+  view missed batches, the engine reads those batches from the batch log
+  instead, at most 32 of them. A large batch counts as several. It tests each
+  row of the relation that they name, as it was before and after the batch,
+  against the range's partition and label class. The rows found are the
+  same. For large keys
   (STORE-76), a seek includes the shared prefix at each range boundary and
   compares the full values from `blobs` within that prefix. Changes outside
   the seek in the same relation are skipped. The keys of an index are
@@ -1018,7 +1024,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   The server keeps the request and the depth with the waiting evaluation,
   including across a restart. A model or service response starts a new count.
   A change that wakes a rule in another space passes its number on, so a
-  chain through several spaces has the same limit. An evaluation reads the
+  chain through several spaces has the same limit. A chain of calls between
+  spaces counts one step per crossing. The server records the count with the
+  call, so a restart cannot start the count over. A call past the limit
+  receives `budget`. An evaluation reads the
   last state of every space that it watches. If changes of other spaces wait,
   it counts from the least number among the change it runs for, the earlier
   ones of the same space that this change replaced, and those that arrived
@@ -1162,6 +1171,12 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   value. 10,000 rows with other key values are written to the same
   relation, and 50 rows with its key. Reading the view reads a number of
   rows proportional to 50. With no relevant change it reads none.
+  In a range of 20,000 rows without key bounds, random gaps of up to 12
+  batches give the rows that the change index holds, also where a row
+  enters, leaves, moves, or changes its class or partition. The work is less
+  than half of a read of the range. The rows are also the same for 32
+  batches, and where the view reads the index: for 33 batches, for one batch
+  of 2,000 rows, and after a trim of the log.
 - **T-VIEW-8. A new viewer.** A second viewer of a served class subscribes,
   as another principal on another session. No relation is scanned and no
   state is built. A commit that changes the view then evaluates it once

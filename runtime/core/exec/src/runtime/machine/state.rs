@@ -5,8 +5,9 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, Observed,
-    TimedLabel, decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
+    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, LedBy,
+    Observed, TimedLabel, decisions::authorize_write, integrity_satisfies_floor,
+    ref_writes::Writer,
 };
 use commonfabric_core_store::schema::projection::{Creation, Place};
 
@@ -14,8 +15,8 @@ use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, V
 use crate::{
     eval::EventOrigin,
     runtime::{
-        Change, Destination, Lent, Read, Reference, Requirement, Row, RowKey, SnapshotReader,
-        Staged, World,
+        Change, Destination, Lent, Read, Reference, Requirement, Row, RowKey, ScanRows,
+        SnapshotReader, Staged, World,
     },
 };
 
@@ -290,7 +291,10 @@ impl Machine<'_, '_, '_> {
         if len > super::MAX_ELEMENTS {
             let mut rows = Vec::with_capacity(len);
             rows.extend(entries);
-            return Ok(Slot::scan(rows.into(), self.operation_label()?));
+            return Ok(Slot::scan(
+                ScanRows::Keys(rows.into()),
+                self.operation_label()?,
+            ));
         }
         let items = entries
             .map(|(key, label)| Datum::new(Value::Reference(Reference::Row(key)), label))
@@ -326,10 +330,20 @@ impl Machine<'_, '_, '_> {
         Ok(self.row(key).is_some())
     }
 
-    /// Reads the field from the current overlay.
+    /// Reads the field from the current overlay. A handler cannot read a pattern
+    /// that is not resolved, not even in a guard (VIEW-84). Elsewhere the reason
+    /// stands in place of the pattern: a guard and a comparison with `undefined`
+    /// answer, and every other use fails.
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let stored = self.overlay.reads.stored;
         let value = self.read_stored_field(key, field, link)?;
+        let column = FieldUse {
+            relation: key.relation,
+            field,
+        };
+        if self.handler.is_some() && crate::client::unresolved(self.plan, &column, &value) {
+            return Err(Failure::read_refused());
+        }
         let supplied = self
             .supplied
             .is_some_and(|inputs| inputs.contains_key(&(key.clone(), field)));
@@ -362,7 +376,6 @@ impl Machine<'_, '_, '_> {
             .get(&(key.relation, field))
             .ok_or_else(Failure::policy_unavailable)?
             .clone();
-        self.use_read_label(&declared)?;
         let row = self.existence(key, link)?;
         let mut value = row
             .fields
@@ -376,6 +389,7 @@ impl Machine<'_, '_, '_> {
             .and_then(|relation| relation.fields.get(&field))
             .ok_or_else(Failure::invalid_plan)?;
         if self.isolated && crate::cfc::lost(self.plan, column, Some(&value)) {
+            self.use_read_label(&declared)?;
             self.use_read_label(&value.label)?;
             return Err(Failure::unavailable());
         }
@@ -418,6 +432,10 @@ impl Machine<'_, '_, '_> {
                 }
             }
         }
+        // The value's own label includes what its field declares. Neither led
+        // to the value, so its evidence may release both (§5.3.5).
+        let led_by = self.led_by()?;
+        self.use_read_label(&declared)?;
         self.use_read_label(&value.label)?;
         if self.trace_reads {
             self.overlay
@@ -427,8 +445,8 @@ impl Machine<'_, '_, '_> {
         }
         self.check_field_integrity(&definition.ty, &value.label)?;
         self.remember_representation(&value)?;
-        let observed = self.operation_label()?;
-        value.label = self.overwrite_label(&observed, &value.label)?;
+        let own = self.labels.declare(&value.label, &declared)?;
+        value.label = self.labels.passed_on(&[&own], LedBy::Data(&led_by))?;
         Ok(value)
     }
 
@@ -1440,12 +1458,10 @@ impl Machine<'_, '_, '_> {
                 }
                 if matches!(entry.change, Change::Remove(_)) {
                     for (&field, column) in &relation.fields {
-                        if column.write_ceiling.is_some_and(|id| {
-                            plan.policies[&id].has_write_conditions()
-                                || plan.policies[&id]
-                                    .condition(atom_kind::REVIEWED_HANDLER)
-                                    .is_some()
-                        }) {
+                        if column
+                            .write_ceiling
+                            .is_some_and(|id| plan.policies[&id].authorized_writers.is_some())
+                        {
                             self.conditions(key, Some(field), column.write_ceiling)?;
                             if !self.writer_allowed(&Destination::Field(key.relation, field)) {
                                 return Err(Failure::write_refused(&entry.site));

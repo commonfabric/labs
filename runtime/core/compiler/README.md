@@ -111,11 +111,12 @@ rule only to the matching policy alternative. Two forms compile.
   label that fits that field.
 - A transformation rule matches a verified local export, optionally with nested
   `inputWitness` requirements including the custody seal. It can add the seal as
-  a reader or remove the matching alternative. Removing the last alternative
-  removes that clause. The [verifier](../verify/src/plan.rs) recognizes the
-  operation only with an independent host measurement for that exact executable
-  and operation. The directory server and `cf test` do not supply those
-  measurements. Endorsing a UI control does not endorse a transformation.
+  a reader or release the matching alternative. A clause is removed only when
+  every alternative in it is released. The [verifier](../verify/src/plan.rs)
+  recognizes the operation only with an independent host measurement for that
+  exact executable and operation. The directory server and `cf test` do not
+  supply those measurements. Endorsing a UI control does not endorse a
+  transformation.
 
 Other rule forms give a compile error. A signed action cannot serve as a module
 exchange guard. A separate `UserRole` clause still applies after exchange. See
@@ -239,17 +240,18 @@ optional handler fields and named event interfaces. Requesting a rendered
 property, an echoed value or an undeclared field is a compile error.
 
 The display controls `cf-text`, `cf-heading`, `cf-separator`, `cf-progress`,
-`cf-hover-reveal`, `cf-chip` and `cf-list-item` take plain values of the
-component's own types, such as a text's `variant` and `tone` from their named
-lists and a heading's numeric `level`. A name outside a list and a component
-attribute the table does not declare are each a compile error. The attributes
-every element takes, such as `className`, `slot`, `role` and `aria-label`, are
-accepted too. A handler bound to one of their events reads only fields the
-control sends. A control sends only what the person entered (CLIENT-30), not a
-property the pattern set, so a chip's `cf-click` and `cf-remove` and a list
-item's `cf-click` send nothing, and a list item's `cf-expand` sends `expanded`.
-A handler that takes `void` binds to any of them, and one that needs the label
-binds it from the view, as in `oncf-click={() => pick({ label: item.label })}`.
+`cf-tones`, `cf-hover-reveal`, `cf-chip` and `cf-list-item` take plain values of
+the component's own types, such as a text's `variant` and `tone` from their
+named lists and a heading's numeric `level`. A name outside a list and a
+component attribute the table does not declare are each a compile error. The
+attributes every element takes, such as `className`, `slot`, `role` and
+`aria-label`, are accepted too. A handler bound to one of their events reads
+only fields the control sends. A control sends only what the person entered
+(CLIENT-30), not a property the pattern set, so a chip's `cf-click` and
+`cf-remove` and a list item's `cf-click` send nothing, and a list item's
+`cf-expand` sends `expanded`. A handler that takes `void` binds to any of them,
+and one that needs the label binds it from the view, as in
+`oncf-click={() => pick({ label: item.label })}`.
 
 `cf-keybind`, `cf-collapsible`, `cf-resizable-panel-group`, `cf-resizable-panel`
 and `cf-resizable-handle` follow the same rules. A keybind matches by `code`:

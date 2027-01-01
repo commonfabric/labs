@@ -591,7 +591,7 @@ pub struct PlanDeclarations {
     pub lineage: LineageId,
     pub relations: BTreeMap<RelationId, RelationDef>,
     pub(crate) hash: PlanHash,
-    pub(crate) policies: BTreeMap<PolicyId, PolicyDef>,
+    pub policies: BTreeMap<PolicyId, PolicyDef>,
     /// The plans that this one names, such as those of the patterns that it
     /// creates.
     pub(crate) links: Vec<PlanHash>,
@@ -1700,6 +1700,20 @@ impl Store {
     /// Includes the snapshot in this store's request counters.
     pub fn read_accounted<T>(&self, query: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
         let (value, work) = self.read_counted(query)?;
+        self.add_work(work);
+        Ok(value)
+    }
+
+    /// A projection reader holds the catalog of the writer that dispatched
+    /// it. While the writer waits for its readers, it cannot install a new
+    /// catalog. Keep the read gate, transaction and work accounting.
+    pub fn read_projection<T>(&self, query: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
+        if !self.projection {
+            return self.read_accounted(query);
+        }
+        unwanted::check()?;
+        let _request = self.readers.enter(false)?;
+        let (value, work) = self.read_request(ReadConnection::Lease, query)?;
         self.add_work(work);
         Ok(value)
     }
@@ -4324,6 +4338,12 @@ mod tests {
         write_position(&mut store, 2)?;
         let reused = store.projection_reader()?;
         assert_eq!(reused.store().read(read_position)?, [2_u64.to_le_bytes()]);
+        reused.store().take_work();
+        assert_eq!(
+            reused.store().read_projection(read_position)?,
+            [2_u64.to_le_bytes()]
+        );
+        assert_eq!(reused.store().take_work().rows_read, 1);
         store.finish_projection(reused);
         store.require_closed_readers()?;
         assert_eq!(store.read(read_position)?, [2_u64.to_le_bytes()]);

@@ -155,10 +155,14 @@ pub(super) fn read(input: &mut Reader) -> Result<Changes> {
     read_edits(input)
 }
 
+/// The tag of an edit for an instance whose verb the event's handler called. It
+/// has the instance and one of the two other edits.
+pub(super) const CALLED: u8 = 6;
+
 /// Writes what one event left in its tab (CLIENT-54) as edits of a frame: the
 /// fields with tag 4, and with tag 5 the lists and the fields whose values the
-/// tab does not get. Each is one blob, so a reader of
-/// the other edits can skip it.
+/// tab does not get. An instance that the handler called has them behind
+/// [`CALLED`]. Each is one blob, so a reader of the other edits can skip it.
 pub(super) fn write_session(
     frame: &mut Writer,
     result: &SessionResult,
@@ -170,6 +174,24 @@ pub(super) fn write_session(
         body.bytes(&result.plan.0)?;
         Ok::<_, Error>(body)
     };
+    let mut edit = |tag, body: Writer| {
+        let body = body.finish();
+        let Some(instance) = &result.called else {
+            frame.byte(tag)?;
+            return blob_out(frame, &body);
+        };
+        let mut called = Writer::payload();
+        called.bytes(instance)?;
+        called.byte(tag)?;
+        blob_out(&mut called, &body)?;
+        count(&mut called, result.changes.given.len())?;
+        for slot in &result.changes.given {
+            called.u32(slot.relation.0)?;
+            called.u32(slot.field.0)?;
+        }
+        frame.byte(CALLED)?;
+        blob_out(frame, &called.finish())
+    };
     if let Some(fields) = &result.changes.fields {
         let mut body = start()?;
         count(&mut body, fields.len())?;
@@ -178,8 +200,7 @@ pub(super) fn write_session(
             body.u32(slot.field.0)?;
             tab_value(&mut body, value, expose)?;
         }
-        frame.byte(4)?;
-        blob_out(frame, &body.finish())?;
+        edit(4, body)?;
     }
     if in_lists(&result.changes) {
         let mut body = start()?;
@@ -192,8 +213,7 @@ pub(super) fn write_session(
             body.u32(slot.relation.0)?;
             body.u32(slot.field.0)?;
         }
-        frame.byte(5)?;
-        blob_out(frame, &body.finish())?;
+        edit(5, body)?;
     }
     Ok(())
 }
@@ -337,6 +357,31 @@ fn write_lists(
     Ok(())
 }
 
+/// Reads an edit of [`write_session`] behind the tag [`CALLED`].
+pub(super) fn read_called(frame: &mut Reader) -> Result<SessionResult> {
+    let mut body = Reader::payload(payload::blob(frame)?);
+    let instance = body.fixed()?;
+    let tag = body.byte()?;
+    if !matches!(tag, 4 | 5) {
+        return Err(Error::Encoding);
+    }
+    let mut result = read_session(tag, &mut body)?;
+    let given = ascending(&mut body, 8, |input| Ok((read_slot(input)?, ())))?;
+    result.changes.given = given.into_iter().map(|(slot, ())| slot).collect();
+    body.finish()?;
+    Ok(SessionResult {
+        called: Some(instance),
+        ..result
+    })
+}
+
+fn read_slot(input: &mut Reader) -> Result<FieldUse> {
+    Ok(FieldUse {
+        relation: RelationId(input.u32()?),
+        field: FieldId(input.u32()?),
+    })
+}
+
 /// Reads an edit of [`write_session`] behind its tag.
 pub(super) fn read_session(tag: u8, frame: &mut Reader) -> Result<SessionResult> {
     let mut body = Reader::payload(payload::blob(frame)?);
@@ -344,12 +389,7 @@ pub(super) fn read_session(tag: u8, frame: &mut Reader) -> Result<SessionResult>
     let event = identifier(input)?.to_vec();
     let plan = PlanHash(input.fixed()?);
     let mut changes = TabChanges::default();
-    let slot = |input: &mut Reader| {
-        Ok::<_, Error>(FieldUse {
-            relation: RelationId(input.u32()?),
-            field: FieldId(input.u32()?),
-        })
-    };
+    let slot = read_slot;
     if tag == 4 {
         changes.fields = Some(ascending(input, 9, |input| {
             Ok((slot(input)?, read_tab_value(input)?))
@@ -368,6 +408,7 @@ pub(super) fn read_session(tag: u8, frame: &mut Reader) -> Result<SessionResult>
     body.finish()?;
     Ok(SessionResult {
         event,
+        called: None,
         plan,
         changes,
     })
@@ -674,6 +715,51 @@ fn view_edits_limit_classes_across_view_boundaries() {
     ));
 }
 
+/// A page that was open before its server was replaced reads these bytes with the
+/// core that it has, and a new core reads them from an earlier server. They are
+/// written out here so that a change of the encoder cannot change them unseen.
+#[test]
+fn the_values_of_the_events_own_instance_keep_their_bytes() {
+    use commonfabric_core_store::schema;
+    let mut body = vec![];
+    body.extend([3, 0, 0, 0, 7, 8, 9]); // The event.
+    body.extend([5; 32]); // The plan.
+    body.extend([1, 0, 0, 0]); // One value.
+    body.extend([3, 0, 0, 0, 1, 0, 0, 0]); // Its relation and field.
+    body.extend([1, 1, 1, 1]); // Wrapped, present, a boolean, true.
+    body.extend([1, 0, 0, 0]); // One label.
+    body.extend([8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // No clause and no claim.
+    body.extend([1, 0, 0, 0]); // One reference: the row and its relation.
+    body.extend([9; 32]);
+    body.extend([2, 0, 0, 0]);
+    let mut bytes = vec![4];
+    bytes.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
+    bytes.extend(body);
+
+    let value = Field {
+        wrapped: true,
+        reason: None,
+        value: Some(schema::Value::Bool(true)),
+        labels: vec![Label::default()],
+        references: [([9; 32], RelationId(2))].into(),
+    };
+    let slot = FieldUse {
+        relation: RelationId(3),
+        field: FieldId(1),
+    };
+    let result = SessionResult {
+        event: vec![7, 8, 9],
+        called: None,
+        plan: PlanHash([5; 32]),
+        changes: TabChanges {
+            fields: Some(vec![(slot, value)]),
+            ..Default::default()
+        },
+    };
+    assert_eq!(encoded(&result), bytes);
+    assert_eq!(decoded(&bytes).unwrap(), result);
+}
+
 #[cfg(test)]
 fn encoded(result: &SessionResult) -> Vec<u8> {
     let mut out = Writer::payload();
@@ -684,7 +770,10 @@ fn encoded(result: &SessionResult) -> Vec<u8> {
 #[cfg(test)]
 fn decoded(bytes: &[u8]) -> Result<SessionResult> {
     let mut input = Reader::payload(bytes);
-    let result = read_session(input.byte()?, &mut input)?;
+    let result = match input.byte()? {
+        CALLED => read_called(&mut input)?,
+        tag => read_session(tag, &mut input)?,
+    };
     input.finish()?;
     Ok(result)
 }
@@ -710,6 +799,7 @@ fn a_session_result_keeps_its_values_and_labels() {
     };
     let result = SessionResult {
         event: vec![7; 24],
+        called: Some([6; 32]),
         plan: PlanHash([5; 32]),
         changes: TabChanges {
             fields: Some(vec![
@@ -732,6 +822,30 @@ fn a_session_result_keeps_its_values_and_labels() {
     let bytes = encoded(&result);
     assert_eq!(decoded(&bytes).unwrap(), result);
     assert!(decoded(&bytes[..bytes.len() - 1]).is_err());
+
+    // The edit for the event's own instance names no instance. A browser that
+    // knows only this form can read it.
+    let own = SessionResult {
+        called: None,
+        ..result.clone()
+    };
+    let own_bytes = encoded(&own);
+    assert_eq!(decoded(&own_bytes).unwrap(), own);
+    let inner = [&[6; 32], &own_bytes[..], &[0; 4]].concat();
+    let length = u32::try_from(inner.len()).unwrap().to_le_bytes();
+    assert_eq!(bytes, [&[CALLED], &length[..], &inner[..]].concat());
+    // A called instance does not contain another one.
+    let nested = [&[7; 32], &bytes[..], &[0; 4]].concat();
+    let length = u32::try_from(nested.len()).unwrap().to_le_bytes();
+    let nested = [&[CALLED], &length[..], &nested[..]].concat();
+    assert!(matches!(decoded(&nested), Err(Error::Encoding)));
+
+    // It also says which fields the called verbs wrote.
+    let mut given = result.clone();
+    given.changes.given = vec![slot(1), slot(4)];
+    assert_eq!(decoded(&encoded(&given)).unwrap(), given);
+    given.changes.given.reverse();
+    assert!(matches!(decoded(&encoded(&given)), Err(Error::Encoding)));
 
     // Each table has one order.
     let mut turned = result.clone();
@@ -769,6 +883,20 @@ fn a_session_result_keeps_its_values_and_labels() {
         delta.extend(&bytes);
         let named = commonfabric_core_protocol::resolve::released_rows(&delta, true).unwrap();
         assert_eq!(named, [[9; 32]; 2]);
+        let mut plain = 1u32.to_le_bytes().to_vec();
+        plain.extend(&own_bytes);
+        let named = commonfabric_core_protocol::resolve::released_rows(&plain, true).unwrap();
+        assert_eq!(named, [[9; 32]; 2]);
+
+        // The server reads only what the browser would accept.
+        let mut swapped = result.clone();
+        swapped.changes.fields.as_mut().unwrap().reverse();
+        let bytes = encoded(&swapped);
+        assert!(decoded(&bytes).is_err());
+        delta.truncate(4);
+        delta.extend(&bytes);
+        let named = commonfabric_core_protocol::resolve::released_rows(&delta, true);
+        assert_eq!(named, None);
     }
 }
 
@@ -923,6 +1051,7 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
     };
     let result = SessionResult {
         event: vec![7; 24],
+        called: None,
         plan: PlanHash([5; 32]),
         changes: TabChanges {
             fields: None,
@@ -939,6 +1068,7 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
                 list(3, steps, None),
                 list(5, vec![], Some(Label::default())),
             ]),
+            given: vec![],
         },
     };
     let bytes = encoded(&result);

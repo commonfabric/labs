@@ -797,13 +797,15 @@ fn allows(live: &Live, peer: &Peer, time: u64, classes: &BTreeSet<LabelClassId>)
         &store,
         time,
         peer.limit(live).as_ref(),
-    );
+    )
+    .for_labeled_delivery();
     let grant = peer.reader(live).map(|person| {
         let members = commonfabric_core_exec::roles::SpaceRoles::new(live.core.store().members());
         let grant = peer
             .verified
             .reading_as(person, live.core.space_id(), &members);
         crate::describe::clearance_at(person, &store, time, grant.limit.as_ref())
+            .for_labeled_delivery()
     });
     let viewer = cursor::Viewer {
         store: &store,

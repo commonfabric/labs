@@ -2,7 +2,9 @@
 //! over, and that an instance stores (DATA-72).
 
 use super::{
-    instance_bindings::{fork_now, instance, open_view, pattern, save_next, upgrade, upgrade_on},
+    instance_bindings::{
+        fork_now, instance, open_view, pattern, root_instance, save_next, upgrade, upgrade_on,
+    },
     part_lookups::{Tab, call, send, send_on, times},
     *,
 };
@@ -10,6 +12,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{identity::Id, plan::RelationId};
 use commonfabric_core_protocol::{administration::LockEdit, argument::Argument};
 use commonfabric_core_store::{binding::Store, schema::RelationKey};
+use std::collections::{BTreeMap, BTreeSet};
 
 const TYPES: &str = r#"
 import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
@@ -129,7 +132,33 @@ impl Room {
         let installer = pattern(&mut owner, space, &source(INSTALLER), 2).await;
         let lock = pattern(&mut owner, space, &source(CHAT), 3).await;
         let app = instance(&mut owner, space, &lock, 4, &[]).await;
-        let mut teams = [app; 2];
+        Self::furnished(dir, server, owner, space, (app, lock), installer, team).await
+    }
+
+    /// A room whose chat is the root of the space, with this source. A second
+    /// person can write there.
+    async fn with_root(chat: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let modules = [("main.tsx", chat)];
+        let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
+        let app = root_instance(&mut owner, space, &lock, 4).await;
+        let source = |text: &str| format!("{TYPES}{text}");
+        let team = pattern(&mut owner, space, &source(TEAM), 2).await;
+        let installer = pattern(&mut owner, space, &source(INSTALLER), 3).await;
+        Self::furnished(dir, server, owner, space, (app, lock), installer, team).await
+    }
+
+    async fn furnished(
+        dir: tempfile::TempDir,
+        server: Server,
+        mut owner: Socket,
+        space: Space,
+        chat: (Space, PlanLock),
+        installer: PlanLock,
+        team: PlanLock,
+    ) -> Self {
+        let mut teams = [space; 2];
         for (n, name) in ["Reds", "Blues"].into_iter().enumerate() {
             let name = Value::text(&name.into());
             teams[n] = instance(&mut owner, space, &team, 5 + n as u8, &[("name", name)]).await;
@@ -139,7 +168,7 @@ impl Room {
             server,
             owner,
             space,
-            chat: (app, lock),
+            chat,
             installer,
             team,
             teams,
@@ -222,6 +251,14 @@ impl Room {
             ("to", Argument::Text(to.into())),
         ];
         call(&mut self.owner, app, "rename", n, arguments).await;
+    }
+
+    /// Presses a button of an open page of the chat. Returns whether that ran.
+    async fn press(&mut self, tab: &mut Tab, button: &str) -> bool {
+        let n = self.next();
+        let (app, lock) = &self.chat;
+        let outcome = tab.press(&mut self.owner, *app, lock, button, n).await;
+        matches!(outcome, Outcome::Committed { .. })
     }
 
     async fn remove(&mut self, app: Space) {
@@ -779,6 +816,7 @@ const Banner = pattern((s:PatternState<{team:InstanceRef<Team>}>)=>({title:s.tea
 const use = handler<{kind?:Kind},State>(({kind},s)=>{s.latest = kind;});
 const add = handler<{name:string},State>(({name},s)=>{
     if (name==="bind") s.list.push({kind:Banner.bind({team:s.team})});
+    if (name==="direct") s.latest = Banner.bind({team:s.team});
     if (name==="copy") s.latest = s.list.at(-1)?.kind;
     if (name==="clear") s.latest = undefined;
     s.note = name;
@@ -811,6 +849,10 @@ async fn an_optional_field_stores_a_reference() {
     let texts = ["Reds", "nothing"];
 
     room.chat = (from, lock.clone());
+    room.name(from, "add", "direct").await;
+    assert_eq!(room.page(&texts).await, stored);
+    room.name(from, "add", "clear").await;
+    assert_eq!(room.page(&texts).await, empty);
     room.name(from, "add", "bind").await;
     assert_eq!(room.page(&texts).await, empty);
     room.name(from, "add", "copy").await;
@@ -890,15 +932,16 @@ async fn a_branch_shows_the_offers_of_its_chat() {
     let branch = Some(fork_now(&mut room.owner, room.space, n).await);
     let texts = ["one", "two", "Reds", "Blues"];
     assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
-    // An event on a branch cannot send to another instance.
+    // The call reaches the chat on the branch. It already has the Reds'
+    // offer, so it keeps the first name and stores no new reference.
     let n = room.next();
     let new = vec![
         ("name", Argument::Text("three".into())),
         ("other", Argument::Bool(false)),
     ];
     let sent = send_on(&mut room.owner, installer, "install", n, new, branch).await;
-    assert_eq!(sent, Some(ReasonClass::Unsupported(Unsupported::Branch)));
-    assert_eq!(room.page_on(branch, 1, &["three"]).await, [0]);
+    assert_eq!(sent, None);
+    assert_eq!(room.page_on(branch, 1, &["one", "three"]).await, [1, 0]);
     // What happens in the space afterwards does not change the branch.
     room.rename(room.chat.0, "one", "first").await;
     room.remove(blues).await;
@@ -1553,4 +1596,551 @@ async fn an_older_chat_keeps_an_offer_and_a_later_field_that_it_does_not_write()
         let labels = [written, other].map(|row| row.field_labels.get(field));
         assert_eq!(labels[0], labels[1], "{name}");
     }
+}
+
+/// Keeps patterns in a list and beside a number, and compares and copies them.
+const SHELF: &str = r#"
+interface Entry {name:string;kind:Kind;used:Default<number,0>}
+type State = {count:Default<number,0>;chosen?:Kind;other?:Kind;body:Default<Text,"">;entries:Default<Entry[],[]>};
+const install = handler<Offered,State>(({name,kind},s)=>{ s.entries.push({name,kind}); s.chosen = kind; });
+const rename = handler<Names,State>(({from,to},s)=>{
+    const entry = s.entries.find(e=>e.name===from);
+    if (entry!==undefined) entry.name = to;
+});
+const add = handler<void,State>((_,s)=>{ s.count = s.count+1; });
+const use = handler<void,State>((_,s)=>{
+    const entry = s.entries.find(e=>e.name==="one");
+    if (entry!==undefined) entry.used = entry.used+1;
+});
+const drop = handler<void,State>((_,s)=>{
+    const entry = s.entries.find(e=>e.name==="two");
+    if (entry!==undefined) s.entries.remove(entry);
+});
+const copy = handler<void,State>((_,s)=>{ s.other = s.chosen; });
+const match = handler<void,State>((_,s)=>{ if (s.entries.some(e=>e.kind===s.chosen)) s.count = 100; });
+const look = handler<void,State>((_,s)=>{ if (s.chosen!==undefined) s.count = 100; });
+const same = handler<void,State>((_,s)=>{ if (s.entries.some(e=>e.kind===e.kind)) s.count = 100; });
+const again = handler<void,State>((_,s)=>{
+    const entry = s.entries.find(e=>e.name==="one");
+    if (entry!==undefined) s.entries.push({name:"four",kind:entry.kind});
+});
+const swap = handler<void,State>((_,s)=>{
+    const entry = s.entries.find(e=>e.name==="one");
+    const other = s.entries.find(e=>e.name==="three");
+    if (entry!==undefined && other!==undefined) entry.kind = other.kind;
+});
+const clear = handler<void,State>((_,s)=>{ s.chosen = undefined; });
+export const Page = pattern((s:PatternState<State>)=>({
+    install:install(s), rename:rename(s), names:s.entries.map(e=>({name:e.name})),
+    [UI]:<main>EDITOR<p>{`${s.count} added`}</p><i>{s.chosen===undefined ? "none" : "a pattern"}</i>
+        <ul>{s.entries.map(e=><li>{`${e.name}: ${e.used}`}DRAWN</li>)}</ul>
+        <button onClick={add(s)}>add</button><button onClick={use(s)}>use</button>
+        <button onClick={drop(s)}>drop</button><button onClick={copy(s)}>copy</button>
+        <button onClick={match(s)}>match</button><button onClick={clear(s)}>clear</button>
+        <button onClick={look(s)}>look</button><button onClick={same(s)}>same</button>
+        <button onClick={again(s)}>again</button><button onClick={swap(s)}>swap</button></main>
+}));
+"#;
+
+/// Opens the shelf as the root of its space, with this in its page.
+async fn shelf(types: &str, source: &str, editor: &str, drawn: &str) -> Room {
+    let types = changed(
+        types,
+        &[("type Default,", "type Default,type Text,isUnavailable,")],
+    );
+    let shelf = changed(source, &[("EDITOR", editor), ("DRAWN", drawn)]);
+    Room::with_root(&format!("{types}{shelf}export default Page;")).await
+}
+
+/// The pattern that each entry has, by the name of the entry, and the one that is
+/// chosen. Each is with the label that it is stored with.
+async fn kept(room: Room) -> (Room, BTreeMap<String, (Value, u32)>) {
+    let ((_, app), lock) = &room.chat;
+    let path = sharded_path(&room.dir.path().join("directory/data"), room.space.0);
+    let (app, lock) = (Id::from_bytes(*app), lock.clone());
+    room.server.stop().await;
+    let store = Store::open(path.join("space.sqlite")).unwrap();
+    let lineage = store.read(|s| s.instance(app)).unwrap().unwrap().lineage;
+    let mut found = BTreeMap::new();
+    for (relation, name, pattern) in [
+        ("Page/PerSpace", None, "chosen"),
+        ("Page.entries", Some("name"), "kind"),
+    ] {
+        let relation = RelationId(lock.relations.active[&format!("entry#{relation}")]);
+        let fields = &lock.fields[&relation.0].active;
+        for row in store
+            .read(|s| s.scan_relation(RelationKey { lineage, relation }))
+            .unwrap()
+        {
+            let name = match name.map(|name| &row.fields[&fields[name]]) {
+                Some(Value::Text(name)) => String::from_utf8(name.clone()).unwrap(),
+                _ => pattern.into(),
+            };
+            if let Some(value) = row.fields.get(&fields[pattern]) {
+                let label = row.field_labels.get(&fields[pattern]);
+                found.insert(name, (value.clone(), *label.unwrap_or(&row.labels.derived)));
+            }
+        }
+    }
+    drop(store);
+    let server = Server::start(room.dir.path(), 99).await;
+    let owner = server.connect(1).await;
+    (
+        Room {
+            server,
+            owner,
+            ..room
+        },
+        found,
+    )
+}
+
+#[tokio::test]
+async fn a_page_keeps_a_pattern_that_it_cannot_show() {
+    for (editor, drawn) in [
+        ("", ""),
+        ("", "<e.kind/>"),
+        ("<cf-code-editor $value={s.body}/>", ""),
+        (
+            "",
+            r#"<b>{isUnavailable(e.kind) ? "unavailable" : "readable"}</b>"#,
+        ),
+        (
+            "<b>{`${s.entries.filter(e=>e.kind===s.chosen).length} chosen`}</b>",
+            "",
+        ),
+    ] {
+        let title = format!("{editor}{drawn}");
+        let mut room = shelf(TYPES, SHELF, editor, drawn).await;
+        let (app, lock) = room.chat.clone();
+        let installer = room.installer(room.teams).await;
+        let (mut open, first) = Tab::open(&room.server, &title, app, &lock).await;
+        assert_eq!(times(&first, "none"), 1, "{title}");
+        for name in ["one", "two", "three"] {
+            room.offer(installer, name, false).await;
+            open.follow(&title, vec![&format!("{name}: 0")]).await;
+        }
+        let shown = [
+            "0 added",
+            "one: 0",
+            "two: 0",
+            "three: 0",
+            "none",
+            "a pattern",
+        ];
+        assert_eq!(room.page(&shown).await, [1, 1, 1, 1, 0, 0], "{title}");
+        let unavailable = 3 * usize::from(drawn.contains("isUnavailable"));
+        let kinds = room.page(&["unavailable", "readable"]).await;
+        assert_eq!(kinds, [unavailable, 0], "{title}");
+        let answer = ["0 chosen", "1 chosen", "3 chosen"];
+        assert_eq!(room.page(&answer).await, [0; 3], "{title}");
+        assert_eq!(room.page_of(2, &shown).await, [1, 1, 1, 1, 0, 0], "{title}");
+        let (mut room, mut before) = kept(room).await;
+        assert_eq!(before.len(), 4, "{title}: {before:?}");
+
+        let (mut tab, _) = Tab::open(&room.server, &title, app, &lock).await;
+        // Only an event that needs the pattern itself is refused.
+        for (button, runs) in [
+            ("add", true),
+            ("use", true),
+            ("drop", true),
+            ("copy", false),
+            ("match", false),
+            ("look", false),
+            ("same", false),
+            ("again", false),
+            ("swap", false),
+        ] {
+            assert_eq!(
+                room.press(&mut tab, button).await,
+                runs,
+                "{title}: {button}"
+            );
+        }
+        let shown = [
+            "1 added",
+            "one: 1",
+            "two: ",
+            "three: 0",
+            "none",
+            "a pattern",
+        ];
+        assert_eq!(room.page(&shown).await, [1, 1, 0, 1, 0, 0], "{title}");
+        let (mut room, after) = kept(room).await;
+        assert!(before.remove("two").is_some(), "{title}: {before:?}");
+        assert_eq!(after, before, "{title}");
+
+        let (mut tab, _) = Tab::open(&room.server, &title, app, &lock).await;
+        assert!(room.press(&mut tab, "clear").await, "{title}");
+        let shown = ["1 added", "one: 1", "none"];
+        assert_eq!(room.page(&shown).await, [1; 3], "{title}");
+        room.server.stop().await;
+    }
+}
+
+/// The label of such a value stays too. Someone who may not read the value gets as
+/// much of the page as they get if the page can show it.
+#[tokio::test]
+async fn a_page_keeps_the_label_of_a_pattern_that_it_cannot_show() {
+    let source = changed(
+        SHELF,
+        &[
+            (
+                "kind:Kind;used",
+                "kind:Confidential<Kind,Owner>;secret:Confidential<Default<number,0>,Owner>;used",
+            ),
+            // The secret decides which pattern is kept, so its label is stored.
+            (
+                "const add =",
+                r#"const seal = handler<void,State>((_,s)=>{
+                    const entry = s.entries.find(e=>e.name==="one");
+                    if (entry!==undefined) entry.kind = entry.secret===0 ? entry.kind : entry.kind;
+                });
+                const add ="#,
+            ),
+            ("install:install(s),", "install:install(s), seal:seal(s),"),
+            // What everyone sees cannot depend on the private pattern.
+            ("if (s.entries.some(e=>e.kind===s.chosen)) ", ""),
+            ("if (s.entries.some(e=>e.kind===e.kind)) ", ""),
+            (
+                r#"s.entries.push({name:"four",kind:entry.kind})"#,
+                "entry.used = 0",
+            ),
+        ],
+    );
+    let types = private_types();
+    for drawn in ["<e.kind/>", ""] {
+        let mut room = shelf(&types, &source, "", drawn).await;
+        let (app, lock) = room.chat.clone();
+        let installer = room.installer(room.teams).await;
+        room.offer(installer, "one", false).await;
+        let n = room.next();
+        call(&mut room.owner, app, "seal", n, vec![]).await;
+        let (mut room, before) = kept(room).await;
+        let labels: BTreeSet<_> = before.values().map(|(_, label)| label).collect();
+        assert_eq!(labels.len(), 2, "{before:?}");
+        let (mut tab, _) = Tab::open(&room.server, "the shelf", app, &lock).await;
+        assert!(room.press(&mut tab, "use").await);
+        assert_eq!(room.page(&["one: 1"]).await, [1]);
+        let url = format!("ws://{}/ws", room.server.addr);
+        let other = socket::authenticate_url(url, 2).await;
+        match Tab::attempt(other, app, &lock).await {
+            Ok((_, page)) => assert_eq!((drawn, times(&page, "one: 1")), ("", 1)),
+            Err(reason) => assert_eq!((drawn, reason), ("<e.kind/>", Refusal::Refused)),
+        }
+        let (room, after) = kept(room).await;
+        assert_eq!(after, before);
+        room.server.stop().await;
+    }
+}
+
+/// The references that the fields of the instance hold.
+fn references(dir: &std::path::Path, space: Space, app: Space, lock: &PlanLock) -> Vec<Value> {
+    let path = sharded_path(&dir.join("directory/data"), space.0);
+    let store = Store::open(path.join("space.sqlite")).unwrap();
+    let instance = store.read(|s| s.instance(Id::from_bytes(app.1)));
+    let lineage = instance.unwrap().unwrap().lineage;
+    let mut found = vec![];
+    let names = lock.relations.active.iter();
+    for (_, &relation) in names.filter(|(name, _)| name.starts_with("entry#Page")) {
+        let relation = RelationId(relation);
+        let rows = store.read(|s| s.scan_relation(RelationKey { lineage, relation }));
+        let values = rows
+            .unwrap()
+            .into_iter()
+            .flat_map(|row| row.fields.into_values());
+        found.extend(values.filter(|value| matches!(value, Value::Ref(_))));
+    }
+    found
+}
+
+/// Each form that a field for a pattern can have, all in one page. A pattern inside
+/// another value is not stored, so a page never finds one there.
+#[tokio::test]
+async fn a_page_keeps_a_pattern_in_each_form_of_a_field() {
+    let list = |row: &str| format!("Default<{{n:number;{row}}}[],[]>");
+    let (some, any) = ("X!==undefined", "X.some(e=>e.kind!==undefined)");
+    let same = "X.some(e=>e.kind===e.kind)";
+    let push = "X.push({n:1,kind:p.kind});";
+    let own = format!("PerUser<{}>", list("kind?:Kind"));
+    // The type of a field, how an event sets it, and a condition that reads it.
+    let kept = [
+        ("Kind|undefined", "X = p.kind;", some),
+        ("PerUser<Kind|undefined>", "X = p.kind;", some),
+        (&list("kind:Kind"), push, same),
+        (&list("kind?:Kind"), push, any),
+        (&list("kind:Kind|undefined"), push, any),
+        (&own, push, any),
+    ];
+    let refused = [
+        ("Default<Kind|null,null>", "X = p.kind;"),
+        ("Default<Kind[],[]>", "X = [p.kind];"),
+        ("[Kind,number]|undefined", "X = [p.kind,1];"),
+        ("{kind:Kind}|undefined", "X = {kind:p.kind};"),
+        ("{n:number;kind?:Kind}|undefined", "X = {n:1,kind:p.kind};"),
+        (
+            r#"{t:"a";kind:Kind}|{t:"b";n:number}|undefined"#,
+            r#"X = {t:"a",kind:p.kind};"#,
+        ),
+        (&list("kind:Kind|null"), push),
+        (&list("kinds:Kind[]"), "X.push({n:1,kinds:[p.kind]});"),
+        (&list("r:{kind:Kind}"), "X.push({n:1,r:{kind:p.kind}});"),
+    ];
+    let (mut state, mut handlers, mut verbs) = <(String, String, String)>::default();
+    let mut buttons = "<button onClick={add(s)}>add</button>".to_owned();
+    let mut handler = |name: &str, body: String| {
+        handlers += &format!("const {name} = handler<void,State>((_,s)=>{{ {body} }});\n");
+    };
+    let sets = kept.iter().map(|(ty, set, _)| (*ty, *set)).chain(refused);
+    for (n, (ty, set)) in sets.enumerate() {
+        state += &format!("x{n}:{ty};");
+        let set = set.replace('X', &format!("s.x{n}"));
+        let set = format!("const p = s.pool[0]; if (p!==undefined) {{ {set} }}");
+        handler(&format!("set{n}"), set);
+        verbs += &format!("set{n}:set{n}(s),");
+    }
+    for (n, (_, _, reads)) in kept.iter().enumerate() {
+        let reads = reads.replace('X', &format!("s.x{n}"));
+        handler(&format!("read{n}"), format!("if ({reads}) s.count = 100;"));
+        buttons += &format!("<button onClick={{read{n}(s)}}>read</button>");
+    }
+    let source = format!(
+        r#"import {{handler,pattern,UI,type Default,type JSX,type PatternRef,type PatternState,type PerUser}} from "@commonfabric/pattern-language";
+type Kind = PatternRef<{{}},{{[UI]:JSX.Element}}>;
+type State = {{count:Default<number,0>;pool:Default<{{kind:Kind}}[],[]>;y?:Kind;z?:PerUser<Kind>;{state}}};
+const Rule = pattern((s:PatternState<{{text:Default<string,"a rule">}}>)=>({{[UI]:<i>{{s.text}}</i>}}));
+const fill = handler<void,State>((_,s)=>{{
+    s.pool.push({{kind:Rule.bind({{}})}});
+    const p = s.pool[0];
+    if (p!==undefined) {{ s.y = p.kind; s.z = p.kind; }}
+}});
+const add = handler<void,State>((_,s)=>{{ s.count = s.count+1; }});
+{handlers}
+export const Page = pattern((s:PatternState<State>)=>({{
+    fill:fill(s), {verbs} [UI]:<main>{{`${{s.count}} added`}}{buttons}</main>
+}}));
+export default Page;"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", source.as_str())];
+    let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
+    let app = root_instance(&mut owner, space, &lock, 4).await;
+    assert_eq!(send(&mut owner, app, "fill", 11, vec![]).await, None);
+    let types = kept.iter().map(|(ty, ..)| *ty);
+    for (n, ty) in types.chain(refused.map(|(ty, _)| ty)).enumerate() {
+        let answer = send(&mut owner, app, &format!("set{n}"), 12 + n as u8, vec![]).await;
+        let expected = (n >= kept.len()).then_some(ReasonClass::Invalid);
+        assert_eq!(answer, expected, "{ty}");
+    }
+
+    let (mut tab, _) = Tab::open(&server, "the page", app, &lock).await;
+    let mut n = 40;
+    let mut press = async |button: &str| {
+        n += 1;
+        let outcome = tab.press(&mut owner, app, &lock, button, n).await;
+        matches!(outcome, Outcome::Committed { .. })
+    };
+    assert!(press("add").await);
+    for (n, (ty, ..)) in kept.iter().enumerate() {
+        assert!(!press(&format!("read{n}")).await, "{ty}");
+    }
+    // The refusals do not stop the tab.
+    assert!(press("add").await);
+    server.stop().await;
+    let stored = references(dir.path(), space, app, &lock);
+    // One is in the pool, and `y` and `z` hold one each.
+    assert_eq!(stored.len(), 3 + kept.len(), "{stored:?}");
+    assert!(stored.iter().all(|value| *value == stored[0]));
+}
+
+pub(super) const OWN_KIND: &str = r#"
+import {handler,isUnavailable,pattern,UI,type Default,type JSX,type PatternRef,type PatternState,type PerUser,type Writable} from "@commonfabric/pattern-language";
+type Kind = PatternRef<{},{[UI]:JSX.Element}>;
+type State = {mine:PerUser<Default<number,0>>;pool:Default<{kind:Kind}[],[]>;own:PerUser<Writable<Kind|undefined>>};
+const Rule = pattern((s:PatternState<{text:Default<string,"a rule">}>)=>({[UI]:<i>{s.text}</i>}));
+const fill = handler<void,State>((_,s)=>{ s.pool.push({kind:Rule.bind({})}); });
+const keep = handler<void,State>((_,s)=>{ const p = s.pool[0]; if (p!==undefined) s.own.set(p.kind); });
+const add = handler<void,State>((_,s)=>{ s.mine = s.mine+1; });
+const read = handler<void,State>((_,s)=>{ if (s.own.get()!==undefined) s.mine = 100; });
+const copy = handler<void,State>((_,s)=>{ s.own.set(s.own.get()); });
+const maybe = handler<void,State>((_,s)=>{ s.mine = s.mine+1; if (s.mine<0) s.own.set(undefined); });
+export const Page = pattern((s:PatternState<State>)=>({
+    fill:fill(s), keep:keep(s),
+    [UI]:<main>
+        <p>{`${s.mine} added`}</p>
+        <p>{isUnavailable(s.own.get()) ? "withheld" : s.own.get()===undefined ? "absent" : "present"}</p>
+        <button onClick={add(s)}>add</button><button onClick={read(s)}>read</button>
+        <button onClick={copy(s)}>copy</button><button onClick={maybe(s)}>maybe</button>
+    </main>
+}));
+export default Page;"#;
+
+/// The type of a `Writable` field contains `undefined` itself. A page keeps a pattern
+/// there as in any other field: a press on something else in its row leaves it, and
+/// one that reads it is refused. One that can only replace it is not.
+#[tokio::test]
+async fn a_page_keeps_a_pattern_in_a_writable_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", OWN_KIND)];
+    let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
+    let app = root_instance(&mut owner, space, &lock, 4).await;
+    for (n, verb) in [(11, "fill"), (12, "keep")] {
+        assert_eq!(send(&mut owner, app, verb, n, vec![]).await, None, "{verb}");
+    }
+    let (mut tab, first) = Tab::open(&server, "the page", app, &lock).await;
+    let shown = |page: &[u8]| ["withheld", "absent", "present"].map(|text| times(page, text));
+    assert_eq!(shown(&first), [1, 0, 0]);
+    let presses = [
+        ("add", true),
+        ("read", false),
+        ("copy", false),
+        ("maybe", true),
+    ];
+    for (n, (button, runs)) in presses.into_iter().enumerate() {
+        let outcome = tab
+            .press(&mut owner, app, &lock, button, 40 + n as u8)
+            .await;
+        assert_eq!(
+            matches!(outcome, Outcome::Committed { .. }),
+            runs,
+            "{button}"
+        );
+    }
+    let (_, page) = Tab::open(&server, "the page", app, &lock).await;
+    assert_eq!((times(&page, "2 added"), shown(&page)), (1, [1, 0, 0]));
+    server.stop().await;
+    let stored = references(dir.path(), space, app, &lock);
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert_eq!(stored[0], stored[1]);
+}
+
+/// An optional pattern that a page leaves out of a part, or that is empty, is absent
+/// there. A part that gets a pattern which the page cannot resolve is not drawn, as
+/// with any other input that failed. The browser composes the parts of the first
+/// page, and the server those of the second.
+#[tokio::test]
+async fn a_pattern_that_is_left_out_of_a_part_is_absent_there() {
+    let card = |name: &str| {
+        format!(
+            r#"const {name} = pattern((s:PatternState<{{text:string;kind?:Kind}}>)=>({{
+    [UI]:<p>{{`${{s.text}} is here`}}<b>{{isUnavailable(s.kind) ? "withheld" : s.kind===undefined ? "absent" : "present"}}</b></p>
+}}));
+"#
+        )
+    };
+    let cards = ["LeftOut", "Empty", "Chosen"].map(card).concat();
+    // The server draws the parts of a page that can show instances.
+    for (field, drawn) in [
+        ("", ""),
+        (
+            "cards:Default<{card:InstanceRef<{title:string}>}[],[]>;",
+            "{s.cards.map(e=><section>{e.card}</section>)}",
+        ),
+    ] {
+        let source = format!(
+            r#"import {{handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState}} from "@commonfabric/pattern-language";
+type Kind = PatternRef<{{}},{{[UI]:JSX.Element}}>;
+type State = {{{field}count:Default<number,0>;pool:Default<{{kind:Kind}}[],[]>;chosen?:Kind;empty?:Kind}};
+const Rule = pattern((s:PatternState<{{text:Default<string,"a rule">}}>)=>({{[UI]:<i>{{s.text}}</i>}}));
+{cards}const fill = handler<void,State>((_,s)=>{{
+    s.pool.push({{kind:Rule.bind({{}})}});
+    const p = s.pool[0];
+    if (p!==undefined) s.chosen = p.kind;
+}});
+const add = handler<void,State>((_,s)=>{{ s.count = s.count+1; }});
+export const Page = pattern((s:PatternState<State>)=>({{
+    fill:fill(s),
+    [UI]:<main>{{`${{s.count}} added`}}<LeftOut text="one"/><Empty text="two" kind={{s.empty}}/>
+        <Chosen text="three" kind={{s.chosen}}/>{drawn}<button onClick={{add(s)}}>add</button></main>
+}}));
+export default Page;"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let modules = [("main.tsx", source.as_str())];
+        let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
+        let app = root_instance(&mut owner, space, &lock, 4).await;
+        let count = |page: &[u8]| {
+            let texts = ["one is here", "two is here", "three is here"];
+            let states = ["absent", "withheld", "present"];
+            (
+                texts.map(|text| times(page, text)),
+                states.map(|text| times(page, text)),
+            )
+        };
+        let (_, page) = Tab::open(&server, "the empty page", app, &lock).await;
+        assert_eq!(count(&page), ([1; 3], [3, 0, 0]), "{drawn}");
+        assert_eq!(send(&mut owner, app, "fill", 11, vec![]).await, None);
+        let (mut tab, page) = Tab::open(&server, "the page", app, &lock).await;
+        assert_eq!(count(&page), ([1, 1, 0], [2, 0, 0]), "{drawn}");
+        let (mut other, _) = Tab::open(&server, "a second tab", app, &lock).await;
+        let outcome = other.press(&mut owner, app, &lock, "add", 12).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        tab.follow("the changed page", vec!["1 added"]).await;
+        server.stop().await;
+    }
+}
+
+/// A press that calls another instance runs where the patterns can be resolved. It
+/// reads them there, and it keeps each one that it does not read.
+#[tokio::test]
+async fn a_press_that_calls_an_instance_reads_and_keeps_the_patterns() {
+    let source = r#"import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Kind = PatternRef<{},{[UI]:JSX.Element}>;
+type Shown = {title:string;mark:Verb<void>};
+type State = {count:Default<number,0>;entries:Default<{name:string;kind:Kind;used:Default<number,0>}[],[]>;chosen?:Kind;made:Default<{card:InstanceRef<Shown>}[],[]>};
+const Rule = pattern((s:PatternState<{text:Default<string,"a rule">}>)=>({[UI]:<i>{s.text}</i>}));
+type Own = {title:Default<string,"new">};
+const mark = handler<void,Own>((_,s)=>{ s.title = "marked"; });
+const Slip = pattern((s:PatternState<Own>)=>({title:s.title,mark:mark(s)}));
+const fill = handler<void,State>((_,s)=>{
+    s.entries.push({name:"one",kind:Rule.bind({})});
+    const p = s.entries[0];
+    if (p!==undefined) { s.chosen = p.kind; s.entries.push({name:"two",kind:p.kind}); }
+});
+const make = handler<void,State>((_,s)=>{ const card:InstanceRef<Shown> = Slip({}); s.made.push({card}); });
+const ring = handler<void,State>((_,s)=>{
+    const made = s.made[0];
+    if (made!==undefined) made.card.mark();
+    const entry = s.entries.find(e=>e.name==="one");
+    if (entry!==undefined) entry.used = entry.used+1;
+});
+const ringAndCompare = handler<void,State>((_,s)=>{
+    const made = s.made[0];
+    if (made!==undefined) made.card.mark();
+    const entry = s.entries.find(e=>e.name==="two");
+    if (entry!==undefined && entry.kind===s.chosen) s.count = 100;
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    make:make(s),fill:fill(s),
+    [UI]:<main>{`${s.count} added`}<ul>{s.entries.map(e=><li>{`${e.name}: ${e.used}`}</li>)}</ul>
+        <button onClick={ring(s)}>ring</button><button onClick={ringAndCompare(s)}>ringAndCompare</button></main>
+}));
+export default Page;"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", source)];
+    let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
+    let app = root_instance(&mut owner, space, &lock, 4).await;
+    for (n, verb) in ["make", "fill"].into_iter().enumerate() {
+        let answer = send(&mut owner, app, verb, 11 + n as u8, vec![]).await;
+        assert_eq!(answer, None, "{verb}");
+    }
+    let (mut tab, _) = Tab::open(&server, "the page", app, &lock).await;
+    for (n, button) in ["ring", "ringAndCompare"].into_iter().enumerate() {
+        let outcome = tab
+            .press(&mut owner, app, &lock, button, 20 + n as u8)
+            .await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    let (_, page) = Tab::open(&server, "the changed page", app, &lock).await;
+    let texts = ["100 added", "one: 1", "two: 0"];
+    assert_eq!(texts.map(|text| times(&page, text)), [1; 3]);
+    server.stop().await;
+    let kept = references(dir.path(), space, app, &lock);
+    // The list `made` holds a reference to the instance.
+    let patterns = kept.iter().filter(|value| **value == kept[0]);
+    assert_eq!((patterns.count(), kept.len()), (3, 4), "{kept:?}");
 }

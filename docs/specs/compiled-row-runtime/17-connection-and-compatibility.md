@@ -135,7 +135,8 @@ named features.
   new name, and this specification lists it. No message carries a number
   that the two sides compare to decide compatibility. The fixed header of a
   frame and the name of the transport's subprotocol identify the encoding of
-  CONN-2. They are the same for every feature and are not such a number.
+  CONN-2. Socket compression (SERVER-8) wraps that same encoding and is
+  independent of the features each session negotiates.
   Signed sessions list `d52` and require `d52-compact`. For a reviewed
   template action, the review path carries the subscription and view IDs
   followed by the UTF-8 JSON confirmation payload. The server confirms
@@ -157,7 +158,10 @@ named features.
   unchanged policy or reference unchanged child windows in the preceding
   confirmed policy on that socket. A parent ordinal of `0xffffffff` followed
   by a zero-based index copies that complete window, including its parent
-  and labels. Indices increase strictly. A first delivery establishes a new
+  and labels. Indices increase strictly. With `mount-moves` as well, a parent
+  ordinal of `0xfffffffe` followed by a new parent ordinal and an index copies
+  that window with the new parent, so that a row added to a list does not send
+  the parts inside the other rows again. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
   With `failed-parts`, the policy of a browser delivery also names the places
@@ -165,6 +169,13 @@ named features.
   ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
   session without it, those places stay empty except at the depth limit
   (XSPACE-59), where every session gets the same text.
+
+  With `called-values`, an event whose handler calls other instances names the
+  fields and lists per tab that the tab has changed in them, and its outcome
+  comes with those that the called verbs wrote (CLIENT-53, CLIENT-54). Without
+  it the call runs all the same, and the tab keeps the values of the called
+  instance that it has. The server of a client that comes through a router does not learn the
+  feature.
   An engine client that lists `first-drawing` draws the change list of a
   `first` before its core has rendered
   ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in

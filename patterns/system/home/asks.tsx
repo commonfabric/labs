@@ -19,6 +19,7 @@ import {
   type RequiresOwner,
   type Verb,
   type WriteAuthorizedBy,
+  type WritePolicyAnyOf,
 } from "@commonfabric/pattern-language";
 
 export type Asked = InstanceRef<{ title: string; done: boolean }>;
@@ -46,7 +47,15 @@ type Private<T> = PerSpace<
 interface Entry {
   id: string;
   shows: Asked;
-  why: AuthoredForCurrentUser<WriteAuthorizedBy<string, typeof ask>>;
+  // Only ask supplies a reason. Removing the question writes the reason too.
+  why: AuthoredForCurrentUser<
+    WritePolicyAnyOf<string, [
+      WriteAuthorizedBy<unknown, typeof ask>,
+      WriteAuthorizedBy<unknown, typeof dismiss>,
+      WriteAuthorizedBy<unknown, typeof dismissAsker>,
+      WriteAuthorizedBy<unknown, typeof pruneQuestions>,
+    ]>
+  >;
   asker: RepresentsCurrentUser<Principal>;
 }
 

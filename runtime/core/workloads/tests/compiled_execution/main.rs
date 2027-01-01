@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 #[path = "../../../compiler/tests/fixtures/composites.rs"]
 mod composites;
 mod dates;
+mod lists;
 mod row_positions;
 mod shared_rows;
 
@@ -416,9 +417,8 @@ impl Survey {
                                 .map(|id| world.policies[&id].clone())
                                 .unwrap_or_else(|| label.clone()),
                             integrity: column
-                                .ty
-                                .requires_integrity
-                                .map(|id| world.integrity[&id].clone()),
+                                .write_requirement(&def.policies)
+                                .and_then(|id| world.integrity.get(&id).cloned()),
                         },
                     );
                     if !path.starts_with(&format!("{root}/")) {

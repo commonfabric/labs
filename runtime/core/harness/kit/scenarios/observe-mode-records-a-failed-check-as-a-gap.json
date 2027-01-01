@@ -22,25 +22,75 @@
   "profile": {
     "base": "base",
     "merge": {
-      "loop_tools": [
-        "finish",
-        "delegate"
-      ],
-      "child_profiles": [
-        "default"
-      ],
-      "enforcement": "observe"
+      "enforcement": "observe",
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "recipient": "deployment"
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "place_order"
+          ]
+        }
+      ]
     }
   },
   "fixtures": {
-    "profiles": {
-      "default": {
-        "base": "child",
-        "merge": {
-          "enforcement": "observe"
-        }
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
       }
-    }
+    ]
   },
   "gateway": {
     "format": "responses",
@@ -50,11 +100,8 @@
           "message": {
             "calls": [
               {
-                "tool": "delegate",
-                "input": {
-                  "goal": "Look up the word.",
-                  "profile": "default"
-                }
+                "tool": "place_order",
+                "input": {}
               }
             ]
           }
@@ -63,14 +110,7 @@
       {
         "respond": {
           "message": {
-            "text": "The answer is rye."
-          }
-        }
-      },
-      {
-        "respond": {
-          "message": {
-            "text": "The child says rye."
+            "text": "Ordered."
           }
         }
       }
@@ -82,7 +122,7 @@
         "parts": [
           {
             "role": "context",
-            "text": "Delegate the lookup."
+            "text": "Order bread."
           }
         ]
       }
@@ -91,46 +131,22 @@
   "expect": [
     {
       "requests": {
-        "count": 3
+        "count": 2
       }
     },
     {
-      "request": {
-        "number": 2,
-        "holds": [
-          {
-            "message": {
-              "role": "user",
-              "contains": [
-                "Look up the word."
-              ]
-            }
-          }
-        ]
-      }
-    },
-    {
-      "request": {
-        "number": 3,
-        "ends_with": [
-          {
-            "call": {
-              "tool": "delegate"
-            }
-          },
-          {
-            "output": {
-              "tool": "delegate"
-            }
-          }
-        ]
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "place_order": 1
+        }
       }
     },
     {
       "run": {
         "state": "completed",
         "message": {
-          "equals": "The child says rye."
+          "equals": "Ordered."
         }
       }
     },
@@ -147,6 +163,10 @@
               {
                 "pointer": "/body/verdict",
                 "equals": "gap"
+              },
+              {
+                "pointer": "/body/class",
+                "equals": "evidence"
               }
             ]
           },

@@ -264,6 +264,9 @@ impl super::super::Subscription {
         live: &Live,
         peer: &Peer,
     ) -> Option<([u8; 32], InstancePlan, ViewId)> {
+        if self.window.plan.rules.is_empty() {
+            return None;
+        }
         let installed = self.current(live, peer, None)?;
         installed
             .sends_on_read(self.window.slot)
@@ -2826,11 +2829,11 @@ impl Live {
                             .chain(prepared.2.created().map(|(id, _)| id))
                             .filter(|id| *id != instance)
                             .collect();
-                        let report = commit(
+                        let report = self.application.commit_background(
                             &mut store,
-                            &mut self.application.sequencing,
-                            &self.application.effects,
+                            self.generation,
                             Some(plan),
+                            target,
                             queued,
                             prepared,
                             caller.map(|peer| Caller {
@@ -2840,6 +2843,8 @@ impl Live {
                                 signed: None,
                                 replay: None,
                             }),
+                            calls::Sender::acting(writer.clone(), depth),
+                            peer,
                         );
                         if let Err(binding::Error::Io(error)) = &report
                             && error.get_ref().is_some_and(|e| e.is::<WaitingForHome>())
@@ -3009,7 +3014,7 @@ pub(super) fn stage_replay(
     store: &mut Store,
     writer: RuleWriter,
     source: &QueuedEvent,
-    instance: [u8; 32],
+    (instance, hash): ([u8; 32], PlanHash),
     overlay: &mut EventOverlay,
 ) -> binding::Result<()> {
     let missing = || binding::Error::Format("Missing ingress for a replayed rule");
@@ -3023,7 +3028,7 @@ pub(super) fn stage_replay(
     let target = EventTarget {
         instance,
         handler: if limited { RESTRICTED_SCAN } else { ISSUE_SCAN },
-        owning_row: Some(source.plan_hash),
+        owning_row: Some(hash.0),
     };
     let next = held.reserve_internal(actor, target).ok_or_else(missing)?;
     if let Some(limits) = writer.limits {
@@ -3104,6 +3109,26 @@ impl Live {
     }
 }
 
+/// The scan after a receiving verb or a recorded agent answer continues
+/// the same chain of events, also when the server stops before it runs.
+pub(super) fn continuation(
+    writer: &RuleWriter,
+    request: Option<[u8; 32]>,
+    depth: u32,
+) -> HostResult<Vec<u8>> {
+    let follow = restore::Follow {
+        request,
+        presses: vec![],
+        immediate: true,
+        changed: true,
+        personal: true,
+        inputs: Default::default(),
+        depth: depth.saturating_add(1),
+    };
+    let queued = DeferredScan::after(writer, follow);
+    Ok(rmp_serde::to_vec_named(&queued)?)
+}
+
 impl Response {
     /// An agent's answer is another step of the request that started the
     /// run. Both the request and its depth come from the matched marker.
@@ -3121,17 +3146,12 @@ impl Response {
         let [scan] = &overlay.rule_firings[..] else {
             return Err("Missing agent scan".into());
         };
-        let follow = restore::Follow {
-            request: Some(self.request.request_id),
-            presses: vec![],
-            immediate: true,
-            changed: true,
-            personal: true,
-            inputs: Default::default(),
-            depth: u32::try_from(*depth)?.saturating_add(1),
-        };
-        let queued = DeferredScan::after(writer, follow);
-        Ok((scan.ingress, rmp_serde::to_vec_named(&queued)?))
+        let bytes = continuation(
+            writer,
+            Some(self.request.request_id),
+            u32::try_from(*depth)?,
+        )?;
+        Ok((scan.ingress, bytes))
     }
 
     pub(super) fn finish_agent(

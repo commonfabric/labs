@@ -76,9 +76,10 @@ dedicated worker.
   a field that only the browser reads, the tab keeps the draft and sends
   typed text only if both the field and the value are public. This lets a
   new version move the view to the server. The tab keeps, but does not send,
-  values that are too large for the message, and a value that an event may
-  have replaced, if the event has no outcome yet or ended without the client
-  knowing which value it left. If it leaves out a value, or sends one, the
+  values that are too large for the message, and a value that an event of the
+  same instance may have replaced, if the event has no outcome yet or ended
+  without the client knowing which value it left. If it leaves out a value, or
+  sends one, the
   `subscribe` names no positions, because changes alone would not correct a
   view that shows it. The server checks each value against the plan of the
   `first`. It drops a value that an edit in that plan could not have sent
@@ -796,6 +797,10 @@ the only source of confirmed state.
   something this handler read, including rows they created. Those are the
   event's dependencies, and they are sent with it. An event does not depend
   on a pending event it read nothing from.
+  An event that carries session-scope values of another instance (CLIENT-53)
+  depends on the pending events that changed those values, or the rows of a list
+  that it states. They can be events of that other instance. The server accepts
+  such a dependency if the event came from the same session.
 - **CLIENT-139.** An event can run before an earlier one of the same space if
   neither handler can change what the other reads or changes. The core decides
   this from what the plan states of the two handlers, which its verifier has
@@ -899,6 +904,17 @@ the only source of confirmed state.
   - A view stage the server evaluates, such as a count over rows the client
     does not hold, is predicted through its operator's incremental form where
     it has one, applied to the confirmed output.
+  - The client holds the state of each `once` or `agent` call without a key that
+    a view it computes reads (LANG-136), under an identifier made from the call
+    and the row or instance that makes it. A result that the viewer may not read
+    is left out of the state, and only what shows that result is unavailable
+    (VIEW-79). A query that needs such a result to choose or order its rows
+    reads each call whose result the viewer may not read as pending. A viewer
+    who may not know that the event was sent also reads it as pending. The same
+    holds for a session that reads for a person and may read less than they do.
+    Only the server can tell which state belongs to a key, and it has the rows
+    that a result refers to. So it evaluates a view that reads a call with a
+    key, or a call whose result holds a reference.
   - Where neither applies, the hole keeps its confirmed value until the frame
     arrives.
 - **CLIENT-50.** A handler that needs a row the client does not hold is not
@@ -946,21 +962,29 @@ an old one: a second press on "File" would file the same topic twice.
     The handler must also be unable to create instances, draw random numbers or
     use the session key (CLIENT-144).
 
+  A press can also wait for an event of another instance, if a verb that one of
+  the two calls uses the field or list (CLIENT-53). This applies to reviewed
+  controls and to handlers that typing calls too.
+
   An edit between the two presses that gives the field a value ends the
   dependency, because the event before the edit no longer decides the value. A
   press on a reviewed control follows CLIENT-65 and not this rule. Typing never
   waits.
   - _Order._ A later press waits for one that waits if it would wait for its
     event, if it can write a session-scope field which that one uses, or if one
-    handler can change a stored value that the other one uses. All other presses
-    go out at once.
+    handler can change a stored value that the other one uses. If one of the two
+    calls a verb of another instance, the client does not know what the verb
+    uses. The later press then waits, whichever instance of the space it is for.
+    All other presses go out at once.
   - _The answer._ When every earlier press has its outcome, or has ended without
     an event, and the page shows the result, the host makes the gesture again.
     The core computes the arguments again from the row that the page shows now.
     It compares those that depend on such a field, and the value that the
     control shows. If they are unchanged, the event goes out with the arguments
     that the person saw and with the session-scope fields as they were at the
-    press, changed only by the outcomes of earlier presses. If one of them
+    press, changed only by the outcomes of earlier presses. The same holds for
+    the session-scope fields and lists of the instances that it calls. If one of
+    the arguments
     changed, if the control is gone, or if recovery could not restore a value
     that the press needs (CLIENT-144), nothing is sent, and the page says that
     it changed.
@@ -1183,6 +1207,76 @@ server's durable store (DATA-24).
   list that the message does not carry, or if it would store a reference to a
   session-scope row. The values are bounded in bytes. An event over the bound is
   refused as `budget` with the bound `event-bytes` (CALL-29).
+
+  The same holds for a verb of another instance that the handler calls: a call
+  runs in the session of the event that causes it, so the verb reads the
+  session-scope values that its instance has in that tab. An event can have
+  several calls, and a called verb can call another one. Each reads what the
+  earlier runs of the event left in the tab. The message names the
+  session-scope fields and lists that the tab has changed in other instances
+  and that an exported verb of their instance can read. A field that it does
+  not name has the value that the server holds for the tab, or its default. A
+  list that it does not name is empty. To find the called instances, the
+  browser runs the handler itself. The message has the values of the instances
+  that this run called. It has the changed values of all other instances if
+  the browser cannot run the handler, if the run read a value that the space
+  stores, which the browser can lack, or if a called instance can pass the
+  call on to another one. The limit for all these values is 65,536 bytes. The
+  server keeps them with the event in its log. The message names a field
+  without its value, or a list without its rows, in these cases:
+  - The value or the rows do not fit.
+  - The server could not restore the confidentiality of the value from the
+    declaration of the field.
+  - Not everybody may read each part of the list that the message would state,
+    or what decided its rows.
+  - The browser's run did not call the instance. The server's run can still
+    do so, for example if somebody has changed the reference.
+  - A called verb had left the value or the rows in an instance that the page
+    has not shown. The browser cannot send them before it has the plan of that
+    instance. The server holds the fields for as long as the session lasts, so
+    this concerns a field only once the tab continues with a new session
+    (CLIENT-7).
+  - The value or the rows do not fit the current plan of the instance, and the
+    browser does not have that plan yet. A value whose field that plan no
+    longer has is left out instead.
+
+  If a called verb reads such a field or list, the server refuses the event as
+  unavailable. It does not read another value instead, since the tab holds one
+  that it does not know.
+
+  The message also names the fields that called verbs have written in this tab
+  in each instance of the space, and the fields of each list that one has
+  changed. The caller can have taken what it sent from data that the space
+  stores. If the event's handler or a verb that it calls sends to another space,
+  the server labels what it sends accordingly (XSPACE-68).
+
+  Until an event has its answer, the browser does not know what the verbs that
+  it called left in the tab. A new gesture waits in the core for that
+  answer, as CLIENT-141 says, if both of these hold:
+  - The earlier event called an instance whose exported verbs can change a
+    session-scope field or list. The browser cannot tell which instances an
+    event called if its own run read a stored value, such as the reference that
+    names the instance. It then counts every instance of the space that the tab
+    shows. The same holds for an earlier event of the instance itself whose
+    handler can change the field or list, if the browser could not run it to its
+    end.
+  - The new gesture can read the same field or list, because it calls that
+    instance too or runs a handler of it.
+
+  A called verb that changes only stored rows makes no gesture wait.
+  An event with no tab behind it, such as one from a rule or from `cf call`,
+  reads the defaults, and what it writes to session-scope rows ends with it. A
+  press that calls a verb in another space belongs to its tab in the same way,
+  but the values of the tab do not travel with that call yet. The message
+  carries values of other instances than its own only if the server offers
+  `called-values` (CONN-5). In a session without this feature, the server cannot
+  know what the tab has changed. It then refuses the event as unavailable if a
+  called verb reads a field or a list of an instance that the browser draws.
+  An event that waits for its answer is sent again with the same bytes. If the
+  tab then reaches a server that does not offer the feature, that server
+  refuses an event with such values as invalid. The change does not happen,
+  the page says that the action could not be completed, and a new press goes
+  without the values.
 - **CLIENT-140.** With the feature `event-provenance` (CONN-5), an `event`
   states where the control was and where its values are from. The place is the
   subscription, the template with its nested patterns and its row, the number of
@@ -1245,6 +1339,36 @@ server's durable store (DATA-24).
   - The event is on a branch.
   - The outcome reaches the client without the deltas of its frame, or from
     the receipt of an earlier run. CLIENT-144 has an exception.
+
+  A session-scope write by a called verb belongs to the tab in the same way,
+  whether the handler of the page or another verb called it. The server's run
+  of the verb decides the value, since the browser can lack the rows and the
+  plan of the called instance. The outcome comes with one result for each
+  instance that has changes, and names the instance. The result for the event's
+  own instance names it too if a called verb changed the tab there. A result has the fields,
+  and the steps of CLIENT-143 for the lists. If a handler calls an instance
+  more than once, or a verb calls back into the instance of the event, the
+  result has what all these runs left, and the later write of a field counts.
+  If the result would have to leave out a list that a called verb changed, or
+  a field of the page's own instance that it wrote, the server refuses the
+  event as unavailable, because the tab would go on with other values. The
+  browser core of a tab holds the session-scope values of every instance, by
+  space, instance and plan, also of an instance that no page of the tab shows.
+  Every view of the instance in the tab shows the value, including a view that
+  opens later, no other tab does, and a refused event changes nothing. If the
+  event also calls other spaces, the values wait for their answers with the other
+  changes to the tab (XSPACE-67). The
+  server keeps the session-scope fields of an instance that it draws inside a
+  page, or that a page calls, in memory for as long as the session lasts. It
+  keeps no list, only the names of the lists and fields that called verbs have
+  changed. It drops what a call writes when no tab is behind it. It
+  sends these values only to a session that understands `called-values`. In
+  any other tab the event commits, and the fields and lists of another
+  instance stay as they are there. A later event whose verb reads such a list is
+  refused as unavailable, because the server knows that the tab lacks its rows.
+  If a called verb changes a session-scope value of the event's own instance,
+  the server refuses the event of such a tab as unavailable. The tab could not
+  say later that the value can hold stored data (XSPACE-68).
 
   A value of the client's own run can name a row that this run created. It
   becomes the server's row if two conditions hold. Every run of the event on
@@ -2586,7 +2710,15 @@ run in a native application in place of a browser.
   session-scope value after it has looked through stored rows that the page
   does not hold gives the next event the value of the server's run. A button
   bound to a handler that the pattern does not return, which writes a shared
-  field, commits on the server and reaches the second person.
+  field, commits on the server and reaches the second person. A button that
+  calls a verb of another instance changes that instance's session-scope
+  value in its own tab only, whether or not the page shows the instance. The
+  next call reads that value, and so does a page of the instance that opens
+  later in the tab. The server refuses a call whose verb reads a field or a
+  list that the event names without its value. A button of a page empties a
+  session-scope list of an instance that the page shows, in this tab only. Two
+  calls to one instance and a call that a called verb makes each read what the
+  earlier runs of the event left.
 - **T-CLIENT-14. The session's principal.** An event whose body names another
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.

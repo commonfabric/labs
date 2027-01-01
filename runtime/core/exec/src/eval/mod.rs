@@ -246,6 +246,10 @@ pub struct Evaluator<'a> {
     /// reason in its place (VIEW-79). For a handler, an effect or a rule the
     /// whole query fails.
     pub(crate) isolated: bool,
+    /// A finished call whose result the reader may not read reads as pending.
+    pub(crate) unread_as_pending: bool,
+    /// Set once an expression of the query needed such a result.
+    pub(crate) needed_unread: Option<&'a std::cell::Cell<bool>>,
     /// Set where the world lacks relations that the plan reads. An expression
     /// that needs one of them fails by itself, and none can ask whether it is
     /// there.
@@ -336,6 +340,8 @@ impl<'a> Evaluator<'a> {
             empty_rooms: None,
             depth: 0,
             isolated: false,
+            unread_as_pending: false,
+            needed_unread: None,
             partial: false,
         }
     }
@@ -648,7 +654,21 @@ impl<'a> Evaluator<'a> {
             .iter()
             .chain(definition.state.values().filter_map(|id| {
                 let (key, field) = self.world.inputs.get(id)?;
-                self.world.rows.get(key)?.fields.get(field)
+                let value = self.world.rows.get(key)?.fields.get(field)?;
+                // A handler can replace a pattern that is not resolved. It is
+                // refused where it reads the field.
+                let named = matches!(
+                    self.plan().types[self.plan().inputs[id].ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Writable { .. }
+                    }
+                );
+                let column = FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                };
+                let replaceable = named && crate::client::unresolved(self.plan(), &column, value);
+                (!replaceable).then_some(value)
             }))
         {
             require_available(input, labels)?;

@@ -127,7 +127,8 @@ fn a_direct_request_ends_with_the_reason_when_its_profile_may_not_see_the_space(
     // agree to as well.
     pattern.space = readable(&[1, 4]);
     let mut world = World::new(vec![says("done")], json!({}));
-    world.profile.ceiling = harness_records::Label(readable(&[1]));
+    world.profile.ceiling.0.confidentiality =
+        vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
     world.write_profiles();
     let mut worker = pattern.start(&world, 2, 30_000);
     let result = worker.event(RESULT);
@@ -736,8 +737,8 @@ fn t_run_17_restart_after_a_cancellation_ends_the_run_and_its_child() {
 fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
     // The call is still pending, or it took effect while the worker was
     // down. No provider is asked where another worker has claimed the request
-    // since, or where a changed profile refuses the restore. Under
-    // `enforce-explicit` the declared sink lets a request place an order.
+    // since, or where a changed profile refuses the restore. The request
+    // carries the press that authorized the order.
     for (resolved, taken, changed) in [
         (false, false, false),
         (true, false, false),
@@ -745,12 +746,9 @@ fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
         (true, false, true),
     ] {
         let asked = !taken && !changed;
-        let mut pattern = Pattern::new();
+        let mut pattern = Pattern::private_key();
+        pattern.pressed = true;
         let mut script = bakery();
-        script.tools.last_mut().unwrap().sink = Some(harness_records::Sink {
-            confidentiality: harness_records::Confidentiality(vec![]),
-            integrity: vec![],
-        });
         let order = script.calls.last_mut().unwrap();
         order.then = Some(order.outcome.clone());
         order.outcome = serde_json::from_value(json!({
@@ -759,17 +757,25 @@ fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
         }))
         .unwrap();
         let mut world = World::with_endpoint(vec![calls("place_order", json!({}))], script, 0);
-        world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
-        world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+        world.profile.ceiling.0.confidentiality =
+            vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
         world.write_profiles();
-        let worker = run_leased(&mut pattern, &world, LONG_LEASE);
-        if changed {
-            world.profile.loop_tools = vec![harness_records::LoopTool::ReportProgress];
-            world.write_named(&[("main", &world.profile)]);
-        }
+        let worker = pattern.start(&world, 2, LONG_LEASE);
         let endpoint = world.endpoint.as_ref().unwrap();
         assert!(endpoint.wait_for_calls(1, LIMIT));
         drop(worker);
+        if changed {
+            // A structured request sends its own profile. The restore
+            // compares that saved profile with the opening snapshot.
+            let session = session_id(&world);
+            let path = world
+                .place
+                .home()
+                .join(format!("sent-profiles/{session}.json"));
+            let mut sent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            sent["profile"]["loop_tools"] = json!(["report_progress"]);
+            std::fs::write(path, serde_json::to_vec(&sent).unwrap()).unwrap();
+        }
         let id = endpoint.calls().remove(0);
         if resolved {
             assert!(endpoint.resolve(&id));
@@ -782,7 +788,11 @@ fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
         restarted.reports("canceled by its requester");
         restarted.stop();
 
-        assert_eq!(endpoint.canceled(&id), asked);
+        assert_eq!(
+            endpoint.canceled(&id),
+            asked,
+            "{resolved} {taken} {changed}"
+        );
         assert_eq!(endpoint.calls().len(), 1);
         assert_eq!(in_flight(&world), 0);
         assert_eq!(events(&world, "cancel-requested"), 1);
