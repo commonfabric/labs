@@ -3364,176 +3364,45 @@ impl SpaceInstance {
         Ok(branch.record_with_signer(&mut self.store, event, overlay, signed, provenance)?)
     }
 
-    /// Replays inputs in order through the host's ordinary admission path.
-    /// A save re-enters the same writer with the original bundle and guard.
+    /// Replays the branch in a host that needs only the store for its events.
     pub fn merge_branch(
         &mut self,
         session: Session,
         id: u64,
         now_ms: i64,
-        execute: impl FnMut(Replay<'_>) -> Result<EventOutcome>,
-    ) -> Result<MergeReport> {
-        self.merge_branch_event(session, id, now_ms, |_| Value::Unit, execute)
-    }
-
-    /// Replays steps under their own retry scopes, then discards the branch
-    /// and returns all decisions in one final client transaction.
-    pub fn merge_branch_event(
-        &mut self,
-        session: Session,
-        id: u64,
-        now_ms: i64,
-        release: impl FnOnce(&MergeReport) -> Value,
         mut execute: impl FnMut(Replay<'_>) -> Result<EventOutcome>,
     ) -> Result<MergeReport> {
+        let mut merge = self.begin_merge(session, id, now_ms)?;
+        while let Some(mut replay) = merge.next(self, |space| space)? {
+            let (space, step) = replay.parts();
+            let result = match step.input(space) {
+                Ok(Replay::Removed) => Ok(EventOutcome::Accepted(vec![])),
+                input => input.and_then(&mut execute),
+            };
+            replay.record(result)?;
+        }
+        merge.finish(self, Value::Unit)
+    }
+
+    /// Checks the branch and its policy before any of its inputs reach the host.
+    pub fn begin_merge(&mut self, session: Session, id: u64, now_ms: i64) -> Result<BranchMerge> {
         let actor = session.principal;
         self.owner(actor)?;
         let branch = self.open_branch(actor, id)?;
         let input = self.history_input(actor, now_ms)?;
         // M11.3 revalidates policy and selects the inputs. Release its store
         // borrow before reentering save and remove through the space writer.
-        let mut report = history::merge_branch(&mut self.store, &branch, input, |_, _| {
+        let report = history::merge_branch(&mut self.store, &branch, input, |_, _| {
             Ok(EventOutcome::Accepted(vec![]))
         })?;
-        for (event, (ingress, outcome)) in branch.events().iter().zip(&mut report.outcomes) {
-            if let Some(verdict) = self.store.merge_replay(id, *ingress)? {
-                *outcome = verdict;
-                continue;
-            }
-            if outcome.applied() {
-                let outer = self.call.take();
-                let outer_signer = self.signer.take();
-                let replay = if outer.as_ref().is_some_and(|call| {
-                    event.target
-                        == EventTarget {
-                            instance: call.instance,
-                            handler: super::following::Verb::Apply as u32,
-                            owning_row: None,
-                        }
-                        .encode()
-                }) {
-                    if self.role(PrincipalId(event.principal)) == Some(Role::Owner) {
-                        execute(Replay::Apply(self, event))
-                    } else {
-                        Err(ReasonClass::Role(Role::Owner).into())
-                    }
-                } else {
-                    self.replay_input(
-                        session,
-                        id,
-                        event,
-                        now_ms,
-                        outer.as_ref().and_then(|c| c.provenance.clone()),
-                        &mut execute,
-                    )
-                };
-                self.call = outer;
-                self.signer = outer_signer;
-                *outcome = match replay {
-                    Ok(outcome) => outcome,
-                    Err(AdminError::Refused(class)) => {
-                        EventOutcome::Refused(RefusalReason::class(class))
-                    }
-                    Err(AdminError::Save(reason)) => {
-                        EventOutcome::Refused(RefusalReason::class(reason.class()))
-                    }
-                    // Nothing of the step remains (STORE-83).
-                    Err(AdminError::Store(Error::WalBudgetExceeded)) => {
-                        EventOutcome::Refused(RefusalReason::CommitPages)
-                    }
-                    Err(other) => {
-                        self.fenced = true;
-                        return Err(other);
-                    }
-                };
-            }
-            if self.store.merge_replay(id, *ingress)?.is_none() {
-                self.store
-                    .write(|w| w.record_merge_replay(id, *ingress, outcome))?;
-            }
-        }
-        self.close_branch(actor, id, SpaceVerbId::Merge, release(&report), now_ms)?;
-        Ok(report)
-    }
-
-    fn replay_input(
-        &mut self,
-        session: Session,
-        branch: u64,
-        event: &BranchEvent,
-        now_ms: i64,
-        merger_provenance: Option<Provenance>,
-        execute: &mut impl FnMut(Replay<'_>) -> Result<EventOutcome>,
-    ) -> Result<EventOutcome> {
-        let sender = PrincipalId(event.principal);
-        let needed = if event.target == REHEARSAL {
-            Role::Owner
-        } else {
-            Role::Writer
-        };
-        if self.role(sender).is_none_or(|role| role < needed) {
-            return Err(ReasonClass::Role(needed).into());
-        }
-        if event.target == b"cf-space/remove" {
-            if sender != session.principal {
-                return Err(ReasonClass::Unsupported(Unsupported::Branch).into());
-            }
-            let [arg] = event.arguments.as_slice() else {
-                return Err(ReasonClass::Invalid.into());
-            };
-            let id = Id::from_bytes(
-                arg.value
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| ReasonClass::Invalid)?,
-            );
-            self.remove_as(session, id, now_ms, Some((branch, event)))?;
-            return Ok(EventOutcome::Accepted(vec![]));
-        }
-        let replay = if event.target == REHEARSAL {
-            let [_, bundle, guard, key, ..] = event.arguments.as_slice() else {
-                return Err(INVALID.into());
-            };
-            let condition = match guard.value.as_slice() {
-                [] => SaveCondition::None,
-                [0] => SaveCondition::Absent,
-                bytes => SaveCondition::Revision(u64::from_le_bytes(
-                    bytes.try_into().map_err(|_| INVALID)?,
-                )),
-            };
-            let request = SaveRequest {
-                client_event_id: &key.value,
-                condition,
-                now_ms,
-                expected_plan_hash: Some(PlanHash(event.plan_hash)),
-                check: false,
-                branch: None,
-            };
-            Replay::Save(Box::new(ReplaySave {
-                provenance: event.provenance.clone(),
-                signer: self
-                    .store
-                    .read(|s| signers::for_event(s, event))?
-                    .map(Box::new),
-                space: self,
-                actor: sender,
-                merger: session.principal,
-                merger_provenance,
-                request,
-                bundle: SourceBundle::decode(&bundle.value).map_err(Error::from)?,
-            }))
-        } else {
-            if matches!(event.outcome, EventOutcome::Invocation { .. })
-                && !event
-                    .target
-                    .first_chunk::<32>()
-                    .is_some_and(|id| self.live_instance(Id::from_bytes(*id)))
-            {
-                return Err(ReasonClass::NotFound.into());
-            }
-            Replay::Event(&mut self.store, event)
-        };
-        execute(replay)
+        Ok(BranchMerge {
+            session,
+            id,
+            now_ms,
+            branch,
+            report,
+            index: 0,
+        })
     }
 
     pub fn discard_branch(&mut self, session: Session, id: u64) -> Result<()> {
@@ -3750,8 +3619,232 @@ impl From<&EventOutcome> for MergeVerdict {
     }
 }
 
+/// Ordered inputs and their decisions. A retry reuses every recorded decision.
+pub struct BranchMerge {
+    session: Session,
+    id: u64,
+    now_ms: i64,
+    branch: Branch,
+    report: MergeReport,
+    index: usize,
+}
+
+/// The host and its admitted input. The outer call stays suspended only
+/// while the host runs this step, even if it leaves before recording a result.
+pub struct ReplayGuard<'a, H> {
+    host: &'a mut H,
+    space: fn(&mut H) -> &mut SpaceInstance,
+    step: MergeStep<'a>,
+    signer: Option<Box<SignedBy>>,
+}
+
+impl<H> Drop for ReplayGuard<'_, H> {
+    fn drop(&mut self) {
+        let space = (self.space)(self.host);
+        space.call = self.step.call.take();
+        space.signer = self.signer.take();
+    }
+}
+
+pub struct MergeStep<'a> {
+    merge: &'a mut BranchMerge,
+    call: Option<super::Call>,
+}
+
+impl BranchMerge {
+    /// Skips the committed prefix and records any refusals from admission.
+    pub fn next<'a, H>(
+        &'a mut self,
+        host: &'a mut H,
+        core: fn(&mut H) -> &mut SpaceInstance,
+    ) -> Result<Option<ReplayGuard<'a, H>>> {
+        let space = core(host);
+        while let Some((ingress, outcome)) = self.report.outcomes.get_mut(self.index) {
+            if let Some(verdict) = space.store.merge_replay(self.id, *ingress)? {
+                *outcome = verdict;
+            } else if outcome.applied() {
+                let step = MergeStep {
+                    merge: self,
+                    call: space.call.take(),
+                };
+                let signer = space.signer.take();
+                return Ok(Some(ReplayGuard {
+                    host,
+                    space: core,
+                    step,
+                    signer,
+                }));
+            } else {
+                space
+                    .store
+                    .write(|w| w.record_merge_replay(self.id, *ingress, outcome))?;
+            }
+            self.index += 1;
+        }
+        Ok(None)
+    }
+
+    pub fn report(&self) -> &MergeReport {
+        &self.report
+    }
+
+    /// Discards the completed branch and publishes the client's result in one transaction.
+    pub fn finish(self, space: &mut SpaceInstance, result: Value) -> Result<MergeReport> {
+        if self.index != self.report.outcomes.len() {
+            return Err(INVALID.into());
+        }
+        space.close_branch(
+            self.session.principal,
+            self.id,
+            SpaceVerbId::Merge,
+            result,
+            self.now_ms,
+        )?;
+        Ok(self.report)
+    }
+}
+
+impl MergeStep<'_> {
+    /// Runs a space operation or returns the application event to its host.
+    pub fn input<'s>(&'s self, space: &'s mut SpaceInstance) -> Result<Replay<'s>> {
+        let merge = &*self.merge;
+        let event = &merge.branch.events()[merge.index];
+        let session = merge.session;
+        let branch = merge.id;
+        let now_ms = merge.now_ms;
+        if self.call.as_ref().is_some_and(|call| {
+            event.target
+                == EventTarget {
+                    instance: call.instance,
+                    handler: super::following::Verb::Apply as u32,
+                    owning_row: None,
+                }
+                .encode()
+        }) {
+            if space.role(PrincipalId(event.principal)) != Some(Role::Owner) {
+                return Err(ReasonClass::Role(Role::Owner).into());
+            }
+            return Ok(Replay::Apply(space, event));
+        }
+        let sender = PrincipalId(event.principal);
+        let needed = if event.target == REHEARSAL {
+            Role::Owner
+        } else {
+            Role::Writer
+        };
+        if space.role(sender).is_none_or(|role| role < needed) {
+            return Err(ReasonClass::Role(needed).into());
+        }
+        if event.target == b"cf-space/remove" {
+            if sender != session.principal {
+                return Err(ReasonClass::Unsupported(Unsupported::Branch).into());
+            }
+            let [arg] = event.arguments.as_slice() else {
+                return Err(ReasonClass::Invalid.into());
+            };
+            let id = Id::from_bytes(
+                arg.value
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ReasonClass::Invalid)?,
+            );
+            space.remove_as(session, id, now_ms, Some((branch, event)))?;
+            return Ok(Replay::Removed);
+        }
+        let replay = if event.target == REHEARSAL {
+            let [_, bundle, guard, key, ..] = event.arguments.as_slice() else {
+                return Err(INVALID.into());
+            };
+            let condition = match guard.value.as_slice() {
+                [] => SaveCondition::None,
+                [0] => SaveCondition::Absent,
+                bytes => SaveCondition::Revision(u64::from_le_bytes(
+                    bytes.try_into().map_err(|_| INVALID)?,
+                )),
+            };
+            let request = SaveRequest {
+                client_event_id: &key.value,
+                condition,
+                now_ms,
+                expected_plan_hash: Some(PlanHash(event.plan_hash)),
+                check: false,
+                branch: None,
+            };
+            Replay::Save(Box::new(ReplaySave {
+                provenance: event.provenance.clone(),
+                signer: space
+                    .store
+                    .read(|s| signers::for_event(s, event))?
+                    .map(Box::new),
+                space,
+                actor: sender,
+                merger: session.principal,
+                merger_provenance: self.call.as_ref().and_then(|c| c.provenance.clone()),
+                request,
+                bundle: SourceBundle::decode(&bundle.value).map_err(Error::from)?,
+            }))
+        } else {
+            if matches!(event.outcome, EventOutcome::Invocation { .. })
+                && !event
+                    .target
+                    .first_chunk::<32>()
+                    .is_some_and(|id| space.live_instance(Id::from_bytes(*id)))
+            {
+                return Err(ReasonClass::NotFound.into());
+            }
+            Replay::Event(&mut space.store, event)
+        };
+        Ok(replay)
+    }
+
+    /// The original event and the store used to admit and commit it.
+    pub fn event(&self) -> &BranchEvent {
+        &self.merge.branch.events()[self.merge.index]
+    }
+
+    pub fn store<'s>(&self, space: &'s mut SpaceInstance) -> &'s mut Store {
+        &mut space.store
+    }
+}
+
+impl<'a, H> ReplayGuard<'a, H> {
+    pub fn parts(&mut self) -> (&mut H, &MergeStep<'a>) {
+        (self.host, &self.step)
+    }
+
+    /// Advances past the step only when its decision is durable.
+    pub fn record(self, replay: Result<EventOutcome>) -> Result<()> {
+        let space = (self.space)(self.host);
+        let merge = &mut *self.step.merge;
+        let (ingress, outcome) = &mut merge.report.outcomes[merge.index];
+        *outcome = match replay {
+            Ok(outcome) => outcome,
+            Err(AdminError::Refused(class)) => EventOutcome::Refused(RefusalReason::class(class)),
+            Err(AdminError::Save(reason)) => {
+                EventOutcome::Refused(RefusalReason::class(reason.class()))
+            }
+            // Nothing of the step remains (STORE-83).
+            Err(AdminError::Store(Error::WalBudgetExceeded)) => {
+                EventOutcome::Refused(RefusalReason::CommitPages)
+            }
+            Err(other) => {
+                space.fenced = true;
+                return Err(other);
+            }
+        };
+        if space.store.merge_replay(merge.id, *ingress)?.is_none() {
+            space
+                .store
+                .write(|w| w.record_merge_replay(merge.id, *ingress, outcome))?;
+        }
+        merge.index += 1;
+        Ok(())
+    }
+}
+
 /// The host re-admits the original input. Overlay rows and effects stay private.
 pub enum Replay<'a> {
+    Removed,
     Event(&'a mut Store, &'a BranchEvent),
     Apply(&'a mut SpaceInstance, &'a BranchEvent),
     Save(Box<ReplaySave<'a>>),

@@ -194,3 +194,32 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
         app.shutdown().await;
     }
 }
+
+/// Only the server knows the current result of a call with a key. A field
+/// that needs both that result and a list keeps the server's count.
+#[tokio::test]
+async fn a_list_of_the_tab_keeps_the_answer_of_a_call_with_a_key() {
+    let source = r#"
+import { type Default, handler, once, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface State { count: Default<number, 0>; guests: PerSession<Default<{ name: string }[], []>> }
+const start = handler<void, State>((_, s) => { s.count = 7; });
+const add = handler<void, State>((_, s) => { s.guests.push({ name: "Ana" }); });
+const ask = handler<{ by: number }, State>(({ by }) => `answer ${by}`);
+export default pattern((s: PatternState<State>) => {
+  const asking = ask(s);
+  const asked = once<string>(asking, { by: s.count }, s.count);
+  return { asking, [UI]: <main>
+    <button onClick={start(s)}>Start</button>
+    <button onClick={add(s)}>Add</button>
+    <p>{asked.result ?? "none"}</p>
+    <p>{s.guests.length}</p>
+    <p>{`${s.guests.length} ${asked.result ?? "none"}`}</p>
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    app.fire(0, click("Start")).await;
+    app.shows(0, "answer 7").await;
+    app.fire(0, click("Add")).await;
+    assert_eq!(texts(app.view(0), "p"), ["answer 7", "1", "0 answer 7"]);
+    app.shutdown().await;
+}

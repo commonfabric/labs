@@ -2405,6 +2405,19 @@ export default pattern((s: PatternState<State>) => {
 
 The pattern has to return the verb that `once` calls, as `send` above.
 
+A page can show the `pending`, `result` and `error` of a call, and it changes
+when the call finishes. A third argument is a key, as in
+`once(send, event, order.cake)`: the call sends its event once more for each new
+key.
+
+On some pages a press has no immediate result. It takes effect on the page when
+the server has answered. These are pages that show a call of `once` or `agent`
+with a key, because only the server can find the state for the current key, and
+pages that show a call whose result is a reference. The same holds for a page
+that embeds an instance whose page or returned values read a call, and for one
+that lists instances with `Members` when a pattern in the space that fits the
+list reads a call.
+
 Anybody who may change the row can make the call due, also a person who may only
 send events to the space. The call always runs as the creator of the instance.
 It reads what the creator may read, and its result has the readers of what it
@@ -2964,8 +2977,8 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 The person who presses needs their own access to the board. A reader of
-your view's space can call the board from an ordinary handler. Keep the call
-separate from local stored writes. The board's space checks access as for a
+your view's space can call the board from an ordinary handler. Writes in the
+view still need their own permissions. The board's space checks access as for a
 call made there. If it refuses, the person sees the kind of refusal. The text of an error
 thrown by the board stays in its space, so check what you can in your own view.
 
@@ -2983,13 +2996,15 @@ button passes saved data to `board.add`, the values of every button in the view
 that calls `board.add` get the label. Pass saved data and other values to
 different verbs, or through different handlers of the view.
 
-A handler that calls another space makes that one call and can change
-`PerSession` state, such as clearing a draft. It cannot write anything else
-yet.
+A handler can write to its own space and call several boards. The writes
+commit first. Calls to the same space run in order, even if one fails.
+A refusal by a called space leaves the local writes in place. The tab waits
+for all direct answers. It applies changes to `PerSession` state, such as
+clearing a draft, only if every direct call succeeds.
 
 [XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
 say how labels cross and which calls the runtime does not support yet, such as
-several calls in one handler and calls to a space on another server.
+calls from a rule and calls to a space on another server.
 
 ## Act on a row that was just created
 

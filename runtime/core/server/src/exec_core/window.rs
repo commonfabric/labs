@@ -131,13 +131,20 @@ impl Window {
         instances: &BTreeSet<[u8; 32]>,
         person: PrincipalId,
     ) -> u64 {
-        let relations = self.plan.relations.iter().flat_map(|(&id, relation)| {
+        let revisions = &engine.bindings.revisions;
+        let relations = self.plan.relations.iter().filter_map(|(&id, relation)| {
             let key = super::key(&self.plan, id);
-            instances.iter().map(move |&instance| {
-                let owner =
-                    crate::directory::application::owner(instance, person.0, relation.scope);
-                engine.bindings.revisions.of(key, owner)
-            })
+            if super::calls::caller(&self.plan, id).is_some() {
+                return revisions.get(&key).copied();
+            }
+            instances
+                .iter()
+                .map(|&instance| {
+                    let owner =
+                        crate::directory::application::owner(instance, person.0, relation.scope);
+                    revisions.of(key, owner)
+                })
+                .max()
         });
         relations.max().unwrap_or_default()
     }
