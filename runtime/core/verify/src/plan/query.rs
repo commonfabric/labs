@@ -407,13 +407,33 @@ impl QueryCheck<'_, '_> {
         require(self.query.inputs.contains(&required), UndeclaredQueryInput)
     }
 
-    // A guard list alone cannot account for refusal. The output must
-    // actually pass the availability argument to the named consumer.
+    // A guard list alone cannot account for refusal. The output, or a stage of a
+    // list that the output reads, must actually pass the availability argument to
+    // the named consumer.
     fn guarded_wish(&self, input: InputId) -> Check<bool> {
-        let Some(output) = self.query.nodes.get(self.query.output.node.0 as usize) else {
-            return Ok(false);
-        };
-        let (function, arguments) = match &output.operator {
+        let output = self.query.output.node.0 as usize;
+        let mut read = vec![false; self.query.nodes.len()];
+        for (index, node) in self.query.nodes.iter().enumerate().rev() {
+            if index != output && !read[index] {
+                continue;
+            }
+            if (index == output || matches!(node.operator, Operator::Project { .. }))
+                && self.guards_wish(node, input)?
+            {
+                return Ok(true);
+            }
+            self.schema.charge_scan(node.operator.entries() + 1)?;
+            node.operator.visit_inputs(|edge| {
+                if let Some(read) = read.get_mut(edge.node.0 as usize) {
+                    *read = true;
+                }
+            });
+        }
+        Ok(false)
+    }
+
+    fn guards_wish(&self, node: &QueryNode, input: InputId) -> Check<bool> {
+        let (function, arguments) = match &node.operator {
             Operator::ApplyWithArguments {
                 function,
                 arguments,
@@ -524,7 +544,12 @@ impl QueryCheck<'_, '_> {
     /// be left out. Only a scan leaves rows out. Every other read refuses the
     /// query.
     fn only_asks(&self, relation: RelationId) -> Check<bool> {
-        if self.schema.plan.reply(RuleId(relation.0)).is_none() {
+        if self
+            .schema
+            .plan
+            .response_field(RuleId(relation.0))
+            .is_none()
+        {
             return Ok(false);
         }
         self.schema.charge_scan(self.query.nodes.len())?;
@@ -1766,6 +1791,32 @@ pub fn numeric_window_sort(
         _ => return None,
     };
     Some((FieldId(*field), direction))
+}
+
+/// Whether a function reads only the length of its one source. No later
+/// instruction can read the array, an element, or the source relation.
+pub fn reads_only_length(
+    plan: &ExecutablePlan,
+    function: FunctionId,
+    sources: &[QueryEdge],
+) -> bool {
+    let Some(function) = plan.functions.get(function.0 as usize) else {
+        return false;
+    };
+    let body = &function.body;
+    let Some((first, rest)) = body.instructions.split_first() else {
+        return false;
+    };
+    sources.len() == 1
+        && matches!(first.operation, Operation::ArrayLen { array: ValueId(0) })
+        && rest.iter().all(|step| match &step.operation {
+            Operation::Constant { .. } | Operation::NumberCompare { .. } => true,
+            Operation::Convert { value, .. } => value.0 != 0,
+            Operation::RecordNew { fields } => fields.iter().all(|f| f.value.0 != 0),
+            Operation::ArrayNew { elements } => elements.iter().all(|v| v.0 != 0),
+            _ => false,
+        })
+        && matches!(body.exit, Exit::Return { value: Some(id) } if id.0 != 0)
 }
 
 /// The index key of a window over a sort of a stored relation's rows by one

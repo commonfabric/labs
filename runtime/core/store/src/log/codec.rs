@@ -209,7 +209,7 @@ fn skip_values(cursor: &mut Cursor<&[u8]>, count: usize) -> Option<()> {
 }
 
 impl EventOutcome {
-    /// Encodes the same verdict format for accepted and refused events.
+    /// Encodes the verdict, including the refusal class returned to the sender.
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
         encode(OUTCOME_PREFIX, self)
     }
@@ -386,6 +386,45 @@ pub(super) mod visibility {
             Index::Declared(id) => u64::from(id),
             Index::Inverse(id) => (1 << 32) | u64::from(id),
             Index::Owner => 2 << 32,
+        }
+    }
+}
+
+#[cfg(test)]
+mod recorded_class_tests {
+    use super::*;
+    use crate::{
+        log::RefusalReason,
+        schema::{
+            Role,
+            outcome::{Detail, Limit, Reason, ReasonClass, Unsupported},
+        },
+    };
+
+    #[test]
+    fn a_daily_limit_keeps_its_value_in_the_log() {
+        let detail = Detail::Limit {
+            limit: Limit::DailyCalls,
+            value: 1000,
+        };
+        let outcome = EventOutcome::Refused(RefusalReason::Denied(Reason::detailed(detail)));
+        assert_eq!(
+            EventOutcome::decode(&outcome.encode().unwrap()).unwrap(),
+            outcome
+        );
+    }
+
+    #[test]
+    fn a_verdict_keeps_the_refusal_class_and_its_case() {
+        for class in [
+            ReasonClass::Policy,
+            ReasonClass::Guard,
+            ReasonClass::Role(Role::Owner),
+            ReasonClass::ENDED,
+            ReasonClass::Unsupported(Unsupported::File),
+        ] {
+            let told = EventOutcome::Refused(RefusalReason::class(class));
+            assert_eq!(EventOutcome::decode(&told.encode().unwrap()).unwrap(), told);
         }
     }
 }

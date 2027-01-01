@@ -669,6 +669,7 @@ pub fn recomputation(
                     &make_principal((day * 86_400) as u64, &facts),
                     &[],
                     Default::default(),
+                    None,
                 );
                 check_delivery_privacy(
                     &actual.deliveries,
@@ -835,7 +836,7 @@ pub fn batch_equivalence(
             batch.index_entries_written,
             batch.change_index_entries_written,
         ),
-        (200, 200),
+        (200, 100),
     )?;
     let rows = observe(BATCH, batched.durable_votes())?;
     equal(

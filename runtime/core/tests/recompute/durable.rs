@@ -184,6 +184,7 @@ fn events(store: &mut Store, start: u32, count: u32, score: impl Fn(u32) -> i64)
                 evidence: None,
                 admitted_at_ms: 0,
                 random_seed: [1; 32],
+                provenance: None,
             })
             .collect();
         let report = sequencer
@@ -317,6 +318,7 @@ fn wake_and_first_window_are_independent_of_unrelated_history() {
                     evidence: None,
                     admitted_at_ms: 0,
                     random_seed: [1; 32],
+                    provenance: None,
                 })
                 .collect();
             sequencer
@@ -386,6 +388,7 @@ fn wake_and_first_window_are_independent_of_unrelated_history() {
 fn positioned_catch_up_reads_only_changes_inside_the_registered_key() {
     use crate::eval::invalidation::*;
     let (_file, mut store) = File::new(&window_plan(50, false));
+    store.name_index(SOURCE, INDEX).unwrap();
     events(&mut store, 1, 10000, |n| i64::from(n) + 1);
     events(&mut store, 10001, 50, |_| 1);
     let input = ViewInput::Relation { relation: REL };
@@ -665,8 +668,12 @@ fn grouped_count_feeds_the_window_after_every_edit_restart_and_rebuild() {
                                 classes: &classes,
                             };
                             // Global counts cannot answer a single instance's query.
-                            let scoped =
-                                eval.with_instance_prefix(query, s, SOURCE, &classes, [1; 32]);
+                            let index = crate::eval::indexed::InstanceIndex::new(
+                                s,
+                                SOURCE,
+                                commonfabric_core_store::binding::RowScope::space([1; 32]),
+                            );
+                            let scoped = eval.with_instance_prefix(query, &index, &classes);
                             assert!(
                                 scoped
                                     .indexed_query(
@@ -722,6 +729,7 @@ fn parked_window_reuses_only_current_ranges_and_refills_after_trim_and_expiry() 
     )
     .unwrap();
     let (_file, mut store) = File::new(&plan);
+    store.name_index(SOURCE, INDEX).unwrap();
     let mut key = key();
     key.plan = verified.hash();
     let mut views = Views::new(100, 64000);

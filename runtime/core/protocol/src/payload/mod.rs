@@ -261,7 +261,7 @@ pub use schema::projection::Edit;
 
 pub use schema::projection::Field;
 
-fn reason(input: &mut Reader) -> Result<UnavailableReason> {
+pub(crate) fn reason(input: &mut Reader) -> Result<UnavailableReason> {
     Ok(match input.byte()? {
         0 => UnavailableReason::Pending,
         1 => UnavailableReason::Syncing,
@@ -287,8 +287,20 @@ pub fn field_value(
 }
 
 pub type Changes<F> = PlanTable<(ViewId, u32), Vec<Edit<F>>>;
+
+/// An update of the row placed immediately before it in the same window.
+pub const PLACED_UPDATE: u8 = 6;
+
+/// A single label follows the value directly. The references list is empty.
+pub const SINGLE_LABEL: u8 = 2;
+pub const TEXT: u8 = 3;
+pub const WRAPPED_TEXT: u8 = 4;
+
 pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
     let mut classes = Vec::<Label>::new();
+    #[cfg(target_arch = "wasm32")]
+    let mut seen = commonfabric_core_kernel::index::Seen::default();
+    #[cfg(not(target_arch = "wasm32"))]
     let mut seen = std::collections::BTreeSet::new();
     let mut label = |input: &mut Reader| {
         let index = input.u32()? as usize;
@@ -306,16 +318,28 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
     };
     table(input, 12, |input| {
         let view = (ViewId(input.u32()?), input.u32()?);
+        let mut placed = None;
         let edits = list(input, |r| {
             let tag = r.byte()?;
+            let previous = placed.take();
             if tag == 3 {
                 return Ok(Edit::Existence(label(r)?));
             }
-            let id = id_from_bytes(&r.fixed()?);
+            if tag == 5 {
+                return Ok(Edit::Reason(optional(r, reason)?));
+            }
+            let id = if tag == PLACED_UPDATE {
+                previous.ok_or(Error::Encoding)?
+            } else {
+                id_from_bytes(&r.fixed()?)
+            };
             Ok(match tag {
                 0 => Edit::Remove(id),
-                1 => Edit::Place { id, at: r.u32()? },
-                2 | 4 => {
+                1 => {
+                    placed = Some(id);
+                    Edit::Place { id, at: r.u32()? }
+                }
+                2 | 4 | PLACED_UPDATE => {
                     let support = if tag == 4 {
                         Some(RelationId(r.u32()?))
                     } else {
@@ -324,8 +348,28 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
                     let row = optional(r, &mut label)?;
                     let fields = table(r, 5, |r| {
                         let key = r.u32()?;
-                        let value = optional(r, |r| {
-                            let (wrapped, reason, value) = field_value(r)?;
+                        let form = r.byte()?;
+                        if form == 0 {
+                            return Ok((key, None));
+                        }
+                        let (wrapped, reason, value) = match form {
+                            1 | SINGLE_LABEL => field_value(r)?,
+                            TEXT | WRAPPED_TEXT => {
+                                let bytes = blob(r)?;
+                                let text =
+                                    std::str::from_utf8(bytes).map_err(|_| Error::Encoding)?;
+                                if text.encode_utf16().count() > crate::MAX_STRING_UNITS {
+                                    return Err(Error::Limit);
+                                }
+                                (
+                                    form == WRAPPED_TEXT,
+                                    None,
+                                    Some(schema::Value::Text(bytes.to_vec())),
+                                )
+                            }
+                            _ => return Err(Error::Encoding),
+                        };
+                        let (labels, references) = if form == 1 {
                             let labels = list(r, &mut label)?;
                             if reason.is_some() && labels.len() != 1 {
                                 return Err(Error::Encoding);
@@ -339,15 +383,20 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
                                 previous = Some(id);
                                 Ok((id, RelationId(r.u32()?)))
                             })?;
-                            Ok(F::from(Field {
+                            (labels, references)
+                        } else {
+                            (vec![label(r)?], Default::default())
+                        };
+                        Ok((
+                            key,
+                            Some(F::from(Field {
                                 wrapped,
                                 reason,
                                 value,
                                 labels,
                                 references,
-                            }))
-                        })?;
-                        Ok((key, value))
+                            })),
+                        ))
                     })?;
                     Edit::Update {
                         support,

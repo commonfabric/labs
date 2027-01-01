@@ -1,6 +1,9 @@
 //! Captures durable prior values and applies them in reverse batch order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::BufReader,
+};
 
 use crate::{
     binding::{
@@ -27,6 +30,37 @@ pub fn read_batch(
 ) -> Result<Option<BatchRecord>> {
     check_generation(snapshot.db(), generation)?;
     read_batch_from(snapshot.db(), batch, |_| true).map(|r| r.map(|(record, _)| record))
+}
+
+/// Row and plane changes in a retained batch, without its replay inputs.
+pub struct BatchChanges {
+    pub prior_rows: Vec<PriorRowChange>,
+    pub plane_records: Vec<PlaneRecord>,
+}
+
+/// Reads the changes only if the stored record fits the caller's byte budget.
+/// A missing or larger record gives no shortcut over a full evaluation.
+pub fn batch_changes(
+    snapshot: &Snapshot<'_>,
+    generation: u64,
+    batch: u64,
+    max_bytes: usize,
+) -> Result<Option<BatchChanges>> {
+    let db = snapshot.db();
+    check_generation(db, generation)?;
+    let records = db.query(
+        "SELECT record FROM batch_log WHERE batch = ? AND length(record) <= ?",
+        params![sql_position(batch)?, max_bytes],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
+    let Some(bytes) = records.first() else {
+        return Ok(None);
+    };
+    let (record, _) = decode_at(batch, bytes)?;
+    Ok(Some(BatchChanges {
+        prior_rows: record.prior_rows,
+        plane_records: record.plane_records,
+    }))
 }
 
 /// Checks catalog references and embedded plans before upgrading a store (STORE-71).
@@ -163,18 +197,15 @@ pub(crate) fn trim_one(
         )?;
     }
     let next = floor + 1;
-    if !db
-        .query(
-            "SELECT 1 FROM sqlite_schema WHERE name='retired_instances'",
-            [],
-            |_| Ok(()),
-        )?
-        .is_empty()
-    {
-        db.execute(
-            "DELETE FROM retired_instances WHERE removed_batch <= ?",
-            [next],
-        )?;
+    for (table, batch) in [
+        ("retired_instances", "removed_batch"),
+        ("moved_instances", "moved_batch"),
+    ] {
+        let present = "SELECT 1 FROM sqlite_schema WHERE name=?";
+        if !db.query(present, [table], |_| Ok(()))?.is_empty() {
+            let delete = format!("DELETE FROM {table} WHERE {batch} <= ?");
+            db.execute(&delete, [next])?;
+        }
     }
     db.execute(
         "INSERT INTO meta VALUES ('history_floor', ?)
@@ -298,7 +329,12 @@ pub fn last_time(snapshot: &Snapshot<'_>) -> Result<i64> {
 
 /// Reads only a batch header, without decoding its changes or inputs.
 pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
-    let header = db.run(|connection| {
+    Ok(read_sized_header(db, batch)?.0)
+}
+
+/// Reads a batch header and the size of the whole record in bytes.
+pub(super) fn read_sized_header(db: &Database, batch: u64) -> Result<(Header, u64)> {
+    let (header, size) = db.run(|connection| {
         let mut record = connection.blob_open(
             DatabaseName::Main,
             "batch_log",
@@ -306,16 +342,19 @@ pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
             sql_position(batch)?,
             true,
         )?;
-        let header = super::codec::decode_header(&mut record)?;
+        // A header has an entry for every partition. Without the buffer, each
+        // number of it would be a read of its own.
+        let header = super::codec::decode_header(&mut BufReader::new(&mut record))?;
+        let size = record.len() as u64;
         record.close()?;
-        Ok(header)
+        Ok((header, size))
     })?;
     if header.batch != batch {
         return Err(Error::Format(
             "Batch record number differs from its table key",
         ));
     }
-    Ok(header)
+    Ok((header, size))
 }
 
 /// Reconstructs the latest state within both clocks of a delivered render.
@@ -404,6 +443,9 @@ pub fn rebuild_render(
     let mut boundary = None;
     let rows = rewind(snapshot, head, batch, relations, None, |record| {
         for plane in &record.plane_records {
+            if let super::PlaneRecord::Membership { previous } = plane {
+                boundary = Some(previous.saturating_add(1));
+            }
             if let super::PlaneRecord::Space { record, .. } = plane
                 && let Some(position) = crate::space::replay::Changes::first_member_change(record)?
             {
@@ -607,7 +649,7 @@ fn check_generation(db: &Database, expected: u64) -> Result<()> {
     Ok(())
 }
 
-fn decode_at(batch: u64, bytes: &[u8]) -> Result<(BatchRecord, bool)> {
+pub(super) fn decode_at(batch: u64, bytes: &[u8]) -> Result<(BatchRecord, bool)> {
     let (record, external) = super::codec::decode_stored(bytes)?;
     if record.header.batch != batch {
         return Err(Error::Format(
@@ -631,12 +673,18 @@ pub(crate) fn head_batch(db: &Database) -> Result<u64> {
     Ok(head)
 }
 
+/// Decodes an optional little-endian u64 metadata counter. An absent key
+/// starts at zero.
+pub(crate) fn decode_meta(value: Option<[u8; 8]>) -> u64 {
+    value.map_or(0, u64::from_le_bytes)
+}
+
 /// Reads the shared little-endian u64 metadata format.
 pub(crate) fn meta(db: &Database, key: &str) -> Result<u64> {
     let mut values = db.query("SELECT v FROM meta WHERE k = ?", [key], |row| {
         row.get::<_, [u8; 8]>(0)
     })?;
-    Ok(values.pop().map_or(0, u64::from_le_bytes))
+    Ok(decode_meta(values.pop()))
 }
 
 /// Checks the signed range of SQLite batch and version columns.

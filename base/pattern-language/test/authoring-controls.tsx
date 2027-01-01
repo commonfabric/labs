@@ -3,6 +3,7 @@
 import {
   type Anchor,
   anchorsOf,
+  type BlobRef,
   type Default,
   type FieldAnchors,
   handler,
@@ -37,6 +38,12 @@ export const displayControls = (state: Picked) => {
         Note
       </cf-text>
       <cf-separator orientation="vertical" decorative />
+      <cf-progress value={state.count} max={10} />
+      <cf-progress indeterminate />
+      <cf-hover-reveal revealed={state.count > 2}>
+        Message
+        <cf-text slot="actions">React</cf-text>
+      </cf-hover-reveal>
       <cf-chip
         label={state.picked}
         color="primary"
@@ -62,6 +69,15 @@ export const displayControls = (state: Picked) => {
       <cf-chip variant="primary" />
       {/* @ts-expect-error A heading level is a number. */}
       <cf-heading level="2" />
+      {/* @ts-expect-error A progress value is a number. */}
+      <cf-progress value="60" />
+      {/* @ts-expect-error A progress bar takes no minimum. */}
+      <cf-progress min={1} />
+      <cf-tones notes="440" />
+      {/* @ts-expect-error Only a listener chooses whether tones are muted. */}
+      <cf-tones notes="440" muted />
+      {/* @ts-expect-error The actions are revealed or not. */}
+      <cf-hover-reveal revealed="always" />
       {/* @ts-expect-error A list item's click carries no value. */}
       <cf-list-item oncf-click={needsValue(state)} />
       {/* @ts-expect-error The pattern set the label, so the click does not echo it. */}
@@ -261,5 +277,66 @@ export const inputControls = (
     <input type={state.picked} onInput={check} />
     {/* @ts-expect-error Inputs supply no label. */}
     <input onInput={pickLabel(state)} />
+  </div>
+);
+
+/** An arrow combines what the event sends with a value of the view. */
+export const eventArrows = (
+  s: { round: number; label: string },
+  note: Verb<{ round: number; text: string }>,
+  tick: Verb<{ round: number; on: boolean }>,
+  attach: Verb<{ round: number; files: { file: BlobRef; name: string }[] }>,
+  pin: Verb<{ x?: number; y?: number }>,
+  put: Verb<{ x: number }>,
+  move: Verb<{ card: { title: string }; x?: number }>,
+) => (
+  <div onPointerMove={(e) => pin({ x: e.fractionX, y: e.fractionY })}>
+    {/* @ts-expect-error The place in the window tells the element's size. */}
+    <p onPointerMove={(e) => put({ x: e.x })} />
+    <button
+      type="button"
+      onClick={(e) => pin({ x: e.fractionX, y: e.fractionY })}
+    />
+    <cf-drop-zone
+      oncf-drop={(e) => move({ card: e.detail.sourceCell, x: e.fractionX })}
+    />
+    <cf-drop-zone
+      // @ts-expect-error A drop outside of the layout has no place.
+      oncf-drop={(e) => put({ x: e.fractionX })}
+    />
+    <p onPointerDown={({ fractionX }) => pin({ x: fractionX, y: 0 })} />
+    <button
+      type="button"
+      // @ts-expect-error A press with the keyboard has no place.
+      onClick={(e) => put({ x: e.fractionX })}
+    />
+    <input onChange={(e) => note({ round: s.round, text: e.value })} />
+    <input
+      type="date"
+      onInput={(e) => note({ round: s.round, text: e.value })}
+    />
+    <input
+      type="checkbox"
+      onChange={(e) => tick({ round: s.round, on: e.checked })}
+    />
+    <textarea onInput={(e) => note({ round: s.round, text: e.value })} />
+    <select onChange={(e) => note({ round: s.round, text: e.value })} />
+    <cf-input oncf-submit={(e) => note({ round: s.round, text: e.value })} />
+    <cf-message-input
+      oncf-send={({ message }) => note({ round: s.round, text: message })}
+    />
+    <cf-checkbox
+      oncf-change={(e) => tick({ round: s.round, on: e.checked })}
+    />
+    <cf-file oncf-files={(e) => attach({ round: s.round, files: e.files })} />
+    <cf-message-input
+      // @ts-expect-error The event sends its message directly.
+      oncf-send={(e) => note({ round: s.round, text: e.detail.message })}
+    />
+    <input
+      type="checkbox"
+      // @ts-expect-error A checkbox supplies checked.
+      onChange={(e) => note({ round: s.round, text: e.value })}
+    />
   </div>
 );

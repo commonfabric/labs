@@ -5,6 +5,7 @@ import {
   apt,
   type Capability,
   COMMON_CAPABILITIES,
+  type Exec,
   execOf,
   exported,
   onPath,
@@ -12,6 +13,7 @@ import {
   succeeds,
 } from "@commonfabric/ci/capabilities";
 import { cargoCapability } from "@commonfabric/ci/cargo";
+import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
   darwinLibfusePaths,
   LINUX_LIBFUSE_PATHS,
@@ -122,7 +124,55 @@ const binaryen: LabsCapability = {
 };
 
 /**
- * The Playwright WebKit the shell's host tests drive, at the version of
+ * The most seconds one command that installs WebKit may take. The commands
+ * take less than a minute from a server that answers.
+ */
+const WEBKIT_BOUND_SECONDS = 240;
+
+/** The most tries in a row to install WebKit that may fetch nothing. */
+const WEBKIT_TRIES = 3;
+
+/** Where `apt-get` keeps what it fetched, also a part of a package. */
+const APT_ARCHIVES = "/var/cache/apt/archives";
+
+/**
+ * Runs a command that installs `what` in `cwd` until it succeeds. Its output
+ * goes to the job's log, so a stall shows how far the command got. `fetched`
+ * says how much the tries so far have left for the next one. A slow server can
+ * need many tries, and only a try that leaves nothing new counts.
+ *
+ * @throws where `WEBKIT_TRIES` tries in a row fail and leave nothing new.
+ */
+async function repeated(
+  exec: Exec,
+  what: string,
+  [command, ...args]: readonly string[],
+  cwd: string,
+  fetched: () => Promise<number>,
+): Promise<void> {
+  let before = await fetched();
+  for (let tries = 1;; tries++) {
+    try {
+      await exec(command!, args, { cwd, inheritOutput: true });
+      return;
+    } catch (error) {
+      const now = await fetched();
+      if (now > before) tries = 0;
+      before = now;
+      if (tries < WEBKIT_TRIES) continue;
+      throw new Error(
+        `could not install ${what}: each of ${WEBKIT_TRIES} tries failed or ` +
+          `took more than ${WEBKIT_BOUND_SECONDS}s and fetched nothing that ` +
+          `the next one could use, and what they said is in the log above: ` +
+          describeFailure(error),
+        { cause: error },
+      );
+    }
+  }
+}
+
+/**
+ * The Playwright WebKit that the native WebKit tests drive, at the version of
  * Playwright the client pins, with the system libraries it needs.
  */
 const webkit: LabsCapability = {
@@ -147,22 +197,59 @@ const webkit: LabsCapability = {
       if (pinned === undefined) {
         throw new Error("runtime/client/deno.jsonc pins no playwright-core");
       }
+      // The servers that WebKit and the libraries it needs come from can
+      // stall, so `timeout` bounds both commands. The lane has no permission
+      // to signal what `sudo` started, so `timeout` runs inside `sudo`, and
+      // `env` hands on the search path that `sudo` replaces.
+      const bound = ["timeout", "--kill-after=30", `${WEBKIT_BOUND_SECONDS}`];
+      const searchPath = `PATH=${Deno.env.get("PATH") ?? ""}`;
       // Deno's Node layer stops while Playwright unpacks WebKit, so Node
       // installs it.
-      await execOf(context)("npx", [
-        "-y",
-        pinned,
-        "install",
-        "--with-deps",
-        "webkit",
-      ], { cwd: client });
+      const playwright = `npx -y ${pinned}`;
+      const exec = execOf(context);
+      // A try that is stopped can leave a package half installed, and `apt-get`
+      // installs nothing until `dpkg` has finished that package.
+      await repeated(
+        exec,
+        "the libraries of WebKit",
+        [
+          "sudo",
+          ...bound,
+          "env",
+          searchPath,
+          "sh",
+          "-c",
+          `dpkg --configure -a && ${playwright} install-deps webkit`,
+        ],
+        client,
+        async () => {
+          const du = ["du", "--summarize", "--bytes", APT_ARCHIVES];
+          const size = Number.parseInt(await exec("sudo", du));
+          if (Number.isNaN(size)) throw new Error("`du` printed no size");
+          return size;
+        },
+      );
+      await repeated(
+        exec,
+        "WebKit",
+        [...bound, ...playwright.split(" "), "install", "webkit"],
+        client,
+        // Playwright starts its download from the beginning each time.
+        () => Promise.resolve(0),
+      );
     }
     return exported({});
   },
 };
 
-/** The Rust toolchain the CI library provides, at what each workspace pins. */
-const toolchain = cargoCapability([".", "runtime/core"]);
+/**
+ * The Rust toolchain the CI library provides, at what each workspace pins: the
+ * runtime's, and the fixture that the CI library's own Cargo tests copy.
+ */
+const toolchain = cargoCapability([
+  "base/ci/test/cargo/fixture",
+  "runtime/core",
+]);
 
 /**
  * That toolchain, with the Cargo builds of every batch needing it pointed at

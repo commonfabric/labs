@@ -115,6 +115,7 @@ function declarations(ts: typeof TS) {
   register(registry);
   // Controls implemented by host bindings carry their declaration in JSX.
   const hostTags = new Set([
+    "cf-access",
     "cf-cell-link",
     "cf-code-editor",
     "cf-profile-badge",
@@ -130,12 +131,11 @@ function declarations(ts: typeof TS) {
     "cf-tab-list",
     "cf-tab",
     "cf-tab-panel",
-    "cf-cfc-authorship",
+    "cf-author",
     "cf-cfc-label",
     "cf-custody-answer",
     "cf-empty-state",
     "cf-image-input",
-    "cf-link-preview",
     "cf-message-input",
   ]);
   const sinkTags = new Set<string>();
@@ -197,6 +197,7 @@ function declarations(ts: typeof TS) {
   // These controls are declared for compiled views alone, either as a type
   // literal or as one that replaces the host attributes it intersects with.
   const rowDeclared = [
+    "cf-access",
     "cf-principal",
     "cf-principal-input",
     "cf-person-input",
@@ -206,6 +207,9 @@ function declarations(ts: typeof TS) {
     "cf-text",
     "cf-heading",
     "cf-separator",
+    "cf-progress",
+    "cf-tones",
+    "cf-hover-reveal",
     "cf-chip",
     "cf-list-item",
     "cf-map",
@@ -341,21 +345,9 @@ describe("T-LANG-20", () => {
           "data-authorship-card": "?string",
         },
       },
-      "cf-cfc-authorship": {
-        "element": "CFCFCAuthorship",
-        "attributes": {
-          "$author": "?CfcBinding",
-          "$value": "CfcBinding",
-          "data-authorship-surface": "?string",
-          "data-badge-placement": '?"start" | "end"',
-          "allowLiteralText": "?boolean",
-          "author": "?CfcBinding",
-          "authorName": "?string",
-          "avatar": "?string",
-          "badgePlacement": '?"start" | "end"',
-          "requiredTextIntegrity": "?AuthorshipClaim",
-          "verifyTextIntegrity": "?boolean",
-        },
+      "cf-author": {
+        "element": "CFAuthor",
+        "attributes": { "$value": "CfcBinding" },
       },
       "cf-cfc-label": {
         "element": "CFCFCLabel",
@@ -483,7 +475,7 @@ describe("T-LANG-20", () => {
       "cf-avatar": "CFAvatar",
       "cf-badge": "CFBadge",
       "cf-card": "CFCard",
-      "cf-cfc-authorship": "CFCFCAuthorship",
+      "cf-author": "CFAuthor",
       "cf-cfc-label": "CFCFCLabel",
       "cf-code-editor": "CFCodeEditor",
       "cf-custody-answer": "CFCustodyAnswer",
@@ -513,6 +505,73 @@ describe("T-LANG-20", () => {
       "Writable.set",
     ]);
   });
+});
+
+/** Drawn by the binding of its value, into an element without a class. */
+const boundAlone = ["cf-code-editor"];
+
+/**
+ * Names that the verifier admits and that show nothing but their own content.
+ * Take a name out once the browser has a component for it, or once the
+ * verifier no longer admits it.
+ */
+const undrawn = [
+  "cf-cfc-authorship",
+  "cf-cfc-label",
+  "cf-cfc-render-boundary",
+  "cf-custody-answer",
+  "cf-fab",
+  "cf-image-input",
+  "cf-link-preview",
+  "cf-pattern-install",
+  "cf-render",
+  "cf-tags",
+];
+
+/** Registered for the parts that an iframe pattern compiles to. */
+const inserted = ["cf-iframe"];
+
+// The unit lane reads only this package.
+const readable =
+  (await Deno.permissions.query({ name: "read", path: root })).state ===
+    "granted";
+describe("component names", () => {
+  it(
+    "are registered in the browser when the verifier admits them, apart from the listed ones",
+    {
+      ignore: !readable,
+    },
+    () => {
+      /** Returns the names in the part of a source file that `part` matches. */
+      const namesIn = (file: string, part: RegExp) => {
+        const [text] = part.exec(Deno.readTextFileSync(path(file))) ?? [];
+        if (!text) throw new Error("Missing component names in " + file);
+        return text.replace(/^\s*\/\/.*/gm, "").match(/cf-[a-z0-9-]+/g)!;
+      };
+      const admitted = namesIn(
+        "runtime/core/verify/src/plan/sections.rs",
+        /const COMPONENTS: &str = "[^"]+"/,
+      );
+      const registered = [
+        ...namesIn(
+          "runtime/ui/src/v2/row-components.ts",
+          /\n {2}register\(\{[^}]+\}/,
+        ),
+        ...namesIn(
+          "runtime/client/src/bindings/controls.ts",
+          /const ROW_CONTROLS = \[[^\]]+\]/,
+        ),
+        ...namesIn(
+          "runtime/client/src/bindings/tabs.ts",
+          /const tags = \[[^\]]+\]/,
+        ),
+      ];
+      expect(admitted.filter((name) => !registered.includes(name)).sort())
+        .toEqual([...boundAlone, ...undrawn].sort());
+      expect(registered.filter((name) => !admitted.includes(name)))
+        .toEqual(inserted);
+    },
+  );
 });
 
 describe("T-LANG-3", () => {

@@ -1,6 +1,8 @@
 //! The reserved space instance. The directory opens it under the space
 //! writer lock before routing any messages or evaluating stored plans.
 
+mod access;
+pub use access::{HandlerMembership, access_acts, captured_principal};
 pub mod admin;
 mod collections;
 pub use collections::{collection_defaults, initial_occurrence};
@@ -9,6 +11,7 @@ pub mod following;
 mod invitations;
 mod projection;
 mod published;
+mod recompile;
 pub use published::PublishedRoles;
 pub mod requests;
 mod sender;
@@ -16,9 +19,9 @@ mod transaction;
 mod verbs;
 mod views;
 
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
-use commonfabric_core_ir::plan::LineageId;
+use commonfabric_core_ir::plan::{LineageId, PlanHash};
 use commonfabric_core_store::{
     binding::{Error, Result, Store},
     schema::outcome::ReasonClass,
@@ -31,6 +34,7 @@ pub use commonfabric_core_store::{
 };
 pub use evidence::*;
 pub use invitations::*;
+pub use recompile::*;
 pub use sender::*;
 pub use transaction::Call;
 pub use verbs::*;
@@ -38,6 +42,9 @@ pub use views::*;
 
 /// Reserved entity selected before any plan lookup (SPACE-16, SPACE-21).
 pub const SPACE_INSTANCE: &str = "~space";
+
+/// Owner statements visible to every reader of the space (LIFE-91).
+pub const RUNTIME_UPDATE_STATEMENTS: (u32, &str) = (19, "runtimeUpdateStatements");
 
 /// Fixed views exposed by the reserved entity.
 pub const SPACE_VIEWS: [&str; 14] = [
@@ -82,11 +89,13 @@ pub struct SpaceInstance {
     metadata: Space,
     founder: PrincipalId,
     journal: Option<transaction::IngressJournal>,
-    sender_role_enabled: bool,
     position: u64,
     admin: admin::Administration,
     settings: InvitationSettings,
     changes: OnceLock<Vec<MembershipChange>>,
+    /// For each plan that a followed release brought, the plan of the last such
+    /// release.
+    releases: OnceLock<BTreeMap<PlanHash, PlanHash>>,
     last_change: Option<MembershipChange>,
     call: Option<Call>,
     signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
@@ -109,7 +118,7 @@ impl SpaceInstance {
     }
 
     /// Rebuilds only derived indexes on wake. SQLite owns all retry decisions.
-    pub fn open(store: Store, sender_role_enabled: bool) -> Result<Self> {
+    pub fn open(store: Store, _sender_role_enabled: bool) -> Result<Self> {
         let genesis = store
             .space_genesis()?
             .ok_or(Error::Format("Missing space genesis"))?;
@@ -126,12 +135,12 @@ impl SpaceInstance {
                 deleted: false,
             },
             store,
-            sender_role_enabled,
             position: 0,
             admin: Default::default(),
             settings: Default::default(),
             last_change: None,
             changes: OnceLock::new(),
+            releases: OnceLock::new(),
             call: None,
             signer: None,
             fenced: false,
@@ -139,6 +148,32 @@ impl SpaceInstance {
         space.refresh_members()?;
         space.open_admin()?;
         Ok(space)
+    }
+
+    /// The space as it is now, for a read on `store`, which is a copy of this
+    /// space's store. What the space computes on demand is empty in it, because
+    /// a value from an earlier position must not reach the space.
+    pub fn reading_copy(&self, store: Store) -> Self {
+        Self {
+            store,
+            metadata: self.metadata,
+            founder: self.founder,
+            journal: None,
+            position: self.position,
+            admin: self.admin.reading_copy(),
+            settings: self.settings,
+            changes: OnceLock::new(),
+            releases: OnceLock::new(),
+            last_change: self.last_change,
+            call: None,
+            signer: None,
+            fenced: self.fenced,
+        }
+    }
+
+    /// The saved plans of the space, to compare with those of a later moment.
+    pub fn code(&self) -> Code {
+        Code(self.admin.versions.clone())
     }
 
     /// Returns the store for reads made under the directory's writer turn.
@@ -222,15 +257,28 @@ impl SpaceInstance {
 
     /// Resolves each use, including commit, against the current relation.
     pub fn role(&self, principal: PrincipalId) -> Option<Role> {
-        // RULING-PENDING(SPACE-23). A tombstone hides even the former owner.
+        // A tombstone hides even the former owner.
         if self.metadata.deleted || self.fenced {
             return None;
         }
-        role(self.store.members(), principal, self.sender_role_enabled)
+        role(self.store.members(), principal)
     }
 
     fn require_role(&self, principal: PrincipalId) -> std::result::Result<Role, ReasonClass> {
         self.role(principal).ok_or(ReasonClass::NotFound)
+    }
+
+    /// The role of `principal`, if it is `needed` or a higher one.
+    fn require(
+        &self,
+        principal: PrincipalId,
+        needed: Role,
+    ) -> std::result::Result<Role, ReasonClass> {
+        let role = self.require_role(principal)?;
+        if role < needed {
+            return Err(ReasonClass::missing_role(Some(role), needed));
+        }
+        Ok(role)
     }
 }
 
@@ -251,6 +299,7 @@ impl From<commonfabric_core_store::members::Change> for MembershipChange {
                 Cause::Redemption(id) => ChangeCause::Redemption(id),
                 Cause::Projection => ChangeCause::Projection,
             },
+            pattern: c.pattern,
             surface: c.evidence.map(|e| e.surface),
             evidence_digest: c.evidence.map(|e| e.digest),
         }

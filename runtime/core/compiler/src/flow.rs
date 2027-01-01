@@ -127,6 +127,9 @@ pub(crate) struct Assignment {
 #[derive(Clone)]
 pub(crate) struct Sink {
     pub write: bool,
+    pub membership: bool,
+    /// The write depends on the label of the value that it replaces.
+    pub observes_replaced: bool,
     /// Only a direct assignment to the current handler's state.
     pub direct: Option<Assignment>,
     pub site: InstructionSite,
@@ -141,6 +144,8 @@ pub(crate) struct Sink {
     /// checks each write against that one.
     pub earlier: Rc<Trace>,
     pub ceiling: Vec<PolicyId>,
+    /// The writer policy of the field or collection membership being changed.
+    pub writers: Option<PolicyId>,
     pub dynamic: bool,
 }
 
@@ -164,13 +169,14 @@ impl<'a> Batch<'a> {
         budget: &mut Budget,
     ) -> Result<Self, Error> {
         let mut restricted = false;
-        // Admission observes the prior labels of overwritten fields.
-        // Different ceilings can make even two constant writes depend
+        // Some writes observe the label of the value that they replace.
+        // Different ceilings can then make even two constant writes depend
         // on live storage. The source report sees only declared reads.
         let mut writes = sinks.iter().filter(|s| s.write);
-        let mut live_admission = writes
-            .next()
-            .is_some_and(|first| writes.any(|s| s.ceiling != first.ceiling));
+        let mut live_admission = sinks.iter().any(|s| s.observes_replaced)
+            && writes
+                .next()
+                .is_some_and(|first| writes.any(|s| s.ceiling != first.ceiling));
         for read in branch.iter().chain(
             sinks
                 .iter()
@@ -197,7 +203,7 @@ impl<'a> Batch<'a> {
 pub(crate) struct DeclaredLabel {
     pub(crate) fixed: Option<kernel::Label>,
     pub(crate) runtime: bool,
-    /// Number of clauses, alternatives and principal bytes in the fixed part.
+    /// Number of clauses, alternatives and parameter bytes in the fixed part.
     pub(crate) work: usize,
 }
 
@@ -217,6 +223,10 @@ impl DeclaredLabel {
         for clause in &policy.confidentiality.clauses {
             work += 1;
             for atom in &clause.alternatives {
+                if let Some((kind, source)) = atom.caveat() {
+                    work += 1 + kind.len() + source.len();
+                    continue;
+                }
                 let [AtomParameter::Principal { value }] = atom.parameters.as_slice() else {
                     return Self::RUNTIME;
                 };
@@ -251,6 +261,10 @@ fn lower_bound(policy: &PolicyDef, public_destination: bool) -> Option<kernel::L
     for clause in &policy.confidentiality.clauses {
         let mut alternatives = vec![];
         for atom in &clause.alternatives {
+            if let Some((kind, source)) = atom.caveat() {
+                alternatives.push(kernel::Atom::caveat(kind, source)?);
+                continue;
+            }
             let name = match atom.parameters.as_slice() {
                 [AtomParameter::Principal { value }] => {
                     std::str::from_utf8(value.index_key()).ok()?.to_owned()
@@ -341,6 +355,12 @@ pub(crate) fn whole(
     value.retain(|read| partial.is_empty() || !partial.contains(&read.place()));
     expand(&mut value, bindings, budget)?;
     Ok(value)
+}
+
+/// Whether a declared policy lets everyone read.
+pub(crate) fn is_public(policy: &PolicyDef) -> bool {
+    lower_bound(policy, true)
+        .is_some_and(|label| kernel::can_write(&label, &kernel::Label::default()))
 }
 
 /// A property of a component that takes public data only.
@@ -543,6 +563,11 @@ fn verdict(
         kernel::FlowVerdict::NotStatic => Decision::DecidedAtRunTime,
         kernel::FlowVerdict::Refused => Decision::Refused,
     };
+    // An output is no write. It carries the label of what it shows, so without
+    // declared readers of its own, the kernel decides where somebody reads it.
+    if decision == Decision::Refused && !sink.write && sink.ceiling.is_empty() {
+        decision = Decision::DecidedAtRunTime;
+    }
     // A join can include a read from an arm that never reaches the
     // assignment. Ask the kernel again with the emitted policies on a
     // reaching path. The full traces and executable claims stay intact.
@@ -637,8 +662,34 @@ fn verdict(
                 ));
             }
         }
-        at.message =
-            format!("{message}. Write to a destination with the same readers as the source.");
+        let target = labels[src.len()..]
+            .iter()
+            .flatten()
+            .fold(kernel::Label::default(), |a, b| kernel::join_labels(&a, b));
+        let mut source = None;
+        use crate::advice::ReadRole;
+        for (trace, role) in [
+            (&sink.value, ReadRole::Value),
+            (&sink.destination, ReadRole::Destination),
+            (&sink.branch, ReadRole::Branch),
+        ] {
+            if let Some(i) = trace.iter().find(|i| {
+                i.policy
+                    .and_then(|id| {
+                        lower_bound(
+                            &definitions[&PolicyId(id)],
+                            guest && target.confidentiality.is_empty(),
+                        )
+                    })
+                    .is_some_and(|label| !kernel::can_write(&label, &target))
+            }) {
+                source = Some((i.read.as_str(), role));
+                break;
+            }
+        }
+        let place = sink.name.strip_prefix("write to ").unwrap_or(&sink.name);
+        let fix = crate::advice::write(place, source, sink.membership);
+        at.message = format!("{message}. {fix}");
         at.severity = Severity::Error;
         return Err(at);
     }
@@ -794,7 +845,7 @@ pub(crate) fn derive(
                     effects.reads.relations.insert(relation);
                     effects.reads.fields.insert(FieldUse {
                         relation,
-                        field: ExecutablePlan::REPLY,
+                        field: plan.response_field(*rule).expect("request rule"),
                     });
                 }
                 Operation::SendVerb { reference, .. } => {
@@ -805,6 +856,9 @@ pub(crate) fn derive(
                 Operation::InstanceCreate { sub_plan, .. }
                 | Operation::InstanceCreateRef { sub_plan, .. } => {
                     effects.creates_instances.insert(*sub_plan);
+                }
+                Operation::Space { action, .. } => {
+                    effects.sends.insert(EventTarget::Space { action: *action });
                 }
                 Operation::SendMember {
                     interface, verb, ..

@@ -79,6 +79,82 @@ fn handle_in(text: &str) -> String {
         .to_owned()
 }
 
+#[test]
+fn one_field_cannot_name_two_references_in_a_part() {
+    use harness_records::{OutcomePart, PartPlace};
+    let mut out = found(IDENTITY);
+    out.labels = vec![secret("alice")];
+    out.parts = vec![OutcomePart {
+        at: PartPlace::Field("/note".into()),
+        label: 0,
+        origin: None,
+    }];
+    out.referents.push(referent("of:another"));
+    out.view
+        .as_mut()
+        .unwrap()
+        .field_referents
+        .push(FieldReferent {
+            pointer: "/note".into(),
+            referent: 1,
+        });
+    assert_eq!(
+        out.resolve_parts(&Label::default(), |l, _| Some(l.clone()))
+            .err(),
+        Some("Duplicate reference position in a tool part.")
+    );
+}
+
+#[tokio::test]
+async fn a_withheld_reference_cannot_change_visible_text_or_the_next_reference() {
+    use harness_records::{OutcomePart, PartPlace};
+    for identity in [IDENTITY, "of:another"] {
+        let find = tool_with(descriptor("find", ToolEffect::Read), move |_| {
+            let mut out = found(identity);
+            let view = out.view.as_mut().unwrap();
+            view.text = vec![
+                Span::Text(format!("{IDENTITY} in {SPACE} ")),
+                Span::Referent(1),
+            ];
+            view.fields = Some(json!({"note":"placeholder", "candidate":IDENTITY}));
+            let mut visible = referent("of:visible");
+            visible.space = None;
+            out.referents.push(visible);
+            out.labels = vec![secret("alice")];
+            out.parts = vec![OutcomePart {
+                at: PartPlace::Field("/note".into()),
+                label: 0,
+                origin: None,
+            }];
+            Ok(out)
+        });
+        let world = World::new(profile(), vec![find]);
+        world
+            .script
+            .push([calls(&[("find", json!({}))]), says("done")]);
+        let session = world.open("one").await;
+        world
+            .turn(&session, vec![part(PromptRole::Context, "find it")])
+            .await;
+
+        let calls = world.outcomes(&session);
+        let view = calls[0].record.outcome.view.as_ref().unwrap();
+        let handles = world.store.handles(&session).unwrap();
+        assert_eq!(handles.len(), 2);
+        let visible = handles
+            .iter()
+            .find(|e| e.referent.identity == "of:visible")
+            .unwrap();
+        assert_eq!(
+            view.text,
+            format!("{IDENTITY} in {SPACE} {}", visible.handle.as_str())
+        );
+        let fields = view.fields.as_ref().unwrap();
+        assert_eq!(fields["candidate"], IDENTITY);
+        assert!(fields["note"]["withheld"].is_string());
+    }
+}
+
 #[tokio::test]
 async fn t_agent_8_a_model_is_shown_a_handle_and_no_identifier() {
     let world = World::new(profile(), tools());
@@ -757,12 +833,8 @@ async fn agent_37_a_referent_returned_again_with_a_higher_label_keeps_its_handle
         ],
         |config| {
             config.profiles.insert("helper".into(), helper);
-            config
-                .destinations
-                .insert("example.com".into(), Label::default());
         },
     );
-    world.script.support.lock().unwrap().service = secret("alice");
     world.script.push([
         calls(&[("find", json!({ "secret": false }))]),
         calls(&[("find", json!({ "secret": true }))]),
@@ -811,4 +883,48 @@ async fn agent_37_a_referent_returned_again_with_a_higher_label_keeps_its_handle
         })
         .collect();
     assert_eq!(refused.len(), 2);
+}
+
+#[tokio::test]
+async fn a_request_handle_is_bound_to_its_recorded_input_across_retries() {
+    use harness_records::{CallerRecord, RawJson};
+    let find = tool_with(descriptor("find", ToolEffect::Read), |_| {
+        let mut result = found(IDENTITY);
+        result.referents[0].label = Some(secret("alice"));
+        Ok(result)
+    });
+    let mut owner = profile();
+    owner.ceiling = secret("alice");
+    let world = World::new(owner, vec![find]);
+    let mut request = world.request("request");
+    let note = referent(IDENTITY);
+    request.idempotency_key = Some("cf-request:notes".into());
+    request.caller = Some(
+        CallerRecord::try_from(RawJson::encode(&json!({"note":note.request_digest()})).unwrap())
+            .unwrap(),
+    );
+    let session = world.harness.open(request).await.unwrap().session;
+    let mint = |name, input| world.harness.request_handle(&session, name, input);
+    assert!(mint("other", note.clone()).is_err());
+    assert!(mint("note", referent("of:another")).is_err());
+    let first = mint("note", note.clone()).unwrap();
+    assert_eq!(first, mint("note", note.clone()).unwrap());
+    world
+        .script
+        .push([calls(&[("find", json!({}))]), says("found")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "find it")])
+        .await;
+    let saved = world.store.handles(&session).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].handle, first);
+    assert_eq!(saved[0].initial.as_ref().unwrap().label, note.label);
+    assert_eq!(saved[0].referent.label, Some(secret("alice")));
+    let regular = world.open("regular").await;
+    assert!(
+        world
+            .harness
+            .request_handle(&regular, "note", note)
+            .is_err()
+    );
 }

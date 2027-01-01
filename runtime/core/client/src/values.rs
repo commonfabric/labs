@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::plan::{Bytes, Number, PlanHash, Text};
+use commonfabric_core_kernel::{Clause, Stated};
 use commonfabric_core_protocol::argument::{Argument as Input, encode_arguments};
 use commonfabric_core_protocol::{
     describe::{Export, Field, Type},
     outcome::{self, Disposition, Shown, Value},
     space::arguments,
+    statement::{Provenance, Statement},
 };
 
 use commonfabric_core_protocol::protocol::{EventMessage, Outcome};
@@ -243,6 +245,16 @@ pub(super) fn observation(entry: &outcome::ObservationLabel) -> Json {
     json!({"id":entry.id,"label":entry.label})
 }
 
+/// A class that states a case beside its name gives it as the detail.
+fn refused(status: &str, reason: &outcome::Reason) -> Json {
+    let class = reason.class();
+    let detail = match class.case() {
+        Some(case) => json!(case),
+        None => json!(reason.detail()),
+    };
+    json!({"status":status,"class":class.name(),"detail":detail})
+}
+
 pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
     let mut reply = match &r.disposition {
         Disposition::Committed {
@@ -260,9 +272,7 @@ pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
             };
             json!({"status":status,"result":value,"minted":rows,"position":positions.space,"user_position":positions.user})
         }
-        Disposition::Refused { reason } => {
-            json!({"status":"refused","class":reason.class().name(),"detail":reason.detail()})
-        }
+        Disposition::Refused { reason } => refused("refused", reason),
         Disposition::Undisclosed => json!({"status":"undisclosed"}),
         Disposition::PlanChanged => json!({"status":"plan-changed"}),
         Disposition::Fault => json!({"status":"fault"}),
@@ -275,6 +285,11 @@ pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
         };
         reply[field] = observation(entry);
     }
+    if !r.not_kept.is_empty() {
+        reply["not_kept"] = json!(
+            "A value from this event is not kept. The instance runs an earlier version of its pattern."
+        );
+    }
     reply["generation"] = json!(r.generation);
     Ok(reply)
 }
@@ -282,9 +297,7 @@ pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
 pub fn outcome(reply: &Outcome, address: &Address) -> Result<Json> {
     Ok(match reply {
         Outcome::Receipt(r) => receipt(r, address)?,
-        Outcome::Rejected { reason } => {
-            json!({"status":"rejected","class":reason.class().name(),"detail":reason.detail()})
-        }
+        Outcome::Rejected { reason } => refused("rejected", reason),
         Outcome::Busy { retry_after_ms } => {
             json!({"status":"busy","retry_after_ms":retry_after_ms})
         }
@@ -602,6 +615,7 @@ pub async fn event(
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         },
         instances,
     ))
@@ -647,6 +661,31 @@ fn collection_item(item: &Json) -> Result<Value> {
         }
     }
     Ok(Value::Record(fields))
+}
+
+/// States the limits of a call that a model chose. They are those of everything
+/// that it had read, so each argument has them, and the call itself.
+pub fn statement(export: &Export, args: &Json, limits: &[Clause]) -> Result<Vec<u8>> {
+    let Some(Type::Record(fs)) = &export.event else {
+        return Err("Expected event record".into());
+    };
+    let stated = Stated {
+        limits: limits.to_vec(),
+        ..Default::default()
+    };
+    let mut arguments: Vec<_> = (fields(fs, args)?.iter())
+        .map(|(field, _)| (field.id, stated.clone()))
+        .collect();
+    arguments.sort_by_key(|(id, _)| *id);
+    let statement = Statement {
+        provenance: Provenance {
+            trigger: stated.limits,
+            arguments,
+            fields: vec![],
+        },
+        ..Default::default()
+    };
+    Ok(statement.encode().map_err(|_| "Invalid event statement")?)
 }
 
 pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {
@@ -710,6 +749,34 @@ pub fn preview(id: [u8; 16], secret: Option<Vec<u8>>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The program shows no page of the instance, so it never says which field.
+    #[test]
+    fn a_committed_call_says_that_a_value_is_not_kept() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        let reply = |not_kept| {
+            let result = outcome::Outcome {
+                event: None,
+                request: None,
+                generation: 1,
+                not_kept,
+                observation: None,
+                disposition: Disposition::Committed {
+                    positions: Default::default(),
+                    result: Shown::Value(Value::Unit),
+                    minted: vec![],
+                },
+            };
+            receipt(&result, &base)
+        };
+        let kept = reply(vec![])?;
+        assert_eq!(kept.get("not_kept"), None);
+        let mut lost = reply(vec![outcome::NotKept::Unnamed])?;
+        let notice = lost.as_object_mut().unwrap().remove("not_kept");
+        assert!(notice.unwrap().as_str().unwrap().contains("not kept"));
+        assert_eq!(lost, kept);
+        Ok(())
+    }
 
     #[test]
     fn unpaired_surrogates_round_trip_through_nested_json_bindings() -> Result<()> {
