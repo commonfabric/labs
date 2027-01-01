@@ -616,6 +616,7 @@ test("Pull Request Comments follows CI and the nightly comparisons by name", asy
     const file of [
       "deno.yml",
       "topics-timing.yml",
+      "topics-web-timing.yml",
       "server-timing.yml",
       "pattern-timing.yml",
       "apps-timing.yml",
@@ -2017,6 +2018,7 @@ test("a publication that hangs ends and lets the next one start", async () => {
 for (
   const [name, id, script] of [
     ["Topics", "topics-timing", "bench-topics-guard"],
+    ["Topics web page", "topics-web-timing", "bench-topics-guard"],
     ["server", "server-timing", "bench-server-guard"],
     ["pattern", "pattern-timing", "bench-patterns-guard"],
     ["apps", "apps-timing", "bench-apps-guard"],

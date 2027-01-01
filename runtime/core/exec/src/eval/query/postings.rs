@@ -151,18 +151,7 @@ fn counts(plan: &ExecutablePlan, query: &QueryDef) -> bool {
     {
         return false;
     }
-    let body = &plan.functions[function.0 as usize].body;
-    let Some((first, rest)) = body.instructions.split_first() else {
-        return false;
-    };
-    matches!(first.operation, Operation::ArrayLen { array: ValueId(0) })
-        && rest.iter().all(|step| match &step.operation {
-            Operation::Convert { value, .. } => value.0 != 0,
-            Operation::RecordNew { fields } => fields.iter().all(|f| f.value.0 != 0),
-            Operation::ArrayNew { elements } => elements.iter().all(|v| v.0 != 0),
-            _ => false,
-        })
-        && matches!(body.exit,Exit::Return{value:Some(id)} if id.0!=0)
+    reads_only_length(plan, *function, sources)
 }
 
 /// A ranked window for one execution at the pinned read position.
