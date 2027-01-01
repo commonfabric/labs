@@ -134,11 +134,12 @@ that sends one makes that check first, as `web_fetch` does (EFFECT-76).
 For `POST /api/fetch`, use the same authorization header and a JSON body with
 the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
 `path`. A single byte range is optional. The session must still have that
-subscription and permission to read the value. If the file belongs to another
-space, the session also needs a role that reads there. The server cannot yet
-fetch a file whose space another server holds. If the value cannot be evaluated
-because a space that it reads is unavailable, the answer is 503 with
-`Retry-After`.
+subscription and permission to read the value. The server checks the page again
+with the same reader's wishes and the controls of the subscription that
+delivered the file. If the file belongs to another space, the session also needs
+a role that reads there. The server cannot yet fetch a file whose space another
+server holds. If a space the page reads is unavailable or the server cannot take
+the required turns within five seconds, the answer is 503 with `Retry-After`.
 
 `cf serve [DIR]` reads `DIR/server.json` in the selected directory (default
 `.`). Use `--config FILE` to select another file. Relative file settings resolve
@@ -472,6 +473,14 @@ first delivery, updates and resume.
    lineage in genesis and instantiate that lineage with `root` set to true. An
    invited principal can redeem through `~space`. The server checks membership
    and scope for subsequent requests.
+
+A browser can also offer `cf-row-v1.deflate` alongside `cf-row-v1` on `/ws`. If
+the server selects it, a binary WebSocket message from the server is either an
+ordinary CRAB frame or a zero byte, the four-byte little-endian length of the
+frame, and one independent zlib stream containing that frame. The server
+compresses only routed first deliveries and updates of at least 4 KiB, and only
+when the result is smaller. The frame limit applies before compression. Requests
+and handshake messages use plain CRAB frames.
 
 For browser boot, a live unrestricted reader can send its session token as
 `Authorization: Bearer <hex token>` to

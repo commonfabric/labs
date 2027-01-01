@@ -889,6 +889,7 @@ mod tests {
         use commonfabric_core_ir::plan::{PlanHash, RelationId};
         let result = SessionResult {
             event: vec![7; 24],
+            called: Some([6; 32]),
             plan: PlanHash([5; 32]),
             changes: TabChanges {
                 fields: Some(vec![]),

@@ -1608,7 +1608,12 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     };
     assert_eq!(event.client_event_id, id);
     assert!(matches!(event.kind, Outcome::Committed { .. }), "{event:?}");
-    assert!(!frame.deltas.is_empty());
+    // Joining changes the poll. On an empty board, increasing the number
+    // of topics to show changes only the stored limit (VIEW-50).
+    match survey {
+        Survey::LunchPoll => assert!(!frame.deltas.is_empty()),
+        Survey::Topics => assert!(frame.deltas.is_empty()),
+    }
     let delivered = core.deliver(&ServerMessage::Frame(frame).encode().unwrap());
     assert!(delivered.starts_with(b"CRAB\x01\0"), "{delivered:?}");
 }
@@ -2772,6 +2777,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
             target: Some(client::Target::Refresh),
             causes: Default::default(),
             session_values: Default::default(),
+            spare_values: Default::default(),
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

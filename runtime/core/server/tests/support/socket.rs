@@ -259,10 +259,18 @@ pub(super) async fn open_with_reader(
 ) -> (Socket, [u8; 32]) {
     let mut understands = vec!["base".into()];
     if matches!(kind, ClientKind::Engine(_)) {
-        understands.push("list-reason".into());
-        understands.push(TAB_LIST_CHANGES.into());
+        let named = ["called-values", "list-reason", TAB_LIST_CHANGES];
+        understands.extend(named.map(String::from));
     }
     open_with_features(url, signer, kind, reads_for, understands).await
+}
+
+/// Opens a session as a browser of an earlier build does.
+#[allow(dead_code)]
+pub(super) async fn authenticate_earlier(url: String, signer: u8) -> Socket {
+    let understands = vec!["base".into()];
+    let opened = open_with_features(url, signer, browser(), None, understands).await;
+    opened.0
 }
 
 pub(super) async fn open_with_features(
@@ -307,7 +315,8 @@ pub(super) async fn open_with_scope(
 /// Opens the session of a page whose signer acts through the delegations.
 #[allow(dead_code)]
 pub(super) async fn open_page(addr: SocketAddr, signer: u8, chain: &[Vec<u8>]) -> Socket {
-    let understands = ["base", "list-reason", TAB_LIST_CHANGES].map(String::from);
+    let understands = ["base", "called-values", "list-reason", TAB_LIST_CHANGES];
+    let understands = understands.map(String::from);
     let url = format!("ws://{addr}/ws");
     open_session(
         url,
@@ -605,6 +614,7 @@ pub(super) fn browser_event(socket: &Socket, space: u8, hash: PlanHash, id: &[u8
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
+        spare_values: Default::default(),
         created_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

@@ -1242,7 +1242,7 @@ async fn t_effect_20_a_button_cannot_pass_a_foreign_file_to_another_instance() {
         upload_lifetime_ms: 60_000,
         ..Default::default()
     };
-    let mut app = gesture::Harness::members_in(dir, shelves, &[1], None, Some(policy)).await;
+    let mut app = gesture::Harness::members_in(dir, shelves, &[1], None, Some(policy), 0).await;
     home.addr = app.addr;
     let (_picture, _) = add_picture(&home, 1, "choose").await;
     app.shows(0, "available").await;
@@ -2176,4 +2176,101 @@ export const Page = pattern((s:PatternState<State>)=>({
     drop((writer, eve));
     site.stop.send(()).unwrap();
     site.task.await.unwrap().unwrap();
+}
+
+/// A file belongs to this page. The profile beside it belongs to its reader.
+#[tokio::test]
+async fn a_page_that_reads_a_profile_shows_its_files() {
+    let profile = r#"
+import { Default, pattern, PatternState, UI } from "@commonfabric/pattern-language";
+type State={ name:Default<string,"Ada"> };
+export const Profile=pattern((s:PatternState<State>)=>({
+ profile:{displayName:s.name}, shared:s.name, [UI]:<p>{s.name}</p>
+}));
+"#;
+    let home = r#"
+import { AdmitsSender, Default, handler, InstanceRef, pattern, PatternState, UI } from "@commonfabric/pattern-language";
+interface Entry { target:InstanceRef<{profile:{displayName:string}}> }
+type State={ profiles:Default<Entry[],[]> };
+const add=handler<AdmitsSender<Entry>,State>(({target},s)=>{s.profiles.push({target});});
+export const Home=pattern((s:PatternState<State>)=>({
+ add:add(s), profile:s.profiles.at(0)?.target, shared:s.profiles.length, [UI]:<p>Home</p>
+}));
+"#;
+    let gallery = r#"
+import { BlobRef, Default, handler, InstanceRef, isUnavailable, pattern, PatternState, PerSession, PerUser, UI, Wish } from "@commonfabric/pattern-language";
+interface ProfileView { profile:{displayName:string} }
+interface Entry { file:BlobRef; kind:number }
+type State={ profile?:Wish<InstanceRef<ProfileView>,"home","profile">; files:Default<Entry[],[]>; mine:PerUser<Default<Entry[],[]>>; user:PerUser<Default<number,1>>; session:PerSession<Default<number,1>> };
+const add=handler<{file:BlobRef},State>(({file},s)=>{s.files.push({file,kind:1});});
+const keep=handler<{file:BlobRef},State>(({file},s)=>{s.mine.push({file,kind:1});});
+const remove=handler<void,State>((_,s)=>{const first=s.files.at(0);if(first!==undefined)s.files.remove(first);});
+export const Files=pattern((s:PatternState<State>)=>{
+ const known=s.profile===undefined||isUnavailable(s.profile.profile)?undefined:s.profile.profile;
+ return {append:add(s), keep:keep(s), drop:remove(s), shared:s.files.length,
+  [UI]:<div><h1>{known?.displayName??"nobody"}</h1>
+  {s.files.filter(f=>f.kind===1).map(f=><audio controls src={f.file}/>)}
+  {s.user!==0&&<section>{s.files.filter(f=>f.kind===1).map(f=><audio controls src={f.file}/>)}</section>}
+  {s.session!==0&&<section>{s.files.filter(f=>f.kind===1).map(f=><audio controls src={f.file}/>)}</section>}
+  {s.files.filter(f=>f.kind===s.user).map(f=><audio controls src={f.file}/>)}
+  {s.files.filter(f=>f.kind===s.session).map(f=><audio controls src={f.file}/>)}
+  {s.mine.map(f=><img src={f.file} alt="private"/>)}
+  </div>};
+});
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let home = gesture::compile(home);
+    let profile = gesture::compile(profile);
+    seed(dir.path(), 1, &home);
+    seed(dir.path(), 8, &profile);
+    let site = Site::install(dir.path(), 60_000, &gesture::compile(gallery)).await;
+    let home = Page::new(dir.path(), site.addr, 1, &home);
+    let profile = Page::new(dir.path(), site.addr, 8, &profile);
+    let (mut person, ..) = home.connect(1).await;
+    add_link(&home, &mut person, &profile).await;
+    // The private and shared locations name the same bytes. Access to one
+    // gives no right to the other, even after the shared row is removed.
+    let (mut writer, _) = add_picture(&site, 2, "keep").await;
+    let (_owner, owner_token, rows) = site.connect(2).await;
+    let [private]: [Json; 1] = site.locations(&rows).try_into().unwrap();
+    let (status, _, body) = site
+        .post(owner_token, "fetch", private.to_string().as_bytes(), "")
+        .await;
+    assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+    let (_shared, _) = add_picture(&site, 2, "append").await;
+    let mut readers = Vec::new();
+    for (signer, name) in [(1, "Ada"), (3, "nobody")] {
+        let (socket, token, rows) = site.connect(signer).await;
+        let text = String::from_utf8_lossy(&rows).replace('\0', "");
+        assert!(text.contains(name), "{signer}: {text}");
+        let locations = site.locations(&rows);
+        assert_eq!(locations.len(), 5, "{signer}: {locations:?}");
+        refused(&site, token, &private).await;
+        for at in &locations {
+            let (status, _, body) = site
+                .post(token, "fetch", at.to_string().as_bytes(), "")
+                .await;
+            assert_eq!(
+                (status, body.as_slice()),
+                (200, b"picture".as_slice()),
+                "{signer}"
+            );
+        }
+        readers.push((socket, token, locations));
+    }
+    let (mut departing, token, locations) = readers.pop().unwrap();
+    site.leave(&mut departing).await;
+    refused(&site, token, &locations[0]).await;
+    let outcome = site.invoke(&mut writer, "drop", None).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    for (_socket, token, locations) in readers {
+        for at in &locations {
+            refused(&site, token, at).await;
+        }
+    }
+    let (status, _, _) = site
+        .post(owner_token, "fetch", private.to_string().as_bytes(), "")
+        .await;
+    assert_eq!(status, 200);
+    site.stop().await;
 }

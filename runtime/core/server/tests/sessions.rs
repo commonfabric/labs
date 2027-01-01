@@ -70,6 +70,7 @@ fn plan() -> ExecutablePlan {
 }
 
 struct Server {
+    deflate: bool,
     addr: SocketAddr,
     sessions: Sessions,
     stop: oneshot::Sender<()>,
@@ -120,6 +121,7 @@ impl Server {
             },
         ));
         Self {
+            deflate: false,
             addr,
             sessions,
             stop,
@@ -140,10 +142,21 @@ impl Server {
         let mut request = format!("ws://{}/ws", self.addr)
             .into_client_request()
             .unwrap();
+        let offer = if self.deflate {
+            "cf-row-v1.deflate, cf-row-v1"
+        } else {
+            PROTOCOL
+        };
         request
             .headers_mut()
-            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
-        let (inner, _) = connect_async(request).await.unwrap();
+            .insert("sec-websocket-protocol", offer.parse().unwrap());
+        let (inner, response) = connect_async(request).await.unwrap();
+        let selected = if self.deflate {
+            "cf-row-v1.deflate"
+        } else {
+            PROTOCOL
+        };
+        assert_eq!(response.headers()["sec-websocket-protocol"], selected);
         Socket {
             inner,
             instance: [0; 32],
@@ -857,6 +870,29 @@ async fn t_conn_7_renewal_keeps_sequence_and_expires_the_header_token() {
         .0,
         401
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_socket_can_request_smaller_deliveries_without_compressing_the_handshake() {
+    let mut server = Server::start().await;
+    server.deflate = true;
+    let (mut s, _) = server.reader().await;
+    subscribe(&mut s, 1, None).await;
+    let request = event(&s, 64 * 1024);
+    send(&mut s, request).await;
+    let packet = packet(&mut s).await;
+    assert_eq!(packet[0], 0);
+    assert!(packet.len() < 4096);
+    let bytes = miniz_oxide::inflate::decompress_to_vec_zlib(&packet[5..]).unwrap();
+    assert_eq!(packet[1..5], (bytes.len() as u32).to_le_bytes());
+    assert!(bytes.len() > 64 * 1024);
+    let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+        panic!()
+    };
+    assert_eq!(frame.seq, 2);
+    assert_eq!(frame.deltas[0].sub_id, 1);
+    assert_eq!(frame.outcomes[0].client_event_id, [42]);
     server.shutdown().await;
 }
 

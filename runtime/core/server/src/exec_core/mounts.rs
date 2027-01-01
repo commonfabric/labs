@@ -1572,7 +1572,13 @@ impl Source for EditorSource<'_, '_> {
                 .directory_links
                 .get(&self.actor.id)
                 .and_then(|l| l.columns())
-                .and_then(|c| c.lock().expect("session columns").get(&key).cloned())
+                .and_then(|c| {
+                    c.lock()
+                        .expect("session columns")
+                        .columns
+                        .get(&key)
+                        .cloned()
+                })
         } else {
             at.read(self.snapshot, self.actor.principal, scope, field)
                 .ok()?
@@ -1679,7 +1685,14 @@ impl Source for Windows<'_, '_, '_> {
                 .directory_links
                 .get(&read.actor.id)
                 .and_then(|link| link.columns())
-                .and_then(|values| values.lock().expect("session columns").get(&key).cloned())
+                .and_then(|values| {
+                    values
+                        .lock()
+                        .expect("session columns")
+                        .columns
+                        .get(&key)
+                        .cloned()
+                })
         } else {
             read.store
                 .read_accounted(|s| at.read(s, read.actor.principal, scope, field))

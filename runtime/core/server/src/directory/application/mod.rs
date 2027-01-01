@@ -81,7 +81,7 @@ pub(super) use subscription::Subscription;
 pub(crate) use subscription::delivered_file;
 pub(super) use subscription::{Fanout, Preview, Released};
 
-pub(crate) use crate::exec_core::columns::SessionColumns;
+pub(crate) use crate::exec_core::columns::SessionValues;
 
 /// A rule of an instance, the principal it runs as, and whether that
 /// principal's own session ran it. Work without that session can load less.
@@ -496,7 +496,14 @@ impl Sequencing {
     /// The time of an event that is admitted now. It counts whole seconds, and
     /// is never earlier than that of the last commit (SERVER-16).
     fn event_time(&self, store: &Store) -> commonfabric_core_store::binding::Result<i64> {
-        let last = match &self.state {
+        Self::time_at(store, self.state.as_ref())
+    }
+
+    fn time_at(
+        store: &Store,
+        state: Option<&commonfabric_core_store::sequencer::SequencerState>,
+    ) -> commonfabric_core_store::binding::Result<i64> {
+        let last = match state {
             Some(state) if state.holds(store)? => state.coarse_time_ms(),
             _ => store.read(commonfabric_core_store::log::last_time)?,
         };
@@ -1395,12 +1402,17 @@ impl Live {
 
     /// Reserves application ingress under the exclusive space turn when the
     /// next admission needs it.
-    fn with_ingress(mut self) -> HostResult<Self> {
+    fn with_ingress(self) -> HostResult<Self> {
         if self.application.needs_ingress(self.core.store())? {
-            let (mut store, resume) = self.core.pause_rows()?;
-            self.application.admission = Some(admission(&mut store)?);
-            self.core = resume(store)?;
+            return self.reserve_ingress();
         }
+        Ok(self)
+    }
+
+    fn reserve_ingress(mut self) -> HostResult<Self> {
+        let (mut store, resume) = self.core.pause_rows()?;
+        self.application.admission = Some(admission(&mut store)?);
+        self.core = resume(store)?;
         Ok(self)
     }
 
@@ -2720,7 +2732,7 @@ impl Execution<'_> {
                     for (field, scope) in &plan.interface.field_scopes {
                         if *scope == Scope::PerSession
                             && row.relation == field.relation
-                            && let Some(value) = flags.get(&(
+                            && let Some(value) = flags.columns.get(&(
                                 core.space_id(),
                                 instance,
                                 installed.hash,
