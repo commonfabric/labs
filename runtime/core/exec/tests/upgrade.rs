@@ -1019,6 +1019,11 @@ fn raised_integrity_checks_the_last_row_and_cannot_borrow_the_row_issuer() {
     };
     assert!(matches!(failure,Error::Integrity {target:FIELD,row,policy:P} if row==id(4)));
     assert!(matches!(engine.cutover(), Err(Error::Aborted)));
+    // Owners see this text, and the row can be another person's.
+    assert_eq!(
+        failure.to_string(),
+        format!("Integrity {{ target: {FIELD:?}, policy: {P:?} }}")
+    );
     assert_eq!(batch(space.home()), 0);
     assert_instances(&space, a.hash());
     assert_eq!(

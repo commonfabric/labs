@@ -118,7 +118,7 @@ impl Destination<'_> {
         let Some(mut migration) = self
             .core()?
             .begin_release(input, restored)
-            .map_err(|e| format!("guard: {e:?}"))?
+            .map_err(|e| format!("guard: {e}"))?
         else {
             return Ok(None);
         };
@@ -128,7 +128,7 @@ impl Destination<'_> {
             if self
                 .core()?
                 .migrate_release(&mut migration)
-                .map_err(|e| format!("guard: {e:?}"))?
+                .map_err(|e| format!("guard: {e}"))?
             {
                 if let Some(source) = source {
                     let held = self.held();
@@ -147,7 +147,7 @@ impl Destination<'_> {
                     if !self
                         .core()?
                         .migrate_release(&mut migration)
-                        .map_err(|e| format!("guard: {e:?}"))?
+                        .map_err(|e| format!("guard: {e}"))?
                     {
                         continue;
                     }
