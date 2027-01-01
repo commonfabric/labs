@@ -16,22 +16,40 @@ use commonfabric_core_ir::plan::{Constant, Literal};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
+#[tokio::test]
+async fn a_refused_plan_waits_behind_at_most_one_queued_background_compile() {
+    let compiler = Compiler::new(Weak::new());
+    let running = compiler.turn(false).await.unwrap();
+    let mut first = std::pin::pin!(compiler.turn(false));
+    let mut second = std::pin::pin!(compiler.turn(false));
+    let mut urgent = std::pin::pin!(compiler.turn(true));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert!(futures_util::poll!(&mut urgent).is_pending());
+
+    drop(running);
+    drop(first.await.unwrap());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    drop(urgent.await.unwrap());
+    drop(second.await.unwrap());
+}
+
 const PAGE: &str = r#"
 import {pattern, type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern((s: PatternState<{title: string}>) => ({title: s.title, greeting: "hello"}));
 "#;
 const DEPLOYMENT: u8 = 99;
 
-struct Host {
-    shared: Arc<Shared>,
-    client: Client,
+pub struct Host {
+    pub shared: Arc<Shared>,
+    pub client: Client,
     authority: String,
     stop: CancellationToken,
     server: tokio::task::JoinHandle<HostResult<()>>,
 }
 
 impl Host {
-    async fn start(root: &Path) -> Self {
+    pub async fn start(root: &Path) -> Self {
         let policy = CreationPolicy {
             default: Some(5),
             ..Default::default()
@@ -76,19 +94,19 @@ impl Host {
         }
     }
 
-    fn address(&self, space: SpaceId) -> Address {
+    pub fn address(&self, space: SpaceId) -> Address {
         let space = crate::auth::did(&space);
         parse_lenient(&format!("cf://{}/{space}", self.authority), None).unwrap()
     }
 
-    async fn create(&mut self, root: Option<Hash>, event: u8) -> SpaceId {
+    pub async fn create(&mut self, root: Option<Hash>, event: u8) -> SpaceId {
         let made = self.client.create(false, root, [event; 32]).await.unwrap();
         let instance = made["space_instance"].as_str().unwrap();
         commonfabric_core_client::space(&parse_lenient(instance, None).unwrap()).unwrap()
     }
 
     /// Follows release 1 of `source` and keeps its source.
-    async fn follow(&mut self, space: SpaceId, source: &Source, mode: Mode, event: u8) {
+    pub async fn follow(&mut self, space: SpaceId, source: &Source, mode: Mode, event: u8) {
         let settings = Settings {
             mode,
             hold_ms: 0,
@@ -108,10 +126,15 @@ impl Host {
         source["compiler_version"].as_str().map(str::to_owned)
     }
 
-    async fn wait_for_compiler(&mut self, space: SpaceId, plan: Hash, version: &str) {
+    pub async fn wait_for_compiler(&mut self, space: SpaceId, plan: Hash, version: &str) {
+        let shared = self.shared.clone();
         let named = async {
-            while self.compiler(space, plan).await.as_deref() != Some(version) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            loop {
+                let changed = shared.following.compiler_changed.notified();
+                if self.compiler(space, plan).await.as_deref() == Some(version) {
+                    return;
+                }
+                changed.await;
             }
         };
         tokio::time::timeout(Duration::from_secs(60), named)
@@ -141,14 +164,14 @@ impl Host {
             .unwrap()
     }
 
-    async fn stop(self) {
+    pub async fn stop(self) {
         drop(self.client);
         self.stop.cancel();
         self.server.await.unwrap().unwrap();
     }
 }
 
-fn committed(receipt: serde_json::Value) -> serde_json::Value {
+pub fn committed(receipt: serde_json::Value) -> serde_json::Value {
     assert_eq!(receipt["status"], "committed", "{receipt}");
     receipt
 }
@@ -231,3 +254,6 @@ async fn a_release_names_the_compiler_of_a_server_that_gives_its_plan() {
     host.wait_for_compiler(automatic, plan, &version).await;
     host.stop().await;
 }
+
+#[path = "tests/privacy.rs"]
+mod privacy;

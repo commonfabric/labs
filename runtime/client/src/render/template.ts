@@ -75,6 +75,7 @@ interface DisplayTarget {
 interface Blueprint {
   readonly guests: readonly { path: Path; node: GuestNode; index: number }[];
   readonly displays: readonly DisplayTarget[];
+  readonly cellLinks: readonly Path[];
   readonly spaceActs: readonly Path[];
 
   /** Elements that share a value with the page's URL, with their event. */
@@ -98,7 +99,7 @@ interface Blueprint {
     /** Whether the list is inside a drawing. */
     drawing: boolean;
   }[];
-  readonly slots: readonly Path[];
+  readonly slots: readonly { path: Path; member?: HoleId }[];
   readonly events: readonly EventTarget[];
   readonly forms: readonly Path[];
 
@@ -149,13 +150,14 @@ export function compileTemplate(
   const properties: ConstantTarget[] = [];
   const regions: RegionTarget[] = [];
   const lists: { path: Path; windowId: number; drawing: boolean }[] = [];
-  const slots: Path[] = [];
+  const slots: { path: Path; member?: HoleId }[] = [];
   const events: EventTarget[] = [];
   const forms: Path[] = [];
   const busy: Path[] = [];
   const transitions: Path[] = [];
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const displays: DisplayTarget[] = [];
+  const cellLinks: Path[] = [];
   const spaceActs: Path[] = [];
   const urlParameters: { path: Path; name: string; change: number }[] = [];
   const rejectedConstants: (string | undefined)[] = [];
@@ -216,7 +218,10 @@ export function compileTemplate(
         break;
       case "Application":
       case "MemberView":
-        slots.push(path);
+        slots.push({
+          path,
+          member: node.kind === "MemberView" ? node.member : undefined,
+        });
         parent.insertBefore(dom.createComment("slot"), null);
         break;
       case "Guest": {
@@ -243,6 +248,7 @@ export function compileTemplate(
             `Template tag <${lowerTag}> is outside the HTML render surface`,
           );
         }
+        if (component && lowerTag === "cf-cell-link") cellLinks.push(path);
         if (lowerTag === "cf-space-act") {
           if (!component || node.children.length || node.events.size) {
             throw new TemplateCompileError("Invalid space control");
@@ -445,6 +451,7 @@ export function compileTemplate(
     constants: properties,
     guests,
     displays,
+    cellLinks,
     spaceActs,
     urlParameters,
     rejectedConstants,

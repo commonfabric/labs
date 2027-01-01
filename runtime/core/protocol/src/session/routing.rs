@@ -247,6 +247,10 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
                 r.text_bytes()?;
             }
         }
+        crate::collaborative::PLACED => {
+            r.u64()?;
+            blob(r)?;
+        }
         43 => {
             r.take(12)?;
             blob(r)?;

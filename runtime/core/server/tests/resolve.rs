@@ -569,6 +569,7 @@ fn event_admission_checks_each_principal_in_the_installed_handler_arguments() {
             session_values: vec![0; 4],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         };
         r.event_arguments(&store, &ids, &event).map(|_| ())
     };
@@ -616,6 +617,7 @@ fn t_addr_6_event_text_is_inert_and_declared_references_check_readability() {
             session_values: Default::default(),
             created_at: 0.,
             owning_row: None,
+            provenance: Default::default(),
             arguments,
             dependencies: vec![],
         })

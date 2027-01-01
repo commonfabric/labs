@@ -11,7 +11,6 @@ mod replacement;
 use std::collections::BTreeSet;
 
 use commonfabric_core_ir::{bundle::content_hash, plan::*};
-use commonfabric_core_kernel::succession::{Evidence, FollowInstallation, SuccessionLink};
 use commonfabric_core_store::{
     events::PrincipalId,
     space::follow::{Follow, Mode, Observation, Target},
@@ -91,7 +90,6 @@ pub struct Admission {
     plan: PlanHash,
     reach: Reach,
     difference: Difference,
-    predecessor: Option<Digest>,
     bundle: Option<Digest>,
 }
 
@@ -234,9 +232,6 @@ impl Publication {
             .ok()?
             .unwrap_or_default();
         let reach = reach(material.plan).ok()?;
-        let predecessor = self
-            .release(target.number.checked_sub(1)?)
-            .and_then(|e| e.plan());
         Some(Admission {
             follow,
             automatic: owner.is_none(),
@@ -247,7 +242,6 @@ impl Publication {
             plan: material.plan.hash(),
             difference: before.difference(&reach),
             reach,
-            predecessor,
             bundle: expected_bundle,
         })
     }
@@ -259,15 +253,6 @@ impl PublicationEntry {
             Declaration::Release { plan, .. } => Some(plan),
             _ => None,
         }
-    }
-}
-
-fn installation(f: Follow, space: Digest) -> FollowInstallation {
-    FollowInstallation {
-        space,
-        source_space: f.target.source_space,
-        lineage: f.target.lineage,
-        publisher: f.target.publisher.0,
     }
 }
 
@@ -327,22 +312,5 @@ impl Admission {
             ]
             .concat(),
         )
-    }
-
-    /// RULING-PENDING(FOLLOW-37). Hash-bound statements require successor trust.
-    /// RULING-PENDING(LABEL-97). Record after cutover. The publisher signed
-    /// the adjacent releases, even when the installation skipped a release.
-    pub fn evidence(&self) -> Option<Evidence> {
-        let f = installation(self.follow, self.space());
-        Some(Evidence::Release {
-            link: SuccessionLink {
-                issuer: f.publisher,
-                lineage: f.lineage,
-                from_plan: self.predecessor?,
-                to_plan: self.plan.0,
-            },
-            source_space: f.source_space,
-            installed: Some(f),
-        })
     }
 }

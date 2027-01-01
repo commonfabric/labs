@@ -110,7 +110,6 @@ async function open(page: Page) {
     editor.connect(address);
     await editor.receive({
       kind: "snapshot",
-      seq: 1n,
       ...address,
       version: 4n,
       text: "Bring cups",
@@ -291,7 +290,6 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
         for (const version of [5n, 6n]) {
           await f.editor.receive({
             kind: "edit",
-            seq: 2n,
             ...address,
             version,
             clientEventId: f.ids.at(-1),
@@ -334,7 +332,6 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
           const { from } = f.edits.at(-1)!.changes[0]!;
           await later.receive({
             kind: "edit",
-            seq: 2n,
             ...address,
             ...edit,
             changes: [{ from, to: from, insert }],
@@ -456,7 +453,6 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
         f.editor.dispose(() => f.released++);
         await f.editor.receive({
           kind: "edit",
-          seq: 2n,
           ...address,
           version: 5n,
           clientEventId: f.ids[0],

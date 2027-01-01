@@ -2,6 +2,7 @@ use commonfabric_core_oplib::{Fault, Fuel, collections::Error};
 
 use super::*;
 
+mod commands;
 mod golden;
 mod operands;
 #[cfg(not(target_arch = "wasm32"))]
@@ -992,6 +993,146 @@ fn a_plan_that_only_queries_an_instance_reads_its_exports() {
 
     plan.functions[1].body.instructions.pop();
     assert!(!plan.reads_member_exports());
+}
+
+// The server evaluates a page that shows a value of another instance. A page
+// that only refers to one, or reads one in a handler, stays with its reader.
+#[test]
+fn a_view_shows_the_exports_that_it_reaches() {
+    const OTHER: ViewId = ViewId(900);
+    let mut plan = generated_plan(0).executable;
+    let read = LibraryOpId::member(LibraryOpId::MEMBER_VALUE, ROW, ExportFieldId(0)).unwrap();
+    let reader = FunctionId(plan.functions.len() as u32);
+    let caller = FunctionId(reader.0 + 1);
+    let mut function = plan.functions[1].clone();
+    function.calls.clear();
+    function.effects = Default::default();
+    plan.functions.push(function.clone());
+    plan.functions.push(function);
+    plan.functions[reader.0 as usize]
+        .body
+        .instructions
+        .push(Instruction {
+            result: Some(TypeId(6)),
+            operation: Operation::Library {
+                op: read,
+                arguments: vec![ValueId(0)],
+                regex: None,
+            },
+        });
+    assert!(plan.reads_member_exports());
+    let shown = |plan: &ExecutablePlan| plan.shows_member_exports([VIEW]);
+    // A handler can be the only function that reads the instance.
+    assert!(!shown(&plan));
+
+    // The view's query calls the function, also through another one.
+    let sort = |function| QueryNode {
+        row_type: ROW,
+        operator: Operator::Sort {
+            from: edge(2),
+            compare: function,
+        },
+    };
+    for direct in [true, false] {
+        let mut plan = plan.clone();
+        plan.functions[caller.0 as usize].calls.insert(reader);
+        let node = sort(if direct { reader } else { caller });
+        plan.queries.get_mut(&QUERY).unwrap().nodes.push(node);
+        assert!(shown(&plan));
+        assert!(!plan.shows_member_exports([]));
+        plan.interface.requires.clear();
+        assert!(!shown(&plan));
+    }
+
+    // Another query does, which the view reads through a function or a view.
+    let other = QueryId(900);
+    let mut query = plan.queries[&QUERY].clone();
+    query.nodes.push(sort(reader));
+    plan.queries.insert(other, query);
+    let mut through = plan.clone();
+    let reads = &mut through.functions[caller.0 as usize].effects.reads;
+    reads.queries.insert(other);
+    through
+        .queries
+        .get_mut(&QUERY)
+        .unwrap()
+        .nodes
+        .push(sort(caller));
+    assert!(shown(&through));
+    let mut view = plan.views[&VIEW].clone();
+    view.query = other;
+    // Two views can read each other in an unverified plan.
+    view.inputs.insert(ViewInput::View { view: VIEW });
+    plan.views.insert(OTHER, view);
+    assert!(!shown(&plan));
+    let input = ViewInput::View { view: OTHER };
+    plan.views.get_mut(&VIEW).unwrap().inputs.insert(input);
+    assert!(shown(&plan));
+}
+
+// Such a value shows no export, but it needs the instance all the same.
+#[test]
+fn a_view_that_asks_whether_an_instance_can_be_drawn_reads_through_the_reference() {
+    let mut plan = generated_plan(0).executable;
+    let reader = FunctionId(plan.functions.len() as u32);
+    let mut function = plan.functions[1].clone();
+    function.calls.clear();
+    function.effects = Default::default();
+    plan.functions.push(function);
+    let node = QueryNode {
+        row_type: ROW,
+        operator: Operator::Sort {
+            from: edge(2),
+            compare: reader,
+        },
+    };
+    plan.queries.get_mut(&QUERY).unwrap().nodes.push(node);
+    assert!(!plan.reads_through_references([VIEW], |_| false));
+    for kind in [
+        LibraryOpId::MEMBER_VERSION,
+        LibraryOpId::VIEW_UNAVAILABLE,
+        LibraryOpId::MEMBER_VIEW,
+    ] {
+        let mut plan = plan.clone();
+        let op = LibraryOpId::member(kind, ROW, ExportFieldId(0)).unwrap();
+        let read = Instruction {
+            result: Some(TypeId(6)),
+            operation: Operation::Library {
+                op,
+                arguments: vec![ValueId(0)],
+                regex: None,
+            },
+        };
+        let body = &mut plan.functions[reader.0 as usize].body;
+        body.instructions.push(read);
+        assert!(plan.reads_through_references([VIEW], |_| false));
+        assert!(!plan.reads_through_references([], |_| false));
+        assert!(!plan.shows_member_exports([VIEW]));
+    }
+}
+
+// A part gets the exports of an instance that its page passes as inputs.
+#[test]
+fn a_view_shows_the_exports_that_its_page_passes() {
+    let mut plan = generated_plan(0).executable;
+    let [instance, title] = [InputId(900), InputId(901)];
+    let member = MemberInput {
+        instance,
+        export: ExportFieldId(0),
+    };
+    plan.interface.member_inputs.insert(title, member);
+    let mut shown = |input| {
+        let query = plan.queries.get_mut(&QUERY).unwrap();
+        query.inputs.insert(ViewInput::Binding { input });
+        // The plan of an entry does not say which inputs these are.
+        let held = std::mem::take(&mut plan.interface.member_inputs);
+        let reads = plan.reads_through_references([VIEW], |input| held.contains_key(input));
+        plan.interface.member_inputs = held;
+        (plan.shows_member_exports([VIEW]), reads)
+    };
+    // A link reads only the instance.
+    assert_eq!(shown(instance), (false, false));
+    assert_eq!(shown(title), (true, true));
 }
 
 /// The first type a test appends to the generated plan.
@@ -1986,77 +2127,6 @@ fn enforces_depth_and_total_entry_limits_on_both_paths() {
     assert_eq!(decode_plan(&bytes), Err(CodecError::LimitExceeded));
 }
 
-// T-LIFE-15. RULING-PENDING(LABEL-97).
-fn succession(bundle_hash: Option<[u8; 32]>) -> Succession {
-    Succession {
-        lineage: LineageId([1; 32]),
-        predecessor_plan_hash: PlanHash([2; 32]),
-        successor_plan_hash: PlanHash([3; 32]),
-        bundle_hash,
-        signer: [5; 32],
-    }
-}
-
-#[test]
-fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
-    for bundle in [None, Some([4; 32])] {
-        let mut expected = b"cf-succession-v2\n".to_vec();
-        expected.extend([1; 32]);
-        expected.extend([2; 32]);
-        expected.extend([3; 32]);
-        if bundle.is_some() {
-            expected.push(1);
-            expected.extend([4; 32]);
-        } else {
-            expected.push(0);
-        }
-        expected.extend([5; 32]);
-        let statement = succession(bundle)
-            .sign(|message| {
-                assert_eq!(message, commonfabric_core_cose::to_be_signed(&expected));
-                ([6; 3_309], [7; 1_952])
-            })
-            .unwrap();
-        let expected = commonfabric_core_cose::SignedRecord {
-            statement: &expected,
-            signature: &[6; 3_309],
-            key: &[7; 1_952],
-        }
-        .encode();
-        assert_eq!(statement.encode().unwrap(), expected);
-        assert_eq!(SuccessionStatement::decode(&expected).unwrap(), statement);
-    }
-}
-
-#[test]
-fn t_life_15_succession_rejects_noncanonical_frames() {
-    let mut frame = succession(None)
-        .sign(|_| ([0; 3_309], [0; 1_952]))
-        .unwrap()
-        .encode()
-        .unwrap();
-    for end in 0..frame.len() {
-        assert!(SuccessionStatement::decode(&frame[..end]).is_err());
-    }
-    frame.push(0);
-    assert_eq!(
-        SuccessionStatement::decode(&frame),
-        Err(CodecError::TrailingBytes)
-    );
-    frame.pop();
-    // The payload follows eight bytes of `COSE_Sign1` and a two-byte head.
-    frame[10 + b"cf-succession-v2\n".len() + 96] = 2;
-    assert_eq!(
-        SuccessionStatement::decode(&frame),
-        Err(CodecError::UnknownTag(codec::detail(2)))
-    );
-    frame[0] ^= 1;
-    assert_eq!(
-        SuccessionStatement::decode(&frame),
-        Err(CodecError::InvalidMagic)
-    );
-}
-
 #[test]
 fn direct_authorship_implies_writing_for_the_same_principal_and_nothing_else() {
     let atom = |kind, value| PolicyAtom {
@@ -2118,6 +2188,181 @@ fn a_policy_names_its_sole_handler_beside_its_write_conditions() {
     assert_eq!(two.sole_handler(), None);
     assert!(!two.has_write_conditions());
     assert_eq!(policy(&[]).sole_handler(), None);
+}
+
+#[test]
+fn a_write_observes_a_replaced_text_and_another_persons_value() {
+    let policy = |parameter| PolicyDef {
+        integrity: IntegrityExpr::None,
+        confidentiality: Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [PolicyAtom {
+                    kind: 0,
+                    parameters: vec![parameter],
+                    guards: Default::default(),
+                    evidence: Default::default(),
+                }]
+                .into(),
+            }]
+            .into(),
+        },
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    let actor = AtomParameter::Context {
+        value: ContextValue::Principal,
+    };
+    let (personal, named) = (PolicyId(1), PolicyId(2));
+    let mut plan = generated_plan(0).executable;
+    plan.policies = [
+        (personal, policy(actor)),
+        (named, policy(AtomParameter::Int { value: 1 })),
+    ]
+    .into();
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.scope = Scope::PerSpace;
+    relation.policies.existence = None;
+    relation.policies.declared_floor = None;
+    relation.policies.write_ceiling = None;
+    let mut observes = |floor, storage, scope: Option<Scope>| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let field = relation.fields.get_mut(&FIELD).unwrap();
+        (field.floor, field.storage) = (floor, storage);
+        let scopes = scope.map(|scope| {
+            let column = FieldUse {
+                relation: RELATION,
+                field: FIELD,
+            };
+            (column, scope)
+        });
+        plan.interface.field_scopes = scopes.into_iter().collect();
+        plan.observes_replaced(RELATION, FIELD)
+    };
+    for floor in [None, Some(named)] {
+        assert!(!observes(floor, StorageClass::Column, None));
+        assert!(observes(floor, StorageClass::CollaborativeText, None));
+    }
+    assert!(observes(Some(personal), StorageClass::Column, None));
+    // Each person replaces only their own value.
+    let own = Some(Scope::PerUser);
+    assert!(!observes(Some(personal), StorageClass::Column, own));
+    assert!(plan.observes_replaced(RelationId(99), FIELD));
+
+    // A limit or a requirement of the field itself names no readers.
+    plan.interface.field_scopes.clear();
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    let field = relation.fields.get_mut(&FIELD).unwrap();
+    field.floor = None;
+    field.write_ceiling = Some(personal);
+    field.ty.requires_integrity = Some(personal);
+    assert!(!plan.observes_replaced(RELATION, FIELD));
+
+    // The readers of the rows count as those of the field do.
+    for part in 0..4 {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().floor = None;
+        let policies = &mut relation.policies;
+        policies.existence = (part == 1).then_some(personal);
+        policies.declared_floor = (part == 2).then_some(personal);
+        policies.write_ceiling = (part == 3).then_some(personal);
+        assert_eq!(plan.observes_replaced(RELATION, FIELD), part > 0, "{part}");
+    }
+}
+
+#[test]
+fn a_shared_place_keeps_the_readers_that_name_the_acting_person() {
+    let policy = |parameter| {
+        let atom = PolicyAtom {
+            kind: 0,
+            parameters: vec![parameter],
+            guards: Default::default(),
+            evidence: Default::default(),
+        };
+        let named = PolicyAtom {
+            parameters: vec![AtomParameter::Int { value: 1 }],
+            ..atom.clone()
+        };
+        PolicyDef {
+            integrity: IntegrityExpr::None,
+            confidentiality: Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [named, atom].into(),
+                }]
+                .into(),
+            },
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        }
+    };
+    let context = |value| policy(AtomParameter::Context { value });
+    let (listed, column, constant, later) = (PolicyId(1), PolicyId(2), PolicyId(3), PolicyId(4));
+    let mut plan = generated_plan(0).executable;
+    plan.policies = [
+        (listed, context(ContextValue::Principal)),
+        (column, context(ContextValue::Principal)),
+        (constant, policy(AtomParameter::Int { value: 2 })),
+        (later, context(ContextValue::Time)),
+    ]
+    .into();
+    plan.interface.field_scopes = PlanMap::new();
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.scope = Scope::PerSpace;
+    relation.policies.existence = Some(listed);
+    relation.policies.declared_floor = Some(listed);
+    let set = |plan: &mut ExecutablePlan, floor, storage| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let field = relation.fields.get_mut(&FIELD).unwrap();
+        (field.floor, field.storage) = (floor, storage);
+    };
+    let kept =
+        |plan: &ExecutablePlan, field| -> Vec<_> { plan.stored_readers(RELATION, field).collect() };
+
+    set(&mut plan, Some(column), StorageClass::Column);
+    assert_eq!(kept(&plan, None), [listed]);
+    assert_eq!(kept(&plan, Some(FIELD)), [listed, column]);
+    assert!(plan.replaces_unseen(RELATION, FIELD));
+    // Only the floor already checked on the row can be left out.
+    let on_edit = |plan: &ExecutablePlan| {
+        plan.readers_for_write(RELATION, Some(FIELD), false)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(on_edit(&plan), [column]);
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .policies
+        .existence = Some(column);
+    assert_eq!(on_edit(&plan), [listed, column]);
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .policies
+        .existence = Some(listed);
+    // The next text is an edit of the one before it.
+    set(&mut plan, Some(column), StorageClass::CollaborativeText);
+    assert_eq!(kept(&plan, Some(FIELD)), [listed, column]);
+    assert!(!plan.replaces_unseen(RELATION, FIELD));
+
+    for fixed in [constant, later] {
+        set(&mut plan, Some(fixed), StorageClass::Column);
+        assert_eq!(kept(&plan, Some(FIELD)), [listed]);
+    }
+
+    // Each person has this column for themselves.
+    let own = [(use_field(), Scope::PerUser)];
+    plan.interface.field_scopes = own.into();
+    assert_eq!(kept(&plan, None), [listed]);
+    assert!(kept(&plan, Some(FIELD)).is_empty());
+    assert!(!plan.replaces_unseen(RELATION, FIELD));
+    plan.interface.field_scopes = PlanMap::new();
+
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.scope = Scope::PerSession;
+    assert!(kept(&plan, None).is_empty());
+    assert!(kept(&plan, Some(FIELD)).is_empty());
+    assert_eq!(plan.stored_readers(RelationId(99), None).count(), 0);
 }
 
 /// A plan whose last constant is the shape of
@@ -3116,6 +3361,204 @@ fn an_instruction_reports_the_variables_that_its_blocks_assign() {
             locals.sort();
             assert_eq!(locals, [LocalId(1), LocalId(2)]);
         }
+    }
+}
+
+/// `Writes::can_end` for an instruction that another one or two enclose.
+#[test]
+fn an_instruction_reports_whether_a_view_can_end_there() {
+    let types = [TypeDef::Array { element: TypeId(1) }, TypeDef::String];
+    let functions = [Function {
+        signature: TypeId(0),
+        kind: FunctionKind::Pure,
+        locals: vec![],
+        body: ends(Exit::Return { value: None }),
+        effects: EffectSummary::default(),
+        calls: PlanKeys::default(),
+        result_label: LabelExpr::Join { terms: vec![] },
+    }];
+    let ends_at = |result, operation: &Operation| {
+        let body = Block {
+            instructions: vec![Instruction {
+                result,
+                operation: operation.clone(),
+            }],
+            ..ends(Exit::Return { value: None })
+        };
+        Writes::of(&functions, &types, &body).can_end(&body.instructions[0])
+    };
+    let string = Some(TypeId(1));
+    let call = |result| Instruction {
+        result,
+        operation: Operation::Call {
+            function: FunctionId(0),
+            arguments: vec![],
+        },
+    };
+    let (local, value) = (LocalId(0), ValueId(0));
+    let set = || Instruction {
+        result: None,
+        operation: Operation::LocalSet { local, value },
+    };
+    let block = |instructions, exit| Block {
+        instructions,
+        ..ends(exit)
+    };
+    let inside = |body: &Block, result| Instruction {
+        result,
+        operation: enclosed(body)[0].clone(),
+    };
+    let done = || Exit::Yield { value: None };
+    let empty = ends(done());
+    let next = ends(Exit::Branch {
+        target: Branch {
+            depth: 1,
+            kind: BranchKind::Continue,
+            arguments: vec![],
+        },
+    });
+    let faulty = ends(Exit::Fault { reason: value });
+    // What each block does to an instruction around it that gives no value, and
+    // to one that gives a value.
+    for (body, statement, expression) in [
+        // A statement that changes nothing.
+        (block(vec![call(string)], done()), true, false),
+        // One that changes a variable, and what can fail in it.
+        (block(vec![set()], done()), false, false),
+        (block(vec![call(string), set()], done()), false, false),
+        (block(vec![call(None), set()], done()), true, false),
+        (
+            block(vec![inside(&empty, None), set()], done()),
+            true,
+            false,
+        ),
+        (
+            block(vec![inside(&empty, string), set()], done()),
+            false,
+            false,
+        ),
+        (
+            block(vec![inside(&next, None), set()], done()),
+            false,
+            false,
+        ),
+        (
+            block(vec![inside(&faulty, None), set()], done()),
+            true,
+            false,
+        ),
+        (
+            block(vec![set()], Exit::Fault { reason: value }),
+            true,
+            false,
+        ),
+        (block(vec![set()], Exit::Return { value: None }), true, true),
+    ] {
+        for outer in enclosed(&body) {
+            for outer in enclosed(&holds(outer.clone())).into_iter().chain([outer]) {
+                assert_eq!(ends_at(None, &outer), statement, "{outer:?}");
+                assert_eq!(ends_at(string, &outer), expression, "{outer:?}");
+            }
+        }
+    }
+    assert!(ends_at(None, &call(None).operation));
+    assert!(!ends_at(string, &call(None).operation));
+    assert!(!ends_at(None, &set().operation));
+    // Too much code to follow counts as code that can end the view.
+    for (length, ends) in [(100, false), (MAX_WRITE_STEPS as usize, true)] {
+        let mut long = vec![call(string); length];
+        long.push(set());
+        let outer = &enclosed(&block(long, done()))[0];
+        assert_eq!(ends_at(None, outer), ends, "{length}");
+    }
+    // It changes a list that a variable held before it, but not one of its own.
+    let list = |operation| Instruction {
+        result: Some(TypeId(0)),
+        operation,
+    };
+    let pop = || Instruction {
+        result: None,
+        operation: Operation::ArrayPop { array: value },
+    };
+    for (made, expected) in [
+        (Operation::LocalGet { local }, false),
+        (Operation::ArrayNew { elements: vec![] }, true),
+    ] {
+        for outer in enclosed(&block(vec![list(made), pop()], done())) {
+            assert_eq!(ends_at(None, &outer), expected, "{outer:?}");
+        }
+    }
+    // A list that the function receives is from before it too.
+    let body = Block {
+        parameters: vec![TypeId(0)],
+        ..block(vec![pop()], done())
+    };
+    let writes = Writes::of(&functions, &types, &body);
+    assert!(!writes.can_end(&body.instructions[0]));
+    // Calls of the same function in different outer statements do not
+    // share their writes. The second call changes only a list it just made.
+    let mut callee = functions[0].clone();
+    callee.body = body;
+    let remove = || Instruction {
+        result: None,
+        operation: Operation::Call {
+            function: FunctionId(0),
+            arguments: vec![value],
+        },
+    };
+    let fresh = list(Operation::ArrayNew { elements: vec![] });
+    let own = inside(&block(vec![fresh, remove()], done()), None);
+    let body = Block {
+        parameters: vec![TypeId(0)],
+        ..block(vec![remove(), own], done())
+    };
+    let writes = Writes::of(&[callee], &types, &body);
+    assert!(writes.changes(&body.instructions[0]));
+    assert!(!writes.changes(&body.instructions[1]));
+    // A loop starts with a list of its own and goes on with the received one.
+    for (kind, given, expected) in [
+        (BranchKind::Continue, 2, false),
+        (BranchKind::Leave, 0, true),
+    ] {
+        let target = Branch {
+            depth: 0,
+            kind,
+            arguments: vec![ValueId(1); given],
+        };
+        let round = Block {
+            parameters: vec![TypeId(0); 2],
+            ..block(vec![pop()], Exit::Branch { target })
+        };
+        let own = list(Operation::ArrayNew { elements: vec![] });
+        let turn = Operation::Loop {
+            initial: vec![ValueId(1), ValueId(0)],
+            body: Box::new(round),
+        };
+        let turn = Instruction {
+            result: None,
+            operation: turn,
+        };
+        let both = Operation::Block {
+            arm: Box::new(Arm {
+                arguments: vec![ValueId(0)],
+                body: Block {
+                    parameters: vec![TypeId(0)],
+                    ..block(vec![own, turn], done())
+                },
+            }),
+        };
+        let body = Block {
+            parameters: vec![TypeId(0)],
+            ..block(
+                vec![Instruction {
+                    result: None,
+                    operation: both,
+                }],
+                done(),
+            )
+        };
+        let writes = Writes::of(&functions, &types, &body);
+        assert_eq!(writes.can_end(&body.instructions[0]), expected);
     }
 }
 

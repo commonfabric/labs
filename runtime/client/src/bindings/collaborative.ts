@@ -2,15 +2,16 @@
 
 import {
   type EditorAddress,
-  type EditorDelivery,
   type EditorEnd,
   type EditorRequest,
+  type EditorUpdate,
   maxEditors,
   type Peer,
   type Replacement,
   type TextEdit,
 } from "../protocol/collaborative.ts";
 import { didFromDigest } from "@commonfabric/identity/peer";
+import { MAX_TEXT_UNITS } from "../protocol/binary.ts";
 import type { EventOutcome } from "../protocol/messages.ts";
 import type { DomElement } from "../render/mod.ts";
 import type { CoreBridge } from "../worker/mod.ts";
@@ -39,6 +40,27 @@ interface InFlight {
 
   /** Its current replacements after crossing any subsequent deliveries. */
   readonly changes: readonly Replacement[];
+}
+
+/** A change of the text that the server sent. */
+type TextUpdate = Extract<EditorUpdate, { kind: "snapshot" | "edit" }>;
+
+/** Something that an editor takes in the order in which it arrived. */
+type Arrival =
+  | TextUpdate
+  | EventOutcome
+  | { readonly kind: "highlights"; readonly marks: readonly Highlight[] };
+
+/** How many changes of the text can wait for a composition. */
+const maxArrivals = 256;
+
+const isText = (item: Arrival): item is TextUpdate =>
+  item.kind === "snapshot" || item.kind === "edit";
+
+/** Returns how much text a change holds, in UTF-16 code units. */
+function units(item: TextUpdate): number {
+  if (item.kind === "snapshot") return item.text.length;
+  return item.changes.reduce((sum, { insert }) => sum + insert.length, 0);
 }
 
 /** What a person typed into an editor that the server has not confirmed. */
@@ -155,9 +177,19 @@ export class CollaborativeEditor {
   #next?: string;
   /** The text that the template passes. */
   #value = "";
+
   /** The last report of unsaved text, which outlives the editor. */
   #notice?: HTMLElement;
-  #composition?: PromiseWithResolvers<void>;
+
+  #composing = false;
+
+  /** What has arrived and is not applied yet, the oldest first. */
+  #arrivals: Arrival[] = [];
+
+  /** Whether the editor needs the saved text and has not received it yet. */
+  #requested = false;
+
+  #applying?: Promise<void>;
   #selectionPending = false;
   #selected = false;
   #lastSelection?: string;
@@ -181,13 +213,11 @@ export class CollaborativeEditor {
     mounted.set(element, this);
     const { input } = this.#surface;
     input.addEventListener("compositionstart", () => {
-      this.#composition ??= Promise.withResolvers<void>();
+      this.#composing = true;
     });
-    input.addEventListener("compositionend", () => {
-      this.#composition?.resolve();
-      this.#composition = undefined;
-      this.#input();
-    });
+    input.addEventListener("compositionend", () => this.#endComposition());
+    // Not every input method ends its composition when the field loses focus.
+    input.addEventListener("blur", () => this.#endComposition());
     input.addEventListener("input", () => this.#input());
     input.addEventListener("select", this.#focusSelection);
     // In a shadow tree Chrome fires selectionchange on the owner document.
@@ -218,10 +248,19 @@ export class CollaborativeEditor {
         this.#profiles = profileNames(value);
         this.#draw();
         break;
-      case "highlights":
-        this.#marks = highlights(value);
-        this.#draw();
+      case "highlights": {
+        const marks = highlights(value);
+        // The ranges belong to the text after the edits that still wait.
+        if (!this.#arrivals.length) this.#mark(marks);
+        else {
+          // Later ranges for the same text replace the earlier ones.
+          if (this.#arrivals.at(-1)?.kind === "highlights") {
+            this.#arrivals.pop();
+          }
+          this.#arrivals.push({ kind: "highlights", marks });
+        }
         break;
+      }
       case "title":
         this.#name = typeof value === "string" ? value.slice(0, 128) : "";
         this.#element.title = this.#name;
@@ -231,9 +270,12 @@ export class CollaborativeEditor {
         input.placeholder = typeof value === "string" ? value : "";
         break;
       case "disabled":
+        // A browser can disable a field without a `blur`.
+        if (value === true) this.#endComposition();
         input.disabled = value === true;
         break;
       case "readonly":
+        if (value === true) this.#endComposition();
         this.#element.toggleAttribute("readonly", value === true);
         input.readOnly = !this.#confirmed || value === true;
         break;
@@ -250,12 +292,14 @@ export class CollaborativeEditor {
     this.#guardBuffer();
     this.#address = address;
     const target = { kind: "editor", ...address } as const;
+    // Edits that still wait have arrived, so the server need not repeat them.
+    const latest = this.#arrivals.findLast(isText) ?? this.#confirmed;
     this.#host.send(
-      this.#confirmed
+      latest && !this.#requested
         ? {
           ...target,
           action: "resume",
-          base: this.#confirmed.version,
+          base: latest.version,
           clientEventId: this.#sent?.id,
         }
         : { ...target, action: "snapshot" },
@@ -286,15 +330,30 @@ export class CollaborativeEditor {
    * template's text. At the limit it keeps the text that the server has sent.
    */
   close(reason: EditorEnd) {
-    const kept = reason === "limit" ? this.#confirmed?.text : undefined;
+    const kept = reason === "limit" ? this.#received()?.text : undefined;
     this.#end(kept ?? this.#value, ends[reason]);
+  }
+
+  /** Returns the saved text with every change that has arrived. */
+  #received(): DocumentVersion | undefined {
+    let latest = this.#confirmed;
+    for (const item of this.#arrivals.filter(isText)) {
+      const { version } = item;
+      if (item.kind === "snapshot") latest = { version, text: item.text };
+      else if (latest && version === latest.version + 1n) {
+        latest = { version, text: apply(latest.text, item.changes) };
+      }
+    }
+    return latest;
   }
 
   #end(text: string, reason: string) {
     if (this.#closed) return;
+    this.#composing = false;
+    this.#collect();
     this.#report();
     this.#closed = true;
-    this.#composition?.resolve();
+    this.#arrivals = [];
     this.#confirmed = undefined;
     this.#surface.input.readOnly = true;
     this.#surface.note.textContent = reason;
@@ -315,7 +374,7 @@ export class CollaborativeEditor {
       "selectionchange",
       this.#focusSelection,
     );
-    this.#endComposition();
+    if (this.#composing) this.#endComposition();
     mounted.delete(this.#element);
     this.#surface.dispose();
     if (this.#notice) this.#host.unsaved?.(this.#notice);
@@ -323,22 +382,14 @@ export class CollaborativeEditor {
     if (!released || !this.#sent && !this.#waiting.length) this.#leave();
   }
 
-  /** Takes the letters that an input method has not finished. */
-  #endComposition() {
-    if (!this.#composition) return;
-    this.#composition.resolve();
-    this.#composition = undefined;
-    this.#input();
-  }
-
   /** Whether anything that a person typed waits for the server. */
   get waits(): boolean {
-    return !!(this.#sent || this.#waiting.length || this.#composition);
+    return !!(this.#sent || this.#waiting.length || this.#composing);
   }
 
   /** Returns what a later page has to send, or nothing if all is saved. */
   unsaved(): UnsavedText | undefined {
-    this.#endComposition();
+    if (this.#composing) this.#endComposition();
     const confirmed = this.#confirmed;
     if (!confirmed || !this.waits) return;
     return {
@@ -356,7 +407,7 @@ export class CollaborativeEditor {
    */
   finish(typed: UnsavedText, address: EditorAddress, released: () => void) {
     const { version, sent } = typed;
-    this.#take(typed);
+    this.#restoreText(typed);
     this.dispose(released);
     this.connect(address);
     if (sent) {
@@ -367,13 +418,13 @@ export class CollaborativeEditor {
 
   /** Reports typed text that belongs to another history of the space. */
   lose(typed: UnsavedText, released: () => void) {
-    this.#take(typed);
+    this.#restoreText(typed);
     this.dispose(released);
     this.#report();
     this.#leave();
   }
 
-  #take({ version, length, sent, waiting, next }: UnsavedText) {
+  #restoreText({ version, length, sent, waiting, next }: UnsavedText) {
     // Only the positions count, because nobody sees this editor.
     const text = " ".repeat(length);
     this.#confirmed = { version, text };
@@ -434,19 +485,12 @@ export class CollaborativeEditor {
 
   /** Receives a complete caret room from the negotiated relay. */
   carets(peers: readonly Peer[]) {
-    const address = this.#address;
-    if (!address) return;
-    this.presence({
-      kind: "presence",
-      seq: 0n,
-      ...address,
-      admitted: true,
-      peers,
-    });
+    if (!this.#address) return;
+    this.presence({ kind: "presence", admitted: true, peers });
   }
 
   /** Applies membership changes immediately, including during composition. */
-  presence(message: Extract<EditorDelivery, { kind: "presence" }>) {
+  presence(message: Extract<EditorUpdate, { kind: "presence" }>) {
     if (this.#closed) return;
     if (!message.admitted) return this.#leaveRoom();
     this.#admitted = true;
@@ -464,14 +508,86 @@ export class CollaborativeEditor {
     this.#publish();
   }
 
-  /** Processes the ordered host stream separately from ordinary render batches. */
-  async receive(
-    message: Extract<EditorDelivery, { kind: "snapshot" | "edit" }>,
-  ) {
+  /**
+   * Takes a change from the ordered host stream. While a person composes text,
+   * the change waits and the returned promise does not, so that the host goes
+   * on with the rest of the page.
+   */
+  async receive(message: TextUpdate) {
     if (this.#closed) return;
-    if (this.#composition) await this.#composition.promise;
-    if (this.#closed) return;
+    this.#arrivals.push(message);
+    // A composition that somebody leaves open must not collect without limit.
+    const texts = this.#arrivals.filter(isText);
+    if (
+      this.#composing &&
+      (texts.length > maxArrivals ||
+        texts.reduce((sum, item) => sum + units(item), 0) > MAX_TEXT_UNITS)
+    ) this.#endComposition();
+    await this.#apply();
+  }
+
+  /** Applies what has arrived, until the person composes text. */
+  #apply(): Promise<void> {
+    if (this.#composing || !this.#arrivals.length) return Promise.resolve();
+    return this.#applying ??= this.#applyArrivals();
+  }
+
+  async #applyArrivals() {
+    try {
+      let next: Arrival | undefined;
+      while (!this.#composing && (next = this.#arrivals[0])) {
+        // The arrival stays the first one while it is applied, so that
+        // everything after it waits for its turn.
+        if (await this.#take(next) && this.#arrivals[0] === next) {
+          this.#arrivals.shift();
+        }
+      }
+    } finally {
+      this.#applying = undefined;
+    }
+  }
+
+  /** Returns whether an arrival is done with. A composition can prevent it. */
+  async #take(item: Arrival): Promise<boolean> {
+    switch (item.kind) {
+      case "snapshot":
+      case "edit":
+        return await this.#change(item);
+      case "highlights":
+        this.#mark(item.marks);
+        return true;
+      default:
+        this.#refuse(item);
+        return true;
+    }
+  }
+
+  /**
+   * Reports the composed text and then applies what has waited for it. If the
+   * input method goes on after this, its text counts like that of a keyboard.
+   */
+  #endComposition() {
+    this.#composing = false;
+    this.#input();
+    const applied = this.#apply();
+    this.#host.trackPaint?.(applied);
+  }
+
+  #mark(marks: readonly Highlight[]) {
+    this.#marks = marks;
+    this.#draw();
+  }
+
+  /** Applies a change to the text, or nothing of it during a composition. */
+  async #change(message: TextUpdate): Promise<boolean> {
     if (message.kind === "snapshot") {
+      // The server sends the text after a refusal and again when it is asked.
+      // The person may have typed since the first one. A restored server
+      // can send an earlier version when the editor resumes.
+      if (!this.#requested && message.version === this.#confirmed?.version) {
+        return true;
+      }
+      this.#requested = false;
       this.#report();
       this.#selected = false;
       this.#lastSelection = undefined;
@@ -483,10 +599,13 @@ export class CollaborativeEditor {
       this.#surface.input.setSelectionRange(0, 0);
       this.#label();
     } else {
+      // The text that comes contains this edit. The editor may still show a
+      // refused one, for which these offsets are wrong.
+      if (this.#requested) return true;
       const current = this.#confirmed;
       if (!current || message.version !== current.version + 1n) {
         this.#request();
-        return;
+        return true;
       }
       const text = apply(current.text, message.changes);
       // Ordinary view holes can follow the edit by one worker paint. Keep
@@ -496,13 +615,10 @@ export class CollaborativeEditor {
         p.version === current.version && p.to <= current.text.length
       );
       const mapped = await this.#project(current, known, [message.changes]);
-      if (this.#closed) return;
+      if (this.#closed) return true;
       if (this.#sent && message.clientEventId === this.#sent.id) {
         this.#sent = undefined;
-      } else {
-        await this.#rebase(current, message.changes);
-        if (this.#closed) return;
-      }
+      } else if (!await this.#rebase(current, message.changes)) return false;
       this.#marks = mapped.marks;
       if (peers === this.#peers) {
         this.#peers = [
@@ -517,9 +633,10 @@ export class CollaborativeEditor {
       this.#mappedSelection = undefined;
       this.#selection();
     }
+    return true;
   }
 
-  /** Requests an authoritative replacement on a terminal refusal. */
+  /** Requests an authoritative replacement on a refusal or an unknown answer. */
   settle(outcome: EventOutcome) {
     if (outcome.clientEventId !== this.#sent?.id || outcome.kind === "busy") {
       return;
@@ -530,19 +647,26 @@ export class CollaborativeEditor {
       if (this.#released && !this.#waiting.length) this.#leave();
       return;
     }
-    this.#report("refused");
+    if (this.#composing || this.#arrivals.length) this.#arrivals.push(outcome);
+    else this.#refuse(outcome);
+  }
+
+  #refuse(outcome: EventOutcome) {
+    if (outcome.clientEventId !== this.#sent?.id) return;
+    this.#report(outcome.kind === "unknown" ? undefined : "refused");
     if (this.#released) this.#leave();
     else this.#request();
   }
 
-  /** Asks for the saved text. */
+  /** Asks for the saved text, and again after a lost connection. */
   #request() {
+    this.#requested = true;
     this.#host.send({ kind: "editor", ...this.#address!, action: "snapshot" });
   }
 
   /**
    * Retains a visible copy of changes that cannot be recovered. The server may
-   * have stored an edit whose answer has not arrived.
+   * have stored an edit whose answer has not arrived or is unknown.
    */
   #report(answer?: "refused") {
     const current = this.#confirmed;
@@ -560,17 +684,23 @@ export class CollaborativeEditor {
     this.#surface.input.readOnly = true;
   }
 
-  /** Captures the entire completed composition as a single replacement. */
+  /** Submits what the person entered. */
   #input() {
+    if (this.#collect()) this.#advance();
+    else if (!this.#composing) this.#guardBuffer();
+  }
+
+  /** Captures the entire completed composition as a single replacement. */
+  #collect(): boolean {
     const { input } = this.#surface;
     if (
-      !this.#confirmed || this.#composition || input.readOnly ||
+      !this.#confirmed || this.#composing || input.readOnly ||
       input.value === this.#display
-    ) return this.#guardBuffer();
+    ) return false;
     const change = splice(this.#display, input.value, input.selectionEnd);
     this.#waiting = batch(this.#waiting, change);
     this.#display = input.value;
-    this.#advance();
+    return true;
   }
 
   /** Submits at most one batch against the last confirmed field version. */
@@ -605,13 +735,15 @@ export class CollaborativeEditor {
     if (!this.#sent && !this.#waiting.length) this.#host.settled?.(saved);
   }
 
-  /** Carries the committed edit across both local batches in the core. */
+  /**
+   * Carries the committed edit across both local batches in the core. Returns
+   * `false` if a composition or the end of the editor prevents it.
+   */
   async #rebase(current: DocumentVersion, changes: readonly Replacement[]) {
     const { input } = this.#surface;
     // The worker can yield to more native input. Only install a result on
     // the document and selection for which its offsets were computed.
-    while (!this.#closed) {
-      if (this.#composition) await this.#composition.promise;
+    while (!this.#closed && !this.#composing) {
       const sent = this.#sent, waiting = this.#waiting;
       const from = input.selectionStart, to = input.selectionEnd;
       const direction = input.selectionDirection;
@@ -631,9 +763,9 @@ export class CollaborativeEditor {
           [from, to],
         )
         : first;
-      if (this.#closed) return;
+      if (this.#closed) break;
       if (
-        sent !== this.#sent || waiting !== this.#waiting || this.#composition ||
+        sent !== this.#sent || waiting !== this.#waiting || this.#composing ||
         from !== input.selectionStart || to !== input.selectionEnd
       ) continue;
       if (sent) this.#sent = { ...sent, changes: first.local };
@@ -648,13 +780,14 @@ export class CollaborativeEditor {
         input.setSelectionRange(next.offsets[0]!, next.offsets[1]!, direction);
         input.scrollTop = scroll;
       }
-      return;
+      return true;
     }
+    return false;
   }
 
   /** Emits selection metadata, keeping ordinary caret motion ephemeral. */
   #selection() {
-    if (this.#composition || !this.#confirmed) return;
+    if (this.#composing || !this.#confirmed) return;
     this.#publish();
     const { selectionStart: from, selectionEnd: to } = this.#surface.input;
     if (this.#mappedSelection === [from, to].join("/")) return;
@@ -686,7 +819,7 @@ export class CollaborativeEditor {
   /** Publishes only offsets valid for the indicated confirmed version. */
   #publish() {
     if (
-      !this.#confirmed || this.#sent || this.#composition || !this.#admitted ||
+      !this.#confirmed || this.#sent || this.#composing || !this.#admitted ||
       this.#released
     ) return;
     const { selectionStart: from, selectionEnd: to } = this.#surface.input;

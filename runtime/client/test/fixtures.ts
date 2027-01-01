@@ -6,6 +6,7 @@ import {
   type Hole,
   type InstanceId,
   type InstanceRef,
+  type ListKey,
   type ListRef,
   type MountParent,
   Renderer,
@@ -88,7 +89,7 @@ export function binding(...names: string[]): EventBinding {
 export const mount = (
   instance: InstanceId,
   templateId: number,
-  parent: MountParent = { kind: "root" },
+  parent: MountParent = { kind: "root", subId: 1 },
 ): Change => ({
   kind: "Mount",
   instance,
@@ -100,8 +101,8 @@ export const mount = (
 export function insert(
   list: ListRef,
   item: InstanceId,
-  key: string,
-  before?: string,
+  key: ListKey,
+  before?: ListKey,
   templateId = 2,
 ): Change[] {
   return [

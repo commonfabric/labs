@@ -21,6 +21,7 @@ use commonfabric_core_ir::{collaborative::Change, plan::decode_hashed_executable
 use commonfabric_core_server::protocol::{ClientMessage, EventMessage, Outcome, ServerMessage};
 use futures_util::{SinkExt, StreamExt};
 use socket::Socket;
+use std::collections::BTreeSet;
 use tokio_tungstenite::tungstenite::Message;
 
 async fn send(s: &mut Socket, bytes: Vec<u8>) {
@@ -35,8 +36,9 @@ async fn next(s: &mut Socket) -> Update {
             .unwrap()
             .unwrap()
             .into_data();
-        if let Some(d) = Delivery::decode(&bytes) {
-            return d.update;
+        if let Some(mut deliveries) = Delivery::decode(&bytes) {
+            assert_eq!(deliveries.len(), 1);
+            return std::sync::Arc::unwrap_or_clone(deliveries.remove(0).update);
         }
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
             panic!("Unexpected message")
@@ -96,6 +98,12 @@ async fn generation_keeps_the_editor_stream_attached_to_the_session() {
 }
 
 async fn exercise_editors(source: &str) {
+    for directory in [false, true] {
+        exercise_writer(source, directory).await;
+    }
+}
+
+async fn exercise_writer(source: &str, directory: bool) {
     let dir = tempfile::tempdir().unwrap();
     let CompileResponse::Analyzed {
         executable: Some(executable),
@@ -143,7 +151,12 @@ async fn exercise_editors(source: &str) {
         batch
     };
     let before = durable_batch();
-    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let forced = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        force_directory: directory.then(|| forced.clone()),
+        ..Default::default()
+    };
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
     let connect = |n| socket::connect_view(addr, 1, hash, n, false, view.0);
     let (mut alice, _) = connect(2).await;
     let (mut bob, _) = connect(3).await;
@@ -228,7 +241,7 @@ async fn exercise_editors(source: &str) {
         Update::Snapshot { version: 0, .. }
     ));
     let instance = alice.instance;
-    let edit = |id: u8| {
+    let edit = |id: u8, base| {
         ClientMessage::Event(EventMessage {
             client_event_id: vec![id; 32],
             space: installed::id(1).to_vec(),
@@ -242,7 +255,7 @@ async fn exercise_editors(source: &str) {
             owning_row: None,
             arguments: Submission {
                 editor: editor.clone(),
-                base: 0,
+                base,
                 changes: vec![Change {
                     from: 1,
                     to: 1,
@@ -254,13 +267,14 @@ async fn exercise_editors(source: &str) {
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         })
         .encode()
         .unwrap()
     };
     {
         let (author, other) = (&mut alice, &mut bob);
-        send(author, edit(65)).await;
+        send(author, edit(65, 0)).await;
         assert_eq!(
             next(author).await,
             Update::Edit {
@@ -283,7 +297,7 @@ async fn exercise_editors(source: &str) {
         ));
         assert!(matches!(outcome(author).await, Outcome::Committed { .. }));
     }
-    send(&mut bob, edit(66)).await;
+    send(&mut bob, edit(66, 0)).await;
     assert_eq!(
         next(&mut bob).await,
         Update::Edit {
@@ -332,12 +346,92 @@ async fn exercise_editors(source: &str) {
     assert!(
         matches!(next(&mut bob).await,Update::Edit{version:2,event:Some(id),..} if id==vec![66;32])
     );
+    // An unavailable base gets a fresh snapshot. No edit is synthesized.
+    send(
+        &mut bob,
+        request(Action::Resume {
+            base: 3,
+            event: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Snapshot {
+            version: 2,
+            value: "aABbc".encode_utf16().collect()
+        }
+    );
+    // A submission against a future version must also restore the
+    // author's cursor. Its text never reaches the field.
+    send(&mut bob, edit(67, 3)).await;
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Snapshot {
+            version: 2,
+            value: "aABbc".encode_utf16().collect()
+        }
+    );
+    assert!(matches!(
+        outcome(&mut bob).await,
+        Outcome::Refused { .. } | Outcome::Rejected { .. }
+    ));
+    // A page opens all of its editors at once.
+    let (page, _) = connect(2).await;
+    let (template, ..) = plan.shared_editors().next().unwrap();
+    let (mut requests, mut answers) = page.inner.split();
+    let open = async {
+        for mount in 0..MAX_STREAMS as u32 {
+            for action in [Action::Snapshot, Action::Join] {
+                let editor = Editor {
+                    at: Some(Occurrence {
+                        space: installed::id(1),
+                        instance,
+                        path: vec![],
+                        plan: hash.0,
+                        template: template.0,
+                        row: None,
+                        mount,
+                    }),
+                    ..editor.clone()
+                };
+                let request = Request { editor, action }.encode().unwrap();
+                requests
+                    .feed(Message::Binary(request.into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        requests.flush().await.unwrap();
+    };
+    let opened = async {
+        let (mut texts, mut rooms) = (BTreeSet::new(), BTreeSet::new());
+        while texts.len() < MAX_STREAMS || rooms.len() < MAX_STREAMS {
+            let bytes = answers.next().await.unwrap().unwrap().into_data();
+            let Some(deliveries) = Delivery::decode(&bytes) else {
+                ServerMessage::decode(&bytes).expect("the session goes on");
+                continue;
+            };
+            for Delivery { editor, update } in deliveries {
+                let mount = editor.at.unwrap().mount;
+                assert!(match update.as_ref() {
+                    Update::Snapshot { version: 2, .. } => texts.insert(mount),
+                    Update::Presence { admitted: true, .. } => rooms.insert(mount),
+                    other => panic!("{other:?}"),
+                });
+            }
+        }
+    };
+    let both = async { tokio::join!(open, opened) };
+    tokio::time::timeout(socket::LIMIT, both)
+        .await
+        .expect("waiting for the editors of a page");
     // Another session of the same person commits the edit only now.
     send(
         &mut bob,
         request(Action::Resume {
             base: 2,
-            event: Some(vec![67; 32]),
+            event: Some(vec![68; 32]),
         }),
     )
     .await;
@@ -347,30 +441,14 @@ async fn exercise_editors(source: &str) {
         Update::Presence { admitted: true, .. }
     ));
     let (mut earlier, _) = connect(3).await;
-    send(&mut earlier, edit(67)).await;
+    send(&mut earlier, edit(68, 2)).await;
     assert!(
-        matches!(next(&mut bob).await, Update::Edit { version: 3, event: Some(id), .. } if id == vec![67; 32])
+        matches!(next(&mut bob).await, Update::Edit { version: 3, event: Some(id), .. } if id == vec![68; 32])
     );
     assert!(matches!(
         outcome(&mut earlier).await,
         Outcome::Committed { .. }
     ));
-    // An unavailable base gets a fresh snapshot. No edit is synthesized.
-    send(
-        &mut bob,
-        request(Action::Resume {
-            base: 4,
-            event: None,
-        }),
-    )
-    .await;
-    assert_eq!(
-        next(&mut bob).await,
-        Update::Snapshot {
-            version: 3,
-            value: "aABCbc".encode_utf16().collect()
-        }
-    );
     drop((alice, bob, earlier));
     stop.send(()).unwrap();
     let ended = tokio::time::timeout(socket::LIMIT, task).await;
@@ -378,7 +456,10 @@ async fn exercise_editors(source: &str) {
         .expect("waiting for the server to stop")
         .unwrap()
         .unwrap();
-    // Only the three edits advance the durable queue.
+    // The three edits and the refused submission each settle once.
     installed::wait_for_park(installed::path(dir.path(), 1));
-    assert_eq!(durable_batch(), before + 3);
+    assert_eq!(durable_batch(), before + 4);
+    if directory {
+        assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 4);
+    }
 }

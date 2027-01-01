@@ -295,7 +295,10 @@ impl ReferenceSubject {
         let snapshot = self.snapshot()?;
         if snapshot.host() != request.session {
             return Ok(Commit {
-                receipts: vec![receipt(Outcome::Refused(Reason::new(ReasonClass::Policy)), None)],
+                receipts: vec![receipt(
+                    Outcome::Refused(Reason::new(ReasonClass::Policy)),
+                    None,
+                )],
                 ..Default::default()
             });
         }
@@ -421,6 +424,7 @@ impl ReferenceSubject {
                         evidence: None,
                         admitted_at_ms: request.at * 1000,
                         random_seed: [0; 32],
+                        provenance: None,
                     });
                 }
                 Admission::Redelivery { ingress, outcome } => {
@@ -734,7 +738,12 @@ impl Snapshot {
             .filter_map(|index| labels.grant(&grant_id(viewer, generation, index)))
             .map(|grant| grant.grantee.clone())
             .collect();
-        Clearance::new(&make_principal(now as u64, &active), &[], labels.position())
+        Clearance::new(
+            &make_principal(now as u64, &active),
+            &[],
+            labels.position(),
+            None,
+        )
     }
 }
 
@@ -864,12 +873,18 @@ impl<'a> Interpreter<'a> {
         let outcome = match &visible.outcome {
             Visible::Readable(Ok(_)) => Outcome::Accepted,
             Visible::Readable(Err(fault)) => match fault {
-                RunFault::FailedAssertion(message) => Outcome::Refused(
-                    Reason::detailed(Detail::Handler(message.to_utf16())),
-                ),
-                RunFault::MissingRow | RunFault::ReadRefused => Outcome::Refused(Reason::new(ReasonClass::NotFound)),
-                RunFault::FuelExhausted | RunFault::ResourceLimit | RunFault::CallDepth => Outcome::Refused(Reason::new(ReasonClass::Budget)),
-                RunFault::WriteRefused(_) | RunFault::PolicyUnavailable => Outcome::Refused(Reason::new(ReasonClass::Policy)),
+                RunFault::FailedAssertion(message) => {
+                    Outcome::Refused(Reason::detailed(Detail::Handler(message.to_utf16())))
+                }
+                RunFault::MissingRow | RunFault::ReadRefused => {
+                    Outcome::Refused(Reason::new(ReasonClass::NotFound))
+                }
+                RunFault::FuelExhausted | RunFault::ResourceLimit | RunFault::CallDepth => {
+                    Outcome::Refused(Reason::new(ReasonClass::Budget))
+                }
+                RunFault::WriteRefused(_) | RunFault::PolicyUnavailable => {
+                    Outcome::Refused(Reason::new(ReasonClass::Policy))
+                }
                 _ => Outcome::Fault,
             },
             Visible::Refused => Outcome::Undisclosed,
@@ -912,12 +927,7 @@ fn execute(
     let joined = profile.is_some_and(|row| boolean(row, JOINED));
     let mut control = snapshot.control().clone();
     let mut edits = RowWrites::default();
-    let refusal = |outcome| {
-        Ok((
-            receipt(outcome, None),
-            RowWrites::default(),
-        ))
-    };
+    let refusal = |outcome| Ok((receipt(outcome, None), RowWrites::default()));
     let key = |relation| RelationKey {
         lineage: plan.header.lineage,
         relation,
@@ -1063,10 +1073,11 @@ fn run_cast(
     .map(|(field, value)| (field.0, Datum::new(value, source.clone())))
     .collect();
     let issuer = machine.datum(Value::Principal(string(&profile_id(viewer).to_string())));
-    machine
-        .world
-        .context
-        .insert(ContextValue::Principal, issuer.clone());
+    let time = machine.datum(Value::Time(request.at));
+    machine.world.context.extend([
+        (ContextValue::Principal, issuer.clone()),
+        (ContextValue::Time, time),
+    ]);
     fields.insert(ISSUER.0, issuer);
     fields.insert(VOTER.0, machine.link(PROFILES, profile_id(viewer)));
     fields.insert(JOINED.0, machine.datum(Value::Bool(joined)));
@@ -1338,8 +1349,12 @@ fn receipt(outcome: Outcome, fuel: Option<u64>) -> Receipt {
 
 fn encode_receipt(receipt: &Receipt) -> EventOutcome {
     match &receipt.outcome {
-        Outcome::Accepted => EventOutcome::Accepted(receipt.visible_fuel
-            .map(|fuel| fuel.to_le_bytes().to_vec()).unwrap_or_default()),
+        Outcome::Accepted => EventOutcome::Accepted(
+            receipt
+                .visible_fuel
+                .map(|fuel| fuel.to_le_bytes().to_vec())
+                .unwrap_or_default(),
+        ),
         Outcome::Refused(reason) => EventOutcome::Refused(RefusalReason::Denied(reason.clone())),
         Outcome::Fault => EventOutcome::Refused(RefusalReason::Fault),
         Outcome::Undisclosed => {

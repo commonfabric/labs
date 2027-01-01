@@ -70,6 +70,7 @@ fn plan() -> ExecutablePlan {
 }
 
 struct Server {
+    deflate: bool,
     addr: SocketAddr,
     sessions: Sessions,
     stop: oneshot::Sender<()>,
@@ -120,6 +121,7 @@ impl Server {
             },
         ));
         Self {
+            deflate: false,
             addr,
             sessions,
             stop,
@@ -140,10 +142,21 @@ impl Server {
         let mut request = format!("ws://{}/ws", self.addr)
             .into_client_request()
             .unwrap();
+        let offer = if self.deflate {
+            "cf-row-v1.deflate, cf-row-v1"
+        } else {
+            PROTOCOL
+        };
         request
             .headers_mut()
-            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
-        let (inner, _) = connect_async(request).await.unwrap();
+            .insert("sec-websocket-protocol", offer.parse().unwrap());
+        let (inner, response) = connect_async(request).await.unwrap();
+        let selected = if self.deflate {
+            "cf-row-v1.deflate"
+        } else {
+            PROTOCOL
+        };
+        assert_eq!(response.headers()["sec-websocket-protocol"], selected);
         Socket {
             inner,
             instance: [0; 32],
@@ -358,6 +371,28 @@ async fn t_conn_2_negotiates_features_and_engine_support_independently_of_builds
 }
 
 #[tokio::test]
+async fn a_signed_session_learns_the_membership_format_even_with_custom_offers() {
+    use commonfabric_core_server::lifecycle::{D52_COMPACT, SIGNED_ACTS};
+    let server = Server::start().await;
+    for custom in [false, true] {
+        if custom {
+            server.sessions.set_features(Features {
+                offers: vec!["base".into(), D52_COMPACT.into()],
+                requires: vec!["base".into()],
+            });
+        }
+        let (mut socket, mut open) = server.challenge().await;
+        open.understands.push(SIGNED_ACTS.into());
+        open.requires.push(D52_COMPACT.into());
+        let Control::Welcome { offers, .. } = exchange(&mut socket, open).await else {
+            panic!("expected a signed session");
+        };
+        assert_eq!(offers.iter().filter(|name| *name == SIGNED_ACTS).count(), 1);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn compact_withdrawal_closes_signed_sessions_and_refuses_new_ones() {
     use commonfabric_core_server::lifecycle::D52_COMPACT;
     let server = Server::start().await;
@@ -433,7 +468,7 @@ async fn t_conn_3_retires_only_incompatible_sessions() {
 }
 
 #[tokio::test]
-async fn t_conn_4_nonce_is_single_use_and_bound_to_identity_authority_and_deadline() {
+async fn t_conn_4_nonce_is_single_use_and_bound_to_identity_and_authority() {
     let server = Server::start().await;
     let (mut first, m) = server.challenge().await;
     let (mut second, _) = server.challenge().await;
@@ -485,21 +520,121 @@ async fn t_conn_4_nonce_is_single_use_and_bound_to_identity_authority_and_deadli
         ));
     }
     server.shutdown().await;
-    let server = Server::run(
-        tempfile::tempdir().unwrap(),
-        1,
-        Duration::from_millis(50),
-        60000,
-    )
-    .await;
-    let (mut late, _) = server.challenge().await;
+}
+
+/// The refusal of an answer that came too late, or not at all.
+fn late() -> Control {
+    Control::Refused {
+        reason: Refused::Unavailable,
+        features: vec![],
+        retry_after_ms: Some(1000),
+    }
+}
+
+/// Asks for a challenge on the open connection `s`, and answers it as `open`.
+async fn further(s: &mut Socket, server: &Server, open: &Open) -> Open {
+    send(s, Further.encode()).await;
+    let Control::Challenge {
+        nonce, identity, ..
+    } = control(s).await
+    else {
+        panic!("Expected a challenge")
+    };
+    Open {
+        signature: open_proof(&key(1), &nonce, &identity, &server.addr.to_string()).unwrap(),
+        ..open.clone()
+    }
+}
+
+#[tokio::test]
+async fn t_conn_4_a_connection_without_an_answer_is_refused_as_unavailable() {
+    let lifetime = Duration::from_millis(50);
+    let server = Server::run(tempfile::tempdir().unwrap(), 1, lifetime, 60000).await;
+    let (mut silent, _) = server.challenge().await;
+    assert_eq!(control(&mut silent).await, late());
+    assert!(matches!(silent.next().await, Some(Ok(Message::Close(_)))));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn t_conn_4_a_late_further_answer_is_refused_once_as_unavailable() {
+    // Every answer that has to be in time gets this long.
+    let lifetime = Duration::from_secs(3);
+    let server = Server::run(tempfile::tempdir().unwrap(), 1, lifetime, 60000).await;
+    let (mut s, mut open) = server.challenge().await;
+    open.understands.push(RELEASE_SESSION.into());
+    let first = exchange(&mut s, open.clone()).await;
+    let Control::Welcome { renewal_nonce, .. } = first else {
+        panic!("Expected a welcome")
+    };
+    let refused = |reply| {
+        matches!(
+            reply,
+            Control::Refused {
+                reason: Refused::Authentication,
+                ..
+            }
+        )
+    };
+
+    // A bad signature in time, and an `open` that no challenge precedes.
+    let mut forged = further(&mut s, &server, &open).await;
+    *forged.signature.last_mut().unwrap() ^= 1;
+    assert!(refused(exchange(&mut s, forged.clone()).await));
+    assert!(refused(exchange(&mut s, forged).await));
+
+    // The server took its deadline before it sent the challenge, so the
+    // deadline is past when the same time has gone by here.
+    let answer = further(&mut s, &server, &open).await;
+    tokio::time::sleep(lifetime).await;
+    // A `further` that gets no challenge does not change the reason. Four
+    // other connections hold every challenge that the server can have open.
+    let mut others = Vec::new();
+    for _ in 0..4 {
+        others.push(server.challenge().await);
+    }
+    send(&mut s, Further.encode()).await;
+    assert_eq!(control(&mut s).await, late());
+    for (mut other, open) in others {
+        assert!(matches!(
+            exchange(&mut other, open).await,
+            Control::Welcome { .. }
+        ));
+    }
+    assert_eq!(exchange(&mut s, answer.clone()).await, late());
+    assert!(refused(exchange(&mut s, answer.clone()).await));
+
+    // Another challenge ends the wait for the late answer, whose nonce the
+    // server still does not take.
+    further(&mut s, &server, &open).await;
+    assert!(refused(exchange(&mut s, answer).await));
+    let fresh = further(&mut s, &server, &open).await;
     assert!(matches!(
-        control(&mut late).await,
-        Control::Refused {
-            reason: Refused::Authentication,
-            ..
-        }
+        {
+            send(&mut s, Control::Open(fresh).encode().unwrap()).await;
+            control(&mut s).await
+        },
+        Control::Welcome { .. }
     ));
+
+    // The first session has gone on.
+    let renewal = Control::Renew {
+        signature: key(1)
+            .try_sign_cose(&renew_bytes(&renewal_nonce))
+            .unwrap()
+            .to_vec(),
+    };
+    send(&mut s, renewal.encode().unwrap()).await;
+    assert!(matches!(control(&mut s).await, Control::Renewed { .. }));
+
+    // The connection carries no session when the last challenge expires.
+    further(&mut s, &server, &open).await;
+    for session in [0, 1] {
+        send(&mut s, release(session).unwrap()).await;
+        assert!(matches!(control(&mut s).await, Control::Closing { .. }));
+    }
+    assert_eq!(control(&mut s).await, late());
+    assert!(matches!(s.next().await, Some(Ok(Message::Close(_)))));
     server.shutdown().await;
 }
 
@@ -727,6 +862,29 @@ async fn t_conn_7_renewal_keeps_sequence_and_expires_the_header_token() {
 }
 
 #[tokio::test]
+async fn a_socket_can_request_smaller_deliveries_without_compressing_the_handshake() {
+    let mut server = Server::start().await;
+    server.deflate = true;
+    let (mut s, _) = server.reader().await;
+    subscribe(&mut s, 1, None).await;
+    let request = event(&s, 64 * 1024);
+    send(&mut s, request).await;
+    let packet = packet(&mut s).await;
+    assert_eq!(packet[0], 0);
+    assert!(packet.len() < 4096);
+    let bytes = miniz_oxide::inflate::decompress_to_vec_zlib(&packet[5..]).unwrap();
+    assert_eq!(packet[1..5], (bytes.len() as u32).to_le_bytes());
+    assert!(bytes.len() > 64 * 1024);
+    let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+        panic!()
+    };
+    assert_eq!(frame.seq, 2);
+    assert_eq!(frame.deltas[0].sub_id, 1);
+    assert_eq!(frame.outcomes[0].client_event_id, [42]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn t_conn_11_overflow_keeps_outcomes_and_replaces_both_windows_in_order() {
     let server = Server::start().await;
     let (mut s, _) = server.reader().await;
@@ -845,7 +1003,10 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
                 "lock-edits",
                 "d52-compact",
                 "first-view",
-                "editor-occurrence"
+                "held-plans",
+                "editor-occurrence",
+                "event-provenance",
+                "signed-acts"
             ])
         );
         let (mut socket, welcome) = server.connect().await;

@@ -214,11 +214,24 @@ fn member(kind: u8) -> Id {
     Id::from_bytes([kind; 32])
 }
 
+/// The number that a contract gives the input 1 of its patterns.
+const BOUND: ExportFieldId = ExportFieldId(101);
+
 impl Snapshot for Library {
+    fn slot_input(&self, _: PlanHash, field: ExportFieldId) -> Option<InputId> {
+        Some(InputId(if field == BOUND { 1 } else { field.0 }))
+    }
+
+    // The third instance supplies no state. The reader owns its minimum.
+    fn has_member(&self, instance: Id) -> bool {
+        instance != member(3)
+    }
+
     fn child(
         &self,
         key: &ChildKey,
         inputs: &PlanTable<InputId, Datum>,
+        _: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<ChildSnapshot<'_>, Refusal> {
         let instance = match key {
             ChildKey::Member {
@@ -240,6 +253,7 @@ impl Snapshot for Library {
         };
         let (installed, provider) = &self.entries[&instance];
         Ok(ChildSnapshot {
+            confirmed: None,
             installed,
             provider: Some(provider),
             instance: instance.as_bytes().to_vec(),
@@ -392,10 +406,28 @@ fn mixed_members_keep_child_events_through_moves_and_use_only_declared_minimum_t
             integrity: vec![],
         })
         .unwrap();
-    assert!(matches!(
-        refresh(&mut composition, &data, &library, &mut labels),
-        Err(Refusal::Refused)
-    ));
+    // The member that the reader may not see leaves its own place (CLIENT-41).
+    let refused = refresh(&mut composition, &data, &library, &mut labels).unwrap();
+    let [
+        Command::Minimum {
+            parent: cleared,
+            text: None,
+        },
+        Command::Minimum {
+            parent,
+            text: Some(text),
+        },
+    ] = refused.commands.as_slice()
+    else {
+        panic!("{:?}", refused.commands)
+    };
+    assert_eq!(cleared, parent);
+    assert_eq!(
+        *text.value,
+        Value::Text("This page does not exist, or you cannot open it.".into())
+    );
+    let again = refresh(&mut composition, &data, &library, &mut labels).unwrap();
+    assert_eq!(again.commands, []);
 }
 
 #[test]
@@ -503,13 +535,51 @@ fn once_and_per_row_applications_bind_the_site_and_current_owner() {
         .iter()
         .filter_map(|command| match command {
             Command::MountSlot {
-                key: ChildKey::Application { owner, .. },
+                key:
+                    ChildKey::Application {
+                        owner, named: true, ..
+                    },
                 ..
             } => Some(*owner),
             _ => None,
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(mounted, owners);
+
+    // The viewer may not read what the parts show. A part that fails uses up
+    // the budget of the page as one that is drawn does.
+    let secret = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("another".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    for (_, provider) in library.entries.values_mut() {
+        provider.0.existence = secret.clone();
+    }
+    let mut draw = |fuel| {
+        let mut counters = EvalCounters::default();
+        let batch = Composition::default().refresh(
+            &Evaluator::new(
+                &verified,
+                &data,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            ),
+            &request(&verified, viewer.clone()),
+            &library,
+            &mut labels,
+            &mut counters,
+            fuel,
+        );
+        (batch, counters.fuel_used)
+    };
+    let (batch, used) = draw(65536);
+    let failed = |command: &&Command| matches!(command, Command::Minimum { text: Some(_), .. });
+    assert_eq!(batch.unwrap().commands.iter().filter(failed).count(), 3);
+    assert!(matches!(draw(used - 1).0, Err(Refusal::Limit)));
 }
 
 #[test]
@@ -552,7 +622,7 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
         let reference = Reference::Pattern {
             use_id,
             bindings: [(
-                InputId(1),
+                InputId(BOUND.0),
                 Datum::new(Value::Int(kind.into()), labels.public()),
             )]
             .into(),
@@ -634,7 +704,9 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
             Command::MountSlot {
                 key:
                     ChildKey::Application {
-                        owner: Some(owner), ..
+                        owner: Some(owner),
+                        named: false,
+                        ..
                     },
                 plan,
                 ..
@@ -711,11 +783,11 @@ fn confirmed_child_gestures_address_the_library_and_settle_on_the_parent_subscri
     assert!(core.tick_composed(2.).unwrap().children.is_empty());
     let second = core.submit(click(instance), 3.).unwrap().event.unwrap();
     assert_ne!(event.id, second.id);
-    let mut frame = settled(4, second.id.clone(), Outcome::Refused);
+    let mut frame = settled(4, second.id.clone(), refusal_outcome());
     // A repeated outcome for a settled event cannot cancel a later gesture.
     frame
         .settlements
-        .extend(settled(4, event.id, Outcome::Refused).settlements);
+        .extend(settled(4, event.id, refusal_outcome()).settlements);
     core.frame(frame).unwrap();
     assert_eq!(core.cancellations().collect::<Vec<_>>(), [second.id]);
 }
@@ -797,6 +869,22 @@ fn local_child_gesture_checks_the_ancestor_selector_before_repaint() {
         }
     }
     let [sibling, nested] = instances.map(Option::unwrap);
+    // That the nested button is there tells what the selector is.
+    let limit = vec![Atom::Expires(2)];
+    for (instance, limited) in [(nested, true), (sibling, false)] {
+        let event = core.submit(click(instance), 2000.).unwrap().event.unwrap();
+        let control = event.provenance.control.unwrap();
+        // A child with an instance of its own is a root and no part of a path.
+        assert_eq!((control.plan, &control.instance), (hash, &event.instance));
+        assert_eq!(event.instance, [0x57; 32]);
+        assert!(control.path.is_empty());
+        let editor = core.locate(&InstanceRef::Explicit(instance)).unwrap();
+        assert_eq!(
+            (editor.instance, editor.path),
+            (&event.instance[..], &[][..])
+        );
+        assert_eq!(event.provenance.trigger.contains(&limit), limited);
+    }
     assert!(matches!(
         core.submit_with(click(nested), 3000., |_| -> Result<(), Refusal> {
             panic!("published an expired gesture")
@@ -1353,7 +1441,7 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
             instance: Id::from_bytes([4; 32]),
             plan,
             view: VIEW,
-            changes: views::diff(&Default::default(), &image),
+            changes: views::diff(&Default::default(), &image).into(),
         }
     };
     let expires = Label {
@@ -1407,14 +1495,22 @@ fn a_painted_template_is_located_below_the_patterns_of_its_own_instance() {
             (place.instance.to_vec(), place.path.to_vec(), place.row)
         };
         let page = batch.roots.changes.iter().find_map(|change| match change {
-            Change::Mount { instance, .. } => Some(*instance),
+            Change::Mount {
+                instance,
+                parent: commonfabric_core_exec::render::Parent::Root(1),
+                ..
+            } => Some(*instance),
             _ => None,
         });
         let (_, path, row) = located(page.unwrap());
         assert_eq!((path, row), (vec![], Some(Id::from_bytes([1; 32]))));
         let shown: Vec<_> = (batch.children.iter())
             .filter_map(|command| match command {
-                Command::MountSlot { instance, .. } => Some(located(*instance)),
+                Command::MountSlot { instance, step, .. } => {
+                    let place = located(*instance);
+                    assert_eq!(step.as_ref(), place.1.last());
+                    Some(place)
+                }
                 _ => None,
             })
             .collect();
@@ -1423,6 +1519,42 @@ fn a_painted_template_is_located_below_the_patterns_of_its_own_instance() {
             [vec![step(1, 0)], inner, vec![step(1, 1)]].map(|path| (vec![4; 32], path, row));
         assert_eq!(shown, expected);
         assert_eq!(core.locate(&InstanceRef::Explicit(u32::MAX)), None);
+    }
+}
+
+#[test]
+fn a_new_owner_of_the_same_slot_replaces_the_path_of_the_control() {
+    let mut first = nested_delivery(Selection::Forwarded);
+    let mut core = BrowserCore::default();
+    core.first(first.clone()).unwrap();
+    let controls = |batch: Vec<Command>| {
+        batch
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::MountSlot { instance, .. } => Some(InstanceRef::Explicit(instance)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = controls(core.tick_composed(0.).unwrap().children);
+    first.sequence = 2;
+    first.request_id = 2;
+    first.space_position = 2;
+    first.rows[0].row.id = [6; 32];
+    for mount in first.policy.mounts.as_mut().unwrap() {
+        if mount.parent == 0 {
+            mount.row = Id::from_bytes([6; 32]);
+        }
+    }
+    core.first(first).unwrap();
+    let after = controls(core.tick_composed(1.).unwrap().children);
+    assert_eq!(after.len(), 3);
+    for target in before {
+        assert!(core.locate(&target).is_none());
+    }
+    for target in after {
+        let place = core.locate(&target).unwrap();
+        assert_eq!(place.path[0].row, Id::from_bytes([6; 32]));
     }
 }
 
@@ -1449,14 +1581,21 @@ fn a_child_that_is_installed_on_its_own_is_located_in_its_own_instance() {
 /// T-CLIENT-40. The text stands in the slot only while no window does.
 #[test]
 fn a_member_without_a_window_shows_a_text_until_it_has_one() {
+    // The second window shows a member, the third one a part of the page.
+    for window in [1, 2] {
+        shows_a_text_without(window);
+    }
+}
+
+fn shows_a_text_without(window: usize) {
     let mut first = nested_delivery(Selection::Member);
     let drawn = first.policy.clone();
-    let member = first.policy.mounts.as_mut().unwrap().remove(1);
+    let place = first.policy.mounts.as_mut().unwrap().remove(window);
     first.policy.undrawn.push(views::Undrawn {
-        parent: member.parent,
-        template: member.template,
-        row: member.row,
-        slot: member.slot,
+        parent: place.parent,
+        template: place.template,
+        row: place.row,
+        slot: place.slot,
     });
     let missing = first.policy.clone();
     let mut core = BrowserCore::default();
@@ -1471,7 +1610,7 @@ fn a_member_without_a_window_shows_a_text_until_it_has_one() {
     };
     assert_eq!(
         *text.value,
-        Value::Text("This item is not available.".into())
+        Value::Text("This page does not exist, or you cannot open it.".into())
     );
 
     let mut show = |sequence, policy: &BrowserPolicy| {
@@ -1520,11 +1659,50 @@ fn a_member_without_a_window_shows_a_text_until_it_has_one() {
     assert_eq!(parent, slot);
 }
 
+/// The text in the slot of a reference goes with the reference, also where the
+/// reference is one to a pattern.
+#[test]
+fn a_reference_that_expires_takes_the_text_of_its_slot_along() {
+    for selection in [Selection::Member, Selection::Dynamic] {
+        let mut first = nested_delivery(selection);
+        let window = first.policy.mounts.as_mut().unwrap().remove(1);
+        first.policy.undrawn.push(views::Undrawn {
+            parent: window.parent,
+            template: window.template,
+            row: window.row,
+            slot: window.slot,
+        });
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let shown = core.tick_composed(2000.).unwrap().children;
+        let text = Value::Text("This page does not exist, or you cannot open it.".into());
+        let slot = shown.iter().find_map(|command| match command {
+            Command::Minimum {
+                parent,
+                text: Some(shown),
+            } if *shown.value == text => Some(parent),
+            _ => None,
+        });
+        let slot = slot.expect("the text of the slot");
+        let after = core.tick_composed(3000.).unwrap().children;
+        assert!(
+            after.iter().any(|command| matches!(
+                command,
+                Command::Minimum { parent, text: None } if parent == slot
+            )),
+            "{after:?}"
+        );
+    }
+}
+
 #[test]
 fn removing_a_provider_also_disposes_its_scalar_slots() {
     let mut first = nested_delivery(Selection::Dynamic);
     let host = &mut first.policy.mounts.as_mut().unwrap()[0];
-    for edit in host.changes.values_mut().flatten() {
+    for edit in std::sync::Arc::make_mut(&mut host.changes)
+        .values_mut()
+        .flatten()
+    {
         if let views::Edit::Update { label, .. } = edit {
             *label = Some(Label {
                 confidentiality: vec![vec![Atom::Expires(1)]],
@@ -1561,7 +1739,7 @@ fn expired_list_owner_still_requires_the_application_plan() {
 #[test]
 fn expired_list_owner_must_be_inside_the_list_window() {
     let mut first = nested_delivery(Selection::RegionList);
-    let changes = &mut first.policy.mounts.as_mut().unwrap()[0].changes;
+    let changes = std::sync::Arc::make_mut(&mut first.policy.mounts.as_mut().unwrap()[0].changes);
     // The second subscription row falls outside the one-item list.
     let extra = changes.remove(&(VIEW, 1)).unwrap();
     let rows = changes.get_mut(&(VIEW, 0)).unwrap();
@@ -1669,7 +1847,7 @@ fn visible_explicit_window_respects_the_second_caller_argument() {
 #[test]
 fn expired_list_owner_is_refused_in_an_oversized_explicit_window() {
     let mut first = nested_delivery(Selection::RegionList);
-    let changes = &mut first.policy.mounts.as_mut().unwrap()[0].changes;
+    let changes = std::sync::Arc::make_mut(&mut first.policy.mounts.as_mut().unwrap()[0].changes);
     // Placing row 3 first pushes the nested owner, row 5, past the limit.
     let subscription = changes[&(VIEW, 0)].clone();
     changes.get_mut(&(VIEW, 1)).unwrap().extend(subscription);
@@ -1725,7 +1903,7 @@ fn nested_expiry(selection: Selection) {
 fn nested_expiry_uses_the_subscription_when_the_list_window_is_absent() {
     let mut first = nested_delivery(Selection::RegionList);
     let mounts = first.policy.mounts.as_mut().unwrap();
-    mounts[0].changes.remove(&(VIEW, 1));
+    std::sync::Arc::make_mut(&mut mounts[0].changes).remove(&(VIEW, 1));
     mounts[1].row = Id::from_bytes([3; 32]);
     check_nested_expiry(Selection::RegionList, first);
 }

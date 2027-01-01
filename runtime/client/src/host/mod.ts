@@ -1,5 +1,12 @@
+export {
+  forgetPlans,
+  KeptPlans,
+  preparePlans,
+  updatePlanOwner,
+} from "./kept-plans.ts";
 export { binaryRecords, recordBytes } from "./records.ts";
 export type {
+  GestureWait,
   HostCoreCodec,
   RenderBatch,
   SubmitResult,
@@ -21,6 +28,7 @@ export {
   type FrameScheduler,
 } from "./scheduler.ts";
 export {
+  holdsWrites,
   type RowTransport,
   type RowTransportListener,
   WebSocketRowTransport,

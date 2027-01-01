@@ -14,14 +14,15 @@ use std::{
 
 use harness_records::{
     AttemptId, AttemptResult, Awaited, CallId, CallResource, Check, ChildRecord, Class, Content,
-    ContextReplaced, ContextReplacedRaw, ContextReplacement, DEFAULT_OWED_REMINDERS, Decision,
-    DecisionBasis, Digest, Disposition, Ending, EnforcementMode, Event, EventBody, EventLabels,
-    Failure, FileRef, FinishInput, InputSummary, Label, LabelRole, LimitName, LoopClass, LoopTool,
-    MessageSource, ModelAttempt, ModelCall, ModelMessage, Notice, NoticeBody, Owed, PromptEvidence,
-    PromptRole, RESULT_SCHEMA_HEADING, RecordedPart, ReplacementMethod, ResponseId, RunEnded,
-    RunOutcome, RunStatus, SchemaPlace, SessionId, ShownOutcome, ShownView, SnapshotProfile, Stamp,
-    StatusChanged, Subject, TerminalReport, TerminalState, Timestamp, ToolCallOutcome, ToolCallRaw,
-    ToolCallRecord, TurnMessage, Usage, UsageRecord, UsageTotal, Verdict,
+    ContextReplaced, ContextReplacedRaw, ContextReplacement, CostLimit, DEFAULT_OWED_REMINDERS,
+    Decision, DecisionBasis, Digest, Disposition, Ending, EnforcementMode, Event, EventBody,
+    EventLabels, Failure, FileRef, FinishInput, InputSummary, Label, LabelRole, LimitName,
+    LoopClass, LoopTool, MessageSource, ModelAttempt, ModelCall, ModelMessage, Notice, NoticeBody,
+    Owed, PromptEvidence, PromptRole, RESULT_SCHEMA_HEADING, RecordedPart, ReplacementMethod,
+    ReportedSources, ResponseId, RunEnded, RunOutcome, RunStatus, SchemaPlace, SessionId,
+    ShownOutcome, ShownView, SnapshotProfile, Stamp, StatusChanged, Subject, TerminalReport,
+    TerminalState, Timestamp, ToolCallOutcome, ToolCallRaw, ToolCallRecord, TurnMessage, Usage,
+    UsageRecord, UsageTotal, Verdict,
     run::{ComparedLabel, ModelMessageRaw},
     usage::UsageSource,
 };
@@ -42,8 +43,10 @@ use crate::{
     usage,
 };
 
-/// What the model is told at the request after which two remain (AGENT-10).
-const LIMIT_NOTE: &str = "After this request, two model requests remain in this run.";
+/// How the notice begins that the model is sent at the request after which
+/// two remain (AGENT-10).
+const LIMIT_NOTICE: &str = "Host turn budget: two model turns remain after this call, and the run \
+                            fails if they end without your final response. Stop gathering and finish.";
 
 /// How the notice begins that the model is sent after a blank response
 /// (AGENT-17).
@@ -64,9 +67,33 @@ pub(crate) struct Grant {
     pub(crate) bindings: Vec<PromptEvidence>,
     /// The `delegate` call.
     pub(crate) delegate: CallId,
-    /// The effect class the `delegate` call passed the gate as: the widest
-    /// class the child's profile granted when the child was started.
-    pub(crate) class: harness_records::EffectClass,
+    /// The limits on cost of the runs above, which the child's cost counts
+    /// toward while it goes on (AGENT-10).
+    pub(crate) costs: Vec<Arc<SharedCost>>,
+}
+
+/// The limit on cost of a run whose children go on. Every run below it adds
+/// what it spends, and none makes a request once they have together reached
+/// the limit (AGENT-10).
+pub(crate) struct SharedCost {
+    limit: CostLimit,
+    /// What the run and its earlier children had cost when these started.
+    before: f64,
+    /// What each run below is known to have cost, without its own children.
+    below: Mutex<HashMap<SessionId, f64>>,
+}
+
+impl SharedCost {
+    /// Sets what the run of `session` has cost to that of `records`.
+    pub(crate) fn count(&self, session: &SessionId, records: &[UsageRecord]) {
+        if let Some(spent) = usage::spent(records, &self.limit.currency) {
+            lock(&self.below).insert(session.clone(), spent);
+        }
+    }
+
+    fn reached(&self) -> bool {
+        self.before + lock(&self.below).values().sum::<f64>() >= self.limit.amount
+    }
 }
 
 /// One tool call of a model's response.
@@ -129,6 +156,7 @@ pub(crate) struct RunState {
     pub(crate) usage: Vec<UsageRecord>,
     pub(crate) children: Vec<ChildRecord>,
     pub(crate) resources: Vec<CallResource>,
+    pub(crate) sources: ReportedSources,
     /// The result the model submitted (AGENT-16).
     pub(crate) result: Option<Value>,
     /// How the model ended the turn.
@@ -193,7 +221,7 @@ impl RunState {
                 MessageSource::Loop => {
                     for note in &message.parts {
                         match note.content.as_text() {
-                            Some(LIMIT_NOTE) => self.warned = true,
+                            Some(text) if text.starts_with(LIMIT_NOTICE) => self.warned = true,
                             Some(text) if text.starts_with(BLANK_NOTICE) => {
                                 self.blank_noticed_at = Some(self.step);
                             }
@@ -293,6 +321,10 @@ impl RunState {
                 self.receipts.extend(record.receipts.iter().cloned());
                 let raw = outcome.raw.as_ref();
                 self.resources.extend(call_resources(outcome));
+                self.sources.add(
+                    outcome,
+                    event.labels.as_ref().and_then(|l| l.event.as_ref()),
+                );
                 if record.outcome.disposition != Disposition::Ok {
                     return Ok(());
                 }
@@ -483,7 +515,11 @@ impl crate::Observations for CallFiles<'_> {
                 if visitor(crate::Observation {
                     tool: &out.record.tool,
                     shown: &view,
-                    label: &label,
+                    label: event
+                        .labels
+                        .as_ref()
+                        .and_then(|l| l.event.as_ref())
+                        .unwrap_or(&label),
                     origin: &origin,
                     raw: &value,
                 }) {
@@ -520,19 +556,24 @@ impl Files for CallFiles<'_> {
 }
 
 /// The usage records of a session's runs and of those of its children, at any
-/// depth.
-fn recorded_usage(store: &Store, session: &SessionId) -> Result<Vec<UsageRecord>, StoreError> {
-    let mut records = Vec::new();
+/// depth, by session.
+pub(crate) fn recorded_usage(
+    store: &Store,
+    session: &SessionId,
+) -> Result<Vec<(SessionId, Vec<UsageRecord>)>, StoreError> {
+    let mut usage = Vec::new();
     let mut sessions = vec![session.clone()];
     while let Some(session) = sessions.pop() {
+        let mut records = Vec::new();
         for event in store.events(&session, 0, u64::MAX >> 1)? {
             if let EventBody::Usage(record) = event.body {
                 records.push(record);
             }
         }
         sessions.extend(store.children(&session)?);
+        usage.push((session, records));
     }
-    Ok(records)
+    Ok(usage)
 }
 
 /// Sends the parts of a response in progress to the callers that follow
@@ -710,8 +751,16 @@ impl Run {
             },
             &|content| files.value(content),
         )?;
-        if let EventBody::StatusChanged(changed) = &event.body {
-            lock(&self.flight.view).status = changed.status.clone();
+        match &event.body {
+            EventBody::StatusChanged(changed) => {
+                lock(&self.flight.view).status = changed.status.clone();
+            }
+            EventBody::Usage(_) => {
+                for cost in self.grant.iter().flat_map(|grant| &grant.costs) {
+                    cost.count(&self.live.id, &self.state.usage);
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1065,6 +1114,27 @@ impl Run {
             .then_some(LoopTool::Finish)
     }
 
+    /// What the model is told at the request after which two remain. Only a
+    /// run that is offered `submit_result`, and whose result is still to
+    /// come, is told to call it. Its acceptance ends a run that is not also
+    /// offered `finish` and owes no receipt.
+    fn limit_text(&self) -> String {
+        let offered = &self.live.profile().loop_tools;
+        let submit = if !offered.contains(&LoopTool::SubmitResult) || self.state.result.is_some() {
+            ""
+        } else if offered.contains(&LoopTool::Finish)
+            || (self.owed().iter()).any(|owed| matches!(owed, Owed::Receipt { .. }))
+        {
+            " Call submit_result on the next turn."
+        } else {
+            " Call submit_result on the next turn; an accepted result ends the run."
+        };
+        format!(
+            "{LIMIT_NOTICE}{submit} This notice applies only to this user turn; subsequent user \
+             requests have a fresh budget."
+        )
+    }
+
     /// Goes on after a step whose response held no text and no tool call.
     /// The model is told so once in a run, and a second such response fails
     /// the run, as one does that used the last of its model requests
@@ -1141,10 +1211,9 @@ impl Run {
             let spent = match self.child_spent.get(&child.session) {
                 Some(spent) => *spent,
                 None => {
-                    let spent = usage::spent(
-                        &recorded_usage(&self.h.setup().store, &child.session)?,
-                        currency,
-                    );
+                    let recorded = recorded_usage(&self.h.setup().store, &child.session)?;
+                    let spent =
+                        usage::spent(recorded.iter().flat_map(|(_, records)| records), currency);
                     self.child_spent.insert(child.session.clone(), spent);
                     spent
                 }
@@ -1152,6 +1221,23 @@ impl Run {
             known.extend(spent);
         }
         Ok(known.into_iter().reduce(|sum, amount| sum + amount))
+    }
+
+    /// The limits on cost that children started now share with this run and
+    /// with the runs above it.
+    pub(crate) fn shared_costs(&mut self) -> Step<Vec<Arc<SharedCost>>> {
+        let mut costs = self
+            .grant
+            .as_ref()
+            .map_or_else(Vec::new, |grant| grant.costs.clone());
+        if let Some(limit) = self.live.profile().limits.cost.clone() {
+            costs.push(Arc::new(SharedCost {
+                before: self.spent(&limit.currency)?.unwrap_or_default(),
+                limit,
+                below: Mutex::default(),
+            }));
+        }
+        Ok(costs)
     }
 
     /// The usage of each child that has ended, read from the child's own
@@ -1202,8 +1288,12 @@ impl Run {
         {
             return Err(Stop::Fail(failure::limit(LimitName::Cost)));
         }
+        let mut above = self.grant.iter().flat_map(|grant| &grant.costs);
+        if above.any(|cost| cost.reached()) {
+            return Err(Stop::Fail(failure::limit(LimitName::Cost)));
+        }
         if !self.state.warned && limits.model_requests - self.state.step == 3 {
-            self.note(LIMIT_NOTE.into())?;
+            self.note(self.limit_text())?;
         }
         self.fit().await?;
         let (attempt, number, started, response) = self.attempts().await?;
@@ -1291,17 +1381,23 @@ impl Run {
         let conversation = self.conversation();
         let support = &self.live.support;
         let native = &self.live.profile().model.native_tools;
-        let blocked = std::iter::once(&support.service)
+        let blocked = std::iter::once(harness_records::Recipient::Deployment)
             .chain(
                 support
                     .native_tools
                     .iter()
                     .filter(|tool| native.contains(&tool.name))
-                    .map(|tool| &tool.destination),
+                    .map(|tool| tool.recipient),
             )
-            .find(|destination| !labels::flows(&conversation, destination))
-            .cloned();
-        let Some(destination) = blocked else {
+            .find(|recipient| {
+                harness_records::Leaving {
+                    to: *recipient,
+                    changes: false,
+                }
+                .may_leave(Some(&conversation), &[], None)
+                .is_err()
+            });
+        let Some(recipient) = blocked else {
             return Ok(());
         };
         // A run resumed after the decision was recorded and before the
@@ -1321,16 +1417,11 @@ impl Run {
                     },
                     class: Some(LoopClass::Destination.into()),
                     raw: Some(DecisionBasis {
-                        labels: vec![
-                            ComparedLabel {
-                                role: LabelRole::Conversation,
-                                label: conversation,
-                            },
-                            ComparedLabel {
-                                role: LabelRole::Destination,
-                                label: destination,
-                            },
-                        ],
+                        recipient: Some(recipient),
+                        labels: vec![ComparedLabel {
+                            role: LabelRole::Conversation,
+                            label: conversation,
+                        }],
                         evidence: Vec::new(),
                     }),
                 }),
@@ -1342,7 +1433,7 @@ impl Run {
             return Err(Stop::Fail(failure::failure(
                 LoopClass::Destination.into(),
                 harness_records::Boundary::Gateway,
-                "The conversation's label does not flow to the model service.",
+                "The model request would share private data through a native tool.",
             )));
         }
         Ok(())
@@ -1512,7 +1603,7 @@ impl Run {
             let attempt = AttemptId(format!("{}-s{step}-a{number}", self.flight.run));
             self.model_destination(&attempt)?;
             let started = self.now();
-            let failed = match self.send(&attempt, number, Purpose::Step).await? {
+            let mut failed = match self.send(&attempt, number, Purpose::Step).await? {
                 Ok(mut response)
                     if response.calls.is_empty() && blank(response.text.as_deref()) =>
                 {
@@ -1547,6 +1638,19 @@ impl Run {
             let wait = failed
                 .retry_after_ms
                 .filter(|_| number < allowed && !self.flight.canceled.is_canceled());
+            let left = self.remaining_ms();
+            let wait = wait.filter(|wait| {
+                let fits = *wait < left;
+                if !fits {
+                    failed.message.push_str(&format!(
+                        " The wait before the next attempt is {} seconds, and the run has {} \
+                         seconds left.",
+                        wait.div_ceil(1000),
+                        left / 1000
+                    ));
+                }
+                fits
+            });
             let result = AttemptResult::Failed {
                 class: failed.class.clone(),
                 retried: wait.is_some(),
@@ -1675,6 +1779,7 @@ impl Run {
                 receipts: Vec::new(),
             },
             raw: Some(ToolCallRaw {
+                part_view: None,
                 input,
                 outcome: None,
                 label: None,
@@ -1711,11 +1816,16 @@ impl Run {
         Box::pin(self.close_started(restored)).await?;
         self.pending.append(&mut self.last_attempt);
         let mut resources = self.state.resources.clone();
+        let mut sources = self.state.sources.clone();
         let mut closed = 0;
         for event in &self.pending {
             if let EventBody::ToolCallOutcome(outcome) = &event.body {
                 closed += 1;
                 resources.extend(call_resources(outcome));
+                sources.add(
+                    outcome,
+                    event.labels.as_ref().and_then(|l| l.event.as_ref()),
+                );
             }
         }
         let mut spent = self.state.usage.clone();
@@ -1790,6 +1900,7 @@ impl Run {
                 usage: usage::run(&spent, children),
                 children: self.state.children.clone(),
                 resources,
+                sources,
             };
             let ended = Box::new(RunEnded {
                 report: report.clone(),

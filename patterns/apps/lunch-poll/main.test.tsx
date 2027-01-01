@@ -1,6 +1,11 @@
 /** Exercises the roster with missing and explicitly supplied Home profiles. */
 
-import { button, mockFile, test } from "@commonfabric/pattern-language/test";
+import {
+  button,
+  control,
+  mockFile,
+  test,
+} from "@commonfabric/pattern-language/test";
 
 import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { LunchPoll } from "./main.tsx";
@@ -71,5 +76,24 @@ export const vote = test("casts the color named on the button", (t) => {
     owner.sees(poll.votes, [{ mark: { color: "yellow" } }]),
     owner.presses(button("green", poll)),
     owner.sees(poll.votes, [{ mark: { color: "green" } }]),
+  ];
+});
+
+/** A nickname can match another person's name. */
+export const bylines = test("the roster names the person who joined", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const poll = LunchPoll({});
+  return [
+    ben.sends(poll.join, { name: "Ada" }),
+    ada.sees(poll.people, [{ joinedName: "Ada" }]),
+    ada.sees(control("note", "Nickname").textContent, "Nickname: Ada"),
+    ben.sees(control("note", "Participant").textContent, "You"),
+    ada.sees(
+      control("note", "Participant").textContent,
+      (name) =>
+        name !== "Ada" && name !== "You" && name !== "Unknown author" &&
+        name !== "Multiple authors" && name !== "",
+    ),
   ];
 });

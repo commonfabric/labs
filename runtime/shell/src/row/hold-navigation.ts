@@ -102,9 +102,8 @@ export function holdNavigation(text: TypedText, page: Page = globalThis) {
    */
   function unload(event: Event) {
     if (!kept) {
-      // Asked first, because the tab then also has the texts of this page.
-      const unsent = text.unsent();
-      if (!text.keep(false) || unsent) event.preventDefault();
+      // A sent edit can first enter the tab's storage at unload.
+      if (!text.keep(false) || text.unsent()) event.preventDefault();
     }
     kept = false;
   }

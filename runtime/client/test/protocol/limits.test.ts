@@ -12,7 +12,9 @@ describe("limits", () => {
     });
 
     it("names no limit without one from the server", () => {
-      expect(viewRefusalMessage()).toBe("Pattern subscription refused");
+      expect(viewRefusalMessage()).toBe(
+        "This page does not exist, or you cannot open it.",
+      );
     });
   });
 });

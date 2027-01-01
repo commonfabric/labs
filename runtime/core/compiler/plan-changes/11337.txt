@@ -1,0 +1,1 @@
+A model request can use a key to ask again with the same prompt.

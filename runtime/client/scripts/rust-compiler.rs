@@ -8,8 +8,6 @@ use std::{fs, io};
 
 #[path = "local-editors.rs"]
 mod editors;
-#[path = "reviewed-actions.rs"]
-mod reviews;
 #[path = "source-bundle.rs"]
 mod source;
 
@@ -106,7 +104,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "inputs": inputs,
             "wishes": wishes,
             "collections": collections,
-            "reviewedActions": reviews::reviewed_actions(plan),
             "localEditors": editors::local_editors(&verified, &lock)
         }));
         installed.push(executable);

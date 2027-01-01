@@ -27,9 +27,11 @@ export type {
 } from "./ir.ts";
 export {
   changedReview,
+  isUnseenReview,
   type PaintedTemplate,
   Renderer,
   type RendererOptions,
+  type UnseenReview,
 } from "./renderer.ts";
 export {
   type ComponentBinding,

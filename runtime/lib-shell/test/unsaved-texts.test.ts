@@ -108,6 +108,36 @@ describe("unsavedTexts", () => {
     expect(storage.items.size).toBe(0);
   });
 
+  it("works without recovery when the tab denies storage", () => {
+    const storage = tab();
+    storage.getItem = () => {
+      throw new Error("storage unavailable");
+    };
+    expect(unsavedTexts("server", "ada", storage)).toBeUndefined();
+  });
+
+  it("leaves an unreadable version out of the next page", () => {
+    const storage = tab();
+    const earlier = textsOf("ada", storage);
+    earlier.keep("broken", text("garden"));
+    earlier.release("broken");
+    for (const [name, value] of storage.items) {
+      storage.setItem(name, value.replace(String(2n ** 60n), "unknown"));
+    }
+    expect(textsOf("ada", storage).take("garden")).toEqual([]);
+  });
+
+  it("does not restore a superseded edit when its replacement is too long", () => {
+    const storage = tab();
+    const earlier = textsOf("ada", storage);
+    earlier.keep("replaced", text("garden"));
+    expect(earlier.keep("replaced", text("garden", "x".repeat(2 ** 20)))).toBe(
+      false,
+    );
+    earlier.release("replaced");
+    expect(textsOf("ada", storage).take("garden")).toEqual([]);
+  });
+
   it("starts without texts when something else wrote the item", () => {
     for (const written of ["null", "5", "[null]", '{"one":{}}', "{"]) {
       const storage = tab();

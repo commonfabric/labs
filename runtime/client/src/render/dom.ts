@@ -89,6 +89,10 @@ export interface DomContainer extends DomNode {
 /** An HTML element or its equivalent in a DOM adapter. */
 export interface DomElement extends DomContainer {
   readonly localName: string;
+  readonly ariaLabelledByElements?:
+    | ArrayLike<Pick<Element, "textContent">>
+    | null;
+  readonly labels?: ArrayLike<Pick<Element, "textContent">> | null;
   readonly content?: unknown;
   readonly style:
     & Pick<CSSStyleDeclaration, "setProperty" | "removeProperty">
@@ -96,6 +100,7 @@ export interface DomElement extends DomContainer {
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
   removeAttribute(name: string): void;
+  dispatchEvent?(event: Event): boolean;
   animate?(
     keyframes: PropertyIndexedKeyframes,
     options: KeyframeAnimationOptions,

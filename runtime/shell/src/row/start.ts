@@ -9,15 +9,17 @@ import type { SignedDescription } from "@commonfabric/client";
 import {
   DeviceIdentity,
   type DeviceRequest,
+  type EarlyStart,
   type Mount,
   mountAddress,
   type MountEnd,
   type MountOptions,
   type PatternAssets,
+  startEarly,
 } from "@commonfabric/lib-shell/row";
 
 import { consumeDeviceLinkFragment } from "../lib/device-link.ts";
-import { startRowShell } from "./entry.ts";
+import { openingSpace, startRowShell } from "./entry.ts";
 
 export {
   DeviceIdentity,
@@ -49,27 +51,27 @@ if (script?.src === import.meta.url) {
     ? script.cfDescription
     : undefined;
   delete script.cfDescription;
-  // Warm the immutable worker and core while the directory connects.
-  // Their consumers retry through the normal loading path on a cache miss.
+  // The worker, the connection and the key storage do not wait for the
+  // deployment's description, nor for one another.
+  let early: EarlyStart | undefined;
   if (
     worker && wasm && !history.state?.cfUpdate &&
     !location.pathname.startsWith("/join")
   ) {
-    for (const asset of [worker, wasm]) {
-      if (
-        /^\/assets\/[a-f0-9]{64}\/(worker\.js|commonfabric_core_wasm\.wasm)$/
-          .test(asset)
-      ) {
-        fetch(new URL(asset, location.origin), { redirect: "error" }).then((
-          response,
-        ) => response.arrayBuffer()).catch(() => {});
-      }
-    }
+    // A login does not use a prepared connection, and a link's holder has
+    // still to confirm it.
+    early = startEarly(
+      new URL(location.origin),
+      { worker, wasm },
+      link.kind === "absent",
+      openingSpace(new URL(location.href)),
+    );
   }
   await startRowShell(
     initial,
-    worker && wasm ? { worker, wasm } : undefined,
+    early?.assets ?? (worker && wasm ? { worker, wasm } : undefined),
     link,
     initialDescription,
+    early?.sockets,
   );
 }

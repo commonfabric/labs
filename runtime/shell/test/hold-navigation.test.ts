@@ -32,6 +32,10 @@ class FakePage extends EventTarget {
 
   /** Whether the tab has text of an earlier page. */
   unsent = false;
+
+  /** Whether the current page has a sent edit that awaits its answer. */
+  sent = false;
+
   notices = 0;
 
   /** How often the page said that it stays, because a text was not saved. */
@@ -46,6 +50,7 @@ class FakePage extends EventTarget {
     {
       saved: () => this.waits ? this.saved.promise : undefined,
       keep: (leaving) => {
+        this.unsent ||= this.sent && this.room;
         this.handsOver = leaving && this.room;
         return this.room;
       },
@@ -88,6 +93,14 @@ class FakePage extends EventTarget {
 }
 
 describe("holdNavigation", () => {
+  it("asks before closing a tab with an edit first kept at unload", () => {
+    const page = new FakePage();
+    page.sent = true;
+    page.editorAsks = false;
+    expect(page.close()).toBe(true);
+    page.stop();
+  });
+
   it("leaves once the text is saved", async () => {
     using time = new FakeTime();
     const page = new FakePage();

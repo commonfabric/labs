@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::PrincipalClaim;
+use commonfabric_core_kernel::{Access, PrincipalClaim};
 use commonfabric_core_oplib::{profile::BootstrapLibraryOp, vector};
 
 use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
@@ -73,13 +73,63 @@ impl Machine<'_, '_, '_> {
         mut entries: BTreeMap<u32, Datum>,
     ) -> Step<BTreeMap<u32, Datum>> {
         self.charge(fields.len() as u64)?;
-        let shape = self.operands.clone();
-        for field in fields {
-            let value = self.arg(frame, field.value)?;
-            entries.insert(field.field, self.record_field(ty, field.field, value)?);
-        }
-        self.operands = shape;
-        Ok(entries)
+        self.members(|vm| {
+            for field in fields {
+                let value = vm.part(frame, field.value)?;
+                entries.insert(field.field, vm.record_field(ty, field.field, value)?);
+            }
+            Ok(entries)
+        })
+    }
+
+    fn embedding(&mut self, frame: &Frame<'_>, sink: &str, text: ValueId) -> Step<Value> {
+        let mut input = self.arg(frame, text)?;
+        let binding = self
+            .environment
+            .world
+            .embeddings
+            .get(sink)
+            .filter(|binding| binding.dimension > 0)
+            .ok_or(RunFault::PolicyUnavailable)?;
+        input.label = self.operation_label()?;
+        let asking = self.environment.clearance;
+        let sent = self
+            .labels
+            .may_send(asking, &input.label, binding.recipient)?;
+        let response = if sent == Access::Allowed {
+            let mut response = self.read(Read::Embedding {
+                sink: sink.to_owned(),
+                model: binding.model,
+                dimension: binding.dimension,
+                text: input,
+            })?;
+            self.use_read_label(&binding.response)?;
+            response.label = self.operation_label()?;
+            response
+        } else {
+            // SEARCH-32 exposes a labeled error without contacting the sink.
+            self.branch_on()?;
+            Datum::new(
+                Value::Text(Text::from("The service may not receive this text")),
+                input.label,
+            )
+        };
+        let label = response.label.clone();
+        let mut fields = BTreeMap::new();
+        let pending = match &*response.value {
+            Value::Undefined => true,
+            Value::Text(_) => {
+                fields.insert(0, response);
+                false
+            }
+            Value::Vector { origin, components } if binding.accepts(origin, components) => {
+                fields.insert(2, response);
+                false
+            }
+            _ => return Err(RunFault::InvalidValue.into()),
+        };
+        fields.insert(1, Datum::new(Value::Bool(pending), label));
+        Ok(Value::Record(fields))
     }
 
     pub(super) fn operation(
@@ -110,6 +160,8 @@ impl Machine<'_, '_, '_> {
             RefEq { left, right } => {
                 let left = self.arg(frame, *left)?;
                 let right = self.arg(frame, *right)?;
+                let left = self.freeze(left, 0)?;
+                let right = self.freeze(right, 0)?;
                 self.inspect(&left, true)?;
                 self.inspect(&right, true)?;
                 Value::Bool(match (Self::reference(&left)?, Self::reference(&right)?) {
@@ -189,8 +241,17 @@ impl Machine<'_, '_, '_> {
                 }
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
+                let in_place = self
+                    .environment
+                    .library
+                    .get(op)
+                    .is_some_and(|op| op.reads_in_place());
                 for argument in &arguments {
-                    self.inspect(argument, true)?;
+                    self.inspect(argument, !in_place)?;
+                    if in_place {
+                        self.branch_on()?;
+                        self.charge(1)?;
+                    }
                 }
                 let label = self.operation_label()?;
                 let value = if op.is_json() {
@@ -216,7 +277,14 @@ impl Machine<'_, '_, '_> {
                 };
                 // An array is new, so the function can change it.
                 let mutable = matches!(value, Value::Array(_));
-                return self.result(value, mutable).map(Some);
+                let mut result = self.result(value, mutable)?;
+                if BootstrapLibraryOp::keeps_writer(op.0)
+                    && let [text] = arguments.as_slice()
+                {
+                    let label = &mut result.datum.label;
+                    *label = self.labels.with_writer(label, &text.label)?;
+                }
+                return Ok(Some(result));
             }
             RecordNew { fields } => Value::Record(self.record_entries(
                 frame,
@@ -246,12 +314,7 @@ impl Machine<'_, '_, '_> {
                 Value::Record(self.record_entries(frame, instruction.result, fields, previous)?)
             }
             OptionalNone => Value::Undefined,
-            OptionalSome { value } => {
-                let shape = self.operands.clone();
-                let child = self.arg(frame, *value)?;
-                self.operands = shape;
-                Value::Some(child)
-            }
+            OptionalSome { value } => Value::Some(self.members(|vm| vm.part(frame, *value))?),
             OptionalIsSome { value } => {
                 let value = self.arg(frame, *value)?;
                 self.branch_on()?;
@@ -270,9 +333,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             UnionNew { tag, value } => {
-                let shape = self.operands.clone();
-                let payload = self.arg(frame, *value)?;
-                self.operands = shape;
+                let payload = self.members(|vm| vm.part(frame, *value))?;
                 Value::Union { tag: *tag, payload }
             }
             UnionTag { value } => {
@@ -631,7 +692,7 @@ impl Machine<'_, '_, '_> {
                 bindings,
             } => {
                 let reference = self.arg(frame, *reference)?;
-                self.pattern_bind(frame, &reference, bindings)?
+                self.pattern_bind(frame, &reference, bindings, false)?
             }
             InstanceCreate { sub_plan, bindings } => {
                 let reference = Datum::new(
@@ -686,7 +747,7 @@ impl Machine<'_, '_, '_> {
             }
             ReasonOf { .. } => return Err(RunFault::InvalidPlan.into()),
             SearchRanks { keys, target, spec } => {
-                let keys = self.arg(frame, *keys)?;
+                let keys = self.frozen_arg(frame, *keys)?;
                 let target = self.arg(frame, *target)?;
                 return self.search_ranks(&keys, &target, spec).map(Some);
             }
@@ -718,6 +779,14 @@ impl Machine<'_, '_, '_> {
                     Destination::Effect(*effect),
                     Change::Enqueue(*effect, request),
                 )?;
+                return Ok(None);
+            }
+            Space { action, subject } => {
+                let subject = subject.map(|id| self.frozen_arg(frame, id)).transpose()?;
+                if let Some(value) = &subject {
+                    self.inspect(value, true)?;
+                }
+                self.stage(frame, Destination::Space, Change::Space(*action, subject))?;
                 return Ok(None);
             }
             SendMember {
@@ -798,66 +867,28 @@ impl Machine<'_, '_, '_> {
                 arguments,
                 owner,
             } => {
-                if let Some(owner) = owner {
-                    self.arg(frame, *owner)?;
-                }
-                let query = self.plan.rules[rule].query;
-                let arguments = self.frozen_args(frame, arguments)?;
-                let asked = self.query(query, arguments, &Cardinality::Many, calls)?;
-                // No answer is stored here, so the request is pending. Which
-                // request it is depends on everything that it holds.
-                let mut parts = vec![&asked];
-                while let Some(part) = parts.pop() {
-                    self.operand(&part.label)?;
-                    parts.extend(part.children());
-                }
-                Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
-            }
-            Embedding { sink, text } => {
-                let mut input = self.arg(frame, *text)?;
-                let binding = self
-                    .environment
-                    .world
-                    .embeddings
-                    .get(sink)
-                    .filter(|binding| binding.dimension > 0)
-                    .ok_or(RunFault::PolicyUnavailable)?;
-                input.label = self.operation_label()?;
-                let response = if self.labels.can_write_ids(&input.label, &binding.ceiling)? {
-                    let mut response = self.read(Read::Embedding {
-                        sink: sink.clone(),
-                        model: binding.model,
-                        dimension: binding.dimension,
-                        text: input,
-                    })?;
-                    self.use_read_label(&binding.response)?;
-                    response.label = self.operation_label()?;
-                    response
+                if let Some(sink) = self.plan.embedding_sink(*rule) {
+                    self.embedding(frame, sink, arguments[0])?
                 } else {
-                    // SEARCH-32 exposes a labeled error without contacting the sink.
-                    self.branch_on()?;
-                    Datum::new(
-                        Value::Text(Text::from("Embedding request exceeds sink ceiling")),
-                        input.label,
+                    if let Some(owner) = owner {
+                        self.arg(frame, *owner)?;
+                    }
+                    let query = self.plan.rules[rule].query;
+                    let arguments = self.frozen_args(frame, arguments)?;
+                    let asked = self.query(query, arguments, &Cardinality::Many, calls)?;
+                    // No answer is stored here, so the request is pending. Which
+                    // request it is depends on everything that it holds.
+                    let mut parts = vec![&asked];
+                    while let Some(part) = parts.pop() {
+                        self.operand(&part.label)?;
+                        parts.extend(part.children());
+                    }
+                    Value::Record(
+                        [(1, Datum::new(Value::Bool(true), self.operation_label()?))].into(),
                     )
-                };
-                let label = response.label.clone();
-                let mut fields = BTreeMap::new();
-                let pending = match &*response.value {
-                    Value::Undefined => true,
-                    Value::Text(_) => {
-                        fields.insert(0, response);
-                        false
-                    }
-                    Value::Vector { origin, components } if binding.accepts(origin, components) => {
-                        fields.insert(2, response);
-                        false
-                    }
-                    _ => return Err(RunFault::InvalidValue.into()),
-                };
-                fields.insert(1, Datum::new(Value::Bool(pending), label));
-                Value::Record(fields)
+                }
             }
+            Embedding { sink, text } => self.embedding(frame, sink, *text)?,
             ToVector { numbers } => {
                 let value = self.arg(frame, *numbers)?;
                 self.inspect(&value, true)?;
@@ -952,20 +983,38 @@ impl Machine<'_, '_, '_> {
         Ok(Some(Slot::immutable(self.read(request)?)))
     }
 
+    /// The reference keeps the label of what the argument holds now, even
+    /// when the array it points to changes before the instance is made.
+    fn inspect_binding(&mut self, value: &Datum) -> Step<()> {
+        if value.has_aliases() {
+            let snapshot = self.freeze(value.clone(), 0)?;
+            self.inspect(&snapshot, true)
+        } else {
+            self.inspect(value, true)
+        }
+    }
+
+    /// Adds arguments to a pattern. With `freeze`, a later change of an array no
+    /// longer reaches them.
     fn pattern_bind(
         &mut self,
         frame: &Frame<'_>,
         reference: &Datum,
         additions: &BTreeMap<InputId, ValueId>,
+        freeze: bool,
     ) -> Step<Value> {
         let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
             return Err(RunFault::InvalidValue.into());
         };
-        self.inspect(reference, true)?;
+        self.inspect_binding(reference)?;
         let mut bindings = bindings.clone();
         for (input, value) in additions {
-            let value = self.arg(frame, *value)?;
-            self.inspect(&value, true)?;
+            let value = if freeze {
+                self.frozen_arg(frame, *value)?
+            } else {
+                self.arg(frame, *value)?
+            };
+            self.inspect_binding(&value)?;
             if bindings.insert(*input, value).is_some() {
                 return Err(RunFault::InvalidValue.into());
             }
@@ -989,9 +1038,15 @@ impl Machine<'_, '_, '_> {
             .get(&use_id)
             .ok_or(RunFault::InvalidPlan)?
             .site;
-        let target = self.pattern_bind(frame, reference, bindings)?;
+        // An array can have changed since it went into an argument. The new
+        // instance gets what is there now, and its label.
+        let reference = self.freeze(reference.clone(), 0)?;
+        let target = self.pattern_bind(frame, &reference, bindings, true)?;
+        // An argument can have as many levels as a value can, and the instance
+        // adds one.
+        self.allocate_value(&target)?;
         let label = self.operation_label()?;
-        let target = self.freeze(Datum::new(target, label), 0)?;
+        let target = Datum::new(target, label);
         let instance = Value::Reference(Reference::Handle(self.created_id(site)?));
         let label = self.operation_label()?;
         let instance = Datum::new(instance, label.clone());

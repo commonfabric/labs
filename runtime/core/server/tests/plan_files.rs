@@ -1,4 +1,4 @@
-//! CLIENT-105 reads use the token of a live browser subscription.
+//! CLIENT-105 reads use the same revision as a source request (LABEL-96).
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -20,7 +20,11 @@ use commonfabric_core_ir::{
 use commonfabric_core_server::protocol::{
     ClientMessage, ServerMessage, SubscribeMessage, UnsubscribeMessage, ViewWindow, WindowMessage,
 };
-use commonfabric_core_store::binding::{SourceFiles, SourcePlan, Store};
+use commonfabric_core_store::{
+    binding::{SourceFiles, SourcePlan, Store},
+    events::PrincipalId,
+    members::{Role, Subject},
+};
 use futures_util::SinkExt;
 use socket::{Socket, hex};
 use std::{net::SocketAddr, path::Path};
@@ -80,6 +84,12 @@ fn install(root: &Path, renderer: Renderer) -> (String, [u8; 32], [u8; 32]) {
         .unwrap()
         .id
         .as_bytes();
+    store
+        .set_member(
+            Subject::Principal(PrincipalId(installed::id(2))),
+            Some(Role::Reader),
+        )
+        .unwrap();
     store.park().unwrap();
     (
         format!("{}/plans/{}/files", installed::prefix(1), hex(&hash.0)),
@@ -191,13 +201,13 @@ async fn subscribed_file_matches_manifest_and_stays_out_of_first_and_frame() {
         );
     }
     unsubscribe(&mut peer).await;
-    refused(addr, &path, Some(&token)).await;
+    assert_eq!(get(addr, &path, Some(&token)).await.1, ASSET);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn directory_ui_releases_files_only_while_subscribed() {
+async fn directory_files_follow_the_visible_instance_after_unsubscribe() {
     let root = tempfile::tempdir().unwrap();
     let (base, instance, _) = install(root.path(), Renderer::Directory);
     let (addr, stop, task) = installed::serve(root.path()).await;
@@ -216,17 +226,19 @@ async fn directory_ui_releases_files_only_while_subscribed() {
     assert!(headers.starts_with("http/1.1 200 "), "{headers}");
     assert_eq!(bytes, ASSET);
     unsubscribe(&mut peer).await;
-    refused(addr, &path, Some(&token)).await;
+    assert_eq!(get(addr, &path, Some(&token)).await.1, ASSET);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn row_subscription_does_not_release_plan_files() {
+async fn a_reader_can_get_plan_files_in_a_row_session() {
     let root = tempfile::tempdir().unwrap();
     let (base, instance, _) = install(root.path(), Renderer::Directory);
     let (addr, stop, task) = installed::serve(root.path()).await;
-    let (mut peer, token) = socket::open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
+    let (mut peer, token) = socket::open_kind(format!("ws://{addr}/ws"), 2, ClientKind::Row).await;
+    let path = format!("{base}/art/picture.svg");
+    assert_eq!(get(addr, &path, Some(&hex(&token))).await.1, ASSET);
     send(
         &mut peer,
         ClientMessage::Subscribe(SubscribeMessage {
@@ -249,7 +261,7 @@ async fn row_subscription_does_not_release_plan_files() {
     .await;
     let first = socket::receive(&mut peer).await;
     assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
-    refused(addr, &format!("{base}/art/picture.svg"), Some(&hex(&token))).await;
+    assert_eq!(get(addr, &path, Some(&hex(&token))).await.1, ASSET);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -269,9 +281,9 @@ async fn missing_unauthorized_and_traversal_have_one_refusal() {
         fixture::VIEW.0,
     )
     .await;
-    let (_other, unsubscribed) = socket::open_engine(url, 1).await;
+    let (_other, stranger) = socket::open_engine(url, 3).await;
     let path = format!("{base}/art/picture.svg");
-    for auth in [None, Some("invalid"), Some(hex(&unsubscribed).as_str())] {
+    for auth in [None, Some("invalid"), Some(hex(&stranger).as_str())] {
         refused(addr, &path, auth).await;
     }
     let token = hex(&token);

@@ -99,15 +99,15 @@ describe("Renderer", () => {
     });
 
     it("reviews each row in its core-assigned window and the root in slot zero", () => {
-      const reviews: [string | undefined, number][] = [];
+      const reviews: [number, string | undefined, number][] = [];
       const { root, renderer } = fixture({
-        onReview({ owningRow, windowId, action, pattern, integrity }) {
+        onReview({ subId, owningRow, windowId, action, pattern, integrity }) {
           expect({ action, pattern, integrity }).toEqual({
             action: "PlaceOrder",
             pattern: "Orders",
             integrity: ["Orders", "Displayed"],
           });
-          reviews.push([owningRow, windowId]);
+          reviews.push([subId, owningRow, windowId]);
           return undefined;
         },
       });
@@ -143,12 +143,21 @@ describe("Renderer", () => {
         ...insert(list, 2, "a"),
         ...insert({ instance: 1, list: 1 }, 3, "b"),
         ...insert({ instance: 1, list: 2 }, 4, "c"),
+        mount(5, 1, { kind: "root", subId: 2 }),
+        ...insert({ instance: 5, list: 0 }, 6, "c"),
       ])).toEqual([]);
       for (const element of root.elements("button")) {
         element.setAttribute("data-ui-action", "CancelOrder");
         element.dispatch(new Event("focusin"));
       }
-      expect(reviews).toEqual([[undefined, 0], ["a", 7], ["b", 2], ["c", 7]]);
+      expect(reviews).toEqual([
+        [1, undefined, 0],
+        [1, "a", 7],
+        [1, "b", 2],
+        [1, "c", 7],
+        [2, undefined, 0],
+        [2, "c", 7],
+      ]);
     });
 
     it("allows @ in a query or fragment and rejects userinfo and backslashes", () => {
@@ -224,6 +233,7 @@ describe("Renderer", () => {
     it("retains the children when a destination is withheld and resets an empty title", () => {
       const titles: (string | undefined)[] = [];
       const { root, renderer } = fixture({
+        isPage: (id) => id === 1,
         onTitleChange: (title) => titles.push(title),
       });
       renderer.registerTemplate(
@@ -244,6 +254,9 @@ describe("Renderer", () => {
           setHole(1, 0, undefined),
           setHole(1, 1, "Private"),
           setHole(1, 2, "<Home>"),
+          mount(2, 1, { kind: "root", subId: 2 }),
+          setHole(2, 2, "Card"),
+          { kind: "Unmount", instance: 2 },
         ]),
       ).toEqual([]);
       expect(root.descendants("a")).toHaveLength(0);
@@ -338,7 +351,7 @@ describe("Renderer", () => {
           kind: "Mount",
           instance: 2,
           templateKey: key(1, "other"),
-          parent: { kind: "root" },
+          parent: { kind: "root", subId: 1 },
         },
       ])).toEqual([]);
       expect(root.elements().map((node) => node.localName)).toEqual([
@@ -557,6 +570,13 @@ describe("Renderer", () => {
           removes: 0,
           writes: [],
         });
+        // The server put the matching creation after the other row.
+        expect(renderer.apply([{ kind: "ListMove", list, key: "confirmed" }]))
+          .toEqual([]);
+        expect(root.elements("input")[1]).toBe(input);
+        expect(document.activeElement).toBe(input);
+        expect(input.value).toBe("composing");
+        expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
         expect(
           renderer.apply([{ kind: "ListRemove", list, key: "provisional" }]),
         ).toEqual([
@@ -864,6 +884,151 @@ describe("Renderer", () => {
       red.dispatch(new Event("click"));
       expect(events.map((event) => event.instance)).toEqual([5, 5]);
       expect(root.textContent).toBe("blueblue");
+    });
+
+    it("shows a failed list in its place and leaves the list beside it", () => {
+      const { root, document, renderer } = fixture();
+      const first = { instance: 1, list: 0 };
+      const second = { instance: 1, list: 1 };
+      renderer.registerTemplate(
+        key(1),
+        template(element("main", [listNode, element("p", [listNode])])),
+      );
+      renderer.registerTemplate(
+        key(2),
+        template(element("span", [{ kind: "Hole", hole: 0 }]), [
+          { kind: "Text" },
+        ]),
+      );
+      renderer.registerTemplate(key(3), template(element("input")));
+      const reason = (reason: "loading" | "failed" | undefined): Change => ({
+        kind: "ListReason",
+        list: second,
+        reason,
+      });
+      expect(renderer.apply([
+        mount(1, 1),
+        ...insert(first, 2, "draft", undefined, 3),
+        ...insert(second, 3, "row"),
+        setHole(3, 0, "Rye"),
+      ])).toEqual([]);
+      const [main] = root.elements("main");
+      const [input] = main.elements("input");
+      input.focus();
+      input.value = "typed";
+      const failed = "This list is not available.";
+      for (
+        const [change, text] of [
+          [[{ kind: "ListRemove", list: second, key: "row" }], ""],
+          [[reason("failed")], failed],
+          [[reason("failed")], failed],
+          [[reason("loading")], ""],
+          [[reason("failed")], failed],
+          [
+            [
+              ...insert(second, 4, "row"),
+              setHole(4, 0, "Oat"),
+              reason(undefined),
+            ],
+            "Oat",
+          ],
+        ] satisfies [Change[], string][]
+      ) {
+        expect(renderer.apply(change)).toEqual([]);
+        expect(main.elements("p")[0].textContent).toBe(text);
+        expect(main.elements("input")[0]).toBe(input);
+        expect(document.activeElement).toBe(input);
+        expect(input.value).toBe("typed");
+      }
+    });
+
+    it("shows a failed list of a drawing or a selection in an element", () => {
+      for (
+        const [parent, child] of [["svg", "text"], ["select", "option"]]
+      ) {
+        const { root, renderer } = fixture();
+        renderer.registerTemplate(
+          key(1),
+          template(element(parent, [listNode])),
+        );
+        const change = (reason?: "failed"): Change => ({
+          kind: "ListReason",
+          list: { instance: 1, list: 0 },
+          reason,
+        });
+        expect(renderer.apply([mount(1, 1), change("failed")])).toEqual([]);
+        const [shown] = root.elements(parent);
+        const [notice] = shown.elements(child);
+        expect(notice.textContent).toBe("This list is not available.");
+        expect(notice.namespaceURI).toBe(shown.namespaceURI);
+        expect(renderer.apply([change()])).toEqual([]);
+        expect(shown.elements(child)).toEqual([]);
+      }
+    });
+
+    it("finds the instance that shows the same template in the same rows", () => {
+      const { renderer } = fixture();
+      const screen = template({
+        kind: "Fragment",
+        children: [
+          listNode,
+          listNode,
+          { kind: "Region", selector: 0, arms: new Map([[0, 2]]) },
+          { kind: "MemberView", member: 3, interface: 0, view: 0 },
+        ],
+      });
+      const row = (list: number, id: number, name: string, templateId = 2) =>
+        insert({ instance: 1, list }, id, name, undefined, templateId);
+      const show = (...rows: Change[][]) => {
+        renderer.registerTemplate(key(1), screen);
+        renderer.registerTemplate(key(2), template(element("i")));
+        renderer.registerTemplate(key(3), template(element("b")));
+        expect(renderer.apply([
+          mount(1, 1),
+          ...rows.flat(),
+          { kind: "SetRegion", instance: 1, region: 0, arm: 0 },
+          mount(6, 2, { kind: "slot", instance: 1, slot: 0 }),
+        ])).toEqual([]);
+      };
+      const region = { instance: 1, region: 0 };
+      show(row(0, 2, "a"), row(1, 3, "a"), row(0, 4, "b"));
+      const places = [1, 2, 3, 4, region].map((ref) => renderer.place(ref));
+      expect(new Set(places).size).toBe(5);
+      // The page does not know the row of an embedded view.
+      expect(renderer.place(6)).toBeUndefined();
+      expect(renderer.place(9)).toBeUndefined();
+      expect(renderer.find(undefined)).toBeUndefined();
+      renderer.clear();
+      expect(renderer.find(places[0])).toBeUndefined();
+      // The first list has a new row, and the row "b" another template.
+      show(row(0, 2, "new"), row(0, 3, "a"), row(1, 4, "a"), row(0, 5, "b", 3));
+      expect(places.map((place) => renderer.find(place))).toEqual([
+        1,
+        3,
+        4,
+        undefined,
+        region,
+      ]);
+      // Two instances at one place cannot be told apart.
+      expect(renderer.apply([mount(8, 1)])).toEqual([]);
+      expect(renderer.find(places[0])).toBeUndefined();
+    });
+
+    it("separates matching row keys by type and subscription", () => {
+      const { renderer } = fixture();
+      renderer.registerTemplate(key(1), template(listNode));
+      renderer.registerTemplate(key(2), template(element("i")));
+      expect(renderer.apply([
+        mount(1, 1),
+        ...insert(list, 2, 1n),
+        ...insert(list, 3, 1),
+        ...insert(list, 4, "1"),
+        mount(5, 1, { kind: "root", subId: 2 }),
+        ...insert({ instance: 5, list: 0 }, 6, 1n),
+      ])).toEqual([]);
+      for (const ref of [2, 3, 4, 6]) {
+        expect(renderer.find(renderer.place(ref))).toBe(ref);
+      }
     });
 
     it("binds each editor to the painted template that contains it", () => {

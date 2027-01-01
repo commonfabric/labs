@@ -133,8 +133,10 @@ impl Deployment {
             cmd.arg(file);
             cmd
         };
+        // The server process compares narrowed reads with full reads when
+        // the test run requests it. Deployment settings stay local to the test.
         for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().starts_with("CF_") {
+            if k.to_string_lossy().starts_with("CF_") && k != "CF_CHECK_LOADS" {
                 cmd.env_remove(k);
             }
         }
@@ -216,7 +218,10 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
             "lock-edits",
             "d52-compact",
             "first-view",
-            "editor-occurrence"
+            "held-plans",
+            "editor-occurrence",
+            "event-provenance",
+            "signed-acts"
         ]
     );
     assert_eq!(requires, ["base"]);
@@ -267,7 +272,10 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
             "lock-edits",
             "d52-compact",
             "first-view",
-            "editor-occurrence"
+            "held-plans",
+            "editor-occurrence",
+            "event-provenance",
+            "signed-acts"
         ])
     );
     assert_eq!(body["requires"], json!(["base"]));
@@ -548,6 +556,7 @@ fn call(app: Space, desc: &Described, n: u8, name: &str) -> EventMessage {
         owning_row: None,
         dependencies: vec![],
         evidence: None,
+        statement: vec![],
     }
 }
 
@@ -1115,9 +1124,7 @@ async fn t_search_5_searches_match_the_rows_after_a_recovery() {
     check_hits(&server, &mut owner, app, &desc, 2).await;
 
     let args = one(&position);
-    let challenge = nonce(&mut owner, space.0, SpaceVerbId::Recover).await;
-    let proof = evidence(1, space.0, SpaceVerbId::Recover, &args, challenge);
-    let recover = event(space, 24, SpaceVerbId::Recover, args, Some(proof));
+    let recover = event(space, 24, SpaceVerbId::Recover, args, None);
     receipt(&invoke(&mut owner, recover).await);
     check_hits(&server, &mut owner, app, &desc, 1).await;
 

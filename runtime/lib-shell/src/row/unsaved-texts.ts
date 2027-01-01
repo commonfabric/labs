@@ -26,6 +26,11 @@ type Entries = Record<string, { owner: string; text: KeptText }>;
 const encode = (_: string, value: unknown) =>
   typeof value === "bigint" ? String(value) : value;
 
+/** A decimal version or history, as written by `encode`. */
+function decimal(value: unknown): boolean {
+  return typeof value === "string" && /^\d{1,20}$/.test(value);
+}
+
 /** Returns the tab's storage, which a browser can deny to a page. */
 function tabStorage(): TabStorage | undefined {
   let storage: TabStorage | undefined;
@@ -60,7 +65,19 @@ export function unsavedTexts(
     const oldest = now() - keptMs;
     return Object.fromEntries(
       Object.entries(entries ?? {}).filter(([, entry]) =>
-        entry?.text?.typedAtMs > oldest
+        typeof entry?.owner === "string" &&
+        Number.isFinite(entry.text?.typedAtMs) &&
+        entry.text.typedAtMs > oldest &&
+        typeof entry.text.place?.space === "string" &&
+        typeof entry.text.place.instance === "string" &&
+        typeof entry.text.place.planHash === "string" &&
+        Array.isArray(entry.text.place.path) &&
+        decimal(entry.text.generation) && decimal(entry.text.typed?.version) &&
+        Array.isArray(entry.text.typed.waiting) &&
+        typeof entry.text.typed.next === "string" &&
+        (!entry.text.typed.sent ||
+          (typeof entry.text.typed.sent.id === "string" &&
+            Array.isArray(entry.text.typed.sent.changes)))
       ),
     );
   }
@@ -68,30 +85,37 @@ export function unsavedTexts(
   /** Returns whether the tab has room for the texts. */
   function write(entries: Entries): boolean {
     const text = JSON.stringify(entries, encode);
-    if (text === "{}") storage!.removeItem(item);
-    else if (text.length > maxCharacters) return false;
-    else {
-      try {
-        storage!.setItem(item, text);
-      } catch {
-        return false;
-      }
+    if (text.length > maxCharacters) return false;
+    try {
+      if (text === "{}") storage!.removeItem(item);
+      else storage!.setItem(item, text);
+    } catch {
+      return false;
     }
     return true;
   }
 
   // Removes the texts that are too old, of every person.
-  if (storage.getItem(item) !== null) write(read());
+  try {
+    if (storage.getItem(item) !== null) write(read());
+  } catch {
+    return;
+  }
 
   return {
     keep(key, text) {
-      const { [key]: _, ...others } = read();
+      const { [key]: previous, ...others } = read();
       if (!text) {
         sending.delete(key);
         return write(others);
       }
+      if (!write({ ...others, [key]: { owner, text } })) {
+        // An older version would restore text that the person has replaced.
+        if (previous) write(others);
+        return false;
+      }
       sending.add(key);
-      return write({ ...others, [key]: { owner, text } });
+      return true;
     },
     release(key) {
       sending.delete(key);
