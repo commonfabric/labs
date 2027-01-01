@@ -325,14 +325,15 @@ for later use (BD34 and BD35). Check the read in `browsing/src/host.rs`, the
 selection in `browsing/src/passage.rs` and replay in `audit/src/passages.rs`.
 An address or its digest must never enter the observation atom.
 
-Two refusals implement
-[specs#132](https://github.com/commonfabric/specs/pull/132) ahead of its
-ruling. Under `runtime/core/harness/`, `loop/src/session.rs` checks the
-recorded prompt declaration on restore, including a run with no declaration.
-`cf-harness/src/service.rs` checks each new turn and in-flight message before
-a retry can return a stored turn. Each site carries the `SPEC-PENDING` marker.
-Both rules can only refuse an operation. The prompt label, observations and
-held inputs still go through the write gate in `loop/src/calls.rs`.
+Under [§14.2.2](https://github.com/commonfabric/specs/pull/132), the prompt
+declaration is fixed for the run, including a run that starts without one.
+Under `runtime/core/harness/`, `loop/src/session.rs` checks the recorded
+declaration on restore. `cf-harness/src/service.rs` checks each new turn and
+in-flight message before a retry can return a stored turn. The prompt label,
+observations and held inputs enter the kernel's `Recipient::may_leave` for
+outgoing calls and audit replay unless checks are disabled. Selecting a
+passage from an observation already held sends nothing to the site. The
+loop applies the observation ceiling to the result.
 
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by

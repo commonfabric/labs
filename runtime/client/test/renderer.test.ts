@@ -570,6 +570,13 @@ describe("Renderer", () => {
           removes: 0,
           writes: [],
         });
+        // The server put the matching creation after the other row.
+        expect(renderer.apply([{ kind: "ListMove", list, key: "confirmed" }]))
+          .toEqual([]);
+        expect(root.elements("input")[1]).toBe(input);
+        expect(document.activeElement).toBe(input);
+        expect(input.value).toBe("composing");
+        expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
         expect(
           renderer.apply([{ kind: "ListRemove", list, key: "provisional" }]),
         ).toEqual([
@@ -956,6 +963,71 @@ describe("Renderer", () => {
         expect(notice.namespaceURI).toBe(shown.namespaceURI);
         expect(renderer.apply([change()])).toEqual([]);
         expect(shown.elements(child)).toEqual([]);
+      }
+    });
+
+    it("finds the instance that shows the same template in the same rows", () => {
+      const { renderer } = fixture();
+      const screen = template({
+        kind: "Fragment",
+        children: [
+          listNode,
+          listNode,
+          { kind: "Region", selector: 0, arms: new Map([[0, 2]]) },
+          { kind: "MemberView", member: 3, interface: 0, view: 0 },
+        ],
+      });
+      const row = (list: number, id: number, name: string, templateId = 2) =>
+        insert({ instance: 1, list }, id, name, undefined, templateId);
+      const show = (...rows: Change[][]) => {
+        renderer.registerTemplate(key(1), screen);
+        renderer.registerTemplate(key(2), template(element("i")));
+        renderer.registerTemplate(key(3), template(element("b")));
+        expect(renderer.apply([
+          mount(1, 1),
+          ...rows.flat(),
+          { kind: "SetRegion", instance: 1, region: 0, arm: 0 },
+          mount(6, 2, { kind: "slot", instance: 1, slot: 0 }),
+        ])).toEqual([]);
+      };
+      const region = { instance: 1, region: 0 };
+      show(row(0, 2, "a"), row(1, 3, "a"), row(0, 4, "b"));
+      const places = [1, 2, 3, 4, region].map((ref) => renderer.place(ref));
+      expect(new Set(places).size).toBe(5);
+      // The page does not know the row of an embedded view.
+      expect(renderer.place(6)).toBeUndefined();
+      expect(renderer.place(9)).toBeUndefined();
+      expect(renderer.find(undefined)).toBeUndefined();
+      renderer.clear();
+      expect(renderer.find(places[0])).toBeUndefined();
+      // The first list has a new row, and the row "b" another template.
+      show(row(0, 2, "new"), row(0, 3, "a"), row(1, 4, "a"), row(0, 5, "b", 3));
+      expect(places.map((place) => renderer.find(place))).toEqual([
+        1,
+        3,
+        4,
+        undefined,
+        region,
+      ]);
+      // Two instances at one place cannot be told apart.
+      expect(renderer.apply([mount(8, 1)])).toEqual([]);
+      expect(renderer.find(places[0])).toBeUndefined();
+    });
+
+    it("separates matching row keys by type and subscription", () => {
+      const { renderer } = fixture();
+      renderer.registerTemplate(key(1), template(listNode));
+      renderer.registerTemplate(key(2), template(element("i")));
+      expect(renderer.apply([
+        mount(1, 1),
+        ...insert(list, 2, 1n),
+        ...insert(list, 3, 1),
+        ...insert(list, 4, "1"),
+        mount(5, 1, { kind: "root", subId: 2 }),
+        ...insert({ instance: 5, list: 0 }, 6, 1n),
+      ])).toEqual([]);
+      for (const ref of [2, 3, 4, 6]) {
+        expect(renderer.find(renderer.place(ref))).toBe(ref);
       }
     });
 

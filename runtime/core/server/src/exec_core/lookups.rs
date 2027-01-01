@@ -27,19 +27,26 @@ pub(crate) fn open<'a>(
         .filter_map(|(&id, input)| Some((id, input.wish.as_ref()?)))
 }
 
-/// Whether `part` has a field of its own, which `bound` does not supply, and
-/// which does not read as its default on the server too. Only the browser has the
-/// value of a session field, so only the browser can compose such a part.
-pub(crate) fn keeps_field(part: &ExecutablePlan, bound: impl Fn(&InputId) -> bool) -> bool {
-    part.inputs.iter().any(|(id, input)| {
-        !bound(id)
-            && input.wish.is_none()
-            && match input.scope {
-                Some(Scope::PerSession) => true,
-                Some(Scope::PerUser) => input.default.is_none(),
-                _ => false,
-            }
+/// Fields the browser would supply. A server mount can bind tab fields
+/// but cannot supply a missing per-user input without a default.
+pub(crate) fn kept_fields<'a>(
+    part: &'a ExecutablePlan,
+    bound: impl Fn(&InputId) -> bool + 'a,
+) -> impl Iterator<Item = Scope> + 'a {
+    part.inputs.iter().filter_map(move |(id, input)| {
+        if bound(id) || input.wish.is_some() {
+            return None;
+        }
+        match input.scope {
+            Some(Scope::PerSession) => Some(Scope::PerSession),
+            Some(Scope::PerUser) if input.default.is_none() => Some(Scope::PerUser),
+            _ => None,
+        }
     })
+}
+
+pub(crate) fn keeps_field(part: &ExecutablePlan, bound: impl Fn(&InputId) -> bool) -> bool {
+    kept_fields(part, bound).next().is_some()
 }
 
 /// What the parts of a page need from the host that composes them.

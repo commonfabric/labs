@@ -1127,7 +1127,7 @@ async fn a_text_in_the_place_of_a_drawn_pattern_does_not_show_a_private_value() 
             assert_eq!(texts(view, "b"), ["open"], "{test} {note}");
             let text = match drawn {
                 true => "card",
-                false => "This item is not available.",
+                false => "This page does not exist, or you cannot open it.",
             };
             assert_eq!(texts(view, "div"), [text], "{test} {note}");
             assert_eq!(handed(view), usize::from(drawn), "{test} {note}");

@@ -96,7 +96,7 @@ fn part_notice(child: &PendingUse, target: &ExecutablePlan) -> Option<String> {
     let part = child.target.rsplit(['#', '/']).next()?;
     let names = (!names.is_empty()).then(|| names.join(", "))?;
     Some(format!(
-        "A page that draws `{part}` cannot run a handler that uses {names} yet. Its control does nothing, or the page shows \"This item is not available.\" in place of `{part}`. Keep the field and its control in the page, or pass a handler of the page to `{part}` as a `Verb` and give that to the control.",
+        "A page that draws `{part}` cannot run a handler that uses {names} yet. Its control does nothing, or the page shows \"This page does not exist, or you cannot open it.\" in place of `{part}`. Keep the field and its control in the page, or pass a handler of the page to `{part}` as a `Verb` and give that to the control.",
     ))
 }
 
@@ -126,6 +126,9 @@ struct Lower<'a, 'b> {
     pending: Map<SubPlanUseId, PendingUse>,
     instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
+    /// The lists of instances that can be absent, by the names of the state
+    /// field and of the list. Only a query reads them.
+    optional_lists: Map<(String, String), InputId>,
     arguments: Map<InputId, Trace>,
     providers: schema::Providers,
     plan: ExecutablePlan,
@@ -136,6 +139,18 @@ struct Lower<'a, 'b> {
     policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
+    /// The fields that a spread left out of a record type that does not name
+    /// them. JavaScript keeps them.
+    dropped: Set<(TypeId, String)>,
+    /// The record types into which values of a record type were copied. What one
+    /// has lost, the other lacks too.
+    copied_into: Map<TypeId, Set<TypeId>>,
+    /// The optional fields that a conversion took to be absent from a record type
+    /// that does not name them.
+    filled: Set<(TypeId, String)>,
+    /// Whether the copies that are made now go to `JSON.stringify`, so that
+    /// nothing reads a field of them.
+    unread: bool,
     variants: Map<TypeId, Vec<Ty>>,
     /// The types of matches, with the groups of their regular expressions.
     matches: Map<TypeId, Rc<[Group]>>,
@@ -162,6 +177,9 @@ struct Lower<'a, 'b> {
     partial_reads: Set<flow::ReadPlace>,
     /// The inputs that a pattern around this one binds.
     bound: Set<InputId>,
+    /// Parents are lowered first. A press on a verb input can be local
+    /// only when every mount passes a predictable handler directly.
+    local_verbs: Map<InputId, bool>,
     /// Reads that are dynamic and still public by their declaration: some paths do
     /// not make them, or they give the viewer's name, whose label only proves it.
     path_reads: Set<flow::ReadPlace>,
@@ -190,6 +208,8 @@ struct Lower<'a, 'b> {
     early_returns: Vec<FunctionId>,
     /// The type of the first `open` that `Lower::opened_type` found.
     opened: Option<TypeId>,
+    /// The functions with a `return` before their last statement.
+    returned: Set<FunctionId>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
     sites: Map<(String, u32), String>,
@@ -466,15 +486,8 @@ pub(crate) fn build(
                     )
                 }
                 lock::LockError::Ambiguous { section, missing, added } => format!(
-                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>{}",
-                    edit_names(&missing),
-                    edit_names(&added),
-                    if section == "exports" && missing.iter().all(|name| lock::is_contract(name)) {
-                        ". An `interface:` name stands for the fields that this pattern expects of \
-                         another one. A type has several of them if it contains another such type"
-                    } else {
-                        ""
-                    }
+                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
+                    edit_names(&missing), edit_names(&added)
                 ),
                 lock::LockError::Invalid(reason) => reason,
             };
@@ -515,8 +528,11 @@ pub(crate) fn build(
     let mut lowered = vec![];
     let mut inputs = Map::<InputId, Trace>::new();
     let mut passed = Map::<InputId, Trace>::new();
+    let mut local_verbs = Map::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
+    let mut drawn = Set::new();
+    let mut writers = Map::new();
     let mut style_work = view::STYLE_WORK;
     let mut share_work = view::SHARE_WORK;
     for root in sequence.into_iter().rev() {
@@ -546,6 +562,7 @@ pub(crate) fn build(
             pending: Map::new(),
             instances: Map::new(),
             projections: Map::new(),
+            optional_lists: Map::new(),
             arguments: Map::new(),
             providers,
             plan: emit::new_plan(LineageId(bytes)),
@@ -555,6 +572,10 @@ pub(crate) fn build(
             policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),
+            dropped: Set::new(),
+            copied_into: Map::new(),
+            filled: Set::new(),
+            unread: false,
             variants: Map::new(),
             matches: Map::new(),
             named_groups: Map::new(),
@@ -573,6 +594,7 @@ pub(crate) fn build(
             placed: vec![],
             partial_reads: Set::new(),
             bound: inputs.keys().copied().collect(),
+            local_verbs,
             path_reads: Set::new(),
             reference_reads: Set::new(),
             passed: Map::new(),
@@ -584,6 +606,7 @@ pub(crate) fn build(
             active: Set::new(),
             ordering: None,
             loop_assignments: None,
+            returned: Set::new(),
             early_returns: vec![],
             opened: None,
             copies: Set::new(),
@@ -652,6 +675,13 @@ pub(crate) fn build(
                 );
             }
             let writes = &l.sinks[start..];
+            if drawn.contains(&root)
+                && let Some(error) = writes
+                    .iter()
+                    .find_map(|sink| l.foreign_write(id, sink, &writers))
+            {
+                return Err(error);
+            }
             if !writes.is_empty() {
                 let report = handler.and_then(|h| h.body.as_ref().ok());
                 let batch = flow::Batch::new(report, &branch, writes, &inputs, l.graph.budget)?;
@@ -759,6 +789,18 @@ pub(crate) fn build(
         }
         l.bind_operations()?;
         l.name_arguments(&root)?;
+        for child in l.pending.values().filter(|child| child.element.is_some()) {
+            drawn.insert(child.target.clone());
+        }
+        // A page is lowered before its children. Keep its writer names for
+        // diagnostics even when a child has no local writer for the field.
+        for (&id, policy) in &l.plan.policies {
+            if let Some(condition) = &policy.authorized_writers {
+                let atoms = condition.clauses.iter().flat_map(|c| &c.alternatives);
+                let handlers = atoms.filter_map(PolicyAtom::writer).map(|(id, _)| id);
+                writers.entry(id).or_insert_with(|| handlers.collect());
+            }
+        }
         policies.extend(l.plan.policies.clone());
         // A field setter has no instruction of its own in the view's SSA.
         // Check its flow separately from the debug entries keyed by instruction.
@@ -806,6 +848,7 @@ pub(crate) fn build(
         graph = l.graph;
         lock = l.lock;
         providers = l.providers;
+        local_verbs = l.local_verbs;
         style_work = l.style_work;
         share_work = l.share_work;
         l.notices.sort();
@@ -835,7 +878,7 @@ pub(crate) fn build(
                 && target
                     .rules
                     .keys()
-                    .any(|&rule| target.reply(rule).is_some())
+                    .any(|&rule| target.response_field(rule).is_some())
             {
                 return Err(graph.error(
                     file,
@@ -897,16 +940,24 @@ pub(crate) fn build(
             });
         }
         let debug = flow::debug(&plan, &flows, &diagnostics);
+        let undeclared = view::undeclared_control(&plan);
         let (artifact, debug_frame, blank) = emit::with_debug(plan, debug, &imports, |verified| {
             blank_control(private_texts, verified)
         })
-        .map_err(|e| match e {
-            emit::EmitError::Invalid(PlanRejection::UndisclosedArgument(template, node))
+        .map_err(|e| match (e, undeclared) {
+            (emit::EmitError::Invalid(PlanRejection::UndisclosedArgument(template, node)), _)
                 if let Some(error) = undisclosed.remove(&(template, node)) =>
             {
                 error
             }
-            _ => error("PLAN-7", format!("invalid executable: {e:?}")),
+            (
+                emit::EmitError::Invalid(PlanRejection::InvalidEventBinding),
+                Some((site, message)),
+            ) => match undisclosed.remove(&site) {
+                Some(control) => Error { message, ..control },
+                None => error("LANG-122", message),
+            },
+            (e, _) => error("PLAN-7", format!("invalid executable: {e:?}")),
         })?;
         if let Some(blank) = blank {
             return Err(blank);

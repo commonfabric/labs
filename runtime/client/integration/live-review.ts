@@ -15,13 +15,20 @@ import {
   RowClientHost,
   WebSocketRowTransport,
 } from "../src/mod.ts";
+import { pageFeatures } from "../src/trusted/interaction.ts";
 
 registerComponents();
 const { identity, room, cards, supplier } = await (await fetch("/room.json"))
   .json();
 const key = new SigningKey(new Uint8Array(32).fill(1));
 const socket = await sessionSocket(location.origin, identity);
-await authenticateSocket(socket, { identity, key, core: browserSupport });
+const session = {
+  identity,
+  key,
+  core: browserSupport,
+  understands: pageFeatures,
+};
+await authenticateSocket(socket, session);
 const wasm = await WebAssembly.instantiateStreaming(fetch("/review.wasm"), {});
 const transport = new WebSocketRowTransport(socket);
 const core = bindWasmCore(wasm.instance.exports);
@@ -29,7 +36,7 @@ const root = document.querySelector("main")!;
 // Hold the worker's session reset reply before the host resubscribes.
 root.addEventListener("reconnect", async () => {
   const next = await sessionSocket(location.origin, identity);
-  await authenticateSocket(next, { identity, key, core: browserSupport });
+  await authenticateSocket(next, session);
   const deliver = core.deliver;
   core.deliver = async (bytes) => {
     core.deliver = deliver;

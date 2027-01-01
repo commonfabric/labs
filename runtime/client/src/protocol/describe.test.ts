@@ -358,10 +358,98 @@ describe("row deliveries from the signed socket", () => {
     );
   });
 
+  it("keeps each label when a review updates the row just placed", () => {
+    const w = new FrameWriter("payload");
+    w.u32(1);
+    w.u8(3);
+    for (const word of [1, 7, 0, 2]) w.u32(word);
+    const id = new Uint8Array(32).fill(7);
+    w.u8(1);
+    w.bytes(id);
+    w.u32(0);
+    w.u8(6);
+    w.bool(false);
+    w.u32(3);
+    const text = "\uFEFFhello 🌴";
+    for (const form of [2, 3, 4]) {
+      w.u32(form);
+      w.u8(form);
+      if (form === 2) {
+        w.u8(0);
+        w.bool(true);
+        w.u8(4);
+        w.text(text);
+      } else w.blob(new TextEncoder().encode(text));
+      w.u32(form - 2);
+      w.blob(Uint8Array.of(form));
+    }
+    const [place, update] =
+      projectionEdits(w.finish(), true, "review")[0].edits;
+    expect(place).toEqual({ kind: "place", id: id.toHex(), at: 0 });
+    expect(update.kind).toBe("update");
+    if (update.kind !== "update") throw new Error("Expected an update");
+    expect(update.id).toBe(id.toHex());
+    for (const form of [2, 3, 4]) {
+      expect(update.fields.get(form)).toEqual({
+        wrapped: form === 4,
+        value: { kind: "text", value: text },
+        labels: [Uint8Array.of(form)],
+      });
+    }
+  });
+
+  it("orders references by the entire row ID within each field", () => {
+    const read = (last: number) => {
+      const w = new FrameWriter("payload");
+      w.u32(1);
+      w.u8(3);
+      for (const word of [1, 7, 0, 1]) w.u32(word);
+      w.u8(2);
+      w.bytes(new Uint8Array(32));
+      w.bool(false);
+      w.u32(2);
+      for (const field of [1, 2]) {
+        w.u32(field);
+        w.u8(1);
+        w.u8(0);
+        w.bool(false);
+        w.u32(1);
+        w.u32(0);
+        if (field === 1) w.blob(Uint8Array.of(1));
+        w.u32(2);
+        for (const id of [2, last]) {
+          w.bytes(new Uint8Array(32).fill(id, 31));
+          w.u32(7);
+        }
+      }
+      return projectionEdits(w.finish(), true, "review")[0].edits[0];
+    };
+    const edit = read(3);
+    if (edit.kind !== "update") throw new Error("Expected an update");
+    expect(edit.fields.get(2)?.references?.map((r) => r[31])).toEqual([2, 3]);
+    expect(() => read(2)).toThrow("strictly increasing");
+    expect(() => read(1)).toThrow("strictly increasing");
+  });
+
+  it("requires a placement in the same window for a placed update", () => {
+    const w = new FrameWriter("payload");
+    w.u32(1);
+    w.u8(3);
+    for (const word of [2, 7, 0, 1]) w.u32(word);
+    w.u8(1);
+    w.bytes(new Uint8Array(32));
+    w.u32(0);
+    for (const word of [8, 0, 1]) w.u32(word);
+    w.u8(6);
+    expect(() => projectionEdits(w.finish(), true, "review")).toThrow(
+      "preceding placement",
+    );
+  });
+
   it("keeps the labels of a review beside the values of a tab", () => {
     const w = new FrameWriter("payload");
-    // The label of one window, then what an event left in its tab.
-    w.u32(2);
+    // The label of one window, then values and list changes in the tab.
+    w.u32(3);
     w.u8(3);
     for (const word of [1, 7, 0, 1]) w.u32(word);
     w.u8(3);
@@ -369,6 +457,8 @@ describe("row deliveries from the signed socket", () => {
     w.blob(Uint8Array.of(5));
     w.u8(4);
     w.blob(Uint8Array.of(1, 2, 3));
+    w.u8(5);
+    w.blob(Uint8Array.of(6, 7));
     const bytes = w.finish();
     for (const mode of ["review", "row"] as const) {
       expect(projectionEdits(bytes, true, mode)).toEqual([{
@@ -381,13 +471,17 @@ describe("row deliveries from the signed socket", () => {
 
   it("reads a delta that brings only what an event left in the tab", () => {
     const { description, frame } = exportedFrame();
-    const w = new FrameWriter("payload");
-    w.u32(1);
-    w.u8(4);
-    w.blob(Uint8Array.of(1, 2, 3));
-    const deltas = [{ ...frame.deltas[0], delta: w.finish() }];
-    expect(decodeRows({ ...frame, deltas }, 1, description).edits)
-      .toEqual([]);
+    for (const tag of [4, 5]) {
+      const w = new FrameWriter("payload");
+      w.u32(1);
+      w.u8(tag);
+      w.blob(Uint8Array.of(1, 2, 3));
+      const delta = w.finish();
+      const deltas = [{ ...frame.deltas[0], delta }];
+      expect(decodeRows({ ...frame, deltas }, 1, description).edits)
+        .toEqual([]);
+      expect(projectionEdits(delta, true, "review")).toEqual([]);
+    }
   });
 
   it("reads why a list of a page has no rows, which a row client never gets", () => {

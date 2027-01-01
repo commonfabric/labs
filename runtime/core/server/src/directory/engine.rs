@@ -4,14 +4,15 @@
 use super::{
     Peer, SpaceId,
     create::{CreationPolicy, Live, Shared, SpaceSlot},
+    routing::Publication,
 };
 use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
-    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, embedded, install},
+    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, answers::Kept, embedded, install},
     http::PlanAssets,
     plans::verified::SpacePlans,
-    protocol::{ClientMessage, ServerMessage, with_generation},
+    protocol::{ClientMessage, EventOutcome, Outcome, ServerMessage, call, with_generation},
     queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
@@ -401,6 +402,21 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    pub(super) fn mounted_controllers(
+        &self,
+        peer: &Peer,
+        instance: SpaceId,
+        hash: commonfabric_core_ir::plan::PlanHash,
+        plan: &ExecutablePlan,
+    ) -> commonfabric_core_ir::plan::PlanKeys<commonfabric_core_ir::plan::ViewId> {
+        let Some(client) = self.clients.get(&peer.id) else {
+            return Default::default();
+        };
+        self.core
+            .borrow()
+            .mounted_controllers(client.session.acting.id, instance, hash, plan)
+    }
+
     pub(super) fn mounted_controls(
         &self,
         peer: &Peer,
@@ -423,7 +439,7 @@ impl Engine {
         batch: u64,
         edits: Option<&super::application::Controls>,
         call: Option<u64>,
-        returned: Option<commonfabric_core_exec::client::SessionResult>,
+        returned: Option<Kept>,
         columns_changed: bool,
     ) {
         if let Some(client) = self.clients.get(&peer.id) {
@@ -483,6 +499,14 @@ impl Engine {
         }
     }
 
+    /// Gives a refused page's place to another subscription of the session.
+    pub(super) fn forget_refused_page(&mut self, peer: &Peer, sub: u32) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            let session = client.session.acting.id;
+            crate::queue::SpaceCore::forget_refused(self.core.get_mut(), session, sub);
+        }
+    }
+
     pub(super) fn has_client(&self, peer: &Peer) -> bool {
         self.clients.contains_key(&peer.id)
     }
@@ -492,6 +516,33 @@ impl Engine {
             .values()
             .filter_map(|client| client.peer.upgrade())
             .collect()
+    }
+
+    /// Identify the editor through the same subscription that serves its text.
+    pub(super) fn editor_input(
+        &self,
+        peer: &Peer,
+        editor: &commonfabric_core_abi::collaborative::Editor,
+        hash: commonfabric_core_ir::plan::PlanHash,
+        instance: SpaceId,
+    ) -> Option<commonfabric_core_ir::plan::InputId> {
+        let actor = self.clients.get(&peer.id)?.session.acting;
+        self.core
+            .borrow()
+            .editor_input(actor, editor, hash, &instance)
+    }
+
+    /// Record the event ID before the committed version reaches subscribers.
+    pub(super) fn settle_edit(
+        &mut self,
+        peer: &Peer,
+        message: &crate::protocol::EventMessage,
+        outcome: &crate::protocol::Outcome,
+    ) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            let id = client.session.acting.id;
+            self.paused().settle_edit(id, message, outcome);
+        }
     }
 
     pub(super) fn mounted(
@@ -507,18 +558,9 @@ impl Engine {
         })
     }
 
-    pub(super) fn delivered(&self, peer: &Peer, hash: [u8; 32]) -> bool {
-        use crate::queue::SpaceCore;
-        self.clients.get(&peer.id).is_some_and(|client| {
-            self.core.borrow().may_receive_plan(
-                client.session.acting,
-                commonfabric_core_ir::plan::PlanHash(hash),
-            )
-        })
-    }
     pub(super) fn watches(
         &self,
-        leases: &BTreeMap<crate::exec_core::Target, SpaceId>,
+        leases: &BTreeMap<crate::exec_core::Target, super::application::Lease>,
         id: SpaceId,
         watchers: &mut super::routing::Watchers,
     ) {
@@ -531,8 +573,8 @@ impl Engine {
                         .or_default()
                         .insert((id, peer), client.peer.clone());
                 };
-                if let Some(source) = leases.get(target) {
-                    watch(source);
+                if let Some(lease) = leases.get(target) {
+                    watch(&lease.space);
                 }
                 if let crate::exec_core::Target::Handle(handle) = target
                     && let Some(sources) = self.upstream.get(&(peer, *handle))
@@ -768,12 +810,9 @@ impl Live {
         for (space, head) in reads.observed {
             self.record_head(space, &head);
         }
-        self.application.remote.get_mut().absorb(reads.remote);
-        self.application
-            .remote_dependencies
-            .get_mut()
-            .extend(&reads.busy);
-        self.application.busy_sources.get_mut().extend(reads.busy);
+        self.notes.remote.get_mut().absorb(reads.remote);
+        self.notes.remote_dependencies.get_mut().extend(&reads.busy);
+        self.notes.busy_sources.get_mut().extend(reads.busy);
     }
 }
 
@@ -820,6 +859,15 @@ impl Destinations {
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
+    fn make_room_elsewhere(&self, sub: u32) -> bool {
+        let Some(directory) = self.directory.upgrade() else {
+            return false;
+        };
+        self.peer
+            .upgrade()
+            .is_some_and(|peer| directory.make_room_elsewhere(&peer, self.space, sub))
+    }
+
     fn session_id(&self) -> SpaceId {
         self.session
     }
@@ -841,6 +889,12 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         directory
             .returns(space)
             .then(|| directory.fenced_for_ms(space).unwrap_or(soon))
+    }
+    fn opens_in_ms(&self) -> Option<u32> {
+        let busy = self.reads.lock().unwrap().busy.clone();
+        busy.into_iter()
+            .filter_map(|space| self.returns_in_ms(space))
+            .min()
     }
     fn inside(&self, store: &Store, handle: SpaceId) -> Option<String> {
         use commonfabric_core_address::{Address, Entity};
@@ -1031,11 +1085,10 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
             // The provider sends another image when this one ends.
             let current = super::application::ProviderExpiry(None);
-            let edge = (handle, interface, audience);
+            let edge = (target.space, handle, interface, audience);
             return Ok(
                 match image.project(&peer, reader, world, session, edge, labels) {
-                    Some(Ok(())) => Ok((target, current)),
-                    Some(Err(error)) => Err(failure(&*error)),
+                    Some(()) => Ok((target, current)),
                     None => {
                         self.record_departure(&peer);
                         Err(UnavailableReason::Refused)
@@ -1056,15 +1109,15 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         };
         // Both the primary projection and inherited owners can consult
         // another space. Return their exact observations to the reader.
-        let worker = &remote.application;
-        let previous = worker.observed.take();
+        let notes = &remote.notes;
+        let previous = notes.observed.take();
         let mut attempt = super::application::Attempt::default();
-        attempt.swap(worker);
-        let reserved = worker.sources.replace(std::mem::take(&mut reads.reserved));
-        let path = worker.held.replace(vec![self.space]);
-        let cuts = worker.cuts.take();
+        attempt.swap(notes);
+        let reserved = notes.sources.replace(std::mem::take(&mut reads.reserved));
+        let path = notes.held.replace(vec![self.space]);
+        let cuts = notes.cuts.take();
         let touched = std::mem::take(&mut reads.remote.touched);
-        worker.remote.replace(std::mem::take(&mut reads.remote));
+        notes.remote.replace(std::mem::take(&mut reads.remote));
         let result = remote.project_external_handle(
             &peer,
             reader,
@@ -1079,14 +1132,14 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         // field in an otherwise successful projection. Both loads of the
         // refresh must then run again for the departed recipient.
         self.record_departure(&peer);
-        reads.reserved.extend(worker.sources.replace(reserved));
-        worker.held.replace(path);
-        worker.cuts.replace(cuts);
-        reads.remote = worker.remote.take();
+        reads.reserved.extend(notes.sources.replace(reserved));
+        notes.held.replace(path);
+        notes.cuts.replace(cuts);
+        reads.remote = notes.remote.take();
         let images = std::mem::replace(&mut reads.remote.touched, touched);
         reads.remote.touched.extend(&images);
-        let observed = worker.observed.replace(previous);
-        attempt.swap(worker);
+        let observed = notes.observed.replace(previous);
+        attempt.swap(notes);
         if held {
             reads.reserved.insert(target.space, turn);
         }
@@ -1142,10 +1195,6 @@ fn failure(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Unavailab
     if error.is::<super::application::Ended>() {
         return UnavailableReason::Error;
     }
-    if let Some(unfit) = error.downcast_ref() {
-        crate::exec_core::diagnostics::unfit(unfit);
-        return UnavailableReason::Error;
-    }
     crate::exec_core::diagnostics::provider(error);
     UnavailableReason::Refused
 }
@@ -1198,9 +1247,7 @@ pub(super) fn invocation(
     };
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
-    if live.application.effects.harness_target(instance).is_some()
-        || live.application.supplied.contains(installed.hash)
-    {
+    if live.application.supplied.contains(installed.hash) {
         return Some(export);
     }
     // Directory subscriptions retain their checked controls for both
@@ -1211,9 +1258,8 @@ pub(super) fn invocation(
     if crate::exec_core::is_refresh(event) {
         return directory_mounted.then_some(Invocation::Action);
     }
-    // Only the queue keeps the versions of a shared text.
     if event.handler == commonfabric_core_abi::collaborative::EDIT {
-        return None;
+        return directory_mounted.then_some(Invocation::Action);
     }
     if event.plan != Some(installed.hash.0) && applied_control(event).is_some() {
         return Some(Invocation::Action);
@@ -1265,6 +1311,10 @@ pub(super) fn invocation(
         h.bound
             && (!h.effects.creates_instances.is_empty()
                 || !h.effects.effects.is_empty()
+                || h.effects
+                    .sends
+                    .iter()
+                    .any(|target| matches!(target, EventTarget::Space { .. }))
                 || calls_references(&installed.plan, h)
                 || installed
                     .plan
@@ -1282,11 +1332,11 @@ pub(super) fn invocation(
             .is_some_and(|directory| directory.remote.connected())
         && live.has_presentation(peer, 0, instance, &installed);
     // The queue commits only the events of writers.
-    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer)
-        && live.page_role(peer, event, &installed.plan) < Role::Writer;
+    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer);
     (directory_only
         || admits_reader
         || directory_mounted
+        || live.embedding_keys_enabled(&installed.plan)
         || references
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
@@ -1517,7 +1567,7 @@ impl Connecting<'_> {
                     reads: engine.link_reads.clone(),
                     peer: Arc::downgrade(peer),
                     space: self.space,
-                    directory: self.application.directory.clone(),
+                    directory: self.application.directory.downgrade(),
                 }),
             );
             slot.insert(Client {
@@ -1538,7 +1588,7 @@ impl Live {
             Some(engine) if engine.head_reader().load().is_none() => engine,
             previous => {
                 self.application.space.replace(previous);
-                super::application::Worker::engine(&directory.policy)
+                super::application::Worker::engine()
             }
         };
         engine.open_directory(self.core.store(), id)?;
@@ -1580,6 +1630,7 @@ impl Live {
             .ok_or("Directory stopped")?;
         self.attach_head(&directory)?;
         self.application.clear_page();
+        self.application.call_reads.clear();
         self.application.leases.clear();
         self.engine = None;
         // A role or installation change may leave unaffected windows open.
@@ -1644,7 +1695,10 @@ impl Live {
                 let available = {
                     let subs = peer.subs.lock().unwrap();
                     match subs.get(&m.sub_id) {
-                        None => subs.len() < peer.limits.max_subscriptions_per_session,
+                        None => {
+                            subs.len() < peer.limits.max_subscriptions_per_session
+                                && !peer.reserved_for_retry(id, m.sub_id, once)
+                        }
                         // Only the owning queue may replace a resumed baseline.
                         Some(space) => {
                             !once
@@ -1685,7 +1739,18 @@ impl Live {
         let target = target.map(<[u8; 32]>::try_from).transpose()?;
         let writing =
             matches!(&message, ClientMessage::Event(m) if !crate::exec_core::is_refresh(m));
+        let scan = match (&message, target) {
+            (ClientMessage::Event(event), Some(instance))
+                if event.handler == commonfabric_core_abi::collaborative::EDIT =>
+            {
+                self.edit_scan(peer, instance)?
+            }
+            _ => None,
+        };
         self.retire_replaced_root(root)?;
+        // The edit's frame precedes any changes its rules publish to the
+        // same page. Hold both until the scan completes (CLIENT-16).
+        let stage = scan.map(|_| super::routing::StageGuard::begin(id, peer, &self));
         let (store, resume) = self.core.pause_rows()?;
         let opening = self.engine.is_none();
         let event = matches!(message, ClientMessage::Event(_));
@@ -1696,8 +1761,9 @@ impl Live {
             generation: self.generation,
             journal_gap_gen: self.journal_gap_gen,
         };
-        let (store, connected) = connecting.connect(peer, store, root, event, writing)?;
+        let (mut store, connected) = connecting.connect(peer, store, root, event, writing)?;
         if !connected {
+            drop(stage);
             peer.refuse(&crate::http::socket::Request::View(
                 message,
                 Default::default(),
@@ -1713,6 +1779,7 @@ impl Live {
             ClientMessage::Subscribe(m) if !once => Some(m.sub_id),
             ClientMessage::Unsubscribe(m) => {
                 peer.subs.lock().unwrap().remove(&m.sub_id);
+                peer.forget_refused(id, m.sub_id);
                 peer.rooms.lock().unwrap().retain(|e| e.sub_id != m.sub_id);
                 None
             }
@@ -1741,7 +1808,17 @@ impl Live {
         } else {
             crate::queue::ViewMode::Live
         };
-        queue.request_with_mode(session.clone(), message, size, mode)?;
+        queue.request_with_mode(
+            session.clone(),
+            message,
+            size,
+            mode,
+            scan.map(|handler| crate::queue::RuleScan {
+                handler,
+                paused,
+                store: &mut store,
+            }),
+        )?;
         if writing {
             let directory = self
                 .application
@@ -1760,8 +1837,27 @@ impl Live {
         let engine = self.engine.as_mut().expect("active engine");
         if let Some(sub) = subscription {
             let session = engine.clients[&peer.id].session.acting.id;
-            if engine.paused().is_subscribed(session, sub) {
-                peer.subs.lock().unwrap().insert(sub, id.to_vec());
+            let opened = engine.paused().is_subscribed(session, sub);
+            let core = engine.core.get_mut();
+            let refused = crate::queue::SpaceCore::refused_views(core, session);
+            if (opened || refused.contains(&sub))
+                && let Some((old, space)) = peer.gives_way(sub)
+                && space == id
+            {
+                crate::queue::SpaceCore::forget_refused(core, session, old);
+                peer.forget_refused(id, old);
+            }
+            let mut subs = peer.subs.lock().unwrap();
+            if !refused.contains(&sub) {
+                peer.forget_refused(id, sub);
+                if opened {
+                    subs.insert(sub, id.to_vec());
+                }
+            } else {
+                subs.remove(&sub);
+                if let Some(extra) = peer.refused_at(id, sub, &refused, subs.len()) {
+                    crate::queue::SpaceCore::forget_refused(core, session, extra);
+                }
             }
         }
         if let Some(sub) = one_shot {
@@ -1809,7 +1905,7 @@ impl Live {
                 let directory = self.application.directory.upgrade();
                 *repeats = directory.is_some_and(|directory| directory.returns(space));
                 self.finish_links();
-                self.application.forget_reads();
+                self.notes.forget_reads();
             }
             self.release_frames(
                 replies.into_iter().map(|reply| (peer.as_ref(), reply)),
@@ -1823,12 +1919,17 @@ impl Live {
                     None,
                 ),
             )?;
+            if let Some(stage) = stage {
+                self = self.drain_issues(Some(peer), policy)?.0;
+                stage.flush();
+            }
         }
         Ok(self)
     }
 
     pub(super) fn bindings_changed(mut self, policy: &CreationPolicy) -> HostResult<Self> {
         self.application.clear_page();
+        self.application.call_reads.clear();
         let Some(engine) = &mut self.engine else {
             self.retire_engine()?;
             return Ok(self);
@@ -1849,6 +1950,44 @@ impl Live {
         self = self.sync_external(policy)?;
         let (store, resume) = self.core.pause_rows()?;
         self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
+        Ok(self)
+    }
+
+    /// Sends the outcome of an event again, together with what the event left in
+    /// the tab of `peer`. Without a page that shows the instance it sends
+    /// nothing.
+    pub(super) fn answer_again(
+        mut self,
+        peer: &Peer,
+        kept: Kept,
+        receipt: call::Outcome,
+    ) -> HostResult<Self> {
+        let outcome = EventOutcome {
+            client_event_id: kept.result.event.clone(),
+            kind: Outcome::Receipt(Box::new(receipt)),
+        };
+        if self.return_again(peer, &kept) {
+            let publication = Publication::Session(kept.instance, DeliveryOrigin::Other);
+            self.release([(peer, outcome)], true, None, publication)?;
+            return Ok(self);
+        }
+        let Some(engine) = &mut self.engine else {
+            return Ok(self);
+        };
+        let Some(client) = engine.clients.get(&peer.id) else {
+            return Ok(self);
+        };
+        let session = client.session.acting.id;
+        if !engine.core.get_mut().return_again(session, kept) {
+            return Ok(self);
+        }
+        engine.paused().repeat(Some((session, outcome)));
+        engine.queue.source_changed(session);
+        let (store, resume) = self.core.pause_rows()?;
+        self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
+        if let Some(engine) = &mut self.engine {
+            engine.paused().repeat(None);
+        }
         Ok(self)
     }
 
@@ -1934,38 +2073,58 @@ impl Live {
     }
 
     pub(super) fn membership_changed(
-        mut self,
+        self,
         policy: &CreationPolicy,
         author: SpaceId,
         frames: &mut BrowserFrames,
     ) -> HostResult<Self> {
+        let change = self
+            .core
+            .store()
+            .last_member_change()?
+            .ok_or("Missing membership change")?;
+        self.refresh_membership(policy, author, frames, &[change])
+    }
+
+    /// Publish every affected subject before readers see the application's rows.
+    pub(super) fn refresh_membership(
+        mut self,
+        policy: &CreationPolicy,
+        author: SpaceId,
+        frames: &mut BrowserFrames,
+        changes: &[commonfabric_core_store::members::Change],
+    ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
             engine.administrative_reply = Some((author, Default::default()));
         }
-        let store = self.core.store();
-        let change = store
-            .last_member_change()?
-            .ok_or("Missing membership change")?;
         self.application.clear_page();
-        if let Some(engine) = &mut self.engine
-            && let Subject::Principal(actor) = change.subject
-        {
+        let subjects: Vec<_> = changes.iter().map(|change| change.subject).collect();
+        if let Some(engine) = &mut self.engine {
             let (mut store, resume) = self.core.pause_rows()?;
             let paused = engine.paused.as_mut().expect("paused engine");
-            engine
-                .core
-                .get_mut()
-                .update_reader(&mut store, paused.labels_mut(), actor)?;
+            for &subject in &subjects {
+                if let Subject::Principal(actor) = subject {
+                    engine
+                        .core
+                        .get_mut()
+                        .update_reader(&mut store, paused.labels_mut(), actor)?;
+                }
+            }
             self.core = resume(store)?;
         }
         self.with_space_engine(|engine| {
             engine.publish_authority(
                 self.core.store(),
                 &commonfabric_core_store::labels::LabelStore::open(self.core.store())?,
-                &[change.subject],
+                &subjects,
             )
         })?;
         self = self.sync_external(policy)?;
+        for change in changes {
+            if change.after > change.before {
+                self = self.creators_promoted(change, policy)?;
+            }
+        }
         if let Some(engine) = &mut self.engine {
             for client in engine.clients.values() {
                 if let Some(peer) = client.peer.upgrade() {
@@ -2077,7 +2236,11 @@ impl Live {
                 let mut reads = std::collections::BTreeSet::new();
                 let mut inputs = std::collections::BTreeSet::new();
                 for target in core.session_targets(session) {
-                    let direct = self.application.leases.get(target);
+                    let direct = self
+                        .application
+                        .leases
+                        .get(target)
+                        .map(|lease| &lease.space);
                     reads.extend(direct.copied());
                     if let crate::exec_core::Target::Handle(handle) = target {
                         inputs.extend(direct.copied());
@@ -2094,12 +2257,12 @@ impl Live {
             }
             if let Some(directory) = self.application.directory.upgrade() {
                 for &source in &needed {
-                    if self.application.sources.get_mut().contains_key(&source) {
+                    if self.notes.sources.get_mut().contains_key(&source) {
                         continue;
                     }
                     match directory.available(source) {
                         Ok(turn) => {
-                            self.application.sources.get_mut().insert(source, turn);
+                            self.notes.sources.get_mut().insert(source, turn);
                         }
                         Err(super::create::Unavailable::Busy) => {
                             waiting.insert(source);
@@ -2108,13 +2271,10 @@ impl Live {
                     }
                 }
             }
-            self.application.busy_sources.get_mut().extend(&waiting);
+            self.notes.busy_sources.get_mut().extend(&waiting);
             // A retry reserves the inputs that were free as well.
             if !waiting.is_empty() {
-                self.application
-                    .remote_dependencies
-                    .get_mut()
-                    .extend(&needed);
+                self.notes.remote_dependencies.get_mut().extend(&needed);
             }
             for (session, inputs) in pending {
                 if inputs.is_disjoint(&waiting) {
@@ -2123,9 +2283,9 @@ impl Live {
             }
             let (store, resume) = self.core.pause_rows()?;
             engine.link_reads.lock().unwrap().reserved =
-                std::mem::take(self.application.sources.get_mut());
+                std::mem::take(self.notes.sources.get_mut());
             self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
-            *self.application.sources.get_mut() = std::mem::take(
+            *self.notes.sources.get_mut() = std::mem::take(
                 &mut self
                     .engine
                     .as_ref()
@@ -2221,10 +2381,10 @@ impl Engine {
         {
             core.before_invoke = policy.before_invoke.clone();
         }
-        core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.
         core.bind_effects(directory.effects.clone());
         core.bind_columns(directory.columns.clone());
+        core.bind_answers(directory.answers.clone());
         core.opening_actor(actor);
         core.bind_directory_instances(&space)?;
         store = space.into_store()?;
@@ -2276,7 +2436,8 @@ impl Engine {
         mut self,
         mut store: Store,
         mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
-        report: commonfabric_core_store::sequencer::BatchReport,
+        report: Option<commonfabric_core_store::sequencer::BatchReport>,
+        mut labels: commonfabric_core_store::labels::LabelStore,
         combine: std::collections::BTreeSet<SpaceId>,
         origin: DeliveryOrigin,
     ) -> HostResult<(
@@ -2285,12 +2446,8 @@ impl Engine {
         Option<commonfabric_core_store::sequencer::SequencerState>,
         BrowserFrames,
     )> {
-        use commonfabric_core_store::{
-            labels::LabelStore,
-            sequencer::{BatchLimits, Sequencer},
-        };
+        use commonfabric_core_store::sequencer::{BatchLimits, Sequencer};
         self.worlds.clone().run_tracked(move |worlds, interrupted| {
-            let mut labels = LabelStore::open(&store)?;
             let source = self
                 .members
                 .as_ref()
@@ -2307,6 +2464,12 @@ impl Engine {
             let paused = self.paused.as_mut().expect("paused engine");
             paused.sequencing().take_newer_epoch(current);
             let mut sequencer = Sequencer::resume(&mut store, paused.sequencing());
+            // A refresh changes only the tab's controls at the current head.
+            let report =
+                report.unwrap_or_else(|| commonfabric_core_store::sequencer::BatchReport {
+                    durable: sequencer.durable().clone(),
+                    ..Default::default()
+                });
             let mut run = || {
                 self.core.get_mut().row_committed(
                     crate::queue::SpaceResources {
@@ -2367,13 +2530,17 @@ impl Engine {
                 }
                 for first in ended {
                     client.session.unsubscribed(first.sub_id);
-                    self.queue.request(
-                        client.session.clone(),
-                        ClientMessage::Unsubscribe(crate::protocol::UnsubscribeMessage {
-                            sub_id: first.sub_id,
-                        }),
-                        0,
-                    )?;
+                    self.end(client, first.sub_id)?;
+                }
+                for reopen in &delivery.reopens {
+                    if reopen.session == id {
+                        let sub_id = reopen.sub_id;
+                        client.session.expect_reply();
+                        client
+                            .session
+                            .reopen(sub_id, reopen.request_id, reopen.wait);
+                        self.end(client, sub_id)?;
+                    }
                 }
             }
             self.editors_behind = true;
@@ -2387,6 +2554,13 @@ impl Engine {
             )?;
             Ok((self, store, state, frames))
         })
+    }
+
+    /// Removes a view from the queue after the core has ended it.
+    fn end(&self, client: &Client, sub_id: u32) -> HostResult<()> {
+        let message = crate::protocol::UnsubscribeMessage { sub_id };
+        let message = ClientMessage::Unsubscribe(message);
+        self.queue.request(client.session.clone(), message, 0)
     }
 
     fn pump(
@@ -2901,7 +3075,7 @@ impl Peer {
         shared: &Arc<super::create::Shared>,
         state: &Arc<crate::http::HttpState>,
     ) {
-        self.closed.cancel();
+        self.end_calls();
         let id = self.id;
         let spaces = self
             .subs
@@ -2909,6 +3083,7 @@ impl Peer {
             .unwrap()
             .values()
             .filter_map(|space| SpaceId::try_from(space.as_slice()).ok())
+            .chain(self.refused.lock().unwrap().values().copied())
             .collect::<std::collections::BTreeSet<_>>();
         for space in spaces {
             let directory = shared.clone();
@@ -3472,10 +3647,244 @@ mod recovery {
         Ok(())
     }
 
+    /// The engine panics while it takes in the first of three responses. The
+    /// others are stored without another event of the space, whether or not
+    /// somebody waited for the space at that moment.
+    #[tokio::test(start_paused = true)]
+    async fn a_delivery_goes_on_after_an_engine_panic() -> HostResult<()> {
+        for used in [false, true] {
+            panics_in_a_delivery(used).await?;
+        }
+        Ok(())
+    }
+
+    async fn panics_in_a_delivery(used: bool) -> HostResult<()> {
+        use super::super::routing::tests::{connect, create_space, fork_form};
+        use crate::connectors::{Registry, test_service};
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        use commonfabric_core_store::events::pending_internal;
+
+        let source = r#"
+            import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+            export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Page</p>}));
+        "#;
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let compiled = match compile_in_process(&request) {
+            CompileResponse::Analyzed {
+                executable: Some(compiled),
+                ..
+            } => compiled,
+            response => panic!("{response:?}"),
+        };
+        let host =
+            crate::lifecycle::Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let mut services = Registry::default();
+        let minute = std::time::Duration::from_secs(60);
+        services.register("http", minute, test_service(1, false), Service)?;
+        let directory =
+            super::super::Directory::with_effects(dir.path(), policy, Arc::new(services))?;
+        let (id, instance) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        // An engine opens only for a space with a pattern.
+        let live = turn.slot.live.as_mut().unwrap();
+        fork_form(live, peer.session, request, compiled)?;
+        queue_responses(&mut turn, shared, &peer, instance, 3)?;
+        turn.slot.update(|mut live| {
+            let store = live.core.into_store()?;
+            let root = store.read(|s| s.root_instance())?;
+            let (actor, limits) = (peer.session.principal, peer.limits.clone());
+            let plans = &live.application.plans;
+            let (mut engine, store) = Engine::open(
+                store,
+                shared,
+                root,
+                actor,
+                limits,
+                live.generation,
+                None,
+                plans,
+            )?;
+            // The engine expects its queue and panics without it.
+            engine.paused = None;
+            live.engine = Some(engine);
+            live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+            shared.policy.configure(&mut live.core);
+            Ok(live)
+        })?;
+        let caller = used.then(|| shared.lease(id));
+        crate::auth::LOGGED.with_borrow_mut(Vec::clear);
+        shared.deliver(turn);
+        shared.tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(60), shared.tasks.wait()).await?;
+        let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("Engine turn failed"), "{lines:?}");
+        assert!(shared.failed_deliveries.lock().unwrap().is_empty());
+
+        let mut turn = shared.turn(id).await.unwrap();
+        drop(caller);
+        assert!(turn.slot.delivering.is_none());
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_ref().unwrap();
+        assert_eq!(live.core.store().read(pending_internal)?.len(), 0);
+        Ok(())
+    }
+
+    /// The server panics each time it takes in the first of two answers, which
+    /// closes the space. After two tries it gives up that answer, and the space
+    /// stays open and stores the other one.
+    #[tokio::test]
+    async fn an_answer_that_panics_twice_does_not_close_the_space_again() -> HostResult<()> {
+        use super::super::routing::tests::{connect, create_space};
+        use crate::connectors::{Registry, test_service};
+        use commonfabric_core_store::events::pending_internal;
+
+        let host =
+            crate::lifecycle::Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let tries = Arc::new(Mutex::new(vec![]));
+        let seen = tries.clone();
+        let policy = CreationPolicy {
+            default: Some(1),
+            before_answer: Some(Arc::new(move |request| {
+                let first = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(request);
+                    seen[0]
+                };
+                assert_ne!(request, first, "injected panic");
+            })),
+            ..Default::default()
+        };
+        let mut services = Registry::default();
+        let minute = std::time::Duration::from_secs(60);
+        services.register("http", minute, test_service(1, false), Service)?;
+        let directory =
+            super::super::Directory::with_effects(dir.path(), policy, Arc::new(services))?;
+        let (id, instance) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        // The test reopens the space itself.
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        shared.tasks.close();
+        let mut turn = shared.turn(id).await.unwrap();
+        queue_responses(&mut turn, shared, &peer, instance, 2)?;
+        shared.deliver(turn);
+        for panics in 1..=2 {
+            tokio::time::timeout(minute, shared.tasks.wait()).await?;
+            let turn = shared.turn(id).await.unwrap();
+            assert!(turn.slot.fenced());
+            assert_eq!(tries.lock().unwrap().len(), panics);
+            shared.reopen_fenced(turn);
+        }
+        tokio::time::timeout(minute, shared.tasks.wait()).await?;
+        let turn = shared.turn(id).await.unwrap();
+        assert!(!turn.slot.fenced());
+        let live = turn.slot.live.as_ref().unwrap();
+        assert_eq!(live.core.store().read(pending_internal)?.len(), 0);
+        let tries = tries.lock().unwrap();
+        assert!(
+            matches!(tries[..], [a, b, c] if a == b && b != c),
+            "{tries:?}"
+        );
+        assert!(shared.interrupted_answers.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    /// A space looks for unfinished work only on a server with a service.
+    struct Service;
+
+    impl crate::connectors::Connector for Service {
+        fn sink_id(&self) -> [u8; 32] {
+            [1; 32]
+        }
+        fn accepts(&self, _: &[u8]) -> bool {
+            false
+        }
+        fn decodes(&self, _: &[u8]) -> bool {
+            false
+        }
+        fn send(&mut self, _: crate::connectors::Delivery<'_>) -> crate::connectors::Reply {
+            unreachable!()
+        }
+    }
+
+    /// Leaves `count` responses that the space has not stored yet.
+    fn queue_responses(
+        turn: &mut super::super::create::Turn,
+        shared: &Shared,
+        peer: &Peer,
+        instance: [u8; 32],
+        count: usize,
+    ) -> HostResult<()> {
+        use crate::connectors::OutboxDispatcher;
+        use commonfabric_core_store::events::pending_internal;
+
+        turn.slot.wake(shared, turn.id)?;
+        turn.slot.update(|mut live| {
+            let mut store = live.core.into_store()?;
+            let root = Instance {
+                id: commonfabric_core_ir::identity::Id::from_bytes(instance),
+                lineage: commonfabric_core_ir::plan::LineageId([0; 32]),
+                plan: PlanHash([0; 32]),
+                owner: None,
+            };
+            for _ in 0..count {
+                store = suspend_connector(store, peer.session.principal, root, None, 0)?.0;
+            }
+            // Without a service, each expired request gets a response.
+            let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
+            let long = std::time::Duration::from_secs(60);
+            dispatcher.drive(
+                turn.id,
+                &Default::default(),
+                0,
+                std::task::Waker::noop(),
+                long,
+            )?;
+            let store = dispatcher.into_store();
+            assert_eq!(store.read(pending_internal)?.len(), count);
+            live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+            shared.policy.configure(&mut live.core);
+            live.application.pending = true;
+            Ok(live)
+        })
+    }
+
     /// LIFE-98. One turn reads at most 16 responses. More than that can wait
     /// for a plan, and a response after them still runs.
     #[tokio::test]
     async fn responses_that_wait_for_their_plan_do_not_hold_up_another() -> HostResult<()> {
+        deliver_past_a_refused_plan(false).await
+    }
+
+    /// EFFECT-83. After the tenth turn lets a response run, expired requests
+    /// still need a turn even when every response so far waits for a plan.
+    #[tokio::test]
+    async fn a_turn_for_responses_does_not_strand_the_remaining_requests() -> HostResult<()> {
+        deliver_past_a_refused_plan(true).await
+    }
+
+    async fn deliver_past_a_refused_plan(single_response: bool) -> HostResult<()> {
         use super::super::routing::tests::{RuleSpace, connect};
         use commonfabric_core_store::events::pending_internal;
         use commonfabric_core_verify::PlanRejection;
@@ -3490,6 +3899,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         let (_lease, peer, _out) = connect(&host);
         let dir = tempfile::tempdir()?;
         let policy = CreationPolicy {
+            single_response,
             default: Some(1),
             ..Default::default()
         };
@@ -3547,9 +3957,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         single_response: bool,
     ) -> HostResult<Vec<(usize, usize)>> {
         use super::super::routing::tests::{connect, create_space};
-        use crate::connectors::{
-            Connector, Delivery, Frame, OutboxDispatcher, Registry, Reply, test_service,
-        };
+        use crate::connectors::{Connector, Delivery, Frame, Registry, Reply, test_service};
         use commonfabric_core_exec::outbox::SinkSpec;
         use commonfabric_core_store::events::pending_internal;
 
@@ -3599,9 +4007,8 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             super::super::Directory::with_effects(dir.path(), policy, Arc::new(registry))?;
         let (id, instance) = create_space(&directory, &peer)?;
         let shared = &directory.shared;
-        let principal = peer.session.principal;
         let mut turn = shared.turn(id).await.unwrap();
-        turn.slot.wake(shared, id)?;
+        queue_responses(&mut turn, shared, &peer, instance, responses)?;
         turn.slot.update(|mut live| {
             let mut store = live.core.into_store()?;
             let root = Instance {
@@ -3610,22 +4017,12 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 plan: PlanHash([0; 32]),
                 owner: None,
             };
-            for _ in 0..responses {
-                store = suspend_connector(store, principal, root, None, 0)?.0;
-            }
-            // Without a service, each expired request gets a response.
-            let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
-            let long = std::time::Duration::from_secs(60);
-            let waker = std::task::Waker::noop();
-            dispatcher.drive(id, &Default::default(), 0, waker, long)?;
-            let mut store = dispatcher.into_store();
-            assert_eq!(store.read(pending_internal)?.len(), responses);
             for _ in 0..requests {
+                let principal = peer.session.principal;
                 store = suspend_connector(store, principal, root, None, i64::MAX)?.0;
             }
             live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
             shared.policy.configure(&mut live.core);
-            live.application.pending = true;
             Ok(live)
         })?;
         shared.deliver(turn);
@@ -4021,6 +4418,8 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         // reply changes no rows.
         let binding = Binding {
             idempotent: false,
+            response_role: None,
+            plan: None,
             response_label: Default::default(),
             instance,
             handler: 99,

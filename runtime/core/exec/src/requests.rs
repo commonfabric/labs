@@ -12,7 +12,7 @@ use commonfabric_core_store::{
     LabelClassId,
     labels::{LabelStore, Shapes},
 };
-use std::{cell::RefCell, collections::HashMap};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap};
 
 /// The label class and time are part of the key, so only the host can form it.
 pub trait Host {
@@ -22,7 +22,7 @@ pub trait Host {
         &self,
         rule: RuleId,
         request: &Request,
-        labels: &LabelDictionary,
+        labels: &mut LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str>;
 
     /// Identifies a second place to look for a stored answer. An absent
@@ -38,7 +38,7 @@ pub trait Host {
         asked: Asked,
         world: &World,
         labels: &LabelDictionary,
-    ) -> Result<(), &'static str>;
+    ) -> Result<(), Cow<'static, str>>;
 
     /// Reports a stored response that is `pending` or failed.
     fn unsettled(&self, asked: Asked, pending: bool);
@@ -52,13 +52,13 @@ impl Host for Unsent {
         &self,
         _: RuleId,
         _: &Request,
-        _: &LabelDictionary,
+        _: &mut LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str> {
         Err("Unsupported")
     }
 
-    fn absent(&self, _: Asked, _: &World, _: &LabelDictionary) -> Result<(), &'static str> {
-        Err("Unsupported")
+    fn absent(&self, _: Asked, _: &World, _: &LabelDictionary) -> Result<(), Cow<'static, str>> {
+        Err("Unsupported".into())
     }
 
     fn unsettled(&self, _: Asked, _: bool) {}
@@ -97,6 +97,85 @@ impl Classes {
     }
 }
 
+/// A search key computed by a pure function of one stored row. The same
+/// function runs at a commit and in the page (SEARCH-31).
+pub struct RowEmbedding {
+    pub rule: RuleId,
+    function: FunctionId,
+    relation: RelationId,
+}
+
+/// The owner operand identifies the row of a maintained search key. A
+/// request for a search term has no owner and runs only on demand.
+pub fn row_embeddings(plan: &ExecutablePlan) -> impl Iterator<Item = RowEmbedding> + '_ {
+    let enabled = plan
+        .rules
+        .keys()
+        .any(|&id| plan.embedding_sink(id).is_some());
+    plan.functions
+        .iter()
+        .enumerate()
+        .take(if enabled { plan.functions.len() } else { 0 })
+        .filter_map(move |(i, function)| {
+            let [param] = function.body.parameters.as_slice() else {
+                return None;
+            };
+            let TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            } = plan.types[param.0 as usize]
+            else {
+                return None;
+            };
+            let rule = function
+                .body
+                .instructions
+                .iter()
+                .find_map(|ins| match ins.operation {
+                    Operation::Request {
+                        rule,
+                        owner: Some(ValueId(0)),
+                        ..
+                    } if plan.embedding_sink(rule).is_some() => Some(rule),
+                    _ => None,
+                })?;
+            // The compiler gives each stored list its own row type. Never
+            // guess an owner for an ambiguous reference in a supplied plan.
+            let mut sources = plan.relations.iter().filter(|(_, r)| {
+                r.row_type == row_type && matches!(r.scope, Scope::PerSpace | Scope::PerUser)
+            });
+            let (&relation, _) = sources.next()?;
+            if sources.next().is_some() {
+                return None;
+            }
+            Some(RowEmbedding {
+                rule,
+                function: FunctionId(i as u32),
+                relation,
+            })
+        })
+}
+
+impl RowEmbedding {
+    /// Only absence records demand. An existing answer or a pending request
+    /// for the same text and label has no further cost at the service.
+    pub fn collect(&self, eval: &crate::eval::Evaluator<'_>, labels: &mut LabelDictionary) {
+        // Each projection evaluates one key in the writer's partition. The
+        // shared firing budget applies later to the batch of missing answers.
+        // A refused key or an expensive cached prefix cannot starve later rows.
+        let fuel = eval.plan().rules[&self.rule].budget.fuel;
+        for (key, row) in &eval.world.rows {
+            if key.relation != self.relation {
+                continue;
+            }
+            let argument = Datum::new(
+                Value::Reference(crate::Reference::Row(key.clone())),
+                row.existence.clone(),
+            );
+            let _ = eval.function(self.function, vec![argument], labels, fuel);
+        }
+    }
+}
+
 /// One evaluated request. The rule's query computes its payload again from
 /// `rows` when the host sends it.
 #[derive(Clone, Debug)]
@@ -108,6 +187,8 @@ pub struct Asked {
     pub fuel: u64,
     /// The caller arguments of the rule's query.
     pub rows: Vec<RowKey>,
+    /// Text evaluated by an embedding site, including a row of a computed list.
+    pub embedding: Option<Text>,
     /// The stored row whose projection asked.
     pub owner: Option<Id>,
     /// Covers the payload and the control flow that reached the request.

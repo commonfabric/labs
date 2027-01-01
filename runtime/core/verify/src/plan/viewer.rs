@@ -17,6 +17,7 @@ use commonfabric_core_ir::plan::{PlanTable, PlanTemplate, TemplateId, TemplateNo
 #[rustfmt::skip]
 const DRAWN: &[(&str, &[&str])] = &[
     ("*", &["title"]),
+    ("cf-author", &["value"]),
     ("cf-avatar", &["alt", "name", "size"]),
     ("cf-badge", &["color", "size", "variant"]),
     ("cf-button", &["color", "disabled", "size", "variant"]),
@@ -55,6 +56,8 @@ pub fn drawn_properties() -> impl Iterator<Item = (&'static str, &'static str)> 
 /// Every other property takes public data only.
 pub fn viewer_property(tag: &str, name: &str) -> bool {
     match (tag, name) {
+        // Only accessSpace can leave the page, to look up the root's title.
+        ("cf-access", "accessAct" | "accessSubject" | "accessRole" | "accessLimit" | "accessUntil" | "accessMembers") => true,
         // CLIENT-93: the renderer retains these arguments in the shell's
         // proposal. Only confirmation sends their values. Routing fields still
         // require a public sink.
@@ -87,12 +90,12 @@ const HAND_OUT: &[&str] = &[
 /// `cf-principal` copies on a press what it shows as text, which can be private
 /// to that person anyway.
 const DRAW: &str = "
-    cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
+    cf-access cf-author cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
     cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
     cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
-    cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
+    cf-hover-reveal cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
     cf-markdown cf-message-input cf-pattern-install cf-people cf-person-input cf-principal
-    cf-principal-input cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
+    cf-principal-input cf-profile-badge cf-progress cf-render cf-resizable-handle cf-resizable-panel
     cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
     cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
     cf-vscroll cf-vstack
@@ -208,6 +211,7 @@ mod tests {
             ("cf-profile-badge", "variant"),
             ("cf-select", "items"),
             ("cf-select", "value"),
+            ("cf-access", "accessSpace"),
             ("cf-space-act", "space"),
             ("cf-submit-input", "value"),
             ("cf-textarea", "resize"),
@@ -217,10 +221,12 @@ mod tests {
             assert!(!viewer_property(tag, name), "{tag} {name}");
         }
         for (tag, name) in [
+            ("cf-author", "value"),
             ("cf-avatar", "name"),
             ("cf-checkbox", "title"),
             ("cf-markdown", "content"),
             ("cf-pattern-install", "patternTitle"),
+            ("cf-access", "accessSubject"),
             ("cf-space-act", "subject"),
             ("cf-url-param", "value"),
         ] {

@@ -2,7 +2,12 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 import { repositoryFiles } from "../repository-files.ts";
-import { COMPILER_TESTS, loadNativeSuites, nativeTest } from "./native.ts";
+import {
+  COMPILER_TESTS,
+  loadNativeSuites,
+  nativeTest,
+  VECTOR_TESTS,
+} from "./native.ts";
 
 /** The root of this checkout, wherever the tests run from. */
 const ROOT = fromFileUrl(new URL("../../", import.meta.url)).replace(/\/$/, "");
@@ -106,6 +111,45 @@ describe("native", () => {
       const files = await repositoryFiles(ROOT);
       for (const path of Object.values(COMPILER_TESTS).flat()) {
         expect(files.some((file) => file.startsWith(path))).toBe(true);
+      }
+    });
+
+    it("reaches the tests that read a shared vector, and no other, from a change to it", async () => {
+      const native = (await loadNativeSuites(ROOT))
+        .find(({ id }) => id === "native")!;
+      const reached = (path: string) => [
+        ...native.unitsForChange!(new Set([path])),
+      ];
+      const messages = reached("runtime/core/abi/vectors/messages.json");
+      expect(messages).toContain("runtime/client/conformance/vectors.test.ts");
+      expect(messages).toContain("runtime/client/src/protocol/codec.test.ts");
+      expect(messages).not.toContain(
+        "runtime/client/src/identity/delegation.test.ts",
+      );
+      expect(reached("runtime/core/identity/tests/vectors/delegations.json"))
+        .toContain("runtime/client/src/identity/delegation.test.ts");
+      expect(reached("runtime/core/abi/browser-wire.md")).toEqual([]);
+      for (const test of Object.values(VECTOR_TESTS).flat()) {
+        expect(native.units).toContain(test);
+      }
+    });
+
+    it("names every test that imports a shared vector", async () => {
+      const native = (await loadNativeSuites(ROOT))
+        .find(({ id }) => id === "native")!;
+      const sources = await Promise.all(
+        native.units.map(async (test) =>
+          [test, await Deno.readTextFile(`${ROOT}/${test}`)] as const
+        ),
+      );
+      // This one imports them through the module of the checks.
+      const indirect = "runtime/client/conformance/vectors.test.ts";
+      for (const [directory, tests] of Object.entries(VECTOR_TESTS)) {
+        const imported = directory.replace(/^runtime\//, "/");
+        expect(
+          sources.filter(([, source]) => source.includes(imported))
+            .map(([test]) => test).sort(),
+        ).toEqual(tests.filter((test) => test !== indirect).sort());
       }
     });
 

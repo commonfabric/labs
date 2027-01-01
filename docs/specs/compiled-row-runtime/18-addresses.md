@@ -380,9 +380,8 @@ enum Kind {
 | Item | Proposed here | Why it needs a ruling |
 | --- | --- | --- |
 | A name is readable by every reader of the space | ADDR-17: binding a name releases the name and the identifier it is bound to, and not the entity | A name says that an entity exists. The specification requires that existence be labeled |
-| Not found for every unreadable case | ADDR-15 | The specification requires one normalized outcome. That a deleted space is included is a choice |
 
-Both are rows of [Rulings needed](08-labels-and-policy.md#rulings-needed).
+This is a row of [Rulings needed](08-labels-and-policy.md#rulings-needed).
 
 ## Open questions
 

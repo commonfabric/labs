@@ -1,5 +1,6 @@
 /** Adapts the browser CRAB payloads to the client host and renderer. */
 
+import { readReason } from "../../client/src/protocol/outcome.ts";
 import { readBlobRef, UploadedFile } from "../../client/src/protocol/blob.ts";
 import { deliveryFragment } from "../../client/src/protocol/binary.ts";
 import {
@@ -14,7 +15,7 @@ import type {
   SubmitResult,
 } from "../../client/src/host/core-codec.ts";
 import type { ValueShape } from "../../client/src/render/ir.ts";
-import { changedReview } from "../../client/src/render/renderer.ts";
+import { changedReview, textLost } from "../../client/src/render/renderer.ts";
 import { TrustedValue } from "../../client/src/render/sinks.ts";
 import type {
   Attribute,
@@ -288,7 +289,7 @@ function change(read: FrameReader): Change {
       return {
         kind: "Refused",
         event: optional(read, () => read.identifier()),
-        reason: { class: "policy" },
+        reason: readReason(read).reason,
       };
     case 9:
       return {
@@ -324,6 +325,14 @@ function change(read: FrameReader): Change {
           : "failed",
       };
     }
+    case 15:
+      return { kind: "Refused", event: undefined, reason: textLost };
+    case 16:
+      return { kind: "ViewRefused", subId: read.u32() };
+    case 17:
+      return { kind: "Ended", subId: read.u32() };
+    case 18:
+      return { kind: "Unreturned", event: read.identifier() };
     default:
       throw new TypeError("Invalid render command tag");
   }
@@ -678,7 +687,7 @@ function publications(render: RenderBatch, tail: Bytes): RenderBatch {
 
 /** Encodes and decodes the browser core's v1 payloads for RowClientHost. */
 export const browserCoreCodec: HostCoreCodec = {
-  encodeGesture(event: RenderEvent, behind = 0): Bytes {
+  encodeGesture(event: RenderEvent, behind = 0, waited = 0): Bytes {
     const write = new FrameWriter();
     writeInstance(write, event.instance);
     write.u32(event.bindingIndex);
@@ -686,6 +695,7 @@ export const browserCoreCodec: HostCoreCodec = {
     gestures(write, event.handles, writeHandle);
     gestures(write, event.payload ?? {}, writeValue);
     write.u32(behind);
+    write.u32(waited);
     return write.finish();
   },
 
@@ -721,10 +731,20 @@ export const browserCoreCodec: HostCoreCodec = {
   decodeSubmit(payload: Bytes): SubmitResult {
     const read = new FrameReader(payload, "payload");
     const render = batch(read);
-    if (!read.bool()) {
-      return publications(render, read.rest());
-    }
+    const outcome = read.u8();
+    if (outcome === 0) return publications(render, read.rest());
+    if (outcome > 2) throw new TypeError("Invalid gesture outcome");
     const subId = read.u32();
+    if (outcome === 2) {
+      const wait = {
+        subId,
+        number: read.u32(),
+        id: read.identifier(),
+        repeats: read.bool(),
+        earlier: read.list(() => read.identifier()),
+      };
+      return { ...publications(render, read.rest()), wait };
+    }
     const event = decodeClientMessage(read.blob());
     if (event.kind !== "event") throw new TypeError("Expected core event");
     const independentOf = read.list(() => read.identifier());
@@ -749,17 +769,20 @@ export const browserCoreCodec: HostCoreCodec = {
     return publications({ ...render, deadlineMs }, deadline.rest());
   },
 
-  encodeDelivery(bytes, ordinal, mode) {
+  encodeDelivery(bytes, ordinal, mode, recovered) {
     return deliveryFragment(
       bytes,
       ({
         live: 0,
+        answer: 0x60,
+        answerWithMounts: 0x70,
         mountReuse: 0x50,
         replacement: 0x10,
         replay: 0x20,
         windowRefusal: 0x30,
       })[mode],
       ordinal,
+      recovered,
     );
   },
 

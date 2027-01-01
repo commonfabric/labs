@@ -2,7 +2,8 @@
 //! collections stay in the authenticated host world, including their order,
 //! membership labels and per-user columns.
 
-use super::*;
+use super::{compose::ProjectionFor, *};
+use crate::exec_core::part_state;
 use crate::{
     exec_core::{Handles, composition::Frame, mounts, wished_handles},
     http::{PlanAssets, root_view},
@@ -13,12 +14,15 @@ use commonfabric_core_exec::{
     client::{BrowserSubscription, projected, views},
     eval::Evaluator,
 };
+use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_kernel::{Clearance, Label};
+use commonfabric_core_store::events::PrincipalId;
 use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct Windows {
     branch: Option<u64>,
+    classes: Option<LabelStore>,
     /// The stored pattern references of each instance on the page.
     origins: BTreeMap<[u8; 32], pattern::Origins>,
     patterns: pattern::Patterns,
@@ -42,9 +46,11 @@ pub(super) struct Windows {
 
 impl Windows {
     pub(super) fn new(installed: &InstancePlan, time: u64) -> Self {
+        let branch = installed.branch.as_ref().map(|(view, _)| view.branch_id);
         Self {
             time,
-            branch: installed.branch.as_ref().map(|(view, _)| view.branch_id),
+            branch,
+            patterns: pattern::Patterns::on(branch),
             ..Default::default()
         }
     }
@@ -139,13 +145,97 @@ impl DirectoryWindows<'_> {
         }
         let names = root::names(part.hash(), part, open.iter().copied(), world);
         let windows = &mut *self.windows;
-        live.read_exports(peer, names, None, world, labels, &windows.root)
-            .track(&mut windows.dependencies, &mut windows.expiry);
+        let limit = peer.limit(live);
+        live.read_exports(
+            peer,
+            names,
+            None,
+            world,
+            labels,
+            &windows.root,
+            limit.as_ref(),
+        )
+        .track(&mut windows.dependencies, &mut windows.expiry);
         Some(())
     }
 }
 
 impl mounts::Source for DirectoryWindows<'_> {
+    fn restore_part_text(
+        &mut self,
+        world: &mut commonfabric_core_exec::World,
+        plan: &ExecutablePlan,
+        field: commonfabric_core_store::sequencer::text::Field,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> Option<()> {
+        let store = self.live.core.store();
+        let classes = &mut self.windows.classes;
+        store
+            .read_accounted(|snapshot| {
+                if classes.is_none() {
+                    *classes = Some(LabelStore::load(snapshot).map_err(|_| {
+                        commonfabric_core_store::binding::Error::Format("Missing text labels")
+                    })?);
+                }
+                // A view needs the version and current offsets. A handler
+                // that names an older version loads its edits on demand.
+                crate::exec_core::collaborative::restore_field(
+                    world,
+                    plan,
+                    classes.as_ref().unwrap(),
+                    snapshot,
+                    field,
+                    labels,
+                    &mut None,
+                    false,
+                )
+            })
+            .ok()
+    }
+
+    fn reader(&self) -> Option<PrincipalId> {
+        Some(self.peer.session.principal)
+    }
+
+    fn field(
+        &mut self,
+        at: &part_state::Address,
+        scope: Scope,
+        field: &FieldUse,
+    ) -> Option<Option<(commonfabric_core_store::schema::Value, FactoredLabel)>> {
+        let store = self.live.core.store();
+        let value = if scope == Scope::PerSession {
+            let key = at.tab(self.live.core.space_id(), field);
+            self.peer
+                .columns
+                .lock()
+                .expect("session columns")
+                .get(&key)
+                .cloned()
+        } else {
+            store
+                .read_accounted(|s| at.read(s, self.peer.session.principal, scope, field))
+                .ok()?
+        };
+        let Some(value) = value else {
+            return Some(None);
+        };
+        if self.windows.classes.is_none() {
+            self.windows.classes = Some(
+                store
+                    .read_accounted(|s| Ok(LabelStore::load(s)))
+                    .ok()?
+                    .ok()?,
+            );
+        }
+        let classes = self.windows.classes.as_ref()?;
+        classes.label(value.label)?;
+        Some(Some((
+            value.value,
+            classes.class_shape(value.label)?.clone(),
+        )))
+    }
+
     fn opens_parts(&self) -> bool {
         self.peer.verified.parts
     }
@@ -155,11 +245,10 @@ impl mounts::Source for DirectoryWindows<'_> {
     }
 
     fn session_lock(&mut self, id: [u8; 32]) -> Option<commonfabric_core_compiler::PlanLock> {
-        let installed = self
-            .live
-            .instance_plan(self.peer, id, self.windows.branch)?;
-        let bytes = installed.lock.as_deref()?;
-        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
+        self.live
+            .instance_plan(self.peer, id, self.windows.branch)?
+            .part_lock(self.live.core.store())
+            .ok()?
     }
 
     fn choice(&self, subscription: u32) -> Choice {
@@ -207,7 +296,16 @@ impl mounts::Source for DirectoryWindows<'_> {
         execution.capture = Some(Capture::Member);
         // Its values are those of its own page, whichever page draws it.
         let trail = trail.restart(*id.as_bytes());
-        let projection = execution.composed(peer, &installed, true, labels, &trail, None)?;
+        let projection = {
+            let limit = peer.limit(live);
+            execution.composed(
+                peer,
+                &installed,
+                labels,
+                &trail,
+                ProjectionFor::View(limit.as_ref()),
+            )?
+        };
         self.windows.dependencies.extend(projection.dependencies);
         self.windows.expiry.include(projection.provider_expiry);
         self.windows.add_origins(*id.as_bytes(), projection.origins);
@@ -226,7 +324,13 @@ impl mounts::Source for DirectoryWindows<'_> {
             // The page is read again when one of these changes, also while the
             // reference cannot be used.
             self.windows.dependencies.extend(origin.instances());
-            return self.windows.patterns.find(self.live, origin);
+            let program = self.windows.patterns.find(self.live, self.peer, origin)?;
+            // The store has no plan that was saved on a branch only.
+            for (hash, assets) in program.plans() {
+                let known = self.windows.assets.entry(hash);
+                known.or_insert_with(|| assets.clone());
+            }
+            return Some(program);
         }
         self.windows.dependencies.insert(id);
         let source = self
@@ -239,6 +343,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         &mut self,
         part: &VerifiedPlan,
         open: &BTreeSet<InputId>,
+        instances: &Handles,
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
@@ -264,7 +369,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         let supplied = home
             .bind_selected(part, world, page.session, page.identity, labels, Some(open))
             .ok()?;
-        let mut handles = Handles::new();
+        let mut handles = instances.clone();
         {
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
@@ -352,9 +457,14 @@ impl mounts::Source for DirectoryWindows<'_> {
 /// Rebuilds only bindings of a currently mounted control under the viewer's display ceiling.
 pub(in crate::directory) struct Action {
     pub contract: commonfabric_core_ir::plan::UiContract,
+    /// The whole text of the control, or the name of its action.
+    pub words: Option<String>,
     pub disclosed: BTreeMap<String, String>,
+    pub acts: Vec<commonfabric_core_kernel::trusted::interaction::Act>,
     pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pub inputs: BTreeMap<u32, String>,
+    /// Optional numeric fields supplied by a pointer press.
+    pub fractions: BTreeSet<u32>,
     pub input_wrappers: BTreeMap<u32, u32>,
     pub captures: BTreeMap<u32, Datum>,
     pub positions: Positions,
@@ -537,8 +647,16 @@ impl Live {
         let mut execution = self.execution();
         execution.render_positions = Some(action.positions);
         let labels = &mut LabelDictionary::new();
-        let mut original =
-            execution.composed(peer, installed, true, labels, &Trail::new(instance), None)?;
+        let mut original = {
+            let (trail, limit) = (Trail::new(instance), peer.limit(self));
+            execution.composed(
+                peer,
+                installed,
+                labels,
+                &trail,
+                ProjectionFor::View(limit.as_ref()),
+            )?
+        };
         self.review_action(
             peer,
             instance,
@@ -566,9 +684,13 @@ impl Live {
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
                 let trail = Trail::new(instance);
-                fresh = self
-                    .execution()
-                    .composed(peer, &installed, true, dictionary, &trail, None)?;
+                fresh = self.execution().composed(
+                    peer,
+                    &installed,
+                    dictionary,
+                    &trail,
+                    ProjectionFor::View(peer.limit(self).as_ref()),
+                )?;
                 (&mut fresh, Some(dictionary))
             }
             Review::Shared(hash, projection) => {
@@ -588,8 +710,8 @@ impl Live {
             projection,
             |eval, request, display, image, labels, positions| {
                 action_for(
-                    peer, handler, action, instance, eval, request, display, image, labels,
-                    positions,
+                    &self.core, peer, handler, action, instance, eval, request, display, image,
+                    labels, positions,
                 )
             },
         )?;
@@ -652,6 +774,7 @@ impl Live {
             .ok()?;
         let bindings = Default::default();
         let authority = Default::default();
+        let calls = Default::default();
         let mut eval = Evaluator::new(
             &verified,
             &projection.world,
@@ -660,6 +783,7 @@ impl Live {
             &bindings,
             &authority,
         );
+        eval.repeated_calls = Some(&calls);
         let mut members = bindings::collection(
             &projection.classes,
             &selected,
@@ -720,6 +844,8 @@ impl Live {
 
 /// The view and execution inputs of the handler at an application site.
 pub(super) struct Application {
+    pub parent: (Arc<PlanAsset>, bool),
+    pub state: part_state::Rows,
     pub page: PlanHash,
     pub plan: Arc<PlanAsset>,
     pub projection: Projection,
@@ -736,9 +862,22 @@ impl Live {
         positions: Option<Positions>,
     ) -> Option<Application> {
         use crate::directory::gesture;
+        use commonfabric_core_abi::collaborative::{EDIT, Submission};
         use commonfabric_core_exec::render::event_binding;
-        let control = super::super::engine::applied_control(message)?;
-        let at = &control.at;
+        let (sub_id, at, node) = if message.handler == EDIT {
+            let editor = Submission::decode(&message.arguments)?.editor;
+            let at = editor.at?;
+            if message.plan != Some(at.plan)
+                || message.space != at.space
+                || message.instance != at.instance
+            {
+                return None;
+            }
+            (editor.sub_id, at, None)
+        } else {
+            let control = super::super::engine::applied_control(message)?;
+            (control.sub_id, control.at, Some(control.node))
+        };
         let first = at.path.first()?;
         let mut page = self.instance_plan(peer, at.instance, None)?;
         page.ui = Some(Ui::load(
@@ -754,10 +893,9 @@ impl Live {
         let mut projection = execution.composed(
             peer,
             &page,
-            true,
             &mut LabelDictionary::new(),
             &Trail::new(at.instance),
-            None,
+            ProjectionFor::View(peer.limit(self).as_ref()),
         )?;
         let mut windows = Windows::new(&page, projection.policy.time);
         windows.position = projection.positions.space;
@@ -787,7 +925,7 @@ impl Live {
             peer,
             at.instance,
             &page,
-            control.sub_id,
+            sub_id,
             delivered,
             TemplateId(first.template),
             &mut projection,
@@ -806,8 +944,13 @@ impl Live {
                 if plan.hash().0 != at.plan {
                     return None;
                 }
+                // The editor names a hole in this part. Its input is
+                // checked against the text editors of the resolved plan.
+                let Some(node) = node else {
+                    return Some((part, None));
+                };
                 let template = plan.templates.get(&TemplateId(at.template))?;
-                let (_, binding) = event_binding(&template.root, &mut (control.node as usize))?;
+                let (_, binding) = event_binding(&template.root, &mut (node as usize))?;
                 let (bindings, authority) = Default::default();
                 let eval = Evaluator::new(
                     &plan,
@@ -838,6 +981,7 @@ impl Live {
                             return None;
                         }
                         Some(action_for(
+                            &self.core,
                             peer,
                             handler,
                             &action,
@@ -885,8 +1029,11 @@ impl Live {
         projection.home_inputs = part.inputs;
         projection.external_fields.clear();
         projection.borrowed.clear();
+        let parent = (page.plan, projection.configured);
         projection.configured = false;
         Some(Application {
+            parent,
+            state: part.state,
             page: page.hash,
             plan: part.plan,
             projection,
@@ -912,6 +1059,7 @@ fn template_id(
 
 #[allow(clippy::too_many_arguments)]
 fn action_for(
+    core: &SpaceInstance,
     peer: &Peer,
     handler: HandlerId,
     action: &commonfabric_core_abi::space::TemplateReview,
@@ -991,6 +1139,7 @@ fn action_for(
         return None;
     };
     let mut inputs = BTreeMap::new();
+    let mut fractions = BTreeSet::new();
     let mut input_wrappers = BTreeMap::new();
     let mut captures = BTreeMap::new();
     for (field, argument) in &event.arguments {
@@ -998,9 +1147,8 @@ fn action_for(
             EventArgument::Payload { name } => {
                 // CLIENT-67. The same typed component event as the browser
                 // can carry one signed scalar inside a detail record.
-                if let TypeDef::Record { fields: nested } =
-                    &plan.types[fields.get(field)?.ty.0 as usize]
-                {
+                let input = fields.get(field)?;
+                if let TypeDef::Record { fields: nested } = &plan.types[input.ty.0 as usize] {
                     let (&key, inner) = nested.first_key_value()?;
                     if nested.len() != 1
                         || !matches!(plan.types[inner.ty.0 as usize], TypeDef::String)
@@ -1009,10 +1157,25 @@ fn action_for(
                     }
                     input_wrappers.insert(field.0, key);
                 }
+                if input.optional
+                    && matches!(plan.types[input.ty.0 as usize], TypeDef::Number)
+                    && matches!(name.index_key(), b"fractionX" | b"fractionY")
+                {
+                    fractions.insert(field.0);
+                }
                 inputs.insert(field.0, String::from_utf16(&name.to_utf16()).ok()?);
             }
             EventArgument::Column { field: column } => {
                 captures.insert(field.0, row.as_ref()?.field(*column).ok()?.clone());
+            }
+            EventArgument::Compute { function } => {
+                let value = commonfabric_core_exec::space_instance::captured_principal(
+                    plan,
+                    *function,
+                    row.as_ref()?,
+                    labels,
+                )?;
+                captures.insert(field.0, value);
             }
             EventArgument::Constant { value } => {
                 captures.insert(field.0, eval.constant(*value, labels).ok()?);
@@ -1022,9 +1185,19 @@ fn action_for(
     }
     Some(Action {
         contract,
+        words: template.reviewed_words(action.action_node, &plan.constants, &|hole| {
+            disclosed.get(&hole.0.to_string()).cloned()
+        }),
+        acts: commonfabric_core_exec::space_instance::access_acts(
+            core.space_id(),
+            || core.queue_roles().count(),
+            template,
+            &disclosed,
+        )?,
         disclosed,
         bindings,
         inputs,
+        fractions,
         input_wrappers,
         captures,
         positions,

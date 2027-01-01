@@ -749,6 +749,7 @@ fn entry(handle: &str) -> HandleEntry {
             shape: "a row".into(),
         },
         source: HandleSource::Outcome("call".into()),
+        initial: None,
         held: None,
     }
 }

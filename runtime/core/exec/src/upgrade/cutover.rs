@@ -636,6 +636,7 @@ impl<'s> UpgradeSpace<'s> {
         let options = BatchOptions {
             signer_keys: options.signer_keys,
             signatures: options.signatures,
+            call: options.call,
             coarse_time_ms: options.coarse_time_ms,
             remote_basis: options.remote_basis,
             partition_principals: options.partition_principals,
@@ -702,7 +703,7 @@ impl<'s> UpgradeSpace<'s> {
             coarse_time_ms: now,
             write_plane: Some(Box::new(move |writer, _| {
                 let hash = writer.retain_executable(candidate)?;
-                writer.advance_instances(candidate, hash)?;
+                writer.advance_instances(candidate, hash, &[])?;
                 writer.install_root_candidate(anchor)?;
                 writer.handle_state(head(lineage), owner, &pointer, |_, _| Ok(pointer.clone()))
             })),

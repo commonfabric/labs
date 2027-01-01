@@ -6,6 +6,8 @@ mod css;
 pub use css::{refused_declaration, safe_style};
 
 mod plan;
+mod prediction;
+pub use prediction::{Needs, predictable};
 pub mod ref_writes;
 pub mod upgrade;
 
@@ -15,12 +17,12 @@ pub use plan::{StoredPlan, with_plan_imports};
 pub use plan::{
     BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, Equality, Filter, InstalledPlan, Lookup,
     MemberColumn, MemberQuery, MemberResult, Operand, PlanRejection, PlanSchema, ReferenceLookup,
-    Test, TextEditor, Translation, VerifiedPlan, component_hands_out, component_stands_alone,
-    computed_drawing_attribute, copies, declared_lookup, drawing_attribute, drawing_element,
-    drawn_properties, emptied_property, hands_out, hands_out_inside, member_lookup,
-    numeric_window_sort, plain_columns, plain_type, reference_lookup, row_field_sort, row_lookup,
-    safe_property, safe_url, sorted_window_key, url_parameter, verify_plan,
-    verify_plan_with_imports, viewer_property,
+    StoredRow, Test, TextEditor, Translation, VerifiedPlan, component_hands_out,
+    component_stands_alone, computed_drawing_attribute, copies, declared_lookup, drawing_attribute,
+    drawing_element, drawn_properties, emptied_property, hands_out, hands_out_inside,
+    member_lookup, numeric_window_sort, plain_columns, plain_type, reference_lookup,
+    row_field_sort, row_lookup, safe_property, safe_url, sorted_window_key, url_parameter,
+    verify_plan, verify_plan_with_imports, viewer_property,
 };
 #[cfg(feature = "measure")]
 pub use plan::{CHECKS, REFUSED, UNDECLARED};
@@ -47,6 +49,10 @@ pub fn reader_parameters(atom: &commonfabric_core_ir::plan::PolicyAtom) -> bool 
                 },
             ],
         ) => true,
+        (atom_kind::CAVEAT, _) => atom.caveat().is_some_and(|(name, source)| {
+            use commonfabric_core_kernel::Atom;
+            matches!(Atom::caveat(name, source), Some(Atom::Caveat { kind, .. }) if kind == name)
+        }),
         (atom_kind::EXPIRES, [P::Time { ticks }]) => *ticks >= 0,
         (atom_kind::TTL, [P::Int { value }]) => *value >= 0,
         (atom_kind::MODULE_POLICY, _) => atom.module_reference().is_some(),

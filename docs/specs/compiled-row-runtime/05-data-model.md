@@ -122,13 +122,11 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
   a row at an identifier a caller chooses, so a create cannot replace a row
   that exists. Creating and updating are separate operations, and an update
   names a row the handler read or was given.
-- **DATA-57.** A statement is changed only by its issuer. It is removed by
-  its issuer, or by the owner of the space that holds it. Removal by the
-  owner is the rule for now and may be withdrawn, so no pattern's meaning
-  depends on it: it is an act of the owner through the space's tools and
-  not a verb a pattern can declare. Two
-  issuers who state the same thing about the same entities never share a
-  row, whatever the statement's fields hold.
+- **DATA-57.** Only the issuer of a statement may change it. The issuer
+  may remove it. The owner of the space that holds it may also remove it
+  if the pattern declares that the owner may do so. Two issuers who state
+  the same thing about the same entities never share a row, whatever the
+  statement's fields hold.
 - **DATA-58.** The system derives the identifiers of relations and fields
   from the row types. An author writes none. The role a column has, such as
   owner, issuer, or the reference a statement is about, is declared by its
@@ -184,6 +182,10 @@ A _reference_ is a value that names something. There are seven kinds:
 - **DATA-16.** A reference into another space names the space and the
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).
+  An identifier that another server sends does not say which space its row is
+  in. Until such a reference names its space, the reader takes it as a row of
+  the sender's space, and gives it a name derived from both. That name is no
+  secret.
 
 - **DATA-60.** A value that arrives from outside takes the data path. A
   connector's response and a client's argument never become a reference
@@ -391,9 +393,19 @@ that holds its plan's hash and its owner.
   check does not find a source that renames a tag, or that reorders cases
   whose fields have the same types. Where only one case of a union
   holds records, as in a record or `null`, their fields are matched by
-  name. No registry of field identifiers is shared between patterns. The
-  binding stores the map from each of the reader's field identifiers to
-  the source's, and from then on the two agree by identifier, so a rename
+  name. A type that the reader stores as rows is a reference to a row, also
+  in the interface that the reader states. A source of the same lineage
+  fits it with references to rows of that relation, and with records that a
+  view made from such rows without a change to a field (PLAN-102). The
+  reader gets a reference to each row, with the label of the record or
+  reference that the source gave. If the reader holds the row itself, as in
+  a list that it lent to the source, the reference is one to that row, and a
+  write through it is decided as any other write. Otherwise the reader gets
+  the row's fields with it, each with its own label, and a write through the
+  reference is refused. A record with a computed field, or with a field under
+  the name of another, does not fit. No registry of field identifiers is
+  shared between patterns. The binding stores the map from each of the
+  reader's field identifiers to the source's, and from then on the two agree by identifier, so a rename
   that either lock records keeps the binding. A binding that fails the
   check is refused when it is made.
 - **DATA-35.** A read through a binding whose source refuses, and a read
@@ -443,8 +455,11 @@ core reads the wish from a _root instance_.
 - **DATA-93.** A wish writes no binding and stores nothing in either
   space. The match between the fields the wisher's plan asks for and the
   fields the root's plan exports (DATA-34) is a function of the two
-  plans, computed once for each pair of plan hashes. A wish takes the whole
-  value of a field, so a record inside it has exactly the wisher's type.
+  plans, computed once for each pair of plan hashes. A wish for a list
+  matches the records of the list by the names of their fields, as DATA-34
+  says, whether the root exports the list as one value or as a view with a
+  row for each item. Any other wish takes the whole value of a field, so a
+  record inside it has exactly the wisher's type.
   Where the source space does not exist, has no root instance, or exports
   no such name, the space offers nothing: the input reads as `undefined`
   if its type includes that, and is unavailable otherwise. Where the
@@ -569,6 +584,11 @@ name.
   requested from the home. While the home cannot be reached and the space
   lacks the plan, the instance cannot be made and a per-row application
   is unavailable (XSPACE-1, VIEW-79).
+  Where a view cannot resolve a stored reference, its field has the reason
+  error (VIEW-79), and the other fields of the row keep their values. A
+  handler that reads the field is refused. Another one can write the other
+  fields, and the reference stays with its label, or it can replace the
+  reference.
 - **DATA-73.** Binding gives the row for the old bindings and the new ones
   together. An input that is bound is refused a second binding, and an
   input the plan does not have is refused. Each bound value or reference
@@ -872,7 +892,10 @@ they typed.
   plans is read with five plan evaluations. A plan installed after the reader
   appears in the list through the reader's minimum interface. A member
   whose plan's shape does not match the interface is refused when it is
-  added. A write to a relation of one member's plan changes the reader's
+  added to the collection (DATA-69). A separate list of rows can store
+  references to instances that lack a required field. For those rows only
+  the missing field is unavailable (XSPACE-37). A write to a relation of
+  one member's plan changes the reader's
   view, and a window ordered by an interface field that the plans supply
   differently reads the window's rows and not every member. With one
   member the viewer may not read, that member shows as unavailable and the

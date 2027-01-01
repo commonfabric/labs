@@ -7,7 +7,7 @@ use commonfabric_core_exec::{
     eval::EventOrigin,
     runtime::{Change, apply_rows},
 };
-use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
+use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, IntegrityPattern};
 
 const RECORDS: RelationId = RelationId(1);
 const POLICY: PolicyId = PolicyId(0);
@@ -239,17 +239,9 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
         }
         let viewer = session(&labels, actor, 0);
         if allowed && matches!(handler, EDIT | CLEAR) {
-            // An annotation alone can attest creation. Updates must name
-            // their writer, and replacing old evidence needs a resolved floor.
+            // An explicit writer and an integrity floor each still apply.
             let post_only = authored_plan(&[POST]);
             for (writers, expected) in [
-                (None, Cause::Policy),
-                (
-                    Some(Confidentiality {
-                        clauses: Default::default(),
-                    }),
-                    Cause::Policy,
-                ),
                 (
                     post_only.policies[&POLICY].authorized_writers.clone(),
                     Cause::Policy,
@@ -323,6 +315,86 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
             );
         }
         data = world;
+    }
+}
+
+#[test]
+fn each_edit_names_its_writer_unless_the_task_restricts_who_can_edit() {
+    for restricted in [false, true] {
+        let mut plan = attested_plan();
+        let policy = plan.policies.get_mut(&POLICY).unwrap();
+        policy.authorized_writers = None;
+        if restricted {
+            let ceiling = PolicyId(1);
+            let mut writers = policy.clone();
+            writers.authorship = None;
+            writers.authorized_writers = Some(Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [PolicyAtom {
+                        kind: atom_kind::OWNER_PRINCIPAL,
+                        parameters: vec![AtomParameter::Principal {
+                            value: "Ada".into(),
+                        }],
+                        guards: Default::default(),
+                        evidence: Default::default(),
+                    }]
+                    .into(),
+                }]
+                .into(),
+            });
+            plan.policies.insert(ceiling, writers);
+            let fields = &mut plan.relations.get_mut(&RECORDS).unwrap().fields;
+            fields.get_mut(&KEY).unwrap().write_ceiling = Some(ceiling);
+        }
+        let verified = verify_plan(&plan).unwrap();
+        let identity = SpaceIdentity::new(&[1; 32]);
+        let mut labels = LabelDictionary::new();
+        let policy = BrowserPolicy {
+            bindings: plan.policies.keys().map(|id| (*id, 0)).collect(),
+            ..Default::default()
+        };
+        let mut world = materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
+        let mut target: Option<RowKey> = None;
+        let authority = BTreeMap::new();
+        for (handler, actor, task) in [
+            (POST, "Ada", "Buy mil"),
+            (EDIT, "Ada", "Buy milk"),
+            (EDIT, "Ben", "Buy oat milk"),
+        ] {
+            let text = Datum::new(Value::Text(task.into()), labels.public());
+            let mut args = vec![Datum::new(
+                Value::Record([(KEY.0, text)].into()),
+                labels.public(),
+            )];
+            if let Some(key) = &target {
+                args.push(Datum::new(
+                    Value::Reference(Reference::Row(key.clone())),
+                    labels.public(),
+                ));
+            }
+            let mut viewer = session(&labels, actor, 0);
+            viewer.bind_owner("Ada".into());
+            let bindings = Default::default();
+            let mut evaluator =
+                Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+            evaluator.origin = EventOrigin::Session;
+            let result = evaluator.handler(handler, args, 1, &mut labels, 65536);
+            if restricted && actor == "Ben" {
+                assert_eq!(result, Err(Refusal::Refused));
+                continue;
+            }
+            let edits = result.unwrap();
+            if let Change::Create(key, _) = &edits[0].change {
+                target = Some(key.clone());
+            }
+            apply_rows(&mut world, &edits, &[]);
+            let saved = &world.rows[target.as_ref().unwrap()].fields[&KEY];
+            assert_eq!(*saved.value, Value::Text(task.into()));
+            assert_eq!(
+                labels.resolve(&saved.label).unwrap().integrity(),
+                [author(actor)]
+            );
+        }
     }
 }
 
@@ -505,7 +577,12 @@ fn a_delegates_event_never_adds_its_principals_authorship() {
         };
         assert_eq!(store(None, &[]), [vec![], vec![]]);
         // A delegate that sends the person's own words is still the writer.
-        for authors in [vec![], vec![author("requester")], vec![author("other")]] {
+        let original = author("other");
+        assert_eq!(
+            store(Some("agent"), std::slice::from_ref(&original)),
+            [vec![original.clone()], vec![original]]
+        );
+        for authors in [vec![], vec![author("requester")]] {
             assert_eq!(
                 store(Some("agent"), &authors),
                 [
@@ -514,6 +591,21 @@ fn a_delegates_event_never_adds_its_principals_authorship() {
                 ]
             );
         }
+    }
+}
+
+#[test]
+fn a_copy_of_another_persons_text_never_names_the_person_who_copied_it() {
+    for claim in [author("ada"), written_for("ada")] {
+        let text = std::slice::from_ref(&claim);
+        assert_eq!(
+            create_and_edit(&attested_plan(), EventOrigin::Session, text).unwrap(),
+            [text.to_vec(), text.to_vec()]
+        );
+        assert_eq!(
+            create_and_edit(&authored_plan(&[POST, EDIT]), EventOrigin::Session, text),
+            Err(Refusal::Refused)
+        );
     }
 }
 
@@ -662,7 +754,10 @@ fn a_pattern_reads_whom_a_text_was_written_for_and_can_require_it() {
 
 /// The integrity a new row stores for its text and for the principal field,
 /// which declares `RepresentsCurrentUser`. Another person wrote the text.
-fn create_represented_row(origin: EventOrigin) -> [Vec<IntegrityAtom>; 2] {
+fn create_represented_row(
+    origin: EventOrigin,
+    who: Option<&str>,
+) -> Result<[Vec<IntegrityAtom>; 2], Refusal> {
     let mut plan = attested_plan();
     let represents = PolicyId(1);
     let mut policy = plan.policies[&POLICY].clone();
@@ -695,16 +790,12 @@ fn create_represented_row(origin: EventOrigin) -> [Vec<IntegrityAtom>; 2] {
             ..Default::default()
         })
         .unwrap();
-    let event = Value::Record(
-        [
-            (KEY.0, Datum::new(Value::Text("text".into()), written)),
-            (
-                COUNT.0,
-                Datum::new(Value::Principal("requester".into()), labels.public()),
-            ),
-        ]
-        .into(),
-    );
+    let mut fields = BTreeMap::from([(KEY.0, Datum::new(Value::Text("text".into()), written))]);
+    if let Some(who) = who {
+        let person = Datum::new(Value::Principal(who.into()), labels.public());
+        fields.insert(COUNT.0, Datum::new(Value::Some(person), labels.public()));
+    }
+    let event = Value::Record(fields);
     let trigger = labels.public();
     let (bindings, authority) = (Default::default(), Default::default());
     let mut evaluator =
@@ -712,19 +803,17 @@ fn create_represented_row(origin: EventOrigin) -> [Vec<IntegrityAtom>; 2] {
     evaluator.origin = origin;
     evaluator.trigger = Some(&trigger);
     let event = Datum::new(event, labels.public());
-    let edits = evaluator
-        .handler(POST, vec![event], 1, &mut labels, 65536)
-        .unwrap();
+    let edits = evaluator.handler(POST, vec![event], 1, &mut labels, 65536)?;
     let Change::Create(_, row) = &edits[0].change else {
         panic!("expected a new row")
     };
-    [KEY, COUNT].map(|field| {
-        labels
-            .resolve(&row.fields[&field].label)
-            .unwrap()
-            .integrity()
-            .to_vec()
-    })
+    assert_eq!(row.fields.contains_key(&COUNT), who.is_some());
+    Ok([KEY, COUNT].map(|field| {
+        let Some(value) = row.fields.get(&field) else {
+            return vec![];
+        };
+        labels.resolve(&value.label).unwrap().integrity().to_vec()
+    }))
 }
 
 #[test]
@@ -734,11 +823,17 @@ fn only_a_sessions_event_attests_that_a_row_represents_its_principal() {
     };
     // A delegate acts for the principal, so its rows represent them too.
     for origin in [EventOrigin::Session, EventOrigin::Delegate] {
-        let [_, principal] = create_represented_row(origin);
+        let [_, principal] = create_represented_row(origin, Some("requester")).unwrap();
         assert_eq!(principal, std::slice::from_ref(&represents), "{origin:?}");
+        let [_, absent] = create_represented_row(origin, None).unwrap();
+        assert!(absent.is_empty());
+        assert_eq!(
+            create_represented_row(origin, Some("other")),
+            Err(Refusal::Refused)
+        );
     }
 
-    let [text, principal] = create_represented_row(EventOrigin::Engine);
+    let [text, principal] = create_represented_row(EventOrigin::Engine, Some("requester")).unwrap();
     assert_eq!(text, [author("other")]);
     assert_eq!(principal, []);
 }
@@ -790,6 +885,52 @@ fn an_equal_literal_does_not_copy_event_authorship() {
         create_and_edit(&plan, EventOrigin::Engine, &authors).unwrap(),
         [authors.to_vec(), vec![]]
     );
+}
+
+/// LABEL-120. The operation decides, so the text here has no white space.
+#[test]
+fn only_a_trimmed_text_keeps_its_writers_when_code_computes_it() {
+    use commonfabric_core_verify::BootstrapLibraryOp as Op;
+    let mut writers = vec![author("other"), written_for("third")];
+    writers.sort();
+    // The digest of a receipt no longer fits a computed text.
+    let receipt = IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+        channel: "mail".into(),
+        audience: "requester".into(),
+        received_at: "1".into(),
+        value_digest: "abc".into(),
+    });
+    for (op, kept) in [
+        (Op::StringTrim, true),
+        (Op::StringTrimStart, true),
+        (Op::StringTrimEnd, true),
+        (Op::StringLowerCase, false),
+    ] {
+        let mut plan = attested_plan();
+        let edit = plan.handlers[&EDIT].function.0 as usize;
+        let body = &mut plan.functions[edit].body;
+        let string = body.instructions[0].result;
+        body.instructions.insert(
+            1,
+            instruction(
+                string,
+                Operation::Library {
+                    op: LibraryOpId(op as u32),
+                    arguments: vec![ValueId(2)],
+                    regex: None,
+                },
+            ),
+        );
+        body.instructions[2].operation = Operation::RowSet {
+            row: ValueId(1),
+            field: KEY,
+            value: ValueId(3),
+        };
+        let text = [writers.as_slice(), std::slice::from_ref(&receipt)].concat();
+        let [_, stored] = create_and_edit(&plan, EventOrigin::Engine, &text).unwrap();
+        let expected = if kept { writers.clone() } else { vec![] };
+        assert_eq!(stored, expected, "{}", op as u32);
+    }
 }
 
 #[test]
@@ -3316,4 +3457,245 @@ fn a_pattern_reference_keeps_the_authors_of_its_bindings_through_a_list_and_reco
     // The other reference binds the same text without an author.
     assert_eq!(*fields[&0].value, Value::Bool(false));
     assert_eq!(*fields[&1].value, Value::Bool(false));
+}
+
+fn choices(
+    plan: &mut ExecutablePlan,
+    element: TypeId,
+    ty: TypeId,
+    operator: Operator,
+) -> (InputId, QueryId) {
+    let array = plan_type(plan, TypeDef::Array { element });
+    let input = InputId(0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: array,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let query = QueryId(1);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: element,
+                    operator: Operator::Input {
+                        input,
+                        arguments: Default::default(),
+                    },
+                },
+                QueryNode {
+                    row_type: ty,
+                    operator,
+                },
+            ],
+            output: edge(1, ty),
+            inputs: [ViewInput::Binding { input }].into(),
+            identity: ElementIdentity::Untraced,
+            ..point_query()
+        },
+    );
+    (input, query)
+}
+
+#[test]
+fn a_query_keeps_the_common_author_of_the_text_it_chooses() {
+    use commonfabric_core_exec::{eval::OutputRow, runtime::QueryOrder};
+
+    let mut plan = fixture();
+    let text = plan_type(&mut plan, TypeDef::String);
+    let group = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [(KEY, field(text)), (COUNT, field(text))].into(),
+        },
+    );
+    let key_fn = PureBody::new(vec![text]).finish(&mut plan, text, ValueId(0));
+    let all = plan_constant(
+        &mut plan,
+        text,
+        Literal::String {
+            value: "all".into(),
+        },
+    );
+    let mut constant = PureBody::new(vec![text]);
+    let literal = constant.constant(text, all);
+    let single = constant.finish(&mut plan, text, literal);
+    let site = SiteId([35; 32]);
+    let from = edge(0, text);
+    let reduce = |key, kind| Operator::Group {
+        from: from.clone(),
+        key,
+        site,
+        aggregates: [(
+            COUNT,
+            Aggregate {
+                kind,
+                value: Some(key_fn),
+                predicate: None,
+                empty: None,
+            },
+        )]
+        .into(),
+    };
+    for (name, ty, operator) in [
+        ("key", group, reduce(key_fn, AggregateKind::Min)),
+        ("min", group, reduce(single, AggregateKind::Min)),
+        ("max", group, reduce(single, AggregateKind::Max)),
+        (
+            "distinct",
+            text,
+            Operator::Distinct {
+                from: from.clone(),
+                key: key_fn,
+                site,
+            },
+        ),
+        (
+            "first",
+            text,
+            Operator::FirstRows {
+                from: from.clone(),
+                key: key_fn,
+                compare: None,
+                site,
+            },
+        ),
+    ] {
+        let (input, query) = choices(&mut plan, text, ty, operator);
+        let verified = verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let identity = SpaceIdentity::new(&[5; 32]);
+        let world = world(&labels);
+        let authority = Default::default();
+        let reader = session(&labels, "bea", 0);
+        let other = session(&labels, "ada", 0);
+        for (writers, private, expected) in [
+            (["ada", "ada"], false, vec![author("ada")]),
+            (["ada", "bea"], false, vec![]),
+            (["bea", "ada"], false, vec![]),
+            (["ada", "bea"], true, vec![author("ada")]),
+        ] {
+            let rows = writers.into_iter().enumerate().map(|(i, writer)| {
+                let label = labels
+                    .intern(Label {
+                        confidentiality: if private && i == 1 {
+                            vec![vec![Atom::User("bea".into())]]
+                        } else {
+                            vec![]
+                        },
+                        integrity: vec![author(writer)],
+                    })
+                    .unwrap();
+                OutputRow {
+                    existence: None,
+                    id: key(&identity, i as u64).id,
+                    order: std::rc::Rc::new(QueryOrder::Ordinal(i as u64)),
+                    record: Datum::new(
+                        Value::Text(
+                            if private && i == 1 {
+                                if name == "max" { "earlier" } else { "other" }
+                            } else {
+                                "note"
+                            }
+                            .into(),
+                        ),
+                        label,
+                    ),
+                }
+            });
+            let bindings = [(input, rows.collect())].into();
+            let mut read =
+                |viewer| {
+                    Evaluator::new(&verified, &world, viewer, &identity, &bindings, &authority)
+                        .query(query, &[], &mut labels, 65_536, &mut Default::default())
+                };
+            if private {
+                assert!(matches!(read(&other), Err(Refusal::Refused)), "{name}");
+            }
+            let result = read(&reader).unwrap();
+            assert_eq!(
+                result.rows.len(),
+                if private && !matches!(name, "min" | "max") {
+                    2
+                } else {
+                    1
+                }
+            );
+            let row = &result.rows[0];
+            let check = |value: &Datum| {
+                assert_eq!(*value.value, Value::Text("note".into()));
+                let label = labels.resolve(&value.label).unwrap();
+                assert_eq!(label.integrity(), expected, "{name} {writers:?}");
+                assert_eq!(
+                    label.confidentiality().len(),
+                    usize::from(private),
+                    "{name}"
+                );
+            };
+            if ty == group {
+                if name == "key" {
+                    check(row.field(KEY).unwrap());
+                }
+                check(row.field(COUNT).unwrap());
+            } else {
+                check(&row.record);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_distinct_zero_keeps_its_author_only_if_its_encoding_is_unchanged() {
+    use commonfabric_core_exec::{eval::OutputRow, runtime::QueryOrder};
+
+    let mut plan = fixture();
+    let number = plan_type(&mut plan, TypeDef::Number);
+    let by = PureBody::new(vec![number]).finish(&mut plan, number, ValueId(0));
+    let (input, query) = choices(
+        &mut plan,
+        number,
+        number,
+        Operator::Distinct {
+            from: edge(0, number),
+            key: by,
+            site: SiteId([35; 32]),
+        },
+    );
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let reader = session(&labels, "bea", 0);
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let world = world(&labels);
+    let authority = Default::default();
+    let ada = labels
+        .intern(Label {
+            integrity: vec![author("ada")],
+            ..Default::default()
+        })
+        .unwrap();
+    for zero in [0.0, -0.0] {
+        let row = OutputRow {
+            existence: None,
+            id: key(&identity, 0).id,
+            order: std::rc::Rc::new(QueryOrder::Ordinal(0)),
+            record: Datum::new(Value::Number(Number::new(zero)), ada.clone()),
+        };
+        let bindings = [(input, vec![row])].into();
+        let evaluator =
+            Evaluator::new(&verified, &world, &reader, &identity, &bindings, &authority);
+        let output = evaluator
+            .query(query, &[], &mut labels, 65_536, &mut Default::default())
+            .unwrap();
+        let record = &output.rows[0].record;
+        assert_eq!(*record.value, Value::Number(Number::new(0.0)));
+        assert_eq!(record.label == ada, zero.is_sign_positive());
+    }
 }

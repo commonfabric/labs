@@ -463,7 +463,6 @@ export const Chat = pattern((state: PatternState<Room>, { viewer, utcDay }) => {
             ).map((item) => <p>{item.body.summary}</p>)}
             <p>Weekly count {weekly}</p>
             <div>
-              {/* RULING-PENDING(LABEL-92) Integrity omission needs the host ruling. */}
               From moderators{" "}
               {listWithSkip(latest).map((item) =>
                 requireIntegrity<ModeratorAuthored>(item.body.summary)

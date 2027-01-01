@@ -383,7 +383,7 @@ impl Read<'_, '_> {
             id: Id::from_bytes([0; 32]),
             record: Datum::new(
                 Value::Reference(Reference::Row(RowKey::start(relation))),
-                self.observation.clone(),
+                self.computed(),
             ),
             order: ordinal(0),
         };
@@ -417,7 +417,11 @@ impl Read<'_, '_> {
     ) -> Option<Rows> {
         let e = self.evaluator;
         if query.row_set_mode != RowSetMode::Strict
-            || e.plan().relations[&relation].scope != Scope::PerSpace
+            || !(e.plan().relations[&relation].scope == Scope::PerSpace
+                || e.mounted.is_some_and(|m| {
+                    m.supports(e.plan().relations[&relation].scope)
+                        && m.access.source.relation().relation == relation
+                }))
             || self.counts.observations.is_some()
             || e.derivations.is_some()
             || !self.unavailable.is_empty()
@@ -642,7 +646,8 @@ impl Read<'_, '_> {
         let observation = self.observation.clone();
         let fuel = std::mem::replace(&mut self.fuel, Fuel::new(u64::MAX));
         let row = self.for_row(|read| {
-            read.shared.clone_from(scan_label);
+            read.shared = Observed::default();
+            cfc::depend(read.labels, &mut read.shared, scan_label)?;
             read.index_row(index, site.1, site.3, i)
         });
         let row = row.ok()?;
@@ -669,7 +674,10 @@ impl Read<'_, '_> {
             };
             Ok((kept, read.shared.clone()))
         })?;
-        row.depend(self.labels, &label)?;
+        cfc::include(self.labels, &label, &mut row.record.label)?;
+        if let Some(existence) = &mut row.existence {
+            cfc::include(self.labels, &label, existence)?;
+        }
         Ok(kept)
     }
 }

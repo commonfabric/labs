@@ -214,7 +214,14 @@ fn member(kind: u8) -> Id {
     Id::from_bytes([kind; 32])
 }
 
+/// The number that a contract gives the input 1 of its patterns.
+const BOUND: ExportFieldId = ExportFieldId(101);
+
 impl Snapshot for Library {
+    fn slot_input(&self, _: PlanHash, field: ExportFieldId) -> Option<InputId> {
+        Some(InputId(if field == BOUND { 1 } else { field.0 }))
+    }
+
     // The third instance supplies no state. The reader owns its minimum.
     fn has_member(&self, instance: Id) -> bool {
         instance != member(3)
@@ -224,6 +231,7 @@ impl Snapshot for Library {
         &self,
         key: &ChildKey,
         inputs: &PlanTable<InputId, Datum>,
+        _: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<ChildSnapshot<'_>, Refusal> {
         let instance = match key {
             ChildKey::Member {
@@ -245,6 +253,7 @@ impl Snapshot for Library {
         };
         let (installed, provider) = &self.entries[&instance];
         Ok(ChildSnapshot {
+            confirmed: None,
             installed,
             provider: Some(provider),
             instance: instance.as_bytes().to_vec(),
@@ -416,7 +425,7 @@ fn mixed_members_keep_child_events_through_moves_and_use_only_declared_minimum_t
     assert_eq!(cleared, parent);
     assert_eq!(
         *text.value,
-        Value::Text("This item is not available.".into())
+        Value::Text("This page does not exist, or you cannot open it.".into())
     );
     let again = refresh(&mut composition, &data, &library, &mut labels).unwrap();
     assert_eq!(again.commands, []);
@@ -527,7 +536,10 @@ fn once_and_per_row_applications_bind_the_site_and_current_owner() {
         .iter()
         .filter_map(|command| match command {
             Command::MountSlot {
-                key: ChildKey::Application { owner, .. },
+                key:
+                    ChildKey::Application {
+                        owner, named: true, ..
+                    },
                 ..
             } => Some(*owner),
             _ => None,
@@ -611,7 +623,7 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
         let reference = Reference::Pattern {
             use_id,
             bindings: [(
-                InputId(1),
+                InputId(BOUND.0),
                 Datum::new(Value::Int(kind.into()), labels.public()),
             )]
             .into(),
@@ -693,7 +705,9 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
             Command::MountSlot {
                 key:
                     ChildKey::Application {
-                        owner: Some(owner), ..
+                        owner: Some(owner),
+                        named: false,
+                        ..
                     },
                 plan,
                 ..
@@ -770,11 +784,11 @@ fn confirmed_child_gestures_address_the_library_and_settle_on_the_parent_subscri
     assert!(core.tick_composed(2.).unwrap().children.is_empty());
     let second = core.submit(click(instance), 3.).unwrap().event.unwrap();
     assert_ne!(event.id, second.id);
-    let mut frame = settled(4, second.id.clone(), Outcome::Refused);
+    let mut frame = settled(4, second.id.clone(), refusal_outcome());
     // A repeated outcome for a settled event cannot cancel a later gesture.
     frame
         .settlements
-        .extend(settled(4, event.id, Outcome::Refused).settlements);
+        .extend(settled(4, event.id, refusal_outcome()).settlements);
     core.frame(frame).unwrap();
     assert_eq!(core.cancellations().collect::<Vec<_>>(), [second.id]);
 }
@@ -1598,7 +1612,7 @@ fn shows_a_text_without(window: usize) {
     };
     assert_eq!(
         *text.value,
-        Value::Text("This item is not available.".into())
+        Value::Text("This page does not exist, or you cannot open it.".into())
     );
 
     let mut show = |sequence, policy: &BrowserPolicy| {
@@ -1663,7 +1677,7 @@ fn a_reference_that_expires_takes_the_text_of_its_slot_along() {
         let mut core = BrowserCore::default();
         core.first(first).unwrap();
         let shown = core.tick_composed(2000.).unwrap().children;
-        let text = Value::Text("This item is not available.".into());
+        let text = Value::Text("This page does not exist, or you cannot open it.".into());
         let slot = shown.iter().find_map(|command| match command {
             Command::Minimum {
                 parent,

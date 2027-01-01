@@ -254,7 +254,7 @@ fn a_property_costs_the_same_wherever_it_stands() {
     let copy = "<cf-copy-button text={size(t.rank)} />";
     let word = "<i>{kind(t.text)}</i>";
     let cost = |item: &str| {
-        let (output, fuel) = view_of(item, "some text").measured_view();
+        let (output, fuel) = view_of(item, "some text").fuel_view();
         output.unwrap();
         fuel
     };
@@ -279,7 +279,7 @@ fn a_property_costs_the_same_wherever_it_stands() {
         for row in 5..=last {
             tasks.insert(row, private(), "some text", None);
         }
-        let (output, fuel) = tasks.measured_view();
+        let (output, fuel) = tasks.fuel_view();
         assert_eq!(output.unwrap().rows.len(), usize::from(last) - 2);
         fuel
     };
@@ -624,7 +624,7 @@ fn nested_conditions_cost_about_the_same_with_the_property() {
             );
         }
         let item = format!("return <div>{body}</div>;");
-        let (output, fuel) = view_of(&item, "a").measured_view();
+        let (output, fuel) = view_of(&item, "a").fuel_view();
         output.unwrap();
         fuel
     };

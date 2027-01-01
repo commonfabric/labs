@@ -72,21 +72,30 @@ struct ControlEvents<'a> {
     tag: Span,
 }
 
+/// The part of a capture that the binding computes from the projected row.
+enum Deferred {
+    Present(TypeId),
+    Concat { literal: ConstantId, prefix: bool },
+}
+
 struct Projection {
     item: bool,
     view: ViewId,
     values: Vec<(FieldId, Value)>,
     holes: Map<HoleId, Hole>,
-    affected: Map<InputId, Set<HoleId>>,
     nodes: u32,
     disclosures: Vec<Vec<ValueId>>,
+    /// The file and the place of each control in `disclosures`.
+    controls: Vec<(String, Span)>,
+    /// Each act travels as the scalar holes signed by the existing review.
+    access: Vec<(ValueId, Vec<HoleId>)>,
     /// For each entry of `disclosures`, the error for a control that sends more.
     undisclosed: Vec<Error>,
 
     forwarded_columns: Map<ValueId, (ValueId, FieldId)>,
     editors: PlanMap<HoleId, InputId>,
     private_texts: Vec<(HoleId, PrivateText)>,
-    deferred: Map<FieldId, TypeId>,
+    deferred: Map<FieldId, Deferred>,
     /// Properties that take public data only, with their names and places.
     public: Vec<(FieldId, String, Error)>,
     /// The columns of all properties that a private value makes the server refuse.
@@ -119,9 +128,10 @@ impl Projection {
             item: false,
             values: vec![],
             holes: Map::new(),
-            affected: Map::new(),
             nodes: 0,
             disclosures: vec![],
+            controls: vec![],
+            access: vec![],
             undisclosed: vec![],
             forwarded_columns: Map::new(),
             editors: PlanMap::new(),
@@ -140,6 +150,47 @@ impl Projection {
         field
     }
 
+    /// A displayed string and a literal can travel separately until a press
+    /// needs their concatenation. This keeps a complete address out of the
+    /// projection when a link to that address has no release.
+    fn joined_text(&self, frame: &Frame, field: FieldId) -> Option<(ValueId, Deferred)> {
+        let value = &self.values[field.0 as usize].1;
+        let Operation::Library { op, arguments, .. } = frame.definition(value.id)? else {
+            return None;
+        };
+        let &[left, right] = arguments.as_slice() else {
+            return None;
+        };
+        if op.0 != Op::StringConcat as u32 {
+            return None;
+        }
+        for (fixed, text, prefix) in [(left, right, true), (right, left, false)] {
+            if let Some(Operation::Constant { constant }) = frame.definition(fixed)
+                && frame.types[text.0 as usize] == value.ty
+                && self.holes.values().any(|hole| {
+                    matches!(hole.sink, SinkClass::Text | SinkClass::Title)
+                        && self.values[hole.field.0 as usize].1.id == text
+                })
+            {
+                return Some((
+                    text,
+                    Deferred::Concat {
+                        literal: *constant,
+                        prefix,
+                    },
+                ));
+            }
+        }
+        None
+    }
+
+    /// Marks the next column as a property whose value leaves the page.
+    fn public_property(&mut self, tag: &str, key: &str, at: Error) {
+        let field = FieldId(self.values.len() as u32);
+        self.public.push((field, format!("{tag} {key}"), at));
+        self.public_only.insert(field.0);
+    }
+
     fn hole(&mut self, v: Value, sink: SinkClass) -> HoleId {
         let id = HoleId(self.holes.len() as u32);
         let ty = v.ty;
@@ -147,6 +198,36 @@ impl Projection {
         self.holes.insert(id, Hole { field, ty, sink });
         id
     }
+}
+
+/// Explains why the verifier refuses a control whose press no field declares.
+pub(super) fn undeclared_control(plan: &ExecutablePlan) -> Option<((TemplateId, u32), String)> {
+    let name = |c: &UiContract| format!("`{}` on `{}`", c.action, c.trusted_pattern);
+    for (&id, template) in &plan.templates {
+        for (node, site) in template.reviewed_sites() {
+            let EventBindingTarget::Reviewed { handler, .. } = site.event.target else {
+                continue;
+            };
+            let Some(control) = site.contract(&plan.constants) else {
+                continue;
+            };
+            let fields = plan.field_actions(handler);
+            let fields = fields.filter_map(|atom| atom.ui_contract());
+            let declared: Vec<_> = plan.template_actions(handler).chain(fields).collect();
+            if !declared.is_empty() && !declared.contains(&control) {
+                let declared: Set<_> = declared.iter().map(name).collect();
+                let declared: Vec<_> = declared.into_iter().collect();
+                let message = format!(
+                    "no field that this handler writes declares the control {}. The declared \
+                     control is {}. Its name, its surface and the evidence have to be the same",
+                    name(&control),
+                    declared.join(" or ")
+                );
+                return Some(((id, node), message));
+            }
+        }
+    }
+    None
 }
 
 impl<'a> Lower<'a, '_> {
@@ -183,6 +264,7 @@ impl<'a> Lower<'a, '_> {
         p: &mut Projection,
         m: &'a StaticMemberExpression<'a>,
         call: Option<&'a CallExpression<'a>>,
+        event: &Text,
     ) -> Result<EventBinding> {
         let v = self.expr(f, &m.object)?;
         let (member, interface, verb, ty) = self.member_verb(f, v, m.property.name.as_str())?;
@@ -192,7 +274,7 @@ impl<'a> Lower<'a, '_> {
         };
         let receiver = FieldId(fields.len() as u32);
         let names = self.event_names[&(interface, verb)].clone();
-        let mut arguments = self.verb_arguments(f, p, &names, &fields, call)?;
+        let mut arguments = self.verb_arguments(f, p, event, &names, &fields, call)?;
         fields.insert(receiver, field_type(member.ty));
         arguments.insert(
             receiver,
@@ -259,12 +341,13 @@ impl<'a> Lower<'a, '_> {
 
     fn reviewable(&self, id: HandlerId) -> bool {
         self.plan.interface.reviewed_writers.contains(&id)
+            || self.plan.reviews_membership(id)
             || self.plan.field_actions(id).next().is_some()
     }
 
-    /// Reports whether a function, or one that it calls, uses an operation
-    /// that the browser build leaves out.
-    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+    /// Reports whether a function, or one that it calls, uses a library
+    /// operation that `test` accepts.
+    fn uses(&self, function: FunctionId, test: impl Fn(LibraryOpId) -> bool) -> bool {
         let mut pending = vec![function];
         let mut seen = Set::new();
         let mut found = false;
@@ -273,11 +356,17 @@ impl<'a> Lower<'a, '_> {
                 let function = &self.plan.functions[id.0 as usize];
                 pending.extend(&function.calls);
                 function.body.operations(&mut |op| {
-                    found |= matches!(op, Operation::Library { op, .. } if Op::server_only(op.0));
+                    found |= matches!(op, Operation::Library { op, .. } if test(*op));
                 });
             }
         }
         found
+    }
+
+    /// Reports whether a function, or one that it calls, uses an operation
+    /// that the browser build leaves out.
+    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+        self.uses(function, |op| Op::server_only(op.0))
     }
 
     /// Reports whether a handler changes state of the session. Only the
@@ -321,6 +410,7 @@ impl<'a> Lower<'a, '_> {
                 self.plan.inputs[id].wish.is_some()
                     || self.plan.inputs[id].requires_integrity.is_some()
             })
+            || self.uses(h.function, |op| op.member_parts().is_some())
         {
             return Prediction::ConfirmedOnly;
         }
@@ -371,36 +461,9 @@ impl<'a> Lower<'a, '_> {
             && writes.keys().all(|param| {
                 slot(param).is_some_and(|slot| !slot.explicit_ref && session(&slot.relation))
             });
-        // Singleton inputs are present in the browser image. Collection reads,
-        // external references and server context can require a larger snapshot.
-        let predict = !external
-            && !direct
-            && !writes.is_empty()
-            && effects.context.is_empty()
-            && effects.reads.queries.is_empty()
-            && effects.reads.relations.is_empty()
-            && effects.reads.fields.is_empty()
-            && writes
-                .keys()
-                .chain(effects.reads.through_parameters.keys())
-                .all(|param| {
-                    let Some(slot) = slot(param) else {
-                        return false;
-                    };
-                    let Some(field) = slot.field else {
-                        return false;
-                    };
-                    let relation = &self.plan.relations[&slot.relation];
-                    let column = &relation.fields[&field];
-                    !slot.explicit_ref
-                        && column.floor.is_none()
-                        && column.write_ceiling.is_none()
-                        && column.ty.requires_integrity.is_none()
-                        && relation.policies.authorized_writers.is_none()
-                });
         if local {
             Prediction::SessionLocal
-        } else if predict {
+        } else if commonfabric_core_verify::predictable(&self.plan, id, |_| true) {
             Prediction::Predict { holes: Set::new() }
         } else {
             Prediction::ConfirmedOnly
@@ -413,6 +476,7 @@ impl<'a> Lower<'a, '_> {
         &mut self,
         f: &mut Frame,
         p: &mut Projection,
+        event: &Text,
         names: &[String],
         fields: &Map<FieldId, FieldType>,
         call: Option<&'a CallExpression<'a>>,
@@ -420,18 +484,14 @@ impl<'a> Lower<'a, '_> {
         let mut sent = Map::new();
         let Some(call) = call else {
             for (i, name) in names.iter().enumerate() {
-                sent.insert(
-                    FieldId(i as u32),
-                    EventArgument::Payload {
-                        name: name.as_str().into(),
-                    },
-                );
+                let id = FieldId(i as u32);
+                sent.insert(id, self.host_argument(event, name, &fields[&id]));
             }
             return Ok(sent);
         };
         for (field, value) in self.event_expressions(f, names, &call.arguments)? {
             let want = self.read_type(&fields[&field]);
-            let argument = match self.sent(f, value, &fields[&field])? {
+            let argument = match self.sent(f, event, value, &fields[&field])? {
                 Some(payload) => payload,
                 None => EventArgument::Column {
                     field: p.column(self.expected(f, value, want)?),
@@ -446,6 +506,7 @@ impl<'a> Lower<'a, '_> {
     fn sent(
         &self,
         f: &Frame,
+        event: &Text,
         value: &Expression,
         field: &FieldType,
     ) -> Result<Option<EventArgument>> {
@@ -461,9 +522,35 @@ impl<'a> Lower<'a, '_> {
                  it without `?`",
             ));
         }
-        Ok(Some(EventArgument::Payload {
-            name: name.as_str().into(),
-        }))
+        Ok(Some(self.host_argument(event, name, field)))
+    }
+
+    /// The host names a dropped row by its handle, which the kernel looks up on
+    /// the page. It supplies the value of every other field, and a guest supplies
+    /// all of them.
+    fn host_argument(&self, event: &Text, name: &str, field: &FieldType) -> EventArgument {
+        if event.index_key() != b"cf-drop" {
+            return EventArgument::Payload { name: name.into() };
+        }
+        let is_row = |ty: TypeId| {
+            matches!(
+                self.plan.types[ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            )
+        };
+        let in_detail = match &self.plan.types[field.ty.0 as usize] {
+            TypeDef::Record { fields } => fields.values().any(|field| is_row(field.ty)),
+            _ => false,
+        };
+        if is_row(field.ty) || in_detail {
+            // `detail` holds nothing else (CLIENT-30).
+            return EventArgument::Handle {
+                name: "sourceCell".into(),
+            };
+        }
+        EventArgument::Payload { name: name.into() }
     }
 
     /// A direct event binding uses the same local write path as a handler.
@@ -635,13 +722,17 @@ impl<'a> Lower<'a, '_> {
                 else {
                     return Err(f.fail("expected an event row"));
                 };
-                let Ty::Verb(event) = self.graph.checked(&f.file, callee.span())?.clone() else {
+                let Ty::Verb(payload) = self.graph.checked(&f.file, callee.span())?.clone() else {
                     return Err(f.fail("expected a verb"));
                 };
-                let (_, names) = self.verb_row(&event)?;
+                let (_, names) = self.verb_row(&payload)?;
                 let arguments =
-                    self.verb_arguments(f, p, &names, &fields, invocation.map(|v| &**v))?;
-                self.unpredicted(f, e.span());
+                    self.verb_arguments(f, p, event, &names, &fields, invocation.map(|v| &**v))?;
+                // The browser resolves the handler at the mount. The notice
+                // belongs to this press, including when several mounts use it.
+                if event.index_key() == b"cf-files" || self.local_verbs.get(&input) != Some(&true) {
+                    self.unpredicted(f, e.span());
+                }
                 return Ok(EventBinding {
                     target: EventBindingTarget::VerbRef {
                         reference: commonfabric_core_ir::plan::Binding::Input { input },
@@ -660,7 +751,7 @@ impl<'a> Lower<'a, '_> {
                 )
             {
                 self.unpredicted(f, e.span());
-                return self.member_event(f, p, m, invocation.map(|v| &**v));
+                return self.member_event(f, p, m, invocation.map(|v| &**v), event);
             }
         }
         let handler = handler.ok_or_else(|| {
@@ -727,7 +818,9 @@ impl<'a> Lower<'a, '_> {
                     else {
                         return Err(f.fail("invalid event row"));
                     };
-                    let argument = if let Some(sent) = self.sent(f, &prop.value, &fields[&id])? {
+                    let argument = if let Some(sent) =
+                        self.sent(f, event, &prop.value, &fields[&id])?
+                    {
                         sent
                     } else {
                         let want = self.read_type(&fields[&id].clone());
@@ -752,13 +845,11 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("use a record literal for the event"));
             }
         } else {
+            let TypeDef::Row { fields } = &self.plan.types[argument_row_type.0 as usize] else {
+                return Err(f.fail("invalid event row"));
+            };
             for (name, id) in event_fields {
-                arguments.insert(
-                    id,
-                    EventArgument::Payload {
-                        name: name.as_str().into(),
-                    },
-                );
+                arguments.insert(id, self.host_argument(event, &name, &fields[&id]));
             }
         }
         if prediction == Prediction::ConfirmedOnly {
@@ -772,39 +863,6 @@ impl<'a> Lower<'a, '_> {
             session_reads,
             prediction,
         })
-    }
-
-    // A button can precede the holes its handler updates in the same template.
-    fn prediction_holes(&self, node: &mut TemplateNode, affected: &Map<InputId, Set<HoleId>>) {
-        let (events, children): (_, &mut [TemplateNode]) = match node {
-            TemplateNode::Element {
-                events, children, ..
-            }
-            | TemplateNode::Component {
-                events, children, ..
-            } => (Some(events), children),
-            TemplateNode::Guest { events, .. } => (Some(events), &mut []),
-            TemplateNode::Fragment { children } => (None, children),
-            _ => return,
-        };
-        if let Some(events) = events {
-            for event in events.values_mut() {
-                let (EventBindingTarget::Handler { handler }, Prediction::Predict { holes }) =
-                    (&event.target, &mut event.prediction)
-                else {
-                    continue;
-                };
-                let h = &self.plan.handlers[handler];
-                for param in h.effects.writes_through_parameters.keys() {
-                    if let Some(ids) = affected.get(&h.state[param]) {
-                        holes.extend(ids);
-                    }
-                }
-            }
-        }
-        for child in children {
-            self.prediction_holes(child, affected);
-        }
     }
 
     /// Records the properties of a finished page or list item that take public
@@ -856,7 +914,26 @@ impl<'a> Lower<'a, '_> {
                 .copied()
                 .or_else(|| row_column(frame?, value))
         };
-        let same = |a, b| a == b || column(a).is_some_and(|v| column(b) == Some(v));
+        let record_field = |value| {
+            let Operation::RecordGet { record, field } = frame?.definition(value)? else {
+                return None;
+            };
+            Some((*record, *field))
+        };
+        let same = |a, b| {
+            a == b
+                || column(a).is_some_and(|v| column(b) == Some(v))
+                || record_field(a).is_some_and(|v| record_field(b) == Some(v))
+        };
+        let shown = (!p.disclosures.is_empty()).then(|| root.shown_holes());
+        let members: Set<_> = root
+            .sites()
+            .into_iter()
+            .filter_map(|node| match node {
+                TemplateNode::MemberView { member, .. } => Some(*member),
+                _ => None,
+            })
+            .collect();
         let mut pending = vec![&mut root];
         while let Some(item) = pending.pop() {
             match item {
@@ -871,20 +948,66 @@ impl<'a> Lower<'a, '_> {
                             node, discloses, ..
                         } = &mut event.target
                         else {
+                            // Only native controls evaluate a capture on press. A
+                            // guest needs a column and a review signs the original.
+                            for argument in event.arguments.values() {
+                                if let EventArgument::Column { field } = argument
+                                    && let Some(frame) = frame
+                                    && let Some((text, capture)) = p.joined_text(frame, *field)
+                                {
+                                    // Keep the capture's own column and read checks.
+                                    p.values[field.0 as usize].1.id = text;
+                                    p.deferred.insert(*field, capture);
+                                }
+                            }
                             continue;
                         };
                         for value in &p.disclosures[*node as usize] {
+                            let mut acts = p.access.iter().filter(|(id, holes)| {
+                                same(*id, *value)
+                                    && children
+                                        .iter()
+                                        .any(|child| child.shown_holes().contains(&holes[0]))
+                            });
+                            if let Some((_, holes)) = acts.next() {
+                                if acts.next().is_some() {
+                                    return Err(Error::error(
+                                        "",
+                                        "LANG-122",
+                                        "show a disclosed act once in its control",
+                                    ));
+                                }
+                                for &hole in holes {
+                                    discloses.insert(hole);
+                                    let shown = p.holes[&hole].field;
+                                    for arg in event.arguments.values_mut() {
+                                        if let EventArgument::Column { field } = arg
+                                            && same(
+                                                p.values[field.0 as usize].1.id,
+                                                p.values[shown.0 as usize].1.id,
+                                            )
+                                        {
+                                            *field = shown;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             let (&id, hole) = p
                                 .holes
                                 .iter()
-                                .find(|(_, hole)| {
-                                    !matches!(
-                                        hole.sink,
-                                        SinkClass::InsideLink
-                                            | SinkClass::OutsideLink
-                                            | SinkClass::Title
-                                    ) && same(p.values[hole.field.0 as usize].1.id, *value)
+                                .filter(|(id, hole)| {
+                                    (members.contains(*id)
+                                        || shown.as_ref().is_some_and(|set| set.contains(*id)))
+                                        && !matches!(
+                                            hole.sink,
+                                            SinkClass::InsideLink
+                                                | SinkClass::OutsideLink
+                                                | SinkClass::Title
+                                        )
+                                        && same(p.values[hole.field.0 as usize].1.id, *value)
                                 })
+                                .min_by_key(|(id, _)| members.contains(id))
                                 .ok_or_else(|| {
                                     Error::error(
                                         "",
@@ -892,6 +1015,12 @@ impl<'a> Lower<'a, '_> {
                                         "a disclosed value must fill a hole in the same template",
                                     )
                                 })?;
+                            // The part's address cannot attest a reference. A direct
+                            // row argument keeps its typed column and the verifier
+                            // checks its origin independently.
+                            if members.contains(&id) {
+                                continue;
+                            }
                             discloses.insert(id);
                             for arg in event.arguments.values_mut() {
                                 if let EventArgument::Column { field } = arg
@@ -908,18 +1037,6 @@ impl<'a> Lower<'a, '_> {
                 _ => {}
             }
         }
-        for (&id, hole) in &p.holes {
-            if matches!(hole.sink, SinkClass::Trusted { .. } | SinkClass::Title) {
-                continue;
-            }
-            let (_, value) = &p.values[hole.field.0 as usize];
-            for read in &value.trace {
-                if let Some(input) = self.state.get(&read.read).and_then(|slot| slot.writable) {
-                    p.affected.entry(input).or_default().insert(id);
-                }
-            }
-        }
-        self.prediction_holes(&mut root, &p.affected);
         self.private_texts.extend(
             std::mem::take(&mut p.private_texts)
                 .into_iter()
@@ -937,14 +1054,13 @@ impl<'a> Lower<'a, '_> {
                 .region_editors
                 .insert(id, std::mem::take(&mut p.editors));
         }
-        self.plan.templates.insert(
-            id,
-            TemplateDef {
-                view: p.view,
-                root,
-                holes: std::mem::take(&mut p.holes),
-            },
-        );
+        let template = TemplateDef {
+            view: p.view,
+            root,
+            holes: std::mem::take(&mut p.holes),
+        };
+        self.explain_words(&template, &p.controls);
+        self.plan.templates.insert(id, template);
         for node in 0..p.nodes {
             self.plan.labels.insert(
                 LabelTarget::TemplateExistence { template: id, node },
@@ -952,6 +1068,48 @@ impl<'a> Lower<'a, '_> {
             );
         }
         Ok(())
+    }
+
+    /// Explains when a control's full text cannot be a command (LABEL-129).
+    /// A value that the control discloses can still be one on its own.
+    fn explain_words(&mut self, template: &TemplateDef, controls: &[(String, Span)]) {
+        let mut silent = vec![];
+        for (node, site) in &template.reviewed_sites() {
+            let EventBindingTarget::Reviewed {
+                handler, discloses, ..
+            } = &site.event.target
+            else {
+                continue;
+            };
+            let Some(contract) = site.contract(&self.plan.constants) else {
+                continue;
+            };
+            let control = CommandControl::new(*handler, &contract);
+            let mut arguments = site.event.arguments.values();
+            let typed = arguments.any(|a| matches!(a, EventArgument::Payload { .. }));
+            if typed || !self.plan.interface.commands.contains_key(&control) {
+                continue;
+            }
+            let shown = |hole| discloses.contains(&hole).then(String::new);
+            if site.words(&self.plan.constants, &shown).is_some() {
+                continue;
+            }
+            let values = site.words(&self.plan.constants, &|_| Some(String::new()));
+            let other = if values.is_some() {
+                "a value that `discloses` does not list. List it, and the whole text counts"
+            } else {
+                "something with words of its own. Show that beside the control"
+            };
+            let (action, name) = (contract.action, "data-ui-action");
+            let message = format!(
+                "a press on the control with `{name}=\"{action}\"` does not give its whole text as a command, because \
+                 beside its words it shows {other}"
+            );
+            silent.push((controls[*node as usize].clone(), message));
+        }
+        for ((file, span), message) in silent {
+            self.notice(&file, span, "LABEL-129", &message);
+        }
     }
 
     // A closed application has no source arrays or parameters. Its
@@ -1008,10 +1166,7 @@ impl<'a> Lower<'a, '_> {
             let ParameterSource::Input { input } = p.source else {
                 return true;
             };
-            let Some(&relation) = collections
-                .get(&input)
-                .filter(|_| self.plan.inputs[&input].wish.is_none())
-            else {
+            let Some(&relation) = collections.get(&input) else {
                 return true;
             };
             let node = NodeId(nodes.len() as u32);
@@ -1040,25 +1195,36 @@ impl<'a> Lower<'a, '_> {
         scans
     }
 
+    /// Whether the input is a wish for a list that cannot be `undefined`. A
+    /// view reads one only where it handles its refusal.
+    pub(super) fn is_wished_list(&self, input: InputId) -> bool {
+        let input = &self.plan.inputs[&input];
+        let ty = &self.plan.types[input.ty.0 as usize];
+        input.wish.is_some() && matches!(ty, TypeDef::Array { .. })
+    }
+
     /// Refuses a function that reads a wished collection and does not handle
     /// its refusal.
     pub(super) fn wishes_guarded(
         &self,
         f: &Frame,
-        collections: &Map<InputId, RelationId>,
         parameters: &[Parameter],
         guard_slots: &Map<InputId, ValueId>,
         live: &Map<ValueId, ValueId>,
+        guards: &[GuardedInput],
     ) -> Result<()> {
         if parameters.iter().any(|p| {
             let ParameterSource::Input { input } = p.source else {
                 return false;
             };
-            collections.contains_key(&input)
-                && self.plan.inputs[&input].wish.is_some()
-                && guard_slots
-                    .get(&input)
-                    .is_none_or(|slot| !live.contains_key(slot))
+            self.is_wished_list(input)
+                && guard_slots.get(&input).is_none_or(|slot| {
+                    // A list stage can guard its input before it calls the function.
+                    !live.contains_key(slot)
+                        && !guards
+                            .iter()
+                            .any(|guard| ValueId(guard.parameter.0) == *slot)
+                })
         }) {
             return Err(f.fail("handle refusal before reading a wished collection"));
         }
@@ -1180,10 +1346,12 @@ impl<'a> Lower<'a, '_> {
                     children: self.children(f, p, &x.children)?,
                 })
             }
-            Some(Expression::CallExpression(c))
-                if self.lists.contains_key(&(f.file.clone(), c.span.start)) =>
+            Some(e)
+                if self.lists.contains_key(&(f.file.clone(), e.span().start))
+                    && crate::frontend::called(e).is_some() =>
             {
-                self.list(f, p, c)
+                let call = crate::frontend::called(e).ok_or_else(|| f.fail("expected a list"))?;
+                self.list(f, p, call)
             }
             None => {
                 p.nodes += 1;
@@ -1312,9 +1480,6 @@ impl<'a> Lower<'a, '_> {
         let root = content(self, f, &mut own)?;
         let id = self.extra_template(f)?;
         self.install_template(Some(f), id, root, &mut own)?;
-        for input in own.affected.into_keys() {
-            p.affected.entry(input).or_default().insert(selector);
-        }
         p.values = own.values;
         p.deferred.extend(own.deferred);
         p.public.extend(own.public);
@@ -1472,11 +1637,7 @@ impl<'a> Lower<'a, '_> {
             self.around.pop();
             f.merge_bindings(&inner, self.graph.budget)?;
             self.install_template(Some(&inner), *id, root, &mut arm)?;
-            // The renderer refreshes the active arm through its selector,
-            // including when only a value inside that arm changes.
-            for input in arm.affected.into_keys() {
-                p.affected.entry(input).or_default().insert(selector);
-            }
+
             p.values = arm.values;
             p.deferred.extend(arm.deferred);
             p.public.extend(arm.public);
@@ -1512,7 +1673,7 @@ impl<'a> Lower<'a, '_> {
                         | TypeDef::Record { .. }
                         | TypeDef::Union { .. }
                 ) {
-                    p.deferred.insert(*field, v.ty);
+                    p.deferred.insert(*field, Deferred::Present(v.ty));
                     let ty = self.optional(v.ty);
                     *v = self.cast_value(&mut inner, v.clone(), ty, test.span())?;
                 }
@@ -1710,6 +1871,81 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// Each hole in a review signs a scalar. An act chosen at run time can
+    /// change its fields, so every case supplies the same columns. False
+    /// marks an absent field and is distinct from every membership value.
+    fn access_fields(
+        &mut self,
+        f: &mut Frame,
+        act: &Value,
+        span: Span,
+    ) -> Result<Vec<(String, Value)>> {
+        let TypeDef::Union { cases } = self.plan.types[act.ty.0 as usize].clone() else {
+            let names = self
+                .names
+                .get(&act.ty)
+                .cloned()
+                .ok_or_else(|| f.fail("expected one membership act"))?;
+            return names
+                .into_iter()
+                .map(|name| {
+                    let field = self.member(f, act.clone(), &name, span)?;
+                    Ok((name, field))
+                })
+                .collect();
+        };
+        let mut fields = Vec::new();
+        let absent = self.ty(TypeDef::Bool);
+        for name in [
+            "act", "space", "subject", "role", "limit", "until", "members",
+        ] {
+            let payload = self.ty(match name {
+                "subject" => TypeDef::Principal,
+                "limit" | "until" | "members" => TypeDef::Number,
+                _ => TypeDef::String,
+            });
+            let ty = if matches!(name, "act" | "space") {
+                payload
+            } else {
+                self.ty(TypeDef::Union {
+                    cases: [(0, payload), (1, absent)].into(),
+                })
+            };
+            let mut arms = Map::new();
+            for (&tag, &case) in &cases {
+                let mut arm = self.branch_frame(f, tag)?;
+                let value = if self
+                    .names
+                    .get(&case)
+                    .is_some_and(|names| names.iter().any(|n| n == name))
+                {
+                    let record = arm.push(
+                        case,
+                        Operation::UnionGet { union: act.id, tag },
+                        act.trace.clone(),
+                    );
+                    let field = self.member(&mut arm, record, name, span)?;
+                    self.cast_value(&mut arm, field, payload, span)?
+                } else {
+                    self.literal(&mut arm, TypeDef::Bool, Literal::Bool { value: false })
+                };
+                let column = self.cast_value(&mut arm, value, ty, span)?;
+                arms.insert(tag, arm.arm(ty, Some(column.id)));
+            }
+            let field = f.push(
+                ty,
+                Operation::Switch {
+                    value: act.id,
+                    arms,
+                    default: None,
+                },
+                act.trace.clone(),
+            );
+            fields.push((name.to_owned(), field));
+        }
+        Ok(fields)
+    }
+
     fn element(
         &mut self,
         f: &mut Frame,
@@ -1796,6 +2032,7 @@ impl<'a> Lower<'a, '_> {
                 for id in shared.values[start..]
                     .iter()
                     .map(|(_, v)| v.id)
+                    .chain(shared.access.iter().map(|(id, _)| *id))
                     .chain(shared.disclosures.iter().flatten().copied())
                     .chain(choices.disclosed.iter().flatten().copied())
                 {
@@ -1917,11 +2154,12 @@ impl<'a> Lower<'a, '_> {
         }
         p.holes.clone_from(&shared.holes);
         p.nodes = shared.nodes;
-        p.affected.clone_from(&shared.affected);
         // Shared children keep their editor and disclosure bindings in each arm.
         p.editors.clone_from(&shared.editors);
         p.private_texts.clone_from(&shared.private_texts);
         p.disclosures.clone_from(&shared.disclosures);
+        p.controls.clone_from(&shared.controls);
+        p.access.clone_from(&shared.access);
         p.undisclosed.clone_from(&shared.undisclosed);
         p.forwarded_columns.clone_from(&shared.forwarded_columns);
         let mut node = node.clone();
@@ -1970,6 +2208,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 binding.prediction = Prediction::ConfirmedOnly;
                 let node = p.disclosures.len() as u32;
+                p.controls.push((f.file.clone(), choices.tag));
                 p.disclosures
                     .push(choices.disclosed.clone().unwrap_or_default());
                 p.undisclosed.push(self.graph.error(
@@ -2020,8 +2259,13 @@ impl<'a> Lower<'a, '_> {
             };
             let key = id.name.as_str();
             let key = match key {
-                "$value" if tag == "cf-code-editor" || tag.starts_with("cf-cfc-") => "value",
-                "$author" | "$terms" | "$policy" | "$output" => &key[1..],
+                "$value"
+                    if matches!(tag, "cf-author" | "cf-code-editor")
+                        || tag.starts_with("cf-cfc-") =>
+                {
+                    "value"
+                }
+                "$terms" | "$policy" | "$output" => &key[1..],
                 "$cell" | "$profile" | "$messages" | "$previewMessage" => &key[1..],
                 "className" => "class",
                 "strokeWidth" => "stroke-width",
@@ -2093,6 +2337,45 @@ impl<'a> Lower<'a, '_> {
                         if events.insert(event, binding).is_some() {
                             return Err(f.fail("duplicate event"));
                         }
+                        continue;
+                    }
+                    if tag == "cf-access" && key == "value" {
+                        let act = self.expr(f, e)?;
+                        let mut holes = Vec::new();
+                        for (name, field) in self.access_fields(f, &act, a.span)? {
+                            let property = match name.as_str() {
+                                "act" => "accessAct",
+                                "space" => "accessSpace",
+                                "subject" => "accessSubject",
+                                "role" => "accessRole",
+                                "limit" => "accessLimit",
+                                "until" => "accessUntil",
+                                "members" => "accessMembers",
+                                _ => return Err(f.fail("unexpected field in a membership act")),
+                            };
+                            let shape = self.property_shape(f, tag, property, field.ty)?;
+                            let sink = SinkClass::ComponentProperty {
+                                property: property.into(),
+                            };
+                            if self.takes_public_data(tag, property, &sink, field.ty) {
+                                p.public_property(
+                                    tag,
+                                    property,
+                                    self.graph.error(&f.file, a.span, "D18", ""),
+                                );
+                            }
+                            let hole = p.hole(field, sink);
+                            holes.push(hole);
+                            let attribute = match shape {
+                                Some(shape) => Attribute::Named {
+                                    hole,
+                                    shape: shape.into(),
+                                },
+                                None => Attribute::Hole { hole },
+                            };
+                            attributes.insert(property.into(), attribute);
+                        }
+                        p.access.push((act.id, holes));
                         continue;
                     }
                     if tag == "cf-principal" && key == "value" {
@@ -2247,9 +2530,7 @@ impl<'a> Lower<'a, '_> {
                         if component && !editor && self.takes_public_data(tag, key, &sink, value.ty)
                         {
                             let at = self.graph.error(&f.file, a.span, "D18", "");
-                            let field = FieldId(p.values.len() as u32);
-                            p.public.push((field, format!("{tag} {key}"), at));
-                            p.public_only.insert(field.0);
+                            p.public_property(tag, key, at);
                         }
                         let private = match key {
                             "value" => self.private_text(f, tag, e, &value),
@@ -2429,7 +2710,11 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn member_inputs(&mut self, root: &str) -> Result<()> {
         for (name, slot) in &self.state {
-            let ty = self.plan.inputs[&slot.input].ty;
+            let slot_ty = self.plan.inputs[&slot.input].ty;
+            let (ty, absent) = match self.plan.types[slot_ty.0 as usize] {
+                TypeDef::Optional { value } => (value, true),
+                _ => (slot_ty, false),
+            };
             if let TypeDef::Reference {
                 kind: RefKind::Instance { interface },
             } = self.plan.types[ty.0 as usize]
@@ -2437,9 +2722,16 @@ impl<'a> Lower<'a, '_> {
                 for (&export, field) in &self.plan.interface.requires[&interface].outputs {
                     let label = String::from_utf16(&field.name.current.to_utf16())
                         .map_err(|_| Error::error("", "PLAN-14", "invalid output name"))?;
-                    let input =
-                        InputId(self.lock.exports.active[&format!("member:{root}.{name}.{label}")]);
-                    let ty = if field.ty.optional {
+                    let path = format!("member:{root}.{name}.{label}");
+                    // Only a list that the page shows has a name where the
+                    // instance can be absent.
+                    if absent && !self.lock.exports.active.contains_key(&path) {
+                        continue;
+                    }
+                    let input = InputId(self.lock.exports.active[&path]);
+                    let declared = &self.plan.types[field.ty.ty.0 as usize];
+                    let declared = matches!(declared, TypeDef::Optional { .. });
+                    let ty = if field.ty.optional || absent && !declared {
                         let ty = TypeDef::Optional { value: field.ty.ty };
                         TypeId(
                             self.plan
@@ -2475,7 +2767,9 @@ impl<'a> Lower<'a, '_> {
                             requires_integrity: field.ty.requires_integrity,
                         },
                     );
-                    if !self.entry {
+                    // A page gets the fields of an instance by their names. The
+                    // lists of one that can be absent need a source without it.
+                    if !self.entry || absent {
                         self.plan.interface.member_inputs.insert(
                             input,
                             MemberInput {
@@ -2484,7 +2778,11 @@ impl<'a> Lower<'a, '_> {
                             },
                         );
                     }
-                    self.projections.insert((name.clone(), label), input);
+                    let fields = match absent {
+                        true => &mut self.optional_lists,
+                        false => &mut self.projections,
+                    };
+                    fields.insert((name.clone(), label), input);
                 }
             }
         }
@@ -2531,25 +2829,19 @@ impl<'a> Lower<'a, '_> {
             handles.insert(ParameterId(array.id.0), (sub_plan, element));
             self.instances.insert(start, array);
         }
-        // Apply receives source arrays before its other arguments. A stored
-        // collection is a source, and a wished one is an argument.
-        let mut lists: Vec<_> = self
+        // Apply receives source arrays before its other arguments.
+        let lists: Vec<_> = self
             .state
             .iter()
             .filter(|(_, s)| s.field.is_none())
             .map(|(n, s)| (n.clone(), s.input, s.relation))
             .collect();
-        lists.sort_by_key(|(_, input, _)| self.plan.inputs[input].wish.is_some());
         for (name, input, relation) in lists {
             let row_type = self.plan.relations[&relation].row_type;
             let element = self.ty(TypeDef::Reference {
                 kind: RefKind::RowRef { row_type },
             });
-            let ty = if self.plan.inputs[&input].wish.is_some() {
-                self.plan.inputs[&input].ty
-            } else {
-                self.ty(TypeDef::Array { element })
-            };
+            let ty = self.ty(TypeDef::Array { element });
             let v = f.param(ty);
             parameters.push(Parameter {
                 id: ParameterId(v.id.0),
@@ -2622,13 +2914,7 @@ impl<'a> Lower<'a, '_> {
             if param.initializer.is_some() {
                 return Err(f.fail("use declared defaults"));
             }
-            f.bind(&param.pattern, Binding::State)?;
-        }
-        if let Some(param) = body.params.items.get(1) {
-            if param.initializer.is_some() {
-                return Err(f.fail("use the supplied pattern context"));
-            }
-            f.bind(&param.pattern, Binding::Context)?;
+            self.bind_fields(&mut f, &param.pattern, Binding::State)?;
         }
         // A role read implicitly uses the viewer. Compaction removes unused parameters.
         if body.params.items.len() > 1
@@ -2713,6 +2999,12 @@ impl<'a> Lower<'a, '_> {
             }
         }
         self.response_inputs(&mut f, &mut parameters, &mut inputs)?;
+        if let Some(param) = body.params.items.get(1) {
+            if param.initializer.is_some() {
+                return Err(f.fail("use the supplied pattern context"));
+            }
+            self.bind_fields(&mut f, &param.pattern, Binding::Context)?;
+        }
         for st in &body.body.statements[..body.body.statements.len() - 1] {
             if let Statement::ExpressionStatement(statement) = st
                 && let Expression::CallExpression(call) =
@@ -2903,7 +3195,15 @@ impl<'a> Lower<'a, '_> {
             let caller_slot = queries.get(&name).map(|(_, _, v)| v.id);
             let start = f.callback_start();
             let caller = if let Some((arrow, param, v)) = queries.remove(&name) {
-                self.bind_value(&mut f, &param.pattern, v)?;
+                let value = match (&param.initializer, &self.plan.types[v.ty.0 as usize]) {
+                    (Some(default), &TypeDef::Optional { value: ty }) => {
+                        self.value_or(&mut f, v, (ty, None), param.span, |this, inner| {
+                            this.expected(inner, default, ty)
+                        })?
+                    }
+                    _ => v,
+                };
+                self.bind_value(&mut f, &param.pattern, value)?;
                 let body = Body::arrow(arrow);
                 let returned = body
                     .returned()
@@ -3202,6 +3502,7 @@ impl<'a> Lower<'a, '_> {
             site.instruction -= if mapped { 1 } else { 2 };
             self.sinks.push(Sink {
                 write: false,
+                observes_replaced: false,
                 direct: None,
                 destination: Trace::new(),
                 site,
@@ -3211,6 +3512,7 @@ impl<'a> Lower<'a, '_> {
                 branch: f.branch.clone(),
                 earlier: f.earlier.clone(),
                 ceiling,
+                writers: None,
                 dynamic,
             });
             let mut bound = vec![];
@@ -3226,15 +3528,7 @@ impl<'a> Lower<'a, '_> {
                     true
                 }
             });
-            // A stage of a list that asks whether a wish has a value handles its refusal.
-            let mut unguarded = collections.clone();
-            unguarded.retain(|input, _| {
-                let test = guard_slots.get(input);
-                !guards
-                    .iter()
-                    .any(|guard| Some(&ValueId(guard.parameter.0)) == test)
-            });
-            self.wishes_guarded(&base, &unguarded, &parameters, &guard_slots, &live)?;
+            self.wishes_guarded(&base, &parameters, &guard_slots, &live, &guards)?;
             let prefix = bound.len();
             let scans = self.scan_collections(
                 query,
@@ -3785,6 +4079,14 @@ pub(super) fn compact_arguments(
     compact_slots(Compaction::Arguments(&unused), block, Set::new()).map(Some)
 }
 
+/// Gives each arm and loop of a pure helper only the values that it uses. The
+/// lowering forwards the whole frame, and each value costs a copy and a join of
+/// its label whenever the arm runs.
+pub(super) fn compact_frames(block: &mut Block) -> Result<()> {
+    let parameters = (0..block.parameters.len() as u32).map(ValueId).collect();
+    compact_slots(Compaction::Frames, block, parameters).map(drop)
+}
+
 // Handler arms and loops forward the frame in slot order. A loop can add
 // slots after it, such as the accumulator of `reduce`. A parameter used
 // anywhere keeps its transfers on every path, including their labels.
@@ -3871,6 +4173,8 @@ enum Compaction<'a> {
         callback: Option<&'a std::cell::Cell<usize>>,
     },
     Arguments(&'a Set<ValueId>),
+    /// Keeps every instruction and every parameter of the function.
+    Frames,
 }
 
 /// Compacts forwarded arguments along with the receiving block. Unchanged
@@ -3927,6 +4231,18 @@ fn compact_slots(
             if let Some(callback) = callback {
                 let before = &kept[..callback.get()];
                 callback.set(before.iter().filter(|kept| **kept).count());
+            }
+        }
+        Compaction::Frames => {
+            let mut next = block.parameters.len() as u32;
+            for ins in &mut block.instructions {
+                block_operands(&mut ins.operation, false, |id| {
+                    live.insert(*id);
+                })?;
+                if ins.result.is_some() {
+                    live.insert(ValueId(next));
+                    next += 1;
+                }
             }
         }
         Compaction::Arguments(unused) => {

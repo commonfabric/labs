@@ -54,6 +54,7 @@ import {
   type TextEdit,
   textHandler,
   type ViewMessage,
+  viewRefusalMessage,
   type ViewWindow,
   type WindowMessage,
   withDelivery,
@@ -78,14 +79,20 @@ import {
   type RenderIssue,
 } from "../render/mod.ts";
 import { insideAddress } from "../render/links.ts";
-import { activation, type ReviewTarget } from "../render/renderer.ts";
+import { activation, type ReviewTarget, textLost } from "../render/renderer.ts";
 import type {
   CoreBridge,
   CoreEntry,
   CoreReply,
   EntryCounter,
 } from "../worker/mod.ts";
-import type { HostCoreCodec, PaintedPlace, RenderBatch } from "./core-codec.ts";
+import type {
+  GestureWait,
+  HostCoreCodec,
+  PaintedPlace,
+  RenderBatch,
+  SubmitResult,
+} from "./core-codec.ts";
 import { type Gesture, GestureLine } from "./gesture-line.ts";
 import {
   EVENT_WINDOW,
@@ -100,6 +107,7 @@ import {
   type Clock,
   type FrameScheduler,
 } from "./scheduler.ts";
+import { Parts } from "./parts.ts";
 import { decodeRowDelivery, type RowTransport } from "./transport.ts";
 
 /** The application-independent identity and parameters of a mounted view. */
@@ -116,6 +124,10 @@ export interface RowClientHostOptions {
   readonly transport: RowTransport;
   /** Allocates across all hosts sharing an engine session. */
   readonly nextRequestId?: () => number;
+
+  /** Shares the namespace for parts when several pages use the session. */
+  readonly nextPartId?: () => number | undefined;
+
   readonly core: CoreBridge;
   readonly codec: HostCoreCodec;
   readonly entryCounter: EntryCounter;
@@ -154,29 +166,67 @@ export interface RowClientHostOptions {
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   /**
-   * The server refused a request of a subscription. After a refused
-   * `subscribe` it sends nothing more for it. `bound` is the limit that the
-   * read reached, where the server names one.
+   * The server refused a request of a subscription. `bound` is the limit that
+   * the read reached, where the server names one. A `subscribe` refused with a
+   * bound leaves the view empty and mounted, and the host subscribes again
+   * when the server says so. After any other refused `subscribe` the server
+   * sends nothing more for the subscription.
    */
   readonly onSubscriptionRefused?: (
     subId: number,
     request: "subscribe" | "window",
     bound?: Bound,
+    code?: Extract<RefusalMessage, { reason: "refused" }>["code"],
   ) => void;
+
+  /**
+   * Whether the session understands `mount-reuse`, for a page whose relay
+   * signs the session. Such a page has no welcome that lists the feature.
+   */
+  readonly mountReuse?: boolean;
 
   /** Reports whether a signed relay can still query installation receipts. */
   readonly recoverSaves?: () => boolean;
 
-  /** Recovers events accepted by a transport that journals its own sends. */
+  /**
+   * Recovers events accepted by a transport that journals its own sends. It asks
+   * for no outcome before `subscribed` resolves, because the server gives what an
+   * event left in the tab only to a page that shows the instance (CLIENT-144).
+   * `newSession` is false while the session goes on, as after a gap.
+   */
   readonly recoverEvents?: (
     recovered: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
+    newSession: boolean,
+    subscribed: Promise<void>,
   ) => Promise<void>;
+
+  /** The journal can send an event again after a lookup found no receipt. */
+  readonly awaitingOutcome?: (id: string) => boolean;
 
   /** Wakes the host when journal recovery settles without a view frame. */
   readonly hasPendingReplay?: (wake: () => void) => boolean;
 
+  /**
+   * Follows one gesture through any waits and retries. The last call reports
+   * the result, or no result if the view dropped the gesture.
+   */
+  readonly onGesture?: (event: RenderEvent) => {
+    waiting: (held: boolean) => void;
+    finish: (result?: SubmitResult) => void;
+  };
+
   /** Names the event of a gesture, with the time when the person made it. */
-  readonly onInvocation?: (clientEventId: string, madeAtMs: number) => void;
+  readonly onInvocation?: (
+    clientEventId: string,
+    madeAtMs: number,
+    controlName?: string,
+  ) => void;
+
+  /**
+   * Says that an event was saved whose answer got lost, and that the page could
+   * not get what the event changed in the tab.
+   */
+  readonly onUnreturned?: () => void;
 
   /** Reports the caller-visible receipt after the frame has been applied. */
   readonly onOutcome?: (reply: EventOutcome) => void;
@@ -287,17 +337,25 @@ type SubscriptionReply = Extract<
 interface Subscription {
   policyEpoch?: number;
   readonly view: ViewSubscription;
+
+  /** The view on the screen. A page request leaves the choice to the server. */
+  selected: { subId: number; view: number };
+
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
+  refusal?: string;
   positions?: Positions;
 
   /**
-   * The plans that the core held at the last baseline of this view. Of the
-   * view's own pattern, only the version that it shows is one of them.
+   * Plans this subscription can reuse on reconnect. A baseline that
+   * identifies its own executable pins only that version of the pattern.
    */
   heldPlanHashes?: readonly string[];
 
-  /** The answered request that a server names when it ends the open view. */
+  /**
+   * The answered request that a server names when it ends the open view, or
+   * when a view that it refused at a limit may be within the limit again.
+   */
   opened?: number;
   render?: { seq: bigint; labels: ReviewLabels };
   /** The number of the last delivery of this view that the core has. */
@@ -312,6 +370,8 @@ interface Subscription {
    * if the view reads such values and none of them can be sent.
    */
   sessionValues?: Bytes;
+  /** An answer arrived after the page had asked for this view. */
+  needsValues?: boolean;
   /** What the core states about the origin of `sessionValues`. */
   provenance?: Bytes;
 }
@@ -340,11 +400,23 @@ interface BoundEditor {
 interface ServerDrawing {
   readonly subId: number;
 
+  /** The plan pinned by the first page until its places are removed. */
+  readonly plan?: string;
+
   /** Whether the core rendered another screen, which has replaced this one. */
   replaced: boolean;
 
   /** Compares each press on this screen with the delivery that it shows. */
   readonly checks: (() => void)[];
+}
+
+/** Reads the subscription's plan and leaves the reader at the view number. */
+function firstPlan(ids: FrameReader) {
+  ids.identifier();
+  ids.text();
+  ids.identifier();
+  ids.identifier();
+  return ids.bytes(32).toHex();
 }
 
 /** The turn of a press that a trusted surface has yet to confirm. */
@@ -364,6 +436,20 @@ interface PreparedReview {
   readonly bytes: Bytes;
   readonly event: EventMessage;
   readonly independentOf?: readonly string[];
+}
+
+/** A press that the core keeps until earlier ones have their answers. */
+interface HeldPress {
+  readonly wait: GestureWait;
+
+  /** Makes the gesture again. */
+  readonly run: Job["run"];
+
+  /** Ends the press without an event. */
+  readonly end: () => void;
+
+  /** Whether `run` is queued. */
+  taken?: boolean;
 }
 
 interface Job {
@@ -401,6 +487,7 @@ function copyWindow(window: ViewWindow): ViewWindow {
 export class RowClientHost {
   readonly #options: RowClientHostOptions;
   readonly #renderer: Renderer;
+  readonly #parts: Parts;
   readonly #renderSequences = new WeakMap<Bytes, bigint>();
   readonly #guestCalls = new Map<
     string,
@@ -454,15 +541,45 @@ export class RowClientHost {
     { subId: number; mounted: () => boolean }
   >();
 
+  /** How many items the renderer had inserted before each unanswered event. */
+  readonly #insertionsBeforeEvent = new Map<
+    string,
+    { before: number; space: string; instance: string | undefined }
+  >();
+
   /** Gestures from the first press on that waits for an answer. */
   readonly #line = new GestureLine();
+
+  /** Presses that the core keeps until earlier ones have their answers. */
+  #held: HeldPress[] = [];
 
   /** The last direct press that entered the core. */
   #pressed?: EnteredPress;
 
   /** How many gestures the person made. */
   #gestures = 0;
+
+  /** The gestures that are not events yet, with their view. */
+  readonly #unentered = new Map<RenderEvent, ViewSubscription>();
+
+  /** How many gestures are in the queue or in the core. */
+  #entering = 0;
+
+  /** Ends the wait of `gesturesEntered()`. */
+  #entered?: PromiseWithResolvers<void>;
   #recoveryEpoch = 0;
+
+  /** A busy reply leaves the view waiting until its retry opens or ends. */
+  readonly #opening = new Set<Subscription>();
+  #subscribed = Promise.withResolvers<void>();
+
+  /**
+   * Committed events whose outcome the page had to ask for. One stays here until
+   * the core says that its values are unknown, which can come after the next
+   * connection, because a hidden page paints late.
+   */
+  readonly #askedFor = new Set<string>();
+  readonly #answers = new WeakSet<EventOutcome>();
   #awaitingRecoveryAnchor = false;
   readonly #reviews = new Map<
     number,
@@ -503,9 +620,35 @@ export class RowClientHost {
     }
     this.#clock = options.clock ?? browserClock;
     this.#scheduler = options.scheduler ?? browserFrameScheduler;
+    // Hosts allocate their own subscriptions from the bottom of the range.
+    let next = 0xffff_ffff;
+    this.#parts = new Parts({
+      scheduler: this.#scheduler,
+      open: options.renderer?.onOpenAddress,
+      view: (id) => this.#subscriptions.get(id)?.view,
+      subscribe: (view) => {
+        // A rehearsal belongs to the space that opened it.
+        const page = this.#page === undefined
+          ? undefined
+          : this.#subscriptions.get(this.#page)?.view;
+        this.subscribe({
+          ...view,
+          branch: page?.space === view.space ? page.branch : undefined,
+        });
+      },
+      unmount: (id) => this.unmount(id),
+      next: () => {
+        if (this.#subscriptions.size >= 256) return;
+        if (options.nextPartId) return options.nextPartId();
+        while (this.#usedSubIds.has(next)) next--;
+        return next--;
+      },
+    });
     this.#renderer = new Renderer(options.document, options.root, {
       bindEditor: (...args) => this.#bindEditor(...args),
       ...options.renderer,
+      parts: this.#parts,
+      guestSpace: (id) => this.#subscriptions.get(id)?.view.space,
       isPage: (id) => id === this.#page,
       files: (id) => {
         const view = this.#subscriptions.get(id)?.view;
@@ -537,7 +680,9 @@ export class RowClientHost {
               this.#guestCalls.set(id, finish);
               return;
             }
-            const refusal = result?.changes.find((c) => c.kind === "Refused");
+            // A notice about lost text is not about this call.
+            const refusal = result?.changes.filter((c) => c.kind === "Refused")
+              .find((c) => c.reason !== textLost);
             if (result && !refusal) return finish({ kind: "committed" });
             finish({
               kind: "refused",
@@ -590,9 +735,10 @@ export class RowClientHost {
       throw new Error("Subscription number already used");
     }
     this.#usedSubIds.add(view.subId);
-    this.#page ??= view.subId;
+    if (view.page === undefined) this.#page ??= view.subId;
     const sub: Subscription = {
       view: { ...view, parameters: view.parameters.slice() },
+      selected: { subId: view.subId, view: view.view },
       window: copyWindow(view.window),
       loading: false,
       includeChanges: view.includeChanges,
@@ -602,8 +748,24 @@ export class RowClientHost {
     if (this.#recoveringSubs.size) {
       this.#recoveringSubs.set(view.subId, view.space);
     }
+    // A new part needs no state from the worker. Ask for it while the
+    // worker checks the page's drawing. Its reply still queues behind the page.
+    if (
+      view.page && this.#page !== undefined &&
+      this.#awaitsCore(this.#subscriptions.get(this.#page))
+    ) {
+      try {
+        this.#request(sub, "subscribe");
+      } catch (error) {
+        this.#fail(error);
+      }
+      return;
+    }
     this.#enqueue(() => {
-      if (!this.#restoringConnection && !sub.request) {
+      if (
+        this.#subscriptions.has(view.subId) && !this.#restoringConnection &&
+        !sub.request
+      ) {
         this.#request(sub, "subscribe");
       }
     });
@@ -801,6 +963,7 @@ export class RowClientHost {
       });
       return positions && {
         positions,
+        selected: sub.selected,
         render: render && bindings ? { seq: render.seq, bindings } : undefined,
       };
     };
@@ -905,10 +1068,11 @@ export class RowClientHost {
             const review = describe(positions, target.owningRow ?? instance);
             return templateEvidence(
               shown,
-              sub.view,
+              sub.selected,
               positions,
               gesturePayload(review, values, time),
               target.path,
+              target.acts,
             );
           };
           const waits = () =>
@@ -939,7 +1103,7 @@ export class RowClientHost {
           pinned = pin();
         }
         if (!pinned || (direct && !pinned.render)) return;
-        const { positions, render } = pinned;
+        const { positions, render, selected } = pinned;
         // The server would refuse a text that it does not have.
         if (disclosure() === "superseded") return this.#refusePress(target);
         const confirmation = confirm(describe(positions, owningRow));
@@ -976,10 +1140,11 @@ export class RowClientHost {
         const evidence = render
           ? templateEvidence(
             render,
-            sub.view,
+            selected,
             positions,
             proof.payload,
             target.path,
+            target.acts,
           )
           : encodeSignedGestureEvidence(proof);
         submitted = true;
@@ -1030,9 +1195,9 @@ export class RowClientHost {
         confirmed = gesture;
         // The gesture enters in this job, the first after a prepared preview,
         // which another job would make invalid.
-        this.#enqueue(() => {
+        this.#enqueue(this.#gestureJob(() => {
           if (this.#takeWaiting()) return this.#queue.shift()!.run();
-        });
+        }));
       },
     };
   }
@@ -1167,6 +1332,8 @@ export class RowClientHost {
     };
     const press = proof instanceof Uint8Array ? undefined : proof;
     const order = ++this.#gestures;
+    const view = this.#subscriptions.get(event.subId)?.view;
+    if (view) this.#unentered.set(event, view);
     const earlier = this.#pressed;
     const answered = earlier?.id !== undefined && !this.#awaits(earlier);
     const madeAt = this.#clock.now();
@@ -1184,6 +1351,8 @@ export class RowClientHost {
         ? first
         : undefined;
     };
+    const drawing = this.#drawing;
+    const place = drawing && this.#renderer.place(event.instance);
     edits.start(event);
     // A press that waits in the line also shows nothing of what it does.
     const signs = this.#renderer.pendingSigns;
@@ -1192,11 +1361,30 @@ export class RowClientHost {
       event,
       (callback, delayMs) => this.#scheduler.delay(callback, delayMs),
     );
+    let observer = this.#options.onGesture?.(event);
+    const finishGesture = (result?: SubmitResult) => {
+      const last = observer;
+      observer = undefined;
+      last?.finish(result);
+    };
+    let wait: GestureWait | undefined;
+    let ended = false;
+    const end = () => {
+      ended = true;
+      if (!this.#closing) this.#unentered.delete(event);
+      finishGesture();
+      edits.finish(event);
+      signs.finish(event);
+    };
     const submit = () => {
       const { core, codec } = this.#options;
-      if (this.#closing || signal?.aborted || current?.() === false) {
-        return edits.finish(event);
-      }
+      const waited = wait;
+      wait = undefined;
+      if (
+        this.#closing || ended || signal?.aborted ||
+        // The core looks for the control of a press that has waited.
+        !waited && current?.() === false
+      ) return edits.finish(event);
       let evidence = proof instanceof Uint8Array ? proof : undefined;
       let entered: EnteredPress | undefined;
       if (press) {
@@ -1217,9 +1405,25 @@ export class RowClientHost {
         entered = { event, target: press.target, last: order };
         this.#pressed = entered;
       }
+      // The same number can be another row on the screen that the core drew
+      // instead of the server's.
+      const replaced = drawing?.replaced;
+      const instance = replaced ? this.#renderer.find(place) : event.instance;
+      if (instance === undefined) {
+        edits.finish(event);
+        giveBack();
+        submitted?.();
+        // A person who left the view needs no message about it.
+        if (this.#subscriptions.has(event.subId)) this.#refuseChanged();
+        return;
+      }
       let bytes: Bytes;
       try {
-        bytes = codec.encodeGesture(event, this.#baselines - baselines);
+        bytes = codec.encodeGesture(
+          { ...event, instance },
+          replaced ? 0 : this.#baselines - baselines,
+          waited?.number,
+        );
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
         submitted?.();
@@ -1246,7 +1450,11 @@ export class RowClientHost {
           this.#activations.set(invocation.clientEventId, { subId, mounted });
         }
         if (entered) entered.id = invocation.clientEventId;
-        this.#options.onInvocation?.(invocation.clientEventId, madeAt);
+        this.#options.onInvocation?.(
+          invocation.clientEventId,
+          madeAt,
+          event.controlName,
+        );
         const delivery = epoch === this.#recoveryEpoch
           ? shown.get(subId)
           : undefined;
@@ -1258,6 +1466,15 @@ export class RowClientHost {
           sub.positions?.generation ?? 0n,
           independentOf,
         );
+        this.#unentered.delete(event);
+        if (this.#options.transport.requiresStoredOwner) {
+          const { space, instance } = sub.view;
+          this.#insertionsBeforeEvent.set(invocation.clientEventId, {
+            before: this.#renderer.insertions,
+            space,
+            instance,
+          });
+        }
         signs.sent(event, invocation.clientEventId);
         if (epoch === this.#recoveryEpoch && this.#connected) {
           if (displays.start(event, invocation.clientEventId)) {
@@ -1287,7 +1504,41 @@ export class RowClientHost {
         "submit",
         () => core.submit(bytes, now, undefined, () => dispatched = true),
         (payload) => {
-          const result = codec.decodeSubmit(payload);
+          let result = codec.decodeSubmit(payload);
+          this.#held = this.#held.filter((press) => press.wait !== waited);
+          if (
+            result.wait && (ended || this.#closing || signal?.aborted ||
+              !this.#subscriptions.has(result.wait.subId))
+          ) {
+            displays.discard(event);
+            end();
+            return submitted?.();
+          }
+          // A press can wait again for others. If this host knows none of
+          // them, no answer would end the wait.
+          if (result.wait && (!waited || this.#open(result.wait))) {
+            wait = result.wait;
+            this.#held.push({ wait, run, end });
+            observer?.waiting(true);
+            return this.#apply(result);
+          }
+          // A guest needs the outcome even when the page omits its notice.
+          const outcome = result.wait ? undefined : result;
+          if (waited && !result.event) {
+            // The page has changed. A repeated press needs no message, since
+            // the first one did what the person wanted, or told why not.
+            const changes = result.changes.filter((change) =>
+              change.kind !== "Refused" || change.event !== undefined ||
+              change.reason.class !== "evidence"
+            );
+            if (
+              !waited.repeats &&
+              (result.wait || changes.length < result.changes.length)
+            ) {
+              this.#refuseChanged();
+            }
+            result = { ...result, changes };
+          }
           if (preview && dispatched) {
             if (
               !result.event || result.subId !== preview.subId ||
@@ -1304,7 +1555,8 @@ export class RowClientHost {
               return submitted?.();
             }
           }
-          submitted?.(result);
+          finishGesture(outcome);
+          submitted?.(outcome);
           if (result.event) {
             edits.sent(event, result.event.clientEventId);
             texts.sent(event, result.event.clientEventId, result.subId);
@@ -1338,9 +1590,29 @@ export class RowClientHost {
       }
       return reply;
     };
+    // A filter can first show a predicted row well after the press that
+    // created it. The signed target needs its stored ID (CLIENT-39). Wait
+    // only for events of this instance that preceded the item's appearance.
+    const inserted = this.#insertionsBeforeEvent.size
+      ? this.#renderer.insertedAt(event.instance)
+      : undefined;
+    const waitsForItem = () => {
+      if (inserted === undefined) return false;
+      const view = this.#subscriptions.get(event.subId)?.view;
+      if (!view) return false;
+      for (
+        const { before, space, instance } of this.#insertionsBeforeEvent
+          .values()
+      ) {
+        if (before >= inserted) break;
+        if (space === view.space && instance === view.instance) return true;
+      }
+      return false;
+    };
+    const predictedItem = waitsForItem();
     const gesture: Gesture = {
       waits: () =>
-        this.#drawing !== undefined ||
+        this.#drawing !== undefined || predictedItem && waitsForItem() ||
         press !== undefined && epoch === this.#recoveryEpoch &&
           (this.#awaits(repeated()) || press.waits()),
       run: () => {
@@ -1348,19 +1620,43 @@ export class RowClientHost {
         // the gesture. The reply to the gesture would not say so.
         const first = this.#drawing ? this.#tick() : undefined;
         if (first) return first.then(() => gesture.run());
-        if (this.#line.keep(gesture)) return;
-        // The reply to a gesture also contains what the core has yet to
-        // paint. Paint that first, so that it cannot pass for the gesture's
-        // result. A press then also names a new row as the server does.
-        const painted = edits.open || press ? this.#tick() : undefined;
-        const entered = painted ? painted.then(submit) : submit();
-        // The sign of a gesture that made no event ends here.
-        if (entered) return entered.finally(() => signs.finish(event));
-        signs.finish(event);
+        return this.#line.keep(gesture) ? undefined : run();
       },
     };
+    const run = () => {
+      // The reply to a gesture also contains what the core has yet to paint.
+      // Paint that first, so that it cannot pass for the gesture's result. A
+      // press then also names a new row as the server does, and one that has
+      // waited uses the values that the page shows now.
+      const waited = wait;
+      if (waited) observer?.waiting(false);
+      const finish = (failed = false) => {
+        // The sign of a gesture that made no event ends here.
+        if (!wait) {
+          if (!failed) this.#unentered.delete(event);
+          signs.finish(event);
+          finishGesture();
+        }
+        this.#held = this.#held.filter((press) => press.wait !== waited);
+      };
+      let entered;
+      try {
+        const painted = edits.open || press || predictedItem || wait
+          ? this.#tick()
+          : undefined;
+        entered = painted ? painted.then(submit) : submit();
+      } catch (error) {
+        finish(true);
+        throw error;
+      }
+      if (!entered) return finish();
+      return entered.then(() => finish(), (error) => {
+        finish(true);
+        throw error;
+      });
+    };
     if (turn) turn.end(gesture);
-    else this.#enqueue(gesture.run);
+    else this.#enqueue(this.#gestureJob(gesture.run));
   }
 
   /** Whether the event of an earlier press still needs its answer. */
@@ -1376,6 +1672,7 @@ export class RowClientHost {
     if (!sub) return;
     this.#subscriptions.delete(subId);
     if (this.#page === subId) {
+      this.#heldPlanHashes = [];
       // A branch change opens a new page on this host. Existing parts
       // keep their own subscriptions and cannot take over the document.
       this.#page = undefined;
@@ -1387,6 +1684,7 @@ export class RowClientHost {
       if (a.subId === subId) this.#activations.delete(id);
     }
     this.#pending.retire(subId);
+    this.#dropHeld(subId);
     this.#renderer.sentTexts.retire(subId);
     this.#clearInactiveDisplays();
     this.#cancelEventRetry?.();
@@ -1400,6 +1698,7 @@ export class RowClientHost {
         () => core.unsubscribe({ kind: "subscription", subId }),
         (payload) => {
           this.#apply(codec.decodeChanges(payload));
+          this.#parts.retired(subId);
           this.#dirty = true;
           return this.#resumeAfterBaseline(this.#recoveryEpoch);
         },
@@ -1407,10 +1706,60 @@ export class RowClientHost {
     });
   }
 
+  /**
+   * Waits until the core has turned the gestures of the person into events, so
+   * that `close()` can give them to a journal. A gesture that waits for the
+   * answer to an earlier one is left out. Returns nothing if there is no
+   * gesture to wait for, or if the core has not answered a delivery yet: its
+   * download can take forever. The wait ends without the events if the host
+   * closes, which it does when the core fails. `unentered` then has the
+   * gestures.
+   */
+  gesturesEntered(): Promise<void> | undefined {
+    if (this.#closing || !this.#applied || !this.#entering) return;
+    this.#entered ??= Promise.withResolvers<void>();
+    return this.#entered.promise;
+  }
+
+  /**
+   * The gestures that the core has not turned into events, oldest first. It
+   * keeps those that the host had when it closed.
+   */
+  get unentered(): { event: RenderEvent; view: ViewSubscription }[] {
+    return Array.from(this.#unentered, ([event, view]) => ({ event, view }));
+  }
+
+  /** Counts a gesture as entering until `run` has ended. */
+  #gestureJob(run: Job["run"]): Job["run"] {
+    this.#entering++;
+    const end = () => {
+      this.#entering--;
+    };
+    return () => {
+      let entered: void | Promise<void>;
+      try {
+        entered = run();
+      } catch (error) {
+        end();
+        throw error;
+      }
+      if (entered) return entered.finally(end);
+      end();
+    };
+  }
+
+  /** Ends the wait for gestures once none is entering. */
+  #checkEntered(): void {
+    if (this.#entering) return;
+    this.#entered?.resolve();
+    this.#entered = undefined;
+  }
+
   /** Releases the session, rendered DOM, listeners, and scheduled work. */
   close(): Promise<void> {
     if (this.#closing) return this.#closing;
-    this.#journalUnsent();
+    this.#entered?.resolve();
+    this.journalUnsent();
     // Cleanup can dispose the renderer once a synchronous callback returns.
     this.#closing = Promise.resolve().then(() => this.#releaseSession());
     this.#cancelPreview?.();
@@ -1437,7 +1786,7 @@ export class RowClientHost {
    * Gives a journal the events that wait here for a connection or a baseline.
    * It outlives this host and sends them on the next connection.
    */
-  #journalUnsent(): void {
+  journalUnsent(): void {
     if (!this.#options.recoverEvents) return;
     for (const bytes of this.#pending.neverSent) {
       this.#options.transport.send(bytes);
@@ -1447,6 +1796,7 @@ export class RowClientHost {
   async #releaseSession(): Promise<void> {
     const { releaseCore, onError } = this.#options;
     try {
+      this.#subscribed.resolve();
       this.#removeTransportListener();
       this.#cancelTurn?.();
       this.#cancelFrame?.();
@@ -1456,6 +1806,7 @@ export class RowClientHost {
       this.#subscriptions.clear();
       this.#usedSubIds.clear();
       this.#pending.clear();
+      for (const press of this.#held.splice(0)) press.end();
       this.#heldPlanHashes = [];
       this.#deliveringOutcomes = [];
       this.#recoveringSubs.clear();
@@ -1551,9 +1902,9 @@ export class RowClientHost {
    * core lists the caret rooms of this view alone.
    */
   #inView({ place }: BoundEditor): boolean {
-    const view = place && this.#subscriptions.get(place.subId)?.view;
-    return !!view && view.view === place.view &&
-      view.instance === place.instance;
+    const sub = place && this.#subscriptions.get(place.subId);
+    return !!sub && sub.selected.view === place.view &&
+      sub.view.instance === place.instance;
   }
 
   /** Keeps the view unsettled until an editor's work is done. */
@@ -1718,7 +2069,7 @@ export class RowClientHost {
     this.#markShown();
     this.#activations.clear();
     this.#renderer.pendingDisplays.clear();
-    this.#recoveryEpoch++;
+    this.#startRecovery();
     const interruptedDrain = !connected && this.#drainingDeferredFrame;
     const recovering = this.#recoveringSubs.size > 0 || interruptedDrain;
     this.#recoveringSubs.clear();
@@ -1743,6 +2094,7 @@ export class RowClientHost {
       this.#enqueue(() => {});
       return;
     }
+    if (reason !== "positionReset") this.#pending.nextSession();
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {
       // A sequence gap or a position reset keeps the socket session. Only
@@ -1751,43 +2103,79 @@ export class RowClientHost {
         this.#enqueue(() => {
           // An in-flight First can establish the session after disconnect.
           if (!this.#subscriptions.size && !this.#sessionId) return;
-          const control = new FrameWriter();
-          control.messageKind(0x47);
-          return this.#enter(
-            "deliver",
-            () => core.deliver(control.finish()),
-            (payload) => {
-              for (const sub of this.#subscriptions.values()) {
-                // The last session may have ended before it corrected a view.
-                sub.sessionValues &&= new Uint8Array();
-              }
-              if (!payload.length) return;
-              const read = new FrameReader(payload, "payload");
-              read.list(() => {
-                const sub = this.#subscriptions.get(read.u32());
-                const values = read.blob().slice();
-                const provenance = read.blob().slice();
-                if (sub) {
-                  sub.sessionValues = values;
-                  sub.provenance = provenance;
-                }
-              });
-              read.end();
-            },
-          );
+          return this.#askForValues(undefined, (values) => {
+            for (const [subId, sub] of this.#subscriptions) {
+              // The last session may have ended before it corrected a view.
+              const tab = values.get(subId);
+              // A refusal at a limit left no view to ask on this connection.
+              if (!tab && !sub.confirmedWindow && sub.sessionValues) continue;
+              sub.sessionValues = tab?.values ??
+                (sub.sessionValues && new Uint8Array());
+              sub.provenance = tab?.provenance;
+            }
+          });
         });
       }
-      this.#recoverJournal();
+      this.#recoverJournal(reason !== "positionReset");
     }
     this.#enqueue(() => {
-      for (const sub of this.#subscriptions.values()) {
-        this.#request(sub, "subscribe");
-      }
-      this.#connectEditors();
+      this.#subscribeAgain();
       this.#recoverPending();
       this.#restoringConnection = false;
       return this.#resumeAfterBaseline(this.#recoveryEpoch);
     }, true);
+  }
+
+  /**
+   * Helper for subscribing again, which asks the core for the values that the
+   * tab gave to its own fields. Without a view, the session has ended.
+   */
+  #askForValues(
+    subId: number | undefined,
+    accept: (
+      values: ReadonlyMap<number, { values: Bytes; provenance: Bytes }>,
+    ) => void,
+  ) {
+    const body = new FrameWriter("payload");
+    if (subId !== undefined) body.u32(subId);
+    const control = new FrameWriter();
+    control.u8(0x47);
+    control.blob(body.finish());
+    return this.#enter(
+      "deliver",
+      () => this.#options.core.deliver(control.finish()),
+      (payload) => {
+        const values = new Map<number, { values: Bytes; provenance: Bytes }>();
+        if (payload.length) {
+          const read = new FrameReader(payload, "payload");
+          read.list(() =>
+            values.set(read.u32(), {
+              values: read.blob().slice(),
+              provenance: read.blob().slice(),
+            })
+          );
+          read.end();
+        }
+        accept(values);
+      },
+    );
+  }
+
+  /** Ends what the last recovery still waits for. */
+  #startRecovery() {
+    this.#recoveryEpoch++;
+    this.#subscribed.resolve();
+    this.#opening.clear();
+    this.#subscribed = Promise.withResolvers();
+  }
+
+  #subscribeAgain() {
+    for (const sub of this.#subscriptions.values()) this.#opening.add(sub);
+    if (!this.#opening.size) this.#subscribed.resolve();
+    for (const sub of this.#subscriptions.values()) {
+      this.#request(sub, "subscribe");
+    }
+    this.#connectEditors();
   }
 
   #recoverPending() {
@@ -1813,11 +2201,15 @@ export class RowClientHost {
   }
 
   /** Fences journal retries immediately, even while a worker call delays resubscription. */
-  #recoverJournal() {
+  #recoverJournal(newSession: boolean) {
     const epoch = this.#recoveryEpoch;
-    void this.#options.recoverEvents?.((outcome, problem) => {
-      this.#recovered(outcome, problem, true);
-    }).catch((error) => {
+    void this.#options.recoverEvents?.(
+      (outcome, problem) => {
+        this.#recovered(outcome, problem, true);
+      },
+      newSession,
+      this.#subscribed.promise,
+    ).catch((error) => {
       if (epoch === this.#recoveryEpoch) this.#fail(error);
     });
   }
@@ -1845,6 +2237,7 @@ export class RowClientHost {
       outcomes: [outcome],
     };
     const bytes = encodeMessage(frame);
+    this.#answers.add(outcome);
     this.#receiveView(frame, bytes, bytes.byteLength, journaled);
     // The core may be awaiting a baseline. Release the host queue before
     // reporting a failure to a handler that can throw.
@@ -1858,7 +2251,10 @@ export class RowClientHost {
 
   async #queryOutcome(event: EventMessage, epoch: number) {
     const requestId = this.#requestId();
-    const query = await outcomeQuery(requestId, event);
+    const [query] = await Promise.all([
+      outcomeQuery(requestId, event),
+      this.#subscribed.promise,
+    ]);
     if (this.#closing || epoch !== this.#recoveryEpoch) return;
     this.#lookup(query, event);
   }
@@ -1944,6 +2340,14 @@ export class RowClientHost {
         }
         const id = origin.clientEventId;
         if (!this.#pending.spaceFor(id)) return;
+        if (
+          message.kind === "refusal"
+            ? message.reason === "refused" && message.code === "unknown"
+            : message.state.kind === "unknown"
+        ) {
+          this.#recovered({ kind: "unknown", clientEventId: id });
+          return;
+        }
         if (message.kind === "refusal") {
           const problem =
             message.reason === "refused" && message.code === "not-found"
@@ -2032,6 +2436,16 @@ export class RowClientHost {
     deliveryBytes: number,
     journaled = false,
   ): void {
+    // The journal can settle while this frame waits for another view. Keep
+    // the answer with the outcome through any partition of the frame.
+    if (message.kind === "frame") {
+      for (const outcome of message.outcomes) {
+        const id = outcome.clientEventId;
+        if (this.#options.awaitingOutcome?.(id) ?? this.#pending.isHeld(id)) {
+          this.#answers.add(outcome);
+        }
+      }
+    }
     const live = message.kind === "first" && baselineMode.get(bytes) === "live";
     const response =
       !live && (message.kind === "first" || message.kind === "refusal")
@@ -2063,12 +2477,26 @@ export class RowClientHost {
     if (message.kind === "frame") {
       for (const end of message.refusals ?? []) {
         const sub = this.#subscriptions.get(end.subId);
+        if (sub?.opened === end.requestId) {
+          // The pattern can have a new version, whose view the server gives to
+          // a new subscription. It refuses that one if the person has lost
+          // access, or if the instance is gone.
+          this.#request(sub, "subscribe");
+          continue;
+        }
         if (!sub || sub.request && sub.request.requestId !== end.requestId) {
           continue;
         }
-        this.#journalUnsent();
-        this.unmount(end.subId);
-        this.#options.onSubscriptionRefused?.(end.subId, "subscribe");
+        this.journalUnsent();
+        if (!this.#parts.refused(end.subId, end.code)) {
+          this.unmount(end.subId);
+          this.#options.onSubscriptionRefused?.(
+            end.subId,
+            "subscribe",
+            undefined,
+            end.code,
+          );
+        }
       }
       for (const delta of message.deltas) {
         if (this.#catchUp(delta) && this.#recoveringSubs.has(delta.subId)) {
@@ -2078,7 +2506,7 @@ export class RowClientHost {
       }
     }
     if (message.kind === "frame" && this.#awaitingRecoveryAnchor) {
-      this.#deferFrame({ ...message, deltas: [] }, deliveryBytes, journaled);
+      this.#deferFrame(this.#receiptsOnly(message), deliveryBytes, journaled);
       return;
     }
     const epoch = this.#recoveryEpoch;
@@ -2086,7 +2514,9 @@ export class RowClientHost {
     // Only the complete frame on the negotiated connection can opt in.
     const mountReuse = message.kind === "frame" && bytes[5] === 5 &&
       message.deltas.length === 1 &&
-      this.#options.transport.welcome?.offers?.includes("mount-reuse") === true;
+      (this.#options.mountReuse === true ||
+        this.#options.transport.welcome?.offers?.includes("mount-reuse") ===
+          true);
     const isolated = message.kind === "frame" &&
       this.#options.core.deliverAndTick !== undefined &&
       !this.#running && !this.#queue.length && !this.#recoveringSubs.size &&
@@ -2095,6 +2525,35 @@ export class RowClientHost {
     this.#enqueue(
       () => {
         if (response && !this.#matchesRequest(response)) return;
+        // An embedded page owns its notice and teardown.
+        if (response?.kind === "refusal" && response.reason === "refused") {
+          const sub = this.#subscriptions.get(response.subId);
+          if (sub?.view.page !== undefined) {
+            if (sub.request?.kind === "window") {
+              this.#refusal(response);
+            } else if (response.code === "budget") {
+              // Remove the drawing locally. The server keeps the subscription
+              // number and tells this part when it can ask again.
+              const { core, codec } = this.#options;
+              const { subId, bound } = response;
+              this.#refusal(response);
+              return this.#enter(
+                "unsubscribe",
+                () => core.unsubscribe({ kind: "subscription", subId }),
+                (payload) => {
+                  this.#apply(codec.decodeChanges(payload));
+                  this.#parts.destination(subId);
+                  this.#parts.windowNotice(subId, viewRefusalMessage(bound));
+                  this.#dirty = true;
+                  return this.#resumeAfterBaseline(epoch);
+                },
+              );
+            } else {
+              this.#parts.refused(response.subId, response.code);
+            }
+            return;
+          }
+        }
         if (
           live && (!this.#subscriptions.has(message.subId) ||
             this.#recoveringSubs.has(message.subId))
@@ -2112,6 +2571,11 @@ export class RowClientHost {
             this.#deferFrame(deferred, deliveryBytes, journaled, mountReuse);
           }
         }
+        const opening = delivery.kind === "first" && !live &&
+            this.#subscriptions.get(delivery.subId)?.opened === undefined &&
+            !this.#recoveringSubs.size && !this.#deferredFrames.size
+          ? delivery.subId
+          : undefined;
         return this.#deliver(
           delivery,
           epoch,
@@ -2120,7 +2584,7 @@ export class RowClientHost {
               response ||
               delivery.kind === "frame" &&
                 delivery.deltas.some((delta) => delta.requestId !== undefined)
-            ) return this.#resumeAfterBaseline(epoch);
+            ) return this.#resumeAfterBaseline(epoch, opening);
             this.#flushEvents();
             this.#requestPaint();
           },
@@ -2172,6 +2636,7 @@ export class RowClientHost {
     const recoveringSpaces = new Set(this.#recoveringSubs.values());
     const deltas: SubscriptionDelta[] = [];
     const deferredDeltas: SubscriptionDelta[] = [];
+    const covered = new Set<number>();
     for (const delta of message.deltas) {
       const sub = this.#subscriptions.get(delta.subId);
       // A replacement baseline covers deltas for its view up to that point.
@@ -2180,7 +2645,10 @@ export class RowClientHost {
         deltas.push(delta);
         continue;
       }
-      if (this.#recoveringSubs.has(delta.subId)) continue;
+      if (this.#recoveringSubs.has(delta.subId)) {
+        covered.add(delta.subId);
+        continue;
+      }
       if (
         delta.requestId !== undefined &&
         (sub.request?.kind !== "window" ||
@@ -2194,6 +2662,14 @@ export class RowClientHost {
     const outcomes: EventOutcome[] = [];
     const deferredOutcomes: EventOutcome[] = [];
     for (const outcome of message.outcomes) {
+      // The recovery frame can settle a press while its plain receipt
+      // waits for the worker. Only the first reports the commit.
+      if (
+        outcome.kind === "committed" && this.#answers.has(outcome) &&
+        this.#pending.spaceFor(outcome.clientEventId) === undefined
+      ) continue;
+      const sub = this.#pending.subscriptionOf(outcome.clientEventId);
+      if (sub !== undefined && covered.has(sub)) this.#answers.add(outcome);
       const space = outcomeSpaces?.get(outcome.clientEventId) ??
         this.#pending.spaceFor(outcome.clientEventId);
       const target = space !== undefined && recoveringSpaces.has(space)
@@ -2248,20 +2724,25 @@ export class RowClientHost {
     const { core, codec } = this.#options;
     if (delivery.kind === "frame") this.#deliveringOutcomes = delivery.outcomes;
     const ordinal = this.#applied + 1n;
-    const mode =
-      mountReuse && delivery.kind === "frame" && delivery.deltas.length === 1 &&
-        epoch === this.#recoveryEpoch &&
-        this.#subscriptions.get(delivery.deltas[0]!.subId)?.policyEpoch ===
-          epoch
-        ? "mountReuse"
-        : action === "replay"
-        ? "replay"
-        : delivery.kind === "refusal" &&
-            this.#subscriptions.get(delivery.subId)?.request?.kind === "window"
-        ? "windowRefusal"
-        : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
-        ? "replacement"
-        : "live";
+    const answer = delivery.kind === "frame" &&
+        delivery.outcomes.some((outcome) => this.#answers.has(outcome))
+      ? delivery.outcomes.map((outcome) => this.#answers.has(outcome))
+      : undefined;
+    const reuse = mountReuse && delivery.kind === "frame" &&
+      delivery.deltas.length === 1 && epoch === this.#recoveryEpoch &&
+      this.#subscriptions.get(delivery.deltas[0]!.subId)?.policyEpoch === epoch;
+    const mode = reuse
+      ? answer ? "answerWithMounts" : "mountReuse"
+      : answer
+      ? "answer"
+      : action === "replay"
+      ? "replay"
+      : delivery.kind === "refusal" &&
+          this.#subscriptions.get(delivery.subId)?.request?.kind === "window"
+      ? "windowRefusal"
+      : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
+      ? "replacement"
+      : "live";
     // Receipts can survive a replacement baseline. Their discarded deltas
     // may refer to child windows that no longer exist in this core.
     if (
@@ -2283,20 +2764,7 @@ export class RowClientHost {
         if (kept) baselineMode.set(passed, kept);
       }
     }
-    const fragment = codec.encodeDelivery(passed, ordinal, mode);
-    if (drawn && delivery.kind === "first") {
-      // A press can precede the worker's reply for the page already on screen.
-      if (epoch === this.#recoveryEpoch) {
-        const seq = this.#renderSequences.get(delivery.rows) ?? delivery.seq;
-        this.#shown = new Map(this.#shown).set(delivery.subId, seq);
-      }
-      this.#apply(drawn);
-      this.#drawing = {
-        subId: delivery.subId,
-        replaced: false,
-        checks: [],
-      };
-    }
+    const fragment = codec.encodeDelivery(passed, ordinal, mode, answer);
     const accept = (payload: Bytes) => {
       this.#heldPlanHashes = [
         ...codec.decodeDelivery(
@@ -2319,15 +2787,42 @@ export class RowClientHost {
         return done?.();
       });
     }
-    return this.#enter("deliver", () => core.deliver(fragment), (payload) => {
+    const deliver = () => {
+      // Let the worker check the drawing while the host mounts it. The
+      // reply still enters the host only after the drawing owns its gestures.
+      const reply = core.deliver(fragment);
+      if (!drawn || delivery.kind !== "first") return reply;
+      try {
+        // A press can precede the worker's reply for the page already on screen.
+        if (epoch === this.#recoveryEpoch) {
+          const seq = this.#renderSequences.get(delivery.rows) ?? delivery.seq;
+          this.#shown = new Map(this.#shown).set(delivery.subId, seq);
+        }
+        this.#apply(drawn);
+        this.#drawing = {
+          subId: delivery.subId,
+          plan: delivery.identifiers.length
+            ? firstPlan(new FrameReader(delivery.identifiers, "payload"))
+            : undefined,
+          replaced: false,
+          checks: [],
+        };
+      } catch (error) {
+        // A failed mount ends the session, including any outstanding call.
+        if (reply instanceof Promise) reply.catch(() => {});
+        throw error;
+      }
+      return reply;
+    };
+    return this.#enter("deliver", deliver, (payload) => {
       accept(payload);
       this.#dirty = true;
       return done?.();
-    });
+    }, delivery.kind === "first" ? { baseline: delivery.subId } : undefined);
   }
 
   /** Releases a space's deferred frames before scheduling paint or replay. */
-  #resumeAfterBaseline(epoch: number): void | Promise<void> {
+  #resumeAfterBaseline(epoch: number, opening?: number): void | Promise<void> {
     if (this.#closing || epoch !== this.#recoveryEpoch) return;
     for (const frame of this.#deferredFrames) {
       const { ready, deferred } = this.#partitionFrame(
@@ -2356,6 +2851,30 @@ export class RowClientHost {
       if (this.#closing || epoch !== this.#recoveryEpoch) return;
     }
     this.#flushEvents();
+    // A worker tick takes another round trip. Start it as soon as the
+    // opening replies have drained so the browser can observe the page's
+    // parts on the next frame. A slow part never holds up its siblings.
+    if (
+      opening !== undefined && this.#options.core.deliverAndTick &&
+      !this.#closing
+    ) {
+      // A tick queued by the frame can sit behind replies for the next
+      // screen. Paint the visible parts now. The queued tick will see only
+      // work received after this paint.
+      const visible = this.#parts.openedOnScreen(opening);
+      if (!visible && (this.#tickQueued || this.#queue.length)) {
+        return this.#requestPaint();
+      }
+      for (const sub of this.#subscriptions.values()) {
+        if (
+          sub.view.page !== undefined && sub.opened === undefined &&
+          (!visible || this.#parts.openedOnScreen(sub.view.subId))
+        ) {
+          return this.#requestPaint();
+        }
+      }
+      return this.#tick();
+    }
     this.#requestPaint();
   }
 
@@ -2365,12 +2884,23 @@ export class RowClientHost {
     this.#deferredDeliveryBytes -= frame.deliveryBytes;
   }
 
+  /** The page keeps the receipt of a press even when a baseline replaces
+   * its delta during recovery of a sibling view. */
+  #coveredByBaseline(message: FrameMessage, subId: number) {
+    for (const outcome of message.outcomes) {
+      if (this.#pending.subscriptionOf(outcome.clientEventId) === subId) {
+        this.#answers.add(outcome);
+      }
+    }
+  }
+
   /** Discards older deltas covered by a live baseline during sibling recovery. */
   #discardDeferredDeltas(subId: number): void {
     for (const frame of this.#deferredFrames) {
       const { message } = frame;
       const deltas = message.deltas.filter((delta) => delta.subId !== subId);
       if (deltas.length === message.deltas.length) continue;
+      this.#coveredByBaseline(message, subId);
       // Any surviving fragment still retains the original delivery buffer.
       if (deltas.length || message.outcomes.length) {
         frame.message = { ...message, deltas };
@@ -2407,7 +2937,7 @@ export class RowClientHost {
     }
     this.#activations.clear();
     this.#renderer.pendingDisplays.clear();
-    this.#recoveryEpoch++;
+    this.#startRecovery();
     this.#lastSeq = gap.seq;
     this.#awaitingRecoveryAnchor = true;
     this.#restoringConnection = true;
@@ -2416,22 +2946,26 @@ export class RowClientHost {
     this.#discardQueuedDeliveries();
     if (gap.kind === "frame" && gap.outcomes.length) {
       if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
-      this.#deferFrame({ ...gap, deltas: [] }, deliveryBytes);
+      this.#deferFrame(this.#receiptsOnly(gap), deliveryBytes);
     }
     for (const sub of this.#subscriptions.values()) {
       this.#recoveringSubs.set(sub.view.subId, sub.view.space);
       this.#cancelRequest(sub, true);
     }
     this.#enqueue(() => {
-      for (const sub of this.#subscriptions.values()) {
-        this.#request(sub, "subscribe");
-      }
-      this.#connectEditors();
+      this.#subscribeAgain();
       this.#recoverPending();
       this.#restoringConnection = false;
       this.#flushEvents();
     }, true);
-    this.#recoverJournal();
+    this.#recoverJournal(false);
+  }
+
+  /** A replacement baseline can contain these presses. Without their deltas
+   * the tab has only their receipts, just as after an outcome query. */
+  #receiptsOnly(message: FrameMessage): FrameMessage {
+    for (const outcome of message.outcomes) this.#answers.add(outcome);
+    return { ...message, deltas: [] };
   }
 
   /** Discards deliveries from the old epoch and carries replies into recovery. */
@@ -2440,13 +2974,13 @@ export class RowClientHost {
     // survive until the host applies them after the replacement baseline.
     const outcomesOnly = (
       { message, journaled }: RecoveryFrame,
-    ): FrameMessage => ({
-      ...message,
-      deltas: [],
-      outcomes: interruptedDrain && !journaled
-        ? message.outcomes.filter(({ kind }) => kind !== "committed")
-        : message.outcomes,
-    });
+    ): FrameMessage =>
+      this.#receiptsOnly({
+        ...message,
+        outcomes: interruptedDrain && !journaled
+          ? message.outcomes.filter(({ kind }) => kind !== "committed")
+          : message.outcomes,
+      });
     for (const frame of this.#deferredFrames) {
       const message = outcomesOnly(frame);
       if (message.outcomes.length) frame.message = message;
@@ -2517,7 +3051,15 @@ export class RowClientHost {
           for (const check of this.#drawing?.checks ?? []) check();
           this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
-          sub.heldPlanHashes = this.#heldPlanHashes;
+          // Only this subscription pins its executable through a reconnect.
+          // Other views can disappear while a request is on the wire.
+          if (message.identifiers.length) {
+            const ids = new FrameReader(message.identifiers, "payload");
+            sub.heldPlanHashes = [firstPlan(ids)];
+            if (sub.view.page) {
+              sub.selected = { subId: message.subId, view: ids.u32() };
+            }
+          } else sub.heldPlanHashes = this.#heldPlanHashes;
           sub.includeChanges = false;
           if (
             !live && epoch === this.#recoveryEpoch &&
@@ -2559,17 +3101,26 @@ export class RowClientHost {
           }
         }
         this.#deliveringOutcomes = [];
+        const restored = new Set<Subscription>();
         for (const outcome of message.outcomes) {
-          if (outcome.kind === "undisclosed") {
+          if (outcome.kind === "undisclosed" || outcome.kind === "unknown") {
             this.#renderer.sentTexts.forget(outcome.clientEventId);
           }
           if (outcome.kind !== "committed") continue;
           const { clientEventId: id, positions } = outcome;
+          if (outcome.notKept) this.#renderer.pendingEdits.notKept(id);
           this.#renderer.sentTexts.forget(id);
+          if (this.#answers.has(outcome)) this.#askedFor.add(id);
           const sub = this.#subscriptions.get(
             this.#pending.subscriptionOf(id) ?? 0,
           );
           if (!sub || sub.view.space !== this.#pending.spaceFor(id)) continue;
+          if (
+            this.#answers.has(outcome) &&
+            message.deltas.some((delta) => delta.subId === sub.view.subId)
+          ) {
+            restored.add(sub);
+          }
           this.#renderer.pendingEdits.committed(
             id,
             () =>
@@ -2583,12 +3134,21 @@ export class RowClientHost {
         );
         this.#clearInactiveDisplays();
         this.#reloadPlans(reloads);
+        // A server-computed view opened before the answer arrived. Restate
+        // the tab's final fields, including anything the person typed later.
+        for (const sub of restored) {
+          if (epoch === this.#recoveryEpoch) {
+            sub.needsValues = true;
+            this.#syncWindow(sub);
+          }
+        }
         for (const reply of message.outcomes) {
           if (this.#pressed?.id === reply.clientEventId) {
-            // A committed press did what the person asked for. A refusal has a
-            // message of its own.
+            // A committed press did what the person asked for. A refusal
+            // or a server fault has a message of its own.
             this.#pressed.told = reply.kind === "committed" ||
-              reply.kind === "refused" || reply.kind === "rejected";
+              reply.kind === "refused" || reply.kind === "rejected" ||
+              reply.kind === "fault" || reply.kind === "unknown";
           }
           const origin = this.#activations.get(reply.clientEventId);
           this.#activations.delete(reply.clientEventId);
@@ -2645,6 +3205,9 @@ export class RowClientHost {
 
   /** Helper for completing recovery, which releases a view from the fences. */
   #finishBaseline(sub: Subscription): void {
+    if (this.#opening.delete(sub) && !this.#opening.size) {
+      this.#subscribed.resolve();
+    }
     this.#options.renderer?.guests?.resume();
     sub.sessionValues = undefined;
     sub.provenance = undefined;
@@ -2778,6 +3341,22 @@ export class RowClientHost {
     return this.#options.nextRequestId?.() ?? ++this.#nextRequest;
   }
 
+  /** Names only the plan of the page that owns this place. */
+  #partPlans(sub: Subscription): readonly string[] {
+    const drawing = this.#drawing;
+    if (
+      !drawing?.plan || !this.#parts.belongsTo(sub.view.subId, drawing.subId)
+    ) {
+      return [];
+    }
+    const page = this.#subscriptions.get(drawing.subId);
+    // The core processes the page before the part. Removing the drawing
+    // cancels its places and their outstanding requests together.
+    return page?.view.space === sub.view.space && this.#awaitsCore(page)
+      ? [drawing.plan]
+      : [];
+  }
+
   #request(sub: Subscription, kind: Request["kind"], notBefore?: number): void {
     const subId = sub.view.subId;
     if (this.#closing || !this.#subscriptions.has(subId)) return;
@@ -2786,7 +3365,10 @@ export class RowClientHost {
       ? sub.retryAt
       : undefined);
     this.#cancelRequest(sub);
-    if (kind === "subscribe") sub.opened = undefined;
+    if (kind === "subscribe") {
+      sub.opened = undefined;
+      sub.refusal = undefined;
+    }
     if (!this.#connected) {
       this.#setLoading(sub, true);
       return;
@@ -2804,7 +3386,8 @@ export class RowClientHost {
         // Changes alone would leave them there.
         positions: sub.sessionValues ? undefined : positions,
         includeChanges: sub.includeChanges,
-        heldPlanHashes: sub.heldPlanHashes ?? this.#heldPlanHashes,
+        heldPlanHashes: sub.heldPlanHashes ??
+          (sub.view.page ? this.#partPlans(sub) : this.#heldPlanHashes),
         sessionValues: sub.sessionValues,
         // Values that the core did not return have none.
         provenance: sub.sessionValues?.length ? sub.provenance : undefined,
@@ -2816,8 +3399,47 @@ export class RowClientHost {
     if (retryAt !== undefined && retryAt > this.#clock.now()) {
       this.#scheduleRequestRetry(sub, request, retryAt);
     } else {
-      this.#send(request);
+      this.#sendRequest(sub, request);
     }
+  }
+
+  /**
+   * Helper for sending requests. A view that subscribes again on the same
+   * connection brings the values that the tab gave to its fields until now,
+   * because the views of a new version start without them.
+   */
+  #sendRequest(sub: Subscription, request: Request): void {
+    const { subId } = sub.view;
+    if (
+      request.kind !== "subscribe" ||
+      // After a limit the view is gone. The last subscribe carries the
+      // values it could send before the refusal.
+      !sub.confirmedWindow ||
+      !request.positions && !request.sessionValues ||
+      this.#restoringConnection || this.#recoveringSubs.has(subId)
+    ) {
+      this.#send(request);
+      return;
+    }
+    this.#enqueue(() => {
+      if (sub.request !== request) return;
+      return this.#askForValues(subId, (values) => {
+        if (sub.request !== request) return;
+        // The last request may have named values that a press has sent since.
+        const tab = values.get(subId);
+        const sessionValues = tab?.values ??
+          (request.sessionValues && new Uint8Array());
+        if (sessionValues) {
+          sub.request = {
+            ...request,
+            positions: undefined,
+            sessionValues,
+            provenance: sessionValues.length ? tab?.provenance : undefined,
+          };
+        }
+        this.#send(sub.request);
+      });
+    });
   }
 
   #refusal(message: RefusalMessage): void {
@@ -2832,21 +3454,49 @@ export class RowClientHost {
     if (!sub || !request || request.requestId !== message.requestId) return;
     if (message.reason === "refused") {
       this.#cancelRequest(sub);
+      const bound = message.code === "budget" ? message.bound : undefined;
+      const text = viewRefusalMessage(bound, message.code);
       if (request.kind === "subscribe") {
+        // The core has removed the view. If the server named a limit, it sends
+        // `busy` for this request when the data may be within it again
+        // (CLIENT-25), and the next `first` draws the view anew.
+        sub.refusal = text;
+        if (bound) sub.opened = request.requestId;
+        this.#presence?.remove(message.subId);
+        sub.positions = undefined;
+        sub.heldPlanHashes = undefined;
+        sub.needsValues = false;
         sub.confirmedWindow = undefined;
-        this.#journalUnsent();
+        this.journalUnsent();
         this.#pending.retire(message.subId);
+        this.#dropHeld(message.subId);
         this.#renderer.sentTexts.retire(message.subId);
         this.#clearInactiveDisplays();
         this.#finishBaseline(sub);
+        if (bound) {
+          sub.sessionValues = request.sessionValues;
+          sub.provenance = request.provenance;
+        }
       }
       this.#setLoading(sub, false);
-      this.#options.onSubscriptionRefused?.(
-        message.subId,
-        request.kind,
-        message.code === "budget" ? message.bound : undefined,
-      );
-      if (request.kind === "window" && request.window !== sub.window) {
+      if (request.kind === "subscribe" && sub.view.page !== undefined) return;
+      if (
+        request.kind !== "window" || !this.#parts.windowNotice(
+          message.subId,
+          message.code ? text : "Could not show the requested rows.",
+        )
+      ) {
+        this.#options.onSubscriptionRefused?.(
+          message.subId,
+          request.kind,
+          bound,
+          message.code,
+        );
+      }
+      if (
+        request.kind === "window" &&
+        (request.window !== sub.window || sub.needsValues)
+      ) {
         this.#syncWindow(sub);
       }
       return;
@@ -2866,7 +3516,7 @@ export class RowClientHost {
       sub.cancelRetry = undefined;
       if (sub.request !== request || !this.#connected || this.#closing) return;
       sub.retryAt = undefined;
-      this.#send(request);
+      this.#sendRequest(sub, request);
     });
   }
 
@@ -2885,15 +3535,21 @@ export class RowClientHost {
   }
 
   #completeRequest(sub: Subscription): void {
+    this.#parts.windowNotice(sub.view.subId);
     sub.confirmedWindow = sub.request?.window;
     if (sub.request?.kind === "subscribe") sub.opened = sub.request.requestId;
     this.#cancelRequest(sub);
     this.#syncWindow(sub);
   }
 
-  /** Helper for completing requests, which sends a deferred window change. */
+  /** Completes a request before sending a deferred change of values or window. */
   #syncWindow(sub: Subscription): void {
     if (sub.request || !sub.confirmedWindow) return;
+    if (sub.needsValues && !this.#recoveringSubs.size) {
+      sub.needsValues = false;
+      this.#request(sub, "subscribe");
+      return;
+    }
     if (sub.confirmedWindow === sub.window && !sub.request) {
       this.#setLoading(sub, false);
     } else if (
@@ -2999,6 +3655,7 @@ export class RowClientHost {
       this.#apply({ ...batch, changes: batch.changes.slice(1) });
       this.#options.onRedrawn?.();
     } else this.#apply(batch);
+    this.#askedFor.clear();
     this.#markShown();
     this.#options.onTick?.(batch.changes.length);
   }
@@ -3026,6 +3683,9 @@ export class RowClientHost {
       if (change.kind === "Refused" && typeof change.event === "string") {
         this.#cancel(change.event);
       }
+      if (change.kind === "Unreturned" && this.#askedFor.delete(change.event)) {
+        this.#options.onUnreturned?.();
+      }
     }
     const issues = this.#renderer.apply(batch.changes, gesture);
     if (issues.length) this.#options.onRenderIssues?.(issues);
@@ -3036,6 +3696,9 @@ export class RowClientHost {
     const waits = (id: string) => this.#pending.hasTransmission(id);
     this.#renderer.pendingDisplays.clear((id) => !waits(id));
     this.#renderer.pendingSigns.clear(waits);
+    for (const id of this.#insertionsBeforeEvent.keys()) {
+      if (!waits(id)) this.#insertionsBeforeEvent.delete(id);
+    }
   }
 
   #cancel(id: string): void {
@@ -3053,7 +3716,7 @@ export class RowClientHost {
     entry: CoreEntry,
     call: () => CoreReply,
     accept: (payload: Bytes) => void | Promise<void>,
-    mode?: "preview",
+    mode?: "preview" | { baseline: number },
   ): void | Promise<void> {
     this.#options.entryCounter.count(entry);
     const result = call();
@@ -3066,6 +3729,11 @@ export class RowClientHost {
         // A preview is optional. Only the confirmed submission can fail
         // the session when the core cannot encode the invocation.
         if (mode === "preview") return;
+        // A refused baseline did not advance the core's delivery number.
+        if (
+          mode && error instanceof Error && error.cause === "limit_exceeded" &&
+          this.#parts.refused(mode.baseline, "budget", error.message)
+        ) return;
         throw error;
       }
       return accept(payload);
@@ -3117,6 +3785,7 @@ export class RowClientHost {
             this.#inFlight = undefined;
             this.#settleEdits();
             this.#takeWaiting();
+            this.#checkEntered();
             this.#drain();
           });
           return;
@@ -3126,10 +3795,26 @@ export class RowClientHost {
       }
       this.#settleEdits();
       this.#takeWaiting();
+      this.#checkEntered();
     }
     this.#running = false;
     this.#prepareIfIdle();
     this.#checkSettlement();
+  }
+
+  /** Whether an earlier press still keeps back the one that waits. */
+  #open(wait: GestureWait): boolean {
+    return wait.earlier.some((id) =>
+      this.#pending.spaceFor(id) !== undefined ||
+      this.#held.some((press) => press.wait.id === id)
+    );
+  }
+
+  /** Ends the presses of a view that is gone. */
+  #dropHeld(subId: number): void {
+    const gone = this.#held.filter(({ wait }) => wait.subId === subId);
+    this.#held = this.#held.filter((press) => !gone.includes(press));
+    for (const press of gone) press.end();
   }
 
   /**
@@ -3137,8 +3822,12 @@ export class RowClientHost {
    * whether there were any.
    */
   #takeWaiting(): boolean {
-    const ready = this.#line.release().map(({ run }) => ({
-      run,
+    const answered = this.#held.filter((press) =>
+      !press.taken && !this.#open(press.wait)
+    );
+    for (const press of answered) press.taken = true;
+    const ready = [...answered, ...this.#line.release()].map(({ run }) => ({
+      run: this.#gestureJob(run),
       connectionScoped: false,
       deliveryBytes: 0,
     }));
@@ -3175,7 +3864,7 @@ export class RowClientHost {
       if (!this.#connected || sub.loading) return;
       if (!sub.confirmedWindow) {
         this.#settlement = undefined;
-        wait.reject(new Error("Row subscription refused"));
+        wait.reject(new Error(sub.refusal ?? viewRefusalMessage()));
         return;
       }
     }

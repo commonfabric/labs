@@ -121,7 +121,7 @@ CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
   index entry of a class that is withheld from it. The partial index on
   `expiry` is the one index with no label class. Only the engine's expiry
   sweep reads it (VIEW-38), and no viewer's read does. A table has the
-  indexes that the installed plan declares. An instance that runs an earlier
+  indexes that the installed version declares. An instance that runs an earlier
   plan reads without the ones that its table lacks (LIFE-15).
 - **STORE-73.** An index's visibility class is the class of everything that
   decides whether a row may appear at a key of that index: the row's
@@ -180,18 +180,31 @@ struct Packed<'a> {
   its label beside it as any field's is (LABEL-3, LABEL-90).
 - **STORE-76.** A variable-width value longer than a stated threshold,
   proposed at 512 bytes, is stored once in `blobs` under the hash of its
-  bytes, with a count of the rows that hold it, and the row holds the
-  hash. A change to another field of the row writes none of the value's
-  bytes, to the table or to the log. The memory image holds such a value by
-  its hash and not by its bytes, so a loaded relation's memory does not
-  grow with its large values, and a change to one row copies no other
-  row's large value. An operator that reads the field reads the bytes from
-  `blobs`, and the space keeps the values read most recently in a cache
-  that is counted against its memory budget (STORE-84). No pattern, query,
-  or client can ask whether a hash is present. The address identifies the
-  exact stored bytes. A store upgrade keeps those bytes readable under the
-  original address for as long as a row, index or retained log entry refers
-  to them. This includes the prior value of a deleted row.
+  bytes, with a count of the rows that hold it, and the row holds the hash.
+  The store records the count format in `wide_blob_counts`. Before it sets
+  that marker it checks that every count is below 2^60. A parked reader
+  can read positions and values without the marker, because it never uses
+  the counts. Promotion to a writer runs the same check before setting
+  the marker. An unknown marker prevents both reads and writes. An ambiguous
+  count stops the upgrade before any value can be reclaimed.
+  The count starts at 2^60, so that it keeps its width as rows are added and
+  removed. SQLite then writes only the page with the count, and a copy of a
+  stored value writes none of its bytes. A smaller number was written by a
+  version that counts from zero, and gets 2^60 added when a row more or less
+  holds the value. Before a large copy the store widens the counts of its
+  values in bounded transactions, leaving the holders unchanged. A version
+  that counts from zero keeps a value without a holder at 2^60,
+  and retention removes it. A change to another field of the row writes none
+  of the value's bytes, to the table or to the log. The memory image holds
+  such a value by its hash and not by its bytes, so a loaded relation's
+  memory does not grow with its large values, and a change to one row copies
+  no other row's large value. An operator that reads the field reads the
+  bytes from `blobs`, and the space keeps the values read most recently in a
+  cache that is counted against its memory budget (STORE-84). No pattern,
+  query, or client can ask whether a hash is present. The address identifies
+  the exact stored bytes. A store upgrade keeps those bytes readable under
+  the original address for as long as a row, index or retained log entry
+  refers to them. This includes the prior value of a deleted row.
 - **STORE-82.** A bundle is stored as its canonical encoding and its
   modules, each a value in `blobs` under its hash, whatever its length. A
   module that two bundles list is stored once, and it is counted as held
@@ -229,8 +242,10 @@ CREATE TABLE change_index (
   op INTEGER NOT NULL,  -- entered or left this key
   PRIMARY KEY (relation, idx, part, vis, key, position, id)
 ) WITHOUT ROWID;
-CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
-                         bytes BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE blobs      (hash BLOB PRIMARY KEY,
+                         refs INTEGER NOT NULL,  -- 2^60 and the holders
+                         bytes BLOB NOT NULL);
+CREATE INDEX blobs_unheld ON blobs (hash) WHERE refs = 1152921504606846976;
 CREATE TABLE signers    (signer_id INTEGER PRIMARY KEY AUTOINCREMENT,
                          public_key BLOB NOT NULL UNIQUE);
 CREATE TABLE upstream_watermarks (
@@ -404,7 +419,9 @@ bounded (CORE-111), so the time one batch can take is bounded.
   size, whose handler stores what the event carries, commits. Its bytes
   are written once in the table or in `blobs`, its index entries and its
   text index entries are written in the same transaction (SEARCH-16), and
-  it has one sync. A commit that passes the bound is undone whole, and
+  it has one sync. If the entries leave too little room, the commit keeps
+  the rows and their entry numbers and unpublishes the affected indexes
+  (SEARCH-17). A commit that passes the bound is undone whole, and
   its event is recorded as refused with the bound `commit-pages`
   ([CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds)). The
   events before it in the batch commit, and the space takes the next

@@ -5,6 +5,8 @@
 pub(crate) mod arguments;
 mod codec;
 mod history;
+mod rights;
+pub use rights::LaterRights;
 
 use std::collections::BTreeMap;
 
@@ -24,8 +26,9 @@ use crate::{
 pub use codec::CodecError;
 pub(crate) use history::rebuild_with_senders;
 pub use history::{
-    RebuiltState, RenderState, batch_header, batch_time, history_floor, last_time, read_batch,
-    rebuild_at_batch, rebuild_at_positions, rebuild_render, trim_batch_log,
+    BatchChanges, RebuiltState, RenderState, batch_changes, batch_header, batch_time,
+    history_floor, last_time, read_batch, rebuild_at_batch, rebuild_at_positions, rebuild_render,
+    trim_batch_log,
 };
 
 /// The identity and positions assigned to a committed batch.
@@ -105,6 +108,18 @@ impl EventOutcome {
         }
     }
 
+    /// Keeps both observations until delivery has checked the current viewer.
+    pub fn record_invocation(&mut self, label: Option<crate::schema::outcome::ObservationLabel>) {
+        if let Self::Invocation { receipt, .. } = self {
+            receipt.observation = label.map(|mut entry| {
+                if !matches!(receipt.disposition, Disposition::Committed { .. }) {
+                    entry.discard_result();
+                }
+                Box::new(entry)
+            });
+        }
+    }
+
     pub fn applied(&self) -> bool {
         match self {
             Self::Accepted(_) => true,
@@ -117,39 +132,15 @@ impl EventOutcome {
         }
     }
 
-    /// This outcome with the class of [`ReasonClass::recorded`], if that is
-    /// another class than the one that the sender is told.
-    pub(crate) fn recorded(&self) -> Option<Self> {
-        let class = match self {
-            Self::Refused(RefusalReason::Denied(reason)) => reason.class(),
-            Self::Invocation { receipt, .. } => match &receipt.disposition {
-                Disposition::Refused { reason } => reason.class(),
-                _ => return None,
-            },
-            _ => return None,
-        };
-        let recorded = class.recorded();
-        if recorded == class {
-            return None;
-        }
-        let reason = RefusalReason::class(recorded);
-        Some(match self {
-            Self::Invocation { receipt, applied } => {
-                let mut receipt = receipt.clone();
-                receipt.disposition = reason.disposition();
-                Self::Invocation {
-                    receipt,
-                    applied: *applied,
-                }
-            }
-            _ => Self::Refused(reason),
-        })
-    }
-
     /// Replaces a provisional decision after a failed commit check.
     pub fn refuse(&mut self, reason: RefusalReason) {
         if let Self::Invocation { receipt, applied } = self {
             *applied = false;
+            // Nothing is stored, so no value of the event is lost (CALL-31).
+            receipt.not_kept.clear();
+            if let Some(held) = &mut receipt.observation {
+                held.discard_result();
+            }
             if !matches!(receipt.disposition, Disposition::Undisclosed) {
                 // CALL-29. The bound depends on the handler's reads. Without
                 // an observation label only the budget class can be released.
@@ -161,7 +152,6 @@ impl EventOutcome {
                         }),
                     };
                 } else {
-                    receipt.observation = None;
                     receipt.disposition = reason.disposition();
                 }
             }
@@ -475,6 +465,8 @@ pub enum PlaneRecord {
         #[serde(with = "serde_bytes")]
         instance: [u8; 32],
     },
+    /// Member position just before a handler wrote the member relation.
+    Membership { previous: u64 },
 }
 
 /// The sole history record for a commit (STORE-31).
@@ -551,6 +543,149 @@ pub(crate) use history::{
     apply, capture, check_replay_plans, decode_meta, head_batch, meta, purge_deferred,
     read_batch_header, sql_position, trim_one,
 };
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_disposition_survives_a_late_refusal() {
+        use crate::schema::outcome::{ObservationLabel, Shown};
+        use commonfabric_core_kernel::{Atom, Label};
+        let private = Label {
+            confidentiality: vec![vec![Atom::User("ada".into())]],
+            ..Label::default()
+        };
+        let mut repeated = ObservationLabel {
+            id: 0,
+            label: private.clone(),
+        };
+        repeated.with_result(&private);
+        assert_eq!(repeated.id, 0);
+        assert_eq!(repeated.label, private);
+        let mut held = ObservationLabel {
+            id: 0,
+            label: Label::default(),
+        };
+        held.with_result(&private);
+        // Rollback readers still see two fields, with every result limit.
+        let encoded = rmp_serde::to_vec(&held).unwrap();
+        let (_, full): (u32, Label) = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(full, private);
+        let old = rmp_serde::to_vec(&(0u32, &private)).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<ObservationLabel>(&old)
+                .unwrap()
+                .disposition_label(),
+            None
+        );
+        let mut outcome = EventOutcome::Invocation {
+            receipt: Box::new(Outcome {
+                event: None,
+                request: None,
+                generation: 0,
+                disposition: Disposition::Committed {
+                    positions: Default::default(),
+                    result: Shown::Value(Value::Unit),
+                    minted: vec![],
+                },
+                not_kept: vec![],
+                observation: None,
+            }),
+            applied: true,
+        };
+        outcome.record_invocation(Some(held.clone()));
+        let EventOutcome::Invocation { receipt, .. } = &outcome else {
+            unreachable!()
+        };
+        assert_eq!(receipt.observation.as_deref(), Some(&held));
+        for reason in [RefusalReason::CommitPages, RefusalReason::Fault] {
+            let mut retry = EventOutcome::decode(&outcome.encode().unwrap()).unwrap();
+            retry.refuse(reason);
+            let EventOutcome::Invocation { receipt, .. } = retry else {
+                unreachable!()
+            };
+            let shown = receipt.observation.unwrap();
+            assert_eq!(shown.id, 0);
+            assert_eq!(shown.label, Label::default());
+        }
+    }
+
+    #[test]
+    fn a_role_refusal_recorded_before_the_observation_keeps_only_the_decision_label() {
+        use crate::schema::{Role, outcome::ObservationLabel};
+        use commonfabric_core_kernel::{Atom, Label};
+
+        let decision = Label {
+            confidentiality: vec![vec![Atom::User("ada".into())]],
+            ..Label::default()
+        };
+        let mut held = ObservationLabel {
+            id: 0,
+            label: decision.clone(),
+        };
+        held.with_result(&Label {
+            confidentiality: vec![vec![Atom::User("bob".into())]],
+            ..Label::default()
+        });
+        let class = ReasonClass::missing_role(Some(Role::Reader), Role::Writer);
+        assert_eq!(class.case(), Some("writer"));
+        for role in [None, Some(Role::Sender)] {
+            assert_eq!(
+                ReasonClass::missing_role(role, Role::Writer),
+                ReasonClass::NotFound
+            );
+        }
+        let mut outcome = EventOutcome::Invocation {
+            receipt: Box::new(Outcome {
+                event: None,
+                request: None,
+                generation: 0,
+                disposition: RefusalReason::class(class).disposition(),
+                not_kept: vec![],
+                observation: None,
+            }),
+            applied: false,
+        };
+        outcome.record_invocation(Some(held));
+        let EventOutcome::Invocation { receipt, applied } = outcome else {
+            unreachable!()
+        };
+        assert!(!applied);
+        assert_eq!(
+            receipt.disposition,
+            RefusalReason::class(class).disposition()
+        );
+        let shown = receipt.observation.unwrap();
+        assert_eq!(shown.id, 0);
+        assert_eq!(shown.label, decision);
+    }
+
+    #[test]
+    fn a_refused_commit_does_not_say_that_a_value_is_not_kept() {
+        let mut outcome = EventOutcome::Invocation {
+            receipt: Box::new(crate::schema::outcome::Outcome {
+                event: None,
+                request: None,
+                generation: 0,
+                disposition: Disposition::Committed {
+                    positions: Default::default(),
+                    result: crate::schema::outcome::Shown::Withheld,
+                    minted: vec![],
+                },
+                not_kept: vec![crate::schema::outcome::NotKept::Unnamed],
+                observation: None,
+            }),
+            applied: true,
+        };
+        outcome.refuse(RefusalReason::CommitPages);
+        let EventOutcome::Invocation { receipt, applied } = outcome else {
+            unreachable!()
+        };
+        assert!(!applied && receipt.not_kept.is_empty());
+        assert!(matches!(receipt.disposition, Disposition::Refused { .. }));
+    }
+}
 
 #[cfg(test)]
 mod logged_signature_tests {

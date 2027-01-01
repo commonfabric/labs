@@ -386,6 +386,67 @@ async fn a_home_reads_a_profile_that_another_server_holds() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn text_entered_on_the_source_keeps_its_author_mark_on_the_consumer() {
+    let profile = r#"
+import {pattern, handler, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {note: Default<string, "card">};
+const save = handler<{value: string},State>((e,s)=>{s.note=e.value;});
+export const Card = pattern((s: PatternState<State>)=>({
+    [UI]: <main><input onInput={save(s)}/></main>, name: s.note, note: s.note
+}));
+"#;
+    let pair = Pair::start_with("source", HOME, profile).await;
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 1).await;
+    session.follow("names").await;
+    let (_, initial) = session.shows_with_labels("card").await;
+    let mark = commonfabric_core_kernel::links::direct_event(did(&id(OWNER)));
+    assert!(!initial[0].integrity.contains(&mark));
+
+    // Only a text control supplies a direct event. Calling an exported verb
+    // with the same text would not put the mark on it.
+    let (plan, _) = plan_of(&pair.source, &pair.profile).await;
+    let view = plan
+        .templates
+        .values()
+        .find(|t| matches!(&t.root, TemplateNode::Element {tag, ..} if *tag == "main".into()))
+        .unwrap()
+        .view;
+    let handler = plan.handlers.keys().next().unwrap();
+    let evidence = pair.source.evidence(OWNER);
+    let mut editor = pair
+        .source
+        .session(&evidence, OWNER, &browser(), &pair.profile)
+        .await;
+    editor.open(view.0).await;
+    loop {
+        match editor.next().await {
+            ServerMessage::First(_) => break,
+            ServerMessage::Refusal(refusal) => panic!("No editor: {:?}", refusal.reason),
+            _ => {}
+        }
+    }
+    editor
+        .send_event(handler.0, &[(0, Argument::Text("Ada".into()))].into(), 60)
+        .await;
+    editor.committed().await;
+
+    let mut peer = pair.source.open(OWNER, pair.profile.space()).await;
+    peer.watch(1, &pair.profile, ["name"]).await;
+    let image = peer.image().await;
+    assert_eq!(text(&image, "name"), "Ada");
+    let labels = &image.fields["name"].labels;
+    assert!(labels[0].integrity.contains(&mark), "source: {labels:?}");
+    let (_, entered) = session.shows_with_labels("Ada").await;
+    assert!(
+        entered[0].integrity.contains(&mark),
+        "consumer: {entered:?}"
+    );
+    assert_eq!(pair.cluster.opened()[0].space, pair.profile.space());
+    pair.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_commit_on_the_source_updates_the_view_on_the_consumer() {
     let mut pair = Pair::start().await;
     let mut session = pair.session(OWNER).await;

@@ -24,6 +24,9 @@ pub enum ChildKey {
         instance: Vec<u8>,
         site: SiteId,
         owner: Option<Id>,
+        /// Whether the site names the plan directly. A pattern reference also
+        /// resolves to a plan by the time the snapshot supplies the inputs.
+        named: bool,
         target: SubPlanTarget,
     },
     Member {
@@ -37,6 +40,8 @@ pub struct ChildSnapshot<'a> {
     pub installed: &'a InstalledPlan,
     pub instance: Vec<u8>,
     pub world: &'a World,
+    /// Present when the browser supplies a drawing with pending child edits.
+    pub confirmed: Option<&'a World>,
     pub provider: Option<&'a dyn QueryBindings>,
     pub view: ViewId,
 }
@@ -52,6 +57,7 @@ pub trait Snapshot {
         &self,
         key: &ChildKey,
         inputs: &PlanTable<InputId, Datum>,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<ChildSnapshot<'_>, Refusal>;
     /// Resolve a contract input using the installed provider's local table.
     fn slot_input(&self, _hash: PlanHash, field: ExportFieldId) -> Option<InputId> {
@@ -62,6 +68,7 @@ pub trait Snapshot {
         &self,
         _parent: &Subscription,
         _row: Option<&OutputRow>,
+        _input: InputId,
         _binding: &Binding,
     ) -> Result<Datum, Refusal> {
         Err(Refusal::Missing)
@@ -100,7 +107,7 @@ pub struct ComposedBatch {
 
 /// Stands at the position of a child that cannot be drawn (CLIENT-41). The
 /// text is the same for every reason.
-pub(crate) const UNAVAILABLE: &str = "This item is not available.";
+pub(crate) const UNAVAILABLE: &str = "This page does not exist, or you cannot open it.";
 
 #[derive(Clone)]
 struct Child {
@@ -180,6 +187,7 @@ impl Composition {
             evaluator,
             request,
             inputs: &PlanTable::new(),
+            confirmed: None,
             path: &[],
         };
         let root = if let Some(mounted) = mounted {
@@ -232,6 +240,7 @@ impl Composition {
 #[derive(Clone, Copy)]
 struct Source<'a> {
     evaluator: &'a Evaluator<'a>,
+    confirmed: Option<&'a Evaluator<'a>>,
     request: &'a Subscription,
     inputs: &'a PlanTable<InputId, Datum>,
     path: &'a [Step],
@@ -278,7 +287,20 @@ impl<'a> Frame<'a> {
         );
         // The page goes on after a child that fails, so its fuel counts too.
         self.charge(self.counters.fuel_used - start)?;
-        let scene = scene?;
+        let mut scene = scene?;
+        if let Some(confirmed) = source.confirmed {
+            let start = self.counters.fuel_used;
+            let prior = compose_slot(
+                confirmed,
+                request,
+                self.labels,
+                self.counters,
+                self.fuel,
+                missing,
+            );
+            self.charge(self.counters.fuel_used - start)?;
+            scene.restore(prior?);
+        }
         let mut batch = RenderBatch::default();
         let root = self.renderer.render(0, previous, scene, &mut batch)?;
         self.output.templates.append(&mut batch.templates);
@@ -478,45 +500,57 @@ impl<'a> Frame<'a> {
                         let bound = evaluator.plan().sub_plans.get(use_id);
                         let bound = bound.ok_or(Refusal::Missing)?;
                         target = bound.target.clone();
-                        inputs = bindings.clone();
+                        let SubPlanTarget::Plan { hash } = target else {
+                            return Err(Refusal::Missing);
+                        };
+                        // A reference numbers its inputs by the contract.
+                        for (field, value) in bindings {
+                            let field = ExportFieldId(field.0);
+                            let input = self.snapshot.slot_input(hash, field);
+                            let input = input.ok_or(Refusal::Missing)?;
+                            inputs.insert(input, value.clone());
+                        }
                     }
                 }
                 for (input, binding) in &sub.bindings {
                     if !bindings.contains_key(input) {
-                        inputs.insert(*input, self.capture(source, row, binding)?);
+                        inputs.insert(*input, self.capture(source, row, *input, binding)?);
                     }
                 }
                 for (input, binding) in bindings.iter() {
-                    let mut value = self.capture(source, row, binding)?;
                     let mut input = *input;
-                    if evaluator.plan().interface.ref_sites.contains_key(id) {
+                    let reference = evaluator.plan().interface.ref_sites.contains_key(id);
+                    if reference {
                         let SubPlanTarget::Plan { hash } = target else {
                             return Err(Refusal::Missing);
                         };
                         let mapped = self.snapshot.slot_input(hash, ExportFieldId(input.0));
                         let mapped = mapped.ok_or(Refusal::Missing)?;
-                        if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
-                        {
-                            let mut datum = evaluator
-                                .world
-                                .rows
-                                .get(row)
-                                .and_then(|r| r.fields.get(field))
-                                .ok_or(Refusal::Missing)?
-                                .clone();
-                            datum.label = cfc::observe(self.labels, &datum.label, &value.label)?;
-                            value = datum;
-                        }
                         input = mapped;
                         if inputs.contains_key(&input) {
                             return Err(Refusal::InvalidInput);
                         }
+                    }
+                    let mut value = self.capture(source, row, input, binding)?;
+                    if reference
+                        && let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
+                    {
+                        let mut datum = evaluator
+                            .world
+                            .rows
+                            .get(row)
+                            .and_then(|r| r.fields.get(field))
+                            .ok_or(Refusal::Missing)?
+                            .clone();
+                        datum.label = cfc::observe(self.labels, &datum.label, &value.label)?;
+                        value = datum;
                     }
                     inputs.insert(input, value);
                 }
                 ChildKey::Application {
                     instance: request.instance.clone(),
                     site: sub.site,
+                    named: matches!(sub.target, SubPlanTarget::Plan { .. }),
                     owner,
                     target,
                 }
@@ -527,7 +561,7 @@ impl<'a> Frame<'a> {
             self.clear(&address, old);
             return Ok(());
         }
-        let child = self.snapshot.child(&key, &inputs)?;
+        let child = self.snapshot.child(&key, &inputs, self.labels)?;
         let verified = child.installed.verified();
         let plan = verified.executable();
         // A value below what the child requires is a failed input (LABEL-92).
@@ -720,10 +754,34 @@ impl<'a> Frame<'a> {
                 });
                 minimum = Some(text);
             } else {
+                // Bind the same mount inputs to the confirmed rows. A child
+                // paints after its parent, outside the parent's restoration.
+                let confirmed = child
+                    .confirmed
+                    .filter(|_| protected(plan, sub.view))
+                    .map(|base| {
+                        let mut base = base.clone();
+                        base.inputs.clone_from(&world.inputs);
+                        base.query_parameters.clone_from(&world.query_parameters);
+                        base
+                    });
+                let prior = confirmed.as_ref().map(|base| {
+                    let mut prior = Evaluator::new(
+                        &verified,
+                        base,
+                        evaluator.session,
+                        evaluator.identity,
+                        &bindings,
+                        &authority,
+                    );
+                    prior.query_bindings = child.provider;
+                    prior
+                });
                 root = self.paint(
                     Source {
                         path: &path,
                         evaluator: &eval,
+                        confirmed: prior.as_ref(),
                         request: &sub,
                         inputs: &inputs,
                     },
@@ -766,6 +824,7 @@ impl<'a> Frame<'a> {
         &mut self,
         source: Source<'_>,
         row: Option<&OutputRow>,
+        input: InputId,
         binding: &Binding,
     ) -> Result<Datum, Refusal> {
         let Source {
@@ -805,7 +864,7 @@ impl<'a> Frame<'a> {
                     _ => return Err(Refusal::InvalidInput),
                 }
             }
-            _ => self.snapshot.reference(request, row, binding)?,
+            _ => self.snapshot.reference(request, row, input, binding)?,
         };
         if !cfc::readable(&value, evaluator.session.clearance(), self.labels)
             .map_err(|_| Refusal::Refused)?
@@ -888,7 +947,7 @@ impl Evaluator<'_> {
                     return Err(Refusal::InvalidInput);
                 }
                 let values = record.get_or_insert_with(|| columns.clone());
-                let label = cfc::join(labels, &value.label, &inner.label)?;
+                let label = cfc::observe(labels, &inner.label, &value.label)?;
                 let mut payload = inner.clone();
                 payload.label = label;
                 values.insert(id, payload);

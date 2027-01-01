@@ -3,6 +3,7 @@ use crate::session::DeliveryOrigin;
 use commonfabric_core_identity::{did_from_public_key, sha256, space_digest};
 use commonfabric_core_kernel::trusted::interaction::Verifier;
 use commonfabric_core_protocol::{
+    admin::SpaceVerbId,
     administration::Options,
     interaction::{Action, Authority, Body, Save, Signed},
     protocol::EventMessage,
@@ -296,11 +297,21 @@ impl Sequences {
         if matches!(event.authority, Authority::Guest(_)) {
             return None;
         }
-        if matches!(event.authority, Authority::Space(_))
-            && (commonfabric_core_protocol::space::reviewed_verb(event.target.handler).is_none()
-                || !directory.reserved_target(space, event.target.instance, event.plan_hash))
-        {
-            return None;
+        let handler = event.target.handler;
+        let reserved = || directory.reserved_target(space, event.target.instance, event.plan_hash);
+        match event.authority {
+            Authority::SpaceConfirmation(_)
+                if handler != SpaceVerbId::Recover as u32 || !reserved() =>
+            {
+                return None;
+            }
+            Authority::Space(_)
+                if commonfabric_core_protocol::space::reviewed_verb(handler).is_none()
+                    || !reserved() =>
+            {
+                return None;
+            }
+            _ => {}
         }
         Some(VerifiedEvent {
             export: matches!(event.authority, Authority::Export),
@@ -323,8 +334,11 @@ impl Sequences {
                     owning_row: event.target.owning_row.map(|r| r.to_vec()),
                     arguments: event.arguments.clone(),
                     session_values: event.session_scope_values.clone(),
-                    evidence: (!matches!(event.authority, Authority::Ordinary | Authority::Export))
-                        .then(|| bytes.to_vec()),
+                    evidence: matches!(
+                        event.authority,
+                        Authority::Reviewed(_) | Authority::Space(_)
+                    )
+                    .then(|| bytes.to_vec()),
                     dependencies: dependencies(&event.dependencies)?,
                     statement: event.statement.clone(),
                 },
@@ -724,6 +738,7 @@ mod tests {
             snapshot_digest: [0; 32],
             discloses_digest: [0; 32],
             inputs_digest: [0; 32],
+            acts: vec![],
         };
         (event, review)
     }

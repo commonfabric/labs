@@ -3,7 +3,7 @@
 use crate::try_map;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
-use std::{cmp::Ordering, rc::Rc};
+use std::{cell::Cell, cmp::Ordering, rc::Rc};
 
 use crate::runtime::{
     ExecutionOrigin, KnownWrites, Limit, Positions, QueryCursor, QueryInputs, QueryOrder,
@@ -12,7 +12,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, LedBy, Observed, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,
     collections::{MAX_ELEMENTS, MAX_VALUE_BYTES},
@@ -69,11 +69,22 @@ impl OutputRow {
         self.existence.as_ref().unwrap_or(&self.record.label)
     }
 
-    /// Makes the row depend on something else.
-    fn depend(&mut self, labels: &mut LabelDictionary, on: &TimedLabel) -> Result<(), Refusal> {
-        for label in std::iter::once(&mut self.record.label).chain(&mut self.existence) {
-            *label = cfc::join(labels, on, label)?;
+    /// Makes the row depend on something else, which leaves its values unchanged.
+    fn depend(&mut self, labels: &mut LabelDictionary, on: &Observed) -> Result<(), Refusal> {
+        self.record.label = labels
+            .passed_on(&[&self.record.label], LedBy::Data(on))
+            .map_err(|_| Refusal::Refused)?;
+        match &mut self.existence {
+            Some(existence) => cfc::include(labels, on, existence),
+            None => Ok(()),
         }
+    }
+
+    /// Adds to what decided that the row is there.
+    fn because(&mut self, labels: &mut LabelDictionary, of: &Observed) -> Result<(), Refusal> {
+        let mut existence = self.existence().clone();
+        cfc::include(labels, of, &mut existence)?;
+        self.existence = Some(existence);
         Ok(())
     }
 
@@ -118,7 +129,7 @@ impl QueryOutput {
     // A row that an instance reads from another one keeps its identity there.
     // A list that the other instance puts together can hold a row twice. The
     // second time it is known by its position.
-    pub(super) fn array_rows(
+    pub(crate) fn array_rows(
         identity: &SpaceIdentity,
         collection: Id,
         input: InputId,
@@ -167,7 +178,7 @@ pub(super) fn recompute(
     evaluator: &Evaluator<'_>,
     query: QueryId,
     arguments: &[Datum],
-    branch: TimedLabel,
+    branch: Observed,
     labels: &mut LabelDictionary,
     budget: u64,
     counts: &mut EvalCounters,
@@ -189,7 +200,7 @@ pub(super) fn recompute(
 pub(super) fn evaluate(
     evaluator: &Evaluator<'_>,
     (query, arguments, display): (QueryId, &[Datum], Option<(ViewId, &Clearance)>),
-    branch: TimedLabel,
+    branch: Observed,
     labels: &mut LabelDictionary,
     budget: u64,
     counts: &mut EvalCounters,
@@ -205,7 +216,13 @@ pub(super) fn evaluate(
     counts.refused_wish = None;
     counts.waiting = false;
     counts.clearance_denied = false;
-    let mut read = Read::new(evaluator, branch, labels, budget, counts);
+    let own = Cell::new(false);
+    let needed_unread = evaluator.needed_unread.unwrap_or(&own);
+    let watched = Evaluator {
+        needed_unread: Some(needed_unread),
+        ..*evaluator
+    };
+    let mut read = Read::new(&watched, branch.clone(), labels, budget, counts);
     #[cfg(not(target_arch = "wasm32"))]
     {
         read.grouped_counts = grouped_counts;
@@ -242,9 +259,42 @@ pub(super) fn evaluate(
     if matches!(result, Err(Refusal::Limit)) && read.fuel.exhausted() {
         read.out_of_fuel();
     }
+    // A query can need the result of a call to choose or order its rows. The
+    // reader would lose the whole list if they may not read it, so the query
+    // runs again, and such a call then reads as pending (LANG-136). The fuel of
+    // the first run does not count, so nobody reaches a limit only because of
+    // what they may not read.
+    #[cfg(not(target_arch = "wasm32"))]
+    let grouped = read.grouped_counts.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let grouped = false;
+    if evaluator.isolated
+        && !evaluator.unread_as_pending
+        && !grouped
+        && needed_unread.get()
+        && result.is_err()
+        && let Some(outcome) = &read.counts.unavailable
+        && matches!(outcome.reason, crate::availability::Reason::Error { .. })
+    {
+        read.counts.limit = None;
+        return evaluate(
+            &Evaluator {
+                unread_as_pending: true,
+                ..*evaluator
+            },
+            (query, arguments, display),
+            branch,
+            read.labels,
+            budget,
+            read.counts,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        );
+    }
     read.counts.fuel_used += budget - read.fuel.remaining();
     read.label_failure()?;
-    read.counts.query_fault_label = result.is_err().then(|| read.observation.clone());
+    let existence = read.labels.computed(&read.observation);
+    read.counts.query_fault_label = result.is_err().then(|| existence.clone());
     read.counts.limited = matches!(result, Err(Refusal::Limit));
     let (mut rows, cursors) = result?;
     let row_type = evaluator.plan.queries[&query].output.row_type;
@@ -264,7 +314,7 @@ pub(super) fn evaluate(
     read.counts.rows_returned += rows.len() as u64;
     Ok(QueryOutput {
         rows,
-        existence: read.observation,
+        existence,
         cursors,
     })
 }
@@ -308,7 +358,7 @@ impl Evaluator<'_> {
             }
         }
         let mut counts = EvalCounters::default();
-        let mut read = Read::new(self, labels.public(), labels, budget, &mut counts);
+        let mut read = Read::new(self, labels.observed_public(), labels, budget, &mut counts);
         read.queries.push(id);
         read.display = Some((view, display));
         let (params, _) = read.parameters(id, query, arguments).ok()?;
@@ -335,16 +385,16 @@ struct Read<'a, 'b> {
     /// Labels what the current node depends on: what was read for it and for
     /// the nodes whose rows it takes. After a query it labels everything read,
     /// which the result as a whole and a refusal depend on.
-    observation: TimedLabel,
+    observation: Observed,
     /// Labels the part of `observation` that every later row depends on. What
     /// was read for one row alone is only in that row's label (LABEL-118).
-    shared: TimedLabel,
+    shared: Observed,
     /// Those two labels of the nodes before the current one.
-    nodes: Vec<[TimedLabel; 2]>,
+    nodes: Vec<[Observed; 2]>,
     /// Labels everything that the current query has read for those nodes.
-    seen: TimedLabel,
+    seen: Observed,
     /// Labels what a row depended on before the current query.
-    before: TimedLabel,
+    before: Observed,
     fuel: Fuel,
     budget: u64,
     queries: Vec<QueryId>,
@@ -362,18 +412,18 @@ struct Read<'a, 'b> {
     reached: Option<TimedLabel>,
     /// Labels every answer that a step has had for a row so far, also where the
     /// answer leaves the row out.
-    answers: TimedLabel,
+    answers: Observed,
 }
 
 /// The state of a read before a shortcut that may be abandoned.
 #[cfg(not(target_arch = "wasm32"))]
 struct Mark {
-    observation: TimedLabel,
-    shared: TimedLabel,
+    observation: Observed,
+    shared: Observed,
     counts: EvalCounters,
     fuel: u64,
     row_bytes: usize,
-    answers: TimedLabel,
+    answers: Observed,
 }
 
 struct Unavailable {
@@ -387,12 +437,11 @@ impl<'a, 'b> Read<'a, 'b> {
     /// Starts to read under `label`, on which everything depends.
     fn new(
         evaluator: &'a Evaluator<'a>,
-        label: TimedLabel,
+        label: Observed,
         labels: &'b mut LabelDictionary,
         budget: u64,
         counts: &'b mut EvalCounters,
     ) -> Self {
-        let answers = labels.public();
         Self {
             evaluator,
             labels,
@@ -415,7 +464,7 @@ impl<'a, 'b> Read<'a, 'b> {
             positions: Default::default(),
             writes: Default::default(),
             reached: None,
-            answers,
+            answers: Observed::default(),
         }
     }
 }
@@ -424,8 +473,8 @@ impl Read<'_, '_> {
     /// A failure depends on everything that was read before it.
     fn label_failure(&mut self) -> Result<(), Refusal> {
         if let Some(outcome) = &mut self.counts.unavailable {
-            self.observation = cfc::join(self.labels, &self.observation, &outcome.label)?;
-            outcome.label = self.observation.clone();
+            cfc::depend(self.labels, &mut self.observation, &outcome.label)?;
+            outcome.label = self.labels.computed(&self.observation);
         }
         Ok(())
     }
@@ -507,13 +556,22 @@ impl Read<'_, '_> {
     /// Adds a label to the current row, or to every later row outside a row.
     fn depend(&mut self, label: &TimedLabel) -> Result<(), Refusal> {
         let same = self.shared == self.observation;
-        self.observation = cfc::join(self.labels, &self.observation, label)?;
-        self.shared = if same {
-            self.observation.clone()
-        } else {
-            cfc::join(self.labels, &self.shared, label)?
-        };
-        Ok(())
+        cfc::depend(self.labels, &mut self.observation, label)?;
+        if same {
+            self.share();
+            return Ok(());
+        }
+        cfc::depend(self.labels, &mut self.shared, label)
+    }
+
+    /// The label of a value computed from everything read so far.
+    fn computed(&self) -> TimedLabel {
+        self.labels.computed(&self.observation)
+    }
+
+    /// The label of a value computed from what all later rows depend on.
+    fn computed_shared(&self) -> TimedLabel {
+        self.labels.computed(&self.shared)
     }
 
     /// Makes every later row depend on everything read so far.
@@ -561,7 +619,7 @@ impl Read<'_, '_> {
         let seen = std::mem::replace(&mut self.seen, self.observation.clone());
         let before = std::mem::replace(&mut self.before, self.shared.clone());
         let result = self.graph(id, arguments);
-        self.observation = cfc::join(self.labels, &self.seen, &self.observation)?;
+        self.observation = cfc::both(self.labels, &self.seen, &self.observation)?;
         self.seen = seen;
         self.before = before;
         self.nodes = nodes;
@@ -630,7 +688,9 @@ impl Read<'_, '_> {
             }
             // A list can hold a record of which one field failed.
             let isolated = self.evaluator.isolated;
-            super::types::check_bound(plan, parameter.ty, &value, None, isolated)?;
+            // Only the world knows the patterns that stored references name.
+            let world = Some(self.evaluator.world);
+            super::types::check_bound(plan, parameter.ty, &value, world, isolated)?;
             if let Some(reason) = self.evaluator.world.reasons.get(&parameter.id) {
                 if !matches!(*reason.value, Value::Reason(_)) {
                     return Err(Refusal::Refused);
@@ -856,7 +916,7 @@ impl Read<'_, '_> {
             }
         ) || !e.world.references.is_empty()
             || read.grouped.is_some()
-            || def.scope != Scope::PerSpace
+            || !mount.supports(def.scope)
             || plan.queries[&id].row_set_mode != RowSetMode::Strict
             || plan.interface.listing_reads.contains_key(&id)
             || source.relation().lineage != plan.header.lineage
@@ -896,7 +956,7 @@ impl Read<'_, '_> {
         let mut argument = |arg: &QueryArgument| {
             let value = match arg {
                 QueryArgument::Constant { id } => {
-                    e.constant_with_label(*id, &self.observation).ok()?
+                    e.constant_with_label(*id, &self.computed()).ok()?
                 }
                 QueryArgument::Parameter { id } => {
                     let (parameter, value) = params.get(id)?;
@@ -1451,13 +1511,8 @@ impl Read<'_, '_> {
     /// Starts node `i`, which depends on what was read before the graph and on
     /// the nodes whose rows it takes. A list that only its function reads has
     /// a label of its own (LABEL-118).
-    fn enter(
-        &mut self,
-        node: &QueryNode,
-        i: usize,
-        before: &[TimedLabel; 2],
-    ) -> Result<(), Refusal> {
-        self.seen = cfc::join(self.labels, &self.seen, &self.observation)?;
+    fn enter(&mut self, node: &QueryNode, i: usize, before: &[Observed; 2]) -> Result<(), Refusal> {
+        self.seen = cfc::both(self.labels, &self.seen, &self.observation)?;
         if self.nodes.len() < i {
             let label = [self.observation.clone(), self.shared.clone()];
             self.nodes.push(label);
@@ -1466,8 +1521,8 @@ impl Read<'_, '_> {
         let mut result = Ok(());
         let mut depend = |edge: &QueryEdge| {
             for (part, of) in label.iter_mut().zip(&self.nodes[edge.node.0 as usize]) {
-                match cfc::join(self.labels, part, of) {
-                    Ok(joined) => *part = joined,
+                match cfc::both(self.labels, part, of) {
+                    Ok(both) => *part = both,
                     Err(refusal) => result = Err(refusal),
                 }
             }
@@ -1603,6 +1658,8 @@ impl Read<'_, '_> {
                             output[i].record = row.record.clone();
                             output[i].existence = None;
                         }
+                    } else {
+                        self.equal_key(&mut output[i].record, &group)?;
                     }
                 }
                 if compare.is_none() {
@@ -1657,15 +1714,16 @@ impl Read<'_, '_> {
                     )
                     .map_err(|_| Refusal::Refused)?;
                 self.observe(&list.label)?;
-                self.charge(list.rows.len())?;
+                let members = list.for_plan(self.evaluator.plan(), node.row_type);
+                self.charge(members.len())?;
                 let mut rows = vec![];
-                for (i, (id, row)) in list.rows.iter().enumerate() {
+                for (i, (id, record)) in members.enumerate() {
                     self.push_row(
                         &mut rows,
                         OutputRow {
                             existence: None,
-                            id: *id,
-                            record: row.clone(),
+                            id,
+                            record,
                             order: ordinal(i),
                         },
                     )?;
@@ -1746,6 +1804,9 @@ impl Read<'_, '_> {
                         match &*array.value {
                             Value::Some(value) => value,
                             Value::Undefined => return Ok(vec![]),
+                            // The list is required where the instance is
+                            // optional.
+                            Value::Array(_) if member => array,
                             _ => return Err(Refusal::InvalidInput),
                         }
                     } else {
@@ -2013,13 +2074,14 @@ impl Read<'_, '_> {
                 read.transform_row(operator, row, (&args, &checked, &inputs), &mut output)?;
                 for shown in &mut output[start..] {
                     shown.depend(read.labels, &read.shared)?;
-                    let mut existence = cfc::join(read.labels, &before, row.existence())?;
+                    let mut because = before.clone();
                     if !shows {
-                        existence = cfc::join(read.labels, &existence, &shown.record.label)?;
+                        cfc::depend(read.labels, &mut because, &shown.record.label)?;
                     } else if let Some(reached) = &read.reached {
-                        existence = cfc::join(read.labels, &existence, reached)?;
+                        cfc::depend(read.labels, &mut because, reached)?;
                     }
-                    shown.existence = Some(existence);
+                    shown.existence = Some(row.existence().clone());
+                    shown.because(read.labels, &because)?;
                 }
                 Ok(())
             })?;
@@ -2048,7 +2110,7 @@ impl Read<'_, '_> {
         // function does not read it.
         self.depend(&row.record.label)?;
         let result = answer(self)?;
-        self.answers = cfc::join(self.labels, &self.answers, &self.shared)?;
+        self.answers = cfc::both(self.labels, &self.answers, &self.shared)?;
         if !first {
             self.shared = shared;
         }
@@ -2059,8 +2121,7 @@ impl Read<'_, '_> {
     /// can leave a row out, or fail and leave no row at all, leaves each row because
     /// of all its answers (LABEL-119).
     fn reasons(&mut self, operator: &Operator, rows: &mut [OutputRow]) -> Result<(), Refusal> {
-        let public = self.labels.public();
-        let answers = std::mem::replace(&mut self.answers, public);
+        let answers = std::mem::take(&mut self.answers);
         if matches!(
             operator,
             Operator::Filter { .. }
@@ -2071,7 +2132,7 @@ impl Read<'_, '_> {
                 | Operator::Project { filter: true, .. }
         ) {
             for row in rows {
-                row.existence = Some(cfc::join(self.labels, &answers, row.existence())?);
+                row.because(self.labels, &answers)?;
             }
         }
         Ok(())
@@ -2190,7 +2251,7 @@ impl Read<'_, '_> {
         &mut self,
         function: FunctionId,
         result: Datum,
-        before: TimedLabel,
+        mut before: Observed,
         site: SiteId,
         distinct: bool,
     ) -> Result<Rows, Refusal> {
@@ -2216,15 +2277,15 @@ impl Read<'_, '_> {
         // there. A page is the one row of such a function.
         let body = &self.evaluator.plan().functions[function.0 as usize].body;
         if body.returns_new_array() {
-            let existence = match &self.reached {
-                Some(reached) => cfc::join(self.labels, &before, reached)?,
-                None => before,
-            };
+            if let Some(reached) = &self.reached {
+                cfc::depend(self.labels, &mut before, reached)?;
+            }
+            let existence = self.labels.computed(&before);
             for row in &mut rows {
                 row.depend(self.labels, &self.shared)?;
                 row.existence = Some(existence.clone());
             }
-            self.shared = existence;
+            self.shared = before;
         } else {
             self.share();
         }
@@ -2313,7 +2374,7 @@ impl Read<'_, '_> {
                 crate::map_vec(rows, |row| row.record.clone())
             };
             let [label, _] = &self.nodes[source.node.0 as usize];
-            args.push(Datum::new(Value::Array(items), label.clone()));
+            args.push(Datum::new(Value::Array(items), self.labels.computed(label)));
         }
         Ok((args, inputs))
     }
@@ -2620,7 +2681,7 @@ impl Read<'_, '_> {
         Ok(OutputRow {
             existence: None,
             id: key.id,
-            record: Datum::new(value, self.shared.clone()),
+            record: Datum::new(value, self.computed_shared()),
             order: Rc::new(QueryOrder::Scan {
                 occurrence: occurrence.map(|x| x.0),
                 id: key.id,
@@ -2708,7 +2769,7 @@ impl Read<'_, '_> {
         OutputRow {
             existence: None,
             id,
-            record: Datum::new(Value::Undefined, self.shared.clone()),
+            record: Datum::new(Value::Undefined, self.computed_shared()),
             order: Rc::new(QueryOrder::Identity(id)),
         }
     }
@@ -2739,12 +2800,21 @@ impl Read<'_, '_> {
         if let Some(tombstone) = self.evaluator.world.tombstones.get(key) {
             self.observe(tombstone)?;
         }
-        self.evaluator
+        match self
+            .evaluator
             .world
-            .rows
-            .get(key)
-            .map(|row| self.scan_row(key, row, false))
-            .transpose()
+            .lookup_reference(self.evaluator.session, key)
+        {
+            Ok(row) => row.map(|row| self.scan_row(key, row, false)).transpose(),
+            Err(label) => {
+                self.observe(label)?;
+                let reason = Value::Reason(UnavailableReason::Syncing);
+                Ok(Some(OutputRow {
+                    record: Datum::new(reason, self.computed_shared()),
+                    ..self.no_match(key.id)
+                }))
+            }
+        }
     }
 
     fn argument(
@@ -2757,7 +2827,9 @@ impl Read<'_, '_> {
             QueryArgument::GuardedParameter { id, path, .. } => {
                 self.guarded_parameter(*id, path, params)
             }
-            QueryArgument::Constant { id } => self.evaluator.constant_with_label(*id, &self.shared),
+            QueryArgument::Constant { id } => self
+                .evaluator
+                .constant_with_label(*id, &self.computed_shared()),
             QueryArgument::Compute { function } => self.function(*function, Vec::new()),
             QueryArgument::ComputeWithParameter { id, function } => {
                 let value = self.parameter(*id, params)?;
@@ -2784,8 +2856,8 @@ impl Read<'_, '_> {
         let ParameterSource::Input { input } = declaration.source else {
             return Ok(None);
         };
-        // The default is the part's own choice for a value that nobody passed. It
-        // needs no evidence, and its label gives none (§8.10.3.1).
+        // An input the page leaves out reads as the part's own default or
+        // as absent. Neither needs evidence or gives any (§8.10.3.1).
         // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
         if self.evaluator.world.left_out.contains_key(&input) {
             return Ok(None);
@@ -2834,7 +2906,7 @@ impl Read<'_, '_> {
         } else {
             Ok(Datum::new(
                 Value::Reason(UnavailableReason::Refused),
-                self.shared.clone(),
+                self.computed_shared(),
             ))
         }
     }
@@ -2874,7 +2946,13 @@ impl Read<'_, '_> {
             ty = declared.ty;
             value = match fields.get(&field.0) {
                 Some(value) => value.clone(),
-                None if declared.optional => Datum::new(Value::Undefined, value.label),
+                None if declared.optional => {
+                    let by = self
+                        .labels
+                        .observed(&value.label)
+                        .map_err(|_| Refusal::Refused)?;
+                    Datum::new(Value::Undefined, self.labels.computed(&by))
+                }
                 None => return Err(Refusal::InvalidInput),
             };
             if let Value::Some(child) = &*value.value {
@@ -2883,7 +2961,10 @@ impl Read<'_, '_> {
             }
             value = self.guarded_integrity(declared.requires_integrity, value)?;
         }
-        value.label = cfc::join(self.labels, &self.shared, &value.label)?;
+        value.label = self
+            .labels
+            .passed_on(&[&value.label], LedBy::Data(&self.shared))
+            .map_err(|_| Refusal::Refused)?;
         Ok(value)
     }
 
@@ -3404,16 +3485,13 @@ impl Read<'_, '_> {
             fields.extend(right.fields()?.iter().map(|(&id, v)| (id, v.clone())));
         } else {
             for field in columns(self.evaluator.plan(), right_type)?.keys() {
-                fields.insert(
-                    *field,
-                    Datum::new(Value::Undefined, self.observation.clone()),
-                );
+                fields.insert(*field, Datum::new(Value::Undefined, self.computed()));
             }
         }
         if let JoinKind::Left { matched } = kind {
             fields.insert(
                 matched.0,
-                Datum::new(Value::Bool(right.is_some()), self.observation.clone()),
+                Datum::new(Value::Bool(right.is_some()), self.computed()),
             );
         }
         let mut keys = vec![left.order.clone()];
@@ -3424,7 +3502,7 @@ impl Read<'_, '_> {
             existence: None,
             id,
             order: tuple(keys, Direction::Ascending),
-            record: Datum::new(Value::Record(fields), self.observation.clone()),
+            record: Datum::new(Value::Record(fields), self.computed()),
         })
     }
 }
@@ -3808,6 +3886,18 @@ impl Evaluator<'_> {
         Ok(crate::table(params))
     }
 
+    fn window_read<'a, 'b>(
+        &'a self,
+        output: &QueryOutput,
+        labels: &'b mut LabelDictionary,
+        fuel: u64,
+        counters: &'b mut EvalCounters,
+    ) -> Result<Read<'a, 'b>, Refusal> {
+        let mut existence = Observed::default();
+        cfc::depend(labels, &mut existence, &output.existence)?;
+        Ok(Read::new(self, existence, labels, fuel, counters))
+    }
+
     /// Checks the row bound before exposing an explicit window. The sender
     /// has already applied the offset and cursor.
     pub(crate) fn delivered_window(
@@ -3828,7 +3918,7 @@ impl Evaluator<'_> {
         };
         let output = counters.delivered(output)?;
         let params = self.window_parameters(query, window, caller, labels, true)?;
-        let mut read = Read::new(self, output.existence.clone(), labels, fuel, counters);
+        let mut read = self.window_read(output, labels, fuel, counters)?;
         let bounds = read.window_bounds(window, &params, None);
         read.label_failure()?;
         let (_, count) = bounds?;
@@ -3880,8 +3970,10 @@ impl Evaluator<'_> {
                 return Ok(());
             }
         }
+        let mut because = Observed::default();
+        cfc::depend(labels, &mut because, list)?;
         for row in rows {
-            row.existence = Some(cfc::join(labels, list, row.existence())?);
+            row.because(labels, &because)?;
         }
         Ok(())
     }
@@ -3900,8 +3992,8 @@ impl Evaluator<'_> {
     ) -> Result<QueryOutput, Refusal> {
         let params = self.window_parameters(query, window, caller, labels, false)?;
         counters.unavailable = None;
-        let mut read = Read::new(self, output.existence.clone(), labels, fuel, counters);
-        read.shared = read.labels.public();
+        let mut read = self.window_read(output, labels, fuel, counters)?;
+        read.shared = read.labels.observed_public();
         let rows = read.window(&output.rows, window, &params, None);
         read.label_failure()?;
         let mut rows = rows?;
@@ -3918,12 +4010,15 @@ impl Evaluator<'_> {
             &read.observation
         };
         for row in &mut rows {
-            row.existence = Some(cfc::join(read.labels, decided, row.existence())?);
-            row.record.label = cfc::join(read.labels, &read.observation, &row.record.label)?;
+            row.because(read.labels, decided)?;
+            row.record.label = read
+                .labels
+                .passed_on(&[&row.record.label], LedBy::Data(&read.observation))
+                .map_err(|_| Refusal::Refused)?;
         }
         Ok(QueryOutput {
             rows,
-            existence: read.observation,
+            existence: read.computed(),
             cursors: PlanTable::new(),
         })
     }

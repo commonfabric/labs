@@ -34,6 +34,9 @@ It leaves to other modules:
 It covers engine clients only (CONN-1). A row client keeps what its own
 program chooses under CONN-22 and uses none of this module.
 
+A browser with no replica keeps plans under
+[REPLICA-59](#kept-plans).
+
 ### Where the implementation stands
 
 The branch `compiled-row/v2` holds these parts, which this module builds on
@@ -46,6 +49,7 @@ or replaces.
 | Rows and positions kept across sessions | `runtime/row-client/src/boot/retention.ts` | In memory, and used by its own test only. Each page load starts with new rows and positions |
 | A subscription that states positions | `runtime/core/server/src/queue/worker.rs`, `exec_core/projection.rs` | The server rebuilds the window as it was at the stated positions from the batch log and sends the difference. It sends a whole `first` where the positions are below a floor, of another generation, or ahead of the store, and for a view of a collaborative text, the member list, a wish, or a control |
 | The refresh after a commit | `runtime/core/server/src/directory/routing.rs` | A held view is computed again only when it reads the written instance or depends on it |
+| Plans kept across a page load | `runtime/client/src/host/kept-plans.ts` | Kept in IndexedDB as REPLICA-59 states. The shell has no control for signing out: a link ends by its expiry, by revocation, or when another key is linked |
 | A journal of sent events on disk | `runtime/core/client/src/journal.rs` | A directory with mode `0700` per principal. This crate is a row client and runs no plan |
 
 ## Design
@@ -58,8 +62,10 @@ or replaces.
   session's principal together with a digest of what else decides the
   session's reads: its chain of delegations, its stated scope, and its
   `reads-for` delegation (CONN-8). Two sessions with the same principal and
-  different scopes have different replicas. Nothing in one replica is read
-  by a session of another reader. Every client instance of a reader on a
+  different scopes have different replicas. The digest covers whom the chain
+  names and what it permits, and not its signatures or its end. So a renewed
+  delegation that permits the same opens the same replica, with its unsettled
+  events. Nothing in one replica is read by a session of another reader. Every client instance of a reader on a
   device uses the reader's one replica (REPLICA-53).
 - **REPLICA-2.** The replica is SQLite on every platform (D10). A native
   client links the core's native build, which has the SQLite binding
@@ -155,7 +161,8 @@ that is kept, caught up, and evicted.
     an absent field. The check covers the whole collection before any filter,
     parameter or window;
   - the view reads another space, a wish, a search index, or a value the
-    server computes from rows outside the input set;
+    server computes from rows outside the input set, and the server does not
+    send that result as a looked-up value (REPLICA-60);
   - the readable rows of the input set exceed the bounds of REPLICA-17.
 
   When a commit breaks a condition, its frame withdraws the held inputs
@@ -173,6 +180,18 @@ that is kept, caught up, and evicted.
   Once a window arrives, the server keeps sending it for that subscription.
   A reconnect supplies positions alone, so the server sends a fresh baseline
   when those positions cannot identify which windows the browser holds.
+- **REPLICA-60.** A _looked-up value_ is the result of a lookup that the
+  server did for the reader: a wish, a read of another space, a search, or a
+  computation that only the server runs. The server may send it as one more
+  input of a view. The reader needs the authority to read the value itself.
+  The value carries its own label joined with the label of the reference that
+  was chosen and the labels of the inputs of the lookup. The client never
+  does the lookup or repeats it. While the lookup has no result, is refused,
+  or depends on a change that the server has not applied, the view keeps the
+  server's output. With no session the client uses the last result it was
+  sent. The owner ruled this on December 31, 2026, and
+  [the proposed specification](https://github.com/commonfabric/specs/pull/143)
+  states it in §8.17.8.
 - **REPLICA-11.** The changes to an input hold are found by a seek in the
   change index over the key ranges of the input set, and are checked for
   delivery to the reader's viewer class when released (VIEW-49). The server
@@ -336,8 +355,8 @@ replica.
   | --- | --- | --- |
   | A `frame` with the hold's changes, which may be none | The positions are within the history the store keeps, and REPLICA-21 allows it | Applies it in one transaction. The hold is `current` |
   | A `first` | The positions are below the history floor or the change floor (STORE-64, STORE-67), the generation differs (CONN-16), the plan changed in a way REPLICA-47 names, or REPLICA-21 requires it | Replaces the hold's rows with the `first` in one transaction, and runs its pending events again (CLIENT-45) |
-  | `refusal` | The reader may not read the view (LABEL-33), a bound was reached (READ-20), or the row that the window begins after is gone (READ-21) | For a bound, takes a smaller extent. For a window that begins after a row, asks for the first window. Otherwise removes the hold and its rows (REPLICA-40) |
-  | `busy` | The space is over its memory budget, or a space that the view reads is in use or cannot be read at the moment (CLIENT-25) | Keeps the hold dormant and in the state `stored`, and asks again after the stated time |
+  | `refusal` | The reader may not read the view (LABEL-33), a bound was reached (READ-20), or the row that the window begins after is gone (READ-21) | For a bound, takes a smaller extent. For a window that begins after a row, asks for the first window. Otherwise does what REPLICA-40 says for the reason |
+  | `busy` | The space is over its memory budget, or a space that the view reads is in use or cannot be read at the moment, or a view that was refused at a bound may be below it now (CLIENT-25) | Keeps the hold dormant and in the state `stored`, and asks again after the stated time |
 
 - **REPLICA-17.** The server does at most the smaller of two amounts of
   work to answer a `subscribe` with positions: the changes since the
@@ -524,33 +543,37 @@ client hold anything.
 
 - **REPLICA-38.** The replica is a copy of rows that were delivered to the
   reader's own session, kept on the device that received them. It gives
-  the reader nothing the session did not give. It is kept because a
-  delivery to a cleared viewer's client is taken to permit a copy at rest
-  on that client. That is a statement about CFC, and it is a row of
-  [Rulings needed](#rulings-needed). Until it is ruled, a deployment
-  setting that is off by default turns the keeping of rows on, and plans,
-  the server description, and unsettled events are kept regardless
-  (CONN-22).
+  the reader nothing the session did not give. A client may keep a delivery
+  until one of the causes of REPLICA-40, with no further check by the server
+  and no setting of the deployment. The owner ruled this on December 31, 2026,
+  because the client acts by delegation of its reader, and
+  [the proposed specification](https://github.com/commonfabric/specs/pull/143)
+  states it in §8.17.7.
 - **REPLICA-39.** A row whose label carries an expiry (LABEL-4) is kept
   with the expiry and is neither shown nor read after it, by the time the
-  host passes (CLIENT-4). A policy may declare that rows under a label are
-  not kept at rest. Such a row is held in memory, is delivered again on
-  each start, and a hold that contains one is never `stored`. The form of
-  that declaration is part of the ruling.
+  host passes (CLIENT-4). No policy states whether a client may keep a row.
+  Data that needs a stricter rule is evaluated on the server, or is
+  delivered with an earlier expiry.
 - **REPLICA-40.** A client stops showing and removes kept rows as follows.
 
   | Cause | What is removed |
   | --- | --- |
   | A delta removes a row the reader may no longer read (REPLICA-22) | The row |
-  | A `refusal` for a hold other than for a bound (SPACE-15, LABEL-33) | The hold and its rows |
+  | A `refusal` for a hold with the reason `policy` or `not-found` (SPACE-15, LABEL-33) | The hold and its rows |
   | `closing` with the reason `authority` (IDENT-20) | The whole replica of that reader, apart from its unsettled events |
-  | The principal is removed from the device, or the person signs out | The whole replica and its key |
-  | No session has confirmed a hold for longer than the lifetime `welcome` last stated | The hold and its rows |
+  | The principal is removed from the device, or the person signs out | The whole replica with its unsettled events, and its key where it has one |
+  | The delegation of the device to the reader expired (IDENT-8) | The whole replica of that reader, apart from its unsettled events |
   | The space's generation changed (REPLICA-20) | Every hold of the space |
 
+  A refusal for another reason, such as a bound, a fault or an input that is
+  unavailable, says nothing about what the reader may read. The hold keeps
+  its rows and the state `stored`.
+
   The fifth row bounds how long a device that is never connected again
-  shows rows after a revocation it could not be told of. The lifetime is
-  measured by the device's clock.
+  shows rows after a revocation it could not be told of. The client compares
+  the end of the delegation with the device's clock and does not defend
+  against a wrong one. An event that is kept after access ended is the
+  reader's own statement and shows no delivered row.
 - **REPLICA-41.** The replica protects against two things: another reader,
   another origin, or another application on the device reading the rows,
   and a client that follows this specification going on showing rows after
@@ -558,14 +581,62 @@ client hold anything.
   does not follow this specification, which could copy any row at the
   moment it was delivered. No requirement of this module is relied on for
   confidentiality against the device's own owner.
-- **REPLICA-42.** A replica is encrypted at rest with a key that is not in
-  the same store as the file, where the platform has such a place. The
-  pages are encrypted by the core's file layer with the repository's
+- **REPLICA-42.** A native client encrypts its replica at rest with a key
+  that is not in the same store as the file, where the platform has such a
+  place. A browser's replica is not encrypted, as the owner ruled on December
+  31, 2026. The browser profile and the device's disk encryption protect it. The
+  pages of an encrypted replica are encrypted by the core's file layer with the repository's
   authenticated-encryption implementation, under the conditions STORE-2
   sets for adding encryption to a store. The server's store is not
   changed. Removing the key removes the replica. A replica is excluded
   from a device backup that leaves the device, or is unreadable there
   because its key does not leave.
+
+### Kept plans
+
+- **REPLICA-59.** A browser with no replica may keep the plans that it was
+  sent, so that a later page load does not receive them again (CONN-8). A
+  plan can hold the source text of a private pattern. It is therefore kept
+  as rows are, for one reader, and not as a public file of a build:
+
+  - A kept plan belongs to one deployment, one principal and one space.
+    The client names it to that deployment only, in a session of that
+    principal that it opens for a page of that space.
+  - The client computes the hash of the stored bytes before it names the
+    plan. It names no plan that is missing, damaged or not read yet, and
+    the server then sends it. Opening a session does not wait for the
+    read.
+  - The client keeps at most 64 plans and 1 MiB for a space, the last
+    page's first, and keeps the 16 spaces that it used last.
+  - The plans are in the store that holds the link of the device
+    ([IDENT-10](22-identity-and-delegation.md#representing-a-principal)). The plans of
+    every principal and space are removed in the transaction that removes
+    the link or replaces it, which is how a person signs out and another
+    signs in. They stay where the link is renewed, or where its seed is
+    replaced by a key in the browser's key store, because it then names
+    the same device key. They are also removed when the client finds that
+    the link has expired, on `closing` with the reason `authority`, and on
+    `refused` with the reason `authentication`.
+  - A build that keeps no plans cannot remove them. Where such a build
+    signed a person out or in while the browser held a device's key, the
+    next build that reads the link finds the record of that device
+    (IDENT-10) and removes the plans with it.
+  - The plans of one space are removed when the server refuses a view of
+    the space's page for another reason than a bound, as the rows of a
+    hold are (REPLICA-40), and when it does not find the address of the
+    page. The second is the answer to a person who opens the page after
+    losing access ([ADDR-15](18-addresses.md#resolution)). An address that
+    is missing for another reason has the same answer. The removal then
+    costs the bytes of the plans on the next opening and nothing else.
+  - The transaction that writes a plan checks that the link is still the
+    one that opened the session. A tab that stays open after a person
+    signed out writes nothing. It also checks that no plans of a space were
+    removed on a refusal since the client read its record for the session,
+    so that a tab with an earlier answer does not write them back.
+
+  The plans are not encrypted at rest. The browser profile and the
+  device's disk encryption protect them, as they protect the link beside
+  them and a browser's replica (REPLICA-41, REPLICA-42).
 
 ### Bounds and eviction
 
@@ -619,7 +690,7 @@ client hold anything.
 | Several instances | One worker holds the file, chosen by a browser lock, and applies the writes and serves the reads of every tab of the reader (REPLICA-49) | Each process opens the file. SQLite's file locking and write-ahead log order the writes (REPLICA-54) | The same. Several terminal clients run at once |
 | Instance and queue locks | Browser locks, named by the reader and the instance | Operating system file locks on files beside the replica | The same |
 | Notices | A broadcast channel of the origin, named by the reader | A local socket beside the replica, or the file's change counter read at an interval | The same |
-| Key | Kept by the page only where the person's unlock supplies it (open question). Otherwise the file is not encrypted, and the browser profile and the device's disk encryption are what protect it | The keychain, for this device only, readable after first unlock. The file has the platform's file protection as well | The platform's secret service where there is one. Otherwise the file is not encrypted, has mode `0600`, and the client says so once |
+| Key | None. The file is not encrypted, and the browser profile and the device's disk encryption protect it | The keychain, for this device only, readable after first unlock. The file has the platform's file protection as well | The platform's secret service where there is one. Otherwise the file is not encrypted, has mode `0600`, and the client says so once |
 | Loss of the file | The browser may delete an origin's storage under pressure, and some delete it after a period without a visit. The client asks for persistent storage when its queue first holds an unsent event | Not deleted by the system | Not deleted by the system |
 | Unsettled events | In `events`, written through the worker that holds the file | In `events` | In `events` |
 | Starting with no network | A service worker serves the build's files | The application's own binary, and for a web view the application's own files (CLIENT-119) | The binary |
@@ -701,6 +772,9 @@ question.
 | The budget is met by dropping unsent events | REPLICA-44 | T-REPLICA-11 | |
 | A plan upgrade leaves rows in a table of the earlier layout | REPLICA-47 | T-REPLICA-12 | |
 | A new build cannot read the earlier build's replica and unconfirmed actions are lost without notice | REPLICA-45 | T-REPLICA-11 | E-002 |
+| A second person on one computer finds the source text of the first one's private patterns after that person signed out | REPLICA-59 | T-REPLICA-15 | |
+| The source text of a space's patterns stays in the browser of a person who lost access to the space | REPLICA-59 | T-REPLICA-15 | |
+| A damaged plan in the browser's storage breaks the page | REPLICA-59 | T-REPLICA-15 | |
 
 ## Tests
 
@@ -733,7 +807,10 @@ process.
   withheld from the reader changes the hold to an output hold in the same
   frame. Changing only the hidden value leaves the delivered bytes unchanged.
   A list that omits a hidden row has the same visible order as one without
-  that row. A view that reads another space stays an output hold.
+  that row. A view
+  that reads another space is granted an input hold only with the looked-up
+  value (REPLICA-60), and a pending event that changes an input of the lookup
+  keeps the server's output until the server has applied it.
 - **T-REPLICA-5. Below the floor.** A client stays away until the store
   trims past its positions. It receives a `first` for each hold, rows that
   were removed in between are gone from every table, and no error is
@@ -780,9 +857,10 @@ process.
   connected: the rows leave the replica in the frame's transaction, and
   the file holds none of them after a vacuum. A delegation is revoked: the
   replica is removed and its unsettled events are kept. A device that
-  stays disconnected past the stated lifetime shows nothing of the hold at
-  its next start. A row past its label's expiry is not shown. A row under
-  a label declared not kept is in no table.
+  stays disconnected past the end of its delegation shows nothing of the
+  reader at its next start, and its unsent events are still there. A row past
+  its label's expiry is not shown. After the person signed out, neither rows
+  nor events are left.
 - **T-REPLICA-11. Budget and damage.** With a small budget, holds are
   removed in the stated order, each whole, and unsettled events and
   session rows are never removed. A file with a damaged page, and a file
@@ -822,6 +900,20 @@ process.
   a window another has mounted. A person signs out in one instance: the others
   stop showing the reader's rows and end their sessions, both with the notice
   delivered and with it dropped.
+- **T-REPLICA-15. Kept plans.** This test runs in the browser's client only.
+  A page opens twice: the second `open` names the plans of the first page,
+  and the second `first` carries no plan bytes and draws the same page. With
+  one stored byte changed, the client does not name that plan, receives it
+  again and draws the page. With another principal, space or deployment, it
+  names none. After the link is removed, replaced or expired, or the server
+  withdrew the session's authority, no record holds a plan, and a tab of the
+  earlier link that is still open adds none. A renewed link and a replaced
+  seed remove nothing. After the server refuses a view
+  of one space, or does not find its page's address, no record holds a plan
+  of that space, the plans of another space stay, and a tab that opened
+  before adds none. A refusal for a bound and a `busy` remove nothing. After
+  a build that keeps no plans signed a person out or in, the next opening
+  removes the plans of the earlier link.
 
 ## Interfaces to other modules
 
@@ -845,17 +937,14 @@ process.
   the feature `replica`, which covers every field and message this module
   adds, states the bounds in `welcome`, and lists what is kept.
 
-## Rulings needed
+## Rulings
 
-Two items are rows of
-[Rulings needed](08-labels-and-policy.md#rulings-needed) and are open.
-Each is built as proposed, behind a setting that is off by default
-(REPLICA-38).
-
-| Item | Why it needs a ruling |
-| --- | --- |
-| A copy at rest on the viewer's device | REPLICA-38 keeps a delivered row on the device of the session that received it, and REPLICA-39 lets a policy forbid that. The specification has to say whether a delivery permits such a copy, for how long after access ends an unreachable copy may be shown, and how a policy states that rows are not kept |
-| A view evaluated by its reader's client | REPLICA-10 sends a reader the input rows of a view and lets the client compute the result, only where no input row is withheld from the reader. The specification needs to record the owner’s decision that the server can switch to an output hold when a withheld row arrives |
+The owner decided the two questions of this module on December 31, 2026, and
+[Labels and policy](08-labels-and-policy.md#rulings-needed) lists both as ruled:
+whether a client may keep a copy of what it was sent (REPLICA-38 to REPLICA-42),
+and whether it may evaluate a view of its reader (REPLICA-10, REPLICA-60).
+[Specs pull request 143](https://github.com/commonfabric/specs/pull/143) states
+both.
 
 ## Open questions
 
@@ -869,11 +958,6 @@ Each is built as proposed, behind a setting that is off by default
   the space a `first`. It moves when declared labels change, which is
   expected at a plan upgrade only. A condition per viewer class would
   cost less and is not specified.
-- **A key from the person's unlock in a browser.** Without one, a
-  browser's replica is not encrypted. Whether the shell can derive a key
-  when the person unlocks their identity, and what a tab does before the
-  unlock, depends on how the shell holds keys
-  ([Identity and delegation](22-identity-and-delegation.md)).
 - **Opening the file from several tabs at once.** REPLICA-49 has one
   worker hold the file. SQLite's WebAssembly build has a second file
   layer that takes and releases its access handles around each operation
@@ -902,8 +986,9 @@ Each is built as proposed, behind a setting that is off by default
   compiler can propose them from a view's shape.
 - **Search over an input hold.** A text index could be built in the
   client from held rows (D21). Embedding vectors would have to be sent.
-  Until this is decided a view that searches is an output hold
-  (REPLICA-10).
+  Until this is decided the server does the search, and a view that shows
+  its result is an output hold or gets it as a looked-up value
+  (REPLICA-60).
 - **Files.** A row holds a blob reference and not the bytes (EFFECT-57).
   Whether a client keeps blobs, under which budget, and how their labels
   are kept is not specified.
@@ -911,7 +996,7 @@ Each is built as proposed, behind a setting that is off by default
   REPLICA-34 has bounds with no defaults. A long queue behind one refused
   event is removed with it, and what a person can do with that list has
   not been tried with people.
-- **The numbers.** The lifetime of an unconfirmed hold, the bounds of
+- **The numbers.** The bounds of
   REPLICA-26 and REPLICA-34, the default budget, and a target for the
   time from start to a drawn screen are configuration with no default.
 - **Catching up from the batch log or the change index.** The server on

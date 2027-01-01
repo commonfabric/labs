@@ -4,15 +4,16 @@
 use super::{Peer, application::inputs as arguments, create::Live};
 use crate::{
     lifecycle::now,
-    plans::ReviewCrypto,
     protocol::{EventMessage, ReasonClass, Unsupported},
 };
-use commonfabric_core_abi::space::{decode_evidence, read_arguments};
+use commonfabric_core_abi::space::read_arguments;
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay, Role};
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{InputId, LineageId},
+    plan::{ExecutablePlan, InputId, LineageId},
 };
+use commonfabric_core_kernel::Label;
 use commonfabric_core_store::{
     binding::Error,
     instances::{Binding, Labeled, Source},
@@ -62,11 +63,7 @@ pub(super) fn merge_id(m: &EventMessage) -> Option<u64> {
 impl Live {
     // RULING-PENDING(IDENT-26) Preserve the argument's declared class
     // while raising the confidentiality of each stored scalar or link.
-    fn stamp_binding(
-        &mut self,
-        binding: &mut Binding,
-        floor: &commonfabric_core_kernel::Label,
-    ) -> Result<()> {
+    fn stamp_binding(&mut self, binding: &mut Binding, floor: &Label) -> Result<()> {
         let class = match &mut binding.source {
             Source::Value(v) => &mut v.label,
             Source::Reference(r) => &mut r.label,
@@ -76,7 +73,10 @@ impl Live {
         let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
             .map_err(|_| invalid())?;
         let shape = classes.class_shape(*class).ok_or_else(invalid)?;
-        let mut label = floor.clone();
+        let mut label = Label {
+            confidentiality: floor.confidentiality.clone(),
+            integrity: shape.integrity().to_vec(),
+        };
         label
             .confidentiality
             .extend_from_slice(shape.confidentiality());
@@ -84,9 +84,102 @@ impl Live {
         Ok(())
     }
 
+    /// Adds the readers that the place of a bound value declares through the
+    /// person who binds it (LABEL-130).
+    fn keep_readers(
+        &mut self,
+        plan: &ExecutablePlan,
+        lock: Option<&[u8]>,
+        bindings: &mut BTreeMap<InputId, Binding>,
+        input: InputId,
+        actor: PrincipalId,
+        owner: Option<Id>,
+    ) -> Result<()> {
+        let value = matches!(
+            bindings.get(&input).map(|binding| &binding.source),
+            Some(Source::Value(_) | Source::Reference(_) | Source::Instance(_))
+        );
+        let mut policies = plan.policies.values();
+        if !value || !policies.any(|policy| policy.confidentiality.names_actor()) {
+            return Ok(());
+        }
+        // The lock names the columns of a plan. Without one it has none.
+        let Some(lock) = lock else {
+            return Ok(());
+        };
+        let lock = std::str::from_utf8(lock).map_err(|_| invalid())?;
+        let lock = PlanLock::parse(lock).map_err(|_| invalid())?;
+        let columns = super::application::input_columns(plan, &lock, bindings);
+        let columns = columns.ok_or_else(invalid)?;
+        let Some(place) = columns.get(&input) else {
+            return Ok(());
+        };
+        let mut classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
+            .map_err(|_| invalid())?;
+        let space = Some(self.core.space_id());
+        let (relation, field) = (place.relation, Some(place.field));
+        let label = arguments::stored_readers(plan, space, relation, field, actor, || {
+            // A role can name the person that a field of another instance holds.
+            self.core.store().read(|snapshot| {
+                let present = if let Some(owner) = owner {
+                    let lenders = arguments::lenders(plan, bindings);
+                    arguments::Present::stored(
+                        snapshot,
+                        plan,
+                        Some(&lock),
+                        owner,
+                        bindings,
+                        &lenders,
+                    )?
+                } else {
+                    arguments::Present::default()
+                };
+                let declared = |hash| {
+                    let bytes = snapshot.plan_bytes(hash)?;
+                    let plans = &self.application.plans;
+                    Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
+                };
+                let policies = plan.policies.values().collect::<Vec<_>>();
+                let roles = arguments::policy_roles(
+                    snapshot,
+                    &mut classes,
+                    &policies,
+                    bindings,
+                    &present,
+                    declared,
+                    |_| {},
+                )?;
+                Ok(Some(arguments::people(roles)))
+            })
+        })?;
+        if label.confidentiality.is_empty() {
+            return Ok(());
+        }
+        let binding = bindings.get_mut(&input).ok_or_else(invalid)?;
+        self.stamp_binding(binding, &label)
+    }
+
+    /// Records who submitted a literal (CFC §4.9.6). A class named by the
+    /// caller contributes only limits, even if it also names an author.
+    fn literal(&mut self, peer: &Peer, value: &Value, limits: Label) -> Result<Source> {
+        let actor = peer.session.principal;
+        let mut label = if peer.verified.acts_for() {
+            let delegate = PrincipalId(peer.verified.principal().digest());
+            let [written, _] = crate::exec_core::delegate_labels(actor, delegate);
+            written
+        } else {
+            commonfabric_core_exec::client::supplied_label(crate::auth::did(&actor.0))
+        };
+        label.confidentiality = limits.confidentiality;
+        Ok(Source::Value(Labeled {
+            value: value.clone(),
+            label: self.core.admin_class(label)?,
+        }))
+    }
+
     /// Labeled inputs use a value and a label class. A row link also names
     /// the provider, relation, field and structural field mapping.
-    fn binding(&self, peer: &Peer, v: &Value) -> Result<Binding> {
+    fn binding(&mut self, peer: &Peer, v: &Value) -> Result<Binding> {
         let mut fields = BTreeMap::new();
         let source = if let Value::Record(record) = v
             && record.contains_key(&1)
@@ -98,13 +191,21 @@ impl Live {
                 .map_err(|_| invalid())?;
             // An unknown class and one that the caller may not read have the
             // same answer.
-            if !classes.class_shape(label).is_some_and(|shape| {
-                shape.integrity().is_empty()
-                    && shape.exchange_units().is_empty()
-                    && crate::describe::clearance(peer.session.principal, &classes).allows(shape)
-            }) {
+            let shape = classes.class_shape(label).ok_or(ReasonClass::Policy)?;
+            if !shape.exchange_units().is_empty()
+                || !crate::describe::clearance(
+                    peer.session.principal,
+                    &classes,
+                    peer.limit(self).as_ref(),
+                )
+                .allows(shape)
+            {
                 return Err(ReasonClass::Policy.into());
             }
+            let limits = Label {
+                confidentiality: shape.confidentiality().to_vec(),
+                ..Default::default()
+            };
             match get(1)? {
                 Value::Ref(row) if record.len() == 6 => {
                     let instance = fixed(get(3)?)?;
@@ -170,22 +271,16 @@ impl Live {
                         relation,
                         row: *row,
                         field,
-                        label,
+                        label: self.core.admin_class(limits)?,
                         supplier: 0,
                         writable: false,
                     })
                 }
-                value if record.len() == 2 => Source::Value(Labeled {
-                    value: value.clone(),
-                    label,
-                }),
+                value if record.len() == 2 => self.literal(peer, value, limits)?,
                 _ => return Err(invalid()),
             }
         } else {
-            Source::Value(Labeled {
-                value: v.clone(),
-                label: 0,
-            })
+            self.literal(peer, v, Label::default())?
         };
         Ok(Binding {
             source,
@@ -264,6 +359,7 @@ impl Live {
                 EventOverlay::new(EventOutcome::Invocation {
                     applied: true,
                     receipt: Box::new(crate::protocol::call::Outcome {
+                        not_kept: vec![],
                         observation: None,
                         generation: self.generation,
                         event: Some(m.client_event_id.clone()),
@@ -294,10 +390,7 @@ impl Live {
         }
         match (m.handler, args.len()) {
             (6, 1) => {
-                let proof = m.evidence.as_deref().and_then(decode_evidence);
-                let report =
-                    self.core
-                        .recover(&ReviewCrypto, session, n()?, proof.as_ref(), time)?;
+                let report = self.core.recover(session, n()?, time)?;
                 return Ok(commonfabric_core_exec::space_instance::recovery_result(
                     &report,
                 ));
@@ -334,6 +427,22 @@ impl Live {
                     return Err(ReasonClass::Unavailable.into());
                 }
                 let lock = self.core.lineage_lock(lineage)?;
+                let defaults;
+                let inputs = if let Some(purpose) = args.get(&5) {
+                    if !*root || !inputs.is_empty() {
+                        return Err(invalid());
+                    }
+                    defaults = super::system::defaults::bindings(
+                        purpose,
+                        lineage,
+                        lock.as_deref().ok_or_else(invalid)?,
+                        actor,
+                    )
+                    .ok_or_else(invalid)?;
+                    &defaults
+                } else {
+                    inputs
+                };
                 let mut resolved = arguments::Inputs::new(&plan, lock.as_deref())?;
                 for (&id, value) in inputs {
                     let input = InputId(id);
@@ -351,6 +460,17 @@ impl Live {
                         .derived
                         .extend(resolved.empty_members.iter().copied());
                 }
+                let given = resolved.bindings.keys().copied().collect::<Vec<_>>();
+                for input in given {
+                    self.keep_readers(
+                        &plan,
+                        lock.as_deref(),
+                        &mut resolved.bindings,
+                        input,
+                        actor,
+                        None,
+                    )?;
+                }
                 // RULING-PENDING(IDENT-26) A non-root creation has no
                 // separate declared existence argument on this wire.
                 let existence = if let Some(floor) = &floor {
@@ -363,17 +483,19 @@ impl Live {
                     None
                 };
                 let bindings = &resolved.bindings;
-                let initial = if args.len() == 4 {
+                let initial = match args.get(&5) {
+                    Some(_) => (!inputs.is_empty()).then_some(b"[]".as_slice()),
+                    None if args.len() == 4 => Some(bytes(arg(4)?)?),
+                    None => None,
+                };
+                if initial.is_some() {
                     if !*root || actor.0 != self.core.space_id() {
                         return Err(invalid());
                     }
-                    if session.acts_for || !peer.verified.unrestricted() {
+                    if !peer.verified.permits_creation() {
                         return Err(ReasonClass::SCOPE.into());
                     }
-                    Some(bytes(arg(4)?)?)
-                } else {
-                    None
-                };
+                }
                 let request = commonfabric_core_exec::space_instance::Creation {
                     session,
                     lineage,
@@ -432,7 +554,7 @@ impl Live {
                     .instance_plan(peer, instance, None)
                     .ok_or(ReasonClass::NotFound)?;
                 let mut resolved = arguments::Inputs::default();
-                let mut binding = if resolved.instance(
+                let binding = if resolved.instance(
                     self,
                     peer,
                     &installed.plan,
@@ -444,6 +566,19 @@ impl Live {
                 } else {
                     self.binding(peer, arg(3)?)?
                 };
+                // The other inputs name the people of each role.
+                let owner = Id::from_bytes(instance);
+                let mut bindings = self.core.store().read(|s| s.bindings(owner))?;
+                bindings.insert(input, binding);
+                self.keep_readers(
+                    &installed.plan,
+                    installed.lock.as_deref(),
+                    &mut bindings,
+                    input,
+                    actor,
+                    Some(owner),
+                )?;
+                let mut binding = bindings.remove(&input).ok_or_else(invalid)?;
                 if let Some(floor) = &floor {
                     self.stamp_binding(&mut binding, floor)?;
                 }
@@ -507,30 +642,31 @@ impl Live {
                     .directory
                     .upgrade()
                     .ok_or(ReasonClass::Guard)?;
-                let result = self.core.merge_branch_event(
-                    session,
-                    id,
-                    time,
-                    |report| merge_value(&report.outcomes),
-                    |input| match input {
-                        Replay::Apply(core, event) => directory.replay_apply(
-                            core,
-                            &mut releases,
-                            peer,
-                            event,
-                            self.instance,
-                            id,
-                        ),
-                        Replay::Save(save) => {
-                            super::source::replay(save, compiled, peer, &mut previous)
-                        }
-                        Replay::Event(store, e) => {
-                            let policy = &directory.policy;
-                            self.application
-                                .replay(store, peer, e, id, self.generation, policy)
-                        }
-                    },
-                );
+                let result = (|| {
+                    let mut merge = self.core.begin_merge(session, id, time)?;
+                    while let Some(mut replay) = merge.next(self, |live| &mut live.core)? {
+                        let (live, step) = replay.parts();
+                        let result = match step.input(&mut live.core) {
+                            Ok(Replay::Apply(core, event)) => directory.replay_apply(
+                                core,
+                                &mut releases,
+                                peer,
+                                event,
+                                live.instance,
+                                id,
+                            ),
+                            Ok(Replay::Save(save)) => {
+                                super::source::replay(save, compiled, peer, &mut previous)
+                            }
+                            Ok(Replay::Removed) => Ok(EventOutcome::Accepted(vec![])),
+                            Ok(Replay::Event(..)) => live.replay(peer, step, id, &directory.policy),
+                            Err(error) => Err(error),
+                        };
+                        replay.record(result)?;
+                    }
+                    let value = merge_value(&merge.report().outcomes);
+                    merge.finish(&mut self.core, value)
+                })();
                 // Each replayed release commits independently of later steps.
                 // Checkpoint even a committed prefix before leaving the turn.
                 if !releases.is_empty() {

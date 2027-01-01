@@ -546,6 +546,115 @@ fn the_reason_for_a_row_has_the_labels_of_the_answers_that_a_filter_gave() {
     }
 }
 
+/// The step after a filter makes one row of several, or takes the first one. What it
+/// gives, and that it gives nothing, has the label of every row that the filter read,
+/// also of one that it dropped.
+#[test]
+fn a_step_after_a_filter_keeps_the_labels_of_the_rows_that_it_read() {
+    for form in [
+        Form::Record,
+        Form::Direct,
+        Form::Reversed,
+        Form::Linked,
+        Form::Constant,
+    ] {
+        for step in ["distinct", "group", "first", "all"] {
+            if step == "distinct" && !matches!(form, Form::Record) {
+                continue;
+            }
+            let mut plan = plan(form);
+            let of = plan.queries[&DETAIL].nodes[1].row_type;
+            let mut constant = |ty, operation| {
+                let mut body = PureBody::new(vec![of]);
+                let value = body.add(ty, operation);
+                body.finish(&mut plan, ty, value)
+            };
+            let number = Operation::Constant {
+                constant: ConstantId(0),
+            };
+            let key = constant(INT, number);
+            let boolean = plan_type(&mut plan, TypeDef::Bool);
+            let from = edge(1, of);
+            let site = SiteId([7; 32]);
+            let (row_type, operator) = match step {
+                "distinct" => (of, Operator::Distinct { from, key, site }),
+                "group" => {
+                    let count = Aggregate {
+                        kind: AggregateKind::Count,
+                        value: None,
+                        predicate: None,
+                        empty: None,
+                    };
+                    let fields = [(FieldId(1), field(INT)), (FieldId(2), field(INT))].into();
+                    let row = plan_type(&mut plan, TypeDef::Row { fields });
+                    let aggregates = [(FieldId(2), count)].into();
+                    let group = Operator::Group {
+                        from,
+                        key,
+                        aggregates,
+                        site,
+                    };
+                    (row, group)
+                }
+                first => {
+                    let mut body = PureBody::new(vec![of]);
+                    let number = |id| Operation::Constant {
+                        constant: ConstantId(id),
+                    };
+                    let left = body.add(INT, number(0));
+                    let right = body.add(INT, number(0));
+                    let op = Comparison::Equal;
+                    let same = body.add(boolean, Operation::IntCompare { op, left, right });
+                    let function = body.finish(&mut plan, boolean, same);
+                    let project = Operator::Project {
+                        from,
+                        sources: vec![],
+                        arguments: vec![],
+                        function,
+                        filter: true,
+                        first: first == "first",
+                    };
+                    (of, project)
+                }
+            };
+            let query = plan.queries.get_mut(&DETAIL).unwrap();
+            query.nodes.push(QueryNode { row_type, operator });
+            query.output = edge(2, row_type);
+            query.identity = ElementIdentity::Untraced;
+
+            let mut labels = LabelDictionary::new();
+            let identity = SpaceIdentity::new(&[11; 32]);
+            let mut world = data(&labels, 43);
+            let reader = Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                ..Default::default()
+            };
+            let private = labels.intern(reader).unwrap();
+            for (value, needle) in [(0, 0), (5, 0), (5, 99)] {
+                let row = world.rows.get_mut(&self::key(&identity, 5)).unwrap();
+                let hidden = Datum::new(Value::Int(value), private.clone());
+                row.fields.insert(KEY, hidden);
+                let when = format!("{form:?} {step} {value} {needle}");
+                let (result, _) = compare(&plan, &world, &mut labels, needle, 100_000);
+                let (list, rows) = result.unwrap();
+                let found = matches!(form, Form::Constant) || needle == 0;
+                let several = step == "all" && value == 0 && !matches!(form, Form::Constant);
+                assert_eq!(
+                    rows.len(),
+                    usize::from(found) + usize::from(several),
+                    "{when}"
+                );
+                assert_eq!(list, private, "{when}");
+                for (_, record, reason) in rows {
+                    assert_eq!(reason, private, "{when}");
+                    // Only a step for each row by itself leaves what it shows public.
+                    assert!(step == "all" || record.label == private, "{when}");
+                }
+            }
+        }
+    }
+}
+
 /// A `map` that gives several rows for one gives no list if it fails for one row. So
 /// each row that it makes is there because of all its answers. The compiler does not
 /// make this step.
@@ -980,6 +1089,21 @@ fn projected_filter_reuse_matches_recomputation_at_every_fuel_boundary() {
             ..Default::default()
         })
         .unwrap();
+    // The filter cannot see the projected row. Its control dependencies
+    // can agree even when the rows name different authors.
+    let identity = SpaceIdentity::new(&[11; 32]);
+    for (i, sender) in [(0, "alice"), (1, "bob")] {
+        let authored = labels
+            .intern(Label {
+                integrity: vec![commonfabric_core_kernel::IntegrityAtom::AuthoredBy {
+                    sender: sender.into(),
+                    message_id: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        w.rows.get_mut(&key(&identity, i)).unwrap().existence = authored;
+    }
     w.existence.insert(REL, private.clone());
     let (result, counts) = compare(&plan, &w, &mut labels, 100, 10_000);
     let (label, rows) = result.unwrap();
@@ -1051,6 +1175,7 @@ fn policy_refresh_keeps_lookups_only_for_clock_changes() {
             authorized_writers: None,
         },
     );
+    confirm_click(&mut plan);
     plan.relations.get_mut(&REL).unwrap().policies.write_ceiling = Some(id);
     let mut policy = BrowserPolicy::default();
     policy.floors.insert(
@@ -1087,6 +1212,7 @@ fn policy_refresh_keeps_lookups_only_for_clock_changes() {
             &make_principal(policy.time, &policy.access.facts),
             &policy.floors[&id],
             policy.position,
+            None,
         );
         assert_eq!(w.integrity[&id], expected);
         assert_eq!(
@@ -1102,6 +1228,7 @@ fn policy_refresh_keeps_lookups_only_for_clock_changes() {
                 &make_principal(policy.time, &[Atom::User("reader".into())]),
                 &[],
                 policy.position,
+                None,
             ),
             vec![0],
             vec![],
@@ -1153,7 +1280,7 @@ fn lookup_rebuilds_after_each_metadata_edit() {
     assert_eq!(count(&w, &mut labels), 32);
     w.integrity.insert(
         PolicyId(3),
-        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None),
     );
     assert_eq!(count(&w, &mut labels), 32);
     w.scoped_fields.insert(FieldUse {

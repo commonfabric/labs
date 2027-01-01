@@ -5,8 +5,29 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { bumpSecond } from "../../test/guest/compiled.ts";
 import type { RenderEvent } from "../render/change.ts";
 import type { GuestNode } from "../render/ir.ts";
+import { guestSession } from "./compiled.ts";
 
 describe("Compiled guest calls", () => {
+  it("shares guest file reads only within one space and session", () => {
+    const unexpected = () => {
+      throw new Error("Unexpected guest request");
+    };
+    const session = guestSession(
+      new URL("https://example.org"),
+      "viewer",
+      unexpected,
+      unexpected,
+    );
+    const space = "1".repeat(64);
+    const hash = "2".repeat(64);
+    const load = session.plan(space, hash);
+    expect(session.plan(space, hash)).toBe(load);
+    expect(session.plan("3".repeat(64), hash)).not.toBe(load);
+    session.retire();
+    session.resume();
+    expect(session.plan(space, hash)).not.toBe(load);
+  });
+
   it("refuses stale handles and submits only the visible duplicate", async () => {
     const file = { specifier: "", hash: "", type: "", size: 0 };
     const node: GuestNode = {

@@ -26,6 +26,30 @@ export type BlobRef = {
 /** An opaque identity obtained from context or a row. */
 export type Principal = { readonly [principal]: true };
 
+/** The membership change a control shows. Times are Unix milliseconds. */
+export type Access =
+  | {
+    act: "give" | "invite";
+    subject: Principal;
+    role: "reader" | "writer" | "owner";
+    space: string;
+  }
+  | {
+    act: "give";
+    subject: "everyone";
+    role: "reader" | "writer";
+    space: string;
+  }
+  | { act: "take"; subject: Principal | "everyone"; space: string }
+  | { act: "delete"; space: string; members: number }
+  | {
+    act: "link";
+    role: "reader" | "writer" | "owner";
+    space: string;
+    limit: number;
+    until: number;
+  };
+
 declare const defaultUI: unique symbol;
 
 /** The default view and the keys for target-specific presentations. */
@@ -285,6 +309,26 @@ export type Verb<Event> =
   & { readonly [verb]: true }
   & BoundReading<Event>;
 
+/** Changes membership in the same commit as the handler's other writes. */
+export declare function space(): {
+  /** Gives the displayed person the displayed role. */
+  give(
+    subject: Principal,
+    role: "reader" | "writer" | "owner",
+  ): void;
+  give(subject: "everyone", role: "reader" | "writer"): void;
+
+  /** Removes the displayed entry. */
+  take(subject: Principal): void;
+  take(subject: "everyone"): void;
+
+  /** Removes the caller's own entry. */
+  leave(): void;
+
+  /** Deletes this space for all its members. */
+  delete(): void;
+};
+
 /**
  * Reads the viewer's role in this space or the space containing `ref`.
  * A reader, writer, or owner gets the space's label. A sender's role and
@@ -301,6 +345,10 @@ export declare function myRole(
  */
 export declare function members(ref?: object): readonly {
   readonly subject: Principal | undefined;
+
+  /** The group identifier. Only `everyone` has neither a subject nor a group. */
+  readonly group?: string;
+
   readonly role: ReturnType<typeof myRole>;
 }[];
 
@@ -309,6 +357,52 @@ export declare function onInsert(
   rows: ReturnType<typeof members>,
   handler: Verb<ReturnType<typeof members>[number]>,
 ): void;
+
+/** One address in a header of a mail message. */
+export interface MailAddress {
+  name?: string;
+  address: string;
+}
+
+/** A part of a mail message that is not its text. */
+export interface MailAttachment {
+  /** The name that the sender chose. It can hold a path. */
+  filename?: string;
+  mimeType: string;
+  /** The name by which the HTML of the message refers to the part. */
+  contentId?: string;
+  content: Uint8Array;
+}
+
+/** What `parseMail` reads from a message. Texts are decoded. */
+export interface Mail {
+  /** Every header in the order of the message. */
+  headers: { name: string; value: string }[];
+  /** Whom the message names as its author. It does not prove who wrote it. */
+  from: MailAddress[];
+  replyTo: MailAddress[];
+  to: MailAddress[];
+  cc: MailAddress[];
+  bcc: MailAddress[];
+  subject?: string;
+  /** The `Date` header. `decode<Temporal.Instant>` reads the time in it. */
+  date?: string;
+  messageId?: string;
+  inReplyTo: string[];
+  references: string[];
+  /** The plain text, which can be only a part of what the HTML says. */
+  text?: string;
+  html?: string;
+  attachments: MailAttachment[];
+  /** What could not be read, in plain sentences. */
+  problems: string[];
+}
+
+/**
+ * Reads a mail message as RFC 5322 and MIME define it. A malformed message
+ * gives the parts that could be read. Only a handler can call it.
+ */
+export declare function parseMail(raw: Uint8Array): Mail;
 
 /**
  * Reads the one subject attested by the projected label. `"authored-by"` names
@@ -699,6 +793,15 @@ interface AgentRequest {
 
 /** The latest milestone stays available after the run settles. */
 interface AgentResult<T> extends DemandResult<T> {
+  /** Why the request ended without a result. The caller's message is in `.error`. */
+  stopClass?:
+    | "limit"
+    | "gateway"
+    | "canceled"
+    | "configuration"
+    | "refused"
+    | "other";
+
   progress?: { message: string; sequence: number; time: number };
 }
 
@@ -753,6 +856,13 @@ interface Generation extends DemandOptions {
 
   /** The length of the answer, 16,384 tokens if left out. */
   maxTokens?: number;
+
+  /**
+   * A value that was not used before asks again, also with the same prompt. An
+   * earlier value shows the answer that was stored for it. The model does not
+   * get the key.
+   */
+  key?: IssueKey;
 }
 
 /** Requests the text field of a model response. */

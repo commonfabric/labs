@@ -106,6 +106,15 @@ impl super::SpaceInstance {
         }))
     }
 
+    /// The plan whose source this space's host compiled to get the running plan
+    /// of `lineage`, or the running plan itself. A publisher's statement names
+    /// that plan.
+    pub fn compiled_from(&self, lineage: LineageId) -> Option<PlanHash> {
+        let mut versions = self.admin.newest_first(lineage);
+        let installed = versions.find(|saved| saved.actor != HOST)?;
+        Some(installed.plan_hash)
+    }
+
     /// Whether this space's host has replaced the plan of `running` before. The
     /// space has gone back to it since then.
     pub fn replaced_by_host(&self, running: &Saved) -> bool {
@@ -178,7 +187,7 @@ impl super::SpaceInstance {
             error => error,
         });
         match saved {
-            Ok(SaveResult::Saved(saved, ..)) => Ok(Ok(saved)),
+            Ok(SaveResult::Saved { saved, .. }) => Ok(Ok(saved)),
             Ok(_) => Err(INVALID.into()),
             Err(AdminError::Save(reason)) => Ok(Err(Declined {
                 for_now: matches!(
@@ -190,6 +199,12 @@ impl super::SpaceInstance {
                             ..
                         }
                         | SaveRefusal::Upgrade(UpgradeRejection::ConsumerContractBroken(_))
+                        | SaveRefusal::Created {
+                            reason: CreatedRefusal::Upgrade(
+                                UpgradeRejection::ConsumerContractBroken(_)
+                            ) | CreatedRefusal::KeptList(_),
+                            ..
+                        }
                 ),
                 reason: format!("The upgrade is refused: {reason:?}"),
             })),
