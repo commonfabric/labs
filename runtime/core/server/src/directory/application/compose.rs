@@ -109,8 +109,10 @@ fn leased_addresses_survive_a_row_commit_but_not_a_change_by_another_writer() ->
     Ok(())
 }
 
+/// What sessions read from instances of other spaces, by the session, the
+/// handle of the instance, and the plan and interface it was read for.
 pub(in crate::directory) type ForeignReads =
-    BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
+    BTreeMap<([u8; 32], Id, PlanHash, InterfaceId), Foreign>;
 
 /// A provider that could be read itself, but not the spaces behind it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -486,6 +488,7 @@ impl ReadNotes {
 /// Reader-specific bindings for one immutable source cut. A new source
 /// head invalidates both the authorization and the prepared inputs.
 pub(in crate::directory) struct Foreign {
+    pub(in crate::directory) space: Space,
     head: Weak<PublishedSpaceHead>,
     program: Program,
     identity: Arc<SpaceIdentity>,
@@ -554,6 +557,7 @@ impl PreparedExports {
                 worker
                     .directory
                     .upgrade()
+                    .filter(|directory| directory.admit_local(id).is_ok())
                     .and_then(|directory| directory.heads.get(id))
                     .is_some_and(|current| old.cut.is_head(&current))
             })
@@ -606,6 +610,12 @@ impl Foreign {
                 .chain(&e.read)
                 .copied()
         })
+    }
+
+    /// Whether it holds values, and not only what they depend on.
+    pub(in crate::directory) fn answers(&self) -> bool {
+        let exports = self.exports.as_ref();
+        exports.is_none_or(|exports| !exports.dependencies_only)
     }
 
     pub(in crate::directory) fn current(&self, head: Option<&Arc<PublishedSpaceHead>>) -> bool {
@@ -713,7 +723,7 @@ fn exported_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a
     }) {
         return Some(root);
     }
-    lock.exports.active.iter().find_map(|(path, n)| {
+    let taken = lock.exports.active.iter().find_map(|(path, n)| {
         let rest = path
             .strip_prefix("verb:")
             .filter(|_| plan.interface.verbs.contains_key(&VerbId(*n)))
@@ -722,7 +732,14 @@ fn exported_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a
                     .filter(|_| plan.inputs.contains_key(&InputId(*n)))
             })?;
         root_prefix(rest)
-    })
+    });
+    // A pattern can have no input and no verb. A plan has no view of another
+    // pattern that the lock names.
+    let drawn = |(path, n): (&'a String, &u32)| {
+        let has = plan.views.contains_key(&ViewId(*n));
+        has.then(|| root_prefix(path))?
+    };
+    taken.or_else(|| lock.views.active.iter().find_map(drawn))
 }
 
 fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a str> {
@@ -1217,13 +1234,7 @@ impl Live {
                 return ended();
             };
             notes.remote_dependencies.borrow_mut().insert(address.space);
-            let key = (
-                peer.id,
-                address.space,
-                address.instance,
-                reader.hash(),
-                interface,
-            );
+            let key = (peer.id, handle, reader.hash(), interface);
             let directory = worker.directory.upgrade()?;
             // The files of a space that left can still be open here.
             if directory.elsewhere(address.space) {
@@ -1241,11 +1252,12 @@ impl Live {
             if let Some(source) = notes.foreign.borrow().get(&key)
                 && let Some(head) = directory.heads.get(address.space)
                 && source.current(Some(&head))
-                && source.exports.as_ref().is_none_or(|exports| {
-                    !exports.dependencies_only
-                        && !exports.crosses(notes, trail)
-                        && exports.current(worker)
-                })
+                && source.answers()
+                && directory.admit_local(address.space).is_ok()
+                && source
+                    .exports
+                    .as_ref()
+                    .is_none_or(|exports| !exports.crosses(notes, trail) && exports.current(worker))
                 && (!reader.reads_space_members() || source.members.is_some())
             {
                 self.record_head(address.space, &head)?;
@@ -2077,6 +2089,7 @@ impl Live {
                 .map(|entry| ProviderRow::pin(&head, target.plan.header.lineage, entry))
                 .collect();
             let cached = Foreign {
+                space: address.space,
                 head: Arc::downgrade(&head),
                 program: provider.clone(),
                 identity: identity.clone(),
@@ -2088,10 +2101,8 @@ impl Live {
                 classes,
                 members: entries,
             };
-            self.notes.foreign.borrow_mut().insert(
-                (peer.id, address.space, id, reader.hash(), interface),
-                cached,
-            );
+            let key = (peer.id, handle, reader.hash(), interface);
+            self.notes.foreign.borrow_mut().insert(key, cached);
         }
         if !spread
             && (!prepared || queried)
@@ -2664,11 +2675,9 @@ impl Execution<'_> {
             None,
             limit,
         )?;
-        // A mounted member has its own template on this page. A read of a
-        // member's exports alone has no such view of the tab.
-        let mounted = matches!(self.capture, Some(Capture::Member)) && self.member_asset.is_some();
+        // Reading an export does not open the provider's view in this tab.
         let restored = !trail.shown
-            || (self.capture.is_some() && !mounted)
+            || self.capture.is_some()
             || installed.branch.is_some()
             || self.replaying
             || self
@@ -4194,8 +4203,8 @@ pub(super) struct Effects {
     pub writer: Option<commonfabric_core_store::space::Provenance>,
     /// Who created `children` for the person, if no session takes part.
     pub creator_delegate: Option<PrincipalId>,
-    /// The scan that continues an agent's chain when its answer commits.
-    pub agent_scan: Option<(u64, Vec<u8>)>,
+    /// Scans that continue a chain across a call or an agent's answer.
+    pub continuations: Vec<(u64, Vec<u8>)>,
     pub issue_result: Option<(
         Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
@@ -4406,7 +4415,7 @@ impl Effects {
         ingress: u64,
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
-    ) -> binding::Result<()> {
+    ) -> binding::Result<Option<super::event::calls::Sent>> {
         if self.dispatch.is_none()
             && self.space_changes.is_empty()
             && self.external.is_empty()
@@ -4416,17 +4425,19 @@ impl Effects {
             && self.removed_owners.is_empty()
             && self.children.is_empty()
             && self.patterns.is_empty()
-            && self.agent_scan.is_none()
+            && self.continuations.is_empty()
         {
-            return Ok(());
+            return Ok(None);
         }
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
-            return Ok(());
+            return Ok(None);
         };
-        if let Some(dispatch) = &self.dispatch {
-            dispatch.commit(writer)?;
-        }
-        if let Some((ingress, scan)) = &self.agent_scan {
+        let sent = self
+            .dispatch
+            .as_ref()
+            .map(|calls| calls.commit(writer))
+            .transpose()?;
+        for (ingress, scan) in &self.continuations {
             writer.keep_scan(*ingress, scan)?;
         }
         writer.apply_membership(actor, batch, &self.space_changes)?;
@@ -4468,7 +4479,7 @@ impl Effects {
             }
             child.install(writer, batch, actor, delegate)?;
         }
-        Ok(())
+        Ok(sent)
     }
 }
 
@@ -8262,13 +8273,7 @@ export default Page;
                     // after the first shelf contributes its cached position.
                     let (_, first) = cached
                         .iter()
-                        .min_by_key(|((_, space, instance, ..), _)| {
-                            commonfabric_core_store::instances::ExternalInstance {
-                                space: *space,
-                                instance: *instance,
-                            }
-                            .handle()
-                        })
+                        .min_by_key(|((_, handle, ..), _)| *handle)
                         .unwrap();
                     first
                         .exports
@@ -8786,6 +8791,44 @@ export const App = pattern((s: PatternState<Counter>) => ({
     assert_eq!(
         declaration_name(&child_plan, &compiled.updated_lock),
         Some("entry#Button")
+    );
+    // 5. A pattern that has only the view it draws, chosen by a handler.
+    let chosen = r#"
+import {UI, pattern, handler, type Default, type JSX, type PatternRef, type PatternState} from "@commonfabric/pattern-language";
+type Fixed = PatternRef<{}, {[UI]: JSX.Element}>;
+interface State { kinds: Default<{ kind: Fixed }[], []> }
+const Rule = pattern((_: PatternState<{}>) => ({ [UI]: <i>a rule</i> }));
+const Help = pattern((_: PatternState<{}>) => ({ [UI]: <b>some help</b> }));
+const add = handler<void, State>((_, s) => {
+    s.kinds.push({ kind: Rule.bind({}) });
+    s.kinds.push({ kind: Help.bind({}) });
+});
+export const App = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    [UI]: <p>{s.kinds.map((k) => <k.kind />)}</p>,
+}));
+"#;
+    let response = compile_in_process(&CompileRequest {
+        modules: [("main.tsx".into(), chosen.into())].into(),
+        ..writable_req
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("failed to compile chosen patterns: {response:?}");
+    };
+    let mut names: Vec<_> = compiled
+        .links
+        .iter()
+        .map(|link| commonfabric_core_ir::plan::decode_executable(&link.plan_bytes).unwrap())
+        .map(|plan| declaration_name(&plan, &compiled.updated_lock).map(str::to_owned))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["entry#Help", "entry#Rule"].map(|name| Some(name.to_owned()))
     );
     Ok(())
 }

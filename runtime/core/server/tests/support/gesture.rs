@@ -111,6 +111,7 @@ pub fn carries(message: &ServerMessage, text: &str) -> bool {
 pub struct View {
     elements: Vec<Element>,
     pub refused: bool,
+    replaced: bool,
     wait: Option<Wait>,
     /// The page does not know what a saved event changed in it (CLIENT-144).
     pub unreturned: bool,
@@ -187,6 +188,13 @@ impl<'a> Gesture<'a> {
     }
 }
 
+/// A gesture of a viewer that the core does not have yet.
+pub struct Made {
+    actor: usize,
+    request: Vec<u8>,
+    page: u32,
+}
+
 /// Immediate DOM and outbound message before any network round trip.
 pub struct Submission {
     actor: usize,
@@ -220,6 +228,8 @@ pub struct Delivery {
     pub submission: Submission,
     pub outcome: Option<Outcome>,
     pub broadcasts: usize,
+    /// The event as the page sent it again, because the server lacked a value.
+    pub restated: Option<EventMessage>,
 }
 
 struct Renderer(Child);
@@ -266,10 +276,15 @@ pub struct Viewer {
     core: Core,
     renderer: Renderer,
     view: View,
+    // Counts the changes of what the page's elements stand for.
+    paint_count: u32,
+    // The host keeps each paint until its last queued gesture reaches the core.
+    queued: Vec<u32>,
     request: u32,
     subscription: u32,
-    /// Part addresses and subscriptions stay paired when the tab reconnects.
-    parts: BTreeMap<String, u32>,
+    /// A restart can change the server's port. The space and instance
+    /// still identify the subscription whose tab values the part gets.
+    parts: BTreeMap<([u8; 32], [u8; 32]), u32>,
     resumed_parts: BTreeMap<u32, (Vec<u8>, ReadOptions)>,
     positions: Positions,
     /// The plans that the core returned for the last baseline.
@@ -282,6 +297,8 @@ pub struct Viewer {
     commands: Vec<u8>,
     /// The space and the view of a page of `visit` that opened again.
     page: Option<([u8; 32], u32)>,
+    /// An event that the page wants to send again with its values.
+    restated: Option<EventMessage>,
 }
 
 /// Whether `bytes` contain `text` in the encoding of rows and commands.
@@ -327,6 +344,8 @@ impl Viewer {
             core: Core::default(),
             renderer: Renderer::new(),
             view: View::default(),
+            paint_count: 0,
+            queued: vec![],
             request: first.request_id,
             subscription: first.sub_id,
             parts: BTreeMap::new(),
@@ -337,23 +356,25 @@ impl Viewer {
             received: vec![],
             commands: vec![],
             page: None,
+            restated: None,
         };
-        viewer.offer_called_values(true);
+        viewer.offer_event_values(3);
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
     }
 
-    /// Says to the core whether the server offers `called-values`, as the host
-    /// of a page does.
-    fn offer_called_values(&mut self, offered: bool) {
+    /// Says to the core whether the server offers `called-values` (1), and also
+    /// `unanswered-events` (3), as the host of a page does.
+    fn offer_event_values(&mut self, offered: u8) {
         let mut control = b"CRAB\x01\x48\x05\0\0\0".to_vec();
-        control.extend([u8::from(offered), 0, 0, 0, 0]);
+        control.extend([offered, 0, 0, 0, 0]);
         assert!(success(&self.core.deliver(&control)).is_empty());
     }
 
     fn paint(&mut self, op: u8, reply: Vec<u8>) -> Option<EventMessage> {
         self.commands.extend(&reply);
         self.view = serde_json::from_slice(&self.renderer.request(op, success(&reply))).unwrap();
+        self.paint_count += u32::from(self.view.replaced);
         let bytes = self.renderer.read();
         if bytes.is_empty() {
             return None;
@@ -390,8 +411,18 @@ impl Viewer {
             let count = u32::from_le_bytes(*count) as usize;
             self.held = hashes.as_chunks::<32>().0[..count].to_vec();
         }
-        let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
-        assert!(self.paint(b'T', batch).is_none());
+        let oldest = self
+            .queued
+            .iter()
+            .min()
+            .copied()
+            .unwrap_or(self.paint_count);
+        let mut request = timed(b"CRAB\x01".to_vec());
+        request.extend((self.paint_count - oldest).to_le_bytes());
+        let batch = self.core.tick(&request);
+        if let Some(event) = self.paint(b'T', batch) {
+            assert!(self.restated.replace(event).is_none());
+        }
     }
 
     /// Subscribes to the public views named by the rendered part addresses.
@@ -404,15 +435,16 @@ impl Viewer {
             .collect();
         let mut old = std::mem::take(&mut self.parts);
         let mut next = old.values().copied().max().unwrap_or(self.subscription);
-        for key in addresses {
-            if self.parts.contains_key(&key) {
-                continue;
-            }
-            let address = parse_lenient(&key, None).unwrap();
+        for address in addresses {
+            let address = parse_lenient(&address, None).unwrap();
             let Some(Entity::Row(instance)) = address.entity() else {
                 panic!("Expected an instance address")
             };
             let space = space(&address).unwrap();
+            let key = (space, *instance);
+            if self.parts.contains_key(&key) {
+                continue;
+            }
             let ClientMessage::Subscribe(mut request) =
                 subscribe(space.to_vec(), instance.to_vec(), false, 0)
             else {
@@ -486,10 +518,43 @@ impl Viewer {
             .unwrap();
     }
 
+    /// Sends an event and paints up to its answer.
+    async fn answer_to(&mut self, event: &EventMessage) -> Outcome {
+        self.send(ClientMessage::Event(event.clone())).await;
+        self.answer(event).await
+    }
+
+    /// Paints up to the answer to an event that was sent.
+    async fn answer(&mut self, event: &EventMessage) -> Outcome {
+        // Changes of other people can come before the answer.
+        let frame = loop {
+            let frame = self.frame().await;
+            if !frame.outcomes.is_empty() {
+                break frame;
+            }
+        };
+        let [receipt] = frame.outcomes.as_slice() else {
+            panic!("Expected one settlement, got {:?}", frame.outcomes)
+        };
+        assert_eq!(
+            receipt.client_event_id, event.client_event_id,
+            "{receipt:?}"
+        );
+        receipt.kind.clone()
+    }
+
     async fn frame(&mut self) -> FrameMessage {
-        let message = timeout(LIMIT, receive(&mut self.socket))
+        let message = self.message().await;
+        self.paint_frame(message)
+    }
+
+    async fn message(&mut self) -> ServerMessage {
+        timeout(LIMIT, receive(&mut self.socket))
             .await
-            .unwrap_or_else(|_| panic!("Missing server frame. The page: {:?}", self.view));
+            .unwrap_or_else(|_| panic!("Missing server frame. The page: {:?}", self.view))
+    }
+
+    fn paint_frame(&mut self, message: ServerMessage) -> FrameMessage {
         self.deliver(&message, 0);
         let ServerMessage::Frame(frame) = message else {
             panic!("Expected a frame, got {message:?}")
@@ -506,9 +571,7 @@ impl Viewer {
         }
     }
 
-    /// A peer may have no visible delta. A correlated window reply bounds its
-    /// stream without a sleep. Count only unsolicited frames as broadcasts.
-    async fn sync(&mut self) -> usize {
+    async fn ask_for_window(&mut self) {
         self.request += 1;
         self.send(ClientMessage::Window(WindowMessage {
             sub_id: self.subscription,
@@ -519,6 +582,31 @@ impl Viewer {
             },
         }))
         .await;
+    }
+
+    /// Returns what the server answered before the reply to a later request. That
+    /// reply can also be a refusal, because the view reads other spaces.
+    async fn answers_so_far(&mut self) -> Vec<EventOutcome> {
+        self.ask_for_window().await;
+        let mut answers = vec![];
+        loop {
+            let message = self.message().await;
+            if matches!(&message, ServerMessage::Refusal(m) if m.request_id == self.request) {
+                return answers;
+            }
+            let frame = self.paint_frame(message);
+            answers.extend(frame.outcomes);
+            let mut replies = frame.deltas.iter().map(|delta| delta.request_id);
+            if replies.any(|id| id == Some(self.request)) {
+                return answers;
+            }
+        }
+    }
+
+    /// A peer may have no visible delta. A correlated window reply bounds its
+    /// stream without a sleep. Count only unsolicited frames as broadcasts.
+    async fn sync(&mut self) -> usize {
+        self.ask_for_window().await;
         let mut broadcasts = 0;
         loop {
             let before = self.view.elements.clone();
@@ -1342,9 +1430,38 @@ impl Harness {
 
     /// Stage a gesture separately to model two users acting on the same baseline.
     pub fn submit(&mut self, actor: usize, gesture: Gesture<'_>) -> Submission {
+        let made = self.make(actor, gesture);
+        self.submit_made(made)
+    }
+
+    /// Makes a gesture on the present page. The core gets it later.
+    pub fn make(&mut self, actor: usize, gesture: Gesture<'_>) -> Made {
         let viewer = &mut self.viewers[actor];
-        let encoded = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
-        self.predict(actor, encoded)
+        let request = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        let page = viewer.paint_count;
+        viewer.queued.push(page);
+        Made {
+            actor,
+            request,
+            page,
+        }
+    }
+
+    /// Hands the core a gesture that a person can have made on an earlier page.
+    pub fn submit_made(&mut self, made: Made) -> Submission {
+        let Made {
+            actor,
+            mut request,
+            page,
+        } = made;
+        // The number of pages precedes the number of a waiting press.
+        let viewer = &mut self.viewers[actor];
+        let index = viewer.queued.iter().position(|&p| p == page).unwrap();
+        viewer.queued.swap_remove(index);
+        let behind = viewer.paint_count - page;
+        let end = request.len() - 4;
+        request[end - 4..end].copy_from_slice(&behind.to_le_bytes());
+        self.predict(actor, request)
     }
 
     /// Runs an SDK call on the rendered guest port and returns its final receipt.
@@ -1416,21 +1533,16 @@ impl Harness {
         let submission = self.look_again(submission);
         let mut broadcasts = 0;
         let mut outcome = None;
+        let mut restated = None;
         if let Some(event) = &submission.event {
             let viewer = &mut self.viewers[submission.actor];
-            viewer.send(ClientMessage::Event(event.clone())).await;
-            // Changes of other people can come before the answer.
-            let frame = loop {
-                let frame = viewer.frame().await;
-                if !frame.outcomes.is_empty() {
-                    break frame;
-                }
-            };
-            let [receipt] = frame.outcomes.as_slice() else {
-                panic!("Expected one settlement, got {:?}", frame.outcomes)
-            };
-            assert_eq!(receipt.client_event_id, event.client_event_id);
-            outcome = Some(receipt.kind.clone());
+            let mut kind = viewer.answer_to(event).await;
+            restated = viewer.restated.take();
+            if let Some(restated) = &restated {
+                assert_eq!(restated.client_event_id, event.client_event_id);
+                kind = viewer.answer_to(restated).await;
+            }
+            outcome = Some(kind);
             for (index, peer) in self.viewers.iter_mut().enumerate() {
                 if index != submission.actor && peer.connected {
                     broadcasts += peer.sync().await;
@@ -1441,7 +1553,51 @@ impl Harness {
             submission,
             outcome,
             broadcasts,
+            restated,
         }
+    }
+
+    /// Sends an event that waits for a closed space, until it waits there. The
+    /// server asks for it again if it comes while the server tries to open the
+    /// space (SERVER-65).
+    #[allow(dead_code)]
+    pub async fn send_to_closed_space(&mut self, submission: &Submission) {
+        loop {
+            self.send(submission).await;
+            let answers = self.viewers[submission.actor].answers_so_far().await;
+            let [answer] = answers.as_slice() else {
+                assert!(answers.is_empty(), "{answers:?}");
+                return;
+            };
+            let Outcome::Busy { retry_after_ms } = answer.kind else {
+                panic!("{answer:?}")
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+        }
+    }
+
+    /// Sends an event and does not wait for the answer.
+    #[allow(dead_code)]
+    pub async fn send(&mut self, submission: &Submission) {
+        let event = submission.event.clone().unwrap();
+        let viewer = &mut self.viewers[submission.actor];
+        viewer.send(ClientMessage::Event(event)).await;
+    }
+
+    /// Waits for the answer to an event of `send`.
+    #[allow(dead_code)]
+    pub async fn answer(&mut self, submission: &Submission) -> Outcome {
+        let event = submission.event.as_ref().unwrap();
+        self.viewers[submission.actor].answer(event).await
+    }
+
+    /// An event as the page sends it once it has the values that the server
+    /// lacked.
+    #[allow(dead_code)]
+    pub fn restated(&mut self, mut submission: Submission) -> Submission {
+        let restated = self.viewers[submission.actor].restated.take();
+        submission.event = Some(restated.expect("a restated event"));
+        submission
     }
 
     /// Lets a viewer send each press at once, as the page of an older build
@@ -1710,15 +1866,25 @@ impl Harness {
     }
 
     /// Continues the same page on a session where neither side names
-    /// `called-values`, as with an earlier build of the browser or the server.
+    /// `called-values` or `unanswered-events`, as with an earlier build of the
+    /// browser or the server.
     #[allow(dead_code)]
     pub async fn reconnect_earlier(&mut self, index: usize) {
+        self.reconnect_without(index, false).await;
+    }
+
+    /// Continues the same page on a session without `unanswered-events`.
+    #[allow(dead_code)]
+    pub async fn reconnect_without(&mut self, index: usize, called_values: bool) {
         let held = self.viewers[index].held.clone();
         let values = self.resumed(index);
         let current = values.is_none().then_some(self.viewers[index].positions);
         let url = format!("ws://{}/ws", self.addr);
-        let socket = authenticate_earlier(url, self.viewers[index].signer).await;
-        self.replace(index, socket, false).await;
+        let mut features = vec!["base".into()];
+        features.extend(called_values.then(|| "called-values".to_string()));
+        let signer = self.viewers[index].signer;
+        let (socket, _) = open_with_features(url, signer, browser(), None, features).await;
+        self.replace(index, socket, u8::from(called_values)).await;
         self.subscribe(index, held, values, current, true).await;
     }
 
@@ -1750,11 +1916,12 @@ impl Harness {
     async fn connect(&mut self, index: usize) {
         let viewer = &self.viewers[index];
         let socket = open_page(self.addr, viewer.signer, &viewer.chain).await;
-        self.replace(index, socket, true).await;
+        self.replace(index, socket, 3).await;
     }
 
-    /// Replaces the connection of a page. Its server can offer `called-values`.
-    async fn replace(&mut self, index: usize, mut socket: Socket, called_values: bool) {
+    /// Replaces the connection of a page. Its server can offer `called-values`
+    /// and `unanswered-events`.
+    async fn replace(&mut self, index: usize, mut socket: Socket, event_values: u8) {
         if self.viewers[index].connected {
             self.disconnect(index).await;
         }
@@ -1762,7 +1929,7 @@ impl Harness {
         viewer.connected = true;
         socket.instance = viewer.socket.instance;
         viewer.socket = socket;
-        viewer.offer_called_values(called_values);
+        viewer.offer_event_values(event_values);
     }
 
     /// Asks for the current version with the values that the tab brings to it.

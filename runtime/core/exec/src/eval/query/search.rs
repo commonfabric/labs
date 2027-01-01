@@ -134,7 +134,8 @@ impl Read<'_, '_> {
         if *target.value == Value::Undefined {
             return Ok(Vec::new());
         }
-        let (mut args, inputs) = self.query_arrays(function, std::slice::from_ref(from), graph)?;
+        let (mut args, inputs) =
+            self.query_arrays(function, std::slice::from_ref(from), graph, false)?;
         args.push(target);
         let (result, _) = self.call_observed(function, args, &[], inputs)?;
         let origins = crate::map_vec(&graph[from.node.0 as usize], |row| {

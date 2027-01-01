@@ -8,6 +8,9 @@ use commonfabric_core_store::{events::reserved_bound, space::leases::Phase};
 /// The request of an `agent` call, as the outbox keeps it for the harness.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct AgentPayload {
+    /// Number of rule firings through this request (VIEW-70).
+    #[serde(default)]
+    pub hops: u32,
     #[serde(default)]
     pub unbounded: bool,
     pub parts: Vec<(String, Label)>,
@@ -57,6 +60,7 @@ pub fn agent_bytes(
     labels: &LabelDictionary,
     space: [u8; 32],
     presses: &[String],
+    hops: u32,
     unbounded: bool,
 ) -> Option<Vec<u8>> {
     use commonfabric_core_exec::{Datum, Reference, Value as V};
@@ -130,6 +134,7 @@ pub fn agent_bytes(
         inputs.insert(name, reference);
     }
     let task = AgentPayload {
+        hops,
         unbounded,
         parts,
         tools: tools
@@ -353,7 +358,7 @@ mod tests {
             payload(vec![], labels.public()),
             payload(vec![text("Summarize")], trigger),
         ] {
-            assert!(agent_bytes(&request, &labels, [1; 32], &[], true).is_none());
+            assert!(agent_bytes(&request, &labels, [1; 32], &[], 3, true).is_none());
         }
     }
 
@@ -397,7 +402,7 @@ mod tests {
         ));
         let claims = |presses: &[&str]| {
             let presses: Vec<_> = presses.iter().map(|press| press.to_string()).collect();
-            let bytes = agent_bytes(&payload, &labels, [1; 32], &presses, true).unwrap();
+            let bytes = agent_bytes(&payload, &labels, [1; 32], &presses, 3, true).unwrap();
             let mut task = AgentPayload::decode(&bytes).unwrap();
             task.parts.remove(0).1.integrity
         };
@@ -432,8 +437,14 @@ mod tests {
             .into(),
         ));
         let space = [1; 32];
-        let bytes = agent_bytes(&payload, &labels, space, &[], true).unwrap();
+        let bytes = agent_bytes(&payload, &labels, space, &[], 3, true).unwrap();
         let task = AgentPayload::decode(&bytes).unwrap();
+        assert_eq!(task.hops, 3);
+        let mut older: serde_json::Value = serde_json::from_slice(&bytes[1..]).unwrap();
+        older.as_object_mut().unwrap().remove("hops");
+        let mut bytes = vec![2];
+        serde_json::to_writer(&mut bytes, &older).unwrap();
+        assert_eq!(AgentPayload::decode(&bytes).unwrap().hops, 0);
         assert_eq!(
             task.inputs["task"],
             serde_json::json!({

@@ -38,7 +38,10 @@ Paths start in `runtime/core/server/src/` unless they name another crate.
 `deliver_along` (`directory/calls.rs`) takes the turn of the called space.
 `receive_call` runs the verb as an event of its own, including further
 calls up to VIEW-70. `settle_call` records each answer. A press waits for
-all its direct answers before changing the tab.
+all its direct answers before changing the tab. Rules and responses commit
+their own outcomes with their calls. A branch sends calls only on merge.
+The server keeps a session's limits with each call and checks the delegation
+when the call runs. Opening either space continues stalled deliveries.
 
 **Reads.** From another server, `peer_protocol/` sends images of exports over
 `cf-peer/1`. An image counts for 15 seconds (`LEASE`, `consumer/images.rs`).
@@ -50,9 +53,7 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 
 | What | Where | Today | Kind |
 | --- | --- | --- | --- |
-| Call from a rule, a response or a branch | `outgoing`, `calls.rs` | `unsupported` | build |
 | Argument with a reference, file or vector | `portable`, `calls.rs` | `unsupported` | build |
-| Call of an agent or a device after a restart | `limited`, `receive_call` | `unavailable` | build |
 | A run that waits in its own space | `drain_issue_scan`, `directory/application/event/issues.rs` | Runs after the tab closes with the person’s current access. A restricted run keeps its session limits. An unrestricted run keeps no device link. | keep |
 | Call to a verb that asks for a signed act | `receive_call` | `evidence` | build |
 | Any call to another node or server | `hosts`, `calls.rs` | `not-found` | build |
@@ -181,7 +182,6 @@ Tests are in `server/tests/`. Sizes are estimates.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 3b. Calls that no open page makes | nothing | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
 | 4. References and vectors as arguments | nothing | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
 | 5. Files | changes 4 and 8 of plan 3 | +450 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused; Ben copies two photos from the group into Home and leaves the group: the one that only Ben may read opens, and the ordinary one reads "Not shown to you" | Attaching works |
 | 6. The statement and the decision | The ruling below, changes 1 to 4 of plan 2; the router, in another repository, changes first | +400, −300 | `peer_protocol.rs`: another receiver, presenter or space, an ended statement and a changed byte are refused with equal bytes; an owner has an owner's role | nothing yet |
@@ -190,11 +190,6 @@ Tests are in `server/tests/`. Sizes are estimates.
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
 | 11. A handler creates a space | change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
 
-3. _3b._ `outgoing` accepts every `Input`. A rule's call runs as the creator of
-   its instance, and a merge sends the calls of a branch. A call keeps the
-   limits of its session (VIEW-90). Opening either space, for
-   whatever reason, continues the calls that wait there. Remove `makers` and
-   `limited`.
 4. A translation replaces `portable`: a handle becomes `ExternalInstance`, and
    in its own space a handle again. A reference to a row stays "not supported
    yet", because it names a relation of the caller's plan.
@@ -251,10 +246,9 @@ Tests are in `server/tests/`. Sizes are estimates.
 
 ## Stored data, clients and cost
 
-- A waiting row without an ordinal counts as ordinal 0. Deliver or end the
-  waiting calls before deploying 3b or returning to a server that understands
-  only one call per event. An open page needs a
-  reload after 6, and all servers need 6 before a client does.
+- Deliver or end waiting calls before switching between servers with
+  different stored call formats. An open page needs a reload after 6,
+  and all servers need 6 before a client does.
 - The caller makes one commit for its writes and calls, then one for each
   answer. Each called space commits its own event. Another server adds one round trip. Measure both with 25
   ms of delay (T-XSPACE-12), and the processor time.

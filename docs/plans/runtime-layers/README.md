@@ -147,7 +147,6 @@ In `calls.rs`, land 2.4 before 3.5. In `state.rs`, land 1.4 before 2.5.
 | 6.6 | The caller limits the result | 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |
 | 5.7 | Remove the queue's implementation | [press times within 10%](05-one-event-path.md#cost) |  | Before it, every integration test of a page with the setting of 5.2 |
 | 5.11 | `cf test` uses the server | 5.7 and the trial of step 0 |  | It says what a slower `cf test` shows about the server's path |
-| 9.3b | Calls that no open page makes | nothing |  | Deliver or end waiting calls before deploying 9.3b or returning to a server that handles one call per event |
 | 9.4 | References and vectors as arguments | nothing |  |  |
 | 2.6 | An author can name the readers of another space | 2.4, 2.5 |  |  |
 | 13.11 | A handler leaves rows out too | 13.3 | E | Decide first which label the handler's writes have |
@@ -155,8 +154,7 @@ In `calls.rs`, land 2.4 before 3.5. In `state.rs`, land 1.4 before 2.5.
 | 13.5 | `cf test` looks as a second person | 1.5, 1.6 | E | Read the notes of all patterns before it lands |
 | 13.7 | The documents | 13.3, 13.8 | A |  |
 
-One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
-9.4.
+Changes 3.6 and 9.4 both edit `calls.rs`. Land them one after the other.
 
 ### Step 6
 

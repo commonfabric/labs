@@ -168,7 +168,10 @@ no second way to write.
   The session's later events in the event's own space are then answered `busy`
   too, until the session sends the event again, and for at most five seconds
   after its latest `busy`. Those that it sent before the event keep their
-  place. Merges and events on a branch do not take turns in this order.
+  place. The same holds after the server answers `rejected` with the reason
+  `dependency` because it does not have what an earlier event left (CLIENT-53),
+  since the session sends that event again too. Merges and events on a branch do
+  not take turns in this order.
 - **SERVER-22.** A turn takes every queued event up to the batch caps of
   SERVER-2 or the first large event behind small ones (STORE-94), admitting or
   deferring an `event` that carries a `sealed_burst` as an atomic two-event pair

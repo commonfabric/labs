@@ -7,6 +7,7 @@ use super::{
     *,
 };
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_ir::plan::Number;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     describe::Type,
@@ -631,6 +632,26 @@ impl Tab {
         answer(&mut self.socket, &message).await
     }
 
+    /// Reads messages as the browser of a session with `mount-reuse` does, until one
+    /// paints the text. Returns the size of that message.
+    async fn reuse(&mut self, text: &str, removed: Option<&str>) -> usize {
+        loop {
+            let message = timeout(std::time::Duration::from_secs(20), self.socket.next()).await;
+            let message = message.expect(text).expect(text).unwrap();
+            let Message::Binary(message) = message else {
+                continue;
+            };
+            let mut message = message.to_vec();
+            // The host marks a frame whose windows can refer to the policy before.
+            assert_eq!(message[5], 5);
+            message[5] = 0x55;
+            let render = self.paint(&message);
+            if paints(&render, text) && !removed.is_some_and(|name| paints(&render, name)) {
+                return message.len();
+            }
+        }
+    }
+
     /// Whether a message had the text, painted or not.
     pub(super) fn received(&self, text: &str) -> bool {
         super::cross_space_verbs::holds(&self.received, text)
@@ -1025,6 +1046,73 @@ export default Page;"
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Each row of the list shows a part that shows another part.
+const NESTED: &str = r#"
+import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State = {rows:Default<{name:string}[],[]>};
+const Name = pattern((s:PatternState<{name:string}>)=>({[UI]:<b>{s.name}</b>}));
+const Row = pattern((s:PatternState<{name:string}>)=>({[UI]:<p><Name name={s.name}/></p>}));
+const add = handler<{name:string;count:number},State>(({name,count},s)=>{
+    for (let n = 0; n < count; n++) s.rows.push({name:`${name} ${n}`});
+});
+const remove = handler<{name:string},State>(({name},s)=>{
+    for (const row of s.rows) if (row.name===name) s.rows.remove(row);
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), remove:remove(s), [UI]:<div>
+        <b>{`size ${s.rows.length}!`}</b>
+        <ul>{s.rows.map(r=><li><Row name={r.name}/></li>)}</ul>
+    </div>
+}));
+"#;
+
+/// CONN-5. A new row moves the parts of the other rows. The server refers to them in a
+/// few bytes, and the browser shows them in their new places.
+#[tokio::test]
+async fn a_new_row_does_not_send_the_parts_of_the_others_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, NESTED, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let mut n = 10;
+    let mut additions = vec![];
+    let mut removals = vec![];
+    let mut stored = 0;
+    for rows in [10, 100] {
+        let more = |name: &str, count: usize| {
+            let count = Argument::Number(Number::new(count as f64));
+            vec![("name", Argument::Text(name.into())), ("count", count)]
+        };
+        call(&mut owner, app, "add", n, more("row", rows - stored)).await;
+        stored = rows;
+        let features = ["base", "mount-reuse", "mount-moves"];
+        let (mut tab, _) = Tab::open_as(&server, &features, "the page", app, &lock).await;
+        let new = format!("new {rows}");
+        call(&mut owner, app, "add", n + 1, more(&new, 1)).await;
+        additions.push(tab.reuse(&format!("{new} 0"), None).await);
+        let later = format!("later {rows}");
+        call(&mut owner, app, "add", n + 2, more(&later, 1)).await;
+        tab.reuse(&format!("{later} 0"), None).await;
+        for (name, left) in [(new, rows + 1), (later, rows)] {
+            let removed = format!("{name} 0");
+            let args = vec![("name", Argument::Text(removed.as_str().into()))];
+            n += 1;
+            call(&mut owner, app, "remove", n + 2, args).await;
+            // An unchanged row can be absent from an incremental paint.
+            removals.push(tab.reuse(&format!("size {left}!"), Some(&removed)).await);
+        }
+        n += 3;
+    }
+    // Two parts for each row, with at most twelve bytes for each part.
+    let growth = 90 * 2 * 12 + 100;
+    assert!(additions[1] <= additions[0] + growth, "{additions:?}");
+    for i in 0..2 {
+        assert!(removals[i + 2] <= removals[i] + growth, "{removals:?}");
+    }
+    server.stop().await;
 }
 
 /// The root of a Home, which offers a value of the person who looks at it.

@@ -1592,8 +1592,9 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     assert_eq!(&payload[..8], &[0; 8]);
     assert_eq!(&payload[8..13], &[1, 1, 0, 0, 0]);
     let len = u32::from_le_bytes(payload[13..17].try_into().unwrap()) as usize;
-    // It names no earlier event that it can run before, and no presence.
-    assert_eq!(payload[17 + len..], [0; 8]);
+    // It names no earlier event that it can run before, no presence, and no
+    // earlier event that it depends on.
+    assert_eq!(payload[17 + len..], [0; 9]);
     let message = ClientMessage::decode(&payload[17..17 + len]).unwrap();
     let ClientMessage::Event(event) = &message else {
         panic!()

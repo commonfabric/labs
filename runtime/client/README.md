@@ -364,12 +364,13 @@ prediction metadata stay opaque to the renderer.
   refers to the current arm. Explicit mounts into a region or slot use their
   assigned instance ID.
 
-A slot mount names its parent instance and slot number. The worker resolves
-application sites and member handles against the installed plans, including
-plans arriving with a later frame. A member without the requested exported view
-receives a `Minimum` command carrying the reader's text field. The renderer
-inserts a text node at the anchor. List moves preserve the mounted subtree.
-Removal retires its listeners and event targets.
+A sub-pattern mount names its parent instance and slot number. The worker
+resolves the application against the installed plans. A `Minimum` command
+inserts text at the anchor when the application supplies text or cannot be
+drawn. An embedded instance reserves a slot in the same sequence. The page
+passes its released address to `cf-part`, which opens a separate subscription
+when it comes near the screen. List moves preserve the mounted subtree. Removal
+retires its listeners and event targets.
 
 A direct gesture names the handler in its instance's plan. Session-only edits
 run locally. The browser can refresh a remote view that depends on changed

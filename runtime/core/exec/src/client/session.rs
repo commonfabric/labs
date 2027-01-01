@@ -57,6 +57,20 @@ pub struct ListChange {
     pub withheld: Option<Label>,
 }
 
+impl ListChange {
+    /// Whether the tab learns the whole change.
+    pub(super) fn stated(&self) -> bool {
+        let states = |step: &ListStep| match step {
+            ListStep::Put { fields, .. } => {
+                let mut values = fields.iter();
+                values.all(|(_, value)| matches!(value, ListValue::Stated(_)))
+            }
+            ListStep::Remove { .. } => true,
+        };
+        self.withheld.is_none() && self.steps.iter().all(states)
+    }
+}
+
 /// One change of a list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ListStep {
@@ -317,13 +331,6 @@ pub fn hides_list(
     left: Option<&TabChanges>,
 ) -> bool {
     let lists = || left.iter().flat_map(|left| left.lists.iter().flatten());
-    let states = |step: &ListStep| match step {
-        ListStep::Put { fields, .. } => {
-            let mut values = fields.iter();
-            values.all(|(_, value)| matches!(value, ListValue::Stated(_)))
-        }
-        ListStep::Remove { .. } => true,
-    };
     changes.iter().any(|entry| {
         let key = match &entry.change {
             RowChange::Create(key, _)
@@ -336,8 +343,7 @@ pub fn hides_list(
         let list = lists().find(|(id, _)| *id == key.relation);
         relation.scope == Scope::PerSession
             && !relation.presence()
-            && list
-                .is_none_or(|(_, list)| list.withheld.is_some() || !list.steps.iter().all(states))
+            && list.is_none_or(|(_, list)| !list.stated())
             && *key != session_key(instance, key.relation, partition)
     })
 }
@@ -617,19 +623,21 @@ impl BrowserCore {
     /// browser has the new values once it has the answer. `own` is the handler of
     /// the event if it belongs to the page's instance. The browser has no value of
     /// an instance whose plan it lacks. The event then states none.
-    pub(super) fn awaited(
+    pub(super) fn needs(
         &self,
         press: &waiting::Waiting,
+        policy: &BrowserPolicy,
         own: Option<HandlerId>,
         calls: Option<&Calls>,
-    ) -> Vec<Vec<u8>> {
+    ) -> Needs {
+        let mut found = Needs::default();
         let space = &press.space;
         let earlier = || {
             let events = self.pending.iter();
             events.filter(|event| event.space == *space && event.ordinal < u64::from(press.number))
         };
         if !earlier().any(|event| event.calls.is_some() || !event.known) {
-            return vec![];
+            return found;
         }
         let mut instances: PlanTable<&[u8], PlanHash> = PlanTable::new();
         for shown in self.snapshots.values() {
@@ -638,8 +646,8 @@ impl BrowserCore {
                 instances.insert(&shown.instance, shown.plan);
             }
         }
-        // A page also draws instances inside of its own view, and the tab can hold
-        // values of one that no page shows.
+        // An applied sub-pattern shares its page's subscription. The tab
+        // can also hold values of an instance that no page shows.
         let within = |id| {
             let page = self.snapshots.get(&id);
             page.is_some_and(|page| page.request.space == *space)
@@ -650,47 +658,146 @@ impl BrowserCore {
         for local in self.session_local.iter().filter(|at| at.space == *space) {
             instances.entry(&local.instance).or_insert(local.plan);
         }
-        // A part that the server draws can show an instance that is neither.
+        // A press can outlive the subscription that sent it.
         for event in earlier() {
             instances.entry(&event.instance).or_insert(event.plan);
         }
-        let mut awaited = PlanSet::new();
-        for (instance, plan) in instances {
-            let hash = &plan;
-            let Some(plan) = self.plans.get(hash) else {
+        let mut waits = PlanSet::new();
+        let mut named = PlanTable::<u64, Unanswered>::new();
+        for (instance, hash) in instances {
+            let (Some(plan), Ok(at)) = (self.plans.get(&hash), <[u8; 32]>::try_from(instance))
+            else {
                 continue;
             };
             let plan = plan.verified();
             let called = calls.is_some_and(|calls| calls.reach(instance));
-            let verbs = plan.interface.verbs.values().map(|verb| verb.handler);
-            let own = own.filter(|_| *instance == *press.instance);
-            let readers = verbs.filter(|_| called).chain(own);
-            let readers: Vec<_> = readers
-                .filter_map(|handler| plan.handlers.get(&handler))
-                .collect();
+            let of_page = *instance == *press.instance;
+            let reads = Reads {
+                verbs: called,
+                own: own
+                    .filter(|_| of_page)
+                    .and_then(|id| plan.handlers.get(&id))
+                    .map(|def| (def, session_reads(&plan, def, policy))),
+            };
+            if !called && reads.own.is_none() {
+                continue;
+            }
             let handler = |id| plan.handlers.get(id);
             let verbs = plan.interface.verbs.values();
             let verbs = verbs.filter_map(|verb| handler(&verb.handler));
-            let changed = handlers_change(&plan, verbs, &readers);
+            let by_verbs = reads.changed(&plan, verbs);
             for event in earlier() {
-                let by_verb = changed
-                    && event
-                        .calls
-                        .as_ref()
-                        .is_some_and(|calls| calls.reach(instance));
+                let calls = event.calls.as_ref();
+                let by_verbs = by_verbs
+                    .as_ref()
+                    .filter(|_| calls.is_some_and(|calls| calls.reach(instance)));
                 // The browser could not run this handler of the instance itself.
-                let by_handler = called
-                    && event.instance == instance
-                    && event.changes_tab
-                    && !event.known
-                    && (event.plan != *hash
-                        || handlers_change(&plan, event.runs.iter().filter_map(handler), &readers));
-                if by_verb || by_handler {
-                    awaited.insert(event.id.clone());
+                let runs =
+                    called && event.instance == instance && event.changes_tab && !event.known;
+                let by_handler = runs
+                    .then(|| reads.changed(&plan, event.runs.iter().filter_map(handler)))
+                    .flatten();
+                let mut wait = runs && event.plan != hash;
+                let mut open = Unanswered::default();
+                for changed in by_verbs.into_iter().chain(&by_handler) {
+                    for slot in &changed.fields {
+                        let row = session_key(at, slot.relation, policy.partition);
+                        if !self.set_since(event, press, instance, (&row, slot.field)) {
+                            // This browser runs the handler of the press itself,
+                            // with the values of the press's own instance.
+                            wait |= of_page;
+                            open.fields.insert((row, slot.field));
+                        }
+                    }
+                    for &list in &changed.lists {
+                        // The browser gives the rows of its own runs names that
+                        // the server does not know, and a step belongs to the
+                        // rows that the event before it left.
+                        wait |= of_page || self.list_changed_since(event, press, instance, list);
+                        open.lists.insert((at, list));
+                    }
+                }
+                if wait {
+                    waits.insert(event.id.clone());
+                } else if !open.fields.is_empty() || !open.lists.is_empty() {
+                    let named = named.entry(event.ordinal).or_default();
+                    named.event.clone_from(&event.id);
+                    named.fields.extend(open.fields);
+                    named.lists.extend(open.lists);
                 }
             }
         }
-        awaited.into_iter().collect()
+        found.named = named.into_values().collect();
+        if !self.unanswered_events {
+            waits.extend(found.named.drain(..).map(|named| named.event));
+        }
+        found.waits = waits.into_iter().collect();
+        found
+    }
+
+    /// What the tab itself changed in an instance between `event`, inclusive, and
+    /// `press`. Each entry has the number of the gesture and whether this browser
+    /// knows the values.
+    fn edits_since<'a>(
+        &'a self,
+        event: &'a Pending,
+        press: &'a waiting::Waiting,
+        instance: &'a [u8],
+    ) -> impl Iterator<Item = (u64, bool, &'a [Staged])> {
+        let waited = !press.earlier.is_empty();
+        let local = if waited {
+            &press.tab
+        } else {
+            &self.session_local
+        };
+        let local = (local.iter())
+            .filter(move |at| at.space == press.space && at.instance == instance)
+            .map(|at| (at.ordinal, true, &at.edits[..]));
+        let later = (self.pending.iter())
+            .filter(move |at| at.space == press.space && at.instance == instance)
+            .map(|at| (at.ordinal, at.known, &at.edits[..]));
+        local
+            .chain(later)
+            .filter(move |(ordinal, ..)| (event.ordinal..u64::from(press.number)).contains(ordinal))
+    }
+
+    /// Whether the tab has set a field itself after `event`, to a value that it
+    /// knows.
+    fn set_since(
+        &self,
+        event: &Pending,
+        press: &waiting::Waiting,
+        instance: &[u8],
+        (row, field): (&RowKey, FieldId),
+    ) -> bool {
+        let mut edits = self.edits_since(event, press, instance);
+        edits.any(|(ordinal, known, edits)| {
+            known
+                && ordinal > event.ordinal
+                && edits.iter().any(|edit| {
+                    matches!(&edit.change, RowChange::Set(key, of, _)
+                        if key == row && *of == field)
+                })
+        })
+    }
+
+    /// Whether the tab changed a list itself in `event` or after it.
+    fn list_changed_since(
+        &self,
+        event: &Pending,
+        press: &waiting::Waiting,
+        instance: &[u8],
+        relation: RelationId,
+    ) -> bool {
+        let mut edits = self.edits_since(event, press, instance);
+        edits.any(|(.., edits)| {
+            edits.iter().any(|edit| {
+                matches!(&edit.change, RowChange::Set(key, ..)
+                    | RowChange::Create(key, _)
+                    | RowChange::MoveAfter(key, _)
+                    | RowChange::Remove(key) if key.relation == relation)
+            })
+        })
     }
 
     /// Takes what the server's run left in the tab for an instance whose verb a
@@ -973,7 +1080,7 @@ impl BrowserCore {
 }
 
 /// A change that the server's run made, as if a handler had staged it here.
-fn restored(label: &TimedLabel, destination: Destination, change: RowChange) -> Staged {
+pub(super) fn restored(label: &TimedLabel, destination: Destination, change: RowChange) -> Staged {
     Staged {
         bound_verbs: Default::default(),
         text: None,
@@ -998,33 +1105,82 @@ pub(super) fn verbs_read(plan: &ExecutablePlan, field: &FieldUse) -> bool {
     })
 }
 
-/// Whether one of the `writers` can change a value of the tab that one of the
-/// `readers` reads.
-fn handlers_change<'a>(
-    plan: &ExecutablePlan,
-    mut writers: impl Iterator<Item = &'a HandlerDef>,
-    readers: &[&HandlerDef],
-) -> bool {
-    let reads = |slot: &FieldUse| {
-        readers.iter().any(|reader| {
-            let reads = &reader.effects.reads;
-            let mut columns = reads.through_parameters.values();
-            reads.fields.contains(slot) || columns.any(|fields| fields.contains(&slot.field))
-        })
-    };
-    let lists = |id: &RelationId| {
-        plan.relations[id].scope == Scope::PerSession
-            && readers.iter().any(|reader| {
-                let reads = &reader.effects.reads;
-                reads.relations.contains(id) || reads.fields.iter().any(|f| f.relation == *id)
-            })
-    };
-    !readers.is_empty()
-        && writers.any(|def| {
+/// The earlier events whose answers can change what a press reads (CLIENT-53).
+#[derive(Default)]
+pub(super) struct Needs {
+    /// The press can enter only after these have their answers.
+    pub waits: Vec<Vec<u8>>,
+    /// The press can go out and name these, in their order.
+    pub named: Vec<Unanswered>,
+}
+
+/// What an event reads of the tab in one instance.
+struct Reads<'a> {
+    /// Whether it can call the verbs of the instance.
+    verbs: bool,
+    /// Its own handler, if that belongs to the instance.
+    own: Option<(&'a HandlerDef, PlanKeys<FieldUse>)>,
+}
+
+/// Fields and lists of one instance that some handlers can change.
+struct Changed {
+    fields: PlanSet<FieldUse>,
+    lists: PlanSet<RelationId>,
+}
+
+impl Reads<'_> {
+    /// What the `writers` can change of what the event reads.
+    fn changed<'a>(
+        &self,
+        plan: &ExecutablePlan,
+        writers: impl Iterator<Item = &'a HandlerDef>,
+    ) -> Option<Changed> {
+        let own = self.own.as_ref();
+        let field = |slot: &FieldUse| {
+            self.verbs && verbs_read(plan, slot)
+                || own.is_some_and(|(_, fields)| fields.contains(slot))
+        };
+        let verbs = plan.interface.verbs.values().filter(|_| self.verbs);
+        let readers: Vec<_> = verbs
+            .filter_map(|verb| plan.handlers.get(&verb.handler))
+            .chain(own.map(|(def, _)| *def))
+            .collect();
+        let list = |id: &RelationId| {
+            let def = &plan.relations[id];
+            def.scope == Scope::PerSession
+                && !def.presence()
+                && readers.iter().any(|reader| {
+                    let reads = &reader.effects.reads;
+                    reads.relations.contains(id) || reads.fields.iter().any(|f| f.relation == *id)
+                })
+        };
+        // Handlers create the rows of a list. A tab has the row of its own
+        // fields from the start.
+        let made: PlanSet<RelationId> = (plan.handlers.values())
+            .flat_map(|def| def.effects.creates.iter().chain(&def.effects.removes))
+            .copied()
+            .collect();
+        let mut changed = Changed {
+            fields: PlanSet::new(),
+            lists: PlanSet::new(),
+        };
+        for def in writers {
+            for slot in session_writes(plan, def) {
+                if !made.contains(&slot.relation) {
+                    if field(&slot) {
+                        changed.fields.insert(slot);
+                    }
+                } else if field(&slot) || list(&slot.relation) {
+                    changed.lists.insert(slot.relation);
+                }
+            }
             let effects = &def.effects;
-            session_writes(plan, def).iter().any(reads)
-                || effects.creates.iter().chain(&effects.removes).any(lists)
-        })
+            let rows = effects.creates.iter().chain(&effects.removes);
+            changed.lists.extend(rows.filter(|id| list(id)));
+        }
+        let any = !changed.fields.is_empty() || !changed.lists.is_empty();
+        any.then_some(changed)
+    }
 }
 
 /// Whether the handler can call the verb of an instance that a reference names.

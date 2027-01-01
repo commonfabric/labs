@@ -77,7 +77,7 @@ fn child_events_follow_the_row_through_moves_and_stop_on_removal() {
             let moved = core.tick_composed(2.).unwrap();
             assert!(matches!(
                 moved.changes.as_slice(),
-                [Change::ListMove { .. }]
+                [Change::ListMove { .. }, Change::Baseline]
             ));
             assert!(moved.children.is_empty());
         }
@@ -85,7 +85,7 @@ fn child_events_follow_the_row_through_moves_and_stop_on_removal() {
     core.frame(list::reorder(policy, 3)).unwrap();
     assert!(matches!(
         core.tick_composed(3.).unwrap().changes.as_slice(),
-        [Change::ListRemove { .. }]
+        [Change::ListRemove { .. }, Change::Baseline]
     ));
     is_outdated(core.submit(gesture(), 4.).unwrap());
 }
@@ -132,7 +132,10 @@ fn an_unpublished_paint_does_not_consume_child_ids_or_events() {
         handles: Default::default(),
         payload: Default::default(),
     };
-    is_outdated(core.submit(gesture, 1.).unwrap());
+    assert_eq!(
+        core.submit(gesture, 1.).err(),
+        Some(commonfabric_core_exec::Refusal::Refused)
+    );
     assert!(core.tick_composed(2.).unwrap().children.is_empty());
 }
 

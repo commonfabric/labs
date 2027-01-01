@@ -1,0 +1,512 @@
+//! Pages of two servers whose stores differ only in what one person may not read.
+//!
+//! Both servers get the same presses. Only the first person's private numbers
+//! differ. They decide how many private rows there are, what private fields hold
+//! and which branch a handler takes. Each message to the second person's page must
+//! be the same on both servers (LABEL-35, LABEL-41).
+//!
+//! The comparison leaves out the space's position. It counts every commit, also
+//! one that the reader may not know of, which LABEL-81 forbids.
+//!
+//! A handler that needs every row of a list may tell a reader that one is withheld,
+//! and nothing more (LABEL-85). So the second person presses such a handler only
+//! where both servers withhold a row.
+//!
+//! `PAIRED_PAGES` is the number of generated pages, and `PAIRED_FROM` the first
+//! seed. Use them for a longer run or to repeat one seed. The default includes
+//! seed 113, where a list cannot be computed and has also left out a row. Only the
+//! first of the two may show.
+use super::*;
+use commonfabric_core_abi::Core;
+use commonfabric_core_exec::Datum;
+use commonfabric_core_server::protocol::{
+    ClientMessage, FirstMessage, FrameMessage, ServerMessage, SubscribeMessage, ViewWindow,
+    WindowMessage,
+};
+use commonfabric_core_testgen::choices::Choices;
+use futures_util::SinkExt;
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+
+/// The first person, whose private values differ, and the one who looks.
+const ADA: u8 = 1;
+const BEN: u8 = 2;
+
+const PAGE: &str = r#"
+import {
+  type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, handler, hasError,
+  listWithSkip, pattern, type PatternState, type PerUser, UI,
+} from "@commonfabric/pattern-language";
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type Ada = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "ADA" }];
+interface Note { text: string; rank: number }
+interface Task { title: string; rank: number; hint: Confidential<string, Ada> }
+interface State {
+  title: Default<string, "List">;
+  names: Default<string[], []>;
+  tasks: AllowListingSkip<Default<Task[], []>>;
+  notes: AllowListingSkip<Confidential<Default<Note[], []>, Own>>;
+  drafts: AllowListingSkip<Confidential<Default<Note[], []>, Ada>>;
+  secret: Confidential<Default<number, 0>, Ada>;
+  own: PerUser<Confidential<Default<string, "">, Own>>;
+}
+interface Press { text: string; n: Confidential<number, Own> }
+interface Words { text: string }
+const checked = (text: string): boolean => {
+  if (text.startsWith("bad")) throw new Error("bad");
+  return true;
+};
+const write = handler<Press, State>(({ text, n }, s) => {
+  for (let i = 0; i < n; i++) s.notes.push({ text: `${text} ${i}`, rank: n * 7 % 5 });
+});
+const draft = handler<Press, State>(({ text, n }, s) => {
+  if (n > 2) s.drafts.push({ text, rank: n });
+});
+const drop = handler<Press, State>(({ n }, s) => {
+  for (const note of s.drafts.filter((d) => d.rank < n)) s.drafts.remove(note);
+});
+const assign = handler<Words, State>(({ text }, s) => {
+  s.tasks.push({ title: text, rank: text.length * 5 % 7, hint: "none" });
+});
+const hint = handler<Press, State>(({ n }, s) => {
+  for (const task of s.tasks) task.hint = `hint ${n}`;
+});
+const hide = handler<Press, State>(({ n }, s) => { s.secret = n; });
+const keep = handler<Press, State>(({ text, n }, s) => { s.own = `${text} ${n}`; });
+const rename = handler<Words, State>(({ text }, s) => { s.title = text; });
+const name = handler<Words, State>(({ text }, s) => { s.names = [...s.names, text]; });
+const leak = handler<Press, State>(({ text, n }, s) => {
+  for (const note of s.notes) if (note.rank > n) s.title = text;
+});
+const tell = handler<Press, State>(({ text, n }, s) => { if (n > 2) s.names = [...s.names, text]; });
+const count = handler<Words, State>(({ text }, s) => {
+  if (s.notes.length > 2) throw new Error("full");
+  s.title = text;
+});
+const Card = pattern((s: PatternState<{ name: string; open: Default<boolean, false> }>) => ({
+  [UI]: <section>{s.name}{s.open && <b>open</b>}</section>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  write: write(s), draft: draft(s), drop: drop(s), assign: assign(s), hint: hint(s), hide: hide(s),
+  keep: keep(s), rename: rename(s), name: name(s), leak: leak(s), tell: tell(s), count: count(s),
+  [UI]: <main>
+    BODY
+  </main>,
+}));
+"#;
+
+const VERBS: [&str; 12] = [
+    "write", "draft", "drop", "assign", "hint", "hide", "keep", "rename", "name", "leak", "tell",
+    "count",
+];
+
+/// Parts of a page. Some show what the second person may read, and some use
+/// private values, so that the server leaves out a row or refuses the page.
+const PARTS: [&str; 22] = [
+    "<h1>{s.title}</h1>",
+    r#"<p>{s.names.join(", ")}</p>"#,
+    "{s.names.map((name) => <i>{name}</i>)}",
+    "{s.tasks.map((task) => <p>{task.title}</p>)}",
+    "{s.tasks.toSorted((a, b) => b.rank - a.rank).slice(0, 2).map((task) => <p>{task.title}</p>)}",
+    "{s.tasks.filter((task) => task.rank > 2).map((task) => <p>{task.title}</p>)}",
+    "<p>{s.tasks.length}</p>",
+    "{listWithSkip(s.notes).map((note) => <p>{note.text}</p>)}",
+    "{listWithSkip(s.notes).toSorted((a, b) => b.rank - a.rank).slice(0, 2).map((note) => <p>{note.text}</p>)}",
+    "{listWithSkip(s.notes).filter((note) => note.rank > 1).map((note) => <p>{note.rank}</p>)}",
+    "{listWithSkip(s.notes).map((note) => <Card name={note.text} />)}",
+    "{listWithSkip(s.notes).filter((note) => checked(note.text)).map((note) => <p>{note.text}</p>)}",
+    "{listWithSkip(s.notes).slice(-1).map((note) => <p>{note.text}</p>)}",
+    r#"<p>{s.tasks.at(0)?.title ?? "none"}</p>"#,
+    "{listWithSkip(s.notes).map((note) => <p>{s.tasks.filter((task) => task.rank > note.rank).length}</p>)}",
+    r#"{s.own !== "" && <em>{s.own}</em>}"#,
+    "{s.tasks.map((task) => <Card name={task.title} />)}",
+    "{listWithSkip(s.drafts).map((draft) => <p>{draft.text}</p>)}",
+    "{listWithSkip(s.drafts).filter((draft) => checked(draft.text)).map((draft) => <p>{draft.text}</p>)}",
+    "{s.tasks.map((task) => <p>{task.title}<i>{task.hint}</i></p>)}",
+    "{s.secret > 2 && <p>many</p>}",
+    "{s.tasks.filter((task) => task.hint !== \"\").map((task) => <p>{task.title}</p>)}",
+];
+
+/// The parts from this one on read what the second person never may.
+const PRIVATE_PARTS: usize = 17;
+
+/// What a person presses. `n` is private to them and can differ per server.
+struct Press {
+    person: u8,
+    verb: usize,
+    text: String,
+    n: [i64; 2],
+}
+
+/// One server with the second person's open page, if it was not refused.
+struct Side {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+    dir: tempfile::TempDir,
+    writers: [socket::Socket; 2],
+    page: socket::Socket,
+    requests: u32,
+}
+
+/// The time of a press. Both servers get the same one.
+fn now() -> f64 {
+    let now = std::time::SystemTime::now();
+    let since = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+    since.as_millis() as f64
+}
+
+async fn next(tab: &mut socket::Socket) -> ServerMessage {
+    tokio::time::timeout(Duration::from_secs(60), socket::receive(tab))
+        .await
+        .expect("The server did not answer")
+}
+
+impl Side {
+    async fn start(dir: tempfile::TempDir, plan: &CompiledPlan) -> Self {
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let prefix = format!("/spaces/{}", socket::hex(&[7; 32]));
+        let hash = commonfabric_core_ir::plan::PlanHash(plan.plan_hash);
+        let instance = socket::bootstrap(addr, &prefix, Some(hash)).await;
+        let open = async |person| {
+            let mut tab = socket::authenticate(addr, 7, person).await;
+            tab.instance = instance;
+            tab
+        };
+        let writers = [open(ADA).await, open(BEN).await];
+        let page = open(BEN).await;
+        Self {
+            stop,
+            task,
+            dir,
+            writers,
+            page,
+            requests: 0,
+        }
+    }
+
+    /// Opens the page and returns the first message.
+    async fn open(&mut self, view: u32) -> ServerMessage {
+        self.requests += 1;
+        let request = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: self.requests,
+            request_id: self.requests,
+            space: installed::id(7).to_vec(),
+            instance: self.page.instance.to_vec(),
+            view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        });
+        let bytes = request.encode().unwrap();
+        self.page.send(Message::Binary(bytes.into())).await.unwrap();
+        next(&mut self.page).await
+    }
+
+    /// Everything that the open page has received. The answer to a window
+    /// request comes after it.
+    async fn received(&mut self, page: u32) -> Vec<ServerMessage> {
+        self.requests += 1;
+        let asked = self.requests;
+        let request = ClientMessage::Window(WindowMessage {
+            sub_id: page,
+            request_id: asked,
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+        });
+        let bytes = request.encode().unwrap();
+        self.page.send(Message::Binary(bytes.into())).await.unwrap();
+        let mut messages = vec![];
+        loop {
+            let message = next(&mut self.page).await;
+            let last = match &message {
+                ServerMessage::Frame(frame) => {
+                    frame.deltas.iter().any(|d| d.request_id == Some(asked))
+                }
+                ServerMessage::Refusal(refusal) => refusal.request_id == asked,
+                _ => false,
+            };
+            messages.push(message);
+            if last {
+                return messages;
+            }
+        }
+    }
+
+    async fn press(
+        &mut self,
+        plan: &CompiledPlan,
+        number: u8,
+        press: &Press,
+        n: i64,
+        at: f64,
+    ) -> Outcome {
+        let hash = commonfabric_core_ir::plan::PlanHash(plan.plan_hash);
+        let tab = &mut self.writers[usize::from(press.person == BEN)];
+        let mut event = socket::browser_event(tab, 7, hash, &[number; 32]);
+        let verb = format!("entry#{}", VERBS[press.verb]);
+        let handlers = &plan.updated_lock.handlers.active;
+        event.handler = commonfabric_core_ir::plan::HandlerId(
+            *handlers
+                .get(&verb)
+                .unwrap_or_else(|| panic!("{verb} in {handlers:?}")),
+        );
+        event.created_at = at;
+        let public = LabelDictionary::new().public();
+        // The fields of a press are `n` and `text`, or `text` alone.
+        let values = [
+            Value::Number(commonfabric_core_ir::plan::Number::new(n as f64)),
+            Value::Text(press.text.as_str().into()),
+        ];
+        let words = ["assign", "rename", "name", "count"].contains(&VERBS[press.verb]);
+        event.arguments = values
+            .into_iter()
+            .skip(words.into())
+            .enumerate()
+            .map(|(field, value)| (field as u32, Datum::new(value, public.clone())))
+            .collect();
+        let bytes = Core::encode_event(&event).unwrap();
+        tab.send(Message::Binary(bytes.into())).await.unwrap();
+        loop {
+            if let ServerMessage::Frame(frame) = next(tab).await
+                && let Some(outcome) = frame.outcomes.into_iter().next()
+            {
+                return outcome.kind;
+            }
+        }
+    }
+
+    async fn end(self) {
+        drop((self.writers, self.page));
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+        drop(self.dir);
+    }
+}
+
+fn number(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |text| text.parse().unwrap())
+}
+
+/// Presses that differ per server only in the first person's private numbers.
+fn presses(choices: &mut Choices) -> Vec<Press> {
+    let texts = ["tea", "milk", "bad rice", "figs", "oats"];
+    // In half of the cases the first person has no notes on the second server.
+    let none = choices.chance(50);
+    // Whether the second person has a note withheld on both servers.
+    let mut withheld = false;
+    (0..8)
+        .map(|_| {
+            let person = if choices.chance(70) { ADA } else { BEN };
+            let n = choices.below(5) as i64;
+            let other = match person {
+                ADA if none => 0,
+                ADA => choices.below(5) as i64,
+                _ => n,
+            };
+            // Notes are in most parts of a page, so many presses write some.
+            let mut verb = if choices.chance(35) {
+                0
+            } else {
+                choices.below(VERBS.len())
+            };
+            if person == ADA {
+                withheld |= VERBS[verb] == "write" && n.min(other) > 0;
+            } else if match VERBS[verb] {
+                "leak" | "count" => !withheld,
+                "drop" => true,
+                _ => false,
+            } {
+                verb = VERBS.iter().position(|verb| *verb == "rename").unwrap();
+            }
+            Press {
+                person,
+                verb,
+                text: choices.pick(&texts).to_string(),
+                n: [n, other],
+            }
+        })
+        .collect()
+}
+
+/// What the cases did, which shows that they compare something.
+#[derive(Default)]
+struct Seen {
+    committed: u64,
+    opened: u64,
+    refused: u64,
+    changed: u64,
+}
+
+/// Both servers start from the same store, so its identifiers are the same.
+fn copy(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Removes the identifier of the session, the server's clock in seconds and the
+/// position of the space.
+fn plain(message: &ServerMessage) -> ServerMessage {
+    let mut message = message.clone();
+    if let ServerMessage::First(first) = &mut message {
+        first.dictionaries.identifiers[4..36].fill(0);
+        first.positions.space = 0;
+    }
+    if let ServerMessage::Frame(frame) = &mut message {
+        for delta in &mut frame.deltas {
+            delta.positions.space = 0;
+        }
+    }
+    if let ServerMessage::First(FirstMessage { dictionaries, .. })
+    | ServerMessage::Frame(FrameMessage { dictionaries, .. }) = &mut message
+    {
+        let now = now() / 1000.0;
+        for start in 0..dictionaries.identifiers.len().saturating_sub(7) {
+            let clock = &mut dictionaries.identifiers[start..start + 8];
+            let seconds = i64::from_le_bytes(clock.try_into().unwrap());
+            if (now - seconds as f64).abs() < 60.0 {
+                clock.fill(0);
+            }
+        }
+    }
+    message
+}
+
+fn same(one: &ServerMessage, other: &ServerMessage, story: &str) {
+    assert_eq!(plain(one), plain(other), "{story}");
+}
+
+/// Waits for the next second if little is left of this one. A row's identifier
+/// has the second in which it was created, and both servers create the rows of a
+/// press in the same one.
+async fn second() -> f64 {
+    let left = 1_000.0 - now() % 1_000.0;
+    if left < 200.0 {
+        tokio::time::sleep(Duration::from_millis(left as u64 + 1)).await;
+    }
+    now()
+}
+
+/// Compares one case. Returns `None` if a press crossed into the next second.
+async fn compare(seed: u64) -> Option<Seen> {
+    let mut seen = Seen::default();
+    let mut choices = Choices::seeded(seed);
+    let parts = if choices.chance(85) {
+        PRIVATE_PARTS
+    } else {
+        PARTS.len()
+    };
+    let mut body: Vec<_> = (0..3).map(|_| PARTS[choices.below(parts)]).collect();
+    // A page cannot have the same part twice.
+    body.sort_unstable();
+    body.dedup();
+    let source = PAGE
+        .replace("ADA", socket::key(ADA).did().as_ref())
+        .replace("BODY", &body.join("\n    "));
+    let plan = compile(&source);
+    let view = plan.updated_lock.views.active["entry#default.[UI]"];
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    install_source(dirs[0].path(), &source, &plan);
+    installed::writer(dirs[0].path(), 7, BEN);
+    copy(dirs[0].path(), dirs[1].path());
+    let [one, other] = dirs;
+    let mut sides = [
+        Side::start(one, &plan).await,
+        Side::start(other, &plan).await,
+    ];
+    let mut story = format!("seed {seed}: {body:#?}");
+    let mut page = None;
+    for (number, press) in presses(&mut choices).iter().enumerate() {
+        if page.is_none() {
+            let first = [sides[0].open(view).await, sides[1].open(view).await];
+            same(&first[0], &first[1], &story);
+            match &first[0] {
+                ServerMessage::First(first) => {
+                    seen.opened += 1;
+                    page = Some(first.sub_id);
+                }
+                ServerMessage::Refusal(_) => seen.refused += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        let at = second().await;
+        let number = number as u8 + 1;
+        let [one, other] = &mut sides;
+        let (one, other) = tokio::join!(
+            one.press(&plan, number, press, press.n[0], at),
+            other.press(&plan, number, press, press.n[1], at),
+        );
+        if now() as u64 / 1_000 != at as u64 / 1_000 {
+            for side in sides {
+                side.end().await;
+            }
+            return None;
+        }
+        let outcomes = [one, other];
+        story += &format!(
+            "\n{} {}({:?}, {:?}): {outcomes:?}",
+            press.person, VERBS[press.verb], press.text, press.n
+        );
+        seen.committed += u64::from(matches!(outcomes[0], Outcome::Committed { .. }));
+        if press.person == BEN {
+            assert_eq!(outcomes[0], outcomes[1], "{story}");
+        }
+        if let Some(open) = page {
+            let received = [sides[0].received(open).await, sides[1].received(open).await];
+            for (one, other) in received[0].iter().zip(&received[1]) {
+                same(one, other, &story);
+            }
+            assert_eq!(received[0].len(), received[1].len(), "{story}");
+            seen.changed += u64::from(received[0].len() > 1);
+            if matches!(received[0].last(), Some(ServerMessage::Refusal(_))) {
+                page = None;
+            }
+        }
+    }
+    let first = [sides[0].open(view).await, sides[1].open(view).await];
+    same(&first[0], &first[1], &story);
+    for side in sides {
+        side.end().await;
+    }
+    Some(seen)
+}
+
+#[tokio::test]
+async fn a_page_is_the_same_whatever_its_reader_may_not_see() {
+    let from = number("PAIRED_FROM", 112);
+    let mut seen = Seen::default();
+    let pages = number("PAIRED_PAGES", 4);
+    for seed in from..from + pages {
+        let case = loop {
+            if let Some(case) = compare(seed).await {
+                break case;
+            }
+        };
+        seen.committed += case.committed;
+        seen.opened += case.opened;
+        seen.refused += case.refused;
+        seen.changed += case.changed;
+    }
+    println!(
+        "{pages} cases: {} presses committed, {} pages opened, {} refused, {} changes",
+        seen.committed, seen.opened, seen.refused, seen.changed
+    );
+    if pages >= 4 {
+        assert!(seen.committed > 0 && seen.opened > 0 && seen.changed > 0);
+    }
+}

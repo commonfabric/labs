@@ -231,6 +231,8 @@ function browser(
       hasFocus: () => true,
       createElement: () => new Control(),
       defaultView: view,
+      addEventListener() {},
+      removeEventListener() {},
     },
     history: {
       get state() {

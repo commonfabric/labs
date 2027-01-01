@@ -3707,6 +3707,20 @@ export const Page = pattern((s:PatternState<State>)=>({status:status(s)}));
 "#;
     let lock = pattern(&mut owner, space, consumer, 11).await;
     let app = instance(&mut owner, space, &lock, 12, &[]).await;
+    // Home names only the suggestion fields of the provider. Each reader asks
+    // the instance itself for the fields it uses (DATA-95).
+    let panes = r#"
+import {pattern,isUnavailable,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type Resources = {calendarStatus:string;inboxStatus:string;count:number};
+type ResourceInput = {resources?:Wish<InstanceRef<Resources>,"home","resources">};
+export const Page = pattern((s:PatternState<ResourceInput>)=>({
+    summary:s.resources===undefined ? "unregistered"
+        : `${s.resources.calendarStatus} ${s.resources.inboxStatus} ${isUnavailable(s.resources.count) ? "wrong type" : "readable"}`
+}));
+"#;
+    let panes = pattern(&mut owner, space, panes, 20).await;
+    let reader = instance(&mut owner, space, &panes, 21, &[]).await;
+    let summary = panes.views.active["entry#Page.summary"];
     let check = async |viewer, nonce, expected: &str| {
         let mut socket = server.connect(viewer).await;
         let event = unit_event(&mut socket, app, "status", nonce).await;
@@ -3739,7 +3753,10 @@ export const Page = pattern((s:PatternState<State>)=>({status:status(s)}));
 import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
 type State={status:Default<"missing"|"unavailable"|"stale"|"fresh","STATUS">;
     cards?:{id:string;card_revision:string;title:string;body:string}[]};
-export const Page=pattern((s:PatternState<State>)=>({suggestionsStatus:s.status,suggestions:s.cards}));
+export const Page=pattern((s:PatternState<State>)=>({
+    suggestionsStatus:s.status,suggestions:s.cards,
+    calendarStatus:"calendar STATUS",inboxStatus:"inbox STATUS",count:"private text"
+}));
 "#
         .replace("STATUS", status);
         let resources = pattern(&mut caller, home, &provider, 13).await;
@@ -3753,6 +3770,11 @@ export const Page=pattern((s:PatternState<State>)=>({suggestionsStatus:s.status,
         )
         .await;
         check(viewer, 17, expected).await;
+        let request = subscription(reader.0, reader.1, summary);
+        let read = open_view(&mut caller, request).await;
+        let expected = format!("calendar {status} inbox {status} wrong type");
+        assert!(carries(&read, &expected), "{read:?}");
+        assert!(!carries(&read, "private text"));
         if viewer == 2 {
             super::part_lookups::call(&mut caller, target, "setResources", 18, vec![]).await;
             check(viewer, 19, "unregistered").await;
@@ -10856,24 +10878,202 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     (dir, server, app)
 }
 
-/// CLIENT-53. A press that calls the board waits for the answer to a
-/// press on the board that can change what the call reads.
+/// CLIENT-53. A press that calls the board names the earlier press on
+/// its subscription so the server can supply the values that press left.
 #[tokio::test]
-async fn a_press_waits_for_a_press_of_the_drawn_instance_that_it_calls() {
+async fn a_press_follows_a_press_of_the_drawn_instance_that_it_calls() {
     use super::gesture::click;
     let (_dir, server, mut app) = page_with_drawn_board().await;
-    for (button, note) in [("Add", "none1"), ("Mark", "marked1")] {
+    for (button, note) in [("Add", "none1"), ("Mark", "marked1"), ("Add", "marked2")] {
         let first = app.submit(0, click(button));
         let take = app.submit(0, click("Take"));
-        assert!(take.waits_for(&first), "{button}");
+        assert!(take.event.is_some(), "{button}");
         let pressed = app.settle(first).await.outcome;
-        let taken = app.settle(take).await.outcome;
-        for outcome in [pressed, taken] {
+        let taken = app.settle(take).await;
+        assert!(taken.restated.is_none(), "{button}");
+        for outcome in [pressed, taken.outcome] {
             let committed = matches!(outcome, Some(Outcome::Committed { .. }));
             assert!(committed, "{button}: {outcome:?}");
         }
         assert_eq!(app.view(0).one("strong").text, note, "{button}");
     }
+    server.stop().await;
+}
+
+/// A page with buttons for the verbs `one` and `two` of a board that it shows.
+const BOARD_PAGE: &str = r#"
+import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{one:Verb<void>;two:Verb<void>;three:Verb<void>}>;
+export const Page=pattern((s:PatternState<{board:Board}>)=>({
+    [UI]:<div>{s.board}<button onClick={()=>s.board.one()}>One</button>
+    <button onClick={()=>s.board.two()}>Two</button><button onClick={()=>s.board.three()}>Three</button></div>
+}));
+"#;
+
+/// CLIENT-53: the board gets a new version after the first of two quick presses. The
+/// server cannot fit what that press left to the new version, so the page sends the
+/// second one again with its values.
+#[tokio::test]
+async fn a_press_is_sent_again_after_an_update_of_the_instance_that_it_calls() {
+    use super::gesture::{Harness, click};
+    let board = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type State={seen:Default<string,"">;mark:PerSession<Default<string,"none">>};
+const mark=handler<void,State>((_,s)=>{s.mark="marked";});
+const look=handler<void,State>((_,s)=>{s.seen=s.mark;});
+const clear=handler<void,State>((_,s)=>{s.seen="";});
+export const Page=pattern((s:PatternState<State>)=>({
+    one:mark(s),two:look(s),three:clear(s),[UI]:<p><b>{s.seen}</b></p>
+}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let target = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, BOARD_PAGE, 3).await;
+    let named = [("board", Value::Ref(target.1))];
+    let shown = instance(&mut owner, space, &page, 4, &named).await;
+    let view = page.views.active["entry#Page.[UI]"];
+    let mut app = Harness::visit(server.addr, &[(shown, view, 1)]).await;
+    app.open_parts().await;
+
+    let [first, second] = ["One", "Two"].map(|name| app.submit(0, click(name)));
+    assert!(second.event.is_some());
+    let marked = app.settle(first).await.outcome;
+    assert!(
+        matches!(marked, Some(Outcome::Committed { .. })),
+        "{marked:?}"
+    );
+    let next = board.replace("<b>{s.seen}</b>", "<b>{s.seen}</b><i>new</i>");
+    accepted(upgrade(&mut owner, target, &next, &lock, 5, 1).await);
+    // Installing the new plan ends the connection that serves the board.
+    app.reconnect_at(0, shown, view).await;
+    assert_eq!(app.view(0).one("i").text, "new");
+    let looked = app.settle(second).await;
+    let outcome = looked.outcome;
+    assert!(
+        matches!(outcome, Some(Outcome::Committed { .. })),
+        "{outcome:?}"
+    );
+    assert!(looked.restated.is_some());
+    let view = app.view(0);
+    assert_eq!(
+        (&*view.one("b").text, &*view.one("i").text),
+        ("marked", "new")
+    );
+    server.stop().await;
+}
+
+/// CLIENT-53: a statement that the server cannot read makes an event invalid, also
+/// if the event names one that the server does not know. The page must not send it
+/// again.
+#[tokio::test]
+async fn a_press_with_an_unreadable_statement_is_invalid_whatever_it_names() {
+    use super::gesture::click;
+    let (_dir, server, mut app) = page_with_drawn_board().await;
+    let _unsent = app.submit(0, click("Mark"));
+    let mut take = app.submit(0, click("Take"));
+    take.event.as_mut().unwrap().statement = vec![255];
+    app.send(&take).await;
+    let answer = app.answer(&take).await;
+    let class = super::cross_space_verbs::refused(&answer);
+    assert_eq!(class, Some(ReasonClass::Invalid), "{answer:?}");
+    server.stop().await;
+}
+
+/// CLIENT-54: a called verb cannot add a private row to a list of the tab, because the
+/// result has no place for the row's readers. So no later event gets such a row. A
+/// button of the board itself can add it, since the page runs that handler too.
+#[tokio::test]
+async fn a_called_verb_adds_no_private_row_to_a_list_of_the_tab() {
+    use super::gesture::{Harness, click};
+    let board = r#"
+import {type Confidential,type CurrentPrincipal,handler,type MaxConfidentiality,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type Mine=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State={
+    secret:Confidential<Default<string,"hidden">,Mine>;
+    lines:PerSession<MaxConfidentiality<Default<{text:string}[],[]>,Mine>>;
+};
+const load=handler<void,State>((_,s)=>{s.lines.push({text:s.secret});});
+const add=handler<void,State>((_,s)=>{s.lines.push({text:"open"});});
+const clear=handler<void,State>((_,s)=>{s.secret="";});
+export const Page=pattern((s:PatternState<State>)=>({
+    one:load(s),two:add(s),three:clear(s),[UI]:<p><button onClick={load(s)}>Load</button></p>
+}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, BOARD_PAGE, 3).await;
+    let named = [("board", Value::Ref(board.1))];
+    let shown = instance(&mut owner, space, &page, 4, &named).await;
+
+    let beside = page.views.active["entry#Page.[UI]"];
+    let own = lock.views.active["entry#Page.[UI]"];
+    for (place, view, name, reason) in [
+        (shown, beside, "One", Some(ReasonClass::Unavailable)),
+        (shown, beside, "Two", None),
+        (board, own, "Load", None),
+    ] {
+        let mut app = Harness::visit(server.addr, &[(place, view, 1)]).await;
+        let outcome = app.fire(0, click(name)).await.outcome.unwrap();
+        let class = super::cross_space_verbs::refused(&outcome);
+        assert_eq!(class, reason, "{name}: {outcome:?}");
+    }
+    server.stop().await;
+}
+
+/// CLIENT-53: a value that the server puts into an event keeps its label. The board
+/// can store it where only the person reads it, and nowhere else.
+#[tokio::test]
+async fn a_value_that_the_server_puts_into_a_press_keeps_its_readers() {
+    use super::gesture::{Harness, click};
+    let board = r#"
+import {type Confidential,type CurrentPrincipal,handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type Mine=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State={
+    secret:Confidential<Default<string,"hidden">,Mine>;held:PerSession<Confidential<Default<string,"">,Mine>>;
+    kept:Confidential<Default<string,"">,Mine>;told:Default<string,"nothing">;
+};
+const load=handler<void,State>((_,s)=>{s.held=`${s.secret} text`;});
+const keep=handler<void,State>((_,s)=>{s.kept=s.held;});
+const tell=handler<void,State>((_,s)=>{s.told=s.held;});
+export const Page=pattern((s:PatternState<State>)=>({
+    one:load(s),two:keep(s),three:tell(s),[UI]:<p><b>{s.kept}</b><i>{s.told}</i></p>
+}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, BOARD_PAGE, 3).await;
+    let named = [("board", Value::Ref(board.1))];
+    let shown = instance(&mut owner, space, &page, 4, &named).await;
+    let view = page.views.active["entry#Page.[UI]"];
+    let mut app = Harness::visit(server.addr, &[(shown, view, 1); 3]).await;
+    app.open_parts().await;
+
+    for (tab, name, quick) in [(0, "Two", true), (1, "Three", true), (2, "Three", false)] {
+        let first = app.submit(tab, click("One"));
+        let quick = quick.then(|| app.submit(tab, click(name)));
+        let loaded = app.settle(first).await.outcome;
+        assert!(
+            matches!(loaded, Some(Outcome::Committed { .. })),
+            "{loaded:?}"
+        );
+        let second = quick.unwrap_or_else(|| app.submit(tab, click(name)));
+        assert!(second.event.is_some());
+        let answer = app.settle(second).await;
+        assert!(answer.restated.is_none());
+        let outcome = answer.outcome.unwrap();
+        if name == "Two" {
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        } else {
+            let class = super::cross_space_verbs::refused(&outcome);
+            assert_eq!(class, Some(ReasonClass::Policy), "{tab}: {outcome:?}");
+        }
+    }
+    let view = app.view(0);
+    assert_eq!(view.one("b").text, "hidden text");
+    assert_eq!(view.one("i").text, "nothing");
     server.stop().await;
 }
 
@@ -11080,13 +11280,15 @@ export const Page=pattern((s:PatternState<State>)=>({
         assert!(committed, "{name}: {pressed:?}");
     }
     // The page has no value of the poll yet, and draws it inside of its own view.
-    let first = app.submit(0, click("Flag"));
-    let second = app.submit(0, click("Flag"));
-    assert!(second.waits_for(&first));
-    for press in [first, second] {
-        let flagged = app.settle(press).await.outcome;
-        let committed = matches!(flagged, Some(Outcome::Committed { .. }));
-        assert!(committed, "{flagged:?}");
+    for press in ["Flag"; 2].map(|name| app.submit(0, click(name))) {
+        assert!(press.event.is_some());
+        let answer = app.settle(press).await;
+        let committed = matches!(answer.outcome, Some(Outcome::Committed { .. }));
+        assert!(
+            committed && answer.restated.is_none(),
+            "{:?}",
+            answer.outcome
+        );
     }
     assert_eq!(app.view(0).one("i").text, "none flagged flagged");
 
@@ -11119,6 +11321,25 @@ export const Page=pattern((s:PatternState<State>)=>({
         let marks = format!("none{}", " flagged".repeat(flags));
         assert_eq!(app.view(0).one("i").text, marks);
     }
+
+    // These presses go out before the page has any answer. The server puts in what
+    // the earlier ones left.
+    assert_eq!(app.view(0).one("b").text, "1");
+    let presses = ["Flag", "Send", "Flag", "Send"].map(|name| app.submit(0, click(name)));
+    for press in presses {
+        assert!(press.event.is_some());
+        let answer = app.settle(press).await;
+        let committed = matches!(answer.outcome, Some(Outcome::Committed { .. }));
+        assert!(
+            committed && answer.restated.is_none(),
+            "{:?}",
+            answer.outcome
+        );
+    }
+    let marks = app.view(0).one("i").text.clone();
+    assert_eq!(marks, format!("none{}", " flagged".repeat(6)));
+    assert_eq!(show(&app, 0), ["0", "passed", "10111", "4"]);
+    press(&mut app, 0, "Empty").await;
     press(&mut app, 1, "Count").await;
     assert_eq!(app.view(1).one("i").text, "none");
 
@@ -14951,13 +15172,9 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
     let second = || vec![key(2).did().clone()];
     let mut seen = vec![];
     for (name, app, lock) in &pages {
-        // The owner, the owner's agent, a reader of both spaces, and a session of
-        // that reader which reads the first space for the owner. A limit names the
-        // reader or the owner, and the limit of a grant nobody. An agent and a
-        // session with a limit are programs,
-        // because the server opens no page for them in a browser (change 8.2 of
-        // docs/plans/runtime-layers).
-        let sessions = [
+        // The owner, the owner's agent and a member. With a read grant the
+        // member reads for the owner, with or without a public-only limit.
+        let mut sessions = vec![
             (1, vec![], None, None),
             (1, vec![], limit(second()), None),
             (1, vec![], limit(first()), None),
@@ -14968,11 +15185,16 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
             (2, vec![], None, Some(false)),
             (2, vec![], None, Some(true)),
         ];
+        // A third person has no role of their own in the space.
+        if matches!(*name, "main page" | "lookup") {
+            sessions.extend([false, true].map(|limited| (3, vec![], None, Some(limited))));
+        }
         let mut shown = vec![];
         for (signer, chain, scope, grant) in sessions {
             let mut tab = if let Some(limited) = grant {
                 let url = format!("ws://{}/ws", server.addr);
-                let grant = super::observations::read_grant(10, limited);
+                let grant =
+                    super::observations::read_grant_to(signer, &[10], limited.then(Vec::new));
                 let kind = socket::browser();
                 let open = socket::open_with_reader(url, signer, kind, Some(&grant));
                 open.await.0
@@ -14989,7 +15211,7 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
             };
             let view = lock.views.active["entry#Page.[UI]"];
             let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
-            shown.push(match reply {
+            let text = match &reply {
                 ServerMessage::First(page) => {
                     let has = |text: &&str| {
                         let text: Vec<u8> =
@@ -15002,18 +15224,26 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
                     texts.into_iter().find(has).unwrap_or("nothing")
                 }
                 _ => "refused",
-            });
+            };
+            // Nothing beside the page carries a text that the page withholds.
+            assert_eq!(
+                carries(&reply, "secret"),
+                text == "secret",
+                "{name}, signer {signer}"
+            );
+            shown.push(text);
         }
         let [owner, agent, reader, profile] =
-            [0..3, 3..6, 6..7, 7..9].map(|who| shown[who].join(" "));
+            [0..3, 3..6, 6..7, 7..shown.len()].map(|who| shown[who].join(" "));
         seen.push(format!("{name}: {owner} | {agent} | {reader} | {profile}"));
     }
     // The sessions in the order above. The main page has the private text as an input,
     // so nobody without access to the text opens it. A page that looks the text up
-    // shows the rest.
+    // shows the rest if the session may read the space. A nonmember with a
+    // public-only grant cannot read the space (IDENT-17).
     let expected = [
-        "main page: secret refused secret | secret refused secret | refused | secret refused",
-        "lookup: secret nothing secret | secret nothing secret | none | secret none",
+        "main page: secret refused secret | secret refused secret | refused | secret refused secret refused",
+        "lookup: secret nothing secret | secret nothing secret | none | secret none secret refused",
         "near: secret withheld secret | secret withheld secret | withheld | secret withheld",
         "far: secret withheld secret | secret withheld secret | withheld | withheld withheld",
     ];
