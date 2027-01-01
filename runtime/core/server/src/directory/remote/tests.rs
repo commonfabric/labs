@@ -2062,8 +2062,12 @@ async fn a_view_tells_a_closed_space_from_one_that_nothing_shows_to_exist() -> H
     let mut viewer = host.connect();
     assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
 
-    // This server serves the space now, but has never had it.
+    // The gate takes a turn to refresh the open page. A new reader during
+    // that turn can still see "syncing". Wait for the page to learn that
+    // this server has never had the space before opening another page.
     host.gate.open(&space, 2);
+    let updated = tokio::time::timeout(Duration::from_secs(10), viewer.texts()).await?;
+    assert_eq!(updated, ["unavailable"]);
     let mut viewer = host.connect();
     assert_eq!(host.subscribe(&mut viewer, "names").await?, ["unavailable"]);
     let mut turn = host.directory.shared.turn(ELSEWHERE).await?;
