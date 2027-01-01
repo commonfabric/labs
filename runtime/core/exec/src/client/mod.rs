@@ -3740,17 +3740,24 @@ impl BrowserCore {
             let views = &snapshot.views;
             let mut delivered = snapshot.delivered.clone();
             let empty_rooms = views::projected_rooms(&verified, &policy, &mut delivered);
-            let own = Evaluator::new(
-                &verified, &world, &session, &identity, &bindings, &authority,
-            );
-            views::overlay(
-                &own,
-                &policy,
+            let edits = prediction::visible_edits(
+                &verified,
                 &request,
+                &self.pending,
+                &replayed,
                 &self.session_local,
-                &mut delivered,
                 &mut self.labels,
             )?;
+            // The values of the tab stand in the finished views too.
+            let keep_drafts = |world: &World,
+                               predicted: &[Staged],
+                               delivered: &mut views::Delivered,
+                               labels: &mut LabelDictionary| {
+                let own =
+                    Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
+                let local = &self.session_local;
+                views::overlay(&own, &policy, &request, local, predicted, delivered, labels)
+            };
             let mut sub = sub;
             if views.contains_key(&(request.view, 0)) {
                 sub.window = ViewWindow::default();
@@ -3791,26 +3798,22 @@ impl BrowserCore {
                 .ok()
             };
             self.counters.limit = None;
-            let edits = prediction::visible_edits(
-                &verified,
-                &request,
-                &self.pending,
-                &replayed,
-                &self.session_local,
-                &mut self.labels,
-            )?;
             // Ordinary pages need one drawing. Only a protected place needs a
             // second drawing to supply its confirmed values and captures.
-            let protected = !edits.is_empty() && render::protected(&verified, request.view);
-            let confirmed = protected.then(|| {
-                compose(
+            let confirmed = if !edits.is_empty() && render::protected(&verified, request.view) {
+                let mut delivered = delivered.clone();
+                keep_drafts(&world, &[], &mut delivered, &mut self.labels)?;
+                Some(compose(
                     &world,
-                    &mut delivered.clone(),
+                    &mut delivered,
                     &mut self.labels,
                     &mut self.counters,
-                )
-            });
+                ))
+            } else {
+                None
+            };
             crate::runtime::apply_rows(&mut world, &edits, session.partition());
+            keep_drafts(&world, &edits, &mut delivered, &mut self.labels)?;
             let mut scene = compose(&world, &mut delivered, &mut self.labels, &mut self.counters);
             if let Some(confirmed) = confirmed {
                 scene = match (scene, confirmed) {
