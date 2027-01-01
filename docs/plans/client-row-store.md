@@ -56,21 +56,21 @@ pages on a server. It reaches 907 presses:
 | What the page shows before the answer | Presses |
 | --- | ---: |
 | Everything that the answer changes | 403 |
-| A part of it | 53 |
-| Nothing | 383 |
-| The answer changes nothing on the page either | 68 |
+| A part of it | 68 |
+| Nothing | 370 |
+| The answer changes nothing on the page either | 66 |
 | Something that the answer then changes | 0 |
 
-For the 436 presses with a missing part it names what the browser lacked:
+For the 438 presses with a missing part it names what the browser lacked:
 
 | Missing | Presses |
 | --- | ---: |
-| Work that only the server does | 207 |
-| A view that comes finished | 128 |
-| Inputs of the handler | 65 |
-| Rows or labels | 36 |
+| Inputs of the handler | 137 |
+| Work that only the server does | 132 |
+| A view that comes finished | 131 |
+| Rows or labels | 38 |
 
-In all 65 cases the page lacks an input because its row refers to another row or
+In all 137 cases the page lacks an input because its row refers to another row or
 to an instance, which the browser would not have (`whole` in `holds.rs`). R2.3 and
 R3.2 change that.
 
