@@ -334,9 +334,10 @@ Checks run in four places:
   calls, and for what an earlier call changed. The engine runs the event, and if
   a handler changed something that was not checked against the reads of the
   others, it runs the event again with the joined label. A call into another
-  space is an event of that space, which starts with the label of what led to
-  the call. This requirement is proposed, and is part of the same row as
-  LABEL-130.
+  space is an event of that space. It runs after this event has committed, so
+  its own failure decides nothing here. It is made only if none of these
+  handlers failed, so what they read is part of its label. This requirement is
+  proposed, and is part of the same row as LABEL-130.
 - **LABEL-74.** A check that lacks an input it needs refuses. This holds
   for a missing baseline in a comparison of declared labels, a missing set
   of members, a grant lookup that names no resource or no grantee, a
@@ -1458,14 +1459,16 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   person's value is replaced. The evaluator and the reference interpreter
   store the same labels.
 - **T-LABEL-47. What a failed call shows.** A page changes a public count and
-  calls a verb that fails if a private number is large. The event is refused
-  for a small and for a large number, whether the call comes before or after
-  the write, and if the called verb fails through a call of its own. The same
-  holds if another called verb makes the change, for a request to a service
-  that others can read, for a new instance, and for a called verb in another
-  space. The event commits for a small number if only the readers of the number
-  may read the count or if the service keeps the request to itself. If everybody
-  may read the number, the call changes no answer.
+  calls a verb that fails if a private number is large. The event is refused for
+  a small and for a large number, whether the call comes before or after the
+  write, and if the called verb fails through a call of its own. The same holds
+  if another called verb makes the change, for a request to a service that
+  others can read, for a new instance, and for a called verb in another space.
+  If the event also calls a board in another space, directly or through a called
+  verb, the board refuses a public write for a small number and gets no call for
+  a large one. The event commits for a small number if only the readers of the
+  number may read the count or if the service keeps the request to itself. If
+  everybody may read the number, the call changes no answer.
 
 ## Interfaces to other modules
 

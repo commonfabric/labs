@@ -1331,9 +1331,13 @@ fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
     }
     if given {
         count(&mut output, values.given.len())?;
-        for use_ in &values.given {
-            output.u32(use_.relation.0)?;
-            output.u32(use_.field.0)?;
+        for (instance, fields) in &values.given {
+            output.bytes(instance)?;
+            count(&mut output, fields.len())?;
+            for use_ in fields {
+                output.u32(use_.relation.0)?;
+                output.u32(use_.field.0)?;
+            }
         }
     }
     if after {
@@ -1816,14 +1820,16 @@ impl Inputs<'_> {
                 Ok((instance, lists))
             })?;
         }
-        let mut given = PlanSet::new();
+        let mut given = PlanTable::new();
         if !read.remaining().is_empty() {
-            for _ in 0..read.count(MAX_ITEMS, 8)? {
-                let (relation, field) = (RelationId(read.u32()?), FieldId(read.u32()?));
-                if !given.insert(FieldUse { relation, field }) {
-                    return Err(Error::Encoding);
-                }
-            }
+            given = table(read, 36, |read| {
+                let instance = read.fixed()?;
+                let fields = table(read, 8, |read| {
+                    let (relation, field) = (RelationId(read.u32()?), FieldId(read.u32()?));
+                    Ok((FieldUse { relation, field }, ()))
+                })?;
+                Ok((instance, fields.into_keys().collect::<PlanSet<_>>()))
+            })?;
         }
         let mut after = vec![];
         if !read.remaining().is_empty() {
@@ -2512,7 +2518,7 @@ mod tests {
                 fields: [((owner, FieldId(7)), field)].into(),
                 lists: [(RelationId(8), rows.clone())].into(),
                 called: [([7; 32], [(RelationId(8), Some(rows))].into())].into(),
-                given: [slot(8, 1)].into(),
+                given: [([7; 32], [slot(8, 1)].into())].into(),
                 after: vec![],
             };
             (arguments.finish(), values)
@@ -2653,7 +2659,10 @@ mod tests {
                 relation: RelationId(3),
                 field: FieldId(field),
             };
-            let given = PlanSet::from([field(1), field(4)]);
+            let given = PlanTable::from([
+                ([6; 32], PlanSet::from([field(1), field(4)])),
+                ([7; 32], PlanSet::from([field(2)])),
+            ]);
             let row = RowKey {
                 relation: RelationId(3),
                 id: id_from_bytes(&[8; 32]),
@@ -2665,14 +2674,14 @@ mod tests {
             };
             let after = vec![named(9), named(1)];
             for (lists, called, given, after) in [
-                (lists.clone(), PlanTable::new(), PlanSet::new(), vec![]),
-                (TabLists::new(), of_others.clone(), PlanSet::new(), vec![]),
+                (lists.clone(), PlanTable::new(), PlanTable::new(), vec![]),
+                (TabLists::new(), of_others.clone(), PlanTable::new(), vec![]),
                 (lists.clone(), of_others.clone(), given.clone(), vec![]),
                 (TabLists::new(), PlanTable::new(), given.clone(), vec![]),
                 (
                     TabLists::new(),
                     PlanTable::new(),
-                    PlanSet::new(),
+                    PlanTable::new(),
                     after.clone(),
                 ),
                 (lists.clone(), of_others, given, after),

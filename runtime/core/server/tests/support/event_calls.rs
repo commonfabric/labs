@@ -779,6 +779,61 @@ async fn a_branch_keeps_the_calls_and_the_write_private_until_merge() {
     shelves.server.stop().await;
 }
 
+/// A button names its handler and not an exported verb. The branch stores what the
+/// called instance wrote, although the plan of the page has no such rows.
+#[tokio::test]
+async fn a_button_on_a_page_of_a_branch_calls_an_instance() {
+    use super::instance_bindings::{describe_app, open_view};
+    let source = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+type State={shelf:InstanceRef<{note:Verb<{text:string}>}>;marks:Default<{text:string}[],[]>};
+const press=handler<void,State>((_,s)=>{s.marks.push({text:"marked"});s.shelf.note({text:"pressed"});});
+export const Page=pattern((s:PatternState<State>)=>({
+    marks:`[${s.marks.map(item=>item.text).join(", ")}]`,
+    [UI]:<button onClick={press(s)}>Press</button>
+}));
+"#;
+    let shelves = Shelves::new().await;
+    let mut owner = shelves.server.connect(OWNER).await;
+    let space = shelves.space;
+    let lock = pattern(&mut owner, space, source, 51).await;
+    let shelf = [("shelf", Value::Ref(shelves.a.1))];
+    let page = instance(&mut owner, space, &lock, 52, &shelf).await;
+    let plan = describe_app(&mut owner, page).await.plan_hash.0;
+    let branch = fork_now(&mut owner, space, 60).await;
+
+    let url = format!("ws://{}/ws", shelves.server.addr);
+    let mut tab = socket::authenticate_url(url, OWNER).await;
+    let view = subscription(page.0, page.1, lock.views.active["entry#Page.[UI]"]);
+    let view = ClientMessage::decode(&view).unwrap();
+    let opened = open_view(&mut tab, view.encode_scoped(Some(branch)).unwrap()).await;
+    assert!(matches!(opened, ServerMessage::First(_)), "{opened:?}");
+    let mut press = event(page, 61, SpaceVerbId::Leave, vec![0; 4], None);
+    press.handler = lock.handlers.active["entry#press"];
+    press.plan = Some(plan);
+    let press = ClientMessage::Event(press).encode_scoped(Some(branch));
+    let reply = exchange(&mut tab, press.unwrap()).await;
+    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert_eq!(refused(&reply.outcomes[0].kind), None, "{reply:?}");
+
+    let notes = shelves.shelf.views.active["entry#Page.notes"];
+    let marks = lock.views.active["entry#Page.marks"];
+    for (app, view, value) in [(shelves.a, notes, "[pressed]"), (page, marks, "[marked]")] {
+        assert!(holds(
+            &rows(&mut owner, app, view, Some(branch)).await,
+            value
+        ));
+        assert!(holds(&rows(&mut owner, app, view, None).await, "[]"));
+    }
+    assert_merge(result(&shelves.merge(branch).await), &[None]);
+    shelves.shows(OTHER, shelves.a, "notes", "[pressed]").await;
+    assert!(holds(
+        &rows(&mut owner, page, marks, None).await,
+        "[marked]"
+    ));
+    shelves.server.stop().await;
+}
+
 /// The second event reads the first event's note through a reference in its
 /// argument. Only the merge sees the note added on main after the fork.
 #[tokio::test]

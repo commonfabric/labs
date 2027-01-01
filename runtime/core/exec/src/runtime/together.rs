@@ -16,7 +16,10 @@ use commonfabric_core_kernel::{FactoredLabel, KernelFault, Label, LabelDictionar
 #[derive(Default)]
 pub struct Together {
     decided: FactoredLabel,
-    /// What decided each handler that changed something, apart from its calls.
+    /// What decided the handler that ran last.
+    last: FactoredLabel,
+    /// What decided each handler that changed something, apart from its calls within
+    /// the space.
     changed: Vec<FactoredLabel>,
 }
 
@@ -27,9 +30,16 @@ impl Together {
         self.decided = self.decided.join(&decided);
         let mut changes = run.changes.iter();
         if changes.any(|entry| !matches!(entry.change, Change::SendMember(..))) {
-            self.changed.push(decided);
+            self.changed.push(decided.clone());
         }
+        self.last = decided;
         Ok(())
+    }
+
+    /// Adds a call that the last handler made into another space. That space gets the
+    /// call only if no handler fails, and runs it after the event has committed.
+    pub fn called_elsewhere(&mut self) {
+        self.changed.push(self.last.clone());
     }
 
     /// What decided the event, if a handler changed something and was not checked
@@ -183,6 +193,17 @@ mod tests {
             // Evidence about what was read stays out.
             let expected = FactoredLabel::try_from(ana.clone()).unwrap();
             assert_eq!(missing(together), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_call_into_another_space_shows_that_no_handler_failed() {
+        for (read, rerun) in [(&[][..], true), (&["ana"], false)] {
+            let mut together = Together::default();
+            add(&mut together, read, call());
+            together.called_elsewhere();
+            add(&mut together, &["ana"], None);
+            assert_eq!(missing(together).is_some(), rerun, "{read:?}");
         }
     }
 

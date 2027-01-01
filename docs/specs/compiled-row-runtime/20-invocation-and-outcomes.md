@@ -103,15 +103,17 @@ a restart and through a restore that the restore journal covers
 - **CALL-8.** Every admitted event settles, and settles once. Its outcome is
   one of four: committed, refused, `fault`, or `plan-changed`, with the
   meanings of [the outcome table](09-client-and-rendering.md#the-protocol).
-  An event that calls a verb in another space settles when that space has
-  answered (XSPACE-67). It stays admitted through a crash, because the call
-  is durable. A second sending waits for the same outcome, also after an
+  A press that calls verbs in other spaces settles when all its calls have
+  answers (XSPACE-67). It stays admitted through a crash because the calling
+  space saves the calls with its own writes. A second sending waits for the
+  same outcome, also after an
   upgrade of the calling pattern. A refusal by the other space, `not-found`
   included, is a recorded outcome of the event.
   Calls within one space commit with the event. A verb called on an instance
   that the event creates reads its initial inputs and the changes of earlier
-  calls. A failure leaves the instance and the event's other writes uncommitted.
-  So each change of the event is checked against what all of its handlers read
+  calls. A failure of a local call leaves the instance and the event's other
+  writes uncommitted. So each change of the event, and each call into another
+  space, is checked against what all of its handlers in this space read
   (LABEL-132).
   An outcome never changes after it is recorded. A verb's _argument
   contract_ is its event type and the requirements a caller has to meet

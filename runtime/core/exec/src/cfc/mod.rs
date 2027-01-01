@@ -483,12 +483,16 @@ pub(crate) fn project_field(
 
 /// Whether a row lacks a value that this plan requires. A later save can have
 /// removed the field. Only what a view does with it then fails (VIEW-79). A
-/// field that each person has a value of can be without one.
+/// field that each person has a value of can be without one. The same goes for a
+/// stored pattern that cannot be resolved here.
 pub(crate) fn lost(
     plan: &ir::ExecutablePlan,
     column: ir::FieldUse,
     stored: Option<&Datum>,
 ) -> bool {
+    if stored.is_some_and(|value| crate::client::unresolved(plan, &column, value)) {
+        return true;
+    }
     let ty = &plan.relations[&column.relation].fields[&column.field].ty;
     !plan.interface.field_scopes.contains_key(&column)
         && stored.is_none_or(|value| matches!(*value.value, Value::Undefined))

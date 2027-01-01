@@ -22,7 +22,7 @@ fn cause(principal: u8, event: &[u8]) -> Cause<'_> {
 
 fn insert(store: &mut Store, cause: Cause<'_>, destination: [u8; 32]) -> u64 {
     store
-        .write(|w| calls::insert(w, cause, &destination, cause.event, None, None))
+        .write(|w| calls::insert(w, cause, 0, &destination, cause.event, None, None))
         .unwrap()
 }
 
@@ -70,6 +70,7 @@ fn a_call_waits_across_a_restart_until_it_is_removed() {
         next(&store, &NEAR, one),
         Some(PendingCall {
             sequence: first,
+            ordinal: 0,
             destination: NEAR,
             record: b"a".into(),
             limits: None,
@@ -127,7 +128,8 @@ fn a_damaged_table_is_an_error_and_not_an_empty_queue() {
         assert!(store.read(|s| calls::waiting(s, cause(1, b"a"))).is_err());
         assert!(store.read(|s| calls::next(s, &NEAR, person)).is_err());
         assert!(store.read(calls::causes).is_err());
-        let inserted = store.write(|w| calls::insert(w, cause(1, b"a"), &NEAR, b"a", None, None));
+        let inserted =
+            store.write(|w| calls::insert(w, cause(1, b"a"), 0, &NEAR, b"a", None, None));
         assert!(inserted.is_err());
     }
 }
@@ -164,7 +166,7 @@ fn a_review_causes_one_call_until_that_is_refused() {
     let review = [7; 32];
     let reviewed = |store: &Store| store.read(|s| calls::reviewed(s, &review)).unwrap();
     let make = |store: &mut Store, event: &[u8]| {
-        store.write(|w| calls::insert(w, cause(1, event), &NEAR, event, Some(&review), None))
+        store.write(|w| calls::insert(w, cause(1, event), 0, &NEAR, event, Some(&review), None))
     };
     assert!(!reviewed(&store));
     let refused = make(&mut store, b"a").unwrap();
@@ -178,4 +180,156 @@ fn a_review_causes_one_call_until_that_is_refused() {
     let person = PrincipalId([1; 32]);
     assert_eq!(store.read(|s| calls::next(s, &NEAR, person)).unwrap(), None);
     assert!(reviewed(&store));
+}
+
+/// A restored space can have no live calls and still have spent a sequence.
+#[test]
+fn an_upgrade_keeps_old_calls_and_never_reuses_a_sequence() {
+    for keep in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space");
+        drop(Store::open(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE outgoing_calls(
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT, principal BLOB NOT NULL,
+            target BLOB NOT NULL, event BLOB NOT NULL, destination BLOB NOT NULL,
+            record BLOB NOT NULL, UNIQUE(principal, target, event))",
+        )
+        .unwrap();
+        let old = "INSERT INTO outgoing_calls(principal,target,event,destination,record) VALUES(?,?,?,?,?)";
+        let legacy = cause(1, b"old");
+        for event in [b"old", b"end"] {
+            db.execute(
+                old,
+                rusqlite::params![legacy.principal.0, legacy.target, event, NEAR, event],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "DELETE FROM outgoing_calls WHERE sequence>?",
+            [i64::from(keep)],
+        )
+        .unwrap();
+        drop(db);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.read(|s| calls::waiting(s, legacy)).unwrap(),
+            keep.then_some(1)
+        );
+        let batch = cause(1, b"both");
+        let aborted: Result<(), _> = store.write(|w| {
+            calls::insert(w, batch, 0, &NEAR, b"one", None, None)?;
+            Err(Error::Format("Interrupted upgrade"))
+        });
+        assert!(aborted.is_err());
+        let first = store
+            .write(|w| {
+                let first = calls::insert(w, batch, 0, &NEAR, b"one", None, None)?;
+                let second = calls::insert(w, batch, 1, &FAR, b"two", None, None)?;
+                assert_eq!(second, first + 1);
+                Ok(first)
+            })
+            .unwrap();
+        assert_eq!(first, 3);
+        assert!(
+            store
+                .write(|w| calls::insert(w, batch, 1, &FAR, b"again", None, None))
+                .is_err()
+        );
+        drop(store);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            old,
+            rusqlite::params![legacy.principal.0, legacy.target, b"back", FAR, b"back"],
+        )
+        .unwrap();
+        drop(db);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.read(|s| calls::waiting(s, legacy)).unwrap(),
+            keep.then_some(1)
+        );
+        assert_eq!(
+            store
+                .read(|s| calls::waiting(s, cause(1, b"back")))
+                .unwrap(),
+            Some(5)
+        );
+        let second = store
+            .read(|s| calls::next(s, &FAR, batch.principal))
+            .unwrap()
+            .unwrap();
+        assert_eq!((second.sequence, second.ordinal), (4, 1));
+    }
+}
+
+/// Stop at different transaction boundaries and deliver in different orders.
+#[test]
+fn each_call_gets_one_receipt_after_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = Store::open(&path).unwrap();
+    let mut seed = 51u32;
+    let mut draw = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    for n in 1u8..=12 {
+        let event = [n];
+        let batch = cause(1, &event);
+        let mut calls_left = store
+            .write(|w| {
+                (0..n)
+                    .map(|i| calls::insert(w, batch, i.into(), &[i; 32], &[i], None, None))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap();
+        let first = calls_left[0];
+        let mut answers = Vec::new();
+        while !calls_left.is_empty() {
+            let at = draw() as usize % calls_left.len();
+            let sequence = calls_left.swap_remove(at);
+            let answer = sequence.to_le_bytes();
+            assert_eq!(
+                store.read(|s| calls::waiting(s, batch)).unwrap(),
+                Some(first)
+            );
+            answers.sort();
+            assert_eq!(
+                store.read(|s| calls::previous(s, batch, first)).unwrap(),
+                calls_left.is_empty().then(|| answers.clone())
+            );
+            let settle = |w: &commonfabric_core_store::binding::Writer<'_>| {
+                calls::answer(w, first, sequence, &answer, 1)?;
+                calls::remove(w, sequence, false)
+            };
+            if draw() & 4 != 0 {
+                let interrupted: Result<(), _> = store.write(|w| {
+                    settle(w)?;
+                    Err(Error::Format("Stopped"))
+                });
+                assert!(interrupted.is_err());
+                drop(store);
+                store = Store::open(&path).unwrap();
+            }
+            store.write(settle).unwrap();
+            answers.push((sequence, answer.to_vec()));
+            if draw() & 8 != 0 {
+                drop(store);
+                store = Store::open(&path).unwrap();
+            }
+        }
+        assert_eq!(store.read(|s| calls::waiting(s, batch)).unwrap(), None);
+    }
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM outgoing_receipts WHERE through_ms=?",
+            [calls::RECEIPT_MS + 1],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 78);
 }

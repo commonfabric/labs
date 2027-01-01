@@ -1432,7 +1432,39 @@ fn an_event_names_only_the_fields_that_a_called_verb_wrote() {
     core.frame(frame).unwrap();
     core.tick(3.).unwrap();
     let next = core.submit(click(instance), 4.).unwrap().event.unwrap();
-    assert_eq!(next.spare_values.given, [slots[1].clone()].into());
+    let own = <[u8; 32]>::try_from(next.instance.as_slice()).unwrap();
+    let given = [(own, [slots[1].clone()].into())].into();
+    assert_eq!(next.spare_values.given, given);
+}
+
+/// CLIENT-53: the server states for a press what the tab would have stated with the
+/// answer to an earlier one. That includes the fields that a called verb wrote.
+#[test]
+fn an_answer_states_the_fields_that_a_called_verb_wrote() {
+    let (called, own) = ([1; 32], [2; 32]);
+    let field = |field| FieldUse {
+        relation: RelationId(1),
+        field: FieldId(field),
+    };
+    let mut values = commonfabric_core_exec::client::TabValues {
+        given: [(called, [field(1)].into())].into(),
+        ..Default::default()
+    };
+    let result = SessionResult {
+        event: vec![],
+        called: Some(called),
+        plan: PlanHash([3; 32]),
+        changes: TabChanges {
+            given: vec![field(2)],
+            ..Default::default()
+        },
+    };
+    let mut labels = LabelDictionary::new();
+    let earlier = commonfabric_core_exec::client::Unanswered::default();
+    let plans = Default::default();
+    let filled = values.answer(&earlier, &[result], (own, own), 0, &plans, &mut labels);
+    filled.unwrap();
+    assert_eq!(values.given, [(called, [field(1), field(2)].into())].into());
 }
 
 /// CLIENT-54: the page lacks the stored text that the button reads, so the value

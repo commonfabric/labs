@@ -1667,6 +1667,8 @@ reads a `Confidential` value. If the call fails, the event stores nothing, so a
 change to a public field would show that the call did not fail. The event is
 refused with `policy`, whatever the value is. Make the public change in another
 event, or store it where only the readers of the value can read it.
+If the handler also calls an instance in another space, that call carries the
+limits of the value, and a verb there cannot change a public field with it.
 
 An output can show a `Confidential` value and needs no declaration for this. It
 keeps the readers of the value, and nobody else gets it. If the type of the
@@ -2994,8 +2996,8 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 The person who presses needs their own access to the board. A reader of
-your view's space can call the board from an ordinary handler. Keep the call
-separate from local stored writes. The board's space checks access as for a
+your view's space can call the board from an ordinary handler. Writes in the
+view still need their own permissions. The board's space checks access as for a
 call made there. If it refuses, the person sees the kind of refusal. The text of an error
 thrown by the board stays in its space, so check what you can in your own view.
 
@@ -3013,13 +3015,15 @@ button passes saved data to `board.add`, the values of every button in the view
 that calls `board.add` get the label. Pass saved data and other values to
 different verbs, or through different handlers of the view.
 
-A handler that calls another space makes that one call and can change
-`PerSession` state, such as clearing a draft. It cannot write anything else
-yet.
+A handler can write to its own space and call several boards. The writes
+commit first. Calls to the same space run in order, even if one fails.
+A refusal by a called space leaves the local writes in place. The tab waits
+for all direct answers. It applies changes to `PerSession` state, such as
+clearing a draft, only if every direct call succeeds.
 
 [XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
 say how labels cross and which calls the runtime does not support yet, such as
-several calls in one handler and calls to a space on another server.
+calls from a rule and calls to a space on another server.
 
 ## Act on a row that was just created
 
