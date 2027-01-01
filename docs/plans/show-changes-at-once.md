@@ -66,8 +66,9 @@ decision before choosing input holds. An instance added to a space begins
 with finished views for the whole page. So does a root with a field private
 to one person, a computed link, title or image, a reviewed control, or a value
 of another instance. `exec_core/holds.rs` then tests which individual views can
-use rows. A view with such a link, title, image or control stays finished, and the
-other views of its page can use rows.
+use rows. A view with such an image, control or value of another instance stays
+finished, and the other views of its page can use rows. A view with such a link or
+title stays finished too if the page is of a version that cannot compute links.
 
 143 of the 186 entries have a page. The table counts the reasons for finished
 views on a page that is the root of its space:

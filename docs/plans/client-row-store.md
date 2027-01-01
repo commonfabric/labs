@@ -31,8 +31,8 @@ change of the [runtime layers plans](runtime-layers/README.md).
 
 A press waits for the server mostly because a view that it changes comes finished.
 146 entries of `patterns/` draw a page, and the pages have 1,051 controls. 1,000
-of the controls change something that a view of their page reads. For 143 of these
-the browser can compute every view that changes, and for 284 it can compute some.
+of the controls change something that a view of their page reads. For 187 of these
+the browser can compute every view that changes, and for 299 it can compute some.
 `server/examples/count_pages.rs` counts this.
 
 The table says for how many of the 1,000 controls the browser could show
@@ -72,7 +72,7 @@ For the 436 presses with a missing part it names what the browser lacked:
 
 Most pages without an input of the handler lack it because its row refers to
 another row or to an instance, which the browser would not have (`whole` in
-`holds.rs`). R2.3 and R3.2 change that. In the other cases the person or the
+`holds.rs`). R2.3 and R5.1 change that. In the other cases the person or the
 display may not read the whole row, or several people edit a text in it.
 
 What exists and what this plan replaces:
