@@ -103,17 +103,21 @@ dedicated worker.
 - **CLIENT-10.** Changes that follow from a person's own gesture are applied
   when the core returns them, and are not held for the next frame. Changes
   that come from the server are collected and applied once per frame, or
-  before a gesture where CLIENT-11 requires it. If a view gets a new
-  baseline after a person made a gesture on it, or before the page has
-  painted that baseline, the gesture takes effect as long as its element
-  still stands for the same row and view. It uses the values that the page
-  showed. New baselines of other views do not matter. Otherwise, for example
-  because the conditional part around the element closed, the client refuses
-  the gesture for lack of evidence and tells the person that the page
-  changed. It also refuses a gesture that two new baselines of its
-  view overtook, because it keeps only one earlier page, and a gesture that
-  carries evidence, because the evidence names a delivery that the page no
-  longer shows (CLIENT-65).
+  before a gesture where CLIENT-11 requires it. The page can change after a
+  person made a gesture and before the core takes it, because of an update, a
+  new baseline or an earlier gesture. The gesture then uses the values that
+  the page showed when the person made it, as long as its element still stands
+  for the same row and view. If the element has gone, for example because the
+  conditional part around it closed, or stands for another row or view, the
+  client refuses the gesture for lack of evidence and tells the person that
+  the page changed. The client keeps the earlier values of an element for as
+  long as a gesture that was made on them can wait. It forgets them as soon as
+  the element stands for another row or view, or the person may no longer read
+  a value of the row (CLIENT-21), and then refuses a gesture that needs them.
+  This holds for a gesture with evidence too. CLIENT-65 says which delivery
+  its evidence names. A gesture that a separate confirmation follows counts as
+  made at the confirmation, and the server refuses it if the control then
+  stands for another action or row than the one that the person reviewed.
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
   carries the field's value in and out under the component's debounce. A value
   that arrives from the core does not replace text a person is composing. It
@@ -959,9 +963,9 @@ an old one: a second press on "File" would file the same topic twice.
     The handler must also be unable to create instances, draw random numbers or
     use the session key (CLIENT-144).
 
-  A press can also wait for an event of another instance, if a verb that one of
-  the two calls uses the field or list (CLIENT-53). This applies to reviewed
-  controls and to handlers that typing calls too.
+  A press that calls a verb can also wait for an earlier event that has changed
+  what the verb reads, in the cases that CLIENT-53 lists. This applies to
+  reviewed controls and to handlers that typing calls too.
 
   An edit between the two presses that gives the field a value ends the
   dependency, because the event before the edit no longer decides the value. A
@@ -1066,6 +1070,40 @@ prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
   When the part of
   the page with an editor closes, the client still sends what the person
   typed there. It shows a report with the text if the server refuses it.
+
+  The same holds when the whole page goes:
+  - A page that an application shows in an element of its own document
+    leaves the element at once, and keeps its session until the server has
+    the text, for at most ten seconds and for at most four such pages of a
+    document.
+  - The shell holds a link, also to another site, an address that a pattern
+    opens and a reload that the page starts, until the server has the text.
+    It holds them for at most five seconds, and not without a connection.
+    After 300 milliseconds it says that it saves the text. When the person
+    asks for a page again, it goes at once. When a text was not saved, the
+    shell stays on the page, which shows that text, and says so. A browser
+    does not let a page hold Back, Forward, its reload button or its address
+    bar.
+  - What is still unsaved stays in the browser tab (CONN-22). The next page
+    of the same person that shows an instance of the space sends it to the
+    field where it was typed, under the identifiers of its events, so it is
+    stored once. An edit in a nested pattern waits for the instance that
+    contains the path to its editor. The shell's own pages, such as Members,
+    do not send it. The server checks it as an ordinary edit. When the
+    server refuses it, the page shows the person the text. The page shows the
+    text and does not send it when the space was restored from a backup, or
+    when the text is older than a day, for which a server recognizes a
+    repeated event.
+  - The browser asks the person whether to leave when the shell cannot tell
+    that the next page sends the text: when the tab closes, goes to another
+    site or has no room for the text, for the browser's own reload button and
+    address bar, and in a browser that does not tell a page about
+    navigations. The shell asks also on a later page, as long as the tab has
+    a text whose space was not opened again.
+  - When the person may not see the page any more, or the tab has no room for
+    the text of a view that closes, it shows the text that was not saved. A
+    document shows such a text only while the person who typed it is the last
+    who opened a view in it.
 - **CLIENT-82.** A client that has an editor on a text field is sent that
   field's changes as edits with their versions and committed `span_token`
   slice coordinates, and not as the whole text
@@ -1248,8 +1286,8 @@ server's durable store (DATA-24).
   the server labels what it sends accordingly (XSPACE-68).
 
   Until an event has its answer, the browser does not know what the verbs that
-  it called left in the tab. A new gesture waits in the core for that
-  answer, as CLIENT-141 says, if both of these hold:
+  it called left in the tab. A new event is open in a field or list if both of
+  these hold:
   - The earlier event called an instance whose exported verbs can change a
     session-scope field or list. The browser cannot tell which instances an
     event called if its own run read a stored value, such as the reference that
@@ -1257,10 +1295,58 @@ server's durable store (DATA-24).
     shows. The same holds for an earlier event of the instance itself whose
     handler can change the field or list, if the browser could not run it to its
     end.
-  - The new gesture can read the same field or list, because it calls that
-    instance too or runs a handler of it.
+  - The new event can read the same field or list, because it calls that
+    instance too or runs a handler of it. Nothing that the person or a later
+    event did in the tab has given it a known value since.
 
-  A called verb that changes only stored rows makes no gesture wait.
+  If the server offers `unanswered-events` (CONN-5), the new event goes out at
+  once. After its values it names each such earlier event, in order, with the
+  open fields and lists. It also carries the values that the tab has now. The
+  server runs the events of a session in their order, so the earlier one has
+  ended by then. Before the server logs the new event, it puts in what the
+  earlier ones left in the open fields and lists. The event is then the same as
+  if the browser had sent it after the answers, with the labels of the values,
+  and a replay reads nothing else. The server uses what it keeps for CLIENT-144
+  and applies the same checks:
+  - Only an event of the same person, signing key and space counts, and only
+    what this session may see.
+  - An earlier event that was refused left nothing. The values that the new event
+    carries stay.
+  - If the server does not have what an earlier event left, it does not run the
+    new event. This is so after a restart, and while the earlier event still
+    waits for another space. The same applies if it kept nothing because no
+    handler that ran for the earlier event can change a value of the tab. It
+    answers `rejected` with the reason `dependency` and keeps no outcome. The
+    browser takes this answer as a question. It keeps the event pending and
+    waits for the outstanding answers. Then it sends the event again with the
+    same identifier. This message names no other event, and the answer to it is
+    final. If no page is left that holds the values, the first answer is final
+    too, and the change does not happen. This is the case after a reload and when
+    the view was closed.
+
+  An event that the browser sends again states the open fields and lists as the
+  answers left them. An answer that comes without what its event left, for
+  example because the server restarted in between, does not say that the event
+  left nothing. The browser then states the open fields and lists of that event
+  as unavailable, and so it does if the view of the earlier event was closed
+  before its answer. A verb that reads one of them is refused as unavailable.
+  An event that the browser gave up, because one that it depends on was refused,
+  left nothing.
+
+  The browser sends no second copy of an event that names others while the first
+  has no answer on the connection. If a new connection reaches a server that does
+  not offer `unanswered-events`, the browser does not send such an event as it
+  is. It waits for the outstanding answers and sends the event with its values.
+
+  A new gesture waits in the core for the answer, as CLIENT-141 says, in these
+  cases:
+  - The server does not offer `unanswered-events`.
+  - The open field or list belongs to the instance of the new event.
+  - The tab itself has changed the open list in the earlier event or after it.
+    Only with the answer does the browser know which rows the list then has.
+  - The earlier event ran with another version of the pattern.
+
+  A called verb that changes only stored rows opens nothing.
   An event with no tab behind it, such as one from a rule or from `cf call`,
   reads the defaults, and what it writes to session-scope rows ends with it. A
   press that calls a verb in another space belongs to its tab in the same way,
@@ -1269,11 +1355,11 @@ server's durable store (DATA-24).
   `called-values` (CONN-5). In a session without this feature, the server cannot
   know what the tab has changed. It then refuses the event as unavailable if a
   called verb reads a field or a list of an instance that the browser draws.
-  An event that waits for its answer is sent again with the same bytes. If the
-  tab then reaches a server that does not offer the feature, that server
-  refuses an event with such values as invalid. The change does not happen,
-  the page says that the action could not be completed, and a new press goes
-  without the values.
+  An event that waits for its answer and names no other event is sent again with
+  the same bytes. If the tab then reaches a server that does not offer
+  `called-values`, that server refuses an event with such values as invalid. The
+  change does not happen, the page says that the action could not be completed,
+  and a new press goes without the values.
 - **CLIENT-140.** With the feature `event-provenance` (CONN-5), an `event`
   states where the control was and where its values are from. The place is the
   subscription, the template with its nested patterns and its row, the number of
@@ -1771,6 +1857,9 @@ collaboration were compared against the real-time targets:
   returns. Unrelated deliveries leave the press valid. On reconnect,
   the browser refuses direct activations until the subscription has
   a confirmed view on the new connection.
+  A held press or an open confirmation stays valid if the new delivery
+  discloses the same slice for the same control and owning row. Its evidence
+  names the delivery on the new connection.
   A disclosed text field, text area or native `select` shows what the person
   entered, so that is part of the slice, also while the server has yet to
   confirm it. The text of the activated control itself is an input of the
@@ -2798,7 +2887,9 @@ run in a native application in place of a browser.
   two parts of one condition, of a list item, and of one instance that the
   page shows in two places reaches its own field, and both places show it.
   Letters typed just before a part closes are in the field when it opens
-  again.
+  again. So are letters typed just before the person follows a link, before
+  an application closes the page, and without a connection before a reload,
+  and each is there once.
 - **T-CLIENT-20. Bindings, evidence, and the first screen.** Two approval
   cards in one list show the same amount. Evidence signed for a gesture on
   the first is sent with an event that names the second, and is refused.

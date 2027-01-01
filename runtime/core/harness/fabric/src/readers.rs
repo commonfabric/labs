@@ -133,7 +133,7 @@ impl Settings {
         target: &Address,
     ) -> Result<(Delegated, Label)> {
         let person = self.credentials(vec![])?.1.chain[0].issuer.clone();
-        let mut session = self.open(vec![person.clone()], journal_name).await?;
+        let mut session = self.open(vec![person.clone()], journal_name, 0).await?;
         session.target = target.clone();
         let governed = session.governed().await?;
         let bound = reads(&floor(written, target)?)?;
@@ -157,7 +157,7 @@ impl Settings {
         let public = bound.is_empty();
         let person = [self.credentials(vec![])?.1.chain[0].issuer.clone()];
         let personal = bound == person;
-        let mut session = self.open(bound, journal_name).await?;
+        let mut session = self.open(bound, journal_name, 0).await?;
         session.target = target.clone();
         match session.client.describe_labeled(target).await {
             // Only what everyone can read is within a public bound.

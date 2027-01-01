@@ -106,7 +106,12 @@ pub enum Change {
     Unreturned {
         event: Vec<u8>,
     },
-    /// The batch paints the new baseline of a view that the page already showed.
+    /// The server needs the values of an event that named earlier ones. The event
+    /// goes out again with them, in the place of the first message.
+    Restated {
+        event: Box<crate::client::Event>,
+    },
+    /// The batch replaces a view or changes what a control stands for.
     Baseline,
     /// The page shows a new version of its pattern, which has no place for a
     /// text that the person typed.
