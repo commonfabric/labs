@@ -241,7 +241,7 @@ enum Shown<T> { Value(T), Withheld }
   | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one and one the principal may not read are the same (DATA-61). A session that may not read the space also gets it for every verb that it may not send | None | `rejected` |
   | `expired` | The created time is outside the retry window (STORE-17), or further ahead of the server's clock than CALL-6 allows | The window | `rejected` |
   | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |
-  | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
+  | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47). Or the event names an earlier one, and the server does not have what that one left in the tab. The page then sends the event again with the values (CLIENT-53) | The identifier of that event, in the first case | Refused, and `rejected` without a recorded outcome in the second case |
   | `handler` | The handler refused with `throw` (LANG-40) or a computation failed | The handler's text, if any. If another instance failed to compute a member, the message names the member (VIEW-84) | Refused |
   | `label` | The kernel refused a read, a flow or a declared writer | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |

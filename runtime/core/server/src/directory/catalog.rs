@@ -1132,7 +1132,7 @@ impl Catalog {
         writer: &super::routing::RuleWriter,
         targets: &BTreeSet<SpaceId>,
     ) -> HostResult<()> {
-        self.queue_chain(source, cut, (writer, 0), targets)?;
+        self.queue_chain(source, cut, (writer, writer.hops), targets)?;
         Ok(())
     }
 
@@ -1147,7 +1147,7 @@ impl Catalog {
         if targets.is_empty() {
             return Ok(());
         }
-        let bytes = rmp_serde::to_vec(writer)?;
+        let bytes = writer.encode()?;
         let presses = presses_to_store(&writer.presses)?;
         let limits = writer.limits.as_ref().map(|limits| &limits.bytes);
         let mut db = self.db();
@@ -1201,7 +1201,7 @@ impl Catalog {
                 cut.source,
                 cut.generation,
                 cut.position,
-                rmp_serde::to_vec(writer)?,
+                writer.encode()?,
                 depth,
                 presses_to_store(&presses)?,
                 writer.limits.as_ref().map(|limits| &limits.bytes)

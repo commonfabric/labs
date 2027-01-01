@@ -471,6 +471,7 @@ impl Delivery {
                 actor: self.principal(),
                 session: None,
                 proof: self.call.provenance.clone(),
+                hops: 0,
                 presses: vec![],
                 limits: None,
             }),
@@ -1286,14 +1287,33 @@ impl Live {
     /// The sequence of the call that an event made, while it waits for an
     /// outcome.
     fn waiting_call(&self, peer: &Peer, message: &EventMessage) -> HostResult<Option<u64>> {
+        let target = message.outcome_target().ok_or("Invalid invocation site")?;
+        self.waiting_sequence(peer, &target, &message.client_event_id)
+    }
+
+    /// Whether an event of this person has made a call that waits for an outcome.
+    pub(in crate::directory) fn waits_for_call(
+        &self,
+        peer: &Peer,
+        target: &[u8; 32],
+        event: &[u8],
+    ) -> HostResult<bool> {
+        Ok(self.waiting_sequence(peer, target, event)?.is_some())
+    }
+
+    fn waiting_sequence(
+        &self,
+        peer: &Peer,
+        target: &[u8; 32],
+        event: &[u8],
+    ) -> HostResult<Option<u64>> {
         if self.application.calls.routes.is_empty() {
             return Ok(None);
         }
-        let target = message.outcome_target().ok_or("Invalid invocation site")?;
         let cause = Cause {
             principal: peer.session.principal,
-            target: &target,
-            event: &message.client_event_id,
+            target,
+            event,
         };
         Ok(self
             .reader

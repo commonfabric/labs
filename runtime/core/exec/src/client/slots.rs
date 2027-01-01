@@ -512,6 +512,7 @@ impl Trees {
                     Change::Refused { .. }
                     | Change::Ended { .. }
                     | Change::Unreturned { .. }
+                    | Change::Restated { .. }
                     | Change::ViewRefused { .. }
                     | Change::Baseline
                     | Change::TextLost
