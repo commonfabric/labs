@@ -718,6 +718,19 @@ fn a_row_by_another_author_leaves_the_other_requests_unchanged() {
     }
 }
 
+#[test]
+fn a_plan_whose_stored_field_has_an_optional_type_is_outdated() {
+    let compiled = compile_pattern(
+        r#"import {pattern,UI,type PatternState,type Writable} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{x:Writable<number|undefined>}>)=>({[UI]:<p>{s.x.get() ?? 0}</p>}));"#,
+    );
+    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
+    assert!(!outdated(&plan));
+    assert_eq!(wrapped_fields::wrap_fields(&mut plan, false, |_| true), 1);
+    verify_plan(&plan).unwrap();
+    assert!(outdated(&plan));
+}
+
 /// `plan.hex` is what a compiler from before `Operation::Request` made of
 /// `main.tsx`. Its page reads the response through an input.
 #[test]

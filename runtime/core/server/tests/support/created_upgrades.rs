@@ -2,9 +2,11 @@
 //! creating pattern installs both (LIFE-54), and every instance of the created
 //! one runs the version that the save brought (LIFE-15).
 
-use super::{instance_bindings::fork_now, *};
+use super::{instance_bindings::fork_now, wrapped_fields::wrap_fields, *};
 use commonfabric_core_abi::{administration::LockEdit, source::SourceResult};
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_server::source::other_compiler;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A page that keeps the notes it makes. A note has a private field and a list.
 const BOARD: &str = r#"
@@ -936,6 +938,102 @@ async fn a_save_can_add_to_a_list_that_kept_instances_use() {
                 }
             }
         }
+        board.server.stop().await;
+    }
+}
+
+/// A page that keeps the cards it makes. A card has a verb that is bound to a row of
+/// the page.
+const SIGNED: &str = r#"
+import {handler,pattern,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+interface Shown {[UI]:JSX.Element}
+type CardInput = {sign:Verb<void>};
+type Kind = PatternRef<CardInput,Shown>;
+const press = handler<void,CardInput>((_,s)=>{ s.sign(); });
+export const Card = pattern<CardInput,Shown>((s:PatternState<CardInput>)=>({
+    [UI]: <button onClick={press(s)}>Sign</button>
+}));
+interface Entry {text:string; mark?:number}
+type Board = {kinds:Default<{kind:Kind}[],[]>; entries:Default<Entry[],[]>; cards:Default<{piece:InstanceRef<Shown>}[],[]>};
+const sign = handler<void,{entry:Entry}>((_,{entry})=>{ entry.text = `${entry.text} signed`; });
+const offer = handler<void,Board>((_,s)=>{ s.kinds.push({kind:Card.bind({})}); });
+const make = handler<void,Board>((_,s)=>{
+    const choice = s.kinds.at(0);
+    if (choice===undefined) throw new Error("No kind.");
+    s.entries.push({text:"entry", mark:7});
+    const entry = s.entries.at(-1);
+    if (entry===undefined) throw new Error("No entry.");
+    const piece:InstanceRef<Shown> = choice.kind({sign:sign({entry})});
+    s.cards.push({piece});
+});
+export const Page = pattern((s:PatternState<Board>)=>({
+    offer:offer(s), make:make(s), texts:s.entries.map(entry=>({text:entry.text})), [UI]: <main>{s.cards.length}</main>
+}));
+"#;
+
+/// An earlier compiler kept `undefined` in the type of some optional fields (LANG-96).
+/// A save can change that where the rows are used by instances that move along, by
+/// instances that keep their version, and by a verb that is bound to a row.
+#[tokio::test]
+async fn a_save_changes_the_form_of_an_optional_field_in_a_list_that_instances_use() {
+    let listed = page_with_comments()
+        .replace("rank:number}", "rank:number; mark?:number}")
+        .replace("rank:7}", "rank:7, mark:7}")
+        .replace("rank:1}", "rank:1, mark:1}");
+    let version = commonfabric_core_compiler::VERSION.to_string();
+    let cases = [(&*listed, false), (&listed, true), (SIGNED, false)];
+    // The earlier compiler also marked a field that is declared with `?` as optional.
+    let cases =
+        [false, true].map(|declared| cases.map(|(source, renames)| (source, renames, declared)));
+    for (n, (source, renames, declared)) in (71..).zip(cases.as_flattened()) {
+        let lineage = [n; 32];
+        let wrapped = Arc::new(AtomicUsize::new(0));
+        let (count, declared) = (wrapped.clone(), *declared);
+        other_compiler::select_with_links(&hex::encode(lineage), &version, move |plan| {
+            count.fetch_add(wrap_fields(plan, declared, |_| true), Ordering::Relaxed);
+        });
+        let signs = *source == SIGNED;
+        let (texts, lines) = if signs {
+            ("Page.texts", ["entry"; 2])
+        } else {
+            ("Comment.texts", ["first line", "later line"])
+        };
+        let mut board = Board::of_lineage(lineage, source, &[]).await;
+        assert!(wrapped.load(Ordering::Relaxed) > 0);
+        let (app, view) = (board.app, board.view(texts));
+        if signs {
+            invoke_unit(&mut board.owner, app, "offer", 59).await;
+        }
+        let made = board.make(60).await;
+        let mut source = source.to_string();
+        if *renames {
+            source = source
+                .replace("Comment = pattern", "Remark = pattern")
+                .replace("= Comment({", "= Remark({");
+            accepted(board.save_retiring(&source).await);
+        }
+        let before = board.plan(app).await;
+        other_compiler::clear(&hex::encode(lineage));
+        let source = source
+            .replace("said line", "later line")
+            .replace("<main>", "<main>now ");
+        accepted(board.save(&source).await);
+        assert_ne!(board.plan(app).await, before);
+        let shown = if signs { app } else { made };
+        Board::holds(board.shown(1, shown, view).await, lines[0]);
+        for n in 62..64 {
+            if signs {
+                board.make(n).await;
+            } else {
+                invoke_unit(&mut board.owner, app, "say", n).await;
+            }
+            board = board.restart().await;
+        }
+        Board::holds(board.shown(1, shown, view).await, lines[1]);
+        // The next save compares two plans of the newer form.
+        let next = source.replace("<main>", "<main>next ");
+        accepted(board.save(&next).await);
+        Board::holds(board.shown(1, shown, view).await, lines[1]);
         board.server.stop().await;
     }
 }

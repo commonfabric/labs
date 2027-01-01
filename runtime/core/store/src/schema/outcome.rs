@@ -117,8 +117,8 @@ pub enum Unsupported {
     /// An argument of a call that is a reference, a file or a vector, or that has
     /// declared readers (changes 4 and 5 of plan 9).
     Argument = 2,
-    /// A value of a tab in an event that no page of this instance sent (change
-    /// 4b of plan 5).
+    /// A session value without a tab, or a write to a session field of a list
+    /// that another instance owns.
     TabValue = 3,
     /// A file that belongs to another space (change 5 of plan 9).
     File = 4,

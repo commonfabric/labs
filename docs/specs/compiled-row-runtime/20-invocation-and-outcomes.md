@@ -267,7 +267,7 @@ enum Shown<T> { Value(T), Withheld }
   | `branch` | Record this change in a rehearsal branch, or carry it out in a merge |
   | `call` | Call another instance from the handler of a response, or make a call between spaces that XSPACE-70 excludes |
   | `argument` | Send a reference, a file or a vector to another space |
-  | `tab-value` | Use a value of a tab in an event that no page of the instance sent |
+  | `tab-value` | Use a session value without a tab, or write a session field of a list that another instance owns |
   | `file` | Store a file that belongs to another space |
   | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
   | `instance` | Create an instance from a rule or a response |

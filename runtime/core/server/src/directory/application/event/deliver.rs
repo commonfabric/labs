@@ -5,7 +5,7 @@
 
 use super::{lent::Lenders, *};
 use crate::directory::application::{context, inputs, pattern};
-use crate::exec_core::composition;
+use crate::exec_core::{columns, composition};
 use commonfabric_core_exec::{
     Reference, RowKey, World,
     cfc::Session,
@@ -54,7 +54,9 @@ pub(super) struct Participant<'a> {
     pub seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     pub state: crate::exec_core::part_state::Rows,
     pub contextual: context::Rows,
-    /// The changes of all runs, in their order. `world` has them.
+    /// The values that the tab of the event keeps for this instance.
+    pub tab: columns::Tab,
+    /// The other changes of all runs, in their order. `world` has them.
     pub changes: Vec<Staged>,
     /// The changed rows, with the roles that the handlers declare that changed
     /// each.
@@ -242,6 +244,9 @@ pub(super) struct Calls<'a> {
     pub known: &'a BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
     pub written: Option<[u8; 32]>,
     pub allocations: &'a EventAllocations,
+    /// What the event of a tab brings for called instances, and the label of what
+    /// the person states.
+    pub carried: Option<(&'a columns::Carried, &'a TimedLabel)>,
     pub revision: u64,
     /// Whether the event's own instance has all its rows loaded.
     pub full: bool,
@@ -576,6 +581,9 @@ impl Execution<'_> {
         }
         let edits = self.edits_since(plan);
         evaluator.text_edits = Some(&edits);
+        if !part.tab.may_name(&evaluator, labels) {
+            return Err(ReasonClass::NotFound.into());
+        }
         let mut given = super::calls::Given::new(&argument);
         let mut args = vec![argument];
         for &input in plan.handlers[&handler].state.values() {
@@ -600,7 +608,18 @@ impl Execution<'_> {
                     Unprepared::from(error)
                 }
             })?;
-            given.add(plan, input, &value, world.inputs.get(&input), false);
+            let place = world.inputs.get(&input);
+            // These can be values of the tab, or those that a caller without one
+            // starts with. `Execution::call_page` says what they can hold.
+            let of_tab = place
+                .is_some_and(|(row, _)| plan.relations[&row.relation].scope == Scope::PerSession);
+            given.add(
+                plan,
+                input,
+                &value,
+                place,
+                of_tab && matches!(calls.input, Input::Verb(..)),
+            );
             args.push(value);
         }
         let (execution, observation) = evaluator.invoke_labeled(
@@ -615,7 +634,7 @@ impl Execution<'_> {
         if world.withheld.read().is_some() {
             return Err(self.notes.unread(world, ReasonClass::Unavailable).into());
         }
-        let (mut run, disposition) = match execution {
+        let (run, disposition) = match execution {
             Ok(ran) => ran,
             Err(disposition) => {
                 self.report_unmet(world, &part.lenders);
@@ -644,24 +663,19 @@ impl Execution<'_> {
         if client::tab_lists::leaves_row(plan, &run) {
             return refused(ReasonClass::Invalid);
         }
-        let of_tab = |entry: &Staged| match &entry.change {
-            Change::Set(k, ..)
-            | Change::Remove(k)
-            | Change::Create(k, _)
-            | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope == Scope::PerSession,
-            _ => false,
-        };
-        // The event of a page has only the tab values that its own handler uses.
-        let paged = participants[0].installed.ui.is_some();
-        if paged
-            && (!client::tab_lists::knew_reads(plan, &run, &Default::default())
-                || run.changes.iter().any(of_tab))
-        {
-            return refused(ReasonClass::Unsupported(Unsupported::TabValue));
+        // The verb runs in the tab of its caller. An event names each value there
+        // that the tab has changed, unless the browser is of an earlier build. The
+        // same event would lack the value again, so the client gets this refusal
+        // and not `busy`.
+        if calls.carried.is_some() {
+            let owner = (id, part.policy.partition);
+            // A replayed event has the values that its writer's tab named.
+            let held = !self.replaying && live.has_page(peer, id, part.installed.hash);
+            let named = peer.verified.called_values;
+            if part.tab.lacks(plan, owner, &run, held, named) {
+                return refused(ReasonClass::Unavailable);
+            }
         }
-        // A caller without a page starts with the values that the instance was
-        // created with, or their defaults. Its changes to them end here.
-        run.changes.retain(|entry| !of_tab(entry));
         Ok(Delivered::Ran(Box::new(Called {
             at,
             handler,
@@ -686,6 +700,10 @@ impl Execution<'_> {
         )>,
         labels: &mut LabelDictionary,
     ) -> Result<Participant<'static>, Unprepared> {
+        let trail = match calls.carried {
+            Some(_) => Trail::called(id),
+            None => Trail::new(id),
+        };
         let mut execution = live.execution();
         execution.creation = creation;
         execution.replaying = self.replaying;
@@ -694,7 +712,7 @@ impl Execution<'_> {
                 peer,
                 &installed,
                 labels,
-                &Trail::new(id),
+                &trail,
                 ProjectionFor::Handler(PrincipalId(calls.event.principal), calls.written),
             )
             .ok_or(ReasonClass::NotFound)?;
@@ -727,6 +745,23 @@ impl Execution<'_> {
         )
         .map_err(|_| ReasonClass::Unavailable)?;
         Self::offer(calls.registry, &installed.plan, &mut projection.world);
+        let mut tab = columns::Tab::default();
+        if let Some((carried, supplied)) = calls.carried {
+            tab.carry(
+                carried,
+                None,
+                &installed.plan,
+                &projection.policy,
+                &mut projection.world,
+                &caller,
+                supplied,
+                labels,
+            )
+            .ok_or(ReasonClass::Invalid)?;
+            if installed.branch.is_none() && !self.replaying {
+                tab.expect(self.session_lists(peer, id, installed.hash));
+            }
+        }
         Ok(Participant {
             instance: id,
             policy: projection.policy,
@@ -741,6 +776,7 @@ impl Execution<'_> {
             seeks: projection.seeks,
             state: Default::default(),
             contextual: Default::default(),
+            tab,
             changes: vec![],
             changed: Default::default(),
             ordinals: Default::default(),
@@ -748,8 +784,9 @@ impl Execution<'_> {
         })
     }
 
-    /// Lets a called handler read the instances that its argument names. One
-    /// that the person cannot read fails only a handler that reads it.
+    /// Lets a called handler read the instances that its argument and the values of
+    /// its tab name. One that the person cannot read fails only a handler that
+    /// reads it.
     fn show_argument(
         &self,
         calls: &Calls<'_>,
@@ -772,6 +809,21 @@ impl Execution<'_> {
             },
         )
         .map_err(|_| ReasonClass::Invalid)?;
+        for (key, row) in &part.world.rows {
+            let relation = &plan.relations[&key.relation];
+            if relation.scope != Scope::PerSession || calls.carried.is_none() {
+                continue;
+            }
+            for (id, value) in &row.fields {
+                let Some(def) = relation.fields.get(id) else {
+                    continue;
+                };
+                visit_handles(&plan, def.ty.ty, value, &mut |id, interface| {
+                    edges.insert((id, interface));
+                })
+                .map_err(|_| ReasonClass::Invalid)?;
+            }
+        }
         edges.retain(|&(_, interface)| reads_instance(&plan, definition.function, interface));
         if edges.is_empty() {
             return Ok(());
