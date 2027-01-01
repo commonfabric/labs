@@ -23,6 +23,7 @@ has been measured or run unless a plan says so.
 | [14. What leaves the page](14-what-leaves-the-page.md) | Links open, and opening a page tells no other site anything |
 | [15. Specification and clean-up](15-specification-and-cleanup.md) | Pages take less work on the server |
 | [16. Groups](16-groups.md) | Ben joins Family and can open every space that is open to Family |
+| [17. Approved functions](17-approved-functions.md) | A poll shows the total to the group, and nobody sees who voted for what |
 
 ## How to use these plans
 
@@ -55,7 +56,7 @@ These give people the most:
 | Change | A person notices | Needs first |
 | --- | --- | --- |
 | 1.5 | The shopping list opens, and one private price reads "Not shown to you" | nothing |
-| 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2; specs#157, specs#158 |
+| 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2; specs#178, specs#158 |
 | 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 3.4 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.2, 8.2 |
 
@@ -73,7 +74,7 @@ only a part of the change needs it.
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 5.11 trial | Can `Live` open the store of a test? One day, no merge |  |  | Until 5.11, every change to a write or a role is also made in `workloads/src/pattern_test/execution.rs` |
-| 15.2 | The first specs pull requests: specs#172, specs#161, #157, #158, A, #166, B, F |  |  |  |
+| 15.2 | The first specs pull requests: specs#172, specs#161, A, #166, B, F |  |  |  |
 
 ### Step 1: these need nothing that is missing
 
@@ -81,6 +82,7 @@ only a part of the change needs it.
 | --- | --- | --- | --- | --- |
 | 1.5 | A withheld field withholds itself |  | specs#161 (in part) | An argument of a click loses its limits until 3.5, as today |
 | 2.1 | The atom `Space` |  |  |  |
+| 17.1 | The server vouches for functions that it compiled |  |  | Rules that name a function begin to apply. Read those functions first |
 
 ### Step 2
 
@@ -89,11 +91,12 @@ only a part of the change needs it.
 | 1.1c | Keep the delegation lifetime cap on retry | Every rollback build reads `delegation-lifetime-ms` |  | A retry returns `budget` without the cap |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
 | 2.2 | Data of a space carries the clause | 2.1 |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
-| 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
+| 3.2 | The kernel's release | 2.1 | specs#178, specs#158 | No caller |
 | 8.2 (part 2) | Pages for every session | Deploy the `cf` and harness that sign `Authority::Export` |  |  |
 | 13.2 | One text for each refusal |  |  | Its first text lands with 3.4, because it names `ReleasedByAction`. The check for a wished collection goes only after 1.6 |
 | 11.5b, 11.5c | `commonfabric/infra` removes both keys, then the fields go | 11.5a on every host | | 11.5a is the oldest build to go back to |
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
+| 17.2 | An approved function may read what it counts | 1.5, 17.1 |  | Somebody who watches a total sees it change when Ana votes. After 2.2, a released total may leave the space until 17.3. Until 17.4, review all code that calls such a function |
 
 Change 1.3 and the server part of 8.2 both edit `event.rs`. Land 1.3 first.
 
@@ -101,7 +104,7 @@ Change 1.3 and the server part of 8.2 both edit `event.rs`. Land 1.3 first.
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 3.4 | Declare and use the release | 3.2; tests in another space: 2.2 | specs#157, specs#158 | Convert every composer here: after 3.5 an unconverted one stores posts that others cannot read |
+| 3.4 | Declare and use the release | 3.2; tests in another space: 2.2 | specs#178, specs#158 | Convert every composer here: after 3.5 an unconverted one stores posts that others cannot read |
 | 1.4 | A refused write says why | 1.3 |  |  |
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
@@ -109,6 +112,8 @@ Change 1.3 and the server part of 8.2 both edit `event.rs`. Land 1.3 first.
 | 8.12 | An agent finds what its person has | 8.2 |  |  |
 | 10.5 | `sender` ends | 2.1, 2.2 | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
 | 8.9 | An agent states what it releases or whom it invites | 3.2, 8.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
+| 17.3 | A rule releases to the readers of the space | 3.2, 17.2 |  |  |
+| 17.4 | A function can ask for the whole list | 17.2 |  |  |
 | 14.3 | The address is shown | 2.1, 2.2, 3.2 | specs#172 | A private value in a Markdown link leaves unseen until this change. Open pages reload |
 
 One after the other, because they edit the same file: `event.rs`: 3.4,
@@ -122,9 +127,7 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 2.5 | A write keeps the label of its value | 2.3a, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.4, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | branch `claude/child-session-state-66b773` |  | A tab open before reloads |
-| 5.4c | Calls on a branch | nothing |  | A rehearsal still refuses a press that calls another instance |
 | 5.4d | What a failed call shows | nothing | A new one | A press that writes a public value and calls a verb that depends on a private one is refused |
-| 9.2 | Several calls, calls with writes |  |  | Deliver waiting rows before 9.3b |
 | 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |
 | 13.3 | One word leaves rows out | 1.6 | A, E |  |
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
@@ -132,7 +135,7 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 11.8 | Revisions have a label | 2.1, 8.2 | D | A save that would close a pattern for somebody who can open it is refused with `label` until 11.9 |
 | 14.4 | A private map draws no background | 14.3 | specs#172 | No pattern in the repository uses `cf-map` |
 
-In `calls.rs`, land 9.2, 2.4 and 3.5 in order. In `state.rs`, land 1.4 before 2.5.
+In `calls.rs`, land 2.4 before 3.5. In `state.rs`, land 1.4 before 2.5.
 
 ### Step 5
 
@@ -145,8 +148,8 @@ In `calls.rs`, land 9.2, 2.4 and 3.5 in order. In `state.rs`, land 1.4 before 2.
 | 6.6 | The caller limits the result | 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |
 | 5.7 | Remove the queue's implementation | 5.4b, [press times within 10%](05-one-event-path.md#cost) |  | Before it, every integration test of a page with the setting of 5.2 |
 | 5.11 | `cf test` uses the server | 5.7 and the trial of step 0 |  | It says what a slower `cf test` shows about the server's path |
-| 9.3b | Calls that no open page makes | 9.2 |  |  |
-| 9.4 | References and vectors as arguments | 9.2 |  |  |
+| 9.3b | Calls that no open page makes | nothing |  | Deliver or end waiting calls before deploying 9.3b or returning to a server that handles one call per event |
+| 9.4 | References and vectors as arguments | nothing |  |  |
 | 2.6 | An author can name the readers of another space | 2.4, 2.5 |  |  |
 | 13.11 | A handler leaves rows out too | 13.3 | E | Decide first which label the handler's writes have |
 | 11.9 | Drafts and "Update for Family" | 11.8, 3.4, 8.9 | D | An agent that states no limit needs a press or a statement in a shared space from here on |
@@ -162,18 +165,18 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 3.8 | A release through a call | 3.4, 3.6 | specs#158 |  |
-| 9.5 | Files | 9.2, 3.8 | specs#158 |  |
+| 9.5 | Files | 3.8 | specs#158 |  |
 | 5.8 | One function for the inputs | 5.7 |  |  |
 | 5.9 | Parts of pages, files and branches | 5.8 |  | Not beside 12.5 |
 | 7.3 | Remove the proposals pattern | 7.2 | specs#158 | Drop the proposals in existing Homes; none ever ran. Removes the case of this pattern in `follow/recompile.rs` (LIFE-99) |
 | 7.4 | Remove the rest of the recognition | 7.3 | specs#158 |  |
 | 11.6b | Remove `Surface` and the endorsements | 7.3 | specs#158 |  |
 | 8.4 | A browser that belongs to an agent | 8.2, 3.5, [labs#10917](https://github.com/commonfabric/labs/pull/10917) |  |  |
-| 8.8 | Standing instructions | 7.2 | specs#169 |  |
+| 8.8 | Standing instructions | 7.2 | §18.3.1.1 | A command covers one turn |
 | 8.10 | `agent()` checks that the words ask for the act | 8.9, 7.2 | F | Measure how often it asks without need |
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |
 | 11.10 | Publishing and following, and a release beside an invitation | 11.9 | D, B |  |
-| 10.4 | The sidebar shows Home | 9.2 | B | Deploy it when no Home records an unfinished join or leave |
+| 10.4 | The sidebar shows Home | nothing | B | Deploy it when no Home records an unfinished join or leave |
 | 15.6 | The repeated check becomes a test | 1.5, measurement |  | Afterwards the server no longer catches a mistake in choosing rows |
 | 4.4, 4.5 | One read; close the old way | 4.3 | specs#50 | No refusal and no leak depends on them |
 
@@ -182,10 +185,10 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 9.6 + 2.3b | The statement and the decision; membership on another server | 2.1, 2.2, 2.3a, 2.4; the router changes first | C | All servers need it before a client does. Pages reload |
-| 9.7 | Calls to another server | 9.2, 9.6 | C |  |
+| 9.7 | Calls to another server | 9.6 | C |  |
 | 9.8 | Complete reads | 9.6, 1.6, 5.7, 5.8, [labs#11186](https://github.com/commonfabric/labs/pull/11186) | C |  |
 | 9.9 | Rules that read another server | 9.8 | C |  |
-| 9.11 | A handler creates a space | 9.2 | B |  |
+| 9.11 | A handler creates a space | nothing | B |  |
 | 12.6 | Parts on another server | 9.6 | C | The page's server passes the messages on, and `connect-src 'self'` stays |
 | 16.3 to 16.9 | Groups. [Plan 16](16-groups.md) says what each needs. 16.3 can start after 2.3a, and 16.4 after 2.4 | 2.3a, 2.4, then 2.5 and 9.6 | G | Until 16.5, somebody who gets in through a group can only read |
 
@@ -208,6 +211,10 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 13.4 A total over the rows that each person can read | CFC §8.17.1 is ruled |
 | Plan 13: an atom for a role in an instance | A new baker has to read old reviews |
 | Plan 14: the map background as a service | A pattern in use shows a map that not everyone may read |
+| Plan 17: noise in a released total | A total must not show a single vote to somebody who watches it |
+| Plan 17: a kept total | A page takes too long to compute it |
+| Plan 17: a handler as an approved function | A total has to be stored as it was at a moment |
+| Plan 17: a text that is released if a check passes | Something has to be shared without a person who decides |
 
 If there is too little time, 4.4, 4.5, 8.8 and 15.6 can wait longest. No
 refusal and no leak depends on them.

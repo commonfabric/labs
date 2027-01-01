@@ -130,6 +130,40 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         self.world.rows.insert(key(id), row);
     }
 
+    /// Adds a task whose `field` holds a pattern that was not resolved.
+    pub(super) fn insert_unresolved(&mut self, id: u16, field: &str) {
+        let relation = self.relation();
+        let names = &self.lock.fields[&relation.0].active;
+        let public = self.labels.public();
+        let datum = |value| Datum::new(value, public.clone());
+        // The type of a `Writable` field is optional itself.
+        let ty = self.plan.relations[&relation].fields[&FieldId(names[field])]
+            .ty
+            .ty;
+        let mut kind = Value::Reason(UnavailableReason::Error);
+        if matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. }) {
+            kind = Value::Some(datum(kind));
+        }
+        let fields = [
+            ("rank", Value::Number(Number::new(id.into()))),
+            (field, kind),
+        ];
+        let row = Row {
+            existence: public.clone(),
+            fields: fields
+                .into_iter()
+                .map(|(name, value)| (FieldId(names[name]), datum(value)))
+                .collect(),
+        };
+        let key = RowKey {
+            relation,
+            id: row_id(id),
+        };
+        let order = (id.into(), public.clone());
+        self.world.row_order.insert(key.clone(), order);
+        self.world.rows.insert(key, row);
+    }
+
     /// Sets the state of the task `id`. Returns whether the plan holds a state by
     /// its place in a set of fixed texts.
     pub fn set_state(&mut self, id: u16, state: &str) -> bool {
@@ -1001,4 +1035,67 @@ fn a_list_that_skips_withheld_rows_labels_each_shown_row_on_its_own() {
     assert_eq!(labels, [&tasks.labels.public(), &own]);
     assert_eq!(output.existence, own);
     assert_eq!(skipped, [row_id(3)]);
+}
+
+/// An arm receives only the values that it uses. The result still has the
+/// labels of the condition and of every argument of the call, also of one that
+/// the chosen arm does not read.
+#[test]
+fn an_arm_that_takes_fewer_values_loses_no_label() {
+    let functions = r#"
+function pick(flag: boolean, plain: string, other: string): string {
+    return flag ? plain : other;
+}
+function outer(flag: boolean, other: string): string { return pick(flag, "plain", other); }
+"#;
+    let mut tasks = Tasks::with_functions(
+        functions,
+        "{ list: s.tasks.map((t) => ({ v: outer(t.rank > 5, t.text) })) }",
+    );
+    let outer = tasks.plan.functions.iter().position(|function| {
+        let TypeDef::Signature { parameters, .. } =
+            &tasks.plan.types[function.signature.0 as usize]
+        else {
+            return false;
+        };
+        let types = parameters.iter().map(|ty| &tasks.plan.types[ty.0 as usize]);
+        types.eq([&TypeDef::Bool, &TypeDef::String])
+    });
+    let outer = FunctionId(outer.unwrap() as u32);
+    let verified = verify_plan(&tasks.plan).unwrap();
+    let alice = session(&tasks.labels, "alice", 1);
+    let identity = SpaceIdentity::new(&[8; 32]);
+    let (bindings, authority) = Default::default();
+    let evaluator = Evaluator::new(
+        &verified,
+        &tasks.world,
+        &alice,
+        &identity,
+        &bindings,
+        &authority,
+    );
+    let public = tasks.labels.public();
+    let own = tasks.labels.intern(private()).unwrap();
+    let cases = [
+        (&public, &public, &public),
+        (&own, &public, &own),
+        (&public, &own, &own),
+    ];
+    for (flag, (flag_label, other_label, expected)) in [true, false]
+        .into_iter()
+        .flat_map(|flag| cases.map(|case| (flag, case)))
+    {
+        let args = vec![
+            Datum::new(Value::Bool(flag), flag_label.clone()),
+            Datum::new(Value::Text("b".into()), other_label.clone()),
+        ];
+        let run = evaluator
+            .function(outer, args, &mut tasks.labels, 1_000)
+            .unwrap();
+        let value = run.result.unwrap();
+        let text = if flag { "plain" } else { "b" };
+        assert_eq!(*value.value, Value::Text(text.into()));
+        assert_eq!(value.label, *expected, "{flag} {text}");
+        assert_eq!(run.fuel_label, *expected, "{flag} {text}");
+    }
 }

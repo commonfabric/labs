@@ -725,7 +725,9 @@ anything in this section.
   its own log. A read on a branch sees the base at that position and the
   overlay. Its effects are recorded and do not send. A page on a branch
   receives only the fields its version of the plan declares, even when a row
-  at the base position has other fields.
+  at the base position has other fields. When an event calls other instances
+  in the space, each runs its version on the branch. The caller and its
+  receivers write to the overlay together.
   If a branch cannot take what an event wrote, the branch records the event as
   refused, and the space goes on. A merge runs it again, as it does every event
   of the branch (LIFE-23).
@@ -733,7 +735,10 @@ anything in this section.
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through
   the ordinary commit path, in order. Each may be refused, and the merge
-  reports each outcome. Row states are never merged. A merge has no
+  reports each outcome by the original event's ingress. A call runs the
+  receiver on the main line. If it refuses, none of that event's writes
+  commit. Earlier accepted events stand. Row states are never merged.
+  A merge has no
   evidence of a reviewed press, so it refuses a verb that needs one, whether
   a field or the deployment asks for it.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It
