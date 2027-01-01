@@ -206,7 +206,7 @@ impl Holds {
                     // Only the current projection knows that it has seen every
                     // row of this person. Never count or scan other owners to
                     // decide whether this input fits.
-                    if directory.is_none() {
+                    if singleton && directory.is_none() {
                         return Ok(None);
                     }
                     let Some(world::Collection::Complete(rows)) =
@@ -714,12 +714,7 @@ fn whole(
         return false;
     }
     let def = &plan.relations[&relation];
-    let personal = def.scope == Scope::PerUser
-        && policy
-            .inputs
-            .values()
-            .any(|field| field.relation == relation)
-        && !columns::limits_a_person(plan, def);
+    let personal = def.scope == Scope::PerUser && !columns::limits_a_person(plan, def);
     (def.scope == Scope::PerSpace || personal)
         && def.source == RelationSource::Stored
         && plan

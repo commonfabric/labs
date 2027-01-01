@@ -39,6 +39,8 @@ mod looked_up_values;
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/own_lists.rs"]
+mod own_lists;
 #[path = "gesture_delivery/own_rows.rs"]
 mod own_rows;
 #[path = "gesture_delivery/paired_pages.rs"]
