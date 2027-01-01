@@ -478,13 +478,13 @@ pub(super) fn restore_found(
     }
 }
 
-pub(super) fn dependencies(
-    pending: &[Candidate<'_>],
+/// Rows named by the control, its arguments and what the handler read.
+pub(super) fn named(
     read: &Observations,
     owner: Option<Id>,
     args: &[Datum],
     target: &Target,
-) -> (Vec<Vec<u8>>, PlanTable<Id, AllocationCause>) {
+) -> PlanSet<Id> {
     let mut ids = PlanSet::new();
     ids.extend(owner);
     match target {
@@ -503,6 +503,14 @@ pub(super) fn dependencies(
         ids.insert(key.id);
         references(value, &mut ids);
     }
+    ids
+}
+
+pub(super) fn dependencies(
+    pending: &[Candidate<'_>],
+    read: &Observations,
+    ids: &PlanSet<Id>,
+) -> (Vec<Vec<u8>>, PlanTable<Id, AllocationCause>) {
     let mut dependencies = Vec::new();
     let mut causes = PlanTable::new();
     let mut fields = PlanSet::new();
