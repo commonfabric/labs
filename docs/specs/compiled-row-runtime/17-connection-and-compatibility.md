@@ -158,7 +158,10 @@ named features.
   unchanged policy or reference unchanged child windows in the preceding
   confirmed policy on that socket. A parent ordinal of `0xffffffff` followed
   by a zero-based index copies that complete window, including its parent
-  and labels. Indices increase strictly. A first delivery establishes a new
+  and labels. Indices increase strictly. With `mount-moves` as well, a parent
+  ordinal of `0xfffffffe` followed by a new parent ordinal and an index copies
+  that window with the new parent, so that a row added to a list does not send
+  the parts inside the other rows again. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
   With `failed-parts`, the policy of a browser delivery also names the places
@@ -758,6 +761,7 @@ client does not follow CONN-28.
   | Which builds a tab loaded because a server asked for a newer one | The tab closes |
   | Which builds a page loaded because its core could not read a plan | The tab closes |
   | An unsettled event and its bytes | It settles or is rejected, or its person gives it up ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
+  | Text typed into an editor that the server has not confirmed, by principal, in one browser tab ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)) | The server confirms or refuses it, it is a week old, or the tab closes. A tab keeps at most 1,048,576 characters |
 
   An engine client keeps these in its replica, which
   [Client replica](30-client-replica.md) specifies. A browser with no

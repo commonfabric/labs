@@ -419,7 +419,7 @@ export interface RendererOptions {
   /** Captures the confirmed disclosure while a browser control is pressed. */
   readonly onReviewPress?: (
     target: ReviewTarget,
-  ) => (() => boolean) | undefined;
+  ) => (() => boolean | undefined) | undefined;
 
   readonly onReview?: (
     target: ReviewTarget,

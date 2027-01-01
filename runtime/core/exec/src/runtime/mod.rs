@@ -55,6 +55,7 @@ pub(crate) struct DisplayReads {
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
 pub(crate) use machine::{ExecutionOrigin, Handed, KnownWrites, Positions, QueryInputs, execute};
+pub(crate) use value::ScanRows;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use value::join_nested_labels;
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};

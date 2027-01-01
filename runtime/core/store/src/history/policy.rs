@@ -7,8 +7,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use commonfabric_core_ir::plan::{
-    AtomParameter, ContextValue, FieldId, IntegrityExpr, PolicyAtom, PolicyDef, PolicyId,
-    SearchIndexId, atom_kind,
+    AtomParameter, ContextValue, FieldId, IntegrityExpr, LineageId, PolicyAtom, PolicyDef,
+    PolicyId, SearchIndexId, atom_kind,
 };
 use commonfabric_core_kernel::{
     Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, can_write,
@@ -153,6 +153,19 @@ fn resolve(
         }
     }
     Ok(result)
+}
+
+/// Whether the store can check this definition. It knows neither the principal
+/// nor the handler of an event, nor the people that an input names.
+pub fn is_checkable(definition: &PolicyDef) -> bool {
+    let key = (LineageId([0; 32]), PolicyId(0));
+    resolve(
+        key,
+        definition,
+        Some(&FactoredLabel::default()),
+        Check::Write,
+    )
+    .is_ok()
 }
 
 /// Whether the readers of a clause include the people of an input.
