@@ -82,6 +82,14 @@ interface Entry {
   hidden: boolean;
   hiddenReason: string;
   featured: boolean;
+
+  /**
+   * How many senders have a signal row for the listing, and how many of those
+   * kept. A view that counted the signal rows for each listing would read them
+   * all for each, so `signal` keeps the two numbers here.
+   */
+  seeded: Default<number, 0>;
+  kept: Default<number, 0>;
 }
 
 /**
@@ -217,6 +225,8 @@ const share = handler<AdmitsSender<Share>, State>(
         hidden: false,
         hiddenReason: "",
         featured: false,
+        seeded: 0,
+        kept: 0,
       });
       return;
     }
@@ -256,6 +266,13 @@ const unshare = handler<
     }
     // Sharing again would list it anew, so only an owner removes a hidden one.
     if (known.hidden) throw new Error("An owner has hidden this listing.");
+    // The signal rows go with the listing, so whoever lists these coordinates
+    // next starts from no counts.
+    const sent = state.signals.filter((row) =>
+      row.space === space && row.lineage === lineage
+    );
+    state.signaled -= sent.length;
+    for (const row of sent) state.signals.remove(row);
     state.entries.remove(known);
   },
 );
@@ -280,6 +297,11 @@ const curate = handler<
   );
   if (known === undefined) throw new Error("No such listing.");
   if (remove === true) {
+    const sent = state.signals.filter((row) =>
+      row.space === space && row.lineage === lineage
+    );
+    state.signaled -= sent.length;
+    for (const row of sent) state.signals.remove(row);
     state.entries.remove(known);
     return;
   }
@@ -319,6 +341,8 @@ const signal = handler<
       throw new Error("The index holds no more signals.");
     }
     state.signaled += 1;
+    listed.seeded += 1;
+    if (kind === "kept") listed.kept += 1;
     state.signals.push({
       space,
       lineage,
@@ -332,13 +356,11 @@ const signal = handler<
   if (kind === "seeded" || known.kept === (kind === "kept")) return;
   known.kept = kind === "kept";
   known.day = utcDay;
+  listed.kept += kind === "kept" ? 1 : -1;
 });
 
 /** What a card shows about a listing beyond its signed statements. */
-function card(row: Entry, signals: Signal[]) {
-  const sent = signals.filter((signal) =>
-    signal.space === row.space && signal.lineage === row.lineage
-  );
+function card(row: Entry) {
   return {
     space: row.space,
     lineage: row.lineage,
@@ -357,8 +379,8 @@ function card(row: Entry, signals: Signal[]) {
 
     // How many senders started a build from the listing, and how many of
     // them kept using what they built.
-    seeded: sent.length,
-    kept: sent.filter((signal) => signal.kept).length,
+    seeded: row.seeded,
+    kept: row.kept,
   };
 }
 
@@ -381,14 +403,18 @@ export const PatternIndex = pattern((state: PatternState<State>) => {
     })),
     cards: state.entries.filter((row) => !row.hidden).toSorted((a, b) =>
       Number(b.featured) - Number(a.featured) || a.rank - b.rank
-    ).map((row) => card(row, state.signals)),
+    ).map(card),
+    // The cards again, with the listings that the most senders kept first.
+    favorites: state.entries.filter((row) => !row.hidden).toSorted((a, b) =>
+      b.kept - a.kept || b.seeded - a.seeded || a.rank - b.rank
+    ).map(card),
     matches: (text: string) =>
       searchText(state.entries, text, {
         fields: (row) => [row.name, row.tagText, row.description],
         weights: [3, 2, 1],
         prefix: true,
       }).filter((hit) => !hit.row.hidden).slice(0, 50).map((hit) =>
-        card(hit.row, state.signals)
+        card(hit.row)
       ),
     // Where a listing stands, for whoever knows its coordinates. A hidden
     // listing is in no other view, so its sharer reads the reason here.

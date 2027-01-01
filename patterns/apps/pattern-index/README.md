@@ -72,10 +72,11 @@ cf call "$index/signal" '{"space":"did:peer:…","lineage":"…","kind":"seeded"
   a principal that links to no person and to no other signal. A signal sent with
   a person's own key names that person to the index.
 - A row holds the coordinates, the sender, whether it kept, and the day the row
-  last changed. Nothing in it is confidential. `cards` and `matches` give the
-  two counts for a listing, and no view gives a row.
-- The rows stay when a listing is withdrawn or removed, and count again when the
-  same publication is listed again.
+  last changed. Nothing in it is confidential. `cards`, `favorites` and
+  `matches` give the two counts for a listing, and no view gives a row.
+- A hidden listing keeps its rows and takes no new signal. A listing that is
+  withdrawn or removed loses its rows, so the same publication listed again
+  starts from no counts.
 
 ## Read
 
@@ -83,12 +84,13 @@ cf call "$index/signal" '{"space":"did:peer:…","lineage":"…","kind":"seeded"
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `publications` | Every listing that is not hidden, oldest first: `space`, `lineage`, `publisher`, `release`, `history`, `name`, `tags`. These are exactly the fields a verifying reader accepts                 |
 | `cards`        | The same listings with what a card shows: release number, description, declared parents, the `sharer`, `featured`, the day shared, and the counts `seeded` and `kept`. Featured listings first |
+| `favorites`    | The cards ordered by `kept`, then by `seeded`, most first                                                                                                                                      |
 | `matches`      | A text search over names, tags and descriptions, as cards. Its parameter is the text                                                                                                           |
 | `status`       | For one `{space, lineage}`: its release number, and whether it is hidden (with the reason) or featured                                                                                         |
 
 `seeded` counts the senders that signaled for a listing and `kept` those among
-them that kept. A client that prefers what others kept sorts the cards by `kept`
-itself.
+them that kept. A client that prefers what others kept reads `favorites`, or
+sorts the rows of `matches` by `kept` itself.
 
 A taker checks a listing before using it: the statements verify with
 `cf verify releases` for that publisher, space and lineage. To copy the pattern,
@@ -152,8 +154,9 @@ A signal is public, and only the key that sends it keeps it apart from a person.
   count moves. An owner's `cf history` gives the time of every event in the
   space, without its sender. An owner can also save a version of the pattern
   that shows the rows, with each sender and day.
-- **The network.** Whoever runs the server sees the connection that a signal
-  arrives on, whatever key signs it.
+- **The server.** Whoever runs the server sees the connection that a signal
+  arrives on, whatever key signs it, and can read the stored rows and the log of
+  events with their signers.
 - **Nothing is held back.** Each listing's counts go to every reader as they
   are, whatever their size. The index rounds nothing, adds no noise and waits
   for no minimum. It gives its owners the same counts as everyone else, and it
