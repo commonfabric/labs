@@ -7154,6 +7154,7 @@ fn compile_version(
 #[path = "execution/derived_requests.rs"]
 mod derived_requests;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "support/wrapped_fields.rs"]
 mod wrapped_fields;
 
