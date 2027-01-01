@@ -3,7 +3,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
-use commonfabric_core_abi::describe::Describe;
+use commonfabric_core_abi::{Core, describe::Describe};
 use commonfabric_core_client::{
     Address, Client, ClientConfig, ClientError, Condition, Credentials, Described, Entity, Journal,
     Read, Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient,
@@ -192,7 +192,7 @@ async fn nested_message_body_shares_one_blob_with_the_application_log() {
     );
     let db = rusqlite::Connection::open(path.join("space.sqlite")).unwrap();
     let blobs = db
-        .prepare("SELECT hash, length(bytes), refs FROM blobs WHERE length(bytes) >= ?")
+        .prepare("SELECT hash, length(bytes), refs % (1 << 60) FROM blobs WHERE length(bytes) >= ?")
         .unwrap()
         .query_map([body.len()], |row| {
             Ok((
@@ -540,6 +540,7 @@ impl Counter {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         });
         send(session, event.encode().unwrap()).await;
         let reply = ServerMessage::decode(&receive(session).await);
@@ -617,19 +618,23 @@ async fn an_open_view_receives_a_call_after_commits_outside_the_row_queue() {
     let (tab, _) = socket::open_engine(url, 1).await;
     let instance = counter.instance().to_vec();
     let space = space(&counter.app).unwrap().to_vec();
-    let (mut view, _) = socket::subscription(tab, space, instance, false, entry as u32).await;
+    let (mut view, first) = socket::subscription(tab, space, instance, false, entry as u32).await;
+    let mut core = Core::default();
+    let first = ServerMessage::First(first).encode().unwrap();
+    socket::paint(&mut core, &first);
     for (index, commit) in OUTSIDE.into_iter().enumerate() {
         counter.commit(commit).await;
         counter.touch(&mut engine).await;
         let text = format!("Items: {}", index + 1);
         let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let shows = |delta: &[u8]| delta.windows(text.len()).any(|bytes| bytes == text);
         loop {
-            let message = ServerMessage::decode(&receive(&mut view).await);
-            let Ok(ServerMessage::Frame(frame)) = &message else {
+            let bytes = receive(&mut view).await;
+            let message = ServerMessage::decode(&bytes);
+            if !matches!(message, Ok(ServerMessage::Frame(_))) {
                 panic!("{commit:?} ended the view: {message:?}")
-            };
-            if frame.deltas.iter().any(|change| shows(&change.delta)) {
+            }
+            let painted = socket::paint(&mut core, &bytes);
+            if painted.windows(text.len()).any(|bytes| bytes == text) {
                 break;
             }
         }
@@ -833,7 +838,7 @@ fn delegated_writer() -> (Arc<Credentials>, commonfabric_core_store::space::Prov
 #[tokio::test]
 async fn a_branch_refuses_a_delegates_write_to_a_field_that_declares_authorship() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::recording(dir.path(), None, 99, true).await;
+    let server = Server::start(dir.path(), None, 99).await;
     let mut owner = server.connect(Journal(dir.path().join("owner")), 1).await;
     let source = r#"
 import { Default, PerSpace, handler, pattern, PatternState, type AuthoredForCurrentUser,
@@ -877,8 +882,40 @@ export const List = pattern((s:PatternState<State>)=>({
             )
             .await
             .unwrap();
-        assert_eq!(reply["class"], "policy", "{reply}");
+        assert_eq!(reply["class"], "unsupported", "{reply}");
     }
+    let mut principal = Client::connect(
+        &format!("ws://{}", server.addr),
+        credentials(1, 99),
+        Journal(dir.path().join("principal")),
+        Some(id),
+    )
+    .await
+    .unwrap();
+    let reply = principal
+        .call(
+            &export(&app, "add"),
+            json!({"title":"direct"}),
+            [7; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["class"], "unsupported", "{reply}");
+    let items = export(&app, "items");
+    let read = principal.read(&items, Read::default()).await.unwrap();
+    assert_eq!(read["rows"], json!([]), "{read}");
+    let reply = owner
+        .call(
+            &export(&app, "add"),
+            json!({"title":"direct"}),
+            [8; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    drop(principal);
     drop((writer, owner));
     server.stop().await;
 }
@@ -928,8 +965,7 @@ async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
     drop((writer, owner));
     server.stop().await;
 
-    // The merge runs under a deployment that now records who wrote for whom.
-    let server = Server::recording(dir.path(), Some(addr), 99, true).await;
+    let server = Server::start(dir.path(), Some(addr), 99).await;
     let mut owner = server.connect(Journal(dir.path().join("merge")), 1).await;
     let merge = owner
         .call(
@@ -1438,4 +1474,47 @@ async fn a_list_reads_the_same_in_each_form_of_delivery() {
         rows.push((updates.count(), update(&delivery).fields.len()));
     }
     assert_eq!(rows, [(1, 1), (2, 1), (2, 2)]);
+}
+
+#[tokio::test]
+async fn only_a_writer_of_the_field_can_delete_its_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut owner = server.connect(Journal(dir.path().join("owner")), 1).await;
+    let source = r#"
+import { Default, handler, pattern, PatternState, type WriteAuthorizedBy } from "@commonfabric/pattern-language";
+interface Note { title: WriteAuthorizedBy<string, typeof edit> }
+type State = { notes: Default<Note[], []> };
+const edit = handler<void, State>((_, s) => {
+    const note = s.notes.at(0);
+    if (note !== undefined) s.notes.remove(note);
+    else s.notes.push({ title: "saved" });
+});
+const erase = handler<void, State>((_, s) => {
+    const note = s.notes.at(0);
+    if (note !== undefined) s.notes.remove(note);
+});
+export const List = pattern((s: PatternState<State>) => ({
+    edit: edit(s), erase: erase(s), items: s.notes.map(n => n.title)
+}));
+"#;
+    let (app, _) = setup_source(&mut owner, source).await;
+    for (id, verb, status, count) in [
+        (5, "edit", "committed", 1),
+        (6, "erase", "refused", 1),
+        (7, "edit", "committed", 0),
+    ] {
+        let response = owner
+            .call(&export(&app, verb), json!({}), [id; 32], &mut |_| Ok(false))
+            .await
+            .unwrap();
+        assert_eq!(response["status"], status, "{response}");
+        let read = owner
+            .read(&export(&app, "items"), Read::default())
+            .await
+            .unwrap();
+        assert_eq!(read["rows"].as_array().unwrap().len(), count, "{read}");
+    }
+    drop(owner);
+    server.stop().await;
 }

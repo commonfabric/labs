@@ -22,6 +22,7 @@ const properties = new Set([
   "box-sizing",
   "color",
   "column-gap",
+  "contain",
   "cursor",
   "display",
   "flex",

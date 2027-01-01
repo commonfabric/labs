@@ -359,8 +359,8 @@ describe("source", { ignore: unitOnly }, () => {
           diagnostic: invalid.diagnostics[0],
         });
 
-        // Keep both readers off the replacement plan. Before delivery,
-        // LABEL-96 denies the guest and LIFE-72 admits the lineage owner.
+        // Both readers can see the instance of the replacement plan even
+        // when neither page has it mounted (LABEL-96).
         await Promise.all([
           other.evaluate(
             (id) => document.sourceHost.unmount(id),
@@ -399,13 +399,15 @@ describe("source", { ignore: unitOnly }, () => {
         }
         editedHash = edited.planHash;
         expect(editedHash).not.toBe(planHash);
-        expect(await fetchSource(other, editedHash, guest.sub.space)).toEqual({
-          kind: "refused",
-          planHash: editedHash,
-          reason: "refused",
-        });
-        expect((await fetchSource(fresh, editedHash, stored.sub.space)).kind)
-          .toBe("found");
+        const replacement = await fetchSource(
+          fresh,
+          editedHash,
+          stored.sub.space,
+        );
+        expect(replacement.kind).toBe("found");
+        expect(await fetchSource(other, editedHash, guest.sub.space)).toEqual(
+          replacement,
+        );
         expect([...guest.requests, ...stored.requests]).not.toContain(
           "subscribe",
         );

@@ -19,7 +19,7 @@ export const milestoneAndReaderAccess = test(
       owner.sees(app.openDecisionCount, 4),
       owner.sees(app.topicsLive, false),
       owner.sees(app.githubStoreLive, false),
-      // Readers can switch tabs freely via AdmitsSender, but cannot mutate durable state.
+      // Readers can switch tabs. Saving a shared edit needs a writer.
       reader.presses(button("PR Pipeline", app)),
       reader.sees(app.activeView, "prs"),
       reader.presses(button("Topics Pulse", app)),
@@ -27,7 +27,7 @@ export const milestoneAndReaderAccess = test(
       reader.sends(app.setStepStatus, {
         stepId: "s1-08",
         status: "passing-live",
-      }).refused("policy"),
+      }).refused("role"),
       // Owner updates a milestone step and records a live-run scorecard.
       owner.sends(app.setStepStatus, {
         stepId: "s1-08",
@@ -496,21 +496,21 @@ export const browserCreationControlsAndSameTabGuard = test(
         pr: "commonfabric/cfs#99999",
         track: "",
         reason: "",
-      }).refused("policy"),
+      }).refused("role"),
       reader.sends(app.addTopic, { number: 9999, label: "No", role: "No" })
-        .refused("policy"),
+        .refused("role"),
       reader.sends(app.addTopicQuestion, {
         topicNumber: 4800,
         question: "No",
         note: "",
-      }).refused("policy"),
+      }).refused("role"),
       reader.sends(app.addDecision, {
         title: "Unauthorized",
         track: "",
         context: "",
         recommendation: "",
         relatedRef: "",
-      }).refused("policy"),
+      }).refused("role"),
     ];
   },
 );

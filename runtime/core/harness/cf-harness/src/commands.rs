@@ -48,6 +48,9 @@ usage: cf-harness COMMAND [--home DIRECTORY] [OPTION...]
       that exists. Both forms take --gateway NAME and --profile NAME, which
       are `main` where not stated, and --fabric FILE, which adds the file's
       entry of the Fabric provider to the profile.
+  config person [--profile NAME]
+      Lets the profile `main`, or NAME, work with what the person of its Fabric
+      delegation can read, and its gateway's model provider receive it.
   config check | config path
       Checks the home's files, or prints the home's path.
   models
@@ -421,17 +424,21 @@ fn run(mut arguments: Arguments) -> Result<u8, End> {
     }
 }
 
-/// Completes when the process is asked to end.
-async fn asked_to_end() {
+/// Returns a future that completes when the process is asked to end. It counts
+/// each request from this call on, also one that comes before the first poll.
+fn asked_to_end() -> Result<impl Future<Output = ()>, String> {
     use tokio::signal::unix::{SignalKind, signal};
-    let mut terminate = match signal(SignalKind::terminate()) {
-        Ok(terminate) => terminate,
-        Err(_) => return std::future::pending().await,
+    let listen = |kind| {
+        signal(kind).map_err(|error| format!("The process cannot receive signals: {error}."))
     };
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
+    let mut terminate = listen(SignalKind::terminate())?;
+    let mut interrupt = listen(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
 }
 
 fn serve(mut arguments: Arguments) -> Result<u8, End> {
@@ -471,6 +478,14 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
                 }
             }
         });
+        // The socket and its secret files are removed only at an orderly end.
+        let asked_to_end = match asked_to_end() {
+            Ok(asked) => asked,
+            Err(problem) => {
+                service.stop().await?;
+                return Err(problem);
+            }
+        };
         let ended = if stdio {
             let access = Access {
                 admission: Admission::Trusted(Grant::standard_io(&configuration)),
@@ -485,7 +500,7 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             );
             tokio::select! {
                 () = served => Ok(()),
-                () = asked_to_end() => Ok(()),
+                () = asked_to_end => Ok(()),
                 reason = service.failure() => Err(format!("The store failed: {reason}.")),
             }
         } else {
@@ -518,7 +533,7 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             tokio::select! {
                 () = pages => Ok(()),
                 () = served => Ok(()),
-                () = asked_to_end() => Ok(()),
+                () = asked_to_end => Ok(()),
                 reason = service.failure() => Err(format!("The store failed: {reason}.")),
             }
         };
@@ -612,14 +627,29 @@ fn init(mut arguments: Arguments) -> Result<u8, End> {
     Ok(0)
 }
 
+fn person(mut arguments: Arguments) -> Result<u8, End> {
+    let profile = arguments.value("--profile")?;
+    if !arguments.values.is_empty() || !arguments.flags.is_empty() {
+        return Err(End::Arguments(
+            "`config person` takes `--profile` and `--home`.".into(),
+        ));
+    }
+    let home = Home::open(arguments.home)?;
+    println!("{}", init::name_person(&home, profile)?);
+    Ok(0)
+}
+
 fn config(arguments: Arguments) -> Result<u8, End> {
     let words: Vec<&str> = arguments.rest.iter().map(String::as_str).collect();
     if words == ["init"] {
         return init(arguments);
     }
+    if words == ["person"] {
+        return person(arguments);
+    }
     if !arguments.values.is_empty() || !arguments.flags.is_empty() {
         return Err(End::Arguments(
-            "Only `config init` takes options other than `--home`.".into(),
+            "Only `config init` and `config person` take options other than `--home`.".into(),
         ));
     }
     let home = Home::open(arguments.home)?;
@@ -630,15 +660,14 @@ fn config(arguments: Arguments) -> Result<u8, End> {
             crate::service::gateways(&home, &configuration)?;
             let profiles = home.profiles()?;
             println!(
-                "{} gateways, {} surfaces, and {} profiles can be used.",
+                "{} gateways and {} profiles can be used.",
                 configuration.gateways.len(),
-                configuration.surfaces.0.len(),
                 profiles.len()
             );
         }
         _ => {
             return Err(End::Arguments(
-                "`config` takes `init`, `check`, or `path`.".into(),
+                "`config` takes `init`, `person`, `check`, or `path`.".into(),
             ));
         }
     }
@@ -662,13 +691,6 @@ fn whoami(arguments: Arguments) -> Result<u8, End> {
     println!("home: {}", home.path().display());
     for line in sign_in::credentials(&gateways, &configuration)? {
         println!("{line}");
-    }
-    match &configuration.command_line {
-        Some(stated) => println!(
-            "a prompt of `run` is a command of `{}`, given on the surface `{}`",
-            stated.subject, stated.surface
-        ),
-        None => println!("a prompt of `run` authorizes nothing"),
     }
     Ok(0)
 }

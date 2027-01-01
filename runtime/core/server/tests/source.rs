@@ -388,6 +388,7 @@ fn assert_install_receipt(store: &Store, outcome: &call::Outcome) {
             assert_eq!(
                 *outcome,
                 call::Outcome {
+                    not_kept: vec![],
                     observation: None,
                     event: None,
                     request: None,
@@ -1108,6 +1109,67 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#,
 }
 
 #[tokio::test]
+async fn a_save_adds_a_field_to_an_entity_that_other_entities_refer_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let space = start(dir.path());
+    let owner = principal(1);
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    // The fields of `Body`, an extra one of `Post`, and what a new row gives them.
+    let frame = |[body, posted]: [&str; 2], [post, pinned]: [&str; 2], lock: Option<PlanLock>| {
+        let source = format!(
+            r#"import {{handler,pattern,type Default,type PatternState}} from "@commonfabric/pattern-language";
+interface Body {{ {body} }}
+interface Post {{ body?: Body; root?: Post; {post} }}
+interface State {{ bodies: Default<Body[], []>; posts: Default<Post[], []> }}
+const add = handler<{{text: string}}, State>(({{text}}, s) => {{
+  s.bodies.push({{text, {posted}}});
+  const body = s.bodies.at(-1);
+  if (body === undefined) throw new Error("No body.");
+  s.posts.push({{body, {pinned}}});
+}});
+export const Room = pattern((s: PatternState<State>) => ({{count: s.posts.length, add: add(s)}}));"#
+        );
+        let mut request = compiler::request(&source);
+        if lock.is_some() {
+            request.lock_mode = LockMode::Update;
+        }
+        request.lock = lock;
+        request.encode().unwrap()
+    };
+    let first = service
+        .save(owner, &frame(["text: string;", ""], ["", ""], None))
+        .await
+        .unwrap();
+
+    // `Post` refers to `Body` and to itself. A new field without a value is
+    // refused in either, as it is in an entity that nothing refers to.
+    for (body, post) in [
+        (["text: string; posted: number;", "posted: 1"], ["", ""]),
+        (["text: string;", ""], ["pinned: boolean;", "pinned: true"]),
+    ] {
+        let refused = service
+            .save(owner, &frame(body, post, Some(first.lock.clone())))
+            .await;
+        assert!(matches!(refused, Err(SaveError::Refused)), "{refused:?}");
+    }
+    // Both take an optional one, and a required field can become optional.
+    let both = service
+        .save(
+            owner,
+            &frame(
+                ["text?: string; posted?: number;", "posted: 1"],
+                ["pinned?: boolean;", "pinned: true"],
+                Some(first.lock.clone()),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(both.source.plan_hash, first.source.plan_hash);
+    space.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn recompiling_with_another_compiler_replaces_the_plan_and_keeps_the_bundle() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::InProcess);
@@ -1414,37 +1476,30 @@ async fn survey(survey: Survey) {
         plan_hash: hash.0,
     };
     let mut unsubscribed = authenticate(addr, 7, 2).await;
+    let expected = |seq| SourceMessage::SourceReply {
+        seq,
+        request_id: 27,
+        plan_hash: hash.0,
+        result: SourceResult::Found {
+            bundle_hash: manifest.bundle_hash,
+            bundle: crab::SourceBundle {
+                entry: request.entry.clone(),
+                modules: request.modules.clone(),
+                lock: Some(files.lock.clone()),
+            },
+            compiler_version: manifest.compiler_version.clone(),
+            declaration: Some(crab::Declaration {
+                module: stored.entry.clone(),
+                export: stored.export.clone(),
+            }),
+            debug: Some(compiled.debug_frame.clone()),
+        },
+    };
     assert_eq!(
         exchange(&mut unsubscribed, fetch.clone()).await,
-        SourceMessage::SourceReply {
-            seq: 1,
-            request_id: 27,
-            plan_hash: hash.0,
-            result: SourceResult::Refused,
-        }
+        expected(1)
     );
-    assert_eq!(
-        exchange(&mut viewer, fetch).await,
-        SourceMessage::SourceReply {
-            seq: first.seq + 1,
-            request_id: 27,
-            plan_hash: hash.0,
-            result: SourceResult::Found {
-                bundle_hash: manifest.bundle_hash,
-                bundle: crab::SourceBundle {
-                    entry: request.entry,
-                    modules: request.modules,
-                    lock: Some(files.lock),
-                },
-                compiler_version: manifest.compiler_version,
-                declaration: Some(crab::Declaration {
-                    module: stored.entry.clone(),
-                    export: stored.export.clone()
-                }),
-                debug: Some(compiled.debug_frame.clone()),
-            }
-        }
-    );
+    assert_eq!(exchange(&mut viewer, fetch).await, expected(first.seq + 1));
     // A fresh connection starts the browser delivery sequence at one.
     let (mut session, initial) = connect_view(addr, 7, hash, 1, true, ui).await;
     assert_plan(&initial, &compiled);
@@ -1529,7 +1584,7 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     gesture.extend(binding.to_le_bytes());
     gesture.extend(5u32.to_le_bytes());
     gesture.extend("click".encode_utf16().flat_map(u16::to_le_bytes));
-    gesture.extend([0; 12]);
+    gesture.extend([0; 16]);
     let reply = core.submit(&gesture);
     // Both bindings wait for confirmation. The successful reply has no
     // speculative templates or changes and one event on subscription 1.
@@ -1537,7 +1592,9 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     assert_eq!(&payload[..8], &[0; 8]);
     assert_eq!(&payload[8..13], &[1, 1, 0, 0, 0]);
     let len = u32::from_le_bytes(payload[13..17].try_into().unwrap()) as usize;
-    assert_eq!(payload[17 + len..], [0; 4]);
+    // It names no earlier event that it can run before, no presence, and no
+    // earlier event that it depends on.
+    assert_eq!(payload[17 + len..], [0; 9]);
     let message = ClientMessage::decode(&payload[17..17 + len]).unwrap();
     let ClientMessage::Event(event) = &message else {
         panic!()
@@ -1985,14 +2042,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
 }
 
 #[tokio::test]
-async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart() {
-    use commonfabric_core_kernel::trusted::Endorsement;
-    use commonfabric_core_server::{
-        plans::ReviewCrypto,
-        source::succession::{History, record},
-    };
-    use commonfabric_core_verify::succession::SuccessionError;
-
+async fn t_life_15_recompile_and_upgrade_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
     let pool = pool(CompileMode::InProcess);
@@ -2021,64 +2071,15 @@ async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart()
         .source;
     space.shutdown().await.unwrap();
 
-    let lineage = first.lineage;
-    let links = [(first, second, 1), (second, third, 2)].map(|(from, to, seed)| {
-        from.succession_to(&to, principal(seed).0)
-            .unwrap()
-            .sign(|bytes| (key(seed).try_sign(bytes).unwrap(), *key(seed).public_key()))
-            .unwrap()
-    });
-    assert_eq!(links[0].claim.bundle_hash, Some(first.bundle_hash));
-    assert_eq!(links[1].claim.bundle_hash, None);
-    let mut store = Store::open(&path).unwrap();
-    let mut forged = links[0].clone();
-    forged.signature[0] ^= 1;
-    assert!(record(&mut store, &ReviewCrypto, &forged).is_err());
-    record(&mut store, &ReviewCrypto, &links[1]).unwrap();
-    let from = first.plan_hash;
-    let to = third.plan_hash;
-    assert_eq!(
-        History::load(&store, lineage)
-            .unwrap()
-            .verify(&ReviewCrypto, from, to),
-        Err(SuccessionError::MissingLink)
-    );
-    record(&mut store, &ReviewCrypto, &links[0]).unwrap();
-    store.park().unwrap();
+    assert_eq!(first.bundle_hash, second.bundle_hash);
+    assert_ne!(second.bundle_hash, third.bundle_hash);
     start(dir.path()).shutdown().await.unwrap();
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.successions(lineage).unwrap(), links);
-    let history = History::load(&store, lineage).unwrap();
-    let signers = history.verify(&ReviewCrypto, from, to).unwrap();
     assert_eq!(
-        history
-            .verify(&ReviewCrypto, second.plan_hash, to)
-            .unwrap()
-            .len(),
-        1
+        store.succession_history(first.lineage).unwrap(),
+        [first, second, third].map(|p| (p.plan_hash, p.bundle_hash))
     );
-    assert_eq!(
-        signers.iter().map(|s| s.key()).collect::<Vec<_>>(),
-        [owner.0, principal(2).0]
-    );
-    let delegates = [principal(2).0];
-    let mut endorsements = [Endorsement {
-        plan_hash: from.0,
-        issuer: owner.0,
-        succession_signers: &delegates,
-        revoked: false,
-    }];
-    let mut trust = history.trust(&endorsements);
-    assert!(!trust.successor_trust);
-    assert!(trust.endorses(&ReviewCrypto, from.0));
-    assert!(!trust.endorses(&ReviewCrypto, to.0));
-    trust.successor_trust = true;
-    assert!(trust.endorses(&ReviewCrypto, to.0));
-    endorsements[0].revoked = true;
-    let mut revoked = history.trust(&endorsements);
-    revoked.successor_trust = true;
-    assert!(!revoked.endorses(&ReviewCrypto, to.0));
 }
 
 #[path = "../../compiler/tests/fixtures/composites.rs"]
@@ -2447,6 +2448,114 @@ async fn bootstrap_advertises_the_entry_view_above_a_smaller_list_item() {
 }
 
 #[tokio::test]
+async fn a_worker_moves_a_created_card_with_its_page_and_explains_a_missing_input() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::instances::Instance;
+
+    let page = r#"
+import {handler,pattern,type Default,type InstanceRef,type JSX,type PatternState,UI} from "@commonfabric/pattern-language";
+interface Bare {}
+type Input = {title:Default<string,"first">};
+export const Card = pattern<Input,{text:string; [UI]:JSX.Element}>((s:PatternState<Input>)=>({
+    text:s.title, [UI]: <p>{s.title}</p>
+}));
+type Board = {cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+const make = handler<void,Board>((_,s)=>{
+    const piece:InstanceRef<Bare> = Card({});
+    s.cards.push({piece});
+});
+export const Page = pattern((s:PatternState<Board>)=>({
+    make:make(s), [UI]: <main>{s.cards.length}</main>
+}));
+"#;
+    let frame = |text: &str, lock: Option<PlanLock>| {
+        CompileRequest {
+            entry: "page.tsx".into(),
+            modules: [("page.tsx".into(), text.into())].into(),
+            lock_mode: if lock.is_some() {
+                LockMode::Update
+            } else {
+                LockMode::Init
+            },
+            lock,
+            edits: Default::default(),
+            limits: Default::default(),
+        }
+        .encode()
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let pool = pool(CompileMode::InProcess);
+    let owner = principal(1);
+    let space = start(dir.path());
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let first = service.save(owner, &frame(page, None)).await.unwrap();
+    space.shutdown().await.unwrap();
+    let [card] = first.sub_plan_hashes.as_slice() else {
+        panic!("Expected the card")
+    };
+    let id = Id::from_bytes([9; 32]);
+    let mut store = Store::open(&path).unwrap();
+    let plan = store
+        .retained_plans()
+        .unwrap()
+        .into_iter()
+        .find(|p| executable_hash(p).unwrap() == *card)
+        .unwrap();
+    store
+        .write(|w| {
+            w.install_child(&plan)?;
+            w.create_linked(
+                Instance {
+                    id,
+                    plan: *card,
+                    lineage: first.source.lineage,
+                    owner: None,
+                },
+                &Default::default(),
+            )
+        })
+        .unwrap();
+    store.park().unwrap();
+
+    let space = start(dir.path());
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let changed = page.replace("<p>", "<p>Title ");
+    let second = service
+        .save(owner, &frame(&changed, Some(first.lock)))
+        .await
+        .unwrap();
+    let [next] = second.sub_plan_hashes.as_slice() else {
+        panic!("Expected the new card")
+    };
+    assert_ne!(card, next);
+    let required = changed
+        .replace(r#"Default<string,"first">"#, "string")
+        .replace("Card({})", r#"Card({title:"new"})"#);
+    let refused = service
+        .save(owner, &frame(&required, Some(second.lock)))
+        .await;
+    let Err(SaveError::Diagnostics(items)) = refused else {
+        panic!("{refused:?}")
+    };
+    assert!(
+        items.iter().any(|item| item.message.contains("`Card`")
+            && item
+                .message
+                .contains("`title` is now required and has no default")),
+        "{items:?}"
+    );
+    space.shutdown().await.unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.read(|s| s.instance(id)).unwrap().unwrap().plan, *next);
+    assert_eq!(
+        store.active_plan(first.source.lineage).unwrap(),
+        Some(second.source.plan_hash)
+    );
+}
+
+#[tokio::test]
 async fn five_linked_plans_serve_from_a_saved_space_and_a_fresh_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -2664,16 +2773,18 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
             target: Some(client::Target::Refresh),
             causes: Default::default(),
             session_values: Default::default(),
+            spare_values: Default::default(),
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as f64,
             owning_row: None,
+            provenance: Default::default(),
             arguments: Default::default(),
             dependencies: vec![],
         };
         let field = FieldId(lock.fields[&relation].active[name]);
-        event.session_values.insert(
+        event.session_values.fields.insert(
             (key.clone(), field),
             Datum::new(Value::Text(name.into()), LabelDictionary::new().public()),
         );

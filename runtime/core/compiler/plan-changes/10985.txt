@@ -1,0 +1,1 @@
+A handler takes only the inputs that it uses, and reads a member of an instance when its code gets there.

@@ -20,11 +20,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use commonfabric_core_address::{Address, Entity, parse_lenient};
-use commonfabric_core_client::{self as client, Client, ClientError, Credentials, Id, Journal};
+use commonfabric_core_client::{
+    self as client, Client, ClientConfig, ClientError, Credentials, Id, Journal,
+};
 use commonfabric_core_identity::{Delegation, MlDsa65Did, Scope, SigningKey, verify_chain};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::describe::{Described, Export, ExportKind};
@@ -36,8 +38,8 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use catalog::{Catalog, effect};
-pub use readers::floor;
 use readers::reads;
+pub use readers::{floor, stated};
 
 type Result<T> = client::Result<T>;
 
@@ -57,6 +59,9 @@ pub struct Settings {
 pub struct Fabric {
     settings: Settings,
     engine: Mutex<Option<Engine>>,
+    // A message can arrive while a call holds the engine. The identity
+    // authenticated for this provider stays fixed for its session.
+    issuer: OnceLock<String>,
 }
 
 struct Engine {
@@ -83,7 +88,8 @@ struct Engine {
 /// session may not see, so this names both.
 const PRIVATE_SPACE: &str = "The Fabric instance does not exist, or not everyone can read its \
     space. A session with a public ceiling is shown nothing of such a space. To work there, name \
-    the person in the profile's `ceiling` and in the gateway's `service` label.";
+    the person in the profile's `ceiling`, which \
+    `cf-harness config person` does.";
 
 fn fault(class: Class, detail: impl ToString) -> Fault {
     Fault {
@@ -147,6 +153,7 @@ impl Fabric {
         Ok(Self {
             settings,
             engine: Mutex::new(None),
+            issuer: OnceLock::new(),
         })
     }
 
@@ -231,6 +238,16 @@ pub struct Delegated {
 }
 
 impl Settings {
+    /// The person the agent acts for: the issuer of the first link.
+    pub fn person(&self) -> Result<MlDsa65Did> {
+        let path = self.delegation.first().ok_or("Missing delegation")?;
+        let read = || Result::Ok(Delegation::decode(&fs::read(path)?)?.issuer);
+        read().map_err(|error| {
+            let path = path.display();
+            format!("The delegation {path} cannot be used: {error}.").into()
+        })
+    }
+
     /// Whether a provider opens on the same deployment with this signing
     /// key and chain, independently of its target and journal.
     pub fn same_authority(&self, settings: &Map<String, Value>) -> bool {
@@ -244,7 +261,7 @@ impl Settings {
     /// Opens a client with a separate journal for each consumer. The scope
     /// signed at session opening is bounded even for a public ceiling.
     pub async fn connect(&self, ceiling: &Label, journal_name: &str) -> Result<Delegated> {
-        self.open(reads(ceiling)?, journal_name).await
+        self.open(reads(ceiling)?, journal_name, 0).await
     }
 
     /// Reads the local configuration independently of the current validity
@@ -290,7 +307,14 @@ impl Settings {
         Ok((target, credentials, scope))
     }
 
-    async fn open(&self, bound: Vec<MlDsa65Did>, journal_name: &str) -> Result<Delegated> {
+    /// `hops` is the count of the request that the connection works on
+    /// (VIEW-70), or zero.
+    async fn open(
+        &self,
+        bound: Vec<MlDsa65Did>,
+        journal_name: &str,
+        hops: u32,
+    ) -> Result<Delegated> {
         let (target, credentials, scope) = self.credentials(bound)?;
         let actor = verify_chain(
             &credentials.chain,
@@ -311,11 +335,15 @@ impl Settings {
             "localhost" | "127.0.0.1" | "[::1]" => "ws",
             _ => "wss",
         };
-        let mut client = Client::connect(
+        let mut client = Client::connect_with_config(
             &format!("{scheme}://{}", target.authority()),
             Arc::new(credentials),
             journal,
             None,
+            ClientConfig {
+                hops,
+                ..ClientConfig::default()
+            },
         )
         .await?;
         client.manual_recovery();
@@ -345,7 +373,7 @@ impl Engine {
             delegate,
             signer,
         } = settings
-            .open(bound.clone(), opening.session.as_str())
+            .open(bound.clone(), opening.session.as_str(), opening.hops)
             .await?;
         let governed = readers::label_of(&mut client, &bound, &target, &issuer).await?;
         let catalog = Catalog::open(&mut client, &target, &scope, &governed).await?;
@@ -403,6 +431,7 @@ impl Provider for Fabric {
                     failure(error)
                 })?;
             let tools = engine.catalog.tools.values().cloned().collect();
+            self.issuer.get_or_init(|| engine.issuer.to_string());
             *self.engine.lock().await = Some(engine);
             Ok(tools)
         })
@@ -420,6 +449,10 @@ impl Provider for Fabric {
                 detail: None,
             }
         })
+    }
+
+    fn delegation_issuer(&self) -> Option<&str> {
+        self.issuer.get().map(String::as_str)
     }
 
     fn authority(&self) -> Option<String> {
@@ -650,9 +683,11 @@ mod tests {
                     session: &"session_1".into(),
                     workspace: "/workspace",
                     parent: None,
+                    hops: 0,
                 })
                 .await;
             assert!(!provider.health().await.reachable);
+            assert_eq!(provider.delegation_issuer(), None);
             opened.unwrap_err()
         }
     }
@@ -789,6 +824,9 @@ mod tests {
     async fn an_ended_delegation_and_an_unreachable_server_are_different_faults() {
         let ceiling = || people(&[key(1).did().as_str()]);
         let ended = Configured::new(1000);
+        // The file still names the person even when opening the session fails.
+        let person = settings(ended.settings.clone()).person().unwrap();
+        assert_eq!(&person, key(1).did());
         let fault = ended.refused(&ended.profile(ceiling())).await;
         assert_eq!(fault.class, Class::authority(), "{fault:?}");
         let away = Configured::valid();
@@ -816,6 +854,74 @@ mod tests {
             let error = error.expect("no server listens");
             assert!(!readers::not_found(&*error), "{error}");
             assert!(!authority_error(&*error), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_binding_uses_a_released_reference_at_its_declared_position() {
+        let context = CallContext {
+            call: "call_1".into(),
+            session: "session_1".into(),
+            run: "run_1".into(),
+            ceiling: Label::default(),
+            conversation: Label::default(),
+            evidence: vec![],
+            delegate: None,
+            deadline: Timestamp(client::now() + 60_000),
+        };
+        let address = row(10, 3).to_string();
+        let order = row(10, 4).to_string();
+        let reference = |pointer: &str, identity: &str| Reference {
+            pointer: pointer.into(),
+            referent: Referent {
+                identity: identity.into(),
+                kind: "instance".into(),
+                space: None,
+                label: Some(people(&["ada"])),
+                shape: "an order".into(),
+            },
+            held: None,
+        };
+        let references = [
+            reference("/reference", &address),
+            reference("/handles/0", &order),
+        ];
+        let canceled = Canceled::new();
+        let tool = ToolName::new("fabric_call").unwrap();
+        let input = json!({});
+        let call = Call {
+            observations: None,
+            ifc: None,
+            context: &context,
+            tool: &tool,
+            input: &input,
+            references: &references,
+            canceled: &canceled,
+            files: &Unused,
+            progress: &Unused,
+        };
+        let mut args = json!({"reference":"h_instance"});
+        views::bindings(call, "bind", &mut args).unwrap();
+        assert_eq!(args, json!({"binding":address}));
+        assert!(views::bindings(call, "bind", &mut json!({"binding":address})).is_err());
+        assert!(
+            views::bindings(
+                call,
+                "bind",
+                &mut json!({"reference":"h_instance","binding":"another"})
+            )
+            .is_err()
+        );
+        let mut args =
+            json!({"bindings":{"count":3},"handles":["h_order"],"references":{"order":0}});
+        views::bindings(call, "create", &mut args).unwrap();
+        assert_eq!(args, json!({"bindings":{"count":3,"order":order}}));
+        for mut args in [
+            json!({"references":{"order":1}}),
+            json!({"references":{"order":0},"bindings":{"order":3}}),
+            json!({"bindings":{"order":address}}),
+        ] {
+            assert!(views::bindings(call, "create", &mut args).is_err());
         }
     }
 
@@ -860,6 +966,72 @@ mod tests {
         ] {
             assert_eq!(fault.class, Class::fault());
             assert_eq!(fault.detail.as_deref(), Some("Closed session"));
+        }
+    }
+
+    mod request_settings {
+        use super::*;
+        use commonfabric_core_identity::{Covered, IdentityError, Kind};
+        use tempfile::TempDir;
+
+        /// The settings of an agent that acts for a person in the spaces of
+        /// `spaces`. Their target is an instance in the person's own space.
+        fn settings(files: &TempDir, spaces: Covered<MlDsa65Did>) -> (Settings, String, String) {
+            let person = SigningKey::from_seed(&[1; 32]);
+            let agent = SigningKey::from_seed(&[2; 32]);
+            let deployment = SigningKey::from_seed(&[3; 32]);
+            let link = Delegation::issue(
+                &person,
+                agent.did().clone(),
+                Some(deployment.did().clone()),
+                Kind::ActsFor,
+                Scope {
+                    spaces,
+                    ..Scope::ALL
+                },
+                client::now() - 1000,
+                Some(client::now() + 600_000),
+            )
+            .unwrap();
+            let path = files.path();
+            fs::write(path.join("agent"), hex::encode([2; 32])).unwrap();
+            fs::write(path.join("link"), link.encode().unwrap()).unwrap();
+            let person = person.did().to_string();
+            let target = format!("cf://127.0.0.1:1/{person}/{}", Entity::Row([7; 32]));
+            let settings = Settings {
+                target: target.clone(),
+                deployment: deployment.did().to_string(),
+                identity: path.join("agent"),
+                delegation: vec![path.join("link")],
+                journal: path.join("journal"),
+            };
+            (settings, target, person)
+        }
+
+        #[test]
+        fn a_request_queue_has_the_target_and_the_person_of_its_settings() {
+            let files = TempDir::new().unwrap();
+            let (mut settings, target, person) = settings(&files, Covered::All);
+            let queue = settings.request_queue(&Label::default()).unwrap();
+            assert_eq!(queue, (target, person.clone()));
+            assert!(settings.journal.is_dir());
+
+            settings.target = format!("cf://127.0.0.1:1/{person}");
+            let refused = settings.request_queue(&Label::default()).unwrap_err();
+            assert_eq!(refused.to_string(), "Expected a Fabric instance address");
+        }
+
+        #[tokio::test]
+        async fn a_delegation_for_another_space_opens_no_connection() {
+            let files = TempDir::new().unwrap();
+            let other = SigningKey::from_seed(&[4; 32]).did().clone();
+            let (settings, ..) = settings(&files, Covered::Only(vec![other]));
+            let refused = settings.connect(&Label::default(), "worker").await;
+            let refused = refused.err().unwrap();
+            assert!(matches!(
+                refused.downcast_ref(),
+                Some(IdentityError::InvalidDelegation)
+            ));
         }
     }
 }

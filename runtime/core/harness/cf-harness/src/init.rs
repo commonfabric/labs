@@ -62,7 +62,92 @@ pub(crate) struct Files {
     profiles: ProfileSet,
     gateway: String,
     profile: String,
+    /// The person the Fabric entry acts for.
+    person: Option<String>,
     credential: Credential,
+}
+
+/// The label of what `person` may read.
+fn readable(person: &str) -> Label {
+    Label(commonfabric_core_kernel::Label {
+        confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(person.into())]],
+        ..Default::default()
+    })
+}
+
+/// The people that the Fabric entries of `profile` act for.
+fn people(profile: &Profile) -> Result<Vec<String>, String> {
+    let settings = profile
+        .providers
+        .iter()
+        .filter_map(|entry| match &entry.source {
+            ProviderSource::BuiltIn { provider, settings } if provider == "fabric" => {
+                Some(settings)
+            }
+            _ => None,
+        });
+    settings.map(person_of).collect()
+}
+
+/// The person that the Fabric provider with `settings` acts for.
+fn person_of(settings: &Map<String, Value>) -> Result<String, String> {
+    serde_json::from_value::<harness_fabric::Settings>(Value::Object(settings.clone()))
+        .map_err(|_| "Invalid Fabric provider settings.".to_owned())?
+        .person()
+        .map(|person| person.to_string())
+        .map_err(|error| error.to_string())
+}
+
+/// `config person`: names the person that the profile `stated` works for in
+/// its `ceiling`. Returns what changed.
+pub(crate) fn name_person(home: &Home, stated: Option<String>) -> Result<String, String> {
+    let name = harness_records::ProfileName::from(stated.unwrap_or_else(|| NAME.into()));
+    let configuration = home.configuration()?;
+    let mut profiles = home.profiles()?;
+    let profile = profiles
+        .get_mut(&name)
+        .ok_or_else(|| format!("There is no profile `{name}`."))?;
+    let mut named = people(profile)?;
+    for queue in &configuration.requests {
+        if let Some(person) = queue.person(&name) {
+            named.push(person.map_err(|error| error.to_string())?);
+        }
+    }
+    named.sort();
+    named.dedup();
+    let [person] = &named[..] else {
+        return Err(format!(
+            "The profile `{name}` works for {} people, and the command names one. Edit the \
+             profile's `ceiling`.",
+            named.len()
+        ));
+    };
+    let gateway = profile.model.gateway.to_string();
+    if !configuration.gateways.contains_key(gateway.as_str()) {
+        return Err(format!("There is no gateway `{gateway}`."));
+    }
+    let readable = readable(person);
+    Ok(
+        if !commonfabric_core_kernel::can_write(&readable.0, &profile.ceiling.0) {
+            profile
+                .ceiling
+                .0
+                .confidentiality
+                .extend(readable.0.confidentiality);
+            let path = home.profiles_file();
+            let bytes = private::read(&path, Exposure::None)?
+                .ok_or_else(|| format!("There is no file {}.", path.display()))?;
+            let mut file: Value = home::parse(&path, &bytes)?;
+            file["profiles"][name.as_str()]["ceiling"] = json!(profile.ceiling);
+            private::write(&path, format!("{file:#}\n").as_bytes())?;
+            format!(
+                "The profile `{name}` now admits what {person} can read, and may send it to the model \
+             provider of the gateway `{gateway}`. Restart `cf-harness serve` if it runs."
+            )
+        } else {
+            format!("The profile `{name}` already names {person}.")
+        },
+    )
 }
 
 /// A name that a later command is given: it needs no quotes in a shell and
@@ -146,13 +231,19 @@ impl Files {
                 })?,
         };
 
+        let provider = options.fabric.as_deref().map(fabric).transpose()?;
+        let mut starter = starter(&gateway, options.model.clone(), provider);
+        let person = people(&starter)?.pop();
+        if let Some(person) = &person {
+            starter.ceiling = readable(person);
+        }
+
         let owned = options.owner.is_some();
         let owner = options.owner.unwrap_or_else(|| OWNER.into());
         let mut entry = json!({
             "adapter": adapter,
             "format": format,
             "address": options.address,
-            "service": Label::default(),
             "models": { &options.model: {} },
         });
         let credential = match adapter {
@@ -217,19 +308,15 @@ impl Files {
         )?;
         service::gateways(home, &read)?;
 
-        let providers = options.fabric.as_deref().map(fabric).transpose()?;
         let profiles = ProfileSet {
-            profiles: [(
-                profile.as_str().into(),
-                starter(&gateway, options.model, providers),
-            )]
-            .into(),
+            profiles: [(profile.as_str().into(), starter)].into(),
         };
         Ok(Self {
             configuration,
             profiles,
             gateway,
             profile,
+            person,
             credential,
         })
     }
@@ -290,15 +377,22 @@ impl Files {
                 format!("Sign in to the gateway:\n  cf-harness auth login {gateway}{home}\n")
             }
         };
+        let person = self.person.as_ref().map_or_else(String::new, |person| {
+            format!(
+                "The profile admits what {person} can read, and may send it to the model provider \
+                 of the gateway `{gateway}`.\n"
+            )
+        });
         format!(
-            "{credential}Run a prompt:\n  cf-harness run --profile {}{home} \"Say hello.\"",
+            "{person}{credential}Run a prompt:\n  cf-harness run --profile {}{home} \"Say hello.\"",
             self.profile
         )
     }
 }
 
-/// A profile whose session is shown public material alone, reaches no file
-/// and no network, and has the tools of `provider` and no other provider's.
+/// A profile whose session is shown public material alone until its ceiling
+/// names a person. It reaches no file and no network, and has the tools of
+/// `provider` and no other provider's.
 fn starter(gateway: &str, model: String, provider: Option<ProviderEntry>) -> Profile {
     Profile {
         instructions: None,

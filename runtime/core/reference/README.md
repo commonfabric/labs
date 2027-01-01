@@ -68,18 +68,26 @@ value, and a stored write containing it faults.
 
 Row operations use a run-local overlay. The batch records row changes,
 creations, removals, collection edits, instance requests, sent events, and
-effect requests. Every staged source and the previous label of each replaced
-field contribute to the label of the atomic admission decision. Replacing a
+effect requests. Every staged source contributes to the label of the atomic
+admission decision. The label of a replaced collaborative text contributes too.
+A shared field whose readers name the acting person can hold another person's
+value. Its label contributes if the decision to write does not fit the row's
+readers (LABEL-131). Deleting a row writes its membership and each field. The
+writer must satisfy all their writer requirements (LABEL-47, LABEL-103). A
+list's write ceiling bounds membership (LABEL-80). When it names the acting
+person, the membership check uses the current writer's bound. A value that
+another person stored can have a different label, so that label also contributes
+to admission. A field's own ceiling only limits the destination. Replacing a
 field requires admission confidentiality to fit the field's declared label
-joined with the relation's existence label. Under CFC §8.12.4.1, a declared
-write-side floor checks the attempted write's integrity, so sibling certificates
-that satisfy the same floor can replace each other. The stored replacement
-carries the attempted integrity alongside admission confidentiality. Without a
-declared floor, a replacement may drop the previous value's authorship
-(LABEL-108). The interpreter conservatively preserves other evidence readers of
-the existing field can require (LABEL-92). A fault discards the whole batch.
-`Run::apply_rows` advances an in-memory snapshot for a subsequent event. The
-host owns transaction delivery, including dispatch of staged sent events.
+joined with the relation's existence label. Under CFC §8.12.4.1, an overwrite is
+checked against the declared floor only, never against the previous value's
+integrity. So a replacement may drop the previous value's evidence if the field
+declares no floor. The stored replacement carries the attempted integrity
+alongside admission confidentiality. A personal field adds its declared readers
+to the stored value and the observation of the run, independently of the label
+on the old value. A fault discards the whole batch. `Run::apply_rows` advances
+an in-memory snapshot for a subsequent event. The host owns transaction
+delivery, including dispatch of staged sent events.
 
 Direct queries recompute from the snapshot and the overlay. The reference
 evaluates scans, array bindings, reference lookups, point reads, filters, maps,

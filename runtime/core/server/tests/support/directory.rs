@@ -31,9 +31,7 @@ impl Revocations for Records {
 fn policy() -> CreationPolicy {
     CreationPolicy {
         creators: [(did(&id(1)), 2)].into(),
-        sender_role: true,
         invitation_lifetime_ms: 60_000,
-        invitation_by_secret: true,
         ..Default::default()
     }
 }
@@ -50,22 +48,38 @@ impl Server {
         Self::start_with(dir, server, SessionConfig::default()).await
     }
     async fn start_with(dir: &Path, server: u8, config: SessionConfig) -> Self {
-        Self::configured(
-            dir,
-            server,
-            SessionConfig {
-                delegations: Some(Policy {
-                    represents_ms: 120000,
-                    reads_for_ms: 120_000,
-                    acts_for_ms: 60000,
-                    revocations: Arc::new(Records::default()),
-                }),
-                ..config
-            },
-        )
-        .await
+        Self::revoked(dir, server, config, vec![]).await
     }
+
+    /// Starts the server with the delegations the person has already revoked.
+    async fn revoked(dir: &Path, server: u8, config: SessionConfig, revoked: Vec<Target>) -> Self {
+        let mut config = Self::delegations(config);
+        config.delegations.as_mut().unwrap().revocations = Arc::new(Records(revoked.into()));
+        Self::configured(dir, server, config).await
+    }
+
+    fn delegations(config: SessionConfig) -> SessionConfig {
+        SessionConfig {
+            delegations: Some(Policy {
+                represents_ms: 120000,
+                reads_for_ms: 120_000,
+                acts_for_ms: 60000,
+                revocations: Arc::new(Records::default()),
+            }),
+            ..config
+        }
+    }
+
     async fn configured(dir: &Path, server: u8, config: SessionConfig) -> Self {
+        Self::with_writer(dir, server, config, None).await
+    }
+
+    async fn with_writer(
+        dir: &Path,
+        server: u8,
+        config: SessionConfig,
+        force_directory: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Self {
         let public = dir.join("public");
         fs::create_dir_all(&public).unwrap();
         let auth = Auth::new(key(server), config).unwrap();
@@ -76,7 +90,7 @@ impl Server {
         let shutdown = async {
             let _ = done.await;
         };
-        let (path, policy) = if dir.join("creation.json").is_file() {
+        let (path, mut policy) = if dir.join("creation.json").is_file() {
             (
                 dir.join("spaces"),
                 serde_json::from_slice(&fs::read(dir.join("creation.json")).unwrap()).unwrap(),
@@ -84,6 +98,7 @@ impl Server {
         } else {
             (dir.join("directory"), policy())
         };
+        policy.force_directory = force_directory;
         let task = tokio::spawn(serve_directory(
             listener,
             public,
@@ -388,6 +403,7 @@ fn event(
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     }
 }
 
@@ -414,13 +430,29 @@ async fn signed(
 }
 
 async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
-    let bytes = exchange(s, ClientMessage::Event(m.clone()).encode().unwrap()).await;
-    let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
-    assert_eq!(frame.outcomes[0].client_event_id, m.client_event_id);
-    frame
+    let mut bytes = exchange(s, ClientMessage::Event(m.clone()).encode().unwrap()).await;
+    loop {
+        let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
+        if let Some(outcome) = frame.outcomes.first() {
+            assert_eq!(outcome.client_event_id, m.client_event_id);
+            return frame;
+        }
+        // A frame can carry rows from an earlier read or event.
+        bytes = receive(s).await;
+    }
 }
 async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb<'_>) -> FrameMessage {
-    let m = signed(s, target, n, verb, 1).await;
+    commit_as(s, target, n, verb, 1).await
+}
+/// The same for a session of the person `signer`.
+async fn commit_as(
+    s: &mut Socket,
+    target: Space,
+    n: u8,
+    verb: SpaceVerb<'_>,
+    signer: u8,
+) -> FrameMessage {
+    let m = signed(s, target, n, verb, signer).await;
     let f = invoke(s, m).await;
     assert!(
         matches!(f.outcomes[0].kind, Outcome::Committed { .. }),

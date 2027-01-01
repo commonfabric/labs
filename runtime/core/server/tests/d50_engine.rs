@@ -2,10 +2,15 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "support/first_drawing.rs"]
+mod first_drawing;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
+};
 use commonfabric_core_exec::{
     roles::{Role, Subject},
     space_instance::PublishedRoles,
@@ -18,7 +23,7 @@ use commonfabric_core_kernel::{
 use commonfabric_core_server::{
     HostResult,
     auth::{did, hex},
-    exec_core::{PublishedExport, SpaceEngine, Worlds},
+    exec_core::{Bootstrap, PublishedExport, SpaceEngine, Worlds},
     http::PlanAssets,
     protocol::{SubscribeMessage, ViewWindow},
     queue::{CoreRead, SpaceCore, SpaceResources, ViewReply},
@@ -120,7 +125,7 @@ fn t_label_43_point_facts_keep_the_stored_class_constant() -> HostResult<()> {
                 roles.role(viewer),
             ));
         }
-        let clearance = Clearance::new(&make_principal(0, &facts), &[], Default::default());
+        let clearance = Clearance::new(&make_principal(0, &facts), &[], Default::default(), None);
         dictionary.can_access_id(&clearance, &stored).unwrap()
     };
     let mut a = PublishedRoles::default();
@@ -150,6 +155,7 @@ fn t_label_43_point_facts_keep_the_stored_class_constant() -> HostResult<()> {
                     after: Some(Role::Reader),
                     cause: Cause::Projection,
                     evidence: None,
+                    pattern: None,
                 })?;
                 records.push(serde_json::from_value(entry.clone())?);
             }
@@ -361,6 +367,7 @@ fn t_view_28_row_turn_advances_all_active_windows_without_reset() -> HostResult<
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         let mut updated = row(1);
         updated.fields.insert(KEY.0, Value::Int(-(turn as i64)));
@@ -413,7 +420,10 @@ fn t_view_28_row_turn_advances_all_active_windows_without_reset() -> HostResult<
         };
         assert_eq!(value(&old.root), Value::Int(1));
         assert_eq!(value(&current.root), Value::Int(-(turn as i64)));
-        assert!(seq.store().take_work().rows_decoded <= 50 * actors.len() as u64);
+        // Checked loads also evaluate a fresh window for every subscriber.
+        let windows = 1 + u64::from(std::env::var_os("CF_CHECK_LOADS").is_some());
+        let decoded = seq.store().take_work().rows_decoded;
+        assert!(decoded <= windows * 50 * actors.len() as u64, "{decoded}");
     }
     Ok(())
 }
@@ -656,7 +666,7 @@ fn read_count(
     let viewer = Session::authenticated(
         did(&principal.0).as_str().into(),
         dictionary.public(),
-        Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+        Clearance::new(&make_principal(0, &[]), &[], Default::default(), None),
         vec![],
         vec![],
         0,
@@ -735,6 +745,7 @@ fn check_producer(designated: bool) -> HostResult<()> {
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         let report = seq.submit(
             vec![event],
@@ -1161,7 +1172,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
     let mut worlds = Worlds::default();
     use commonfabric_core_server::protocol::{FrameMessage, ServerMessage};
     let mut browser = commonfabric_core_abi::Core::default();
-    let tick = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let tick = [b"CRAB\x01".as_slice(), &[0; 12]].concat();
     let paint = |browser: &mut commonfabric_core_abi::Core,
                  message: ServerMessage|
      -> HostResult<Vec<u8>> {
@@ -1212,6 +1223,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut prior = None;
     if dropped {
@@ -1414,23 +1426,21 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert!(messages.next().is_none());
         (render, 5 + offset)
     };
-    // The page counts the paints that start a view anew.
-    let baseline = |read: &mut commonfabric_core_protocol::wire::Reader| {
+    // The page counts the paints that give a button other values.
+    let replaced = |read: &mut commonfabric_core_protocol::wire::Reader| {
         assert_eq!(read.byte().unwrap(), 13); // Baseline
     };
-    let hole_update = |render: &[u8], anew: bool| {
+    let hole_update = |render: &[u8]| {
         let mut read = commonfabric_core_protocol::wire::Reader::new(render).unwrap();
         assert_eq!(read.byte().unwrap(), 0);
         assert_eq!(read.u32().unwrap(), 0);
-        assert_eq!(read.u32().unwrap(), 1 + u32::from(anew));
+        assert_eq!(read.u32().unwrap(), 2);
         assert_eq!(read.byte().unwrap(), 2); // SetHole
         assert_eq!(read.byte().unwrap(), 0); // Explicit instance
         let instance = read.u32().unwrap();
         assert_eq!(read.u32().unwrap(), 0);
         let value = read.scalar().unwrap();
-        if anew {
-            baseline(&mut read);
-        }
+        replaced(&mut read);
         (instance, value)
     };
     use commonfabric_core_ir::function::Value as Scalar;
@@ -1449,14 +1459,14 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
             assert_eq!(read.u32().unwrap(), 0);
             keys.push(read.fixed::<32>().unwrap());
         }
-        baseline(&mut read);
+        replaced(&mut read);
         keys.sort();
         let mut expected = [row.id, removed.id];
         expected.sort();
         assert_eq!(keys, expected);
         1
     } else {
-        let (cleared, value) = hole_update(&render, resync);
+        let (cleared, value) = hole_update(&render);
         assert_eq!(value, Scalar::Unit);
         cleared
     };
@@ -1475,7 +1485,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert_eq!(frame.deltas.len(), 1);
         assert_eq!(frame.deltas[0].sub_id, 1);
         let render = advance(&mut browser, next_seq, frame)?;
-        assert_eq!(hole_update(&render, false), (cleared, Scalar::Int(42)));
+        assert_eq!(hole_update(&render), (cleared, Scalar::Int(42)));
         return Ok(());
     }
 
@@ -1505,7 +1515,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         next_seq,
         delivery.frames.remove(&actor.id).unwrap(),
     )?;
-    let (updated, value) = hole_update(&render, false);
+    let (updated, value) = hole_update(&render);
     assert_ne!(updated, cleared);
     assert_eq!(value, Scalar::Int(43));
     Ok(())
@@ -1620,6 +1630,7 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
                 evidence: None,
                 admitted_at_ms: 0,
                 random_seed: [0; 32],
+                provenance: None,
             };
             let (report, _) = client.row_batch(
                 SpaceResources {
@@ -1752,6 +1763,7 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         )),
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut labels = LabelStore::open(&db)?;
     let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
@@ -2017,6 +2029,7 @@ fn a_home_wish_follows_a_producer_whose_count_is_below_the_loaded_batch() -> Hos
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         seq.submit(
             vec![event],
@@ -2187,6 +2200,7 @@ fn t_view_28_loaded_handle_leases_follow_committed_rows() -> HostResult<()> {
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
             let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
@@ -2228,7 +2242,8 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     use commonfabric_core_server::protocol::{FrameMessage, ServerMessage, WindowMessage};
     let dir = tempfile::tempdir()?;
     let mut plan = fixture();
-    scan_template(&mut plan, REL, ROW);
+    // The click creates a row whose declared floor the server enforces.
+    scan_template(&mut plan, REL, ROW).prediction = Prediction::ConfirmedOnly;
     let module = [6; 32];
     let policy = ModulePolicy {
         module,
@@ -2314,9 +2329,16 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
         .count();
     assert_eq!(placed, 1);
     assert!(first.changes.is_some());
+    // The policy of the plan names nobody. The delivery names this reader, whom
+    // the rule of the policy admits, and hides the policy.
+    assert!(first_drawing::redacts(
+        &first.rows,
+        &did(&actor.principal.0)
+    ));
     let mut browser = commonfabric_core_abi::Core::default();
     let positions = first.positions;
     let message = ServerMessage::First(first);
+    first_drawing::check(&message.encode()?);
     let reply = browser.deliver(&message.encode()?);
     assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
     assert_eq!(ServerMessage::decode(&message.encode()?)?, message);
@@ -2347,7 +2369,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
     assert!(
         browser
-            .tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat())
+            .tick(&[b"CRAB\x01".as_slice(), &[0; 12]].concat())
             .starts_with(b"CRAB\x01\x00")
     );
     assert_eq!(ServerMessage::decode(&message.encode()?)?, message);
@@ -2367,6 +2389,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let (report, delivery) = engine.row_batch(
         SpaceResources {
@@ -2400,7 +2423,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     assert!(resumed.deltas[0].positions.space > positions.space);
     let bytes = ServerMessage::Frame(resumed).encode()?;
     assert!(browser.deliver(&bytes).starts_with(b"CRAB\x01\x00"));
-    let render = browser.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
+    let render = browser.tick(&[b"CRAB\x01".as_slice(), &[0; 12]].concat());
     assert!(render.starts_with(b"CRAB\x01\x00"));
     assert_eq!(&render[6..10], &[0; 4]);
     assert!(u32::from_le_bytes(render[10..14].try_into()?) > 0);
@@ -2475,6 +2498,112 @@ fn stale_authority_after_revocation_blocks_publication_until_rebuilt() -> HostRe
     Ok(())
 }
 
+fn compile(source: &str) -> Box<CompiledPlan> {
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    compiled
+}
+
+/// Installs a compiled `Page` and binds its shared `inputs`.
+fn page(
+    dir: &std::path::Path,
+    compiled: &CompiledPlan,
+    inputs: &[&str],
+) -> HostResult<(Arc<PlanAssets>, Bootstrap)> {
+    let write = |hash: &[u8; 32], bytes: &[u8]| {
+        let path = dir.join(format!("{}.plan", hex(hash)));
+        std::fs::write(&path, bytes).map(|()| path)
+    };
+    let root = write(&compiled.plan_hash, &compiled.plan_bytes)?;
+    let mut parts = vec![];
+    for link in &compiled.links {
+        parts.push(write(&link.plan_hash, &link.plan_bytes)?);
+    }
+    let lock = &compiled.updated_lock;
+    let relation = lock.relations.active["entry#Page/PerSpace"];
+    let bind = |&input: &&str| {
+        let export = lock.exports.active[&format!("input:entry#Page.{input}")];
+        [export, relation, lock.fields[&relation].active[input]]
+    };
+    let seed = Bootstrap {
+        inputs: inputs.iter().map(bind).collect(),
+        ..Default::default()
+    };
+    let assets = PlanAssets::with_libraries(&[root], &parts)?;
+    Ok((Arc::new(assets), seed))
+}
+
+/// Two people may read the title, and only the other one the address.
+const SHARED: &str = r#"
+import {pattern,UI,type AnyOf,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type User<S> = {type:"https://commonfabric.org/cfc/atom/User";subject:S};
+type State = {
+    title:Confidential<Default<string,"For two people">,readonly [AnyOf<readonly [User<"VIEWER">,User<"OTHER">]>]>;
+    link:Confidential<Default<string,"https://example.org/hidden">,readonly [User<"OTHER">]>;
+};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<p>{s.title}<a href={s.link}>Link</a></p>
+}));
+"#;
+
+#[test]
+fn the_browser_core_draws_a_partly_hidden_page_as_the_engine_does() -> HostResult<()> {
+    use commonfabric_core_server::protocol::ServerMessage;
+
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal: principal(1),
+    };
+    let viewer = did(&actor.principal.0);
+    let source = SHARED
+        .replace("VIEWER", &viewer)
+        .replace("OTHER", &did(&principal(2).0));
+    let compiled = compile(&source);
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(dir.path().join("space"))?;
+    db.set_member(Subject::Principal(actor.principal), Some(Role::Owner))?;
+    let (assets, seed) = page(dir.path(), &compiled, &["title", "link"])?;
+    let mut engine = SpaceEngine::new(assets, vec![actor.principal], seed).with_space([8; 32]);
+    engine.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+    engine.open(&mut db)?;
+    let lineage = decode_executable(&compiled.plan_bytes)?.header.lineage;
+    let mut labels = LabelStore::open(&db)?;
+    let request = SubscribeMessage {
+        view: compiled.updated_lock.views.active["entry#Page.[UI]"],
+        include_changes: true,
+        ..request(*db.configured_instance(lineage)?.as_bytes())
+    };
+    engine.prepare_view(&mut db, &labels, actor, &request)?;
+    let sequencer = Sequencer::open(&mut db, Default::default())?;
+    let mut worlds = Worlds::default();
+    let read = CoreRead {
+        sequencer: &sequencer,
+        labels: &mut labels,
+        worlds: &mut worlds,
+    };
+    let ViewReply::Delivery(first) = engine.subscribe(read, actor, request)? else {
+        panic!("expected a baseline")
+    };
+    assert!(first_drawing::redacts(&first.rows, &viewer));
+    assert!(first_drawing::withholds_an_address(&first.rows));
+    assert!(first.changes.is_some());
+    first_drawing::check(&ServerMessage::First(first).encode()?);
+    Ok(())
+}
+
 /// The root of the space offers a motto, and a part of its page looks it up.
 const MOTTO: &str = r#"
 import {pattern,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
@@ -2488,50 +2617,11 @@ export const Page = pattern((s:PatternState<{line:Default<string,"Festina lente"
 
 #[test]
 fn a_refused_export_empties_only_the_part_that_looks_it_up() -> HostResult<()> {
-    use commonfabric_core_compiler::{
-        CompileRequest, CompileResponse, LockMode, compile_in_process,
-    };
-    use commonfabric_core_server::{
-        exec_core::Bootstrap,
-        protocol::{FrameMessage, ServerMessage},
-    };
+    use commonfabric_core_server::protocol::{FrameMessage, ServerMessage};
 
-    let response = compile_in_process(&CompileRequest {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), MOTTO.into())].into(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-        limits: Default::default(),
-    });
-    let CompileResponse::Analyzed {
-        executable: Some(compiled),
-        ..
-    } = response
-    else {
-        panic!("{response:?}")
-    };
-    let dir = tempfile::tempdir()?;
-    let write = |hash: &[u8; 32], bytes: &[u8]| {
-        let path = dir.path().join(format!("{}.plan", hex(hash)));
-        std::fs::write(&path, bytes).map(|()| path)
-    };
-    let root = write(&compiled.plan_hash, &compiled.plan_bytes)?;
-    let mut parts = vec![];
-    for link in &compiled.links {
-        parts.push(write(&link.plan_hash, &link.plan_bytes)?);
-    }
+    let compiled = compile(MOTTO);
     let lock = &compiled.updated_lock;
-    let relation = lock.relations.active["entry#Page/PerSpace"];
-    let field = lock.fields[&relation].active["line"];
-    let seed = Bootstrap {
-        inputs: vec![[
-            lock.exports.active["input:entry#Page.line"],
-            relation,
-            field,
-        ]],
-        ..Default::default()
-    };
+    let dir = tempfile::tempdir()?;
     let principal = principal(1);
     let actor = ActingSession {
         id: SessionId(1),
@@ -2539,7 +2629,7 @@ fn a_refused_export_empties_only_the_part_that_looks_it_up() -> HostResult<()> {
     };
     let mut db = Store::open(dir.path().join("space"))?;
     db.set_member(Subject::Principal(principal), Some(Role::Owner))?;
-    let assets = Arc::new(PlanAssets::with_libraries(&[root], &parts)?);
+    let (assets, seed) = page(dir.path(), &compiled, &["line"])?;
     let mut engine = SpaceEngine::new(assets, vec![principal], seed).with_space([8; 32]);
     engine.bind_deployment(&SigningKey::from_seed(&[99; 32]));
     engine.open(&mut db)?;
@@ -2567,7 +2657,7 @@ fn a_refused_export_empties_only_the_part_that_looks_it_up() -> HostResult<()> {
     let mut paint = |message: ServerMessage| -> HostResult<Vec<u8>> {
         let reply = browser.deliver(&message.encode()?);
         assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
-        let render = browser.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
+        let render = browser.tick(&[b"CRAB\x01".as_slice(), &[0; 12]].concat());
         assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
         Ok(render)
     };

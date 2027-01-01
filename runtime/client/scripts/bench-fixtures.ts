@@ -28,6 +28,9 @@ import {
 /** Cargo workspace for the server, compiler and workload targets. */
 export const core = resolve(import.meta.dirname!, "../../core");
 
+/** How many people `browserSample` needs on a Topics board. */
+export const topicsPeople = 3;
+
 /** Returns the latest board export and a content identity for baseline matching. */
 async function snapshot(path?: string, quick = false) {
   const dir = join(Deno.env.get("HOME") ?? ".", "cf-snapshots");
@@ -170,6 +173,7 @@ export async function prepare(
   suite = "all",
   rebuild = false,
   sizes = quick ? [100] : [100, 1000, 10000],
+  generatedOnly = false,
 ) {
   const board = await snapshot(path, quick && !path);
   Deno.env.set("ROW_FIXTURE_RELEASE", "1");
@@ -212,6 +216,8 @@ export async function prepare(
       ? scenario.users
       : kind === "readScale"
       ? Math.ceil(scenario.votes / 14) + 1
+      : name === "topics"
+      ? topicsPeople
       : 2;
     const rows = name === "home"
       ? home
@@ -305,7 +311,7 @@ export async function prepare(
     }
   }
   // All suites exercise the real board. A combined run samples it once.
-  demos.push(await create("topics", { kind: "core" }));
+  if (!generatedOnly) demos.push(await create("topics", { kind: "core" }));
   if (suite !== "core" && suite !== "topics") {
     const n = quick ? 2 : 10;
     demos.push(await create("poll", { kind: "burst", users: n, rounds: n }));

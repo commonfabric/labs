@@ -36,13 +36,24 @@ use crate::{Datum, Refusal, space_instance::role};
 pub use cutover::{PublishedGeneration, UpgradeSpace};
 pub use succession::{UpgradeEngine, can_upgrade_plan};
 
+pub(crate) use bindings::{Moves, Versions, broken_binding, broken_branch_binding, passed_list};
 pub use bindings::{UnmatchedCall, rehearsal_bindings_fit, unmatched_calls};
-pub(crate) use bindings::{broken_binding, broken_branch_binding};
 pub use labels::{FieldDefault, missing_defaults};
 
-fn require_bindings(store: &Store, input: &UpgradeCheckInput<'_>) -> Result<()> {
-    if let Some(reason) = broken_binding(store, input.current, input.candidate)? {
-        return Err(Error::Rejected(reason));
+/// The version of what decides whether a space takes a release: the comparison
+/// with the installed plan and the migration of the rows. A follow tries a
+/// refused release again where an earlier version refused it (FOLLOW-24). Raise
+/// it in a change that can accept a release which was refused before.
+pub const COMPARISON: u32 = 7;
+
+fn require_bindings(
+    store: &Store,
+    removed: &dyn Fn(Id) -> bool,
+    input: &UpgradeCheckInput<'_>,
+) -> Result<()> {
+    let moves = Moves::installed(input.current, input.candidate);
+    if let Some(broken) = broken_binding(store, removed, &moves)? {
+        return Err(Error::Rejected(broken.reason));
     }
     Ok(())
 }
@@ -53,7 +64,6 @@ pub enum Error {
     Unauthorized,
     MissingSource,
     InvalidSource,
-    InvalidSignature,
     Downgrade,
     StalePlan,
     Rejected(UpgradeRejection),

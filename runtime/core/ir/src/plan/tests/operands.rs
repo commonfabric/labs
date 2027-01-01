@@ -256,6 +256,10 @@ fn operations() -> Vec<Operation> {
             effect: EFFECT,
             request: v(),
         },
+        Operation::Space {
+            action: SpaceAction::Take,
+            subject: Some(v()),
+        },
         Operation::SendMember {
             member: v(),
             interface: InterfaceId(0),

@@ -405,9 +405,13 @@ impl Schema<'_> {
             // the tag, so the shape must leave that union as it is.
             TypeDef::Union { cases }
                 if !guest
-                    && !cases
+                    && (!cases
                         .values()
-                        .any(|ty| self.ty(*ty).is_ok_and(|ty| *ty == TypeDef::Principal)) =>
+                        .any(|ty| self.ty(*ty).is_ok_and(|ty| *ty == TypeDef::Principal))
+                        || (cases.len() == 2
+                            && cases
+                                .values()
+                                .any(|ty| self.ty(*ty).is_ok_and(|ty| *ty == TypeDef::Bool)))) =>
             {
                 require(cases.len() == children.len(), InvalidTemplate)?;
                 for (&tag, ty) in cases {

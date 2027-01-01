@@ -854,6 +854,21 @@ fn projected_filter_reuse_matches_recomputation_at_every_fuel_boundary() {
             ..Default::default()
         })
         .unwrap();
+    // The filter cannot see the projected row. Its control dependencies
+    // can agree even when the rows name different authors.
+    let identity = SpaceIdentity::new(&[11; 32]);
+    for (i, sender) in [(0, "alice"), (1, "bob")] {
+        let authored = labels
+            .intern(Label {
+                integrity: vec![commonfabric_core_kernel::IntegrityAtom::AuthoredBy {
+                    sender: sender.into(),
+                    message_id: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        w.rows.get_mut(&key(&identity, i)).unwrap().existence = authored;
+    }
     w.existence.insert(REL, private.clone());
     let (result, counts) = compare(&plan, &w, &mut labels, 100, 10_000);
     let (label, rows) = result.unwrap();
@@ -927,6 +942,7 @@ fn policy_refresh_keeps_lookups_only_for_clock_changes() {
             authorized_writers: None,
         },
     );
+    confirm_click(&mut plan);
     plan.relations.get_mut(&REL).unwrap().policies.write_ceiling = Some(id);
     let mut policy = BrowserPolicy::default();
     policy.floors.insert(
@@ -963,6 +979,7 @@ fn policy_refresh_keeps_lookups_only_for_clock_changes() {
             &make_principal(policy.time, &policy.access.facts),
             &policy.floors[&id],
             policy.position,
+            None,
         );
         assert_eq!(w.integrity[&id], expected);
         assert_eq!(
@@ -978,6 +995,7 @@ fn policy_refresh_keeps_lookups_only_for_clock_changes() {
                 &make_principal(policy.time, &[Atom::User("reader".into())]),
                 &[],
                 policy.position,
+                None,
             ),
             vec![0],
             vec![],
@@ -1029,7 +1047,7 @@ fn lookup_rebuilds_after_each_metadata_edit() {
     assert_eq!(count(&w, &mut labels), 32);
     w.integrity.insert(
         PolicyId(3),
-        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None),
     );
     assert_eq!(count(&w, &mut labels), 32);
     w.scoped_fields.insert(FieldUse {
@@ -1195,4 +1213,73 @@ fn nested_collection_point_read_preserves_outer_scan_fuel() {
         );
         assert_eq!(actual.err(), expected.err(), "budget {budget}");
     }
+}
+
+/// A point read observes the membership of the collection it searches (LABEL-80).
+#[test]
+fn a_point_read_does_not_observe_a_removal_in_another_collection() {
+    let mut plan = fixture();
+    // Keep only the point read. The grouping function of the fixture
+    // declares a single source for its row argument.
+    plan.templates.clear();
+    plan.views.clear();
+    plan.handlers.clear();
+    plan.interface = Default::default();
+    plan.functions.clear();
+    plan.relations.insert(CHILD, plan.relations[&REL].clone());
+    plan.queries = [(DETAIL, point_query())].into();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("other".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut w = world(&labels);
+    let target = RowKey {
+        relation: CHILD,
+        ..key(&identity, 1)
+    };
+    w.existence.insert(CHILD, private.clone());
+    w.tombstones.insert(target.clone(), private.clone());
+    let read = |w: &World, labels: &mut LabelDictionary, target: RowKey| {
+        let args = [Datum::new(
+            Value::Reference(Reference::Row(target)),
+            labels.public(),
+        )];
+        Evaluator::new(
+            &verified,
+            w,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .query(DETAIL, &args, labels, 10000, &mut EvalCounters::default())
+    };
+    let cached = key(&identity, 2);
+    w.rows.insert(
+        cached.clone(),
+        Row {
+            existence: labels.public(),
+            fields: [(KEY, Datum::new(Value::Int(7), labels.public()))].into(),
+        },
+    );
+    let found = read(&w, &mut labels, cached.clone()).unwrap();
+    assert_ne!(*found.rows[0].record.value, Value::Undefined);
+    w.omitted.insert(cached.clone(), ());
+    for row in [target, cached.clone()] {
+        let result = read(&w, &mut labels, row).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(*result.rows[0].record.value, Value::Undefined);
+        assert_eq!(result.existence, labels.public());
+    }
+    w.existence.insert(REL, private);
+    assert!(matches!(
+        read(&w, &mut labels, cached),
+        Err(Refusal::Refused)
+    ));
 }
