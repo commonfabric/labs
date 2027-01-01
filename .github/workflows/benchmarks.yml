@@ -106,6 +106,18 @@ jobs:
             tasks/add-topics-engine-benchmarks.ts \
             "$RUNNER_TEMP/topics-figures.jsonl" bench-results/results.json
 
+      # How the information-flow check of a write grows with the number of
+      # different labels among the rows that the write reads.
+      - name: 🏋️ Time the information-flow check
+        timeout-minutes: 15
+        run: |
+          cargo run --manifest-path runtime/core/Cargo.toml --release --locked \
+            -p commonfabric-core-workloads --example gate-a -- labels \
+            > "$RUNNER_TEMP/labels.jsonl"
+          deno run --allow-read --allow-write \
+            tasks/add-label-check-benchmarks.ts \
+            "$RUNNER_TEMP/labels.jsonl" bench-results/results.json
+
       # What a pattern's author waits for, with release builds of cf, its server
       # and the compiler. The Topics page below uses the same builds.
       - name: 🏋️ Time compiling and installing patterns
@@ -131,10 +143,49 @@ jobs:
         timeout-minutes: 45
         run: |
           deno task bench-row-demos --suite topics --only browser \
-            --topics-sizes 4800 --rtt-ms 28 --mbps 15 --iterations 7 \
-            --history "$RUNNER_TEMP/topics.jsonl"
+            --topics-sizes 4800 --generated-only --rtt-ms 28 --mbps 15 \
+            --iterations 7 --shell --history "$RUNNER_TEMP/topics.jsonl"
           deno run --allow-read --allow-write tasks/add-topics-benchmarks.ts \
             "$RUNNER_TEMP/topics.jsonl" bench-results/results.json
+
+      # Opens FabriChat, Lunch Poll and Home in the web shell on the same
+      # connection as the Topics page, with a second page beside each.
+      - name: 🏋️ Time FabriChat, Lunch Poll and Home
+        timeout-minutes: 30
+        run: |
+          deno task bench-apps --iterations 7 --output "$RUNNER_TEMP/apps.json"
+          deno run --allow-read --allow-write tasks/add-app-benchmarks.ts \
+            "$RUNNER_TEMP/apps.json" bench-results/results.json
+
+      # Visits the site as a new person, each time with an empty browser, on the
+      # same connection. The person makes an identity, a profile and a first room.
+      - name: 🏋️ Time a person's first visit
+        timeout-minutes: 15
+        run: |
+          deno task bench-first-visit --iterations 7 \
+            --output "$RUNNER_TEMP/first-visit.json"
+          deno run --allow-read --allow-write \
+            tasks/add-first-visit-benchmarks.ts \
+            "$RUNNER_TEMP/first-visit.json" bench-results/results.json
+
+      # Ten people cast 100 votes at once, four people send eight messages at once,
+      # and people edit shared notes at a fixed rate.
+      - name: 🏋️ Time several people writing at once
+        timeout-minutes: 30
+        run: |
+          deno task bench-writers --iterations 7 \
+            --output "$RUNNER_TEMP/writers.json"
+          deno run --allow-read --allow-write tasks/add-writer-benchmarks.ts \
+            "$RUNNER_TEMP/writers.json" bench-results/results.json
+
+      # One person edits a shared note that 10 or 60 other people have open.
+      - name: 🏋️ Time an edit that many people watch
+        timeout-minutes: 10
+        run: |
+          deno task bench-watchers --output "$RUNNER_TEMP/watchers.json"
+          deno run --allow-env --allow-read --allow-write \
+            tasks/add-watcher-benchmarks.ts \
+            "$RUNNER_TEMP/watchers.json" bench-results/results.json
 
       # Opens pattern pages in the web shell and presses their controls. The times
       # join the report. The counts of rows, bytes and writes are the same on any

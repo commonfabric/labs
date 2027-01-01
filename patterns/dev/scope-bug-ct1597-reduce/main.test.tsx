@@ -164,7 +164,7 @@ export const forms =
       owner.sees(subject.options, [{ title: "Soup", addedByName: "Ada" }]),
       owner.presses(button("Love Soup")),
       reader.sees(subject.voteCount, 1),
-      reader.sends(subject.resetVotes, {}).refused("policy"),
+      reader.sends(subject.resetVotes, {}).refused("role"),
       owner.sees(subject.voteCount, 1),
     ];
   });

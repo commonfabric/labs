@@ -1,8 +1,7 @@
 //! Values and references crossing the verified execution boundary.
 
 use std::{
-    cell::RefCell,
-    collections::BTreeSet,
+    cell::{OnceCell, RefCell},
     fmt,
     rc::{Rc, Weak},
 };
@@ -14,7 +13,9 @@ use commonfabric_core_kernel::{
 
 use super::QueryCursor;
 
-/// RULING-PENDING(LABEL-105) The upload channel binds the server's
+/// The evidence of how a file came into its space, bound to its digest. For a
+/// picture that was added by its address it says so, and not from where.
+/// RULING-PENDING(LABEL-105) The channel of an upload binds the server's
 /// receipt identifier to this digest and space across same-space copies.
 pub fn file_evidence(
     file: &commonfabric_core_store::schema::BlobRef,
@@ -29,7 +30,12 @@ pub fn file_evidence(
     }
     let upload = file.upload.as_ref()?;
     Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
-        channel: format!("upload/{}", hex(&upload.id)),
+        channel: if upload.from_address {
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/170
+            "picture-address".into()
+        } else {
+            format!("upload/{}", hex(&upload.id))
+        },
         audience: hex(&file.space),
         received_at: upload.received_at.to_string(),
         value_digest: hex(&file.hash),
@@ -68,6 +74,9 @@ pub(super) struct LocalCollection {
     pub datum: Datum,
     pub index: Option<Box<CollectionIndex>>,
     pub capacity: usize,
+    /// One deepest element explains the array's cached height, even after a pop.
+    pub deepest: Option<Datum>,
+    pub depth: OnceCell<Rc<Value>>,
     // A large relation stays as ordered keys with per-occurrence labels.
     // Only indexed access or a bounded slice produces a value.
     pub rows: Option<ScanRows>,
@@ -81,17 +90,32 @@ impl LocalCollection {
             Value::Reason(_) => 0,
             _ => unreachable!(),
         };
+        let deepest = match &*datum.value {
+            Value::Array(items) => items.iter().max_by_key(|item| item.height).cloned(),
+            _ => None,
+        };
         Self {
             datum,
+            deepest,
+            depth: OnceCell::new(),
             index: None,
             rows: None,
             capacity,
         }
     }
+
+    pub fn append_child(&mut self, child: &Datum) {
+        if child.height >= self.datum.height {
+            self.deepest = Some(child.clone());
+            self.depth.take();
+            self.datum.height = child.height + 1;
+        }
+        self.datum.nested_aliases |= child.has_aliases();
+    }
 }
 
 /// The height histogram lets a replacement lower the collection's depth.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct CollectionIndex {
     pub positions: PlanTable<ScalarKey, usize>,
     pub scanned: usize,
@@ -184,6 +208,8 @@ pub struct Datum {
     // Put the discriminant niche first on Wasm so Option and Result
     // can copy the remaining fields together.
     nested_aliases: bool,
+    /// Not meaningful in a part of a container that has an `alias`: the
+    /// collection behind the alias has the data (`held`).
     pub value: Rc<Value>,
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
@@ -259,6 +285,31 @@ impl Datum {
         }
     }
 
+    /// The same value with another label.
+    pub(super) fn with_label(&self, label: TimedLabel) -> Self {
+        Self {
+            value: self.value.clone(),
+            label,
+            query_cursor: self.query_cursor.clone(),
+            height: self.height,
+            nested_aliases: self.nested_aliases,
+            alias: self.alias.clone(),
+        }
+    }
+
+    /// Labels a value that has no parts, and that other data can share.
+    pub(super) fn leaf(value: Rc<Value>, label: TimedLabel) -> Self {
+        debug_assert!(value.children().next().is_none());
+        Self {
+            value,
+            label,
+            query_cursor: None,
+            height: 0,
+            nested_aliases: false,
+            alias: None,
+        }
+    }
+
     /// Record a projected occurrence without retaining provider sort fields.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_occurrence(&mut self, id: commonfabric_core_ir::identity::Id, position: u64) {
@@ -290,9 +341,13 @@ impl Datum {
         (self.height, self.nested_aliases) = self.value.shape();
     }
 
-    pub(super) fn append_child(&mut self, child: &Datum) {
-        self.height = self.height.max(child.height + 1);
-        self.nested_aliases |= child.has_aliases();
+    /// Compares what equality leaves out, except for the collections that the
+    /// two values are aliases of.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn same_shape(&self, other: &Self) -> bool {
+        self.height == other.height
+            && self.nested_aliases == other.nested_aliases
+            && self.query_cursor == other.query_cursor
     }
 
     pub(super) fn has_aliases(&self) -> bool {
@@ -432,17 +487,55 @@ impl Value {
         }
         full {
             /// Visits the children in the value's deterministic structural order.
-            pub(crate) fn children(&self) -> Box<dyn Iterator<Item = &Datum> + '_> {
+            pub(crate) fn children(&self) -> Children<'_> {
                 match self {
-                    Value::Record(fields) => Box::new(fields.values()),
-                    Value::Object(fields) => Box::new(fields.iter().map(|(_, value)| value)),
-                    Value::Array(values) | Value::Set(values) => Box::new(values.iter()),
-                    Value::Map(entries) => Box::new(entries.iter().flat_map(|(k, v)| [k, v])),
+                    Value::Record(fields) => Children::Fields(fields.values()),
+                    Value::Object(fields) => Children::Named(fields.iter()),
+                    Value::Array(values) | Value::Set(values) => Children::Items(values.iter()),
+                    Value::Map(entries) => Children::Entries(None, entries.iter()),
                     Value::Union { payload, .. } | Value::Some(payload) => {
-                        Box::new(std::iter::once(payload))
+                        Children::One(Some(payload))
                     }
-                    Value::Reference(Reference::Pattern { bindings, .. }) => Box::new(bindings.values()),
-                    _ => Box::new(std::iter::empty()),
+                    Value::Reference(Reference::Pattern { bindings, .. }) => {
+                        Children::Bindings(bindings.values())
+                    }
+                    _ => Children::One(None),
+                }
+            }
+        }
+    }
+}
+
+commonfabric_core_oplib::select_build! {
+    browser {}
+    full {
+        /// The parts of one value. Most values have none, and finding that out
+        /// allocates nothing.
+        pub(crate) enum Children<'a> {
+            One(Option<&'a Datum>),
+            Items(std::slice::Iter<'a, Datum>),
+            Fields(std::collections::btree_map::Values<'a, u32, Datum>),
+            Named(std::slice::Iter<'a, (Text, Datum)>),
+            /// A value whose key was the last part, and the entries after it.
+            Entries(Option<&'a Datum>, std::slice::Iter<'a, (Datum, Datum)>),
+            Bindings(std::collections::btree_map::Values<'a, InputId, Datum>),
+        }
+
+        impl<'a> Iterator for Children<'a> {
+            type Item = &'a Datum;
+
+            fn next(&mut self) -> Option<&'a Datum> {
+                match self {
+                    Self::One(part) => part.take(),
+                    Self::Items(items) => items.next(),
+                    Self::Fields(fields) => fields.next(),
+                    Self::Named(fields) => fields.next().map(|(_, value)| value),
+                    Self::Entries(value, entries) => value.take().or_else(|| {
+                        let (key, next) = entries.next()?;
+                        *value = Some(next);
+                        Some(key)
+                    }),
+                    Self::Bindings(bindings) => bindings.next(),
                 }
             }
         }
@@ -464,7 +557,7 @@ pub(crate) fn join_nested_labels<'a>(
 ) -> Result<TimedLabel, KernelFault> {
     let mut pending = Vec::from_iter(values);
     // A list can hold one value many times. What that holds is read once.
-    let mut shared = BTreeSet::new();
+    let mut shared = super::Seen::default();
     while let Some(value) = pending.pop() {
         label = labels.join_ids(&label, &value.label)?;
         if Rc::strong_count(&value.value) == 1 || shared.insert(Rc::as_ptr(&value.value)) {
@@ -874,6 +967,30 @@ fn same_key_compares_ordered_collections_and_tagged_payloads_without_labels() {
 }
 
 #[test]
+fn the_evidence_of_a_picture_from_an_address_does_not_name_the_upload() {
+    use commonfabric_core_store::schema::{BlobRef, Upload};
+    let channel = |from_address| {
+        let file = BlobRef {
+            space: [1; 32],
+            hash: [2; 32],
+            media_type: "image/png".into(),
+            size: 5,
+            upload: Some(Box::new(Upload {
+                id: [3; 32],
+                received_at: 7,
+                from_address,
+            })),
+        };
+        match file_evidence(&file) {
+            Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel { channel, .. })) => channel,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(channel(false), format!("upload/{}", "03".repeat(32)));
+    assert_eq!(channel(true), "picture-address");
+}
+
+#[test]
 fn same_key_uses_blob_identity_without_upload_evidence() {
     use commonfabric_core_store::schema::{BlobRef, Upload};
 
@@ -885,6 +1002,7 @@ fn same_key_uses_blob_identity_without_upload_evidence() {
         upload: Some(Box::new(Upload {
             id: [3; 32],
             received_at: 7,
+            from_address: false,
         })),
     };
     let blob = |file| Value::Blob(Box::new(file));

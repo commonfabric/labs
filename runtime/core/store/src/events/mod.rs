@@ -128,6 +128,7 @@ impl AdmittedEvent {
             evidence,
             admitted_at_ms,
             random_seed,
+            provenance: None,
         }
     }
 }
@@ -407,6 +408,19 @@ impl ReadAdmission {
             },
             |(_, ingress)| Ok(ingress.allocate()),
         )
+    }
+
+    /// Assigns the next reserved identity to an internal event.
+    pub fn reserve_internal(
+        &mut self,
+        principal: PrincipalId,
+        target: EventTarget,
+    ) -> Option<InternalEvent> {
+        Some(InternalEvent {
+            ingress: self.ingress.allocate()?,
+            principal,
+            target,
+        })
     }
 
     /// Counts the consecutive IDs available without another reservation.

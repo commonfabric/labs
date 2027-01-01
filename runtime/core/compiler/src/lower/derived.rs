@@ -40,7 +40,7 @@ impl Lower<'_, '_> {
         })
     }
 
-    /// A member insertion passes the same two columns as a list projection.
+    /// A member insertion passes the columns declared by the handler.
     pub(super) fn member_rule(&mut self, frame: &Frame, handler: HandlerId) -> Result<()> {
         let row_type = self.plan.handlers[&handler].argument_row_type;
         let id = u32::MAX - handler.0;
@@ -263,6 +263,7 @@ impl Lower<'_, '_> {
         let settled = receive.param(response);
         self.sinks.push(Sink {
             write: false,
+            observes_replaced: false,
             direct: None,
             site: receive.site(),
             name: format!("response from {sink}"),
@@ -272,6 +273,7 @@ impl Lower<'_, '_> {
             earlier: Rc::default(),
             destination: Trace::new(),
             ceiling: vec![],
+            writers: None,
             dynamic: true,
         });
         let published = receive.push(

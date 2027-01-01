@@ -103,7 +103,6 @@ struct Opened {
 pub struct Sandbox {
     work: PathBuf,
     settings: Settings,
-    release: Label,
     session: Arc<Mutex<Session>>,
 }
 
@@ -161,16 +160,8 @@ impl Sandbox {
         Ok(Self {
             work: work.into(),
             settings,
-            release: Label::default(),
             session: Default::default(),
         })
-    }
-
-    /// A networked guest without a configured release can receive only
-    /// public inputs. An offline guest needs no network release.
-    pub fn with_release(mut self, release: Label) -> Self {
-        self.release = release;
-        self
     }
 }
 
@@ -201,15 +192,7 @@ impl Provider for Sandbox {
                 );
             let runtime = Arc::new(runtime);
             let network = !matches!(profile.network, NetworkPosture::None {});
-            let release =
-                (network || opening.entry.destination.is_some()).then(|| self.release.clone());
-            let driver = Driver::new(
-                runtime.clone(),
-                mounts,
-                profile.enforcement,
-                &self.work,
-                release,
-            )?;
+            let driver = Driver::new(runtime.clone(), mounts, profile.enforcement, &self.work)?;
             self.session.lock().unwrap().opened = Some(Arc::new(Opened {
                 runtime,
                 driver: tokio::sync::Mutex::new(driver),
@@ -247,6 +230,26 @@ impl Provider for Sandbox {
             "bash" => EffectClass::External,
             _ => EffectClass::Change,
         }
+    }
+
+    fn call_inputs<'a>(
+        &'a self,
+        tool: &'a ToolName,
+        input: &'a Value,
+        context: &'a harness_records::CallContext,
+    ) -> BoxFuture<'a, Result<Option<Label>, Fault>> {
+        Box::pin(async move {
+            let opened = self
+                .session
+                .lock()
+                .unwrap()
+                .opened
+                .clone()
+                .ok_or_else(|| fault("The sandbox is closed."))?;
+            let driver = opened.driver.lock().await;
+            Ok(Request::new(tool.as_str(), input, context, &driver.mounts)
+                .map(|request| driver.inputs(&request)))
+        })
     }
 
     fn invoke<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<ToolOutcome, Fault>> {

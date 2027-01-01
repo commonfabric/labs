@@ -28,7 +28,7 @@ impl RowChange {
     /// Whether the row was made or removed, or got other readers or another
     /// expiry. A change of its fields alone does none of that.
     pub(super) fn reshapes(&self) -> bool {
-        let header = |row: &Row| (row.labels.existence, row.expiry);
+        let header = |row: &Row| (row.owner, row.partition, row.labels.existence, row.expiry);
         self.before.as_ref().map(header) != self.after.as_ref().map(header)
     }
 }
@@ -79,6 +79,7 @@ impl BatchView<'_> {
 /// The handler's view of preceding accepted writes and on-demand derivation.
 pub struct OverlayView<'a> {
     pub(super) classes: &'a [(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)],
+    pub(super) part_text: &'a [super::PartEdit],
     pub(super) owned: &'a [([u8; 32], super::OwnedWrite)],
     pub(super) current: &'a super::QueuedEvent,
     pub(super) replay_text: Option<&'a [super::PlaneRecord]>,
@@ -97,6 +98,22 @@ impl OverlayView<'_> {
         &self,
     ) -> &[(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)] {
         self.classes
+    }
+
+    /// Reads the last accepted edit of a part in this batch.
+    pub fn part_text(&self, target: &super::PartEdit) -> Option<&crate::instances::Labeled> {
+        self.part_text
+            .iter()
+            .rev()
+            .find(|edit| {
+                edit.field == target.field
+                    && edit.instance == target.instance
+                    && edit.principal == target.principal
+                    && edit.write.owner == target.write.owner
+                    && edit.write.lineage == target.write.lineage
+                    && edit.write.site == target.write.site
+            })
+            .map(|edit| &edit.write.value)
     }
 
     /// Returns only accepted writes from the current principal's partition.
@@ -248,6 +265,8 @@ fn partition_position(base: &SpacePositions, partition: u32) -> u64 {
 pub(super) struct BatchRows {
     pub(super) sender_origins: crate::binding::sender::Origins,
     pub(super) changes: BTreeMap<RowKey, RowChange>,
+    pub(super) personal_columns: BTreeSet<RowKey>,
+    pub(super) parts: BTreeSet<([u8; 32], u32)>,
     /// Mutated rows that were absent at both ends of the batch diff.
     pub(super) transient_deletes: BTreeSet<RowKey>,
     pub(super) touched: BTreeMap<u32, Option<[u8; 32]>>,
@@ -361,4 +380,45 @@ fn change_entry<'a>(
             )
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reference_follows_a_change_of_owner_or_partition() {
+        let row = Row {
+            id: [1; 32],
+            partition: 0,
+            owner: [2; 32],
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 1,
+            occurrence: None,
+            fields: Default::default(),
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: Default::default(),
+        };
+        let changed = |after| {
+            RowChange {
+                before: Some(row.clone()),
+                after: Some(after),
+            }
+            .reshapes()
+        };
+        let mut edited = row.clone();
+        edited.fields.insert(1, crate::schema::Value::Int(7));
+        assert!(!changed(edited));
+        assert!(changed(Row {
+            owner: [3; 32],
+            ..row.clone()
+        }));
+        assert!(changed(Row {
+            partition: 1,
+            ..row.clone()
+        }));
+    }
 }

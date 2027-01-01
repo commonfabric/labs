@@ -1,6 +1,7 @@
 //! Call targets, callback contexts and the write effect of a checked body.
 use super::*;
 use crate::bytes::{is_utf8, options as byte_options};
+use crate::resolve::Body;
 use commonfabric_core_ir::http::{MAX_RESPONSE_HEADERS, refused_response_header};
 type Args<'a> = [&'a Expression<'a>];
 impl<'a> Checker<'a, '_> {
@@ -148,7 +149,7 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<Ty> {
         let s = call.span;
         let args = self.args(&call.arguments);
-        // Admit only the two complete forms so no clock or host Date
+        // Recognize only complete calls on the global `Date`. No host
         // object enters the value language.
         if call.type_arguments.is_none()
             && !call.optional
@@ -160,6 +161,15 @@ impl<'a> Checker<'a, '_> {
                 m.property.name.as_str(),
                 args.as_slice(),
             ) {
+                (Expression::Identifier(id), "now", [])
+                    if id.name == "Date" && self.symbol(id).is_none() =>
+                {
+                    let key = (self.file.clone(), s.start, s.end);
+                    self.facts
+                        .calls
+                        .insert(key, (call, T::Builtin("Date.now".into()), vec![]));
+                    return Ok(T::Number);
+                }
                 (Expression::Identifier(id), "parse", [iso])
                     if id.name == "Date" && self.symbol(id).is_none() =>
                 {
@@ -250,7 +260,15 @@ impl<'a> Checker<'a, '_> {
                 (self.file.clone(), s.start, s.end),
                 (call, (**target).clone(), vec![]),
             );
-            return Ok(self.method(obj, n, call, &args, s, expected)?.optional());
+            let result = self.method(obj, n, call, &args, s, expected)?;
+            if n == "map" && !result.placed_list() {
+                return Err(self.error(
+                    s,
+                    "`?.` before a list can only make elements of a page. Write \
+                     `(s.topic?.items ?? []).map(…)` for other values",
+                ));
+            }
+            return Ok(result.optional());
         }
         if let T::Generic(k) = callee {
             callee = self.generic(k, &ts, &args, s)?
@@ -260,7 +278,7 @@ impl<'a> Checker<'a, '_> {
         if matches!(&callee, T::Author(n) if n == "pattern") {
             match ts.len() {
                 0 => {
-                    let [cb] = args.as_slice() else {
+                    let ([cb] | [cb, _]) = args.as_slice() else {
                         return Err(self.bad(s, "expected one pattern function"));
                     };
                     let outer = std::mem::take(&mut self.attributes);
@@ -364,7 +382,14 @@ impl<'a> Checker<'a, '_> {
                     _ => Err(self.error(s, "invalid scalar conversion")),
                 }
             }
-            (T::Function(ps, r, effect), _) if ps.len() == args.len() => {
+            (T::Function(ps, r, effect), _)
+                if ps
+                    .get(args.len()..)
+                    .is_some_and(|rest| rest.iter().all(|p| matches!(p, T::Optional(_)))) =>
+            {
+                if args.len() < ps.len() {
+                    self.leaves_out_optional(call, args.len(), s)?;
+                }
                 for (p, x) in ps.iter().zip(args) {
                     self.checked(x, p)?;
                 }
@@ -400,7 +425,10 @@ impl<'a> Checker<'a, '_> {
             }
             (T::Pattern(input, output), [x]) => {
                 let arguments = self.instance_arguments(x, &input, s)?;
-                self.checked(x, &arguments)?;
+                let given = self.checked(x, &arguments)?;
+                let given = given.fields().into_iter().flat_map(|f| f.keys().cloned());
+                let given = given.collect();
+                self.facts.given.insert((self.file.clone(), s.start), given);
                 match call.callee.get_inner_expression() {
                     Expression::Identifier(id) => self.application(s.start, id, None),
                     Expression::StaticMemberExpression(m) => {
@@ -413,9 +441,107 @@ impl<'a> Checker<'a, '_> {
                 Ok(T::Instance(output))
             }
             (T::Method(obj, n), _) => self.method(&obj, &n, call, args, s, expected),
-            _ => Err(self.error(s, "wrong number of arguments or target is not callable")),
+            (T::Function(ps, ..), _) => {
+                let needed = ps
+                    .iter()
+                    .rposition(|p| !matches!(p, T::Optional(_)))
+                    .map_or(0, |last| last + 1);
+                let takes = match ps.len() {
+                    all if all == needed => format!("{all}"),
+                    all => format!("{needed} to {all}"),
+                };
+                let given = args.len();
+                Err(self.error(
+                    s,
+                    &format!("wrong number of arguments: the function takes {takes}, not {given}"),
+                ))
+            }
+            _ => Err(self.error(s, "the target of the call is not callable")),
         }
     }
+
+    /// Reads the options of a pattern. Their values are part of the plan, so
+    /// they are written out where the pattern is declared.
+    fn pattern_options(&mut self, options: &'a Expression<'a>, pattern: Span) -> Result<()> {
+        let stated = match options.get_inner_expression() {
+            Expression::ObjectExpression(object) => match object.properties.as_slice() {
+                [ObjectPropertyKind::ObjectProperty(option)] => {
+                    !option.computed
+                        && option.key.is_specific_static_name("runtimeUpdates")
+                        && matches!(
+                            option.value.get_inner_expression(),
+                            Expression::StringLiteral(value) if value.value == "never-relax"
+                        )
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !stated {
+            return Err(self.error(
+                options.span(),
+                "the only option of a pattern is `{ runtimeUpdates: \"never-relax\" }`",
+            ));
+        }
+        self.facts
+            .never_relax
+            .insert((self.file.clone(), pattern.start));
+        Ok(())
+    }
+
+    /// Refuses a call that leaves out a parameter without `?` and without a
+    /// default, also if its type admits `undefined`, as TypeScript does.
+    fn leaves_out_optional(
+        &self,
+        call: &'a CallExpression<'a>,
+        given: usize,
+        s: Span,
+    ) -> Result<()> {
+        let unknown = || {
+            self.bad(
+                s,
+                "pass all arguments when the parameter declaration is unknown",
+            )
+        };
+        let Expression::Identifier(id) = call.callee.get_inner_expression() else {
+            return Err(unknown());
+        };
+        let mut origin = self.origin(id);
+        let mut names = 0;
+        let parameters = loop {
+            names += 1;
+            let Some(Origin::Local(file, symbol)) = origin else {
+                return Err(unknown());
+            };
+            let source = &self.sources[file.as_str()];
+            match source.decls.get(&symbol) {
+                Some(AstKind::Function(function)) => break &function.params,
+                // The annotation of a variable declares the parameters instead.
+                Some(AstKind::VariableDeclarator(v)) if v.type_annotation.is_none() => {
+                    match v.init.as_ref().map(Expression::get_inner_expression) {
+                        Some(Expression::ArrowFunctionExpression(function)) => {
+                            break &function.params;
+                        }
+                        Some(Expression::FunctionExpression(function)) => break &function.params,
+                        // Another name of the function.
+                        Some(Expression::Identifier(id)) if names < 32 => {
+                            origin = self.origin_in(&file, id);
+                        }
+                        _ => return Err(unknown()),
+                    }
+                }
+                _ => return Err(unknown()),
+            }
+        };
+        let mut left_out = parameters.items.iter().skip(given);
+        if left_out.all(|p| p.optional || p.initializer.is_some()) {
+            return Ok(());
+        }
+        let message = "the call leaves out an argument whose parameter has no `?` and no default. \
+                       Write `?` after the name of the parameter, or pass `undefined`";
+        Err(self.error(s, message))
+    }
+
     fn pattern_input(&mut self, cb: &'a Expression<'a>) -> Result<Ty> {
         let missing = || {
             self.bad(
@@ -592,30 +718,31 @@ impl<'a> Checker<'a, '_> {
         Ok(((*r).clone(), (w != Effect::PURE).then_some(write)))
     }
     fn effect_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            span.start as usize,
-            "EFFECT-21",
-            message,
-        )
+        self.source().error(&self.file, span, "EFFECT-21", message)
     }
 
-    /// The type of `get` in `response?.headers.get(name)` and of `at` in
-    /// `text.match(regexp)?.at(1)`. No other method can be called in an optional
-    /// chain.
+    /// The type of `get` in `response?.headers.get(name)`, of `at` in
+    /// `text.match(regexp)?.at(1)`, and of `map` in `s.topic?.items.map(item)`,
+    /// where `topic` is an instance. No other method can be called in an
+    /// optional chain.
     fn optional_method(&mut self, call: &'a CallExpression<'a>) -> Result<Option<Ty>> {
         let Some(m) = call.callee.as_member_expression() else {
             return Ok(None);
         };
-        let named = matches!(m.static_property_name(), Some("get" | "at"));
-        if !named || !crate::frontend::chain_links(m)[0].optional() {
+        let name = m.static_property_name();
+        let first = crate::frontend::chain_links(m)[0];
+        if !matches!(name, Some("get" | "at" | "map")) || !first.optional() {
+            return Ok(None);
+        }
+        let lists = name == Some("map");
+        if lists && !self.expr(first.object(), None)?.shows_instance() {
             return Ok(None);
         }
         let callee = self.chain(m)?;
         let known = matches!(&callee, T::Optional(method)
-            if matches!(&**method, T::Method(owner, _)
-                if matches!(**owner, T::Headers(_) | T::Match(_))));
+        if matches!(&**method, T::Method(owner, _)
+            if lists && matches!(**owner, T::Array(..))
+                || !lists && matches!(**owner, T::Headers(_) | T::Match(_))));
         if !known {
             return Ok(None);
         }
@@ -757,9 +884,9 @@ impl<'a> Checker<'a, '_> {
                 ),
                 _ => self.error(
                     site,
-                    "A view or derived value cannot call a function that uses htmlToMarkdown, \
-                     which runs only on the server. Move the call to a handler, and store the \
-                     result.",
+                    "A view or derived value cannot call a function that uses htmlToMarkdown or \
+                     parseMail, which run only on the server. Move the call to a handler, and \
+                     store the result.",
                 ),
             };
         }
@@ -818,13 +945,11 @@ impl<'a> Checker<'a, '_> {
                 T::Guest(declaration, contract.clone().into())
             }
             ("open", [] | [_], [target]) => {
-                if !self
-                    .facts
-                    .handler_returns
-                    .remove(&(self.file.clone(), s.start, s.end))
-                {
+                let key = (self.file.clone(), s.start, s.end);
+                let Some(opened) = self.facts.handler_returns.get_mut(&key) else {
                     return Err(self.error(s, "return open directly from a handler"));
-                }
+                };
+                *opened = true;
                 let t = self.expr(target, None)?;
                 if !matches!(t, T::Instance(_) | T::Row(..) | T::Ref(_) | T::Record(_)) {
                     return Err(self.error(s, "open expects a row or instance"));
@@ -832,26 +957,28 @@ impl<'a> Checker<'a, '_> {
                 t
             }
             ("handler", [event, state], [cb]) => {
-                let direct_return = if let Expression::ArrowFunctionExpression(arrow) = cb
-                    && !arrow.expression
-                    && let Some(value) = crate::resolve::Body::arrow(arrow).last_returned()
-                {
-                    let span = value.get_inner_expression().span();
-                    let key = (self.file.clone(), span.start, span.end);
-                    self.facts.handler_returns.insert(key.clone());
-                    Some(key)
-                } else {
-                    None
+                let body = match cb.without_parentheses() {
+                    Expression::ArrowFunctionExpression(f) => Some(Body::arrow(f)),
+                    Expression::FunctionExpression(f) => Body::function(f),
+                    _ => None,
                 };
+                let returned: Vec<_> = body
+                    .map_or_else(Vec::new, Body::return_values)
+                    .into_iter()
+                    .map(|value| {
+                        let span = value.get_inner_expression().span();
+                        (self.file.clone(), span.start, span.end)
+                    })
+                    .collect();
+                let nested =
+                    !returned.is_empty() && body.is_some_and(|body| body.last_returned().is_none());
+                for key in &returned {
+                    self.facts.handler_returns.insert(key.clone(), false);
+                }
                 self.stored(event, s, "event")?;
                 let context = self.named(Origin::Author("HandlerContext".into()), &[], s)?;
                 let fields = self.state(state, s)?;
-                let params = match cb.without_parentheses() {
-                    Expression::ArrowFunctionExpression(f) => Some(&f.params),
-                    Expression::FunctionExpression(f) => Some(&f.params),
-                    _ => None,
-                };
-                if let Some(first) = params.and_then(|params| params.items.first()) {
+                if let Some(first) = body.and_then(|body| body.params.items.first()) {
                     for id in first.pattern.get_binding_identifiers() {
                         let key = self.key(id)?;
                         self.events.insert(key);
@@ -861,10 +988,48 @@ impl<'a> Checker<'a, '_> {
                 let result = self.callback(cb, &[event.clone(), fields, context], None);
                 self.result_unused = false;
                 let (result, _) = result?;
-                let opened =
-                    direct_return.is_some_and(|key| !self.facts.handler_returns.remove(&key));
-                if !opened && !matches!(result, T::Void | T::Undefined) && !decodable(&result) {
+                let mut opened = false;
+                let mut plain = None;
+                for key in returned {
+                    if self.facts.handler_returns.remove(&key) == Some(true) {
+                        opened = true;
+                    } else if !matches!(
+                        self.facts.expressions.get(&key),
+                        Some(T::Undefined | T::Void)
+                    ) {
+                        plain = Some(Span::new(key.1, key.2));
+                    }
+                }
+                if opened {
+                    let target = match &result {
+                        T::Optional(target) => &**target,
+                        target => target,
+                    };
+                    if matches!(target, T::Union(_)) {
+                        plain = plain.or(Some(s));
+                    }
+                    if let Some(span) = plain {
+                        return Err(self.error(span, OPENS_ONE_TYPE));
+                    }
+                }
+                if opened {
+                    self.facts
+                        .opened_handlers
+                        .insert((self.file.clone(), s.start));
+                } else if !matches!(result, T::Void | T::Undefined) && !handler_result(&result) {
                     return Err(self.error(s, "handler results must be plain data"));
+                }
+                if let Some(body) = body
+                    && (nested
+                        || self
+                            .facts
+                            .several_ends
+                            .contains(&(self.file.clone(), body.body.span.start)))
+                    && !matches!(result, T::Void | T::Undefined)
+                {
+                    self.facts
+                        .handler_results
+                        .insert((self.file.clone(), s.start), result);
                 }
                 T::Handler(
                     event.clone().into(),
@@ -878,7 +1043,10 @@ impl<'a> Checker<'a, '_> {
                     .into(),
                 )
             }
-            ("pattern", [input] | [input, _], [cb]) => {
+            ("pattern", [input] | [input, _], [cb] | [cb, _]) => {
+                if let [_, options] = args {
+                    self.pattern_options(options, s)?;
+                }
                 let ctx = self.named(Origin::Author("PatternContext".into()), &[], s)?;
                 let state = self.state(input, s)?;
                 if let Some(output) = ts.get(1) {
@@ -957,6 +1125,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 T::Array(row.into(), Mode::Readonly)
             }
+            ("space", [], []) => T::Builtin("space".into()),
             ("myRole" | "members", [], [] | [_]) => {
                 if let [reference] = args
                     && !matches!(
@@ -976,7 +1145,11 @@ impl<'a> Checker<'a, '_> {
                 if n == "myRole" {
                     role
                 } else {
-                    let mut row = T::record([("role", role), ("subject", T::Principal.optional())]);
+                    let mut row = T::record([
+                        ("role", role),
+                        ("subject", T::Principal.optional()),
+                        ("group", T::String.optional()),
+                    ]);
                     if let T::Record(fields) = &mut row {
                         for field in Rc::make_mut(fields).values_mut() {
                             field.readonly = true;
@@ -1020,6 +1193,11 @@ impl<'a> Checker<'a, '_> {
                 self.change(Effect::SERVER, s);
                 T::String
             }
+            ("parseMail", [], [x]) => {
+                self.checked(x, &T::Bytes)?;
+                self.change(Effect::SERVER, s);
+                self.named(Origin::Author("Mail".into()), &[], s)?
+            }
             ("toVector", [], [x]) => {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;
                 T::Vector(T::Literal("numbers".into()).into())
@@ -1043,7 +1221,7 @@ impl<'a> Checker<'a, '_> {
                 if matches!(ty, T::Optional(_) | T::Undefined) || !json_input(ty) {
                     return Err(self.error(s, &format!("decode {JSON_TYPES}")));
                 }
-                decoded(plain(ty))
+                decoded(plain(ty, &mut |_| ()))
             }
             ("decode", [], [_]) => {
                 return Err(self.error(s, "write the type of the item, as in decode<Order>(item)"));
@@ -1108,6 +1286,17 @@ impl<'a> Checker<'a, '_> {
                         .optional(),
                     ),
                     ("result", result.clone().optional()),
+                    (
+                        "stopClass",
+                        self.union(
+                            commonfabric_core_ir::agent::AgentFailure::ALL
+                                .into_iter()
+                                .map(|c| T::Literal(c.name().into()))
+                                .collect(),
+                            s,
+                        )?
+                        .optional(),
+                    ),
                 ])
             }
             ("generateObject" | "fetchJson", [_], [x])
@@ -1318,6 +1507,32 @@ impl<'a> Checker<'a, '_> {
         s: Span,
         expected: Option<&Ty>,
     ) -> Result<Ty> {
+        if matches!(obj, T::Builtin(name) if name == "space") {
+            match (n, args) {
+                ("take", [subject]) | ("give", [subject, _]) => {
+                    if !matches!(subject.get_inner_expression(), Expression::StringLiteral(l) if l.value == "everyone")
+                    {
+                        self.checked(subject, &T::Principal)?;
+                    }
+                    if let [_, role] = args
+                        && matches!(subject.get_inner_expression(), Expression::StringLiteral(l) if l.value == "everyone")
+                        && matches!(role.get_inner_expression(), Expression::StringLiteral(l) if l.value == "owner")
+                    {
+                        return Err(self.error(s, "everyone cannot be an owner"));
+                    }
+                    if let [_, role] = args
+                        && !matches!(role.get_inner_expression(), Expression::StringLiteral(l) if matches!(l.value.as_str(), "reader" | "writer" | "owner"))
+                    {
+                        return Err(self.error(s, "give expects a literal role"));
+                    }
+                }
+                ("delete" | "leave", []) => {}
+                _ => return Err(self.error(s, "expected give, take, delete or leave on the space")),
+            }
+            self.facts.writes.insert((self.file.clone(), s.start));
+            self.write(s);
+            return Ok(T::Void);
+        }
         let owner = match obj {
             T::Array(_, Mode::Collection) if self.table.members["Collection"].contains_key(n) => {
                 "Collection"
@@ -1957,6 +2172,9 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
+/// Refuses a handler that opens a row and returns something else elsewhere.
+pub(crate) const OPENS_ONE_TYPE: &str = "This handler returns `open(...)`. Every value that it \
+     returns has to be a call of `open`, with rows of one list or instances of one type.";
 /// The end of a message about a type that JSON text cannot hold.
 const JSON_TYPES: &str = "reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result";
 
@@ -1974,22 +2192,36 @@ fn decoded(value: Ty) -> Ty {
     )
 }
 
-/// Returns the type of a decoded value. It holds copies of a row's fields, and
-/// no row.
-fn plain(t: &Ty) -> Ty {
+/// Returns the type of a value that has copies of a row's fields, and no row.
+/// A decoded value is one, and so is a list that another instance offers.
+/// `each` can change a field of a record.
+pub(crate) fn plain(t: &Ty, each: &mut dyn FnMut(&mut Field)) -> Ty {
     match t {
         T::Record(fields) | T::Row(_, fields) => {
             let mut fields = Fields::clone(fields);
             for field in fields.values_mut() {
-                field.ty = plain(&field.ty);
+                field.ty = plain(&field.ty, each);
+                each(field);
             }
             T::Record(fields.into())
         }
-        T::Tuple(items) => T::Tuple(items.iter().map(plain).collect::<Vec<_>>().into()),
-        T::Union(items) => T::Union(items.iter().map(plain).collect::<Vec<_>>().into()),
-        T::Array(t, mode) => T::Array(plain(t).into(), *mode),
-        T::Optional(t) => plain(t).optional(),
-        T::Nullable(t) => T::Nullable(plain(t).into()),
+        T::Tuple(items) => T::Tuple(
+            items
+                .iter()
+                .map(|t| plain(t, each))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        T::Union(items) => T::Union(
+            items
+                .iter()
+                .map(|t| plain(t, each))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        T::Array(t, mode) => T::Array(plain(t, each).into(), *mode),
+        T::Optional(t) => plain(t, each).optional(),
+        T::Nullable(t) => T::Nullable(plain(t, each).into()),
         t => t.clone(),
     }
 }
@@ -2023,6 +2255,19 @@ fn json_input(t: &Ty) -> bool {
             json_input(t)
         }
         _ => decodable(t) && !matches!(t, T::Array(..)),
+    }
+}
+
+/// Accepts plain data. Unlike a model's answer, it can be one of several
+/// records with a literal tag.
+fn handler_result(t: &Ty) -> bool {
+    match t {
+        T::Union(items) => items.iter().all(handler_result),
+        T::Record(fields) | T::Row(_, fields) => fields
+            .values()
+            .all(|f| f.attributes.is_empty() && handler_result(&f.ty)),
+        T::Optional(t) | T::Nullable(t) | T::Array(t, _) => handler_result(t),
+        _ => decodable(t),
     }
 }
 

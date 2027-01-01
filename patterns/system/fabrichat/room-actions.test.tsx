@@ -12,7 +12,7 @@ import { FabriChat } from "./main.tsx";
 
 /** A room shows joined participants, including those who have never posted. */
 export const participants =
-  test("scopes participants to this room and has no member picker", (t) => {
+  test("only an owner picks people, and leaving removes the participant", (t) => {
     const ada = t.owner("Ada");
     const bea = t.writer("Bea");
     const room = FabriChat({
@@ -25,10 +25,27 @@ export const participants =
     return [
       ada.sees(room.participants, [{ name: "Bea" }]),
       bea.sees(room.participants, [{ name: "Bea" }]),
-      ada.lacks(control("cf-principal-input", "", room)),
-      bea.lacks(control("cf-principal-input", "", room)),
-      bea.sends(room.left, undefined),
+      ada.sees(control("cf-person-input", "", room).count, 1),
+      bea.lacks(control("cf-person-input", "", room)),
+      bea.presses(button("Leave", room)),
       ada.sees(room.participants, []),
+    ];
+  });
+
+export const leaveAsReader =
+  test("a reader can leave after joining the roster", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.reader("Ben");
+    const room = FabriChat({
+      attachments: [],
+      members: [
+        { room: "studio", actor: ben, name: "Ben" },
+        { room: "studio", actor: ada, name: "Ada" },
+      ],
+    });
+    return [
+      ben.presses(button("Leave", room)),
+      ada.sees(room.participants, [{ name: "Ada" }]),
     ];
   });
 
@@ -49,7 +66,7 @@ export const join =
       ada.sends(empty.joinAsViewer, undefined),
       ada.sees(empty.participants, []),
       bea.sends(room.joinAsViewer, undefined),
-      reader.sends(room.joinAsViewer, undefined).refused("policy"),
+      reader.sends(room.joinAsViewer, undefined),
       ada.sees(room.participants, []),
       ada.sends(room.joinAsViewer, undefined),
       ada.sees(room.participants, [{ name: "Ada" }]),

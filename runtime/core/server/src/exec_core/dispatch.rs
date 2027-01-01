@@ -14,11 +14,12 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::collaborative::{
     Change as Replacement, Edit as Mapping, Error as Invalid,
 };
-use commonfabric_core_kernel::LabelDictionary;
-use std::collections::VecDeque;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use std::{cell::RefCell, collections::VecDeque};
 
 pub(super) struct Edit<'a> {
     pub input: InputId,
+    pub part: bool,
     pub base: u64,
     pub changes: Vec<Replacement>,
     pub history: &'a collaborative::History,
@@ -36,6 +37,7 @@ pub(super) fn edit_text(
 ) -> HostResult<Result<u64, Invalid>> {
     let Edit {
         input,
+        part,
         base,
         changes,
         history,
@@ -45,7 +47,13 @@ pub(super) fn edit_text(
         return Ok(Err(Invalid::Invalid));
     };
     let field = collaborative::field(plan, address);
-    let version = match overlay.edit_text(result, field, Some(base), changes.clone())? {
+    let version = match overlay.edit_text_of(
+        result,
+        field,
+        Some(base),
+        changes.clone(),
+        part.then_some(plan),
+    )? {
         Ok(version) => version,
         Err(e) => return Ok(Err(e)),
     };
@@ -75,10 +83,10 @@ pub(super) fn edit_text(
         .text
         .get(address)
         .ok_or("Missing text state")?;
-    if version != state.version() + 1 || base < state.floor {
+    if version != state.version() + 1 {
         return Err("Text version mismatch".into());
     }
-    let prior = &state.edits[(base - state.floor) as usize..];
+    let prior = state.since(base).map_err(|_| "Text version mismatch")?;
     let Value::Text(previous) = &*evaluator.world.rows[&address.0].fields[&address.1].value else {
         return Err("Expected text field".into());
     };
@@ -104,6 +112,19 @@ pub(super) struct Edits {
     requests: bool,
     text: Vec<Staged>,
 }
+
+/// Labels of an event's writes that the space does not store yet and may add.
+/// The batch adds them and runs the event again.
+#[derive(Debug)]
+pub(super) struct NewClasses(pub Vec<FactoredLabel>);
+
+impl std::fmt::Display for NewClasses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("New label classes")
+    }
+}
+
+impl std::error::Error for NewClasses {}
 
 impl Edits {
     /// Stages a defaulted singleton on its first edit. The history writer
@@ -242,6 +263,23 @@ impl Edits {
         let partition = partition(actor.principal);
         let dictionary = &projection.dictionary;
         let world = &projection.world;
+        // A row that refers to a new class is never committed, so any number
+        // stands for it until the loop has found the others.
+        let new = RefCell::new(Vec::<FactoredLabel>::new());
+        let incomplete = std::cell::Cell::new(false);
+        let find = |shape: &FactoredLabel| {
+            labels.find_class(shape).or_else(|| {
+                let mut new = new.borrow_mut();
+                if !new.contains(shape) {
+                    new.push(shape.clone());
+                }
+                incomplete.set(true);
+                Some(0)
+            })
+        };
+        let resolve = |label: &TimedLabel| -> HostResult<u32> {
+            find(dictionary.resolve(label)?).ok_or_else(|| "Uninstalled write class".into())
+        };
         let mut initial = BTreeMap::new();
         let mut edits = BTreeSet::new();
         for entry in &self.text {
@@ -274,6 +312,7 @@ impl Edits {
             let before = overlay.get(k, &id)?;
             let state = &host.installations[&instance];
             let owner = if let Some(directory) = &state.selection.directory {
+                // The directory takes the events that write to such a list.
                 if directory.borrowed.contains_key(&r) {
                     return Err("Borrowed collection is read-only".into());
                 }
@@ -292,11 +331,12 @@ impl Edits {
             }
             let Some(data) = world.rows.get(&row_key) else {
                 if before.is_some() {
-                    if plan
-                        .interface
-                        .field_scopes
-                        .iter()
-                        .any(|(column, scope)| column.relation == r && *scope == Scope::PerUser)
+                    if !plan.sub_plans.is_empty()
+                        || plan
+                            .interface
+                            .field_scopes
+                            .iter()
+                            .any(|(column, scope)| column.relation == r && *scope == Scope::PerUser)
                     {
                         result.remove_owned.push(row_key.id);
                     }
@@ -320,11 +360,7 @@ impl Edits {
             {
                 row.issuer = Some(actor.principal.0);
             }
-            let resolve = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
-                labels
-                    .find_class(dictionary.resolve(l)?)
-                    .ok_or_else(|| "Uninstalled write class".into())
-            };
+            incomplete.set(false);
             row.labels.existence = resolve(&data.existence)?;
             row.occurrence = world
                 .row_order
@@ -395,7 +431,8 @@ impl Edits {
                     continue;
                 }
                 // The event may have read less than is stored: it reads a
-                // reference to a removed row as absent (DATA-15).
+                // reference to a removed row as absent (DATA-15) and may
+                // lack the pattern a stored reference names (DATA-72).
                 if !written && row.has_stored(field.0, plan.relations[&r].fields[field].ty.optional)
                 {
                     continue;
@@ -447,7 +484,10 @@ impl Edits {
                         || state.external(r, field)
                 });
             }
-            index_classes(&mut row, &plan.relations[&r], labels)?;
+            // The label of an index follows from the classes of the fields.
+            if !incomplete.get() {
+                index_classes(&mut row, def, labels, find)?;
+            }
             result.upserts.push((k, row));
         }
         for entry in self.text {
@@ -465,17 +505,14 @@ impl Edits {
                 result,
                 &entry,
                 |address| Ok(collaborative::field(plan, address)),
-                |label| {
-                    dictionary
-                        .resolve(label)
-                        .ok()
-                        .and_then(|shape| labels.find_class(shape))
-                        .ok_or(binding::Error::Format("Missing text class"))
-                },
+                |label| resolve(label).map_err(|_| binding::Error::Format("Missing text class")),
             )?;
             projection.history.stage(plan, entry);
         }
-        Ok(())
+        match new.into_inner() {
+            new if new.is_empty() => Ok(()),
+            new => Err(NewClasses(new).into()),
+        }
     }
 }
 
@@ -578,8 +615,8 @@ fn sends(
 
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
-    /// disposition of an event that it refuses because a called verb needs a
-    /// reviewed press, or for a file of another space.
+    /// disposition if a called verb needs an owner or sends a file of another
+    /// space. The evaluator checks each write without a gesture (T-LABEL-38).
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
@@ -625,6 +662,7 @@ impl Transaction<'_, '_> {
                 self.labels,
                 actor,
                 self.request.admitted_at_ms(),
+                None,
             )?;
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 participants.entry(destination)
@@ -650,14 +688,11 @@ impl Transaction<'_, '_> {
             let (handler, argument) = checked(
                 Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
             )?;
-            if definition.interface.owner_handlers.contains(&handler)
-                && role(actor.principal, &host.roots.roles) != Some(Role::Owner)
+            let person = role(actor.principal, &host.roots.roles);
+            if definition.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner)
             {
-                return Err("Member verb requires an owner".into());
-            }
-            let verb = definition.handlers[&handler].exported_verb;
-            if verb.is_some_and(|verb| host.reviewed.contains(&(plan, verb))) {
-                return Ok(Some(refused(ReasonClass::Evidence)));
+                let class = ReasonClass::missing_role(person, Role::Owner);
+                return Ok(Some(refused(class)));
             }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
@@ -672,7 +707,7 @@ impl Transaction<'_, '_> {
                 ))?
             };
             let (mut session, display) =
-                checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+                checked(policy.session(&host.browser(actor), 0, dictionary))?;
             if let Some(directory) = &host.installations[&policy.instance].selection.directory {
                 session.bind_owner(subject(directory.creator).as_str().into());
             }
@@ -707,11 +742,7 @@ impl Transaction<'_, '_> {
             fuel = fuel
                 .checked_sub(next.fuel_used.max(1))
                 .ok_or("Member fuel exhausted")?;
-            if next
-                .observations
-                .fields
-                .keys()
-                .any(|(k, _)| definition.relations[&k.relation].scope == Scope::PerSession)
+            if !client::tab_lists::knew_reads(definition, &next, &Default::default())
                 || next.changes.iter().any(|entry| match &entry.change {
                     Change::Set(k, ..)
                     | Change::Remove(k)
@@ -734,11 +765,16 @@ impl Transaction<'_, '_> {
             participants.insert(destination, target);
             pending.extend(sends(destination, next));
         }
-        for ((_, hash), participant) in participants {
+        let mut new = Vec::new();
+        for ((_, hash), Participant { projection, edits }) in participants {
             let plan = host.assets.entries[&hash].installed.verified();
-            participant
-                .edits
-                .persist(self, plan.executable(), &participant.projection, result)?;
+            match edits.persist(self, plan.executable(), &projection, result) {
+                Ok(()) => {}
+                Err(error) => new.extend(error.downcast::<NewClasses>()?.0),
+            }
+        }
+        if !new.is_empty() {
+            return Err(NewClasses(new).into());
         }
         Ok(None)
     }
@@ -867,6 +903,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                 evidence: None,
                 admitted_at_ms: 0,
                 random_seed: [0; 32],
+                provenance: None,
             })
             .collect();
         let mut target = None;
@@ -890,6 +927,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                             &labels,
                             actor,
                             0,
+                            None,
                         )
                         .unwrap();
                     let before = commonfabric_core_store::binding::thread_io();
@@ -913,9 +951,8 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                     target = Some(collaborative::field(plan, address));
                     assert_eq!(world.text[address].version(), event.ingress - 1);
                     let dictionary = &mut projection.dictionary;
-                    let (session, viewer) = policy
-                        .session(&browser(&host.connections, actor), 0, dictionary)
-                        .unwrap();
+                    let (session, viewer) =
+                        policy.session(&host.browser(actor), 0, dictionary).unwrap();
                     let bindings = Default::default();
                     let authority = Default::default();
                     let evaluator = Evaluator::new(
@@ -964,6 +1001,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                     } else {
                         let edit = Edit {
                             input,
+                            part: false,
                             base: 0,
                             history: &projection.history,
                             changes: vec![Replacement {
@@ -1018,6 +1056,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                 &labels,
                 actor,
                 0,
+                None,
             )
             .unwrap();
         let mut reopened = world::load(&store).unwrap();
@@ -1036,7 +1075,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
         store
             .reader()
             .unwrap()
-            .read(|s| projection.restore_text(plan, &labels, s))
+            .read(|s| projection.restore_text(plan, &labels, s, true))
             .unwrap();
         let text = &projection.world.text[&projection.world.inputs[&input]];
         assert_eq!(text.version(), 3);
@@ -1048,6 +1087,18 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             [4, 5]
         );
 
+        // A page gets the same version and positions without the edits.
+        let whole = text.clone();
+        store
+            .reader()
+            .unwrap()
+            .read(|s| projection.restore_text(plan, &labels, s, false))
+            .unwrap();
+        let text = &projection.world.text[&projection.world.inputs[&input]];
+        assert_eq!((whole.edits.len(), text.edits.len()), (3, 0));
+        assert_eq!(text.version(), whole.version());
+        assert_eq!(text.anchors, whole.anchors);
+
         drop(projection);
         let query = projection::Read {
             host,
@@ -1056,7 +1107,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             assets: &host.assets,
             root: reopened.sequenced(),
             actor,
-            session: &browser(&host.connections, actor),
+            session: &host.browser(actor),
             labels: &labels,
             policy: &policy,
             identity: host.identity.as_ref().unwrap(),

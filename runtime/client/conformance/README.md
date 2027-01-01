@@ -8,6 +8,7 @@ dependencies. The live run also needs Cargo, rustc, the locked crates and the
 deno run --frozen runtime/client/conformance/runner.ts --offline
 deno run -A --frozen runtime/client/conformance/runner.ts
 deno run -A --frozen runtime/client/conformance/runner.ts --json
+deno test -A --frozen runtime/client/conformance/vectors.test.ts
 deno test -A --frozen runtime/client/conformance/conformance.test.ts
 ```
 

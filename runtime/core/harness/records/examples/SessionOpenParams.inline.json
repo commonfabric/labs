@@ -51,7 +51,8 @@
               },
               "secret": {
                 "value": "example-browser-secret-not-a-real-one"
-              }
+              },
+              "recipient": "everyone"
             }
           },
           "trust": "unvouched",

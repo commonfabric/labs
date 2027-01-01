@@ -100,7 +100,7 @@ body {
 }
 .row-shell { min-height:100dvh; background:var(--shell-surface) }
 .row-shell > main { isolation:isolate }
-/* The shell's own messages, which no layer of the view may cover. */
+/* The shell's own messages where no page is shown. */
 body > p { position:relative; z-index:1; background:var(--bg-primary) }
 .row-shell > main > cf-theme {
   color:var(--cf-theme-color-text);

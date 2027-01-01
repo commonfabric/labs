@@ -3,7 +3,12 @@
 
 /** Linked views for Home's local piece directory. */
 
-import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+import {
+  type Default,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
 
 /** A local preview belonging to a directory entry. */
 export interface Piece {
@@ -147,3 +152,48 @@ export const SpaceDetails = pattern((
     </div>
   ),
 }));
+
+/** One agent request. `title` is its identifier. */
+export interface Run {
+  title: string;
+  status: string;
+  space: Default<string, "">;
+  queue: Default<string, "">;
+}
+
+/** Names each run and its current status for the harness. */
+export function agentRuns(runs: Run[]) {
+  return runs.map((r) => ({
+    queue: r.queue,
+    requestId: r.title,
+    space: r.space,
+    status: r.status === "Completed"
+      ? "completed"
+      : r.status === "Canceled"
+      ? "canceled"
+      : r.status === "In progress"
+      ? "claimed"
+      : "pending",
+  }));
+}
+
+/** The suggestion list that a resources instance offers to consumers. */
+export interface Resources {
+  /** Availability and freshness of the current list. */
+  suggestionsStatus: "missing" | "unavailable" | "stale" | "fresh";
+
+  /** Cards in the provider's rank order. */
+  suggestions?: {
+    /** Stable identity of the suggestion. */
+    id: string;
+
+    /** Revision to which the card belongs. */
+    card_revision: string;
+
+    /** Headline for the card. */
+    title: string;
+
+    /** Text of the suggestion. */
+    body: string;
+  }[];
+}

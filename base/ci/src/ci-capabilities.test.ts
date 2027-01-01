@@ -11,6 +11,7 @@ import {
   resolveCapabilities,
   run,
   spawn,
+  spawnOf,
   takeGithubToken,
 } from "./ci-capabilities.ts";
 import { clipped } from "./step-summary.ts";
@@ -488,6 +489,37 @@ describe("spawn()", () => {
     } finally {
       await Deno.remove(dir, { recursive: true });
     }
+  });
+});
+
+describe("spawnOf()", () => {
+  const context = { root: "/", dryRun: false, workDir: "/none" };
+
+  it("reports a command and starts it with the context's own starter", () => {
+    const reported: string[] = [];
+    const started: unknown[] = [];
+    const process = {
+      stdout: new ReadableStream<Uint8Array>(),
+      status: Promise.resolve({ success: true, code: 0, signal: null }),
+      kill: () => {},
+    };
+    const start = spawnOf({
+      ...context,
+      report: (line) => reported.push(line),
+      spawn: (...asked) => {
+        started.push(asked);
+        return process;
+      },
+    });
+    expect(start("serve", ["--port", "0"], { cwd: "/srv" })).toBe(process);
+    expect(started).toEqual([["serve", ["--port", "0"], { cwd: "/srv" }]]);
+    expect(reported).toEqual(["ci-lane: starting serve --port 0"]);
+  });
+
+  it("starts a process of the machine where the context names no starter", async () => {
+    const process = spawnOf(context)("sh", ["-c", "echo started"]);
+    expect(await new Response(process.stdout).text()).toBe("started\n");
+    expect((await process.status).success).toBe(true);
   });
 });
 

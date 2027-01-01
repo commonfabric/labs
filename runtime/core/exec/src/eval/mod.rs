@@ -2,13 +2,17 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::runtime::RepeatedCalls;
 use crate::runtime::{ExecutionOrigin, Limit, Run, RunFault, SnapshotReader, Staged, execute};
 use crate::{
     Datum, Refusal, RowKey, Value, VerifiedPlan, World,
     cfc::{self, Session},
 };
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{
+    Clearance, FactoredLabel, IntegrityAtom, Label, LabelDictionary, Observed, TimedLabel,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod composition;
@@ -190,8 +194,11 @@ pub struct Evaluator<'a> {
     /// A host that runs a session's own event states so. The default attests
     /// no authorship.
     pub origin: EventOrigin,
-    /// The principal behind an `EventOrigin::Delegate`
-    /// event, where the deployment records it as an `AuthoredFor` claim.
+    /// A binding of a view sent the event, so controls filled in its texts. A
+    /// host that runs a call by the verb's export, or does not know, leaves
+    /// this unset.
+    pub from_view: bool,
+    /// The authenticated delegate named in an `AuthoredFor` claim.
     pub delegate: Option<&'a str>,
     pub(crate) plan: &'a VerifiedPlan<'a>,
     pub world: &'a World,
@@ -211,6 +218,8 @@ pub struct Evaluator<'a> {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub reader: Option<&'a dyn SnapshotReader>,
     pub seek: Option<&'a crate::runtime::Seek<'a>>,
+    /// Supplies the edits of a shared text that the host left out of the world.
+    pub text_edits: Option<&'a crate::runtime::collaborative::ReadEdits<'a>>,
     pub query_bindings: Option<&'a dyn QueryBindings>,
     pub bindings: &'a PlanTable<InputId, Vec<OutputRow>>,
     pub policies: Option<&'a PlanTable<PolicyId, TimedLabel>>,
@@ -228,6 +237,10 @@ pub struct Evaluator<'a> {
     pub(crate) instance_scoped: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub prepared_search: Option<&'a postings::Prepared>,
+    /// The calls that the paint has computed so far. Evaluators of the same
+    /// paint share them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub repeated_calls: Option<&'a RepeatedCalls>,
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
     pub(crate) empty_rooms: Option<&'a PlanTable<QueryId, PlanKeys<FieldUse>>>,
     pub(crate) depth: usize,
@@ -235,6 +248,14 @@ pub struct Evaluator<'a> {
     /// reason in its place (VIEW-79). For a handler, an effect or a rule the
     /// whole query fails.
     pub(crate) isolated: bool,
+    /// A finished call whose result the reader may not read reads as pending.
+    pub(crate) unread_as_pending: bool,
+    /// Set once an expression of the query needed such a result.
+    pub(crate) needed_unread: Option<&'a std::cell::Cell<bool>>,
+    /// Set where the world lacks relations that the plan reads. An expression
+    /// that needs one of them fails by itself, and none can ask whether it is
+    /// there.
+    pub(crate) partial: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -243,6 +264,15 @@ impl<'a> Evaluator<'a> {
     pub fn with_postings<'b>(&'b self, postings: &'b postings::Postings<'b>) -> Evaluator<'b> {
         Evaluator {
             postings: Some(postings),
+            ..*self
+        }
+    }
+
+    /// Uses the results of equal calls that the same paint has computed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_repeated_calls<'b>(&'b self, calls: &'b RepeatedCalls) -> Evaluator<'b> {
+        Evaluator {
+            repeated_calls: Some(calls),
             ..*self
         }
     }
@@ -275,6 +305,7 @@ impl<'a> Evaluator<'a> {
             #[cfg(not(target_arch = "wasm32"))]
             used: None,
             origin: EventOrigin::default(),
+            from_view: false,
             delegate: None,
             world,
             session,
@@ -292,6 +323,7 @@ impl<'a> Evaluator<'a> {
             derivations: None,
             audit: None,
             seek: None,
+            text_edits: None,
             query_bindings: None,
             #[cfg(not(target_arch = "wasm32"))]
             postings: None,
@@ -305,10 +337,15 @@ impl<'a> Evaluator<'a> {
             instance_scoped: false,
             #[cfg(not(target_arch = "wasm32"))]
             prepared_search: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            repeated_calls: None,
             delivered: None,
             empty_rooms: None,
             depth: 0,
             isolated: false,
+            unread_as_pending: false,
+            needed_unread: None,
+            partial: false,
         }
     }
 
@@ -414,7 +451,14 @@ impl<'a> Evaluator<'a> {
         if let Some(output) = self.delivered_slot(query, 0, arguments)? {
             return counters.delivered(output).cloned();
         }
-        self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)
+        self.query_with_branch(
+            query,
+            arguments,
+            labels.observed_public(),
+            labels,
+            budget,
+            counters,
+        )
     }
 
     /// Reads the query of a view, where each expression fails by itself.
@@ -464,7 +508,7 @@ impl<'a> Evaluator<'a> {
         &self,
         query: QueryId,
         arguments: &[Datum],
-        branch: TimedLabel,
+        branch: Observed,
         labels: &mut LabelDictionary,
         budget: u64,
         counters: &mut EvalCounters,
@@ -592,7 +636,8 @@ impl<'a> Evaluator<'a> {
         labels: &mut LabelDictionary,
         budget: u64,
     ) -> Result<Run, Refusal> {
-        let run = self.predict_handler(handler, args, ingress, labels, budget)?;
+        let reads = &mut Default::default();
+        let run = self.predict_handler(handler, args, ingress, labels, budget, reads)?;
         if run.result.is_err() {
             return Err(Refusal::Refused);
         }
@@ -626,7 +671,21 @@ impl<'a> Evaluator<'a> {
             .iter()
             .chain(definition.state.values().filter_map(|id| {
                 let (key, field) = self.world.inputs.get(id)?;
-                self.world.rows.get(key)?.fields.get(field)
+                let value = self.world.rows.get(key)?.fields.get(field)?;
+                // A handler can replace a pattern that is not resolved. It is
+                // refused where it reads the field.
+                let named = matches!(
+                    self.plan().types[self.plan().inputs[id].ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Writable { .. }
+                    }
+                );
+                let column = FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                };
+                let replaceable = named && crate::client::unresolved(self.plan(), &column, value);
+                (!replaceable).then_some(value)
             }))
         {
             require_available(input, labels)?;
@@ -660,6 +719,9 @@ impl<'a> Evaluator<'a> {
             types::event(self.plan(), definition.argument_row_type, event, labels)?;
         }
         self.check_arguments(definition.function, &args)?;
+        if let Some(event) = args.first_mut() {
+            self.mark_entered(handler, event, labels)?;
+        }
         // Every dispatch path observes the event floor on the unchanged field.
         if let Some(floors) = self.plan().interface.event_floors.get(&handler) {
             let event = args.first_mut().ok_or(Refusal::InvalidInput)?;
@@ -709,9 +771,66 @@ impl<'a> Evaluator<'a> {
         Ok(run)
     }
 
+    /// Marks each text of the event that a person entered into a control. A text
+    /// keeps the mark wherever code passes it on, and a computed one has none.
+    fn mark_entered(
+        &self,
+        handler: HandlerId,
+        event: &mut Datum,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), Refusal> {
+        if self.origin != EventOrigin::Session || !self.from_view {
+            return Ok(());
+        }
+        let Value::Record(values) = &*event.value else {
+            return Ok(());
+        };
+        let mut marked = Vec::new();
+        for (&id, value) in values {
+            // The host labels the event and its arguments with the sender.
+            if !matches!(*value.value, Value::Text(_))
+                || value.label != event.label
+                || !self.plan.person_input(handler, FieldId(id))
+            {
+                continue;
+            }
+            let label = labels.resolve(&value.label).map_err(|_| Refusal::Refused)?;
+            let [
+                author @ IntegrityAtom::AuthoredBy {
+                    sender,
+                    message_id: None,
+                },
+            ] = label.integrity()
+            else {
+                continue;
+            };
+            if !sender.starts_with("did:") || !self.session.is_reader(&Text::from(sender.as_str()))
+            {
+                continue;
+            }
+            let label = FactoredLabel::new(
+                Label {
+                    confidentiality: label.confidentiality().to_vec(),
+                    integrity: vec![author.clone(), crate::runtime::direct_event(sender.clone())],
+                },
+                label.exchange_units().to_vec(),
+            )
+            .and_then(|label| labels.intern(label))
+            .map_err(|_| Refusal::Refused)?;
+            marked.push((id, Datum::new((*value.value).clone(), label)));
+        }
+        if !marked.is_empty() {
+            let mut values = values.clone();
+            values.extend(marked);
+            event.replace_data(&Datum::new(Value::Record(values), event.label.clone()));
+        }
+        Ok(())
+    }
+
     /// Runs a handler for a caller that acts on some failures. A run that lacks
-    /// support, or that ended with a `throw` or a refused library call, is
-    /// returned without its writes, if the session may know why it ended.
+    /// support, reached a limit, or ended with a `throw` or a refused library
+    /// call returns without its writes if the session may know why it ended.
+    /// `reads` gets what a refused run read.
     pub(crate) fn predict_handler(
         &self,
         handler: HandlerId,
@@ -719,16 +838,20 @@ impl<'a> Evaluator<'a> {
         ingress: u64,
         labels: &mut LabelDictionary,
         budget: u64,
+        reads: &mut crate::runtime::Observations,
     ) -> Result<Run, Refusal> {
         let (mut run, shared) = self.execute_handler(handler, args, ingress, labels, budget)?;
         if let Err(fault) = &run.result
             && match fault.fault {
-                RunFault::MissingRow => run.observations.rows.iter().any(|key| {
-                    !self.world.rows.contains_key(key)
-                        && !run.observations.allocations.contains_key(&key.id)
-                }),
+                RunFault::MissingRow => {
+                    run.observations.missing_list
+                        || run.observations.rows.iter().any(|key| {
+                            !self.world.rows.contains_key(key)
+                                && !run.observations.allocations.contains_key(&key.id)
+                        })
+                }
                 RunFault::FailedAssertion(_) => true,
-                _ => false,
+                _ => run.bound.is_some(),
             }
             && [&fault.label, &run.fuel_label]
                 .iter()
@@ -737,6 +860,20 @@ impl<'a> Evaluator<'a> {
             run.observations.allocations.clear();
             return Ok(run);
         }
+        if let Err(refusal) = self.admit(&run, shared, labels) {
+            reads.extend_reads(run.observations);
+            return Err(refusal);
+        }
+        Ok(run)
+    }
+
+    /// Whether the session may know the result of a run and make its writes.
+    fn admit(
+        &self,
+        run: &Run,
+        shared: Option<FunctionId>,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), Refusal> {
         if let Some(source) = shared {
             self.record_reuse(source);
             let result = run.result.as_ref().map_err(|_| Refusal::Refused)?;
@@ -746,7 +883,7 @@ impl<'a> Evaluator<'a> {
                 return Err(Refusal::Refused);
             }
         } else {
-            crate::cfc::event_admitted(&run, self.session.clearance(), labels)?;
+            crate::cfc::event_admitted(run, self.session.clearance(), labels)?;
         }
         for entry in &run.changes {
             use crate::runtime::Destination;
@@ -763,7 +900,7 @@ impl<'a> Evaluator<'a> {
                 labels,
             )?;
         }
-        Ok(run)
+        Ok(())
     }
 
     /// Runs a verified pure function against this snapshot.
@@ -871,6 +1008,21 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// The row `key` of this tab, if everybody may know that it exists.
+    pub(crate) fn public_session_row(
+        &self,
+        key: &RowKey,
+        labels: &mut LabelDictionary,
+    ) -> Option<&crate::Row> {
+        let relation = &self.plan.relations[&key.relation];
+        if relation.scope != Scope::PerSession || relation.presence() || !self.in_scope(key) {
+            return None;
+        }
+        let row = self.world.rows.get(key)?;
+        let membership = cfc::row_membership(self.world, key, labels).ok()?;
+        (labels.is_public(&row.existence) && labels.is_public(&membership)).then_some(row)
+    }
+
     /// Captures a declared session input independently of a failed prediction.
     /// The wire carries no labels, so only public values qualify on this path.
     /// The integrity of a value may be lost, because the server takes each value
@@ -881,15 +1033,8 @@ impl<'a> Evaluator<'a> {
         field: FieldId,
         labels: &mut LabelDictionary,
     ) -> Option<Datum> {
+        let row = self.public_session_row(key, labels)?;
         let relation = &self.plan.relations[&key.relation];
-        if relation.scope != Scope::PerSession || relation.presence() || !self.in_scope(key) {
-            return None;
-        }
-        let row = self.world.rows.get(key)?;
-        let public = labels.public();
-        if row.existence != public || cfc::row_membership(self.world, key, labels).ok()? != public {
-            return None;
-        }
         let value = cfc::project_field(
             self.world,
             (key.relation, field),
@@ -911,7 +1056,15 @@ impl<'a> Evaluator<'a> {
         let Some((row, field)) = self.world.inputs.get(&id) else {
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             if def.wish.is_some() {
-                return self.wish(id, labels).map_err(|_| Refusal::Refused);
+                return self.wish(id, labels).map_err(|error| {
+                    self.waits_for(error);
+                    Refusal::Refused
+                });
+            }
+            // An omitted optional input denotes absence and supplies no evidence (§8.10.3.1).
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
+            if def.default.is_none() && self.world.left_out.contains_key(&id) {
+                return Ok(Datum::new(Value::Undefined, labels.public()));
             }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
@@ -1004,6 +1157,27 @@ impl<'a> Evaluator<'a> {
         };
         Ok(constant_datum(value, label))
     }
+}
+
+/// Inputs the page leaves out (DATA-37). A named part reads its declared
+/// default or, for an optional input without a default, `undefined`. The
+/// viewer's own fields, wishes and instance members have separate sources.
+pub fn left_out(
+    part: &ExecutablePlan,
+    named: bool,
+    passed: impl Fn(&InputId) -> bool,
+) -> impl Iterator<Item = InputId> {
+    part.inputs.iter().filter_map(move |(id, input)| {
+        let optional = named
+            && input.scope != Some(Scope::PerUser)
+            && matches!(part.types[input.ty.0 as usize], TypeDef::Optional { .. });
+        let omitted = (input.default.is_some() || optional)
+            && input.wish.is_none()
+            && input.scope != Some(Scope::PerSession)
+            && !part.interface.member_inputs.contains_key(id)
+            && !passed(id);
+        omitted.then_some(*id)
+    })
 }
 
 /// Converts a portable literal into a labeled value.

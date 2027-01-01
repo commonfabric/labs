@@ -1,7 +1,7 @@
 /** Carries independently authenticated browser sessions over shared WebSockets. */
 
 import type { Bytes } from "../protocol/binary.ts";
-import { routeFrame } from "../protocol/codec.ts";
+import { hasRoute, routeFrame } from "../protocol/codec.ts";
 import {
   decodeControl,
   encodeControl,
@@ -9,6 +9,7 @@ import {
   type Welcome,
 } from "../protocol/session.ts";
 import { decodeFailure, encodeFailure } from "../trusted/interaction.ts";
+import { signingQueue } from "./signing-queue.ts";
 
 /**
  * The deployment's key that a connection's first `welcome` carried, once a
@@ -112,13 +113,23 @@ export class SessionSockets {
     return channel;
   }
 
-  /** Ends every session, including pending handshakes. */
+  /** Whether a session is open, or waits for its handshake. */
+  get inUse(): boolean {
+    return [...this.#waiting].some(isLive) ||
+      [...this.#wires].some((wire) => wire.inUse);
+  }
+
+  /**
+   * Ends every session, including pending handshakes. A connection first sends
+   * the messages its sessions are still signing: a page that is being left
+   * sends its last ones and calls this in the same step.
+   */
   close() {
     this.#closed = true;
     this.#takePrepared();
     for (const channel of this.#waiting) channel.finish();
     this.#waiting.clear();
-    for (const wire of this.#wires) wire.stop();
+    for (const wire of this.#wires) wire.drain();
   }
 
   /** Hands over the prepared session, if one waits, and ends its limit. */
@@ -159,6 +170,11 @@ export class SessionSockets {
       wire.open(channel);
     }
   }
+}
+
+/** Whether the caller of a session still uses it. */
+function isLive(channel: Channel) {
+  return channel.readyState < WebSocket.CLOSING;
 }
 
 /** A binary event stream with the property listeners used by the row driver. */
@@ -347,6 +363,7 @@ class Wire {
   #proof = false;
   #next = 0;
   #max = 1;
+  #draining = false;
   #stopped = false;
   #share = true;
 
@@ -360,7 +377,7 @@ class Wire {
     socket.binaryType = "arraybuffer";
     socket.addEventListener("close", () => this.stop(true));
     socket.addEventListener("message", ({ data }) => {
-      if (this.#stopped) return;
+      if (this.#stopped || this.#draining) return;
       try {
         if (!(data instanceof ArrayBuffer)) {
           throw new TypeError("Expected binary reply");
@@ -385,6 +402,12 @@ class Wire {
   /** Whether the connection has a pending proof exchange. */
   get busy() {
     return !!this.#opening;
+  }
+
+  /** Whether this connection carries a session, or opens one. */
+  get inUse() {
+    return !!this.#opening && isLive(this.#opening) ||
+      [...this.#sessions.values()].some(isLive);
   }
 
   /** Whether the physical socket is closing or closed. */
@@ -458,6 +481,19 @@ class Wire {
     } else {
       this.#socket.send(encodeRelease(channel.slot));
     }
+  }
+
+  /**
+   * Stops at once, or after the messages its sessions are still signing. Its
+   * sessions receive nothing more, so no reply makes them sign another.
+   */
+  drain() {
+    this.#draining = true;
+    const signing = [...this.#sessions.values()].flatMap((channel) =>
+      signingQueue(channel)?.pending ?? []
+    );
+    if (signing.length) Promise.all(signing).then(() => this.stop());
+    else this.stop();
   }
 
   /** Closes all remaining sessions and removes the transport from the pool. */
@@ -540,7 +576,7 @@ class Wire {
       return;
     }
     // Unsupported message kinds have no known field list (CONN-6).
-    if (tag > 29 && (tag < 34 || tag > 38)) return;
+    if (!hasRoute(tag)) return;
     const frame = routeFrame(bytes);
     this.#sessions.get(frame.session)?.receive(frame.bytes);
   }

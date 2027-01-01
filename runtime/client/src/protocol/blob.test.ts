@@ -30,6 +30,7 @@ describe("file references", () => {
     const entry = new UploadedFile("a.png", file, receipt);
     const reader = new FrameReader(browserCoreCodec.encodeGesture({
       instance: 1,
+      subId: 1,
       bindingIndex: 0,
       eventType: "cf-files",
       handles: {},
@@ -59,6 +60,7 @@ describe("file references", () => {
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([1, 4, "a.png"]);
     // The baselines that the page painted after the person chose the file.
     expect(reader.u32()).toBe(3);
+    expect(reader.u32()).toBe(0);
     reader.end();
   });
 });

@@ -22,11 +22,16 @@ address and first failing command with the report. Omit private keys.
    When the server's read reaches a limit, or the browser reaches one while it
    draws sub-patterns, the page shows the limit's name and value. `rows`,
    `elements` and `value-bytes` bound the data of one read, `fuel` bounds its
-   computation, and one page holds at most 32 compiled patterns, where each
-   different sub-pattern counts as one. Whether a view reaches a limit can
+   computation, and one page holds at most 256 compiled patterns totaling at
+   most 32 MiB. Each different sub-pattern counts as one. Whether a view reaches a limit can
    depend on rows that a viewer may not read, so the server and the browser name
    it only to a viewer who may see all contents of every row the view was given
    ([READ-20](../../specs/compiled-row-runtime/19-interface-and-reads.md)). When
    the page names no limit, test as a viewer who may read all of the view's
-   rows. A failure in the browser for another reason shows only "Core ABI call
-   failed".
+   rows. For a page subscribed through the engine queue, adding, changing,
+   or removing a row the viewer can read completely can trigger a retry
+   after a named limit. Once the server requests a retry, the browser waits
+   between one second and one minute and asks again even if nothing else
+   changes
+   ([CLIENT-25](../../specs/compiled-row-runtime/09-client-and-rendering.md)). A
+   failure in the browser for another reason shows only "Core ABI call failed".
