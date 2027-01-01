@@ -156,23 +156,14 @@ impl DirectoryInputs {
     }
 
     /// Whether the server can hand out the row of a singleton after it filled
-    /// in what the instance was given. A linked value and a reference stay with
-    /// the server, which checks them again for each read.
+    /// in what the instance was given.
     pub(super) fn gives_values(
         &self,
         relation: RelationId,
         columns: &BTreeMap<InputId, FieldUse>,
     ) -> bool {
-        self.bindings.as_ref().is_some_and(|bindings| {
-            bindings.iter().all(|(input, binding)| {
-                let elsewhere = columns
-                    .get(input)
-                    .is_none_or(|column| column.relation != relation);
-                elsewhere
-                    || matches!(&binding.source, Source::Value(given)
-                        if !inputs::has_reference(&given.value))
-            })
-        })
+        let bindings = self.bindings.as_ref();
+        bindings.is_some_and(|bindings| inputs::gives_values(relation, columns, bindings))
     }
 
     /// Directory rows are keyed by the supplying instance. Configured rows

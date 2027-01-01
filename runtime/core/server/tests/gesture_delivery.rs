@@ -19,6 +19,8 @@ mod asking;
 mod bundle;
 #[path = "support/collection_reads.rs"]
 mod collection_reads;
+#[path = "gesture_delivery/directory_rows.rs"]
+mod directory_rows;
 #[path = "support/gesture.rs"]
 mod gesture;
 #[path = "gesture_delivery/given_inputs.rs"]

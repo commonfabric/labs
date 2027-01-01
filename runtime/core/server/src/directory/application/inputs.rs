@@ -1116,6 +1116,22 @@ pub(crate) fn role_lock(plan: &ExecutablePlan, lock: Option<&[u8]>) -> Option<Pl
     stored_lock(lock.filter(|_| uses_roles(plan)))
 }
 
+/// Whether every value that an input of `relation` was given is a plain one. A
+/// linked value and a reference stay with the server, which checks them again for
+/// each read.
+pub(crate) fn gives_values(
+    relation: RelationId,
+    columns: &BTreeMap<InputId, FieldUse>,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> bool {
+    bindings.iter().all(|(input, binding)| {
+        let elsewhere = columns
+            .get(input)
+            .is_none_or(|column| column.relation != relation);
+        elsewhere || matches!(&binding.source, Source::Value(given) if !has_reference(&given.value))
+    })
+}
+
 pub(super) fn stored_lock(bytes: Option<&[u8]>) -> Option<PlanLock> {
     PlanLock::parse(std::str::from_utf8(bytes?).ok()?).ok()
 }

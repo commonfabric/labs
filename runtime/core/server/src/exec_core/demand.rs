@@ -392,7 +392,7 @@ fn reads_captured_list(plan: &ExecutablePlan, routes: &PlanTable<SiteId, Handler
 }
 
 /// What the browser of a session can do that decides which rows a page gets.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Abilities {
     /// It opens the instances that a page shows by itself.
     pub parts: bool,

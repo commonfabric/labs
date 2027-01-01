@@ -5,7 +5,7 @@ use super::*;
 use commonfabric_core_compiler::needs::needs;
 
 /// Bound on the combined input rows that the browser draws for one page.
-pub(super) const MAX_ROWS: usize = 50;
+pub(crate) const MAX_ROWS: usize = 50;
 
 /// A short list can still contain large values outside the view. Leave room
 /// for the plan, finished windows and the other subscriptions in the frame.
@@ -13,7 +13,7 @@ const MAX_INPUT_BYTES: usize = 512 * 1024;
 
 /// The complete relations that the page gets beside its finished views.
 #[derive(Clone, Default)]
-pub(super) struct Holds {
+pub(crate) struct Holds {
     /// For each view that the browser computes, the relations that it reads. A
     /// view can leave this set during a subscription, but cannot enter it again.
     /// A finished window on the wire has no edit that turns it back into a query.
@@ -33,7 +33,7 @@ pub(super) struct Holds {
 }
 
 impl Holds {
-    pub fn new(
+    pub(super) fn new(
         verified: &commonfabric_core_exec::VerifiedPlan,
         policy: &BrowserPolicy,
         demand: &Demand,
@@ -99,10 +99,14 @@ impl Holds {
         &self.complete
     }
 
+    /// The views that the browser computes.
+    pub fn views(&self) -> impl Iterator<Item = ViewId> + '_ {
+        self.views.keys().copied()
+    }
+
     /// The views of the last delivery that the page computes, if it is told.
     pub fn computed(&self) -> PlanKeys<ViewId> {
-        let views = self.views.keys().copied();
-        views.filter(|_| self.told).collect()
+        self.views().filter(|_| self.told).collect()
     }
 
     pub fn omit(&self, image: &mut views::Image) {
@@ -111,8 +115,7 @@ impl Holds {
 
     /// Rechecks the complete input set at the same cut as the finished views.
     /// A missing input withdraws the views that read it.
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/143
-    pub fn deliver(
+    pub(super) fn deliver(
         &mut self,
         read: &projection::Read,
         verified: &commonfabric_core_exec::VerifiedPlan,
@@ -121,15 +124,16 @@ impl Holds {
         previous: Option<(&Recipient, u32)>,
         worlds: &Worlds,
     ) -> HostResult<Vec<ConfirmedRow>> {
-        self.complete.clear();
         if withdrawn {
             self.views.clear();
             self.lists.clear();
+        }
+        if withdrawn || self.is_empty() {
+            self.complete.clear();
             return Ok(vec![]);
         }
-        if self.is_empty() {
-            return Ok(vec![]);
-        }
+        self.views
+            .retain(|view, _| image.keys().any(|(id, _)| id == view));
         let policy = read.policy;
         let plan = verified.executable();
         let reader = read.host.reader(read.actor.principal, policy.instance);
@@ -142,82 +146,118 @@ impl Holds {
         let (viewer, display) = checked(policy.session(read.session, 0, read.labels.dictionary()))?;
         let classes = |id| portable_class(read.labels, id).ok();
         let mut admission = checked(release.admission([viewer.clearance(), &display], classes))?;
+        let mut admits = |entry: &ConfirmedRow| admission.admits(entry);
+        let prior = std::mem::take(&mut self.lists);
+        let mut lists = BTreeMap::new();
+        let rows = self.fill(
+            plan,
+            policy,
+            image,
+            &mut admits,
+            |relation, remaining, admits| {
+                let singleton = policy.inputs.values().any(|f| f.relation == relation);
+                if directory.is_some_and(|d| {
+                    d.borrowed.contains_key(&relation)
+                        || singleton && !d.gives_values(relation, &policy.inputs)
+                }) {
+                    return Ok(None);
+                }
+                // The recipient already has every stored field of an unchanged
+                // list. Check those rows against the current labels and size limits.
+                // A singleton needs its original absence labels before binding.
+                let revision = directory.filter(|_| !singleton).map(|d| {
+                    (
+                        read.root.positions().generation,
+                        read.revision(plan, relation),
+                        d.instance,
+                    )
+                });
+                let mut rows = if plan.relations[&relation].scope == Scope::PerUser {
+                    // Only the current projection knows that it has seen every
+                    // row of this person. Never count or scan other owners to
+                    // decide whether this input fits.
+                    if directory.is_none() {
+                        return Ok(None);
+                    }
+                    let Some(world::Collection::Complete(rows)) =
+                        worlds.collection(read, verified, relation, remaining)
+                    else {
+                        return Ok(None);
+                    };
+                    rows
+                } else if let Some((recipient, sub)) = previous
+                    && let Some(revision) = revision
+                    && prior.get(&relation) == Some(&revision)
+                {
+                    recipient
+                        .confirmed_rows(sub)
+                        .filter(|r| r.relation == relation)
+                        .cloned()
+                        .collect()
+                } else if !singleton
+                    && let Some(collection) = worlds.collection(read, verified, relation, remaining)
+                {
+                    match collection {
+                        world::Collection::Complete(rows) => rows,
+                        world::Collection::TooLong => return Ok(None),
+                    }
+                } else if let Some(rows) = collect(read, plan, &reader, relation, remaining)? {
+                    rows
+                } else {
+                    return Ok(None);
+                };
+                if let Some(revision) = revision {
+                    if !rows.iter().all(|r| reader.visible(plan, relation, &r.row)) {
+                        return Ok(None);
+                    }
+                    lists.insert(relation, revision);
+                }
+                if singleton && let Some(directory) = directory {
+                    // Filling a default can erase the stored absence label. Both
+                    // the stored field and the bound value must be readable.
+                    if !rows.iter().all(admits) || directory.bind(plan, policy, &mut rows).is_err()
+                    {
+                        return Ok(None);
+                    }
+                    rows.retain(|entry| entry.relation == relation);
+                }
+                Ok(Some(rows))
+            },
+        )?;
+        self.lists = lists;
+        Ok(rows)
+    }
+
+    /// Chooses the relations that the page gets, each with all of its rows.
+    /// `find` returns nothing for a relation that the page cannot have whole.
+    /// It gets the number of rows that still fit, and `admits` says whether the
+    /// person and the display may read each field of a row.
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/143
+    fn fill(
+        &mut self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        image: &mut views::Image,
+        admits: &mut dyn FnMut(&ConfirmedRow) -> bool,
+        mut find: impl FnMut(
+            RelationId,
+            usize,
+            &mut dyn FnMut(&ConfirmedRow) -> bool,
+        ) -> HostResult<Option<Vec<ConfirmedRow>>>,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        self.complete.clear();
         let mut available = BTreeMap::new();
         let mut remaining = MAX_ROWS;
         let mut bytes = MAX_INPUT_BYTES;
-        let mut lists = BTreeMap::new();
         let mut requested = BTreeSet::new();
         for relation in self.relations() {
             if !requested.insert(relation) {
                 continue;
             }
-            let singleton = policy.inputs.values().any(|f| f.relation == relation);
-            if directory.is_some_and(|d| {
-                d.borrowed.contains_key(&relation)
-                    || singleton && !d.gives_values(relation, &policy.inputs)
-            }) {
-                continue;
-            }
-            // The recipient already has every stored field of an unchanged
-            // list. Check those rows against the current labels and size limits.
-            // A singleton needs its original absence labels before binding.
-            let revision = directory.filter(|_| !singleton).map(|d| {
-                (
-                    read.root.positions().generation,
-                    read.revision(plan, relation),
-                    d.instance,
-                )
-            });
-            let mut rows = if plan.relations[&relation].scope == Scope::PerUser {
-                // Only the current projection knows that it has seen every
-                // row of this person. Never count or scan other owners to
-                // decide whether this input fits.
-                if directory.is_none() {
-                    continue;
-                }
-                let Some(world::Collection::Complete(rows)) =
-                    worlds.collection(read, verified, relation, remaining)
-                else {
-                    continue;
-                };
-                rows
-            } else if let Some((recipient, sub)) = previous
-                && let Some(revision) = revision
-                && self.lists.get(&relation) == Some(&revision)
-            {
-                recipient
-                    .confirmed_rows(sub)
-                    .filter(|r| r.relation == relation)
-                    .cloned()
-                    .collect()
-            } else if !singleton
-                && let Some(collection) = worlds.collection(read, verified, relation, remaining)
-            {
-                match collection {
-                    world::Collection::Complete(rows) => rows,
-                    world::Collection::TooLong => continue,
-                }
-            } else if let Some(rows) = collect(read, plan, &reader, relation, remaining)? {
-                rows
-            } else {
+            let Some(mut rows) = find(relation, remaining, admits)? else {
                 continue;
             };
-            if let Some(revision) = revision {
-                if !rows.iter().all(|r| reader.visible(plan, relation, &r.row)) {
-                    continue;
-                }
-                lists.insert(relation, revision);
-            }
-            if singleton && let Some(directory) = directory {
-                // Filling a default can erase the stored absence label. Both
-                // the stored field and the bound value must be readable.
-                if !rows.iter().all(|entry| admission.admits(entry))
-                    || directory.bind(plan, policy, &mut rows).is_err()
-                {
-                    continue;
-                }
-                rows.retain(|entry| entry.relation == relation);
-            }
+            let singleton = policy.inputs.values().any(|f| f.relation == relation);
             let fields = &plan.relations[&relation].fields;
             if rows.len() > remaining || singleton && rows.len() != 1 {
                 continue;
@@ -229,7 +269,7 @@ impl Holds {
                     .keys()
                     .chain(row.field_labels.keys())
                     .all(|id| fields.contains_key(&FieldId(*id)))
-                    && admission.admits(entry)
+                    && admits(entry)
             }) {
                 continue;
             }
@@ -259,18 +299,64 @@ impl Holds {
         }
         self.views.retain(|view, inputs| {
             inputs.iter().all(|id| available.contains_key(id))
-                && image.iter().any(|((id, _), _)| id == view)
                 && image
                     .iter()
                     .all(|((id, _), output)| id != view || output.reason.is_none())
         });
-        self.lists = lists;
         self.omit(image);
         let needed: BTreeSet<_> = self.relations().collect();
         available.retain(|id, _| needed.contains(id));
         self.complete.extend(available.keys());
         Ok(available.into_values().flatten().collect())
     }
+
+    /// Chooses the views that the browser computes on a page that the directory
+    /// evaluates. `draws_parts` says whether the server draws the parts there.
+    pub(crate) fn of_directory(
+        assets: &PlanAssets,
+        request: &BrowserSubscription,
+        policy: &BrowserPolicy,
+        abilities: demand::Abilities,
+        draws_parts: bool,
+    ) -> HostResult<Self> {
+        let asset = assets.root(request.plan).ok_or("Unknown instance")?;
+        let verified = asset.installed.verified();
+        let plan = verified.executable();
+        let mut demand = Demand::new(assets, plan, request.clone(), policy, true, abilities)?;
+        demand.project_children |= draws_parts;
+        let told = abilities.computed_views;
+        Ok(Self::new(&verified, policy, &demand, told))
+    }
+
+    /// Delivers the relations that a page of the directory has read whole.
+    pub(crate) fn deliver_read(
+        &mut self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        image: &mut views::Image,
+        mut read: WholeRows,
+        admits: &mut dyn FnMut(&ConfirmedRow) -> bool,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        self.fill(plan, policy, image, admits, |relation, _, admits| {
+            let mut stored = read.stored.iter().filter(|r| r.relation == relation);
+            Ok(stored
+                .all(admits)
+                .then(|| read.rows.remove(&relation))
+                .flatten())
+        })
+    }
+}
+
+/// The rows that a page of the directory has read, for its [`Holds`].
+#[derive(Default)]
+pub(crate) struct WholeRows {
+    /// The relations of which the page has read every row.
+    pub rows: BTreeMap<RelationId, Vec<ConfirmedRow>>,
+
+    /// The rows of the inputs as the store has them. In `rows` they have the
+    /// values that the instance was given, and a filled field no longer says who
+    /// may know that it was empty.
+    pub stored: Vec<ConfirmedRow>,
 }
 
 /// The views with a value that only the server checks or adds, such as the

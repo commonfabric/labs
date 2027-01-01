@@ -162,7 +162,7 @@ impl Made {
     }
 }
 
-fn number(value: f64) -> Stored {
+pub(super) fn number(value: f64) -> Stored {
     Stored::Number(value.to_bits())
 }
 

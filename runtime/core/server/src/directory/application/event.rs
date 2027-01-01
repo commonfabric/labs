@@ -3425,7 +3425,7 @@ impl Execution<'_> {
                         .flat_map(super::cursor::Named::window_relations)
                         .collect();
                     live.projection_of(
-                        peer, instance, installed, share, named, &windows, None, None, false,
+                        peer, instance, installed, share, named, &windows, None, None, None, false,
                         self.began,
                     )
                 }
@@ -7990,6 +7990,7 @@ impl super::Worker {
             creation: None,
             member_asset: None,
             windows: None,
+            wanted: None,
             capture: None,
             live: None,
             core: None,

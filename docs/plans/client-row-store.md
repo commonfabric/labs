@@ -55,28 +55,24 @@ pages on a server. It reaches 907 presses:
 
 | What the page shows before the answer | Presses |
 | --- | ---: |
-| Everything that the answer changes | 401 |
-| A part of it | 46 |
-| Nothing | 394 |
-| The answer changes nothing on the page either | 66 |
+| Everything that the answer changes | 403 |
+| A part of it | 53 |
+| Nothing | 383 |
+| The answer changes nothing on the page either | 68 |
 | Something that the answer then changes | 0 |
 
-For the 440 presses with a missing part it names what the browser lacked:
+For the 436 presses with a missing part it names what the browser lacked:
 
 | Missing | Presses |
 | --- | ---: |
-| Work that only the server does | 209 |
-| Inputs of the handler | 84 |
-| A view that comes finished | 110 |
-| Rows or labels | 37 |
+| Work that only the server does | 207 |
+| A view that comes finished | 128 |
+| Inputs of the handler | 65 |
+| Rows or labels | 36 |
 
-The inputs of a handler are missing for two reasons. The numbers also count the
-presses whose answer changes nothing:
-
-| Why the page did not get the inputs | Presses | Change |
-| --- | ---: | --- |
-| The directory evaluates the page, and it sends no rows for views | 94 | R2.8 |
-| The engine of the space evaluates the page and keeps the row (`whole` and `deliver` in `holds.rs`) | 18 | R2.3, R3.2 |
+In all 65 cases the page lacks an input because its row refers to another row or
+to an instance, which the browser would not have (`whole` in `holds.rs`). R2.3 and
+R3.2 change that.
 
 What exists and what this plan replaces:
 
@@ -351,7 +347,7 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.5 | Keep the last pages open | `shell/src/row/{navigation,pattern-history,entry}.ts`, `client/src/host/row-client-host.ts` | Going back shows the page within one frame of the screen, with its scroll position |
 | R2.6 | Presses of an instance that got its inputs when it was made. Built | `server/src/exec_core/{install,holds}.rs` | A counter that was made with a value shows a press at once |
 | R2.7 | Send the inputs of a handler that no view needs. Built | `server/src/exec_core/holds.rs`, `exec/src/client/{views,mod}.rs` | A button that saves a draft shows the result at once, also if no view reads the saved row |
-| R2.8 | Rows for pages that the directory evaluates | `server/src/directory/application/`, `server/src/exec_core/holds.rs` | A list on a page with embedded instances changes before the answer |
+| R2.8 | Rows for pages that the directory evaluates. Built | `server/src/directory/application/`, `server/src/exec_core/holds.rs` | A list on a page with embedded instances changes before the answer |
 
 **R2.1.** A page starts from finished views if `finished` in `demand.rs` finds a
 reason for it. `Holds::new` then decides for each view whether its rows go
@@ -453,10 +449,12 @@ tab is computed by the page too.
 **R2.8.** `DeliveryKind::select` in `server/src/exec_core/window.rs` chooses who
 evaluates a page: the engine of the space, or the directory if the page mounts or
 reads other instances or shows the responses of rules. More than half of the presses
-of the paired run are on pages of the directory. It sends finished views, and a
-row for a press only if a view shows every field of the row (`project` in
-`application/bindings.rs`). After the change it decides with `Holds` as the engine
-does, for the views that read nothing but rows of the instance.
+of the paired run are on pages of the directory. Both decide with `Holds` which
+views the page computes, with the same conditions and the same limits for the
+number and size of rows. The directory has read the rows for the finished views
+already. It hands a list on only if it read the whole list, from this instance
+only, and under the labels of this plan. The rows of an edit in progress
+(`installed.branch`) stay with the server.
 
 ### R3. One store in memory
 

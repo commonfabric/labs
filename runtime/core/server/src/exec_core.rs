@@ -11,7 +11,7 @@ mod editor;
 mod engine;
 #[cfg(feature = "measure")]
 pub mod facts;
-mod holds;
+pub(crate) mod holds;
 pub(crate) mod window;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
 pub(crate) use editor::{Cursor, Stream};

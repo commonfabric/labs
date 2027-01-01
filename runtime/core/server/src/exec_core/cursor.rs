@@ -81,6 +81,14 @@ impl Named {
         self.windows.keys().copied()
     }
 
+    /// The relations of which the request reads only the rows that it needs.
+    pub(crate) fn partial_relations(&self) -> impl Iterator<Item = RelationId> + '_ {
+        let seeks = self.seeks.iter().map(|&(relation, _)| relation);
+        let search = self.search.map(|(_, relation)| relation);
+        let chosen = seeks.chain(search).chain(self.window_relations());
+        chosen.chain(self.references.iter().copied())
+    }
+
     /// The inputs whose values choose the rows in a window.
     pub(crate) fn window_inputs(&self) -> impl Iterator<Item = InputId> + '_ {
         self.windows.values().flat_map(|window| {

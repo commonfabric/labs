@@ -1380,6 +1380,7 @@ impl Subscription {
         failure: &mut Option<(ReadFailure, bool)>,
         scan: &mut Option<super::TextRead>,
         delta: bool,
+        mut holds: Option<Holds>,
     ) -> Option<crate::exec_core::window::Rendered> {
         let plan: &ExecutablePlan = &installed.plan;
         let mut windows = windows::Windows::new(installed, projection.policy.time);
@@ -1664,7 +1665,7 @@ impl Subscription {
             session,
             policy: &projection.policy,
         };
-        let mut admission = if projection.local.is_empty() {
+        let mut admission = if projection.local.is_empty() && projection.whole.rows.is_empty() {
             None
         } else {
             let (viewer, display) = release.policy.session(session, 0, labels).ok()?;
@@ -1676,6 +1677,7 @@ impl Subscription {
             )
         };
         let mut admits = |entry: &ConfirmedRow| admission.as_mut().is_some_and(|a| a.admits(entry));
+        let pins = subscription::visible_pins(projection.pins, &image);
         let rows = if !browser {
             // A row export checks direct editor copies against session
             // defaults and never receives durable singleton state.
@@ -1692,11 +1694,6 @@ impl Subscription {
             });
             rows
         } else {
-            // The checked view already contains the selected fields. Shipping
-            // entire singleton rows would require access to unrelated columns.
-            policy
-                .inputs
-                .retain(|_, field| plan.relations[&field.relation].scope == Scope::PerSession);
             // A mapped window can rename columns. Keep the storage key
             // only when the checked row released every stored value.
             let mut candidates = projection
@@ -1724,6 +1721,22 @@ impl Subscription {
                     }
                 }
             }
+            if let Some(holds) = &mut holds {
+                let whole = std::mem::take(&mut projection.whole);
+                let held = holds.deliver_read(plan, &policy, &mut image, whole, &mut admits);
+                let held = held.ok()?;
+                confirmed.retain(|entry| !holds.complete().contains(&entry.relation));
+                confirmed.extend(held);
+                policy.computed = holds.computed();
+            }
+            // A finished view contains the fields that it shows. The row of an
+            // input goes to the page only if the person may read all of it.
+            policy.inputs.retain(|_, field| {
+                plan.relations[&field.relation].scope == Scope::PerSession
+                    || holds
+                        .as_ref()
+                        .is_some_and(|holds| holds.complete().contains(&field.relation))
+            });
             confirmed
         };
 
@@ -1756,7 +1769,8 @@ impl Subscription {
                 .requests
                 .map_or_else(Vec::new, |host| host.take_missing()),
             expiry,
-            pins: subscription::visible_pins(projection.pins, &image),
+            pins,
+            holds,
             policy,
             classes,
             positions,

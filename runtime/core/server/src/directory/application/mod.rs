@@ -45,7 +45,10 @@ use crate::{
     HostResult,
     auth::did,
     connectors::OutboxDispatcher,
-    exec_core::{ExecSpaceCore, Receipts},
+    exec_core::{
+        ExecSpaceCore, Receipts,
+        holds::{Holds, MAX_ROWS, WholeRows},
+    },
     lifecycle::now,
     plans::verified::{PlanAsset, SpacePlans},
     protocol::Positions,
@@ -317,6 +320,9 @@ impl Drop for Dependencies<'_> {
 
 /// The owner of a row, and its position if it has one.
 type Place = ([u8; 32], Option<u64>);
+
+/// Names the relations that a page wants whole for its [`Holds`].
+type WantedRelations<'a> = dyn Fn(&BrowserPolicy) -> std::collections::BTreeSet<RelationId> + 'a;
 
 /// What a commit does with the place of a row.
 enum RowWrite {
@@ -1042,6 +1048,7 @@ struct Projection {
     member_branch: Option<commonfabric_core_store::history::Branch>,
     contextual: context::Rows,
     local: Vec<ConfirmedRow>,
+    whole: WholeRows,
     policy: BrowserPolicy,
     session: BrowserSession,
     world: World,
@@ -1121,6 +1128,7 @@ struct Execution<'a> {
     creation: Option<(&'a compose::Child, &'a [FactoredLabel])>,
     member_asset: Option<&'a Arc<PlanAsset>>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
+    wanted: Option<&'a WantedRelations<'a>>,
     capture: Option<Capture>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
@@ -1384,6 +1392,7 @@ impl Live {
             creation: None,
             member_asset: None,
             windows: None,
+            wanted: None,
             capture: None,
             live: Some(self),
             core: Some(&self.core),
@@ -1407,6 +1416,7 @@ impl Live {
         skip: bool,
         named: Option<cursor::Named>,
         windows: &std::collections::BTreeSet<RelationId>,
+        wanted: Option<&WantedRelations<'_>>,
         capture: Option<Capture>,
         limit: Option<&ReadLimit>,
         wishes: bool,
@@ -1416,6 +1426,7 @@ impl Live {
         execution.began = began;
         execution.capture = capture;
         execution.windows = Some(windows);
+        execution.wanted = wanted;
         let mut current = execution.project_with(
             peer.session.principal,
             Some(peer),
@@ -2425,6 +2436,16 @@ impl Execution<'_> {
             }
             .bind(plan, &mut policy, &store, actor)?;
         }
+        let mut whole = WholeRows::default();
+        if self.wanted.is_some()
+            && let Some(lock) = inputs::stored_lock(installed.lock.as_deref())
+        {
+            let singletons: std::collections::BTreeSet<_> = cursor::singletons(plan, &lock)
+                .map(|(_, _, relation, _)| relation)
+                .collect();
+            let stored = rows.iter().filter(|r| singletons.contains(&r.relation));
+            whole.stored = stored.cloned().collect();
+        }
         if !configured || (!bindings.is_empty() && policy.inputs.is_empty()) {
             bind_resolved_inputs(
                 plan,
@@ -2670,6 +2691,26 @@ impl Execution<'_> {
                         }
                     }
                 }
+            }
+        }
+        if let Some(wanted) = self.wanted {
+            for relation in wanted(&policy) {
+                // The page has read these in part, from another instance or under
+                // the labels of another plan.
+                if loaded
+                    .as_ref()
+                    .is_some_and(|load| !load.scan(relation, false))
+                    || borrowed.contains_key(&relation)
+                    || restricted.contains_key(&relation)
+                    || withheld.iter().any(|(key, ())| key.relation == relation)
+                    || !inputs::gives_values(relation, &policy.inputs, &bindings)
+                {
+                    continue;
+                }
+                // One row more than a page can have says that the list is too long.
+                let read = rows.iter().filter(|r| r.relation == relation);
+                let read = read.take(MAX_ROWS + 1).cloned();
+                whole.rows.insert(relation, read.collect());
             }
         }
         let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
@@ -3156,6 +3197,7 @@ impl Execution<'_> {
             external_fields,
             contextual,
             local,
+            whole,
             policy,
             world,
             labels: std::mem::take(labels),
