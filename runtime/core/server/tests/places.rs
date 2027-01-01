@@ -63,7 +63,7 @@ export const Board = pattern<State, Output>((s: PatternState<State>) => ({
   add: add(s),
   write: write(s),
   reset: reset(s),
-  [UI]: <ul>{s.notes.length === 0 && <li>No notes</li>}{s.notes.map((row) => <li>{row.text}</li>)}</ul>,
+  [UI]: <ul>{s.notes.map((row) => <li>{row.text}</li>)}</ul>,
 }));
 "#;
 
@@ -119,10 +119,7 @@ async fn an_output_reads_alike_in_every_place() {
         read(Reader, "notes", json!(["one", "**two**", "three"]))
             .except(TwoNodes, Refused(ReasonClass::NotFound), "9.8")
             .except(TwoServers, Refused(ReasonClass::NotFound), "9.6 and 9.8"),
-        look(Reader, "**two**")
-            // The board opens on the other node, but neither write reached it.
-            .except(TwoNodes, Shown("No notes".into()), "9.7")
-            .except(TwoServers, Refused(ReasonClass::Unavailable), "12.6"),
+        look(Reader, "**two**").except(TwoServers, Refused(ReasonClass::Unavailable), "12.6"),
     ];
     let outputs = [("secret", "string"), ("notes", "string[]")];
     places(BOARD, &outputs, &steps).await;
