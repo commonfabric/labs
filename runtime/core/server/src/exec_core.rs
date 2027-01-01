@@ -2753,6 +2753,10 @@ impl BrowserBindings {
                             .filter(|entry| !demand.relations.contains(&entry.relation))
                             .map(|entry| (entry.row.id, entry.relation))
                             .collect::<BTreeMap<_, _>>();
+                        // The state refers to these rows. They have their own edits.
+                        for row in peer.recipient.support(sub) {
+                            removed.remove(&row.row.id);
+                        }
                         for row in rows {
                             removed.remove(&row.row.id);
                             if peer
