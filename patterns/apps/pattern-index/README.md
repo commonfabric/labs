@@ -19,9 +19,9 @@ cf grant "$space" everyone reader
 ```
 
 With `everyone` as a reader, the member list holds the owners alone, and anyone
-who reaches the server can search and share: `share` admits every role from
-`sender` up. Somebody with no role at all gets `not-found`. The index and the
-spaces it points at are on one server.
+who reaches the server can search, share and signal: `share` and `signal` admit
+every role from `sender` up. Somebody with no role at all gets `not-found`. The
+index and the spaces it points at are on one server.
 
 ## Share a publication
 
@@ -51,14 +51,46 @@ cf call "$index/share" '{"space":"did:peer:…","lineage":"…","publisher":"did
   the key that signs its releases shows the index no other key.
 - `parents` names the releases a pattern builds on, as the sharer declares them.
 
+## Signal use
+
+A client tells the index that a person started a build from a listing, and later
+that the person kept using what they built:
+
+```sh
+cf call "$index/signal" '{"space":"did:peer:…","lineage":"…","kind":"seeded"}'
+```
+
+- `kind` is `seeded` for a build started from the listing, `kept` once the
+  pattern built from it was used on later days, and `dropped` to take a `kept`
+  back. Any reader can send one for a listing that is not hidden.
+- The index holds one row for each sender and listing, so a sender counts once
+  for a listing however often it sends. `seeded` after `kept` leaves the `kept`,
+  and after `dropped` the sender still counts as seeded. Every kind is safe to
+  send again.
+- **Send each signal with a key made for that one listing.** The client
+  generates the key, keeps it, and uses it for nothing else. The index then sees
+  a principal that links to no person and to no other signal. A signal sent with
+  a person's own key names that person to the index.
+- A row holds the coordinates, the sender, whether it kept, and the day the row
+  last changed. Nothing in it is confidential. `cards`, `favorites` and
+  `matches` give the two counts for a listing, and no view gives a row.
+- A hidden listing keeps its rows and takes no new signal. A listing that is
+  withdrawn or removed loses its rows, so the same publication listed again
+  starts from no counts.
+
 ## Read
 
-| View           | Gives                                                                                                                                                                          |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `publications` | Every listing that is not hidden, oldest first: `space`, `lineage`, `publisher`, `release`, `history`, `name`, `tags`. These are exactly the fields a verifying reader accepts |
-| `cards`        | The same listings with what a card shows: release number, description, declared parents, the `sharer`, `featured`, and the day shared. Featured listings first                 |
-| `matches`      | A text search over names, tags and descriptions, as cards. Its parameter is the text                                                                                           |
-| `status`       | For one `{space, lineage}`: its release number, and whether it is hidden (with the reason) or featured                                                                         |
+| View           | Gives                                                                                                                                                                                          |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `publications` | Every listing that is not hidden, oldest first: `space`, `lineage`, `publisher`, `release`, `history`, `name`, `tags`. These are exactly the fields a verifying reader accepts                 |
+| `cards`        | The same listings with what a card shows: release number, description, declared parents, the `sharer`, `featured`, the day shared, and the counts `seeded` and `kept`. Featured listings first |
+| `favorites`    | The cards ordered by `kept`, then by `seeded`, most first                                                                                                                                      |
+| `matches`      | A text search over names, tags and descriptions, as cards. Its parameter is the text                                                                                                           |
+| `status`       | For one `{space, lineage}`: its release number, and whether it is hidden (with the reason) or featured                                                                                         |
+
+`seeded` counts the senders that signaled for a listing and `kept` those among
+them that kept. A client that prefers what others kept reads `favorites`, or
+sorts the rows of `matches` by `kept` itself.
 
 A taker checks a listing before using it: the statements verify with
 `cf verify releases` for that publisher, space and lineage. To copy the pattern,
@@ -105,3 +137,56 @@ A read that an owner's change interrupts fails once and works when repeated.
   somebody else should hold.
 - **The card text.** Names, tags, descriptions and parents are the sharer's
   claims.
+- **That a count is a number of people.** Anyone who reaches the server can make
+  any number of keys, and each counts once, so the counts are right only while
+  every client is honest. The index holds at most 10,000 signal rows and has no
+  limit for one person. This is one more reason to keep the server off the open
+  internet.
+- **Who signals.** A sharer can signal for its own listing.
+
+## What a signal reveals
+
+A signal is public, and only the key that sends it keeps it apart from a person.
+
+- **A small count can point at somebody.** Among a dozen people, a count of one
+  on a pattern that few would want suggests who built from it.
+- **When it was sent.** Anyone who reads `cards` as it changes sees the moment a
+  count moves. An owner's `cf history` gives the time of every event in the
+  space, without its sender. An owner can also save a version of the pattern
+  that shows the rows, with each sender and day.
+- **The server.** Whoever runs the server sees the connection that a signal
+  arrives on, whatever key signs it, and can read the stored rows and the log of
+  events with their signers.
+- **Nothing is held back.** Each listing's counts go to every reader as they
+  are, whatever their size. The index rounds nothing, adds no noise and waits
+  for no minimum. It gives its owners the same counts as everyone else, and it
+  links no signal to an owner of the pattern built.
+
+## CFC debt
+
+Signals are a prototype that cuts one corner of Contextual Flow Control. This
+section records the cut so that it can be paid down. Alex Komoroske approved
+this one cut on 2027-01-01. The approval covers no other.
+
+**The intended policy.** Which person signaled for which listing is secret, and
+so is the day. Only the two counts for a listing are released, to every reader.
+A fuller policy would also hold back a count below a minimum, or add noise to
+it, so that a small count cannot point at one person.
+
+**The cut.** No label protects who signaled. A signal row is public, and the
+secret holds only because the client signs each signal with a key that it made
+for that one listing and uses for nothing else. The runtime enforces none of
+this: a client that signs with a person's own key publishes that person's
+signal, and the index cannot refuse it. `signal` counts in ordinary handler
+code, and the counts on a listing row carry no record of the rows they came
+from.
+
+**What real CFC would do.** Each person signals as themselves. The row is
+confidential to its sender, so one person counts once without a key made for the
+purpose, and nobody else reads it, the owners of the index included. An approved
+function counts the rows for a listing and releases the result, and the release
+names that function. Thresholds and noise belong in that function.
+
+**What CFC appears to lack for this.** A way for a pattern to release a count
+computed over rows that are confidential to many different people, each of whom
+agreed only to that count. Pull request #11761 plans that release.

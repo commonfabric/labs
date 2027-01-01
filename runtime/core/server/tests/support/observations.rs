@@ -1538,6 +1538,130 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
     server.stop().await;
 }
 
+/// A private connector list keeps its source caveat through a sorted page.
+#[tokio::test]
+async fn a_sorted_window_delivers_caveated_rows_only_to_their_reader() {
+    use commonfabric_core_kernel::{
+        Access, Clearance, LabelDictionary, PROMPT_RISK, Recipient, make_principal,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type PerSpace,
+    type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Readers = readonly [
+    {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal},
+    {type:"https://commonfabric.org/cfc/atom/Caveat";kind:"prompt-injection-risk-unscreened";
+     source:"cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"}
+];
+type Item = {until:number;at:number;title:string};
+type State = {items:PerSpace<Confidential<Default<Item[],[]>,Readers>>};
+const seed = handler<void,State>((_,s)=>{
+    s.items.push({until:0,at:1,title:"old"});
+    s.items.push({until:0,at:3,title:"newest"});
+    s.items.push({until:1,at:4,title:"other"});
+    s.items.push({until:0,at:2,title:"second"});
+});
+export const List = pattern((s:PatternState<State>)=>({
+    seed:seed(s),
+    recent:s.items.filter(r=>r.until===0).toSorted((a,b)=>b.at-a.at).slice(0,2)
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let view = lock.views.active["entry#List.recent"];
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "seed", 7).await;
+    let request = Describe {
+        request_id: 1,
+        space: app.0,
+        instance: app.1,
+    };
+    let description =
+        Described::decode(&exchange(&mut owner, request.encode().unwrap()).await).unwrap();
+    assert!(
+        description
+            .indexes
+            .iter()
+            .any(|i| i.expression.starts_with("recent filter(")
+                && i.keys.iter().any(|key| key.ends_with(" desc")))
+    );
+
+    let user = Atom::User(did(&id(1)));
+    let reader = |person| {
+        Clearance::new(
+            &make_principal(0, &[Atom::User(did(&id(person)))]),
+            &[],
+            Default::default(),
+            None,
+        )
+    };
+    let check = |page: &[u8], reader: Clearance| {
+        let display = reader.clone().for_labeled_delivery();
+        let mut list = super::older_indexes::Lists::default();
+        list.apply(page, false);
+        assert_eq!(list.texts(), ["newest", "second"]);
+        let edits = commonfabric_core_abi::decode_projection(page, false).unwrap();
+        let mut labels = LabelDictionary::new();
+        let mut titles = 0;
+        for edit in edits.values().flatten() {
+            let Edit::Update { fields, .. } = edit else {
+                continue;
+            };
+            for field in fields.values().flatten() {
+                if matches!(&field.value, Some(Value::Text(_))) {
+                    titles += 1;
+                    let label = &field.labels[0];
+                    assert!(label.confidentiality.contains(&vec![user.clone()]));
+                    assert!(label.confidentiality.contains(&vec![Atom::Caveat {
+                        kind: PROMPT_RISK.into(),
+                        source: [42; 32],
+                    }]));
+                    assert!(!label.fits_unlabeled_action());
+                    let stored = labels.intern(label.clone()).unwrap();
+                    assert!(
+                        labels.can_access_id(&display, &stored).unwrap(),
+                        "{label:?}"
+                    );
+                    assert!(!labels.can_access_id(&reader, &stored).unwrap());
+                    assert!(matches!(
+                        labels.may_send(&display, &stored, Recipient::Service),
+                        Ok(Access::Refused(_))
+                    ));
+                }
+            }
+        }
+        assert_eq!(titles, 2);
+    };
+    check(&rows(&mut owner, app, view, None).await, reader(1));
+    let mut other = server.connect(2).await;
+    assert_hidden(&mut other, app, view).await;
+    for restricted in [false, true] {
+        let session = read_session(&server, &mut owner, 10, restricted).await;
+        let reply = multiplex::routed(&mut owner, session, subscription(app.0, app.1, view)).await;
+        match ServerMessage::decode(&reply).unwrap() {
+            ServerMessage::First(first) if !restricted => {
+                check(
+                    &first.rows,
+                    reader(2).or_as(std::slice::from_ref(&user), None),
+                );
+            }
+            ServerMessage::Refusal(_) if restricted => (),
+            other => panic!("unexpected delegated read {other:?}"),
+        }
+    }
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn personal_windows_and_handler_seeks_use_only_the_callers_rows() {
     use commonfabric_core_exec::eval::indexed::{handler_reads, sorted_window};
