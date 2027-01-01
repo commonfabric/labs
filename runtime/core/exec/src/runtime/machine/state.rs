@@ -5,8 +5,9 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, Observed,
-    TimedLabel, decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
+    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, LedBy,
+    Observed, TimedLabel, decisions::authorize_write, integrity_satisfies_floor,
+    ref_writes::Writer,
 };
 use commonfabric_core_store::schema::projection::{Creation, Place};
 
@@ -372,7 +373,6 @@ impl Machine<'_, '_, '_> {
             .get(&(key.relation, field))
             .ok_or_else(Failure::policy_unavailable)?
             .clone();
-        self.use_read_label(&declared)?;
         let row = self.existence(key, link)?;
         let mut value = row
             .fields
@@ -386,6 +386,7 @@ impl Machine<'_, '_, '_> {
             .and_then(|relation| relation.fields.get(&field))
             .ok_or_else(Failure::invalid_plan)?;
         if self.isolated && crate::cfc::lost(self.plan, column, Some(&value)) {
+            self.use_read_label(&declared)?;
             self.use_read_label(&value.label)?;
             return Err(Failure::unavailable());
         }
@@ -428,6 +429,10 @@ impl Machine<'_, '_, '_> {
                 }
             }
         }
+        // The value's own label includes what its field declares. Neither led
+        // to the value, so its evidence may release both (§5.3.5).
+        let led_by = self.led_by()?;
+        self.use_read_label(&declared)?;
         self.use_read_label(&value.label)?;
         if self.trace_reads {
             self.overlay
@@ -437,8 +442,8 @@ impl Machine<'_, '_, '_> {
         }
         self.check_field_integrity(&definition.ty, &value.label)?;
         self.remember_representation(&value)?;
-        let observed = self.operation_label()?;
-        value.label = self.overwrite_label(&observed, &value.label)?;
+        let own = self.labels.declare(&value.label, &declared)?;
+        value.label = self.labels.passed_on(&[&own], LedBy::Data(&led_by))?;
         Ok(value)
     }
 
