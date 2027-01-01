@@ -1662,12 +1662,15 @@ cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
 
-The same holds if the handler calls a verb of another instance, and a
-`Confidential` value decides what that verb does, for example whether it throws
-an error. If the call fails, the event stores nothing, so a
-change to a public field would show that the call did not fail. The event is
-refused with `policy`, whatever the value is. Make the public change in another
-event, or store it where only the readers of the value can read it.
+The same holds if the handler calls a verb of another instance in the same
+space, and a `Confidential` value decides what that verb does, for example
+whether it throws an error. If the call fails, the event stores nothing, so a
+change to a public field would show that the call did not fail. The event
+therefore stores nothing for any value. If the call fails, the event is refused
+for the reason of the call. If the call does not fail, it is refused with
+`policy`. Somebody who may not read the value is not told the reason. Make the
+public change in another event, or store it where only the readers of the value
+can read it.
 `PerUser` and `PerSession` alone do not limit the readers of a value. To clear a
 draft in the same event, declare it with readers, as in
 `PerSession<Confidential<Default<string, "">, Private>>`, where `Private` is
@@ -1676,8 +1679,9 @@ If the handler also calls an instance in another space, that call carries the
 limits of the value, and a verb there cannot change a public field with it. In a
 space that not everybody can read, the call is also limited to the members of
 the space if the handler, or a verb that it calls there, reads stored data.
-If `once` sends the event, its answer and its error have the same readers as the
-value. An output that uses them shows nothing to everybody else.
+If `once` sends the event, its answer and its error are for those who can read
+everything that decided one of the handlers. An output that uses them shows
+nothing to everybody else.
 
 An output can show a `Confidential` value and needs no declaration for this. It
 keeps the readers of the value, and nobody else gets it. If the type of the

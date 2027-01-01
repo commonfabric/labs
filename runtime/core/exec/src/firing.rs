@@ -160,8 +160,11 @@ pub fn owned_markers<E>(
 pub struct Used {
     /// The handlers that have run, and what chose the instances that they call.
     known: RefCell<FactoredLabel>,
-    /// Whether a handler's inputs were read, and no label states what was used.
-    unknown: Cell<bool>,
+    /// Whether a handler's inputs were read, and it has not run yet.
+    reading: Cell<bool>,
+    /// Whether a handler ran, and no label states what it used. A later handler does
+    /// not change that.
+    unlabeled: Cell<bool>,
 }
 
 impl Used {
@@ -174,7 +177,7 @@ impl Used {
 
     /// The host is about to read the inputs of the next handler.
     pub fn begin(&self) {
-        self.unknown.set(true);
+        self.reading.set(true);
     }
 
     /// Adds something that decides whether the event is refused.
@@ -194,9 +197,10 @@ impl Used {
             }
             labels.resolve(&label).ok().cloned()
         });
-        if let Some(used) = used {
-            self.add(&used);
-            self.unknown.set(false);
+        self.reading.set(false);
+        match used {
+            Some(used) => self.add(&used),
+            None => self.unlabeled.set(true),
         }
     }
 
@@ -209,7 +213,7 @@ impl Used {
         actor: String,
     ) -> Result<FactoredLabel, KernelFault> {
         let used = trigger.join(&self.known.borrow());
-        if !self.unknown.get() {
+        if !self.reading.get() && !self.unlabeled.get() {
             return Ok(used);
         }
         let own = Label {
@@ -609,6 +613,42 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_refusal_stays_private_if_what_one_handler_used_is_not_known() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let run = |label: &TimedLabel| Run {
+            branch_label: label.clone(),
+            result: Ok(Datum::new(Value::Bool(true), public.clone())),
+            changes: vec![],
+            observations: Default::default(),
+            fuel_used: 1,
+            fuel_label: public.clone(),
+            bound: None,
+        };
+        // The dictionary of the event does not have this label.
+        let unknown = LabelDictionary::new()
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("ben".into())]],
+                ..Default::default()
+            })
+            .unwrap();
+        let own = vec![vec![Atom::User("ada".into())]];
+        for (ran, expected) in [
+            (vec![&public], vec![]),
+            (vec![&public, &unknown], own.clone()),
+            (vec![&unknown, &public], own),
+        ] {
+            let used = Used::default();
+            for label in ran {
+                used.begin();
+                used.record(&run(label), &mut labels);
+            }
+            let refusal = used.refusal(&FactoredLabel::default(), "ada".into());
+            assert_eq!(refusal.unwrap().confidentiality(), expected);
+        }
     }
 
     #[test]
