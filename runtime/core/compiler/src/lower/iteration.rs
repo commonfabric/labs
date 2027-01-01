@@ -939,6 +939,10 @@ impl<'a> Lower<'a, '_> {
                            as in `(a ?? 0) - (b ?? 0)`.";
             return Err(self.graph.error(&module, param.span, "PLAN-61", message));
         }
+        if body.params.items.len() != 2 {
+            let message = "use a comparator with two parameters";
+            return Err(self.graph.error(file, cb.span(), "PLAN-61", message));
+        }
         let mut f = self.frame(&module, true);
         f.in_turn = true;
         let mut elements = function::Allocations::default();

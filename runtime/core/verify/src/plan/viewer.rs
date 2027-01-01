@@ -37,6 +37,7 @@ const DRAWN: &[(&str, &[&str])] = &[
     ("cf-submit-input", &["buttonText", "disabled", "placeholder"]),
     ("cf-text", &["block", "tone", "truncate", "variant"]),
     ("cf-textarea", &["disabled", "error", "placeholder", "readonly", "rows", "size"]),
+    ("cf-tones", &["notes"]),
     ("cf-vstack", &[
         "align", "gap", "justify", "padding", "pb", "pl", "pr", "pt", "px", "py", "reverse",
     ]),

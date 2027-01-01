@@ -749,7 +749,7 @@ mod tests {
     #[cfg(feature = "tooling")]
     #[test]
     fn retained_windows_use_the_confirmed_subscription_and_preserve_changed_slots() {
-        use super::super::{Reader, id_from_bytes, mount_delivery, read_policy};
+        use super::super::{MOVED_WINDOW, Reader, id_from_bytes, mount_delivery, read_policy};
         use commonfabric_core_exec::client::views::{Mount, Undrawn};
         use commonfabric_core_ir::plan::{PlanHash, TemplateId, ViewId};
         let window = |slot| Mount {
@@ -812,6 +812,21 @@ mod tests {
         assert!(decode(1, None).is_err());
         assert!(decode(0, Some(&prior)).is_err());
         assert!(decode(2, Some(&prior)).is_err());
+
+        // The insertion moves the retained parent to the second position.
+        let mut nested = prior.clone();
+        nested[1].parent = 1;
+        let mut patch = table[8..ranges[1].start].to_vec();
+        for n in [u32::MAX, 0, MOVED_WINDOW, 2, 1] {
+            patch.extend(n.to_le_bytes());
+        }
+        patch.extend(&table[ranges[2].end..]);
+        let mut read = Reader::payload(&patch);
+        let moved = read_policy(&mut read, Some(&nested), &mut |_| {}).unwrap();
+        read.finish().unwrap();
+        let third = &moved.mounts.as_ref().unwrap()[2];
+        assert_eq!((third.parent, third.slot), (2, 2));
+        assert!(std::sync::Arc::ptr_eq(&third.changes, &prior[1].changes));
     }
 
     #[test]
