@@ -254,6 +254,8 @@ export class ServedPage implements Disposable {
         defaultView: globalThis,
         getElementById: () => null,
         querySelector: () => null,
+        addEventListener() {},
+        removeEventListener() {},
       }),
       indexedDB: recordStore(new Map()),
       location: new URL("https://server.invalid/"),
