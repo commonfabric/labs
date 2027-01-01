@@ -6,19 +6,25 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 const DOMAIN: &[u8] = b"cf-row-identity/v1\0";
+const EVENT_DOMAIN: &[u8] = b"cf-row-identity/v2\0";
+
+/// The bytes of an event's time in whole seconds. They last for 34,000 years.
+const TIME_BYTES: usize = 5;
+
 const TEXT_TAG: &str = "cfrow1:";
 
-/// An opaque, version 1 row identity. Comparison orders its digest bytes.
+/// An opaque row identity in the version 1 text form. Comparison orders its
+/// bytes, which puts identities that begin with an earlier time first.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Id([u8; 32]);
 
 impl Id {
-    /// Decodes a version 1 digest from a binary row identity field.
+    /// Decodes an identity from a binary row identity field.
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
-    /// Returns the stored digest bytes without their text version prefix.
+    /// Returns the stored bytes without their text version prefix.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -143,11 +149,6 @@ impl SpaceIdentity {
         Self(Hmac::new_from_slice(secret).expect("HMAC accepts every 32-byte key"))
     }
 
-    /// Checks an opaque identifier against its canonical cause.
-    pub fn verifies(&self, cause: &Cause<'_>, id: &Id) -> bool {
-        self.mac(cause).verify_slice(id.as_bytes()).is_ok()
-    }
-
     /// Domain-separated authentication for the host's canonical upload record.
     pub fn upload_code(&self, record: &[u8]) -> Hmac<Sha256> {
         let mut code = self.0.clone();
@@ -158,6 +159,7 @@ impl SpaceIdentity {
 
     fn mac(&self, cause: &Cause<'_>) -> Hmac<Sha256> {
         let mut hash = self.0.clone();
+        hash.update(DOMAIN);
         encode(cause, |bytes| hash.update(bytes));
         hash
     }
@@ -186,8 +188,24 @@ pub fn mint(space: &SpaceIdentity, cause: &Cause<'_>) -> Id {
     Id(space.mac(cause).finalize().into_bytes().into())
 }
 
+/// Mints an identifier for a row, instance, captured verb handle, or occurrence
+/// a handler creates. The event's time in whole seconds comes first, so a table
+/// ordered by identifier adds the rows of new events in one place (DATA-17).
+/// The keyed hash of the time and the cause fills the other 27 bytes.
+pub fn mint_in_event(space: &SpaceIdentity, seconds: i64, cause: &Cause<'_>) -> Id {
+    let seconds = seconds.clamp(0, (1 << (8 * TIME_BYTES)) - 1).to_be_bytes();
+    let time = &seconds[seconds.len() - TIME_BYTES..];
+    let mut hash = space.0.clone();
+    hash.update(EVENT_DOMAIN);
+    hash.update(time);
+    encode(cause, |bytes| hash.update(bytes));
+    let mut id = [0; 32];
+    id[..TIME_BYTES].copy_from_slice(time);
+    id[TIME_BYTES..].copy_from_slice(&hash.finalize().into_bytes()[..32 - TIME_BYTES]);
+    Id(id)
+}
+
 fn encode(cause: &Cause<'_>, mut out: impl FnMut(&[u8])) {
-    out(DOMAIN);
     match cause {
         Cause::Created {
             ingress,

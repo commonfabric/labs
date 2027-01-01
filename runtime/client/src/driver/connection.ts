@@ -36,6 +36,7 @@ import {
   decodeSpaceMessage,
   type Described,
   encodeControl,
+  invitesBack,
   type KnownServerMessage,
   openKeys,
   type ResolvedMessage,
@@ -55,6 +56,14 @@ import {
 
 /** A lost transport leaves in-flight invocations eligible for receipt lookup. */
 export class RowDisconnected extends Error {}
+
+/** The server cannot open a session now, and may say how long to wait. */
+export class ServerUnavailable extends Error {
+  /** Constructs an instance with the wait in milliseconds, where one is given. */
+  constructor(readonly retryAfterMs?: number) {
+    super("Server unavailable");
+  }
+}
 
 /** Proofs for a single principal, checked against the challenge clock. */
 export interface SessionOptions {
@@ -343,10 +352,15 @@ export class Connection {
     this.#socket.send(bytes);
   }
 
+  /** Settles when the shared transport has closed. */
+  get closed() {
+    return this.#closed.promise;
+  }
+
   /** Ends the shared transport and waits for the close event. */
   close() {
     this.#socket.close();
-    return this.#closed.promise;
+    return this.closed;
   }
 
   #control(bytes: Bytes) {
@@ -378,7 +392,9 @@ export class Connection {
     if (message.kind === "refused") {
       this.#opening = undefined;
       opening.ready.reject(
-        new Error([message.reason, ...message.features].join(" ")),
+        message.reason === "unavailable" || invitesBack(message)
+          ? new ServerUnavailable(message.retryAfterMs)
+          : new Error([message.reason, ...message.features].join(" ")),
       );
       if (!opening.further || !this.#leases.size) this.#socket.close();
       return;

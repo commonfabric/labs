@@ -430,7 +430,7 @@ fn endpoint_document() -> Value {
     );
     document["profile"]["merge"] = json!({ "providers": [{
         "name": "bakery",
-        "source": { "tool_endpoint": {
+        "source": { "tool_endpoint": { "recipient":"deployment",
             "connect": { "loopback": "127.0.0.1:0" },
             "secret": { "value": "placed-by-the-kit" },
             "caller": { "shop": "north" } } },

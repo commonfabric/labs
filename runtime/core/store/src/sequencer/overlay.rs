@@ -70,6 +70,7 @@ impl BatchView<'_> {
 /// The handler's view of preceding accepted writes and on-demand derivation.
 pub struct OverlayView<'a> {
     pub(super) classes: &'a [(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)],
+    pub(super) part_text: &'a [super::PartEdit],
     pub(super) owned: &'a [([u8; 32], super::OwnedWrite)],
     pub(super) current: &'a super::QueuedEvent,
     pub(super) replay_text: Option<&'a [super::PlaneRecord]>,
@@ -88,6 +89,22 @@ impl OverlayView<'_> {
         &self,
     ) -> &[(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)] {
         self.classes
+    }
+
+    /// Reads the last accepted edit of a part in this batch.
+    pub fn part_text(&self, target: &super::PartEdit) -> Option<&crate::instances::Labeled> {
+        self.part_text
+            .iter()
+            .rev()
+            .find(|edit| {
+                edit.field == target.field
+                    && edit.instance == target.instance
+                    && edit.principal == target.principal
+                    && edit.write.owner == target.write.owner
+                    && edit.write.lineage == target.write.lineage
+                    && edit.write.site == target.write.site
+            })
+            .map(|edit| &edit.write.value)
     }
 
     /// Returns only accepted writes from the current principal's partition.
@@ -239,6 +256,8 @@ fn partition_position(base: &SpacePositions, partition: u32) -> u64 {
 pub(super) struct BatchRows {
     pub(super) sender_origins: crate::binding::sender::Origins,
     pub(super) changes: BTreeMap<RowKey, RowChange>,
+    pub(super) personal_columns: BTreeSet<RowKey>,
+    pub(super) parts: BTreeSet<([u8; 32], u32)>,
     /// Mutated rows that were absent at both ends of the batch diff.
     pub(super) transient_deletes: BTreeSet<RowKey>,
     pub(super) touched: BTreeMap<u32, Option<[u8; 32]>>,
@@ -278,7 +297,7 @@ pub(super) fn fit(
             Entry::Vacant(entry) => entry.insert(load_schema(snapshot.db(), *relation)?),
         };
         let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
-        let fits = schema.normalize_values(&mut fields);
+        let fits = schema.normalize_values(&mut fields, &row.field_labels);
         row.fields = fields.into_owned();
         if let Err(reason) = fits.and_then(|()| schema.accepts_columns(row)) {
             return Ok(Err(Unfit {

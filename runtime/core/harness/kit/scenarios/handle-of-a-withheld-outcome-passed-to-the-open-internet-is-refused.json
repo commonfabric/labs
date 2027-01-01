@@ -38,7 +38,8 @@
               },
               "secret": {
                 "value": "placed-by-the-kit"
-              }
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "mediator",
@@ -56,7 +57,8 @@
               },
               "secret": {
                 "value": "placed-by-the-kit"
-              }
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "mediator",
@@ -293,11 +295,15 @@
             "where": [
               {
                 "pointer": "/body/check",
-                "equals": "destination"
+                "equals": "gate"
               },
               {
                 "pointer": "/body/verdict",
                 "equals": "refused"
+              },
+              {
+                "pointer": "/body/class",
+                "equals": "label"
               }
             ]
           },

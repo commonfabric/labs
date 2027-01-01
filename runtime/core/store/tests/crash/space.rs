@@ -102,7 +102,17 @@ fn grant_child() {
         EventOverlay::new(EventOutcome::Accepted(vec![])),
         BatchOptions::default(),
         |tx| {
-            tx.set_member(Subject::Principal(SENDER), Some(Role::Sender))?;
+            let verb =
+                crate::schema::admin::SpaceVerb::Grant(Subject::Principal(SENDER), Role::Sender);
+            let shown = commonfabric_core_kernel::trusted::interaction::Act {
+                space: NONCE.space,
+                verb: GRANT.handler,
+                terms: verb.arguments(),
+            };
+            tx.set_member(
+                crate::space::Permitted::check(NONCE.space, verb, Some(Role::Owner), &[shown])
+                    .unwrap(),
+            )?;
             Ok(Value::Unit.into())
         },
     )

@@ -59,14 +59,14 @@ source commands and `init`, `serve`, `dev` and `home setup`.
 | Call a verb | CALL-1, CALL-2, CALL-5, CALL-6 | The command reads the verb's types from `described` and sends one `event` with a client event identifier, and a message that fails a check is rejected and leaves no record. |
 | Find an outcome after a lost response | CALL-10, CALL-18, CALL-20 | The command writes the message to a journal before it sends, and sends it again or sends `outcome` from any session of the same principal. |
 | Report every class of result | CALL-14, CALL-16, CALL-17, LIFE-75 | The exit status tells a committed outcome, each class of refusal, an undisclosed outcome, and an unsettled event apart, and a withheld result is printed as withheld. |
-| Check, save, and fetch a pattern's source | LIFE-53, LIFE-54, LIFE-64, LIFE-66, LIFE-67, LIFE-72 | A `save` carries the bundle, a condition on the lineage's revision, and a client event identifier, a `save` with `check` writes nothing, and an owner's `source` request returns the bundle. |
+| Check, save, and fetch a pattern's source | LIFE-53, LIFE-54, LIFE-64, LIFE-66, LIFE-67, LIFE-72 | A `save` carries the bundle, a condition on the lineage's revision, and a client event identifier, a `save` with `check` writes nothing, and `source` returns the bundle under LABEL-96. |
 | Test a pattern | LIFE-78, LIFE-79, LIFE-80, LIFE-81, LIFE-82 | The command compiles a test file written in the pattern language and runs its steps in its own process, as principals it makes, by sends to verbs and by activations of rendered controls, with no server process and no browser. |
 | Make, bind, and remove an instance | LIFE-69, XSPACE-37 | `instantiate`, `bind`, `remove`, and `forget` are verbs of the space instance, and a binding is checked against the export's contract when it is made. |
 | Rehearse a change and read an earlier state | LIFE-16, LIFE-68, LIFE-69, LIFE-70 | An owner reads durable positions from `history`, makes a branch at one, reads or saves on the branch, and merges or discards it. |
 | List members, leave, and redeem an invitation | SPACE-16, SPACE-19, SHARE-9 | Each is a read or a verb of the space instance that needs no evidence of a gesture. |
 | Issue, list, and revoke a delegation | IDENT-5, IDENT-10, IDENT-18, IDENT-19 | The command signs a delegation with a root key it asks for at that moment, records it in the home space, and revokes it by a verb there. |
-| Change members, issue an invitation, delete a space, or recover, from a terminal | SPACE-18, SPACE-25, SHARE-5, LIFE-69, LIFE-75 | The command shows the verb's arguments at a prompt, signs zero-round-trip evidence of the kind `terminal` over them and the session anchor, and sends nothing when its input is not a terminal. |
-| Retire an identity with nobody present | SPACE-24, SPACE-26 | On a session of the principal's own key, the command reads the spaces the home space lists and its role in each, deletes with no evidence each one it owns that the server admits, keeps and names every other one, and deletes the home space last. A run that stops part-way leaves the home space, and a second run carries on. |
+| Change members, issue an invitation, or delete a space from a terminal | SPACE-18, SPACE-25, SHARE-5, LIFE-69, LIFE-75 | The command shows the verb's arguments at a prompt, signs zero-round-trip evidence of the kind `terminal` over them and the session anchor, and sends nothing when its input is not a terminal. |
+| Retire an identity | SPACE-24, SPACE-18 | On a session of the principal's own key, the command reads the spaces the home space lists and its role in each, asks for confirmation for each space it owns, deletes it only if the server finds it unshared, keeps and names every other one, and deletes the home space last. A run that stops part-way leaves the home space, and a second run carries on. |
 | Write a field or a label by its address | Not served | LIFE-73 lets a tool change a row only through an exported verb, and a label follows from the pattern's declarations. |
 | Name a space by a word that derives a key | Not served | ADDR-20 refuses a space written as a name, and a person's label for a space is a row in the home space (SPACE-24). |
 | List the spaces of a server or of a principal | Not served | SPACE-24 defines no message that lists them. |
@@ -119,7 +119,7 @@ outcome arrives, and a refusal or a fault is a failure of the write
 | Call a verb by writing a file | CALL-1, CALL-2, CALL-8 | The write is one `event` with a client event identifier, and it settles once. |
 | Return from a write only after the outcome | LIFE-73, CALL-9, CALL-14 | The outcome arrives after it is durable, and the mount maps each class of refusal to an error of the write. |
 | Find the outcome of an interrupted write | CALL-10, CALL-18 | The mount keeps the message until it settles and sends it again or sends `outcome`. |
-| Read and replace a pattern's source as files | LIFE-54, LIFE-64, LIFE-72 | An owner's `source` request returns the bundle, and a write is a `save` with a condition on the revision the mount read. |
+| Read and replace a pattern's source as files | LIFE-54, LIFE-64, LIFE-72 | A `source` request returns the bundle under LABEL-96, and a write is a `save` with a condition on the revision the mount read. |
 | Show labels as attributes of files | CLIENT-20, READ-8 | Each row the mount is sent carries its label identifiers and their dictionary, and `described` states each field's declared label derivation. |
 | Bound what the mount is sent | IDENT-17, CONN-8 | The mount states a bound on reads when it opens its session, and the server sends nothing above it. |
 | Give an agent's sandbox a view of a space | IDENT-14, IDENT-17 | A mount opened under a delegation shows what the delegation's scope and bound on reads admit. |
@@ -173,7 +173,7 @@ the shell serves the same build and holds no key of the person.
 | Make a room in a space of its own, and add a member, from inside a pattern | CLIENT-93, SHARE-24, SHARE-23 | The view proposes the act through the space control, the shell shows it on its own surface and sends the person's own events, and the pattern is then sent an event to record the result. |
 | Show a control only to an owner | LANG-125 | A view evaluates the role for each viewer. The result carries the target space's label for `reader` and higher. A `sender` result or a refusal is confidential to the viewer. |
 | Activate a reviewed action | CLIENT-65, CLIENT-66, CLIENT-69, CLIENT-73, CLIENT-90 | The shell signs the paired control's activation over the session anchor and disclosure digest. Commit consumes the gesture digest. When a separate confirmation is required, the shell draws it outside the pattern. |
-| Browse history and go back | LIFE-68, LIFE-69, LIFE-70, LIFE-24 | An owner reads `history`, views the space on a branch made at a position, and sends `recover` as a reviewed action. |
+| Browse history and go back | LIFE-68, LIFE-69, LIFE-70, LIFE-24 | An owner reads `history`, views the space on a branch made at a position, and sends `recover` within the session’s scope. |
 | Return one pattern to an earlier version and keep its data | LIFE-62, LIFE-56, LIFE-17 | The succession names each earlier bundle, and saving one again is a plan upgrade, because there is no downgrade. |
 | Show other people's pointers, a drag in progress, and who has a view open | LANG-130, CLIENT-94, CLIENT-95, SERVER-59 | A pattern declares a presence field, each session publishes its own value with no transaction, and an entry is gone when its session is. |
 | Edit one text with other people | CLIENT-82, CLIENT-85 | An editor is sent edits with their versions and maps them over its own, and carets are presence that is never stored. |
@@ -234,11 +234,11 @@ The profile's `ceiling` is the read ceiling stated at session open (IDENT-17).
 | Hold an action for a person's review | EFFECT-45, IDENT-15, CLIENT-65 | The tool call is stored as a proposal, the session carries no evidence, and a person's gesture in the shell commits it. |
 | Make, name, and revise an instance | LIFE-54, LIFE-59, IDENT-15, LIFE-69, ADDR-17 | A session whose scope holds the `owner` role saves a bundle, a `writer` sends `instantiate`, and `name` is refused where the name is bound. |
 | List and remove what the agent made | LIFE-68, LIFE-69 | A session whose scope holds the `owner` role reads `instances`, which states the principal that made each one, and that principal or an owner sends `remove`. |
-| Start a task from a pattern | EFFECT-48, EFFECT-8, EFFECT-9, EFFECT-10 | A handler enqueues one request to the harness's sink, checked against the sink's ceiling, with a key that an event delivered again reproduces. |
+| Start a task from a pattern | EFFECT-48, EFFECT-8, EFFECT-9, EFFECT-10 | A handler enqueues one request to the harness's sink, if the person may send it to that sink, with a key that an event delivered again reproduces. |
 | Learn of new requests without polling | READ-14 | A worker subscribes to the view that lists requests and is told when the subscription is lost. |
 | Claim a request, renew a lease, and report progress | STORE-22, SHARE-2 | Claims, leases, and progress are rows of a pattern, and a verb with a guard on the row version admits one claimant. |
 | List a person's requests across spaces | XSPACE-9, XSPACE-10 | The commit that records a request causes an event in the person's home space, delivered with a retry key. |
-| Stop a run | EFFECT-39, EFFECT-55, CALL-26 | The agent's pattern exports `stop`, and the queue of harness requests exports `cancel`. Each is called like any verb. |
+| Stop a run | EFFECT-39, EFFECT-55, EFFECT-84, CALL-26 | The agent's pattern exports `stop`. For a request in the harness service outbox, the requester calls `cancel-request` on the space instance. |
 | Cancel an event that was sent | Not served | CALL-26 defines no message that cancels an event, and an admitted event settles. |
 
 ## CFS and Loom
@@ -257,12 +257,12 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Leave a space | SPACE-19, SHARE-18 | `leave` removes the principal's own entry, and the client then removes the row in the home space. |
 | End a removed member's reading | SPACE-15 | The role is checked at each use, and the member's subscriptions receive a `refusal` in the frame of the batch that changed it. |
 | Invite a person by a link | SHARE-3, SHARE-4, SHARE-5, SHARE-6 | An owner sends `invite` as a reviewed action for an open invitation with a role, uses, and an expiry, and the secret travels only in the link's fragment. |
-| Join, and retry a join | SHARE-8, SHARE-9, SHARE-10, SHARE-13 | `redeem`, sent from a session with no `acts-for` link, grants and records in one transaction, a second one by the same principal spends no use, and neither a retry nor a restore adds a removed member again. |
+| Join, and retry a join | SHARE-8, SHARE-9, SHARE-10, SHARE-13 | `redeem`, sent within the session’s scope, grants and records in one transaction, a second one by the same principal spends no use, and neither a retry nor a restore adds a removed member again. |
 | Preview before joining | SHARE-11 | The view `invitation` returns the note, the role, the expiry, the issuer with any claimed space and inviter names, and the root lineage, and consumes nothing. |
 | Withdraw an invitation and keep its members | SHARE-7, SHARE-12 | `withdraw` stops later redemptions and removes no entry, and an issuer's invitations end when the issuer stops being an owner. |
 | Tell "joined" from "ready to show" | SHARE-9, SHARE-18 | A committed `redeem` returns the role and the root's address, and opening the root is a separate step that redeems nothing. |
 | Keep the list of a person's spaces | SPACE-24, SHARE-18, SHARE-2 | The list is rows in the home space, written after `create` and after `redeem` with client event identifiers derived from the space or the invitation. |
-| Offer a space to a person who shares none | SHARE-14, SHARE-15, SHARE-16, SHARE-17 | The sender grants or invites, then sends an event to a verb of the person's home pattern that admits the `sender` role, and reads only its own outcome. |
+| Offer a space to a person who shares none | SHARE-14, SHARE-15, SHARE-17 | The sender grants or invites, then sends an event to a verb of the person's home pattern that admits the `sender` role, and reads only its own outcome. |
 | Accept offers with no client connected | SHARE-19, VIEW-63 | A rule of the home pattern lists a new offer on the server. |
 | Show a roster in a room | SPACE-21, LANG-129 | The room's pattern reads the list of members as its viewer, and keeps rows of its own for what it adds about each member. |
 | Give every guest of one meeting the same room | SHARE-2 | A pattern's verb records the first space registered for a key and returns it, as the product protocols table states. |
@@ -275,7 +275,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Have a root follow a newer version with no save by an owner | FOLLOW-9, FOLLOW-10, FOLLOW-21, FOLLOW-27 | An owner records a follow of the root's lineage once, from any session of theirs or through an agent, and the server installs each later release of its publisher as that owner. |
 | Know that a pattern has a newer version, and what it adds | FOLLOW-19, FOLLOW-33, FOLLOW-35, FOLLOW-51 | The `follows` view shows owners the staged release, its changes, and its difference in reach, and the difference of each release installed. |
 | Bring a fix to the spaces that nobody opens | FOLLOW-54 | An operator's command wakes each space on its server that follows a publication, and each installs the release under its own follow. |
-| Replace a pattern by another and keep what was granted to it | FOLLOW-56 to FOLLOW-58 | The publisher deprecates the pattern with a replacement map, and a following space installs the replacement with the sink bindings, the verbs in delegations, and the owners' statements of the first. No instance moves. |
+| Replace a pattern by another and keep what was granted to it | FOLLOW-56 to FOLLOW-58 | The publisher deprecates the pattern with a replacement map, and a following space installs the replacement with the verbs in delegations and the owners' statements of the first. A service is found by its name. No instance moves. |
 | Learn a deployment's invitation limits before issuing | Not served | The server description states features and no limits (CONN-3), so an `invite` over a bound is refused when it is sent. |
 | Carry a suggested profile and picture in an invitation | Not served | SHARE-3 limits display text to a note and optional space and inviter names. |
 | Ask the person whose data is shared again when the audience grows | Not served | SPACE-18 reviews a grant with the owner who makes it, and whether adding a member is a new release is a ruling module 21 lists. |
@@ -366,6 +366,7 @@ deployment.
 | Configure, stop, and restart a server | SERVER-42, SERVER-45, CONN-17 | Configuration is one file with overrides from the environment, a shutdown loses no acknowledged event, and sessions receive `closing` with `restart`. |
 | Back up and restore one space | SERVER-43, SERVER-46, SERVER-48, SERVER-49 | A space is one file, a restore raises its generation, and the restore journal brings back what the file must not forget. |
 | Upload a file or an image into a space | EFFECT-57, EFFECT-58, CLIENT-92 | The host uploads the bytes with the session's token and is given a receipt, and an event carries the receipt to a verb that stores the reference in a row. |
+| Add a picture by its web address | EFFECT-76, CLIENT-92 | The server downloads the picture and stores it as an upload of the person who gave the address. No pattern can supply the address, and no other member's browser requests it. |
 | Accept a webhook or an ingest channel's append from a caller with a bearer secret | Not served | Every event comes from an authenticated session (SERVER-13), and the endpoint that would turn a secret into a call by a service's principal holding the `sender` role (SHARE-14) is not specified. |
 | Connect an account by OAuth and keep its token | Not served | EFFECT-3 leaves credentials with the server host, and no module says how a person connects an account or where the host keeps the token. |
 | Call a model or a web tool outside any pattern | Not served | A request leaves only from a committed outbox row (EFFECT-8). |
@@ -404,7 +405,7 @@ is undecided.
 | Ask the person whose data is shared again when the audience grows | CFS and Loom | SPACE-18, and the ruling "Adding a member as a release" in module 21. |
 | Copy a person's root key to each device | Weaver | IDENT-10. Replacing a lost root key is an open question of module 22. |
 | Accept a webhook or an ingest channel's append | Services outside a space | No requirement defines an endpoint for a caller with a bearer secret. Which endpoints the server serves at its first release is an open question of module 11. |
-| Connect an account by OAuth and keep its token | Services outside a space | EFFECT-3 places credentials with the server host. Binding a sink is an open question of module 10. |
+| Connect an account by OAuth and keep its token | Services outside a space | EFFECT-3 places credentials with the server host. A service has one account, that of the deployment. |
 | Call a model or a web tool outside any pattern | Services outside a space | EFFECT-8. |
 | Send telemetry from a client | Services outside a space | No message carries it. |
 | Route by a space identifier a proxy reads, and move a space | Services outside a space | CONN-12, and open in module 11 as "Which server holds a space". |

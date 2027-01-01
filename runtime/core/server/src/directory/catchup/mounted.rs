@@ -243,6 +243,11 @@ impl Mounted {
 pub(super) struct Chain(Vec<(SpaceId, Arc<Mutex<Hub>>)>);
 
 impl Shared {
+    /// Whether `id` is bound as a cold projection.
+    pub(in crate::directory) fn projects(&self, id: SpaceId) -> bool {
+        self.cold.lock().unwrap().hubs.contains_key(&id)
+    }
+
     pub(in crate::directory) fn catch_up(&self, id: SpaceId) -> HostResult<()> {
         self.refresh_chain(id, self.discover_chain(id)?)
     }
