@@ -162,6 +162,11 @@ fn known(
             Constant::Value { value, .. } => Some(crate::eval::constant_datum(value, &public)),
             _ => None,
         },
+        Operation::OptionalNone => Some(Datum::new(Value::Undefined, public)),
+        Operation::OptionalSome { value } => {
+            let value = known(plan, body, *value, own, labels)?;
+            Some(Datum::new(Value::Some(value), public))
+        }
         Operation::If { .. } => {
             let (arm, slot, own, label) = chosen(plan, body, slot, own, labels)?;
             let value = known(plan, &arm.body, slot, &own, labels)?;

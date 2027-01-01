@@ -149,19 +149,28 @@ fn a_link_holds_back_what_a_control_changes_in_the_same_view() {
 }
 
 #[test]
-fn a_control_with_a_pending_group_has_a_preview() {
-    let page = page_of(
-        r#"{s.items.map((item) => <div>
-          <span data-pending-output={item.title}>{item.done ? "Done" : "Open"}</span>
-          <button data-pending-group={item.title} data-pending-text="Done" onClick={() => press({ item })}>Finish</button>
+fn a_control_has_a_preview_if_it_says_where_and_what() {
+    let previews = |output: &str, attributes: &str| {
+        let list = r#"{s.items.map((item) => <div>
+          <span OUTPUT>{item.done ? "Done" : "Open"}</span>
+          <button ATTRIBUTES onClick={() => press({ item })}>Finish</button>
           <input value={s.draft} onChange={draft(s)} />
-        </div>)}"#,
-    );
-    let previews: Vec<_> = page.controls.iter().map(|c| (c.preview, c.tab)).collect();
-    assert_eq!(
-        BTreeSet::from_iter(previews),
-        [(true, false), (false, true)].into()
-    );
+        </div>)}"#;
+        let page = page_of(
+            &list
+                .replace("OUTPUT", output)
+                .replace("ATTRIBUTES", attributes),
+        );
+        let controls = page.controls.iter();
+        let previews = controls.filter(|control| control.preview);
+        previews.map(|control| control.tab).collect::<Vec<_>>()
+    };
+    let output = "data-pending-output={item.title}";
+    let group = "data-pending-group={item.title}";
+    let both = r#"data-pending-group={item.title} data-pending-text="Done""#;
+    assert_eq!(previews(output, both), [false]);
+    assert!(previews(output, group).is_empty());
+    assert!(previews("", both).is_empty());
 }
 
 #[test]

@@ -2638,6 +2638,38 @@ export const add = test("create a row", t => {
 // The executors stage the first rows as plain data. The host that commits the
 // creation reads the lists from it (DATA-32).
 #[test]
+fn a_list_given_at_creation_holds_its_rows() {
+    for list in ["Item[]", "Default<Item[], []>"] {
+        let pattern = r#"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Item { name: string }
+interface State { items: LIST }
+const add = handler<void, State>((_, s) => { s.items.push({ name: "c" }); });
+export default pattern((s: PatternState<State>) => ({
+  names: s.items.map((item) => item.name), count: s.items.length, add: add(s),
+}));"#;
+        let plan = compile_scenario(
+            &pattern.replace("LIST", list),
+            r#"import {test} from "@commonfabric/pattern-language/test";
+import Entry from "./main.tsx";
+export const given = test("a given list", t => {
+  const ada = t.owner("Ada");
+  const app = Entry({ items: [{ name: "a" }, { name: "b" }] });
+  return [
+    ada.sees(app.names, ["a", "b"]),
+    ada.sends(app.add, undefined),
+    ada.sees(app.names, ["a", "b", "c"]),
+    ada.sees(app.count, 3),
+  ];
+});"#,
+        );
+        let mut runner = start(&plan, &plan.tests[0]);
+        for step in &plan.tests[0].steps {
+            runner.step(&step.action).unwrap();
+        }
+    }
+}
+
+#[test]
 fn both_engines_stage_the_first_rows_of_a_new_instance() {
     for (body, created) in [
         ("CREATE", 1),

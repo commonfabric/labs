@@ -17,11 +17,11 @@ pub enum Class {
     /// The page showed something that it shows neither before the press nor
     /// after the answer.
     Different,
-    /// The program cannot repeat the step, or the server decided otherwise than
-    /// the test expects.
-    NotReached,
-    /// The page or its session ended, and the rest of the test did not run.
-    Lost,
+    /// The program cannot repeat the step, or does not find what the step needs.
+    LeftOut,
+    /// The server, the page or the connection failed, and the rest of the test
+    /// did not run.
+    Failed,
 }
 
 /// What an element shows, by name. The sign that a control waits is left out.
@@ -100,7 +100,9 @@ pub fn compare(
     for number in numbers {
         let [a, b, c] = [&first, &early, &last].map(|page| page.elements.get(&number));
         let Some(shown) = b else {
-            if let Some(later) = c {
+            if let (Some(shown), Some(_)) = (a, c) {
+                wrong.push(format!("{number} absent before the answer: {shown:?}"));
+            } else if let Some(later) = c {
                 missing.push(format!("{number} absent, then {later:?}"));
             }
             continue;
@@ -178,6 +180,8 @@ mod tests {
             (vec!["1"], vec!["3"], vec!["2"], Class::Different),
             (vec!["1"], vec!["1", "new"], vec!["2"], Class::Different),
             (vec!["1"], vec!["1", ""], vec!["1", "new"], Class::Different),
+            (vec!["1", "a"], vec!["1"], vec!["1", "a"], Class::Different),
+            (vec!["1", "a"], vec!["1"], vec!["1"], Class::Equal),
         ] {
             let pages = [&before, &predicted, &settled].map(|texts| page(texts));
             let (found, detail) = compare(&pages[0], &pages[1], &pages[2]);

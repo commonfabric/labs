@@ -325,9 +325,12 @@ because of an earlier one. It cannot repeat these steps itself:
 - A reviewed action that the test describes by its contract and not by a control.
 - Time that the test lets pass, and answers that it invents for the server.
 - A press that the test expects to be refused.
-- A call of a verb that has the number of a handler. The page reads that number as
-  the handler, so the call goes over another session, where the values of the page's
-  tab are missing.
+- A step after one of these that needs what it would have made.
+
+It repeats a call of a verb that has the number of a handler over another session,
+because the page reads that number as the handler. Such a call lacks the values of
+the page's tab. A failure of the server, of a page or of a connection fails the
+test.
 
 ### R2. More views computed in the browser
 
@@ -794,6 +797,7 @@ needs another one names it in its pull request.
 
 | Kind | What | Change |
 | --- | --- | --- |
+| Wait | A part that a press opens stays closed until the answer if it has a value that only the server can compute, in a view that the server finishes | R1.4 |
 | Wait | An event is sent after it is saved on disk (REPLICA-33). The result is on the page before that | R4.6 |
 | Wait | A view waits if a press changed the input of a lookup. Today such a view always waits | R2.3 |
 | Wait | An event waits for one round trip if the server dropped its copy of the tab's rows | R7.2 |

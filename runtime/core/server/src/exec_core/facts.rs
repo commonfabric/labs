@@ -134,8 +134,8 @@ pub struct Control {
     pub held_by: BTreeSet<Need>,
     /// Whether the handler changes only this tab.
     pub tab: bool,
-    /// Whether the author wrote what the page shows until the answer, in a
-    /// `data-pending-group`.
+    /// Whether the page shows a text of the author until the answer. The control
+    /// names its group and the text, and an output of the page has the group.
     pub preview: bool,
 }
 
@@ -200,25 +200,54 @@ pub fn page(
     let mut lists = Vec::new();
     let mut controls = Vec::new();
     let mounted = |template: &&TemplateDef| demand.mounted.contains(&template.view);
+    let has = |attributes: &PlanTable<Text, Attribute>, name: &str| {
+        attributes.contains_key(&Text::from(name))
+    };
+    let mut templates = plan.templates.values().filter(mounted);
+    let has_output = templates.any(|template| {
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Element {
+                    attributes,
+                    children,
+                    ..
+                } => {
+                    if has(attributes, "data-pending-output") {
+                        return true;
+                    }
+                    nodes.extend(children);
+                }
+                TemplateNode::Fragment { children } | TemplateNode::Component { children, .. } => {
+                    nodes.extend(children);
+                }
+                _ => {}
+            }
+        }
+        false
+    });
     for template in plan.templates.values().filter(mounted) {
         let mut nodes = vec![&template.root];
         while let Some(node) = nodes.pop() {
             match node {
                 TemplateNode::Fragment { children } => nodes.extend(children),
                 TemplateNode::Element {
+                    tag,
                     children,
                     events,
                     attributes,
-                    ..
                 }
                 | TemplateNode::Component {
+                    component: tag,
                     children,
                     events,
                     properties: attributes,
-                    ..
                 } => {
                     nodes.extend(children);
-                    let preview = attributes.contains_key(&Text::from("data-pending-group"));
+                    let preview = has_output
+                        && matches!(tag.index_key(), b"button" | b"cf-textarea")
+                        && has(attributes, "data-pending-group")
+                        && has(attributes, "data-pending-text");
                     controls.extend(events.iter().map(|event| Control {
                         preview,
                         ..facts.control(event, &views)

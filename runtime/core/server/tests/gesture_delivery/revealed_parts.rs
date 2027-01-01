@@ -45,6 +45,8 @@ async fn a_revealed_part_has_its_constants() {
         r#"{s.asked ? <p style={LOUD}>Press again.</p> : null}"#,
         r#"{s.asked ? <p style={LOUD}>{s.closed ? "" : "Press again."}</p> : null}"#,
         r#"{s.asked ? <div>{s.closed ? null : <p style={LOUD}>Press again.</p>}</div> : null}"#,
+        r#"{s.asked ? <p style={LOUD} title={s.closed ? undefined : "Hint"}>Press again.</p> : null}"#,
+        r#"{s.asked ? <p style={s.closed ? undefined : LOUD}>Press again.</p> : null}"#,
     ] {
         let [before, after] = revealed(part, "p").await;
         let shown = ("color:#c4321f".into(), "Press again.".into());

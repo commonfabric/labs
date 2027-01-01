@@ -7,7 +7,7 @@ use commonfabric_core_exec::Reference;
 use commonfabric_core_identity::{SigningKey, derive_child_seed};
 use commonfabric_core_ir::identity::{Id, SiteId};
 use commonfabric_core_server::directory::{CreationPolicy, Directory, sharded_path};
-use commonfabric_core_store::events::PrincipalId;
+use commonfabric_core_store::{events::PrincipalId, schema::outcome::Minted};
 use std::collections::BTreeSet;
 
 /// The role of an element that states none. `interactive` says whether a chip
@@ -126,18 +126,14 @@ impl<'a> Fixture<'a> {
         Some((self.twin.instances[instance].id, view))
     }
 
-    /// Runs a step here too. `allocations` lists what the step created on the
-    /// server, as its answer does.
-    pub fn step(&mut self, action: &Action, allocations: &[u8]) -> Result<()> {
+    /// Runs a step here too. `minted` has what its event created on the server.
+    pub fn step(&mut self, action: &Action, minted: &[Minted]) -> Result<()> {
         self.twin.created.clear();
         let result = self.twin.step(action);
-        let (entries, _) = allocations.get(4..).unwrap_or_default().as_chunks::<72>();
-        for entry in entries {
-            let part = |at: usize| entry[at..at + 32].try_into().expect("32 bytes");
-            let ordinal = entry[32..40].try_into().expect("8 bytes");
-            let place = (SiteId(part(0)), u64::from_le_bytes(ordinal));
+        for made in minted {
+            let place = (SiteId(made.site), made.ordinal);
             if let Some(&here) = self.twin.created.get(&place) {
-                self.created.insert(here, Id::from_bytes(part(40)));
+                self.created.insert(here, Id::from_bytes(made.id));
             }
         }
         result

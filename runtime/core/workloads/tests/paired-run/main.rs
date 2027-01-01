@@ -1,7 +1,6 @@
 //! Repeats every pattern test in browser pages on a server. A press must not
 //! show anything before the answer that neither the page before the press nor
-//! the page after the answer shows (T-REPLICA-4). Each page has to stay open
-//! to the end of its test.
+//! the page after the answer shows (T-REPLICA-4), and no page may fail.
 #![cfg(not(target_arch = "wasm32"))]
 
 mod compare;
@@ -36,18 +35,19 @@ fn check(part: usize) {
     test_files(&patterns, &mut files);
     files.sort();
     let files: Vec<_> = files.into_iter().skip(part).step_by(PARTS).collect();
-    let records = repeat::repeat(&files).expect("the tests run");
+    // The parts themselves already run at the same time.
+    let records = repeat::repeat(&files, 2).expect("the tests run");
     // The numbers belong in the log of a run that passes too.
     let _ = write!(std::io::stderr(), "{}", repeat::table(&records));
     let wrong: Vec<_> = records
         .iter()
-        .filter(|record| matches!(record.class, Class::Different | Class::Lost))
+        .filter(|record| matches!(record.class, Class::Different | Class::Failed))
         .map(|record| serde_json::to_string_pretty(record).expect("a record"))
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(
-        records.iter().any(|record| record.class == Class::Equal),
-        "no press showed its result before the answer"
+        records.iter().any(|record| record.class != Class::LeftOut),
+        "the part repeats no press"
     );
 }
 

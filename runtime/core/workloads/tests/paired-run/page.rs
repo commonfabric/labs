@@ -14,6 +14,7 @@ use commonfabric_core_protocol::{
     protocol::*,
     resolve::{Resolve, ResolvedMessage},
 };
+use commonfabric_core_store::schema::outcome::{Disposition, Minted};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,7 +36,8 @@ pub use commonfabric_core_protocol::protocol::Outcome;
 pub type Result<T> = std::result::Result<T, String>;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-const LIMIT: Duration = Duration::from_secs(20);
+/// Many servers and pages run at the same time and wait for one disk.
+const LIMIT: Duration = Duration::from_secs(60);
 const WINDOW: ViewWindow = ViewWindow {
     cursor: vec![],
     count: 65_536,
@@ -120,9 +122,32 @@ pub struct Page {
     request: u32,
 }
 
+/// The server's answer to an event.
+pub struct Reply {
+    pub outcome: Outcome,
+    /// What the event created.
+    pub minted: Vec<Minted>,
+}
+
+impl Reply {
+    /// Finds the answer to the event `id` in a frame.
+    fn find(frame: &FrameMessage, id: &[u8]) -> Option<Self> {
+        let own = |it: &&EventOutcome| it.client_event_id == id;
+        let outcome = frame.outcomes.iter().find(own)?.kind.clone();
+        let minted = match &frame.replies.iter().find(own)?.kind {
+            Outcome::Receipt(receipt) => match &receipt.disposition {
+                Disposition::Committed { minted, .. } => minted.clone(),
+                _ => vec![],
+            },
+            _ => vec![],
+        };
+        Some(Self { outcome, minted })
+    }
+}
+
 /// What became of a press.
 pub struct Answer {
-    pub outcome: Outcome,
+    pub reply: Reply,
     /// The page with the answer.
     pub settled: View,
 }
@@ -204,14 +229,14 @@ impl Caller {
         Ok(Self { addr, socket })
     }
 
-    /// Calls a verb and returns the outcome. `names` has the rows and instances
+    /// Calls a verb and returns the answer. `names` has the rows and instances
     /// that the call names.
     pub async fn call(
         &mut self,
         event: Vec<u8>,
         space: &str,
         names: &BTreeSet<[u8; 32]>,
-    ) -> Result<Outcome> {
+    ) -> Result<Reply> {
         look_up(&mut self.socket, self.addr, space, names).await?;
         let id = event_id(&event)?;
         let message = Message::Binary(event.into());
@@ -221,9 +246,8 @@ impl Caller {
             let ServerMessage::Frame(frame) = message else {
                 return Err(format!("unexpected {message:?}"));
             };
-            let mut outcomes = frame.outcomes.into_iter();
-            if let Some(own) = outcomes.find(|it| it.client_event_id == id) {
-                return Ok(own.kind);
+            if let Some(reply) = Reply::find(&frame, &id) {
+                return Ok(reply);
             }
         }
     }
@@ -455,10 +479,9 @@ impl Page {
                 return Err(format!("unexpected {message:?}"));
             };
             self.deliver(&message)?;
-            let mut outcomes = frame.outcomes.iter();
-            if let Some(own) = outcomes.find(|it| it.client_event_id == id) {
+            if let Some(reply) = Reply::find(frame, &id) {
                 return Ok(Answer {
-                    outcome: own.kind.clone(),
+                    reply,
                     settled: self.view.clone(),
                 });
             }

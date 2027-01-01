@@ -15,6 +15,7 @@ use commonfabric_core_server::{
     compile::{CompileConfig, CompileMode},
     http::serve_directory,
 };
+use commonfabric_core_store::schema::outcome::Minted;
 use commonfabric_core_workloads::pattern_test::{Fixture, create_spaces, role_of};
 use serde_json::{Value, json};
 use std::{
@@ -123,8 +124,8 @@ struct Run<'a> {
     pages: BTreeMap<(usize, usize), Page>,
     callers: BTreeMap<usize, Caller>,
     typed: HashMap<(usize, usize, String), Value>,
-    /// What the server created for the last step, as its answer lists it.
-    created: Vec<u8>,
+    /// What the event of the last step created on the server.
+    created: Vec<Minted>,
 }
 
 /// A press and what the page showed for it.
@@ -141,18 +142,36 @@ enum Step {
     Silent,
 }
 
+/// Why a step gave nothing.
+enum Stop {
+    /// The program cannot repeat the step, or does not find what it needs.
+    LeftOut(String),
+    /// The server, the page or the connection failed.
+    Failed(String),
+}
+
+impl From<String> for Stop {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+fn left_out<T>(reason: impl Into<String>) -> std::result::Result<T, Stop> {
+    Err(Stop::LeftOut(reason.into()))
+}
+
 impl Run<'_> {
-    async fn page(&mut self, session: usize, instance: usize) -> Result<&mut Page> {
+    /// The page of a person, unless the pattern has no view.
+    async fn page(&mut self, session: usize, instance: usize) -> Result<Option<&mut Page>> {
         if !self.pages.contains_key(&(session, instance)) {
-            let (id, view) = self
-                .fixture
-                .page(instance)
-                .ok_or("the pattern has no view")?;
+            let Some((id, view)) = self.fixture.page(instance) else {
+                return Ok(None);
+            };
             let key = self.fixture.signer(session);
             let page = Page::open(self.addr, key, self.fixture.space(), (id, view.0)).await?;
             self.pages.insert((session, instance), page);
         }
-        Ok(self.pages.get_mut(&(session, instance)).expect("a page"))
+        Ok(self.pages.get_mut(&(session, instance)))
     }
 
     async fn caller(&mut self, session: usize) -> Result<&mut Caller> {
@@ -182,17 +201,19 @@ impl Run<'_> {
         control: &Control,
         value: Option<Value>,
         at: Option<[f64; 2]>,
-    ) -> Result<Step> {
+    ) -> std::result::Result<Step, Stop> {
         let key = (session, control.instance, control.name.clone());
         if let Some(value) = &value {
             self.typed.insert(key.clone(), value.clone());
         }
         let typed = self.typed.get(&key).cloned();
-        self.page(session, control.instance).await?;
+        if self.page(session, control.instance).await?.is_none() {
+            return left_out("the pattern has no view");
+        }
         let signer = self.fixture.signer(session);
         let page = self.pages.get_mut(&(session, control.instance));
         let page = page.expect("a page");
-        let index = find(page, &control.role, &control.name)?;
+        let index = find(page, &control.role, &control.name).map_err(Stop::LeftOut)?;
         let element = &page.view.elements[index];
         let listens = |event: &&str| element.events.iter().any(|it| it == event);
         let expected: &[&str] = match &value {
@@ -210,7 +231,7 @@ impl Run<'_> {
         if events.is_empty() {
             return match value {
                 Some(_) => Ok(Step::Silent),
-                None => Err("the control has no event".into()),
+                None => left_out("the control has no event"),
             };
         };
         let sent = value.as_ref().or(typed.as_ref());
@@ -224,11 +245,11 @@ impl Run<'_> {
         let message = message.await?;
         let predicted = page.view.clone();
         if predicted.wait.is_some() {
-            return Err("the press waits".into());
+            return left_out("the press waits");
         }
         let Some(message) = message else {
             if predicted.refused {
-                return Err("the browser refused the press".into());
+                return left_out("the browser refused the press");
             }
             let (class, detail) =
                 compare(&before.elements, &predicted.elements, &predicted.elements);
@@ -241,14 +262,12 @@ impl Run<'_> {
         };
         let unpredicted = page.unpredicted();
         let answer = page.settle(message).await?;
-        if let page::Outcome::Committed { allocations } = &answer.outcome {
-            self.created.clone_from(allocations);
-        }
         // The test would have failed at a refusal that it does not expect.
-        if let page::Outcome::Refused { reason, .. } = &answer.outcome {
-            return Err(format!("the server refused the press: {reason:?}"));
+        if let page::Outcome::Refused { reason, .. } = &answer.reply.outcome {
+            return left_out(format!("the server refused the press: {reason:?}"));
         }
-        let outcome = debug(&answer.outcome);
+        self.created = answer.reply.minted;
+        let outcome = debug(&answer.reply.outcome);
         let outcome = outcome.split([' ', '{', '(']).next().unwrap_or_default();
         let (class, detail) = compare(
             &before.elements,
@@ -265,53 +284,56 @@ impl Run<'_> {
         }))
     }
 
-    async fn repeat(&mut self, action: &Action) -> Result<Step> {
+    async fn repeat(&mut self, action: &Action) -> std::result::Result<Step, Stop> {
         match action {
-            Action::Wait(_) => Err("the server has its own clock".into()),
-            Action::Mock(..) => Err("the server has no mocks".into()),
+            Action::Wait(_) => left_out("the server has its own clock"),
+            Action::Mock(..) => left_out("the server has no mocks"),
             Action::See(..) => Ok(Step::Silent),
             Action::Activate(session, control, activation) => {
                 let (value, at) = match activation {
                     Activation::Lacks => return Ok(Step::Silent),
-                    Activation::Fill(value) => (Some(self.fixture.value(*session, value)?), None),
+                    Activation::Fill(value) => {
+                        let value = self.fixture.value(*session, value);
+                        (Some(value.map_err(Stop::LeftOut)?), None)
+                    }
                     Activation::Press(at) => (None, *at),
                 };
                 self.press(*session, control, value, at).await
             }
             Action::Send(session, target, event, expected, review) => {
                 if review.is_some() {
-                    return Err("a reviewed action".into());
+                    return left_out("a reviewed action");
                 }
                 if target.name == "[UI]" {
-                    return Err("a press with an expected refusal".into());
+                    return left_out("a press with an expected refusal");
                 }
                 let id: [u8; 16] = random().map_err(debug)?;
-                let (bytes, names) =
-                    self.fixture
-                        .call(*session, target, event, id.to_vec(), now_ms())?;
+                let call = self
+                    .fixture
+                    .call(*session, target, event, id.to_vec(), now_ms());
+                let (bytes, names) = call.map_err(Stop::LeftOut)?;
                 let space = self.fixture.address();
                 // Values of the session belong to the page. Without a view, or
                 // for a person who may only call, there is no page. A page
                 // reads the number of a verb as that of a handler if both exist.
                 let shared = self.fixture.is_handler(target)?;
-                let answer = match self.page(*session, target.instance).await {
-                    Ok(page) if !shared => {
+                let reply = match self.page(*session, target.instance).await {
+                    Ok(Some(page)) if !shared => {
                         page.look_up(&space, &names).await?;
-                        page.settle(bytes).await?.outcome
+                        page.settle(bytes).await?.reply
                     }
                     _ => {
                         let caller = self.caller(*session).await?;
                         caller.call(bytes, &space, &names).await?
                     }
                 };
-                if let page::Outcome::Committed { allocations } = &answer {
-                    self.created.clone_from(allocations);
-                }
-                let committed = matches!(answer, page::Outcome::Committed { .. });
+                let committed = matches!(reply.outcome, page::Outcome::Committed { .. });
+                self.created = reply.minted;
                 if committed == matches!(expected, Outcome::Commit) {
                     Ok(Step::Silent)
                 } else {
-                    Err(format!("the server answered a call with {answer:?}"))
+                    let outcome = reply.outcome;
+                    left_out(format!("the server answered a call with {outcome:?}"))
                 }
             }
         }
@@ -366,7 +388,7 @@ impl<'a> Job<'a> {
             Err(error) => {
                 return vec![Record {
                     detail: vec![error],
-                    ..self.record(None, Class::Lost)
+                    ..self.record(None, Class::Failed)
                 }];
             }
         };
@@ -380,24 +402,28 @@ impl<'a> Job<'a> {
         };
         let mut records = vec![];
         for step in &self.test.steps {
-            let result = run.repeat(&step.action).await;
-            records.extend(match result {
-                Ok(Step::Silent) => None,
-                Ok(Step::Pressed(press)) => Some(Record {
+            let mut failure = None;
+            match run.repeat(&step.action).await {
+                Ok(Step::Silent) => {}
+                Ok(Step::Pressed(press)) => records.push(Record {
                     outcome: press.outcome,
                     lacks: press.lacks,
                     detail: press.detail,
                     ..self.record(Some(step), press.class)
                 }),
-                Err(error) => Some(Record {
-                    detail: vec![error],
-                    ..self.record(Some(step), Class::NotReached)
+                Err(Stop::LeftOut(reason)) => records.push(Record {
+                    detail: vec![reason],
+                    ..self.record(Some(step), Class::LeftOut)
                 }),
-            });
-            if let Err(error) = run.sync().await {
+                Err(Stop::Failed(error)) => failure = Some(error),
+            }
+            if failure.is_none() {
+                failure = run.sync().await.err();
+            }
+            if let Some(error) = failure {
                 records.push(Record {
                     detail: vec![error],
-                    ..self.record(Some(step), Class::Lost)
+                    ..self.record(Some(step), Class::Failed)
                 });
                 break;
             }
@@ -458,9 +484,9 @@ pub fn table(records: &[Record]) -> String {
     classes.chain(lacks).collect()
 }
 
-/// Repeats the tests of these files and returns what each press showed.
-pub fn repeat(files: &[PathBuf]) -> Result<Vec<Record>> {
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+/// Repeats the tests of these files, `workers` at a time, and returns what each
+/// press showed.
+pub fn repeat(files: &[PathBuf], workers: usize) -> Result<Vec<Record>> {
     let compile = |file: &PathBuf| match compile_test_file(file) {
         Ok(plan) => Ok(TestPlan {
             file: file.display().to_string(),
@@ -468,7 +494,7 @@ pub fn repeat(files: &[PathBuf]) -> Result<Vec<Record>> {
         }),
         Err(errors) => Err(format!("{}: {errors:?}", file.display())),
     };
-    let plans = parallel(files, cores, compile);
+    let plans = parallel(files, workers, compile);
     let plans = plans.into_iter().collect::<Result<Vec<_>>>()?;
     let jobs: Vec<Job> = plans
         .iter()
@@ -486,7 +512,7 @@ pub fn repeat(files: &[PathBuf]) -> Result<Vec<Record>> {
     let jobs: Vec<_> = jobs.into_iter().zip(stores).collect();
     let host = tokio::runtime::Runtime::new().map_err(debug)?;
     let (addr, stop) = host.block_on(serve(dir.path()))?;
-    let records = parallel(&jobs, cores, |(job, store)| {
+    let records = parallel(&jobs, workers, |(job, store)| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

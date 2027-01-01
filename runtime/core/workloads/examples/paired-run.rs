@@ -23,7 +23,8 @@ mod review;
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), String> {
     let files: Vec<_> = std::env::args_os().skip(1).map(Into::into).collect();
-    let records = repeat::repeat(&files)?;
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let records = repeat::repeat(&files, workers)?;
     for record in &records {
         println!("{}", serde_json::to_string(record).expect("a line"));
     }

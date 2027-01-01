@@ -1884,6 +1884,10 @@ impl BrowserCore {
         mode: GestureMode,
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.unpredicted = None;
+        }
         let time = seconds(now_ms)?;
         let (preview, behind, waited) = match mode {
             GestureMode::Preview => (true, 0, 0),
@@ -2267,6 +2271,12 @@ impl BrowserCore {
         }
         // A checked directory view can omit durable state from the browser.
         // As with unbound wishes, only the server can resolve that state.
+        let lacks_input = |handler: &HandlerId| {
+            verified.handlers[handler].state.values().any(|id| {
+                !world.inputs.contains_key(id)
+                    && (verified.inputs[id].wish.is_some() || verified.inputs[id].default.is_none())
+            })
+        };
         let remote = match binding.target {
             EventBindingTarget::Handler { handler }
             | EventBindingTarget::Reviewed { handler, .. }
@@ -2276,11 +2286,7 @@ impl BrowserCore {
                         .values()
                         .any(|v| matches!(v, GesturePayload::Files(_)))
                     || matches!(binding.target, EventBindingTarget::Reviewed { .. })
-                    || verified.handlers[&handler].state.values().any(|id| {
-                        !world.inputs.contains_key(id)
-                            && (verified.inputs[id].wish.is_some()
-                                || verified.inputs[id].default.is_none())
-                    }) =>
+                    || lacks_input(&handler) =>
             {
                 Some(handler)
             }
@@ -2603,13 +2609,9 @@ impl BrowserCore {
                 Target::Handler(id, _) => Some(*id),
                 _ => None,
             });
-            let mut inputs = handler.iter().flat_map(|id| {
-                let state = &verified.handlers[id].state;
-                state.values()
-            });
             self.unpredicted = if projected {
                 Some(Unpredicted::Part)
-            } else if inputs.any(|input| !world.inputs.contains_key(input)) {
+            } else if handler.as_ref().is_some_and(lacks_input) {
                 Some(Unpredicted::Inputs)
             } else if let Target::Verb(_) = target {
                 Some(Unpredicted::Verb)
