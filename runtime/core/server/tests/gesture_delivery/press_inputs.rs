@@ -122,3 +122,35 @@ async fn a_page_that_does_not_learn_what_it_computes_gets_no_row_for_a_handler()
         made.app.shutdown().await;
     }
 }
+
+/// The cover makes the server draw the view, which also shows the draft. The
+/// handler reads a stored value before it keeps the draft.
+#[tokio::test]
+async fn a_view_that_the_server_draws_shows_at_once_what_a_press_keeps_in_the_tab() {
+    const PAGE: &str = r#"
+import {
+  type BlobRef, type Default, handler, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+interface State {
+  open: Default<boolean, true>; cover?: BlobRef; draft: PerSession<Default<string, "">>;
+}
+const edit = handler<{ value: string }, State>(({ value }, s) => {
+  if (!s.open) throw new Error("closed");
+  s.draft = value;
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  {s.cover !== undefined && <img src={s.cover} alt="" />}
+  <cf-input value={s.draft} oncf-input={edit(s)} /><b>{s.draft}</b>
+</main> }));"#;
+    let mut app = Harness::everyone_writes(compile(PAGE), &[1, 2]).await;
+    for draft in ["Tea", "Tea and", ""] {
+        let edit = on("cf-input", "cf-input", json!({ "value": draft }));
+        let edit = app.submit(0, edit);
+        assert_eq!(edit.predicted.one("cf-input").value, draft);
+        assert_eq!(edit.predicted.one("b").text, draft);
+        app.settle(edit).await;
+        assert_eq!(app.view(0).one("cf-input").value, draft);
+        assert_eq!(app.view(0).one("b").text, draft);
+    }
+    app.shutdown().await;
+}
