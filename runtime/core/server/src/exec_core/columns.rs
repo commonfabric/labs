@@ -355,12 +355,13 @@ pub(super) fn limits_a_person(plan: &ExecutablePlan, relation: &RelationDef) -> 
 }
 
 /// A stored singleton may start with a default that lacks the evidence its
-/// field requires. An empty selection gets its evidence from the server.
+/// field requires. Only a personal selection gets evidence for its empty default.
 /// Session state stays in the browser.
 pub(super) fn requires_evidence(plan: &ExecutablePlan, relation: &RelationDef) -> bool {
     relation.scope != Scope::PerSession
         && relation.fields.values().any(|field| {
-            field.ty.requires_integrity.is_some() && !super::seed::empty_selection(plan, field)
+            field.ty.requires_integrity.is_some()
+                && (relation.scope != Scope::PerUser || !super::seed::empty_selection(plan, field))
         })
 }
 
