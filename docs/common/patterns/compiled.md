@@ -3034,8 +3034,8 @@ it saves. If a second press passes that field as an argument or sends the text
 that the field shows, the page waits for the first answer. It then checks the
 arguments and the displayed text that could have changed. If any changed, it
 sends nothing. A second press on "File" therefore files nothing if the first
-one saved the text and cleared the field. The page also drops a press that
-only repeats a refused one.
+one saved the text and cleared the field. If the first press is refused, the
+page also drops a press that waited for it and only repeats it.
 
 If the handler reads the field itself, the press waits only when the browser
 cannot tell what the earlier handler did to the field. The handler gets the
@@ -3052,9 +3052,14 @@ A press that calls another pattern of the same space, such as
 `s.board.finish()`, goes out at once. If an earlier press can still change a
 `PerSession` value that `finish` reads, the server gives `finish` the value that
 the earlier press left. If the server no longer has that value, the page waits
-for the earlier answer and sends the press again. The press waits in the page if
-an earlier press can change a `PerSession` list of the board that the tab has
-changed itself. Later presses on the page then wait behind it. Typing goes on.
+for the earlier answer and sends the press again. If the person has reloaded the
+page or closed the view by then, the value is gone and the press changes
+nothing. A press that calls another pattern runs even if the earlier one is
+refused.
+
+It waits in the page if an earlier press can change a `PerSession` list of the
+board that the tab has changed itself. Later presses on the page then wait
+behind it. Typing goes on.
 
 Otherwise the rule covers one page and one instance. A program that calls the
 verb twice runs it twice. If the page of a parent passes its own field to a part, a press in
