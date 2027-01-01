@@ -6,6 +6,8 @@ mod first;
 pub mod groups;
 
 use crate::Refusal;
+#[cfg(not(target_arch = "wasm32"))]
+use commonfabric_core_store::binding::RowScope;
 use commonfabric_core_store::{
     image::{Cursor, RelationImage, Row},
     schema::{Index, RelationKey, Value},
@@ -96,11 +98,13 @@ impl WindowRead<'_> {
                         limit,
                     },
                     self.now,
-                    mount.owner.as_ref(),
+                    mount.scope,
                 )
                 .ok()?
                 .into_iter()
-                .map(|(id, part)| (part == 0).then_some(id))
+                .map(|(id, part)| {
+                    (part == mount.scope.map_or(0, |scope| scope.partition)).then_some(id)
+                })
                 .collect(),
         }
     }
@@ -303,11 +307,13 @@ impl WindowRead<'_> {
 
 use super::{EvalCounters, Evaluator, QueryOutput};
 use commonfabric_core_ir::plan::{
-    Comparison, Direction, ExecutablePlan, Exit, FieldId, IndexDef, Operation, Operator,
-    OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope, TypeDef,
-    TypeId, ValueId, WindowAnchor,
+    Comparison, Direction, ExecutablePlan, Exit, FieldId, FunctionId, IndexDef, Operation,
+    Operator, OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope,
+    TypeDef, ValueId, WindowAnchor,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_verify::Operand;
+pub use commonfabric_core_verify::{plain_columns, plain_type};
 use std::collections::BTreeMap;
 
 /// A declared index whose first column is fixed by an equality. The host
@@ -328,9 +334,12 @@ impl EqualitySeek {
         };
         if parameter.source == ParameterSource::Caller
             && let Some(read) = commonfabric_core_verify::row_lookup(plan, id)
-            && let Some(eq) = read.equality
-            && eq.member.is_none()
-            && matches!(eq.argument,QueryArgument::Parameter{id} if id == parameter.id)
+            && let [test] = read.filter.tests.as_slice()
+            && !read.filter.conditional
+            && matches!(&test.value, Operand::Argument {
+                argument: QueryArgument::Parameter { id },
+                member: None,
+            } if *id == parameter.id)
             && let Some(declaration) = plan.interface.index_reads.get(&id)
             && plan.relations[&read.relation].scope == Scope::PerSpace
         {
@@ -554,7 +563,7 @@ impl Evaluator<'_> {
             {
                 return Ok(None);
             }
-            (index, Some((snapshot, target)))
+            (index, Some((snapshot, target, field)))
         } else if let Some(index) = direct {
             (index, None)
         } else {
@@ -591,10 +600,27 @@ impl Evaluator<'_> {
         );
         read.now = self.session.event_time();
         #[cfg(not(target_arch = "wasm32"))]
-        let (rows, counts) = if let Some((snapshot, target)) = aggregate {
+        let (rows, counts) = if let Some((snapshot, target, field)) = aggregate {
             let groups = super::derived::representatives(
                 snapshot, key, target, read.index, &nonempty, read.count,
             )?;
+            // A representative with evidence cannot speak for the other
+            // equal keys. Let the evaluator intersect their evidence.
+            for row in &groups.rows {
+                let class = row
+                    .field_labels
+                    .get(&field.0)
+                    .unwrap_or(&row.labels.derived);
+                let key = access.classes.get(class).ok_or(Refusal::Refused)?;
+                if !labels
+                    .resolve(key)
+                    .map_err(|_| Refusal::Refused)?
+                    .integrity()
+                    .is_empty()
+                {
+                    return Ok(None);
+                }
+            }
             (groups.rows, Some(groups.counts))
         } else {
             (read.read(access.source, &nonempty)?, None)
@@ -629,7 +655,7 @@ impl Evaluator<'_> {
                 ..*self
             },
             (id, &[], None),
-            labels.public(),
+            labels.observed_public(),
             labels,
             budget,
             counters,
@@ -650,17 +676,44 @@ pub struct SortedWindow {
     pub index: Index,
     pub rows: Option<u32>,
     pub sorted: bool,
-    pub equality: Option<(FieldId, Bound)>,
+    /// The first columns of the index with what each has to be.
+    pub tests: Vec<(FieldId, Bound)>,
+    /// How many of `tests` the evaluator runs on every row in their range.
+    pub unconditional: usize,
+    /// A condition that reads no row can keep the evaluator from the later
+    /// tests and from the sort.
+    pub conditional: bool,
 }
 
 #[derive(Clone)]
 pub enum Bound {
     Value(Value),
+    Absent,
     Input(commonfabric_core_ir::plan::InputId),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SortedWindow {
+    /// Finds a row that reaches the last test any row in this class reaches.
+    /// An arbitrary nonmatch could skip a confidential argument of a later
+    /// test and lose its label when the result is empty.
+    pub fn nonmatch(
+        prefix: &[Option<Value>],
+        mut first: impl FnMut(
+            &[Option<Value>],
+        ) -> commonfabric_core_store::binding::Result<
+            Vec<commonfabric_core_store::binding::Row>,
+        >,
+    ) -> commonfabric_core_store::binding::Result<Vec<commonfabric_core_store::binding::Row>> {
+        for length in (0..prefix.len()).rev() {
+            let rows = first(&prefix[..length])?;
+            if !rows.is_empty() {
+                return Ok(rows);
+            }
+        }
+        Ok(Vec::new())
+    }
+
     /// Returns candidates for the ordinary evaluator from one pinned
     /// projection snapshot. The host checks both clearance and read bounds
     /// with the label dictionary at that position. A withheld contributor
@@ -669,7 +722,7 @@ impl SortedWindow {
         &self,
         snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
         key: RelationKey,
-        owner: &[u8; 32],
+        scope: RowScope,
         time: i64,
         prefix: &[Option<Value>],
         allows: impl Fn(u32) -> bool,
@@ -677,10 +730,10 @@ impl SortedWindow {
     {
         use commonfabric_core_ir::plan::Number;
         use commonfabric_core_store::binding::Window;
-        if key.relation != self.relation || prefix.len() != usize::from(self.equality.is_some()) {
+        if key.relation != self.relation || prefix.len() != self.tests.len() {
             return Ok(None);
         }
-        let classes = snapshot.projection_classes(key, self.index, time, owner)?;
+        let classes = snapshot.projection_classes(key, self.index, time, scope)?;
         if classes.iter().any(|&class| !allows(class)) {
             return Ok(None);
         }
@@ -689,7 +742,7 @@ impl SortedWindow {
                 relation: key,
                 ordered: self.index,
                 grouped: first.grouped,
-                owner,
+                scope,
                 time,
             };
             // Subtraction ties NaN with every rank even without an outer sort.
@@ -714,7 +767,7 @@ impl SortedWindow {
                     reverse: false,
                     limit,
                 },
-                Some((owner, time)),
+                Some((scope, time)),
             )
         };
         // The comparator observes the order labels even for a one-row slice.
@@ -758,7 +811,7 @@ impl SortedWindow {
                             limit: 1,
                         },
                         after,
-                        Some((owner, time)),
+                        Some((scope, time)),
                     )
                     .map(|mut rows| rows.pop())
             };
@@ -792,12 +845,19 @@ impl SortedWindow {
                 // Strict membership observes existence and evaluates the
                 // predicate even when no row passes it. Carry one nonmatch
                 // through the evaluator to retain those observations.
-                batch = page(class, &[], 1)?;
+                batch = Self::nonmatch(prefix, |key| page(class, key, 1))?;
             }
+            // The filter ends at the first test that a row fails, so only the
+            // first one certainly reads its field of a nonmatch.
+            let read = if matched {
+                self.unconditional
+            } else {
+                self.unconditional.min(1)
+            };
             if class != 0
                 && !batch.iter().any(|row| {
                     row.labels.existence == class
-                        || self.equality.as_ref().is_some_and(|(field, _)| {
+                        || self.tests[..read].iter().any(|(field, _)| {
                             row.field_labels
                                 .get(&field.0)
                                 .copied()
@@ -808,15 +868,15 @@ impl SortedWindow {
             {
                 // The visibility label also includes the sort key. It covers
                 // the whole class only if the evaluator actually compares it.
-                if !matched || !self.sorted {
+                if !matched || !self.sorted || self.conditional {
                     return Ok(None);
                 }
                 needs_comparison = true;
             }
             for row in batch {
                 if row.visibility.get(&self.index) != Some(&class)
-                    || row.owner != *owner
-                    || row.partition != 0
+                    || row.owner != scope.owner
+                    || row.partition != scope.partition
                     || row.expiry.is_some_and(|t| t.0 < time)
                     || !allows(row.labels.existence)
                     || !allows(row.labels.derived)
@@ -853,13 +913,22 @@ pub fn sorted_window_for(
         return None;
     }
     let read = commonfabric_core_verify::row_lookup(plan, id)?;
+    // Without a rank the result is the common key. Selecting one winner
+    // would omit the evidence of other occurrences (LABEL-116).
+    if query
+        .nodes
+        .iter()
+        .any(|node| matches!(node.operator, Operator::FirstRows { compare: None, .. }))
+    {
+        return None;
+    }
     #[cfg(target_arch = "wasm32")]
     if read.grouped.is_some() {
         return None;
     }
     let relation = read.relation;
     let definition = plan.relations.get(&relation)?;
-    if definition.scope != Scope::PerSpace
+    if !matches!(definition.scope, Scope::PerSpace | Scope::PerUser)
         || query.row_set_mode != RowSetMode::Strict
         || !plain_columns(plan, definition)
     {
@@ -896,7 +965,7 @@ pub fn sorted_window_for(
     } else {
         None
     };
-    let selection = |equality| SortedWindow {
+    let mut selection = SortedWindow {
         #[cfg(not(target_arch = "wasm32"))]
         first: read.grouped.map(|index| groups::FirstRows {
             grouped: Index::Declared(index.0),
@@ -906,31 +975,51 @@ pub fn sorted_window_for(
         index: Index::Declared(index.0),
         rows,
         sorted: read.sort.is_some(),
-        equality,
+        tests: Vec::new(),
+        unconditional: read.filter.unconditional,
+        conditional: read.filter.conditional,
     };
-    let equality = if let Some(eq) = read.equality {
-        let value = match eq.argument {
-            QueryArgument::Constant { id } => Some(literal(id)?),
+    for test in read.filter.tests {
+        let (argument, member) = match test.value {
+            Operand::Argument { argument, member } => (argument, member),
+            Operand::NegatedZero => {
+                selection
+                    .tests
+                    .push((test.field, Bound::Value(Value::number(0.))));
+                continue;
+            }
+            Operand::Flag(value) => {
+                let value = Bound::Value(Value::Bool(value));
+                selection.tests.push((test.field, value));
+                continue;
+            }
+            Operand::Absent => {
+                selection.tests.push((test.field, Bound::Absent));
+                continue;
+            }
+        };
+        let value = match argument {
+            QueryArgument::Constant { id } => literal(id)?,
             QueryArgument::Parameter { id } => {
-                let [param] = query.parameters.as_slice() else {
-                    return None;
-                };
-                if param.id != id {
-                    return None;
-                }
-                match param.source {
-                    ParameterSource::Caller => Some(caller.first()?),
+                let position = query.parameters.iter().position(|p| p.id == id)?;
+                match query.parameters[position].source {
+                    ParameterSource::Caller => {
+                        let before = query.parameters[..position].iter();
+                        let before = before.filter(|p| p.source == ParameterSource::Caller);
+                        caller.get(before.count())?
+                    }
                     ParameterSource::Input { input }
-                        if eq.member.is_none() && plan.inputs.get(&input)?.wish.is_none() =>
+                        if member.is_none() && plan.inputs.get(&input)?.wish.is_none() =>
                     {
-                        return Some(selection(Some((eq.field, Bound::Input(input)))));
+                        selection.tests.push((test.field, Bound::Input(input)));
+                        continue;
                     }
                     _ => return None,
                 }
             }
             _ => return None,
-        }?;
-        let value = if let Some(member) = eq.member {
+        };
+        let value = if let Some(member) = member {
             let Literal::Record { fields } = value else {
                 return None;
             };
@@ -939,52 +1028,102 @@ pub fn sorted_window_for(
             value
         };
         let datum = super::constant_datum(value, &LabelDictionary::new().public());
-        Some((
-            eq.field,
-            Bound::Value(
-                crate::client::encode_field(plan, definition.fields[&eq.field].ty.ty, &datum)
-                    .ok()?,
-            ),
-        ))
-    } else {
-        None
-    };
-    Some(selection(equality))
+        let ty = definition.fields[&test.field].ty.ty;
+        let value = crate::client::encode_field(plan, ty, &datum).ok()?;
+        selection.tests.push((test.field, Bound::Value(value)));
+    }
+    Some(selection)
 }
 
-/// Whether every field of the relation is a scalar, or a union of scalars and
-/// `null`, which the index's reader materializes as the loader does.
-pub fn plain_columns(
-    plan: &ExecutablePlan,
-    definition: &commonfabric_core_ir::plan::RelationDef,
-) -> bool {
-    let scalar = |ty: TypeId| {
-        matches!(
-            plan.types[ty.0 as usize],
-            TypeDef::Int
-                | TypeDef::Unit
-                | TypeDef::Null
-                | TypeDef::Decimal { .. }
-                | TypeDef::Number
-                | TypeDef::Bool
-                | TypeDef::Time
-                | TypeDef::Date
-                | TypeDef::String
-                | TypeDef::Bytes
-                | TypeDef::Enum { .. }
-                | TypeDef::Opaque
-                | TypeDef::Principal
-        )
-    };
-    definition.fields.values().all(|f| {
-        f.ty.requires_integrity.is_none()
-            && f.nested_path.is_none()
-            && f.storage != commonfabric_core_ir::plan::StorageClass::CollaborativeText
-            && match &plan.types[f.ty.ty.0 as usize] {
-                TypeDef::Union { cases } => cases.values().all(|&case| scalar(case)),
-                _ => scalar(f.ty.ty),
-            }
-    })
+/// One instance's index in a single snapshot. Hydration and evaluation can
+/// share the public prefix only while both read this same collection.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct InstanceIndex<'a> {
+    snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
+    relation: RelationKey,
+    scope: RowScope,
+    prefix: std::cell::OnceCell<PublicPrefix>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> InstanceIndex<'a> {
+    pub fn new(
+        snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
+        relation: RelationKey,
+        scope: RowScope,
+    ) -> Self {
+        Self {
+            snapshot,
+            relation,
+            scope,
+            prefix: Default::default(),
+        }
+    }
+}
+
+/// Ordered IDs of a short, unfiltered window with just the public key class.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct InstancePrefix {
+    relation: RelationKey,
+    scope: RowScope,
+    index: Index,
+    count: usize,
+    ids: Vec<commonfabric_core_ir::identity::Id>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl InstancePrefix {
+    pub fn index(&self) -> Index {
+        self.index
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Evaluator<'_> {
+    /// Returns the physical seek made by `instance_window_ids()`. Parameter
+    /// filters and comparison functions must run against the live index.
+    pub fn instance_prefix(&self) -> Option<InstancePrefix> {
+        let mount = self.mounted?;
+        let prefix = mount.prefix?.get()?;
+        (prefix.prefix.is_empty() && !prefix.sorted && prefix.count <= 64).then_some(())?;
+        Some(InstancePrefix {
+            relation: mount.access.source.relation(),
+            scope: mount.scope?,
+            index: prefix.index,
+            count: prefix.count,
+            ids: prefix.ids.clone(),
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl InstanceIndex<'_> {
+    /// Supplies a seek whose order, classes and live membership the host
+    /// has established for this snapshot. The evaluator checks the query,
+    /// membership label and arguments for each reader.
+    pub fn use_prefix(&self, prefix: &InstancePrefix, now: i64) {
+        if self.relation == prefix.relation && self.scope == prefix.scope {
+            let _ = self.prefix.set(PublicPrefix {
+                index: prefix.index,
+                now,
+                count: prefix.count,
+                prefix: Vec::new(),
+                sorted: false,
+                ids: prefix.ids.clone(),
+            });
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct PublicPrefix {
+    pub index: Index,
+    pub now: i64,
+    pub count: usize,
+    pub prefix: Vec<Option<Value>>,
+    pub sorted: bool,
+    pub ids: Vec<commonfabric_core_ir::identity::Id>,
 }
 
 /// A directory instance may narrow the mounted scan, but must never pass a
@@ -994,32 +1133,45 @@ pub fn plain_columns(
 pub(crate) struct Mount<'a> {
     pub(super) query: QueryId,
     pub(super) access: Access<'a>,
-    owner: Option<[u8; 32]>,
+    scope: Option<RowScope>,
     // A page cannot fall back to an in-memory scan. Charge for the full
     // source even when only its selected candidates are resident.
     pub(super) page_bound: Option<usize>,
-    pub(super) target: Option<(commonfabric_core_verify::ReferenceLookup, [u8; 32])>,
+    pub(super) prefix: Option<&'a std::cell::OnceCell<PublicPrefix>>,
+    pub(super) target: Option<(commonfabric_core_verify::ReferenceLookup, RowScope)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Mount<'_> {
+    // A loaded image and an unscoped index can contain many principals.
+    pub(super) fn supports(&self, scope: Scope) -> bool {
+        match scope {
+            Scope::PerSpace => self.scope.is_none_or(|s| s.partition == 0),
+            Scope::PerUser => {
+                matches!(self.access.source, Source::Sqlite(..))
+                    && self.scope.is_some_and(|s| s.partition != 0)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn target(self) -> Option<(commonfabric_core_verify::ReferenceLookup, Self)> {
-        let (lookup, owner) = self.target?;
+        let (lookup, scope) = self.target?;
         let Source::Sqlite(snapshot, mut key) = self.access.source else {
             return None;
         };
         key.relation = lookup.target;
         let mut target = self;
         target.access.source = Source::Sqlite(snapshot, key);
-        target.owner = Some(owner);
+        target.scope = Some(scope);
         target.target = None;
         Some((lookup, target))
     }
 
     pub(super) fn classes(&self, index: Index, now: i64) -> Option<Vec<u32>> {
-        match (self.access.source, self.owner) {
-            (Source::Sqlite(snapshot, relation), Some(owner)) => snapshot
-                .projection_classes(relation, index, now, &owner)
+        match (self.access.source, self.scope) {
+            (Source::Sqlite(snapshot, relation), Some(scope)) => snapshot
+                .projection_classes(relation, index, now, scope)
                 .ok(),
             (source, None) => source.classes(index, now).ok(),
             _ => None,
@@ -1037,7 +1189,7 @@ impl Evaluator<'_> {
         bound: usize,
     ) -> Option<Evaluator<'a>> {
         let mut mounted = self.mounted?;
-        mounted.owner?;
+        mounted.scope?;
         mounted.page_bound = Some(bound);
         Some(Evaluator {
             world,
@@ -1046,26 +1198,25 @@ impl Evaluator<'_> {
         })
     }
 
-    /// The host must supply the same owner and snapshot used to project
-    /// this per-space collection. Only the verified prefix can use the index.
+    /// The host must supply the same scope and snapshot used to project
+    /// this collection. Only the verified prefix can use the index.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_instance_prefix<'a>(
         &'a self,
         query: QueryId,
-        snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
-        relation: RelationKey,
+        index: &'a InstanceIndex<'a>,
         classes: &'a BTreeMap<u32, TimedLabel>,
-        owner: [u8; 32],
     ) -> Evaluator<'a> {
         Evaluator {
             instance_scoped: true,
             mounted: Some(Mount {
                 query,
                 access: Access {
-                    source: Source::Sqlite(snapshot, relation),
+                    source: Source::Sqlite(index.snapshot, index.relation),
                     classes,
                 },
-                owner: Some(owner),
+                prefix: Some(&index.prefix),
+                scope: Some(index.scope),
                 page_bound: None,
                 target: None,
             }),
@@ -1077,16 +1228,16 @@ impl Evaluator<'_> {
     /// Mounts both sides of a reference filter from the same snapshot when
     /// possible. Otherwise the query reads that same scoped world.
     /// The class table must cover every label on the hydrated rows.
-    /// Supply an owner only for complete per-space collections whose decoded
-    /// references all resolve to live rows. Borrowed collections may have
-    /// different owners.
+    /// Supply a scope only for complete per-space or per-user collections
+    /// whose decoded references all resolve to live rows. A borrowed
+    /// collection uses its supplier's scope.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_instance_lookup<'a>(
         &'a self,
         query: QueryId,
         snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
         classes: &'a BTreeMap<u32, TimedLabel>,
-        owner: impl Fn(RelationId) -> Option<[u8; 32]>,
+        scope: impl Fn(RelationId) -> Option<RowScope>,
     ) -> Evaluator<'a> {
         let plan = self.plan();
         let mounted = commonfabric_core_verify::reference_lookup(plan, query).and_then(|lookup| {
@@ -1100,9 +1251,10 @@ impl Evaluator<'_> {
                     source: Source::Sqlite(snapshot, key),
                     classes,
                 },
-                owner: Some(owner(lookup.relation)?),
+                prefix: None,
+                scope: Some(scope(lookup.relation)?),
                 page_bound: None,
-                target: Some((lookup, owner(lookup.target)?)),
+                target: Some((lookup, scope(lookup.target)?)),
             })
         });
         Evaluator {
@@ -1143,7 +1295,8 @@ impl Evaluator<'_> {
                 mounted: Some(Mount {
                     query: id,
                     access,
-                    owner: None,
+                    scope: None,
+                    prefix: None,
                     page_bound: None,
                     target: None,
                 }),
@@ -1155,16 +1308,51 @@ impl Evaluator<'_> {
     }
 }
 
-/// Returns the handler's equality indexes, excluding any relation also
-/// reached by a scan or a move. Nested arms and called helpers count.
-pub fn handler_seeks(
+/// How a handler reaches the rows that it reads. It has a reference to every
+/// other row.
+pub struct HandlerReads {
+    /// The equality indexes that it reads, without those of `scans`.
+    pub seeks: BTreeSet<(RelationId, commonfabric_core_ir::plan::SearchIndexId)>,
+    /// The relations that it scans, or moves rows of.
+    pub scans: BTreeSet<RelationId>,
+}
+
+/// Returns the equality indexes and the scans of the handler. Nested arms and
+/// called helpers count.
+pub fn handler_reads(
     plan: &ExecutablePlan,
     handler: &commonfabric_core_ir::plan::HandlerDef,
-) -> Option<BTreeSet<(RelationId, commonfabric_core_ir::plan::SearchIndexId)>> {
+) -> Option<HandlerReads> {
+    function_reads(plan, vec![handler.function], Some(handler))
+}
+
+/// Whether the functions of a scalar query can read rows only through
+/// references. A nested query can have its own collection sources.
+pub fn reads_by_reference(
+    plan: &ExecutablePlan,
+    query: &commonfabric_core_ir::plan::QueryDef,
+) -> bool {
+    let functions = query.dependencies(plan).functions;
+    functions.iter().all(|id| {
+        plan.functions[id.0 as usize]
+            .effects
+            .reads
+            .queries
+            .is_empty()
+    }) && function_reads(plan, functions.into_iter().collect(), None)
+        .is_some_and(|r| r.scans.is_empty() && r.seeks.is_empty())
+}
+
+/// Collects index lookups and scans across calls. In a scalar view a probe
+/// checks one field through its row reference. A handler also has to account
+/// for unavailable rows and moves in its write set.
+fn function_reads(
+    plan: &ExecutablePlan,
+    mut functions: Vec<FunctionId>,
+    handler: Option<&commonfabric_core_ir::plan::HandlerDef>,
+) -> Option<HandlerReads> {
     let mut seeks = BTreeSet::new();
     let mut mandatory = BTreeSet::new();
-    let effects = &handler.effects;
-    let mut functions = vec![handler.function];
     let mut visited = BTreeSet::new();
     while let Some(id) = functions.pop() {
         if !visited.insert(id) {
@@ -1181,10 +1369,11 @@ pub fn handler_seeks(
                     } => {
                         seeks.insert((*relation, *index));
                     }
+                    Operation::RowProbe { .. } if handler.is_none() => {}
                     Operation::RowScan { relation } | Operation::RowProbe { relation, .. } => {
                         mandatory.insert(*relation);
                     }
-                    Operation::RowMoveAfter { .. } => mandatory.extend(&effects.removes),
+                    Operation::RowMoveAfter { .. } => mandatory.extend(&handler?.effects.removes),
                     Operation::Block { arm } => blocks.push(&arm.body),
                     Operation::If { yes, no, .. } => blocks.extend([&yes.body, &no.body]),
                     Operation::Loop { body, .. } => blocks.push(body),
@@ -1197,5 +1386,8 @@ pub fn handler_seeks(
         }
     }
     seeks.retain(|(r, _)| !mandatory.contains(r));
-    Some(seeks)
+    Some(HandlerReads {
+        seeks,
+        scans: mandatory,
+    })
 }

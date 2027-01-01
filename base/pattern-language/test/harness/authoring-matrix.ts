@@ -37,7 +37,7 @@ export const authoringMatrix: readonly AuthoringCase[] = [
       });
       `,
       `cyd.sends(app.send, { amount: 3 }), ada.sees(app.count, 5),
-      cyd.sends(app.set, { amount: 3 }).refused("policy"), ada.sees(app.count, 5)`,
+      cyd.sends(app.set, { amount: 3 }).refused("not-found"), ada.sees(app.count, 5)`,
       { inputs: "{ count: 2 }" },
     ),
   },
@@ -231,17 +231,46 @@ export const authoringMatrix: readonly AuthoringCase[] = [
       { match: "plum", end: 4, ordered: ["plum", "pear"] },
     ),
   },
+  {
+    exports: "PatternOptions",
+    test: typed(`
+      import { pattern, type PatternOptions, type PatternState } from "@commonfabric/pattern-language";
+      export const view = pattern(
+        (state: PatternState<{ text: string }>) => ({ text: state.text }),
+        { runtimeUpdates: "never-relax" } satisfies PatternOptions,
+      );
+    `),
+  },
 ];
 
 /** Adds the exports whose fixtures the native agreement check leaves out. */
 export const allAuthoringMatrix: readonly AuthoringCase[] = [
   ...authoringMatrix,
   {
+    exports: "Access",
+    test: typed(`
+      import { type Access } from "@commonfabric/pattern-language";
+      export function probe(act: Access) { return <cf-access value={act}/>; }
+    `),
+  },
+  {
     exports: "sha256",
     test: typed(`
       import { sha256 } from "@commonfabric/pattern-language";
       export function probe(file: { content: Uint8Array }): Uint8Array {
         return sha256(file.content);
+      }
+    `),
+  },
+  {
+    exports: "parseMail Mail MailAddress MailAttachment",
+    test: typed(`
+      import { type Mail, type MailAddress, type MailAttachment, parseMail } from "@commonfabric/pattern-language";
+      export function probe(raw: Uint8Array): number {
+        const mail: Mail = parseMail(raw);
+        const senders: MailAddress[] = mail.from;
+        const files: MailAttachment[] = mail.attachments;
+        return senders.length + files.length;
       }
     `),
   },
@@ -322,6 +351,22 @@ export const allAuthoringMatrix: readonly AuthoringCase[] = [
       }
     `),
   },
+  {
+    exports: "Principal space",
+    test: typed(`
+      import { type Principal, space } from "@commonfabric/pattern-language";
+      export function probe(person: Principal) {
+        space().give(person, "owner");
+        space().give("everyone", "reader");
+        // @ts-expect-error Everyone cannot be an owner.
+        space().give("everyone", "owner");
+        space().take(person);
+        space().take("everyone");
+        space().leave();
+        space().delete();
+      }
+    `),
+  },
 ];
 
 /** Declarations that need host support or a separate fixture context. */
@@ -359,7 +404,7 @@ export const excludedAuthoringExports = new Map<string, string>([
     "CFC schema projection helpers for the cell-based authoring API",
   ),
   ...excluded(
-    "TrustedActionUiContract TrustedActionWrite TrustedActionWriteWithIntegrity WritePolicyAnyOf",
+    "CommandByAction TrustedActionUiContract TrustedActionWrite TrustedActionWriteWithIntegrity WritePolicyAnyOf",
     "CFC writer contracts checked by authoring-types.tsx and the native compiler",
   ),
 ]);

@@ -78,18 +78,62 @@ fn run_leased(pattern: &mut Pattern, world: &World, lease: u64) -> Worker {
 
 #[test]
 fn a_private_key_refuses_a_public_profile_before_dispatch() {
-    let pattern = Pattern::private_key();
-    let world = World::new(
-        vec![
-            calls("submit_result", json!({"result":"done"})),
-            says("done"),
-        ],
-        json!({}),
-    );
+    // The connector's row says that the text itself is public. In another queue
+    // the text has the label of the row.
+    for (connector, reason) in [
+        (
+            true,
+            "Your agent did not run. Its request holds something that its settings do not let it \
+             see. The profile's `ceiling` says what it may see.",
+        ),
+        (
+            false,
+            "Your agent did not run. The text for it, in the field `promptParts`, holds something \
+             that its settings do not let it see. The profile's `ceiling` says what it may see.",
+        ),
+    ] {
+        let mut pattern = Pattern::private_key();
+        pattern.connector = connector;
+        let world = World::new(
+            vec![
+                calls("submit_result", json!({"result":"done"})),
+                says("done"),
+            ],
+            json!({}),
+        );
+        let mut worker = pattern.start(&world, 2, 30_000);
+        let result = worker.event(RESULT);
+        assert!(world.gateway.recorded().is_empty());
+        pattern.check_arguments(&worker, &result, reason);
+        // At its start the worker names the command that lifts the public ceiling.
+        worker.reports("cf-harness config person --profile main");
+    }
+}
+
+/// A request of the direct protocol has no task. The scenario
+/// `a_public_profile_ends_a_request_of_a_private_space` has one.
+#[test]
+fn a_direct_request_ends_with_the_reason_when_its_profile_may_not_see_the_space() {
+    use commonfabric_core_kernel::{Atom, Label};
+    let readable = |people: &[u8]| Label {
+        confidentiality: people.iter().map(|&n| vec![Atom::User(did(n))]).collect(),
+        ..Default::default()
+    };
+    let mut pattern = Pattern::new();
+    pattern.history.push((2, commonfabric_core_client::now()));
+    pattern.until = commonfabric_core_client::now() + 30_000;
+    pattern.response = Some(readable(&[1]));
+    // The profile admits what person 1 may read, and not what person 4 has to
+    // agree to as well.
+    pattern.space = readable(&[1, 4]);
+    let mut world = World::new(vec![says("done")], json!({}));
+    world.profile.ceiling.0.confidentiality =
+        vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
+    world.write_profiles();
     let mut worker = pattern.start(&world, 2, 30_000);
     let result = worker.event(RESULT);
+    pattern.check_arguments(&worker, &result, PRIVATE_SPACE);
     assert!(world.gateway.recorded().is_empty());
-    pattern.check_arguments(&worker, &result, "");
 }
 
 #[test]
@@ -98,12 +142,13 @@ fn a_private_key_raises_the_conversation_of_a_request() {
     let mut world = World::with_bakery(vec![calls("list_flavors", json!({})), held(says("done"))]);
     world.profile.ceiling.0.confidentiality =
         vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
-    world.profile.providers[0].destination = Some(harness_records::Destination::ToolEndpoint {});
+    let harness_records::ProviderSource::ToolEndpoint(endpoint) =
+        &mut world.profile.providers[0].source
+    else {
+        unreachable!()
+    };
+    endpoint.recipient = harness_records::Recipient::Everyone;
     world.write_profiles();
-    world.configure(&json!({
-        "gateways":{"kit":{"service":world.profile.ceiling}},
-        "destinations":{"tool_endpoint":harness_records::Label::default()}
-    }));
     let _worker = pattern.start(&world, 2, 30_000);
     assert!(world.gateway.wait_for_step(1, LIMIT));
     world.refused(1, "this conversation may not be sent there");
@@ -123,8 +168,80 @@ fn a_private_key_raises_the_conversation_of_a_request() {
     world.gateway.release(1);
 }
 
+// Any pattern can store a row in the form of the connector's, with a certificate
+// and a label that names the requester as the author of the text.
 #[test]
-fn t_run_1_a_pattern_job_and_run_have_the_same_events_and_export() {
+fn a_text_from_a_queue_that_is_not_the_connectors_is_quoted() {
+    use harness_records::PromptRole::{Context, Quote};
+    for (connector, role) in [(true, Context), (false, Quote)] {
+        let mut pattern = Pattern::private_key();
+        pattern.connector = connector;
+        let mut world = World::new(vec![held(says("done"))], json!({}));
+        let private = vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
+        world.profile.ceiling.0.confidentiality = private.clone();
+        world.write_profiles();
+        let _worker = pattern.start(&world, 2, 30_000);
+        assert!(world.gateway.wait_for_step(0, LIMIT));
+        let event = turn_started(&world);
+        let harness_records::EventBody::TurnStarted(start) = &event.body else {
+            panic!("{event:?}")
+        };
+        let mut parts = start.parts.iter();
+        let part = parts.find(|part| part.content.as_text() == Some(PROMPT));
+        let part = part.expect("the text of the request");
+        assert_eq!(part.role, role, "connector: {connector}");
+        let mut parts = start.parts.iter();
+        let schema = |text: &str| text.starts_with(harness_records::RESULT_SCHEMA_HEADING);
+        let schema = parts.find(|part| part.content.as_text().is_some_and(schema));
+        let schema = schema.expect("the schema of the result");
+        assert_eq!(schema.role, role, "connector: {connector}");
+        if !connector {
+            // The label is the server's and not the one in the row.
+            let label = &part.raw.as_ref().unwrap().label.0;
+            assert_eq!(label.confidentiality, private);
+            assert!(label.integrity.is_empty(), "{label:?}");
+        }
+        world.gateway.release(0);
+    }
+}
+
+#[test]
+fn a_queue_that_gets_another_plan_is_opened_again() {
+    let mut pattern = Pattern::new();
+    pattern.replaced = true;
+    let world = World::new(vec![says("done")], json!({}));
+    let mut worker = pattern.start(&world, 2, 10_000);
+    worker.reports("The request queue has another plan. Retrying");
+    assert!(world.gateway.recorded().is_empty());
+}
+
+#[test]
+fn a_request_in_a_private_space_carries_the_readers_of_the_space() {
+    let mut pattern = Pattern::private_key();
+    pattern.space.confidentiality = vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
+    let mut world = World::new(
+        vec![
+            calls("submit_result", json!({"result":"done"})),
+            says("done"),
+        ],
+        json!({}),
+    );
+    world.profile.ceiling = harness_records::Label(pattern.space.clone());
+    world.write_profiles();
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let result = worker.event(RESULT);
+    pattern.check_arguments(&worker, &result, "\"done\"");
+    let event = turn_started(&world);
+    let label = &first_part(&event).raw.as_ref().unwrap().label.0;
+    let named = json!(label.confidentiality).to_string();
+    assert!(named.contains("space_reader"), "{named}");
+    assert!(named.contains(did(1).as_str()), "{named}");
+    worker.reply(&result, true);
+    worker.stop();
+}
+
+#[test]
+fn t_run_1_pattern_and_protocol_context_have_the_same_events_and_export() {
     let mut pattern = Pattern::new();
     pattern.author = None;
     let job = World::new(vec![says("done")], json!({}));
@@ -134,12 +251,15 @@ fn t_run_1_a_pattern_job_and_run_have_the_same_events_and_export() {
     drop(worker);
 
     let batch = World::new(vec![says("done")], json!({}));
-    assert!(
-        batch
-            .output("run", &["--profile", "main", PROMPT])
-            .status
-            .success()
-    );
+    let mut serving = batch.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client
+        .start(&session, json!({"role":"context","text": PROMPT}), None)
+        .unwrap();
+    client.after_runs(&session, 1);
+    client.raw("close", "session.close", json!({"session":session}));
+    drop(serving);
     let records = |world: &World| {
         let (session, mut files) = export(world);
         for bytes in files.values_mut() {
@@ -617,8 +737,8 @@ fn t_run_17_restart_after_a_cancellation_ends_the_run_and_its_child() {
 fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
     // The call is still pending, or it took effect while the worker was
     // down. No provider is asked where another worker has claimed the request
-    // since, or where a changed profile refuses the restore. Under
-    // `enforce-explicit` the declared sink lets a request place an order.
+    // since, or where a changed profile refuses the restore. The request
+    // carries the press that authorized the order.
     for (resolved, taken, changed) in [
         (false, false, false),
         (true, false, false),
@@ -626,12 +746,9 @@ fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
         (true, false, true),
     ] {
         let asked = !taken && !changed;
-        let mut pattern = Pattern::new();
+        let mut pattern = Pattern::private_key();
+        pattern.pressed = true;
         let mut script = bakery();
-        script.tools.last_mut().unwrap().sink = Some(harness_records::Sink {
-            confidentiality: harness_records::Confidentiality(vec![]),
-            integrity: vec![],
-        });
         let order = script.calls.last_mut().unwrap();
         order.then = Some(order.outcome.clone());
         order.outcome = serde_json::from_value(json!({
@@ -640,17 +757,25 @@ fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
         }))
         .unwrap();
         let mut world = World::with_endpoint(vec![calls("place_order", json!({}))], script, 0);
-        world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
-        world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+        world.profile.ceiling.0.confidentiality =
+            vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
         world.write_profiles();
-        let worker = run_leased(&mut pattern, &world, LONG_LEASE);
-        if changed {
-            world.profile.loop_tools = vec![harness_records::LoopTool::ReportProgress];
-            world.write_named(&[("main", &world.profile)]);
-        }
+        let worker = pattern.start(&world, 2, LONG_LEASE);
         let endpoint = world.endpoint.as_ref().unwrap();
         assert!(endpoint.wait_for_calls(1, LIMIT));
         drop(worker);
+        if changed {
+            // A structured request sends its own profile. The restore
+            // compares that saved profile with the opening snapshot.
+            let session = session_id(&world);
+            let path = world
+                .place
+                .home()
+                .join(format!("sent-profiles/{session}.json"));
+            let mut sent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            sent["profile"]["loop_tools"] = json!(["report_progress"]);
+            std::fs::write(path, serde_json::to_vec(&sent).unwrap()).unwrap();
+        }
         let id = endpoint.calls().remove(0);
         if resolved {
             assert!(endpoint.resolve(&id));
@@ -663,7 +788,11 @@ fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
         restarted.reports("canceled by its requester");
         restarted.stop();
 
-        assert_eq!(endpoint.canceled(&id), asked);
+        assert_eq!(
+            endpoint.canceled(&id),
+            asked,
+            "{resolved} {taken} {changed}"
+        );
         assert_eq!(endpoint.calls().len(), 1);
         assert_eq!(in_flight(&world), 0);
         assert_eq!(events(&world, "cancel-requested"), 1);
@@ -739,6 +868,9 @@ fn run_27_a_burst_waits_for_a_free_run_before_claiming_more() {
     let next = worker.event(CLAIM);
     assert!(pattern.apply(&mut worker, &next, ""));
     assert!(world.gateway.wait_for_step(8, LIMIT));
+    // The first run is over, and the stop leaves the others as they are.
+    worker.stop();
+    assert_eq!(in_flight(&world), 8);
 }
 
 #[test]
@@ -819,9 +951,15 @@ fn a_job_records_a_browsing_answer_only_within_its_read_bound() {
             ],
             json!({"loop_tools":["delegate"],"child_profiles":["reader"],"ceiling":pattern.response.clone().unwrap_or_default()}),
         );
-        browsing_child(&world, &host, world.profile.ceiling.clone(), page.clone());
-        world.configure(
-            &json!({"gateways":{"kit":{"service":page}},"destinations":{"sites":{(SITE):page}}}),
+        browsing_child(
+            &world,
+            &host,
+            world.profile.ceiling.clone(),
+            if allowed {
+                json!(harness_records::Label::default())
+            } else {
+                page.clone()
+            },
         );
         let mut worker = run(&mut pattern, &world);
         let result = worker.event(RESULT);
@@ -847,7 +985,7 @@ fn a_job_records_a_browsing_answer_only_within_its_read_bound() {
         let event: harness_records::Event = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             event.labels.unwrap().conversation.0.confidentiality,
-            pattern.response.unwrap_or_default().confidentiality
+            harness_records::Label::default().0.confidentiality
         );
     }
 }
@@ -870,9 +1008,6 @@ fn a_private_job_cannot_start_a_public_browsing_child() {
     );
     let public = harness_records::Label::default();
     browsing_child(&world, &host, public.clone(), json!(public));
-    world.configure(
-        &json!({"gateways":{"kit":{"service":ceiling}},"destinations":{"sites":{(SITE):public}}}),
-    );
     let _worker = pattern.start(&world, 2, 30_000);
     assert!(world.gateway.wait_for_step(1, LIMIT));
     let requests = world.gateway.recorded();
@@ -882,4 +1017,70 @@ fn a_private_job_cannot_start_a_public_browsing_child() {
     assert!(host.recorded().is_empty());
     // There is only the job's session. The denied delegation never ran.
     session_id(&world);
+}
+
+/// The server list contains only locators. A refused history write must
+/// leave the list live for a later removal, even with no model configured.
+#[test]
+fn request_lists_keep_following_removals_after_home_refuses_a_write() {
+    let world = World::new(vec![], json!({}));
+    let mut pattern = Pattern::new();
+    pattern.listing = Some("settled");
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let settled = pattern.announcement(&mut worker, "completed");
+    worker.reply(&settled, false);
+    pattern.listing = Some("removed");
+    worker.update(&pattern);
+    let removed = pattern.announcement(&mut worker, "removed");
+    assert_ne!(settled.client_event_id, removed.client_event_id);
+    worker.reply(&removed, true);
+    worker.stop();
+    assert!(world.gateway.recorded().is_empty());
+}
+
+/// A terminal state has no next delta to trigger another write. Only a
+/// settled failure allows the worker to try a fresh event.
+#[test]
+fn home_retries_a_refused_removal_without_another_list_update() {
+    let world = World::new(vec![], json!({}));
+    let mut pattern = Pattern::new();
+    pattern.listing = Some("settled");
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let older = pattern.announcement(&mut worker, "completed");
+    // The removal supersedes the in-flight write even if Home refuses
+    // both. Retrying completion after removal would restore the run.
+    pattern.listing = Some("removed");
+    worker.update(&pattern);
+    worker.reply(&older, false);
+    let first = pattern.announcement(&mut worker, "removed");
+    worker.reply(&first, false);
+    let retry = pattern.announcement(&mut worker, "removed");
+    assert_ne!(first.client_event_id, retry.client_event_id);
+    worker.receipt(
+        &retry,
+        commonfabric_core_protocol::outcome::Disposition::PlanChanged,
+    );
+    let after_update = pattern.announcement(&mut worker, "removed");
+    assert_ne!(retry.client_event_id, after_update.client_event_id);
+    worker.reply(&after_update, true);
+    worker.stop();
+    assert!(world.gateway.recorded().is_empty());
+}
+
+/// A disconnect before the receipt leaves the event uncertain. The next
+/// subscription finds the same terminal state and recovers the same event.
+#[test]
+fn home_replays_an_unacknowledged_status_after_reconnecting() {
+    let world = World::new(vec![], json!({}));
+    let mut pattern = Pattern::new();
+    pattern.listing = Some("settled");
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let first = pattern.announcement(&mut worker, "completed");
+    worker.reconnect(&pattern);
+    let retry = pattern.announcement(&mut worker, "completed");
+    assert_eq!(first.client_event_id, retry.client_event_id);
+    assert_eq!(first.created_at_ms, retry.created_at_ms);
+    worker.reply(&retry, true);
+    worker.stop();
+    assert!(world.gateway.recorded().is_empty());
 }

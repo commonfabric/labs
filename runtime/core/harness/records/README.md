@@ -33,11 +33,12 @@ The crate holds no behavior beyond encoding and decoding. A type may refuse a
 malformed value when it decodes, and may offer a constructor. What two crates
 must agree on is stated here once: the order of the effect classes
 (`EffectClass`), the descriptors of the loop's tools (`LoopTool::descriptor`),
-the header and the scheme of a tool endpoint's secret, and the digest of some
-bytes (`Digest::of`). A stored record converts to the form a caller is sent, and
-the conversion copies members and decides nothing. A check, a decision, a
-default that depends on a session, and anything that reads a file or a clock
-belong to the crate that uses the record. No type is named for a product.
+the header and the scheme of a tool endpoint's secret, the digest of some bytes
+(`Digest::of`), and which sources a report lists (`ReportedSources::add`). A
+stored record converts to the form a caller is sent, and the conversion copies
+members and decides nothing. A check, a decision, a default that depends on a
+session, and anything that reads a file or a clock belong to the crate that uses
+the record. No type is named for a product.
 
 The crate is empty on WebAssembly. A label can hold the kernel's atom for prompt
 influence, and the kernel defines that atom only in its native build.
@@ -94,6 +95,14 @@ the assumption stays on the held value. A write that references its handle has
 an incomplete label. A provider's own `withheld` disposition still lets its view
 enter the conversation.
 
+A [tool outcome](examples/ToolOutcome.parts.json) can name a field by JSON
+Pointer relative to `view.fields` or a span by its index in `view.text`. Each
+entry in `parts` names one place and an index in `labels`. It can also give an
+origin. The outer `label` covers membership, order, count and the rest of the
+view. The loop checks enclosing parts first. It gives one handle to each
+withheld subtree, including all nested parts and their references. A raw event
+can carry the original view in `part_view` when its size requires a file.
+
 For a tool with a sink, the [call request](examples/CallRequest.note.json)
 carries the known label in `ifc`. A complete label includes the verified prompt
 slots' influence in `integrity`. Only a direct command supplies command
@@ -120,10 +129,11 @@ The store and an export hold an `Event`, a `TerminalReport`, and the `Snapshot`.
 A message of the control protocol holds none of them. It holds a `SentEvent`, a
 `SentReport`, and a `SessionState`, which are types of their own with no member
 for a label, a raw record, what a decision was made on, how a resource is found,
-the operator's detail of a failure, or a profile (RUN-10). A `SessionState`
-holds the session's ceiling and no other label. `ShownEvent::from(&event)` and
-`WithheldEvent::from(&event)` make the two forms of a sent event from a stored
-one. Whether an event is withheld is the harness's decision.
+what a run read, the operator's detail of a failure, or a profile (RUN-10). A
+`SessionState` holds the session's ceiling and no other label.
+`ShownEvent::from(&event)` and `WithheldEvent::from(&event)` make the two forms
+of a sent event from a stored one. Whether an event is withheld is the harness's
+decision.
 
 `tests/schemas.rs` walks the schemas that the messages reach and fails when one
 reaches a record that an export alone holds, or a label in a place the test does

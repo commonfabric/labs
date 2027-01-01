@@ -5,7 +5,7 @@ use rusqlite::{Transaction, TransactionBehavior};
 
 use super::{
     COMMIT_PAGES, Database, Error, FORMAT, METADATA, Result, Store, bounded_transaction,
-    rows::release_references,
+    rows::{release_references, remove_unheld},
 };
 use crate::{log, sequencer};
 
@@ -45,8 +45,9 @@ impl Store {
             ));
         }
         self.ensure_writable_connection()?;
+        self.readers.require_no_long_read()?;
         self.merge_pending_text_indexes(false)?;
-        let _pause = self.readers.pause()?;
+        let _pause = self.readers.pause_briefly()?;
         let (history_floor, retry_pending, mut cleanup_pending) = self.maintenance(|db| {
             let cutoff = i128::from(policy.now_ms) - i128::from(policy.retry_window_ms);
             let (floor, retry_pending) =
@@ -83,7 +84,8 @@ impl Store {
                 super::MergeStep::Cleanup(_) | super::MergeStep::Retire
             )
         });
-        cleanup_pending |= self.maintenance(|db| super::steps::retire(db, history_floor))?;
+        cleanup_pending |= self
+            .maintenance(|db| Ok(super::steps::retire(db, history_floor)? | remove_unheld(db)?))?;
         let before = self.free_pages()?;
         if before != 0 {
             self.maintenance(|db| {
@@ -115,7 +117,8 @@ impl Store {
     // Readers are already paused. Each bounded commit uses the same WAL
     // guard as a batch, with a synchronous checkpoint at the final barrier.
     fn maintenance<T>(&self, f: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
-        if self.wal_at_high_water()? {
+        self.check_copies()?;
+        if self.wal_needs_drain()? {
             self.truncate_wal()?;
         }
         bounded_transaction(&self.db, self.page_size, COMMIT_PAGES, f)

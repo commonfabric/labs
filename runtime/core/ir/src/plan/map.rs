@@ -4,12 +4,16 @@ use std::{borrow::Borrow, mem, ops::Index, slice};
 
 // Public constructors in tooling accept standard collections. The startup
 // module only exchanges bytes, so it can use flat tables throughout.
+// Lookup and Visited are only for probes. In particular, no iteration of
+// their keys can decide the order of validation, execution or fuel charges.
 commonfabric_core_oplib::select_build! {
     browser {
+        pub(super) use std::collections::{HashMap as Lookup, HashSet as Visited};
         pub use PlanMap as PlanTable;
         pub use PlanSet as PlanKeys;
     }
     full {
+        pub(super) use std::collections::{BTreeMap as Lookup, BTreeSet as Visited};
         pub use std::collections::{BTreeMap as PlanTable, BTreeSet as PlanKeys};
     }
 }
@@ -133,7 +137,8 @@ impl<'a, K: Ord, V> PlanEntry<'a, K, V> {
         self.or_insert_with(|| value)
     }
 
-    fn or_insert_with(self, create: impl FnOnce() -> V) -> &'a mut V {
+    /// Inserts the value that `create` returns if the key is absent.
+    pub fn or_insert_with(self, create: impl FnOnce() -> V) -> &'a mut V {
         let Self(map, key) = self;
         let index = map.position(&key).unwrap_or_else(|index| {
             map.0.insert(index, (key, create()));
@@ -420,6 +425,12 @@ impl<K: Ord, const N: usize> From<[K; N]> for PlanSet<K> {
     }
 }
 
+impl<'a, K: Copy + Ord> Extend<&'a K> for PlanSet<K> {
+    fn extend<T: IntoIterator<Item = &'a K>>(&mut self, keys: T) {
+        self.extend(keys.into_iter().copied());
+    }
+}
+
 impl<K: Ord> Extend<K> for PlanSet<K> {
     fn extend<T: IntoIterator<Item = K>>(&mut self, keys: T) {
         for key in keys {
@@ -508,6 +519,8 @@ fn flat_tables_match_ordered_collections_for_repeated_and_sparse_keys() {
     assert!(keys.remove(&128));
     assert!(keys.is_subset(&PlanSet::from([1, 2, u32::MAX])));
     assert!(!keys.is_subset(&PlanSet::from([1, 2])));
+    keys.extend(&[3, 1, 3]);
+    assert!(keys.iter().copied().eq([1, 3, u32::MAX]));
 }
 
 #[test]

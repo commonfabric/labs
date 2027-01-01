@@ -1,7 +1,7 @@
 # What an intention engine needs from the harness
 
-Ana writes down "Keep in touch with my friends" and lets her agents do it for
-her. On Tuesday Dana asks in a message whether dinner on Thursday suits. An
+Ana writes down "My friends and I see each other often" and lets her agents see
+to it. On Tuesday Dana asks in a message whether dinner on Thursday suits. An
 agent reads Ana's calendar, answers Dana, and notes that a table still has to be
 booked. Ana did not ask for that run. It follows from what she wants and from
 what arrived.
@@ -22,19 +22,26 @@ same.
 
 ## Words
 
-An _intention_ is something that a person wants. It is not an order to an agent.
-Its _stance_ says which part the system takes in it:
+An _intention_ says what a person wants to be true. It is not an order to an
+agent, and it is not worded like one: "I have a dentist near work", and not
+"Find me a dentist". If Ana types an order, her words are kept, and the engine
+adds the sentence that says what she wants. Its _stance_ says which part the
+system takes in it:
 
 | Stance | The system | Ana's example |
 | --- | --- | --- |
-| Carry | Does it for her, to the end | "Find a date for dinner with Dana": it asks Dana, agrees on Thursday, and enters it in the calendar |
-| Scaffold | Prepares it, and she does the last step | "Thank Ben for the ride": it shows her a draft that she sends |
-| Guard | Leaves it to her, and sees that she can do it | "Practice the cello every evening": it keeps the hour free, and says on Monday that a string is missing |
+| Carry | Does it for her, to the end | "Dana and I have a date for dinner": it asks Dana, agrees on Thursday, and enters it in the calendar |
+| Scaffold | Prepares it, and she does the last step | "Ben knows how much the ride helped me": it shows her a draft that she sends |
+| Guard | Leaves it to her, and sees that she can do it | "I practice the cello every evening": it keeps the hour free, and says on Monday that a string is missing |
 
-Some intentions have an end ("find a dentist"), and others go on ("keep in
-touch"). Some start no work and only change how other work is done ("write short
-messages"). An intention can also come from another one. After Dana's message,
-"Answer Dana by Wednesday" comes from "Keep in touch with my friends".
+Some intentions have an end ("I have a dentist"), and others go on ("my friends
+and I see each other often"). Some start no work and only change how other work
+is done ("my messages are short"). An intention can also come from another one.
+After Dana's message, "Dana knows by Wednesday whether I come" comes from the
+one about friends. It is still Ana's, and it says what has to be true and not
+what an agent has to do. Instructions to agents are something else. The rules in
+a profile hold for every run and are nobody's intentions, and the task that a
+run gives to a child ends with the child.
 
 A _signal_ is anything that can lead to a run: a message, a date, a press, or
 the end of another run.
@@ -52,6 +59,10 @@ changes](runtime-layers/README.md).
 | `cf-harness` | One run: its instructions, tools, child runs, result and record. It knows no intention and no stance either |
 | CFS | What brings in mail, messages and the calendar, and what sends. The profile with the instructions of the engine. The recorded cases and their evaluation. In the beginning also the program that starts the runs |
 
+The table says where each part belongs in the end. In the first version CFS
+keeps the intentions, the open items and the records of the runs in a store of
+its own, and starts the runs. The harness needs the same for both.
+
 Two things stay out of the harness on purpose:
 
 - **A list of open items.** If the harness kept one, Ana could not see it and
@@ -65,25 +76,19 @@ Two things stay out of the harness on purpose:
 
 ### One signal, step by step
 
-1. Dana's message arrives. CFS stores a signal in the pattern in Ana's Home, as
-   Ana.
-2. A run with tools that only read gets the signal together with Ana's
-   intentions and their open items. It names the intentions that matter here,
-   weighs them, and writes one set of instructions. If none matters, it says so,
-   and nothing else happens. The answer is stored as a row, so Ana can read why
-   something was done.
-3. A second run starts with these instructions as its prompt. Dana's message
-   goes along as a quote, so the run can tell Dana's words from Ana's. The rules
-   that always hold, stances included, are in the `instructions` of its profile.
-   The run may give parts of the work to child runs. It records items and
-   progress through the verbs of the pattern while it works.
-4. The run ends with a judgment for each intention that has an end: "done", "not
-   yet" with what is missing or awaited, or "cannot tell", each with what it
-   relies on. The pattern stores the judgment, and Ana can overrule it.
-
-Whether step 2 needs a run of its own is not certain. CFS first tries both forms
-on the same cases: these two runs, and one agent that gets everything and does
-everything. The harness needs the same for either.
+1. Dana's message arrives. CFS stores it as a signal.
+2. A run starts. It gets the signal together with Ana's intentions and their
+   open items. Dana's message goes along as a quote, so the run can tell Dana's
+   words from Ana's. The rules that always hold, stances included, are in the
+   `instructions` of its profile.
+3. Before it acts, the run looks up what it needs, names the intentions that
+   matter here and weighs them. This is stored, so Ana can read why something
+   was done. If none matters, it says so, and nothing else happens.
+4. It does the work, and may give parts of it to child runs. It records items
+   and progress while it works.
+5. It ends with a judgment for each intention that has an end: "done", "not yet"
+   with what is missing or awaited, or "cannot tell", each with what it relies
+   on. The judgment is stored, and Ana can overrule it.
 
 A run does not wait for days. "Ask again if Dana has not answered by Wednesday"
 is an item with a date, and the date starts a new run.
@@ -188,11 +193,11 @@ any of them. Each is one pull request. An open pull request whose title names an
 item, such as "intention engine, item 5", means that somebody has it. Look for
 one before you start.
 
-1. [ ] **Requests in the mode `observe`, and a count of the gaps.** No test
-   covers a request run whose profile observes. `cf-harness audit` reads the
-   gaps of an export and does not report them. It should count them by check and
-   tool, so that a person reads "12 runs, 3 mails sent without a command, 1
-   fetch that carried private data". Change 8.7 replaces the two tests of the
+1. [x] **Requests in the mode `observe`, and a count of the gaps.** A request run
+   whose profile observes changes rows and calls tool endpoints, and
+   `cf-harness audit` counts what its checks would have refused, by check,
+   subject and tool. So a person reads "12 runs, 3 mails sent without a command,
+   1 fetch that carried private data". Change 8.7 replaces the two tests of the
    gate with one. In an enforcing mode the new gate refuses, and in `observe` it
    records the same reason and lets the call go on. A result has one label
    today, that of its strictest part. So after a list with one private entry
@@ -200,48 +205,41 @@ one before you start.
    when each part has its own label (change 8.11, in
    [labs#11159](https://github.com/commonfabric/labs/pull/11159)). The first
    runs do not need that.
-   _Done when_ a scripted request run in this mode changes a row and calls a
-   tool endpoint, the same run in `enforce-explicit` does neither, and the audit
-   of the first names exactly the calls that the second refused.
-2. [ ] **`agent()` on every server.** Today only tests connect the harness to a
-   server, so `agent()` returns an error on a server that `cf serve` or `cf dev`
-   started. Change 6.7 does this. It replaces the part of CFS that starts the
-   runs. The harness that claims them is still Ana's.
+2. [x] **`agent()` on every server.** A server that `cf serve` or `cf dev`
+   starts includes the harness service. Each space keeps its own requests in
+   its outbox. Ana's harness claims hers there.
    _Done when_ a rule in Ana's Home starts a run in her own harness, on a server
    with nothing but its usual setup.
-3. [ ] **Several profiles for one person.** A harness follows the requests of a
-   person with one profile. It refuses a second queue for the same person, and a
-   request that names another profile stays pending with no reason. The engine
-   has at least two: one that only reads and writes the instructions, and one
-   for the work. Ana's other patterns use a third. A queue should list profiles.
-   A request names one of them or gets the first. A request for a profile that
-   is not in the list ends with an error that names it.
+3. [x] **Several profiles for one person.** A harness follows the requests of a
+   person with a list of profiles. The engine has one for its runs, and Ana's
+   other patterns use another. A request names one of them or gets the first. Ana
+   can have a second harness with another list. So a request for a profile that
+   is not in the list waits, for a minute unless the configuration says
+   otherwise. If no other harness claims it in that time, it ends with an error.
+   The log of the harness names the profile, and the pattern gets the reason
+   with item 4.
    _Done when_ one harness serves two requests of one person with two profiles,
    and a wrong name reaches the pattern as an error.
-4. [ ] **The reason of a failure.** The worker records a failed run as an empty
-   text, so a pattern cannot tell "too many model requests" from "the model
-   service was down". Record the class of the failure. The engine tries again
-   after an outage, and asks Ana after a limit.
+4. [x] **The class of a failure.** A pattern reads the reason in `error` and
+   the class in `stopClass`. The engine can try again after a model service
+   failure (`gateway`) and ask Ana after a request limit (`limit`).
    _Done when_ a pattern shows the class for a run that reached a limit, a run
    whose model service failed, and a canceled one.
-5. [ ] **Child runs beside each other.** A run waits for each child before it
-   starts the next. To prepare a trip, one child reads mail, one looks for
-   trains and one reads the calendar, and Ana waits for the sum. A child whose
-   profile only reads should run beside others, as reading tools do (AGENT-13).
-   A child that can change something keeps its place in the order. The profile
-   says how many run at once, and four are enough for the engine. The limits of
-   the parent count all of them. If one fails, the others go on. The parent gets
-   each result or failure as it gets one today, and decides whether it can do
+5. [x] **Child runs beside each other.** To prepare a trip, one child reads mail,
+   one looks for trains and one reads the calendar, and Ana waits for the
+   slowest and not for the sum. Children whose profiles only read run at the
+   same time, as reading tools do (AGENT-13). A child that can change something
+   keeps its place in the order. The profile's `child_runs_at_once` says how
+   many run at once, and four do where it says nothing. All of them count toward
+   the parent's limits on cost and elapsed time. If one fails, the others go on.
+   The parent gets each result or failure, and decides whether it can do
    without.
-   _Done when_ three reading children overlap in a scripted run, one of them
-   fails and the parent gets two results and one failure, a canceled parent ends
-   all three, and together they cannot pass the parent's cost limit.
-6. [ ] **What a run read.** The record holds each call and its output, but no
-   list of sources. A person who checks a run needs one ("which message says
-   that the table is booked?"), and so does every later check of a citation. A
-   tool outcome should state each source that its view shows: the query, page or
-   file, its revision or the digest of its text, and whether the view shows all
-   of it. The terminal report joins them.
+6. [x] **What a run read.** A person who checks a run needs a list of its
+   sources ("which message says that the table is booked?"), and so does every
+   later check of a citation. A tool outcome states each source that its view
+   shows: the query, page or file, its revision or the digest of its text, and
+   whether the view shows all of it. The terminal report joins them (TOOL-6). A
+   shell command and a search of the pattern index name no source.
 
    _Who may see it._ The list says what somebody has, so it can be as private as
    what was read. Each entry carries the label of its source. The list stays in
@@ -256,10 +254,6 @@ one before you start.
    each row. The same source at the same revision is listed once, with the calls
    that read it. A report lists at most 1,000 sources and says how many it left
    out. The events of the run still hold every call.
-
-   _Done when_ the report of a run that read a long list, a web page and a part
-   of a file names the three with their labels, and says that the list and the
-   file are partial. A run that reads 5,000 rows in 50 pages has 50 entries.
 7. [ ] **Dates.** An item waits for a day, and Ana wants a look at the open
    items each morning. This is step 3 of [the language
    plan](language-and-runtime-features.md#rules-and-time), and
@@ -297,8 +291,8 @@ The cases and the bar belong to CFS. The harness has to make them possible:
   and the end of each run. Items 1 and 6 above add the gaps and what was read.
 - **Compare with an ordinary agent.** The same cases with one agent that gets
   all intentions in its instructions and no engine around it. This comes first,
-  before the pattern of the engine is built. If the engine is not better, it is
-  not worth its cost.
+  before anything of the engine is built. If the engine is not better, it is not
+  worth its cost.
 - **Check the judgments.** A second model reads the exported run of a case and
   says whether "done" was right. This costs nothing in daily use, and it shows
   whether a second judge would find anything there.

@@ -3,16 +3,20 @@
 use super::*;
 
 use commonfabric_core_identity::{SigningKey, derive_child_seed, verify_signature};
-use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
+use commonfabric_core_kernel::{
+    Label,
+    trusted::{Evidence, SessionCrypto, Values},
+};
 use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan},
     instances::{Binding, Labeled, Source},
+    labels::LabelStore,
     schema::{Value as Stored, outcome::Disposition},
 };
 use commonfabric_core_verify::upgrade::{LockScope, LockSnapshot};
 use space::{
-    CompiledSave, Genesis, Review, ReviewEvidence, ReviewSurface, SaveCondition, SaveRequest,
-    SaveResult, SpaceInstance, SpaceVerb, Subject,
+    CompiledSave, Genesis, Review, ReviewSurface, SaveCondition, SaveRequest, SaveResult,
+    SignedReview, SpaceInstance, SpaceVerb, Subject,
 };
 
 #[path = "memory.rs"]
@@ -21,6 +25,50 @@ mod memory;
 enum Setup {
     Standalone(Box<SpaceInstance>),
     Sequenced(Box<Store>),
+}
+
+impl Setup {
+    /// Records the class of a label that a first value or row has.
+    fn class(&mut self, label: Label) -> Result<u32> {
+        match self {
+            Self::Standalone(space) => space.admin_class(label).map_err(debug),
+            Self::Sequenced(store) => LabelStore::open(store)
+                .map_err(debug)?
+                .write(store, |tx| tx.intern_class(label))
+                .map_err(debug),
+        }
+    }
+}
+
+/// The label of what the installer gives for a place: the readers that it
+/// declares through the acting person (LABEL-130).
+fn installed_label(
+    plan: &ExecutablePlan,
+    (relation, field): (RelationId, Option<FieldId>),
+    installer: &str,
+    bindings: &Map<InputId, Binding>,
+) -> Result<Label> {
+    let mut label = Label::default();
+    for policy in plan.stored_readers(relation, field) {
+        let role = |input| match bindings.get(&input).map(|binding| &binding.source) {
+            Some(Source::Value(value)) => execution::role_members(&value.value),
+            None => {
+                let id = plan.inputs[&input].default.ok_or("missing role value")?;
+                let Constant::Value { ty, value } = &plan.constants[id.0 as usize] else {
+                    return Err("expected a role value".into());
+                };
+                let public = LabelDictionary::new().public();
+                let datum = commonfabric_core_exec::eval::constant_datum(value, &public);
+                let stored = client::encode_field(plan, *ty, &datum).map_err(debug)?;
+                execution::role_members(&stored)
+            }
+            _ => Err("missing role value".into()),
+        };
+        let readers = execution::dynamic_readers(&plan.policies[&policy], installer, role)?;
+        let readers = readers.into_iter().flat_map(|label| label.confidentiality);
+        label.confidentiality.extend(readers);
+    }
+    Ok(label)
 }
 
 pub(super) struct Actor {
@@ -87,7 +135,7 @@ impl Actor {
                 self.session,
                 &nonce,
                 verb,
-                Some(&ReviewEvidence {
+                Some(&SignedReview {
                     review,
                     key,
                     signature,
@@ -168,7 +216,7 @@ pub(super) fn open<'a>(
         created_at_ms: START,
     };
     let mut store = seeded_store(path, &derive_child_seed(&seed, "store"))?;
-    let public = commonfabric_core_store::labels::LabelStore::open(&store)
+    let public = LabelStore::open(&store)
         .map_err(debug)?
         .write(&mut store, |tx| tx.intern_class(Default::default()))
         .map_err(debug)?;
@@ -313,6 +361,41 @@ pub(super) fn open<'a>(
                 },
             );
         }
+        let installer = founder.key.did().to_string();
+        let state = format!("{root_name}/PerSpace");
+        if let Some(&state) = source.names[&ScopeName::Relation].get(&state) {
+            for (name, &field) in &source.names[&ScopeName::Field(state)] {
+                let place = (RelationId(state), Some(FieldId(field)));
+                let input = &format!("input:{root_name}.{name}");
+                let input = InputId(source.names[&ScopeName::Export][input]);
+                if !bindings.contains_key(&input) {
+                    continue;
+                }
+                let label = installed_label(root, place, &installer, &bindings)?;
+                if !label.confidentiality.is_empty() {
+                    let class = space.class(label)?;
+                    match &mut bindings.get_mut(&input).unwrap().source {
+                        Source::Value(value) => value.label = class,
+                        Source::Instance(edge) => edge.label = class,
+                        _ => return Err("expected a value or instance".into()),
+                    }
+                }
+            }
+        }
+        for list in collections.values_mut() {
+            let mut class = |field| {
+                let place = (list.relation, field);
+                let label = installed_label(root, place, &installer, &bindings)?;
+                match label.confidentiality.as_slice() {
+                    [] => Ok(public),
+                    _ => space.class(label),
+                }
+            };
+            list.existence = class(None)?;
+            for (&field, label) in &mut list.fields {
+                *label = class(Some(FieldId(field)))?;
+            }
+        }
         // A stored collection needs its rows in the creation transaction.
         // An absent optional has no storage tag for the scalar binding API.
         let sparse = root.inputs.iter().any(|(id, slot)| {
@@ -403,6 +486,7 @@ pub(super) fn open<'a>(
             id: *instance_id.as_bytes(),
             creator: founder.key.did().as_str().into(),
             sessions: Map::new(),
+            columns: Map::new(),
             rooms: Map::new(),
         });
     }
@@ -410,9 +494,7 @@ pub(super) fn open<'a>(
         Setup::Standalone(space) => space.into_store().map_err(debug)?,
         Setup::Sequenced(store) => *store,
     };
-    let principals: Vec<_> = actors.iter().map(|a| a.session.principal).collect();
-    let (store, effects) =
-        effects::open(store, &instances, founder.session.principal, &principals)?;
+    let (store, effects) = effects::open(store, &instances, founder.session.principal)?;
     Ok(Runner {
         space_id,
         effects,
@@ -443,6 +525,9 @@ struct Initial {
 struct Collection {
     relation: RelationId,
     rows: Vec<Map<u32, Stored>>,
+    /// The label classes of the existence and of each field of a row.
+    existence: u32,
+    fields: Map<u32, u32>,
 }
 
 impl Collection {
@@ -486,7 +571,12 @@ impl Collection {
             }
             rows.push(data);
         }
-        Ok(Self { relation, rows })
+        Ok(Self {
+            relation,
+            rows,
+            existence: 0,
+            fields: def.fields.keys().map(|field| (field.0, 0)).collect(),
+        })
     }
 }
 
@@ -574,12 +664,14 @@ fn save(
                 compiler_version: "commonfabric-core-compiler",
                 lock: &lock,
                 previous_lock: None,
+                recompiled: None,
+                created: Default::default(),
                 consumers: &[],
                 diagnostics: vec![],
             })
         })
         .map_err(|e| format!("save: {e:?}"))?;
-    if !matches!(result, SaveResult::Saved(_)) {
+    if !matches!(result, SaveResult::Saved { .. }) {
         return Err(format!("save: {result:?}"));
     }
     Ok(())

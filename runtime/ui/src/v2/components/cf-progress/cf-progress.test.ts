@@ -64,19 +64,34 @@ describe("CFProgress", () => {
   });
 
   describe("value", () => {
-    it("is clamped into the range from zero to `max`", async () => {
-      expect((await progressWith({ value: 150, max: 120 })).value).toBe(120);
-      expect((await progressWith({ value: -5 })).value).toBe(0);
-      expect((await progressWith({ value: 42 })).value).toBe(42);
+    it("is shown within the range from zero to `max`", async () => {
+      const over = await progressWith({ value: 150, max: 120 });
+      expect(over.getAttribute("aria-valuenow")).toBe("120");
+      expect(indicator(over).style.width).toBe("100%");
+      const under = await progressWith({ value: -5 });
+      expect(under.getAttribute("aria-valuenow")).toBe("0");
+      expect(indicator(under).style.width).toBe("0%");
+      const within = await progressWith({ value: 42 });
+      expect(within.getAttribute("aria-valuenow")).toBe("42");
     });
 
-    it("is clamped again when `max` drops below it", async () => {
+    it("is shown within `max` again when `max` drops below it", async () => {
       const element = await progressWith({ value: 90 });
 
       await change(element, { max: 50 });
 
-      expect(element.value).toBe(50);
+      expect(element.getAttribute("aria-valuenow")).toBe("50");
       expect(indicator(element).style.width).toBe("100%");
+    });
+
+    it("is shown as written once `max` rises above it again", async () => {
+      const element = await progressWith({ value: 90, max: 50 });
+
+      await change(element, { max: 200 });
+
+      expect(element.value).toBe(90);
+      expect(element.getAttribute("aria-valuenow")).toBe("90");
+      expect(indicator(element).style.width).toBe("45%");
     });
   });
 

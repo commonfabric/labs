@@ -5,25 +5,30 @@
 
 use std::{collections::BTreeMap, num::NonZeroU64, path::Path};
 
+use commonfabric_core_ir::identity::Id;
 use commonfabric_core_ir::plan::{
     self, AtomParameter, ElementIdentity, Evaluation, ExecutablePlan, FieldDef, FieldId, FieldType,
     Header, IntegrityExpr, LineageId, NodeId, Operator, PlanHash, PolicyAtom, PolicyDef, PolicyId,
     QueryDef, QueryEdge, QueryId, QueryNode, RelationDef, RelationId, RelationSource, RowKind,
     RowSetMode, Scope, StorageClass, Text, TypeDef, TypeId, ViewInput, atom_kind, executable_hash,
 };
-use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+use commonfabric_core_kernel::{Atom, IntegrityAtom, IntegrityPattern, KernelFault, Label};
 use commonfabric_core_store::{
     binding::{self, Row, RowLabels, SenderLimits, Store, Writer},
     events::{AdmissionConfig, EventAdmission, IngressReservations, PrincipalId},
     history::{
-        Branch, Error, HOST, Input, Location, RewindReport, SkipReason, UndoReport, merge_branch,
-        recover, rewind_to_timestamp_ms, undo,
+        Branch, Error, FloorFailure, HOST, Input, Location, RecoveryRefusalReport, RewindReport,
+        SkipReason, UndoReport, merge_branch, recover, rewind_to_timestamp_ms, undo,
     },
+    instances::Instance,
     labels::{ConsumedClaim, Grant, LabelStore, PolicyKey},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     members::{Role, Subject},
     outbox::{self, Egress, Outbox, OutboxResponse},
-    schema::{BlobRef, Index, RelationKey, Value, outcome::ReasonClass},
+    schema::{
+        BlobRef, Index, RelationKey, Value,
+        outcome::{ReasonClass, Unsupported},
+    },
     search,
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
@@ -193,7 +198,6 @@ fn input(ingress: u64) -> Input {
         ingress,
         now_ms: 100,
         plan_hash: executable_hash(&plan()).unwrap().0,
-        author: None,
     }
 }
 
@@ -211,6 +215,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 10,
         random_seed: [0; 32],
+        provenance: None,
     }
 }
 
@@ -284,6 +289,600 @@ fn an_undo_needs_only_the_plans_of_the_lineage_that_it_writes() {
         "{refused:?}"
     );
     assert!(get(&store, 1).is_some());
+}
+
+/// Two versions of a pattern without an installation of its own. The second
+/// one lets only the owner write the fields.
+fn versions() -> [ExecutablePlan; 2] {
+    let mut later = plan();
+    let relation = later.relations.get_mut(&R.relation).unwrap();
+    relation.fields.get_mut(&FieldId(2)).unwrap().floor = Some(P.1);
+    later.policies.insert(P.1, declaration(&[], Some("owner")));
+    [plan(), later]
+}
+
+const PERSON: [u8; 32] = [6; 32];
+
+/// Creates an instance of each version. Its ID is its place in the list.
+fn created(path: &Path, versions: &[ExecutablePlan]) -> Store {
+    let mut store = Store::open(path).unwrap();
+    store.prepare_instances().unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    store
+        .write(|writer| {
+            writer.install_child(&versions[0])?;
+            for (id, version) in versions.iter().enumerate() {
+                let instance = Instance {
+                    id: Id::from_bytes([id as u8; 32]),
+                    plan: writer.retain_executable(version)?,
+                    owner: Some(Id::from_bytes([90; 32])),
+                    lineage: version.header.lineage,
+                };
+                writer.create_linked(instance, &BTreeMap::new())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store
+}
+
+/// A shared row, a row of one person and a private request of that person, all
+/// of the instance with this ID.
+fn owned(instance: u8) -> [Row; 3] {
+    let mut shared = row(instance + 10, 1);
+    shared.owner = [instance; 32];
+    let mut personal = row(instance + 20, 1);
+    personal.owner = commonfabric_core_ir::bundle::content_hash(&[[instance; 32], PERSON].concat());
+    personal.partition = 7;
+    let mut request = row(instance + 30, 1);
+    request.owner = [instance; 32];
+    request.partition = 7;
+    [shared, personal, request]
+}
+
+fn submit_owned(store: &mut Store, ingress: u64, rows: Vec<Row>) {
+    let mut overlay = Some(writes(rows, &[]));
+    Sequencer::open(store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(ingress)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+            BatchOptions {
+                partition_principals: BTreeMap::from([(7, PERSON)]),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .require_accepted()
+        .unwrap();
+}
+
+/// LIFE-100. The versions declare the relation differently, and neither of
+/// them is installed.
+#[test]
+fn an_undo_uses_the_version_that_owns_each_row() {
+    for place in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = created(&dir.path().join("space"), &versions());
+        let edit = |mut row: Row| {
+            row.fields.insert(1, Value::Int(2));
+            row
+        };
+        submit_owned(&mut store, 1, [owned(0), owned(1)].concat());
+        for (ingress, version) in [(2, 0), (4, 1)] {
+            let row = owned(version)[place].clone();
+            submit_owned(&mut store, ingress, vec![edit(row.clone())]);
+            let report = undo(&mut store, ingress, input(ingress + 1)).unwrap();
+            if version == 0 {
+                assert_eq!(get(&store, row.id[0]).unwrap().fields, row.fields);
+            } else {
+                assert_eq!(
+                    report.skipped,
+                    [(location(row.id[0], Some(1)), SkipReason::Policy)]
+                );
+            }
+        }
+        // Both versions in one batch. Only the earlier one admits an unsigned value.
+        let both = [owned(0), owned(1)].map(|rows| {
+            let mut row = rows[place].clone();
+            row.fields.insert(1, Value::Int(3));
+            row
+        });
+        submit_owned(&mut store, 6, both.to_vec());
+        let report = undo(&mut store, 6, input(7)).unwrap();
+        assert_eq!(report.restored, [location(both[0].id[0], Some(1))]);
+        assert_eq!(
+            report.skipped,
+            [(location(both[1].id[0], Some(1)), SkipReason::Policy)]
+        );
+    }
+}
+
+/// A version that this build cannot decode counts only for its own rows. A
+/// removed instance keeps the version that it ran.
+#[test]
+fn an_undo_needs_the_version_of_its_row_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let [first, later] = versions();
+    let mut store = created(&path, &[first.clone(), later, first]);
+    for version in 0..3 {
+        submit_owned(&mut store, u64::from(version) + 1, owned(version).to_vec());
+    }
+    store
+        .write(|writer| writer.remove_owned(Id::from_bytes([90; 32])))
+        .unwrap();
+    drop(store);
+    let mut bytes = plan::encode_executable(&plan()).unwrap();
+    bytes.push(0);
+    let hash = commonfabric_core_ir::bundle::content_hash(&bytes);
+    let database = rusqlite::Connection::open(&path).unwrap();
+    database
+        .execute(
+            "INSERT INTO plans (hash, executable) VALUES (?, ?)",
+            (hash, bytes),
+        )
+        .unwrap();
+    let moved = "UPDATE retired_instances SET plan=? WHERE id=?";
+    assert_eq!(database.execute(moved, (hash, [2_u8; 32])).unwrap(), 1);
+    drop(database);
+
+    let mut store = Store::open(&path).unwrap();
+    undo(&mut store, 1, input(4)).unwrap();
+    assert_eq!(get(&store, 10), None);
+    let refused = undo(&mut store, 3, input(5));
+    assert!(
+        matches!(refused, Err(Error::Undecoded(lineage)) if lineage == R.lineage),
+        "{refused:?}"
+    );
+    assert!(get(&store, 12).is_some());
+}
+
+/// The installed version has a column and an index that the version of a created
+/// instance lacks. A row of that instance has both.
+#[test]
+fn an_undo_accepts_the_column_of_another_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut later = plan();
+    let relation = later.relations.get_mut(&R.relation).unwrap();
+    let column = relation.fields[&FieldId(2)].clone();
+    relation.fields.insert(FieldId(4), column.clone());
+    let keys = vec![plan::OrderKey {
+        column: plan::OrderColumn::Field { field: FieldId(4) },
+        direction: plan::Direction::Ascending,
+    }];
+    let index = plan::IndexDef::Ordered { keys };
+    relation.indexes.insert(plan::SearchIndexId(1), index);
+    let TypeDef::Row { fields } = &mut later.types[2] else {
+        panic!()
+    };
+    fields.insert(FieldId(4), column.ty);
+    let mut store = created(&dir.path().join("space"), &[later.clone(), plan()]);
+    store.install_plan(&later).unwrap();
+    for (ingress, version) in [(1, 0), (4, 1)] {
+        let mut row = owned(version)[0].clone();
+        row.fields.insert(4, Value::Int(5));
+        row.visibility.insert(Index::Declared(1), 0);
+        submit_owned(&mut store, ingress, vec![row.clone()]);
+        let mut edited = row.clone();
+        edited.fields.insert(1, Value::Int(2));
+        submit_owned(&mut store, ingress + 1, vec![edited]);
+        undo(&mut store, ingress + 1, input(ingress + 2)).unwrap();
+        assert_eq!(get(&store, row.id[0]).unwrap().fields, row.fields);
+    }
+    recover(&mut store, 1, input(7)).unwrap();
+}
+
+/// The plan with an ordered index over one of its fields.
+fn indexed(field: u32) -> ExecutablePlan {
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&R.relation).unwrap();
+    let keys = vec![plan::OrderKey {
+        column: plan::OrderColumn::Field {
+            field: FieldId(field),
+        },
+        direction: plan::Direction::Ascending,
+    }];
+    let index = plan::IndexDef::Ordered { keys };
+    relation.indexes.insert(plan::SearchIndexId(1), index);
+    plan
+}
+
+/// Stores a label that only one person may read.
+fn private(store: &mut Store) -> u32 {
+    let label = Label {
+        confidentiality: vec![vec![Atom::User("writer".into())]],
+        integrity: vec![],
+    };
+    LabelStore::open(store)
+        .unwrap()
+        .write(store, |tx| tx.intern_class(label))
+        .unwrap()
+}
+
+/// Whether only one person may read the entry of a row in the ordered index.
+fn entry_is_private(store: &Store, row: &Row) -> bool {
+    let labels = LabelStore::open(store).unwrap();
+    let label = labels.class_shape(row.visibility[&Index::Declared(1)]);
+    label.unwrap().confidentiality() == [vec![Atom::User("writer".into())]]
+}
+
+/// A later version can remove an index or add one. The entry of a restored row
+/// for an added index has the label of the column that the index orders by,
+/// also if the row has no value there.
+#[test]
+fn a_restored_row_has_the_indexes_of_the_installed_version() {
+    for (added, recovery) in [(true, true), (true, false), (false, true), (false, false)] {
+        for field in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = setup(&dir.path().join("space"));
+            let class = private(&mut store);
+            let mut written = row(1, 1);
+            written.field_labels.insert(field, class);
+            if !added {
+                store.install_plan(&indexed(field)).unwrap();
+                written.visibility.insert(Index::Declared(1), class);
+            }
+            submit(&mut store, 1, writes(vec![written.clone()], &[]));
+            submit(&mut store, 2, writes(vec![], &[1]));
+            let later = if added { indexed(field) } else { plan() };
+            store.install_plan(&later).unwrap();
+
+            if recovery {
+                recover(&mut store, 1, input(3)).unwrap();
+            } else {
+                undo(&mut store, 2, input(3)).unwrap();
+            }
+            let restored = get(&store, 1).unwrap();
+            assert_eq!(restored.fields, written.fields);
+            assert_eq!(restored.field_labels, written.field_labels);
+            assert_eq!(restored.visibility.len(), if added { 2 } else { 1 });
+            assert!(!added || entry_is_private(&store, &restored));
+        }
+    }
+}
+
+/// The version of a created instance orders the index by another column than
+/// the installed version, whose layout the table has.
+#[test]
+fn a_restored_index_entry_has_the_label_of_the_column_that_the_table_orders_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = created(&dir.path().join("space"), &[indexed(2)]);
+    let class = private(&mut store);
+    let mut written = owned(0)[0].clone();
+    written.field_labels.insert(1, class);
+    written.visibility.insert(Index::Declared(1), 0);
+    submit_owned(&mut store, 1, vec![written.clone()]);
+    submit(&mut store, 2, writes(vec![], &[written.id[0]]));
+    store.install_plan(&indexed(1)).unwrap();
+    undo(&mut store, 2, input(3)).unwrap();
+    let restored = get(&store, written.id[0]).unwrap();
+    assert_eq!(restored.fields, written.fields);
+    assert!(entry_is_private(&store, &restored));
+}
+
+/// A merge that changes a policy gives each row its labels again. The version of
+/// a created instance orders the index by another column than the table does.
+#[test]
+fn a_merged_policy_keeps_the_label_of_the_column_that_the_table_orders_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = created(&dir.path().join("space"), &[indexed(2)]);
+    store.install_plan(&indexed(1)).unwrap();
+    let class = private(&mut store);
+    let mut written = owned(0)[0].clone();
+    written.field_labels.insert(1, class);
+    written.visibility.insert(Index::Declared(1), class);
+    submit_owned(&mut store, 1, vec![written.clone()]);
+
+    let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
+    let readers = declaration(&["member"], None);
+    branch.tighten(&mut store, OWNER, P, readers).unwrap();
+    let report = merge_branch(&mut store, &branch, input(2), |_, _| unreachable!()).unwrap();
+    assert!(report.policy_batch.is_some());
+    let merged = get(&store, written.id[0]).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let entry = labels.class_shape(merged.visibility[&Index::Declared(1)]);
+    let writer = vec![Atom::User("writer".into())];
+    assert!(entry.unwrap().confidentiality().contains(&writer));
+}
+
+/// The first own row of a person can be on a branch. The main line then has no
+/// partition for this person.
+#[test]
+fn a_branch_takes_the_first_row_of_a_person() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = created(&dir.path().join("space"), &versions());
+    store
+        .set_member(Subject::Principal(WRITER), Some(Role::Writer))
+        .unwrap();
+    let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
+    let mut first = row(40, 1);
+    first.owner = commonfabric_core_ir::bundle::content_hash(&[[0; 32], WRITER.0].concat());
+    first.partition = 8;
+    let written = writes(vec![first.clone()], &[]);
+    branch.record(&mut store, event(1), written).unwrap();
+    assert!(branch.events()[0].outcome.applied());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
+    let read = branch.get(&store, WRITER, &public, R, &first.id).unwrap();
+    assert_eq!(read, Some(&first));
+}
+
+/// Without the version that a created instance runs, its rows have the
+/// declarations of the installed version.
+#[test]
+fn an_undo_falls_back_to_the_installed_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = created(&path, &[plan()]);
+    store.install_plan(&plan()).unwrap();
+    submit_owned(&mut store, 1, owned(0).to_vec());
+    drop(store);
+    let mut bytes = plan::encode_executable(&plan()).unwrap();
+    bytes.push(0);
+    let hash = commonfabric_core_ir::bundle::content_hash(&bytes);
+    let database = rusqlite::Connection::open(&path).unwrap();
+    let insert = "INSERT INTO plans (hash, executable) VALUES (?, ?)";
+    database.execute(insert, (hash, bytes)).unwrap();
+    let moved = "UPDATE instances SET plan=? WHERE id=?";
+    assert_eq!(database.execute(moved, (hash, [0_u8; 32])).unwrap(), 1);
+    drop(database);
+
+    let mut store = Store::open(&path).unwrap();
+    undo(&mut store, 1, input(2)).unwrap();
+    assert_eq!(get(&store, 10), None);
+}
+
+/// The stored label names the person who wrote a value that is private to its
+/// writer. An undo and a branch keep it.
+#[test]
+fn a_value_for_the_current_person_keeps_the_label_that_it_has() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let mut version = plan();
+    let mut private = declaration(&[], None);
+    let writer = PolicyAtom {
+        kind: atom_kind::USER,
+        parameters: vec![AtomParameter::Context {
+            value: plan::ContextValue::Principal,
+        }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    private.confidentiality.clauses.insert(plan::PolicyClause {
+        alternatives: [writer].into(),
+    });
+    version.policies.insert(P.1, private);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&version).unwrap();
+    for actor in [OWNER, WRITER] {
+        store
+            .set_member(Subject::Principal(actor), Some(Role::Owner))
+            .unwrap();
+    }
+    let class = LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User("writer".into())]],
+                integrity: vec![],
+            })
+        })
+        .unwrap();
+    let mut written = row(1, 1);
+    written.field_labels.insert(1, class);
+    submit(&mut store, 1, writes(vec![written.clone()], &[]));
+    written.fields.insert(1, Value::Int(2));
+    submit(&mut store, 2, writes(vec![written], &[]));
+
+    undo(&mut store, 2, input(3)).unwrap();
+    let restored = get(&store, 1).unwrap();
+    assert_eq!(restored.fields[&1], Value::Int(1));
+    assert_eq!(restored.field_labels[&1], class);
+
+    submit(&mut store, 4, writes(vec![row(2, 1)], &[]));
+    let branch = Branch::fork(&mut store, OWNER, 9, 4).unwrap();
+    // The label of the value withholds it from everybody else.
+    let read = |person: &str, id: u8| {
+        let user = Atom::User(person.into());
+        let clearance = Clearance::new(&make_principal(10, &[user]), &[], Default::default(), None);
+        branch.get(&store, OWNER, &clearance, R, &[id; 32])
+    };
+    for person in ["writer", "other"] {
+        assert_eq!(read(person, 1).unwrap(), Some(&restored));
+    }
+    // Nobody is added to a value whose label names no person.
+    let public = get(&store, 2).unwrap();
+    assert_eq!(read("other", 2).unwrap(), Some(&public));
+    submit(&mut store, 5, writes(vec![], &[2]));
+    undo(&mut store, 5, input(6)).unwrap();
+    assert_eq!(get(&store, 2).unwrap().field_labels, public.field_labels);
+
+    // A proposal cannot be compared with a declaration that names no one yet.
+    let open = declaration(&[], None);
+    let mut branch = branch;
+    assert!(matches!(
+        branch.tighten(&mut store, OWNER, P, open),
+        Err(Error::PolicyUnavailable(P))
+    ));
+}
+
+fn for_readers(editor: Option<&str>) -> ExecutablePlan {
+    let mut version = plan();
+    let input_id = plan::InputId(1);
+    version.types.push(TypeDef::Principal);
+    version.types.push(TypeDef::Array { element: TypeId(3) });
+    let relation = version.relations.get_mut(&R.relation).unwrap();
+    relation.fields.get_mut(&FieldId(1)).unwrap().write_ceiling = Some(P.1);
+    version.inputs.insert(
+        input_id,
+        plan::InputDef {
+            ty: TypeId(4),
+            kind: plan::InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        },
+    );
+    let readers = PolicyAtom {
+        kind: atom_kind::USER,
+        parameters: vec![AtomParameter::Input { input: input_id }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let mut private = declaration(editor.as_slice(), None);
+    let mut clause = private
+        .confidentiality
+        .clauses
+        .pop_first()
+        .unwrap_or_else(|| plan::PolicyClause {
+            alternatives: Default::default(),
+        });
+    clause.alternatives.insert(readers);
+    private.confidentiality.clauses.insert(clause);
+    version.policies.insert(P.1, private);
+    version
+}
+
+/// A change can replace both a value and the people of its input.
+#[test]
+fn an_undo_keeps_the_recorded_people_of_an_input() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+
+    let version = for_readers(Some("editor"));
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&version).unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut write = |n, people: &[&str]| {
+        let class = labels
+            .write(&mut store, |tx| {
+                tx.intern_class(Label {
+                    confidentiality: vec![people.iter().map(|s| Atom::User((*s).into())).collect()],
+                    integrity: vec![],
+                })
+            })
+            .unwrap();
+        let mut value = row(1, n);
+        value.field_labels.insert(1, class);
+        submit(&mut store, n as u64, writes(vec![value], &[]));
+        class
+    };
+    let first = write(1, &["editor", "anna", "ben"]);
+    write(2, &["editor", "charlie"]);
+
+    let report = undo(&mut store, 2, input(3)).unwrap();
+    assert!(report.skipped.is_empty());
+    let restored = get(&store, 1).unwrap();
+    assert_eq!(restored.fields[&1], Value::Int(1));
+    assert_eq!(restored.field_labels[&1], first);
+    let labels = LabelStore::open(&store).unwrap();
+    let shape = labels.class_shape(first).unwrap();
+    for person in ["anna", "ben", "editor", "charlie", "other"] {
+        let user = Atom::User(person.into());
+        let clearance = Clearance::new(&make_principal(10, &[user]), &[], Default::default(), None);
+        assert_eq!(
+            clearance.allows(shape),
+            matches!(person, "anna" | "ben" | "editor")
+        );
+    }
+    submit(&mut store, 4, writes(vec![], &[1]));
+    undo(&mut store, 4, input(5)).unwrap();
+    assert_eq!(get(&store, 1).unwrap().field_labels[&1], first);
+}
+
+/// A write ceiling alone leaves no record of the input's people. The
+/// earlier value can carry a different restriction with the same shape.
+#[test]
+fn an_undo_cannot_infer_an_input_of_a_ceiling_from_the_value() {
+    let mut version = for_readers(Some("editor"));
+    let relation = version.relations.get_mut(&R.relation).unwrap();
+    relation.fields.get_mut(&FieldId(1)).unwrap().floor = None;
+    unavailable_readers(
+        version,
+        vec![vec![Atom::User("editor".into()), Atom::User("anna".into())]],
+    );
+}
+
+/// Either clause could have come from the input. Their order is immaterial.
+#[test]
+fn an_undo_cannot_pick_the_first_of_two_possible_sets_of_readers() {
+    unavailable_readers(
+        for_readers(None),
+        vec![
+            vec![Atom::User("anna".into())],
+            vec![Atom::User("ben".into()), Atom::User("charlie".into())],
+        ],
+    );
+}
+
+fn unavailable_readers(version: ExecutablePlan, confidentiality: Vec<Vec<Atom>>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&version).unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let mut value = row(1, 1);
+    let class = LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality,
+                integrity: vec![],
+            })
+        })
+        .unwrap();
+    value.field_labels.insert(1, class);
+    submit(&mut store, 1, writes(vec![value], &[]));
+    submit(&mut store, 2, writes(vec![], &[1]));
+    assert!(matches!(
+        undo(&mut store, 2, input(3)),
+        Err(Error::PolicyUnavailable(P))
+    ));
+    assert!(get(&store, 1).is_none());
+}
+
+/// A projection of the branch withholds the value, as one of the main line.
+#[test]
+fn a_branch_reads_a_row_with_a_value_declared_for_somebody_else() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    let mut version = plan();
+    version.policies.insert(P.1, declaration(&["member"], None));
+    store.install_plan(&version).unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+    let mut branch = Branch::fork(&mut store, OWNER, 9, 1).unwrap();
+    let clearance = |names: &[&str]| {
+        let users = names.iter().map(|&name| Atom::User(name.into()));
+        let users = users.collect::<Vec<_>>();
+        Clearance::new(&make_principal(10, &users), &[], Default::default(), None)
+    };
+    let other = clearance(&["other"]);
+    let read = branch.get(&store, OWNER, &other, R, &[1; 32]).unwrap();
+    assert_eq!(read, get(&store, 1).as_ref());
+
+    // No projection knows a policy that the branch only proposes.
+    let proposed = declaration(&["member", "second"], None);
+    branch.tighten(&mut store, OWNER, P, proposed).unwrap();
+    for (names, refused) in [
+        (&["member"][..], true),
+        (&["other"], true),
+        (&["member", "second"], false),
+    ] {
+        let read = branch.get(&store, OWNER, &clearance(names), R, &[1; 32]);
+        assert_eq!(read.is_err(), refused, "{names:?} {read:?}");
+    }
 }
 
 #[test]
@@ -388,9 +987,94 @@ fn undo_row_lifetimes() {
     }
 }
 
+/// A table without rows takes another type for a field. The rows that it lost
+/// have the old one, so neither an undo nor a recovery brings them back.
+#[test]
+fn a_deleted_row_does_not_return_to_a_field_with_another_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    let mut written = row(1, 1);
+    written.fields.insert(2, Value::Int(2));
+    submit(&mut s, 1, writes(vec![written], &[]));
+    submit(&mut s, 2, writes(vec![], &[1]));
+    let mut p = plan();
+    let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
+    fields.get_mut(&FieldId(2)).unwrap().ty.ty = TypeId(1);
+    let mut row_type = BTreeMap::new();
+    row_type.extend(fields.iter().map(|(&id, field)| (id, field.ty.clone())));
+    p.types[2] = TypeDef::Row { fields: row_type };
+    s.install_plan(&p).unwrap();
+    for restored in [
+        undo(&mut s, 2, input(3)).map(|_| ()),
+        recover(&mut s, 1, input(4)).map(|_| ()),
+    ] {
+        assert!(
+            matches!(&restored, Err(Error::LayoutChanged(at)) if *at == location(1, None)),
+            "{restored:?}"
+        );
+    }
+    assert!(get(&s, 1).is_none());
+}
+
+/// The store keeps the default of an added column for the rows from before. It
+/// does not apply to a field that has another type now.
+#[test]
+fn a_recovery_ignores_the_default_of_a_field_with_another_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    submit(&mut s, 2, writes(vec![], &[1]));
+    let mut p = plan();
+    p.constants.push(plan::Constant::Value {
+        ty: TypeId(0),
+        value: plan::Literal::Int { value: 42 },
+    });
+    for (ty, default) in [(TypeId(0), Some(plan::ConstantId(0))), (TypeId(1), None)] {
+        let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
+        let mut added = fields[&FieldId(2)].clone();
+        added.ty.ty = ty;
+        added.ty.optional = false;
+        added.default = default;
+        fields.insert(FieldId(4), added);
+        s.install_plan(&p).unwrap();
+    }
+    recover(&mut s, 2, input(3)).unwrap();
+    let restored = undo(&mut s, 2, input(4));
+    assert!(
+        matches!(&restored, Err(Error::LayoutChanged(at)) if *at == location(1, None)),
+        "{restored:?}"
+    );
+}
+
 fn sender(mut overlay: EventOverlay, limits: SenderLimits) -> EventOverlay {
     overlay.sender_limits = Some(limits);
     overlay
+}
+
+#[test]
+fn personal_storage_counts_only_the_final_version_of_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(&dir.path().join("test"));
+    assert!(submit(&mut store, 1, writes(vec![row(1, 1)], &[])).applied());
+    let charge = |writes: &[_], deletes: &[_]| {
+        store
+            .read(|snapshot| {
+                snapshot.personal_bytes(
+                    [(R, false)].into_iter(),
+                    ([0; 32], OWNER, 0),
+                    &OWNER.0,
+                    writes,
+                    deletes,
+                )
+            })
+            .unwrap()
+    };
+    let mut large = row(1, 2);
+    large.fields.insert(2, Value::Int(23));
+    let edits = [(R, large), (R, row(1, 3))];
+    assert!(charge(&edits[..1], &[]) > charge(&[], &[]));
+    assert_eq!(charge(&edits, &[]), charge(&[], &[]));
+    assert_eq!(charge(&edits, &[(R, [1; 32])]), 0);
 }
 
 #[test]
@@ -565,6 +1249,322 @@ fn t_share_10_accepted_prefix_counts_once_and_replay_keeps_sender_origins() {
 }
 
 #[test]
+fn recovery_validates_the_declaration_even_when_it_keeps_the_original_evidence() {
+    for expression in [
+        IntegrityExpr::Any {
+            terms: vec![IntegrityExpr::None],
+        },
+        IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind: atom_kind::AUTHORED_BY,
+                parameters: vec![],
+                guards: Default::default(),
+                evidence: Default::default(),
+            },
+        },
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("history")).unwrap();
+        let mut chat = plan();
+        chat.policies.get_mut(&P.1).unwrap().integrity = expression;
+        store.install_plan(&chat).unwrap();
+        store
+            .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+            .unwrap();
+        submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+        submit(&mut store, 2, writes(vec![row(1, 2)], &[]));
+        assert!(matches!(
+            recover(&mut store, 1, input(3)),
+            Err(Error::PolicyUnavailable(P))
+        ));
+        assert_eq!(get(&store, 1).unwrap().fields, row(1, 2).fields);
+    }
+}
+
+#[test]
+fn an_undo_cannot_make_an_authorship_or_representation_claim_for_a_field() {
+    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("history")).unwrap();
+        let mut chat = plan();
+        let policy = chat.policies.get_mut(&P.1).unwrap();
+        let atom = PolicyAtom {
+            kind,
+            parameters: vec![AtomParameter::Context {
+                value: plan::ContextValue::Principal,
+            }],
+            guards: Default::default(),
+            evidence: Default::default(),
+        };
+        if kind == atom_kind::AUTHORED_BY {
+            policy.authorship = Some(atom);
+        } else {
+            policy.represented_principal = Some(atom);
+        }
+        store.install_plan(&chat).unwrap();
+        store
+            .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+            .unwrap();
+        submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+        submit(&mut store, 2, writes(vec![row(1, 2)], &[]));
+        let report = undo(&mut store, 2, input(3)).unwrap();
+        assert_eq!(report.skipped, [(location(1, Some(1)), SkipReason::Policy)]);
+        assert_eq!(get(&store, 1).unwrap().fields, row(1, 2).fields);
+    }
+}
+
+#[test]
+fn a_caveat_raised_after_a_write_applies_to_branches_and_undo() {
+    use commonfabric_core_kernel::{Clearance, PROMPT_RISK, make_principal};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(&dir.path().join("history"));
+    submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+    submit(&mut store, 2, writes(vec![row(1, 2)], &[]));
+    let mut policy = declaration(&["Ada"], None);
+    policy.confidentiality.clauses.insert(plan::PolicyClause {
+        alternatives: [PolicyAtom {
+            kind: atom_kind::CAVEAT,
+            parameters: vec![
+                AtomParameter::Text {
+                    value: PROMPT_RISK.into(),
+                },
+                AtomParameter::Digest { bytes: [42; 32] },
+            ],
+            guards: Default::default(),
+            evidence: Default::default(),
+        }]
+        .into(),
+    });
+    declare(&mut store, policy);
+    let mut labels = LabelStore::open(&store).unwrap();
+    let weaker = declaration(&["Ada"], None);
+    assert!(
+        labels
+            .write(&mut store, |tx| tx.record_policy(P, weaker))
+            .is_err()
+    );
+    let branch = Branch::fork(&mut store, OWNER, 9, 2).unwrap();
+    let read = |person: &str, display: bool| {
+        let user = Atom::User(person.into());
+        let mut clearance =
+            Clearance::new(&make_principal(10, &[user]), &[], Default::default(), None);
+        if display {
+            clearance = clearance.for_labeled_delivery();
+        }
+        branch
+            .member_source(&store, OWNER, &clearance, R, &[1; 32])
+            .unwrap()
+            .unwrap()
+    };
+    for withheld in [read("Ada", false), read("Ben", true)] {
+        assert!(!withheld.fields.contains_key(&1));
+        assert!(!withheld.field_labels.contains_key(&1));
+    }
+    assert_eq!(read("Ada", true).fields[&1], Value::Int(2));
+
+    undo(&mut store, 2, input(3)).unwrap();
+    let restored = get(&store, 1).unwrap();
+    assert_eq!(restored.fields[&1], Value::Int(1));
+    let labels = LabelStore::open(&store).unwrap();
+    let shape = labels.class_shape(restored.field_labels[&1]).unwrap();
+    assert!(
+        shape
+            .confidentiality()
+            .contains(&vec![Atom::caveat(PROMPT_RISK, [42; 32]).unwrap()])
+    );
+    assert!(
+        shape
+            .confidentiality()
+            .contains(&vec![Atom::User("Ada".into())])
+    );
+}
+
+#[test]
+fn a_skipped_undo_leaves_no_new_label_classes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(&dir.path().join("history"));
+    submit(&mut store, 1, writes(vec![row(1, 1), row(2, 1)], &[]));
+    submit(&mut store, 2, writes(vec![row(1, 2), row(2, 2)], &[]));
+    // Both unsigned values would need the same new confidentiality class.
+    declare(&mut store, declaration(&["Ada"], Some("Ben")));
+    let next = |s: &Store| LabelStore::open(s).unwrap().next_class(0).unwrap();
+    let first = next(&store);
+    let report = undo(&mut store, 2, input(3)).unwrap();
+    assert_eq!(report.skipped.len(), 2);
+    assert_eq!(next(&store), first);
+}
+
+#[test]
+fn recovery_preserves_authorship_without_acting_as_the_named_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path().join("chat")).unwrap();
+    let mut chat = plan();
+    let writer = PolicyId(2);
+    let mut writers = declaration(&[], None);
+    writers.authorized_writers = Some(plan::Confidentiality {
+        clauses: [plan::PolicyClause {
+            alternatives: [PolicyAtom {
+                kind: atom_kind::HANDLER,
+                parameters: vec![AtomParameter::Int { value: 1 }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            }]
+            .into(),
+        }]
+        .into(),
+    });
+    chat.policies.insert(writer, writers);
+    let relation = chat.relations.get_mut(&R.relation).unwrap();
+    relation.policies.authorized_writers = Some(writer);
+    relation.fields.get_mut(&FieldId(1)).unwrap().write_ceiling = Some(writer);
+    chat.policies.get_mut(&P.1).unwrap().authorship = Some(PolicyAtom {
+        kind: atom_kind::AUTHORED_BY,
+        parameters: vec![AtomParameter::Context {
+            value: plan::ContextValue::Principal,
+        }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    });
+    s.install_plan(&chat).unwrap();
+    s.set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let claim = IntegrityAtom::AuthoredBy {
+        sender: "Ben".into(),
+        message_id: Some("original".into()),
+    };
+    let class = LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| {
+            tx.intern_class(Label {
+                integrity: vec![claim],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let mut message = row(1, 1);
+    message.field_labels.insert(1, class);
+    message.labels.integrity = class;
+    submit(&mut s, 1, writes(vec![message.clone()], &[]));
+    submit(&mut s, 2, writes(vec![row(1, 2)], &[]));
+    let report = undo(&mut s, 2, input(3)).unwrap();
+    assert_eq!(report.skipped, [(location(1, Some(1)), SkipReason::Policy)]);
+    assert_eq!(get(&s, 1).unwrap().fields, row(1, 2).fields);
+    recover(&mut s, 1, input(4)).unwrap();
+    let restored = get(&s, 1).unwrap();
+    assert_eq!(restored.fields, message.fields);
+    assert_eq!(restored.field_labels, message.field_labels);
+    assert_eq!(restored.labels.integrity, class);
+}
+
+#[test]
+fn partial_undo_does_not_give_an_unsigned_field_the_live_rows_author() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("history"));
+    let mut current = row(1, 2);
+    let class = LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| {
+            tx.intern_class(Label {
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: "Ben".into(),
+                    message_id: None,
+                }],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    current.labels.derived = class;
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    submit(&mut s, 2, writes(vec![current], &[]));
+    let report = undo(&mut s, 2, input(3)).unwrap();
+    assert_eq!(report.restored, [location(1, Some(1))]);
+    let restored = get(&s, 1).unwrap();
+    assert_eq!(restored.labels.derived, class);
+    assert_eq!(restored.field_labels.get(&1), Some(&0));
+    assert_eq!(restored.fields[&1], Value::Int(1));
+}
+
+#[test]
+fn partial_undo_keeps_a_references_original_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path().join("history")).unwrap();
+    let mut reference = plan();
+    reference.types[1] = TypeDef::Reference {
+        kind: plan::RefKind::RowRef {
+            row_type: TypeId(2),
+        },
+    };
+    s.install_plan(&reference).unwrap();
+    s.set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let link = LabelStore::open(&s)
+        .unwrap()
+        .write(&mut s, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User("Ben".into())]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let mut original = row(1, 1);
+    original.fields.insert(3, Value::Ref([2; 32]));
+    original.labels.link = link;
+    original.visibility.insert(Index::Inverse(3), link);
+    let mut live = row(1, 1);
+    live.fields.insert(3, Value::Ref([3; 32]));
+    live.visibility.insert(Index::Inverse(3), 0);
+    submit(&mut s, 1, writes(vec![original], &[]));
+    submit(&mut s, 2, writes(vec![live], &[]));
+    let report = undo(&mut s, 2, input(3)).unwrap();
+    assert_eq!(report.restored, [location(1, Some(3))]);
+    let restored = get(&s, 1).unwrap();
+    assert_eq!(restored.fields[&3], Value::Ref([2; 32]));
+    assert_eq!(restored.labels.link, 0);
+    assert_eq!(restored.reference_labels[&3].link, link);
+}
+
+#[test]
+fn undo_matches_the_current_person_against_the_original_author() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("history"));
+    let mut policy = declaration(&[], Some("author"));
+    let IntegrityExpr::Atom { atom } = &mut policy.integrity else {
+        unreachable!()
+    };
+    atom.parameters = vec![AtomParameter::Context {
+        value: plan::ContextValue::Principal,
+    }];
+    declare(&mut s, policy);
+    let mut messages = vec![];
+    for (id, person) in [(1, OWNER), (2, WRITER)] {
+        let sender = commonfabric_core_identity::MlDsa65Did::from_digest(person.0).to_string();
+        let class = LabelStore::open(&s)
+            .unwrap()
+            .write(&mut s, |tx| {
+                tx.intern_class(Label {
+                    integrity: vec![IntegrityAtom::AuthoredBy {
+                        sender,
+                        message_id: None,
+                    }],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        let mut message = row(id, 1);
+        message.field_labels.insert(1, class);
+        messages.push(message);
+    }
+    submit(&mut s, 1, writes(messages, &[]));
+    submit(&mut s, 2, writes(vec![row(1, 2), row(2, 2)], &[]));
+    let report = undo(&mut s, 2, input(3)).unwrap();
+    assert_eq!(report.restored, [location(1, Some(1))]);
+    assert_eq!(report.skipped, [(location(2, Some(1)), SkipReason::Policy)]);
+    assert_eq!(get(&s, 1).unwrap().fields[&1], Value::Int(1));
+    assert_eq!(get(&s, 2).unwrap().fields[&1], Value::Int(2));
+}
+
+#[test]
 fn fresh_labels_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test");
@@ -604,14 +1604,19 @@ fn fresh_labels_after_restart() {
                 vec![Atom::User("old".into())]
             ]
         );
-        assert!(value.integrity().is_empty());
-        assert!(
-            labels
-                .class_shape(row.labels.integrity)
-                .unwrap()
-                .integrity()
-                .is_empty()
-        );
+        let recorded = labels.class_shape(old).unwrap().integrity();
+        assert_eq!(value.integrity(), recorded);
+        if ingress.is_some() {
+            assert_eq!(
+                labels
+                    .class_shape(row.labels.integrity)
+                    .unwrap()
+                    .integrity(),
+                recorded
+            );
+        } else {
+            assert_eq!(row.labels.integrity, 0);
+        }
     }
 }
 
@@ -637,6 +1642,24 @@ fn effect() -> OutboxEntry {
 }
 
 #[test]
+fn a_branch_names_a_failed_floor_only_to_a_reader() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 10)], &[]));
+    let mut b = Branch::fork(&mut s, WRITER, 7, 1).unwrap();
+    let proposed = declaration(&["member"], Some("author"));
+    b.tighten(&mut s, OWNER, P, proposed).unwrap();
+    let read = |people: &[Atom]| {
+        let clearance = Clearance::new(&make_principal(10, people), &[], Default::default(), None);
+        b.get(&s, WRITER, &clearance, R, &[1; 32]).map(|_| ())
+    };
+    assert!(matches!(read(&[]), Err(Error::Unauthorized(WRITER))));
+    let member = [Atom::User("member".into())];
+    assert!(matches!(read(&member), Err(Error::Floors(_))));
+}
+
+#[test]
 fn branch_snapshot_and_live_authority() {
     use commonfabric_core_kernel::{Clearance, make_principal};
     let dir = tempfile::tempdir().unwrap();
@@ -650,7 +1673,7 @@ fn branch_snapshot_and_live_authority() {
     let mut b = Branch::fork(&mut s, WRITER, 7, 1).unwrap();
     let stale = Branch::open(&s, WRITER, 7).unwrap();
     submit(&mut s, 2, writes(vec![row(1, 100)], &[]));
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     assert_eq!(
         b.get(&s, WRITER, &public, R, &[1; 32])
             .unwrap()
@@ -712,6 +1735,7 @@ fn branch_snapshot_and_live_authority() {
         &make_principal(10, &[Atom::User("member".into())]),
         &[],
         Default::default(),
+        None,
     );
     assert_eq!(b.base_batch(), 1);
     assert_eq!(
@@ -896,7 +1920,7 @@ fn a_branch_can_raise_writing_for_a_principal_to_direct_authorship() {
 }
 
 #[test]
-fn recovery_refuses_all_failing_fields() {
+fn undo_checks_the_live_floor_and_recovery_keeps_the_recorded_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = setup(&dir.path().join("test"));
     let mut expired = row(3, 3);
@@ -924,30 +1948,18 @@ fn recovery_refuses_all_failing_fields() {
     );
     submit(&mut s, 2, writes(vec![row(1, 99), row(5, 5)], &[2, 3, 4]));
     declare(&mut s, declaration(&[], Some("owner")));
-    let before = s.reader().unwrap().read(|s| s.scan_relation(R)).unwrap();
-    let Err(Error::RecoveryRefused(report)) = recover(&mut s, 1, input(3)) else {
-        panic!()
-    };
-    assert_eq!(
+    let report = undo(&mut s, 2, input(3)).unwrap();
+    assert!(
         report
-            .failures
-            .iter()
-            .map(|f| (f.location, f.policy))
-            .collect::<Vec<_>>(),
-        [1, 2].map(|id| (location(id, Some(1)), P))
+            .skipped
+            .contains(&(location(2, None), SkipReason::Policy))
     );
-    assert!(matches!(undo(&mut s, 2, input(3)), Err(Error::Floors(_))));
-    assert!(batch(&s, 3).is_none());
-    assert_eq!(
-        s.reader().unwrap().read(|s| s.scan_relation(R)).unwrap(),
-        before
-    );
-    let mut request = input(3);
-    request.author = Some(|id| {
-        assert_eq!(id, OWNER);
-        "owner".into()
-    });
-    let report = recover(&mut s, 1, request).unwrap();
+    assert_eq!(get(&s, 1).unwrap().fields[&1], Value::Int(1));
+    assert!(get(&s, 2).is_none());
+    submit(&mut s, 4, writes(vec![row(5, 5)], &[]));
+    let report = recover(&mut s, 1, input(5)).unwrap();
+    assert_eq!(get(&s, 1).unwrap().field_labels[&1], old);
+    assert!(get(&s, 2).unwrap().field_labels.is_empty());
     assert_eq!(report.restored, 3);
     assert_eq!(report.expired, [location(3, None)]);
     assert_eq!(report.removed, 1);
@@ -1026,8 +2038,9 @@ fn bind_effect(s: &mut Store) {
             10,
             false,
             &outbox::Binding {
-                grant: grant(2).id,
                 idempotent: true,
+                response_role: None,
+                plan: None,
                 response_label: Default::default(),
                 instance: [1; 32],
                 handler: 1,
@@ -1122,6 +2135,8 @@ fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
         ..
     } = effect();
     let ready = [(key, sink.try_into().unwrap())];
+    let pinned = binding::ParkedRead::open(queue.store().path()).unwrap();
+    assert!(queue.fenced().unwrap().is_empty());
     assert_eq!(queue.ready_sinks().unwrap(), ready);
     let answer = Egress {
         response: OutboxResponse::Ok(vec![22]),
@@ -1141,6 +2156,10 @@ fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
     queue.settle(&request, answer.response).unwrap();
     assert!(queue.ready().unwrap().is_empty());
 
+    let original = Outbox::at(&pinned.snapshot(), key).unwrap().unwrap();
+    assert_eq!((original.request_id, original.sink_id), ready[0]);
+    assert_eq!(original.attempt, 0);
+    assert_eq!(request.attempt, 1);
     let ingress = queue.response(key).unwrap().unwrap().ingress;
     let stored = queue.response_for_ingress(ingress).unwrap().unwrap();
     assert_eq!(stored.request_id, key);
@@ -1248,6 +2267,20 @@ fn undo_skips_unsequenced_drift() {
 }
 
 #[test]
+fn a_branch_rejects_a_version_guard_without_changing_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    let mut branch = Branch::fork(&mut s, OWNER, 9, 0).unwrap();
+    let mut overlay = writes(vec![row(1, 9)], &[]);
+    overlay.version_guards.push((R, [1; 32], None));
+    assert!(matches!(
+        branch.record(&mut s, event(1), overlay),
+        Err(Error::UnsupportedOverlay)
+    ));
+    assert!(Branch::open(&s, OWNER, 9).unwrap().events().is_empty());
+}
+
+#[test]
 fn branch_denial_discards_writes_and_effects() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = setup(&dir.path().join("test"));
@@ -1320,7 +2353,9 @@ fn a_branch_refuses_a_file_of_another_space() {
     assert!(branch.events()[0].outcome.applied());
     assert_eq!(
         branch.events()[1].outcome,
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
+            Unsupported::File
+        )))
     );
 }
 
@@ -1440,9 +2475,11 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
         drain(store, 1);
         let db = rusqlite::Connection::open(dir.path().join(name)).unwrap();
         let refs = || {
-            db.query_row("SELECT coalesce(sum(refs),0) FROM blobs", [], |r| {
-                r.get::<_, u64>(0)
-            })
+            db.query_row(
+                "SELECT coalesce(sum(refs % (1 << 60)),0) FROM blobs",
+                [],
+                |r| r.get::<_, u64>(0),
+            )
             .unwrap()
         };
         assert_eq!(refs(), 1);
@@ -1535,7 +2572,7 @@ fn embedded_branch_steps_recover_without_a_source_blob() {
             .unwrap();
         let restored = Branch::open(&dest, WRITER, 7).unwrap();
         assert_eq!(restored.events(), branch.events());
-        let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+        let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
         let recovered = restored
             .get(&dest, WRITER, &public, R, &local.id)
             .unwrap()
@@ -1561,7 +2598,7 @@ fn branch_member_absence_respects_a_separate_membership_ceiling() {
         .set_member(Subject::Principal(OWNER), Some(Role::Owner))
         .unwrap();
     let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     assert!(
         branch
             .member_source(&store, OWNER, &public, R, &[7; 32])
@@ -1799,8 +2836,8 @@ fn rewind_keeps_each_batch_at_or_before_the_target_exactly_as_recorded() {
             .unwrap()
             .remove(&R)
             .unwrap();
-        // A recovery writes row 9 back as the owner's own write, which only
-        // its issuer may make (DATA-57). A host rewind writes it back as it was.
+        // Only the issuer may reinstate a statement (DATA-57). A host
+        // rewind reproduces the offline store at the chosen moment.
         assert!(matches!(
             recover(&mut s, kept, input(5)),
             Err(Error::WriteDenied(_))
@@ -1919,4 +2956,80 @@ fn rewound_store_passes_format_upgrade_replay_plan_check() {
     }
     let s = Store::open(&path).unwrap();
     assert_eq!(ids(&s), [1, 2, 9]);
+}
+
+/// A server logs these texts. They say where an error is by the number of a
+/// relation, field, policy or batch, and name no row, person or required claim.
+#[test]
+fn the_text_of_an_error_names_places_by_number_only() {
+    const PERSON: PrincipalId = PrincipalId([0xab; 32]);
+    const DID: &str = "did:key:zSomebody";
+    let row = Location {
+        relation: RelationKey {
+            lineage: LineageId([0xcd; 32]),
+            relation: RelationId(41),
+        },
+        id: [0xef; 32],
+        field: None,
+    };
+    let field = Location {
+        field: Some(42),
+        ..row
+    };
+    let policy = (row.relation.lineage, PolicyId(43));
+    let failures = |location| {
+        vec![FloorFailure {
+            location,
+            policy,
+            required: IntegrityPattern::AuthoredBy {
+                sender: Some(DID.into()),
+                message_id: None,
+            },
+        }]
+    };
+    let recovery = |failures| {
+        Error::RecoveryRefused(RecoveryRefusalReport {
+            target: 47,
+            failures,
+        })
+    };
+    let outside = Error::OutsideHistory {
+        target: 44,
+        floor: 45,
+        head: 46,
+    };
+    let errors: [(Error, &[u32]); 20] = [
+        (binding::Error::WalBudgetExceeded.into(), &[]),
+        (KernelFault::LabelIdsExhausted.into(), &[]),
+        (Error::Unauthorized(PERSON), &[]),
+        (outside, &[44, 45, 46]),
+        (Error::NoEventAtGenesis, &[]),
+        (Error::PolicyUnavailable(policy), &[43]),
+        (Error::PolicyLoosening(policy), &[43]),
+        (Error::AmbiguousPlan(row.relation), &[41]),
+        (Error::Undecoded(row.relation.lineage), &[]),
+        (Error::WriteDenied(row), &[41]),
+        (Error::WriteDenied(field), &[41, 42]),
+        (Error::LayoutChanged(row), &[41]),
+        (Error::Undeclared(field), &[41, 42]),
+        (Error::Floors(failures(row)), &[41]),
+        (Error::Floors(vec![]), &[]),
+        (recovery(failures(field)), &[41, 42]),
+        (recovery(vec![]), &[]),
+        (Error::StaleBranch, &[]),
+        (Error::InvalidBranch, &[]),
+        (Error::UnsupportedOverlay, &[]),
+    ];
+    for (error, numbers) in errors {
+        let text = error.to_string();
+        let named: Vec<u32> = text
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|digits| digits.parse().ok())
+            .collect();
+        assert_eq!(named, numbers, "{text}");
+        for hidden in [DID, "abab", "cdcd", "efef", "171", "205", "239"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        assert!(text.contains(' '), "{text}");
+    }
 }

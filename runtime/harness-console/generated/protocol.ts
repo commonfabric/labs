@@ -142,6 +142,7 @@ export type Profile = {
   "attachments"?: AttachmentBounds | null;
   "ceiling": Label;
   "child_profiles"?: Array<ProfileName>;
+  "child_runs_at_once"?: number | null;
   "context_replacement": ContextReplacement;
   "enforcement": EnforcementMode;
   "idle_ms"?: number | null;
@@ -378,6 +379,7 @@ export type AttributionValue = string;
 
 export type Atom =
   | { "user": string }
+  | { "caveat": { "kind": string; "source": Array<number> } }
   | { "service": string }
   | { "displayable_to_user": string }
   | { "expires": number }
@@ -431,7 +433,8 @@ export type IntegrityAtom =
   | { "runtime_image": { "image_hash": string } }
   | { "represents_principal": { "subject": string } }
   | { "authored_for": { "delegate": string; "principal": string } }
-  | { "prompt_slot_influence": PromptSlotInfluence };
+  | { "prompt_slot_influence": PromptSlotInfluence }
+  | { "prompt_slot_bound": CommandCapture };
 
 export type SessionOpened = { "profile"?: ProfileName | null };
 
@@ -641,6 +644,14 @@ export type ExternalIngest = {
   "value_digest": string;
 };
 
+export type CommandCapture = {
+  "event_id": string;
+  "kernel_name": string;
+  "subject": string;
+  "surface": string;
+  "value_digest": Array<number>;
+};
+
 export type MessageSource = "caller" | "loop";
 
 export type SentReport = {
@@ -714,6 +725,7 @@ export type Check = "gate" | "ceiling" | "destination";
 
 export type Subject =
   | { "call": CallId }
+  | { "outcome_part": { "call": CallId; "index": number } }
   | "prompt"
   | { "prompt_part": number }
   | { "handle": Handle }
@@ -742,8 +754,8 @@ export type Usage = {
 export type ToolEndpoint = {
   "caller"?: Record<string, unknown> | null;
   "connect": EndpointAddress;
+  "recipient": Recipient;
   "secret": { "value": string };
-  "spaces"?: Array<string>;
 };
 
 export type Money = { "amount": number; "currency": string };
@@ -815,6 +827,8 @@ export type TokenCounts = {
 };
 
 export type EndpointAddress = { "unix": string } | { "loopback": string };
+
+export type Recipient = "deployment" | "everyone";
 
 export type Ending = "completed" | "question" | "gave-up";
 

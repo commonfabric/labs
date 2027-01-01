@@ -19,7 +19,7 @@ use commonfabric_core_store::{
     },
     history::{Branch, recover_event, undo_event},
     instances::{Binding, Instance, Labeled, Source},
-    invitations::{self, Issue, PresentedDigest, Review, Settings, State},
+    invitations::{self, PresentedDigest, Settings, State},
     labels::LabelStore,
     log::{EventOutcome, RefusalReason, read_batch},
     members::{Cause, Evidence, Role, Subject},
@@ -32,7 +32,7 @@ use commonfabric_core_store::{
     sequencer::{BatchLimits, BatchOptions, EventOverlay, Sequencer},
     space::{
         AdminChange, Genesis, Provenance, ReviewNonce, SpaceEvent, SpaceResult, SpaceTransaction,
-        Surface, VerifiedReview,
+        Surface, VerifiedReview, leases::Step,
     },
 };
 use rusqlite::Connection;
@@ -185,6 +185,20 @@ fn resume(db: Connection) {
     db.execute_batch("DROP TRIGGER stop").unwrap();
 }
 
+use commonfabric_core_store::{
+    schema::admin::{Invite, SpaceVerb},
+    space::Permitted,
+};
+
+fn permit(verb: SpaceVerb<'_>) -> Permitted<'_> {
+    let act = commonfabric_core_kernel::trusted::interaction::Act {
+        space: SPACE,
+        verb: verb.id() as u32,
+        terms: verb.arguments(),
+    };
+    Permitted::check(SPACE, verb, Some(Role::Owner), &[act]).unwrap()
+}
+
 fn absent(store: &Store, admission: &AdmittedEvent, key: u8) {
     assert_eq!(
         store
@@ -208,7 +222,7 @@ fn the_review_and_the_live_and_durable_acl_follow_the_batch_commit() {
     call.review = Some(proof);
     let db = fail_batches(&path);
     let grant = |tx: &SpaceTransaction<'_, '_>| {
-        tx.set_member(subject, Some(Role::Sender))?;
+        tx.set_member(permit(SpaceVerb::Grant(subject, Role::Sender)))?;
         Ok(Value::Unit.into())
     };
     assert!(submit(&mut store, &call, grant).is_err());
@@ -242,7 +256,7 @@ fn the_review_and_the_live_and_durable_acl_follow_the_batch_commit() {
     absent(&store, &next, 2);
     call.review = Some(review(&mut store, &next, 2));
     submit(&mut store, &call, |tx| {
-        tx.set_member(subject, Some(Role::Writer))?;
+        tx.set_member(permit(SpaceVerb::Grant(subject, Role::Writer)))?;
         Ok(Value::Unit.into())
     })
     .unwrap();
@@ -251,7 +265,7 @@ fn the_review_and_the_live_and_durable_acl_follow_the_batch_commit() {
     let mut call = event(&revoke);
     call.review = Some(review(&mut store, &revoke, 3));
     submit(&mut store, &call, |tx| {
-        tx.set_member(subject, None)?;
+        tx.set_member(permit(SpaceVerb::Revoke(subject)))?;
         Ok(Value::Unit.into())
     })
     .unwrap();
@@ -296,30 +310,18 @@ fn invitation_round_trip(store: &mut Store, path: Option<&Path>) {
     let digest = invitations::digest(SPACE, INV, SECRET);
     call.arguments_digest = digest;
     let issue = |tx: &SpaceTransaction<'_, '_>| {
-        let review = Review {
-            role: Role::Writer,
-            addressee: None,
-            max_uses: 2,
-            expires_at_ms: 200,
-            shows_member_access: true,
-            space_name: None,
-            inviter_name: None,
-        };
         tx.invite(
-            Issue {
-                issuer: OWNER,
-                acts_for: false,
+            permit(SpaceVerb::Invite(Invite {
                 id: INV,
-                role: review.role,
+                role: Role::Writer,
                 addressee: None,
                 max_uses: 2,
                 expires_at_ms: 200,
-                note: "Join us".into(),
+                note: "Join us",
                 space_name: None,
                 inviter_name: None,
-                reviewed: Some(review),
-            },
-            Some(digest),
+                secret: Some(SECRET),
+            })),
             Settings {
                 invitation_by_secret: true,
                 max_lifetime_ms: 200,
@@ -662,19 +664,129 @@ fn lifecycle_writes_and_full_receipts_roll_back_together_and_survive_reopen() {
     assert_eq!(files(dir.path()), ["space.sqlite", "space.sqlite-synced"]);
 }
 
+/// The history records neither the opening of a lease nor the state of the
+/// outbox, so the copy has only the request that the pattern made.
 #[test]
-fn undo_and_reviewed_recovery_share_the_history_batch() {
+fn a_copy_replays_each_step_of_a_lease_from_the_history() {
+    const REQUEST: [u8; 32] = [9; 32];
+    let dir = tempfile::tempdir().unwrap();
+    let [path, copied] = ["space.sqlite", "copy.sqlite"].map(|name| dir.path().join(name));
+    let [mut store, mut copy] = [&path, &copied].map(|path| {
+        let mut store = Store::open(path).unwrap();
+        owner(&mut store);
+        let admission = EventAdmission::open(store, AdmissionConfig::default(), 0, |_| Ok(()));
+        let store = Outbox::open(admission.unwrap()).unwrap().into_store();
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO outbox(idempotency_key,batch,sink,payload,digest,label,principal,
+                    expires_at_ms,state,binding)
+                 VALUES(?,1,zeroblob(32),'private words',zeroblob(32),0,?,9000,1,x'00')",
+                rusqlite::params![REQUEST, OWNER.0],
+            )
+            .unwrap();
+        store
+    });
+    assert!(store.write(|w| w.open_lease(REQUEST)).unwrap());
+    let [first, second] = [PrincipalId([11; 32]), PrincipalId([12; 32])];
+    let steps = [
+        Step::Claim {
+            by: first,
+            for_ms: 1,
+        },
+        Step::Claim {
+            by: second,
+            for_ms: 100,
+        },
+        Step::Renew {
+            by: second,
+            for_ms: 200,
+        },
+        Step::Report {
+            by: second,
+            message: "half".into(),
+            label: 0,
+        },
+        Step::Settle {
+            by: second,
+            result: b"done".to_vec(),
+            label: 0,
+        },
+        Step::Remove,
+    ];
+    let last = steps.len() as u64;
+    for (batch, step) in (1..).zip(steps) {
+        if batch == last {
+            // The pattern that asked has applied the answer. The copy does
+            // not learn this from the history.
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(
+                    "UPDATE outbox SET state=3;
+                     INSERT INTO outbox_responses SELECT idempotency_key,1,'done',0 FROM outbox;",
+                )
+                .unwrap();
+        }
+        let admission = fresh(&mut store, OWNER, 28, batch as u8);
+        // A step has the time of its event.
+        let call = SpaceEvent {
+            now_ms: 100 + 10 * batch as i64,
+            ..event(&admission)
+        };
+        Sequencer::open(&mut store, BatchLimits::default())
+            .unwrap()
+            .submit_space(
+                &call,
+                EventOverlay::new(EventOutcome::Accepted(vec![])),
+                BatchOptions::default(),
+                |tx| {
+                    assert!(tx.step_lease(REQUEST, step)?, "step {batch}");
+                    Ok(Value::Bool(true).into())
+                },
+            )
+            .unwrap();
+        store
+            .read(|snapshot| {
+                Sequencer::open(&mut copy, BatchLimits::default())?.replay_batch(
+                    snapshot,
+                    0,
+                    batch,
+                    &mut |_, _, _| panic!("unexpected pattern event"),
+                    BatchOptions::default(),
+                )
+            })
+            .unwrap();
+        let leases = store.read(|s| s.leases(OWNER)).unwrap();
+        assert_eq!(leases.len(), usize::from(batch < last));
+        assert_eq!(copy.read(|s| s.leases(OWNER)).unwrap(), leases);
+        let lease = store.read(|s| s.lease(OWNER, REQUEST)).unwrap();
+        assert_eq!(copy.read(|s| s.lease(OWNER, REQUEST)).unwrap(), lease);
+    }
+    for path in [path, copied] {
+        let payload: Vec<u8> = Connection::open(path)
+            .unwrap()
+            .query_row("SELECT payload FROM outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(payload, b"");
+    }
+}
+
+#[test]
+fn undo_and_delegated_recovery_share_the_history_batch() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
     let mut store = Store::open(&path).unwrap();
     owner(&mut store);
     let admission = fresh(&mut store, OWNER, 6, 1);
     let mut call = event(&admission);
-    call.review = Some(review(&mut store, &admission, 21));
+    let proof = Provenance {
+        delegate: USER,
+        delegation_ids: vec![[9; 16]],
+    };
+    call.provenance = Some(&proof);
     let db = fail_batches(&path);
     assert!(recover_event(&mut store, 0, &call, |_| Value::Int(1).into()).is_err());
     absent(&store, &admission, 1);
-    assert!(store.review_nonce([21; 32], 100).unwrap().is_some());
     resume(db);
     assert_eq!(
         recover_event(&mut store, 0, &call, |_| Value::Int(1).into())
@@ -682,7 +794,10 @@ fn undo_and_reviewed_recovery_share_the_history_batch() {
             .batch,
         1
     );
-    assert!(store.review_nonce([21; 32], 100).unwrap().is_none());
+    assert_eq!(
+        store.event_provenance(admission.ingress()).unwrap(),
+        Some(proof)
+    );
     let undo = fresh(&mut store, OWNER, 16, 2);
     let db = fail_batches(&path);
     assert!(undo_event(&mut store, 1, &event(&undo), None, |_| Value::Unit.into()).is_err());
@@ -1022,7 +1137,10 @@ fn committed_space_verbs_replay_mutations_receipts_and_signatures() -> Result<()
     call.review = Some(review(&mut source, &grant, 42));
     review(&mut copy, &grant, 42);
     submit(&mut source, &call, |tx| {
-        tx.set_member(Subject::Principal(USER), Some(Role::Writer))?;
+        tx.set_member(permit(SpaceVerb::Grant(
+            Subject::Principal(USER),
+            Role::Writer,
+        )))?;
         Ok(Value::Unit.into())
     })?;
     let name = fresh(&mut source, OWNER, 90, 2);

@@ -16,14 +16,15 @@ use crate::{
 
 use super::{
     Error, Input, Location, Result, at_batch, authorize, commit, encode,
-    policy::{Action, Policy, author},
+    policy::{Action, Policy},
 };
 
-/// The first intervening edit, or disagreement with the live postimage.
+/// Why the operation left a row or field as it was.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SkipReason {
     ModifiedSince { by_batch: u64 },
     LiveMismatch,
+    Policy,
 }
 
 /// A missing field ID represents an indivisible creation or deletion.
@@ -65,7 +66,6 @@ pub fn undo_event(
         ingress: event.admission.ingress(),
         now_ms: event.now_ms,
         plan_hash: [0; 32],
-        author: None,
     };
     let (overlay, policy, report) = prepare(store, target, input)?;
     super::commit_event(store, event, overlay, policy, derive, release(&report))?;
@@ -151,6 +151,8 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
             let created = written.is_none();
             log::apply(snapshot.db(), rows, change)?;
             let before = rows.get(&id);
+            let start = report.restored.len();
+            let staged = policy.staged_count();
             if created || after.is_none() || sender.is_some() {
                 if !report.allow(
                     location,
@@ -162,13 +164,20 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                 if let Some(prior) = before {
                     let mut row = prior.clone();
                     later.supply(&mut row);
-                    policy.prepare(
+                    if !snapshot.accepts_row(relation, &row)? {
+                        return Err(Error::LayoutChanged(location));
+                    }
+                    let result = policy.prepare(
+                        store,
                         relation,
                         &mut row,
                         current,
                         None,
-                        Action::Restore(input, later),
-                    )?;
+                        Action::Undo(input.actor, later),
+                    );
+                    if !report.admit(&mut policy, start, staged, result)? {
+                        continue;
+                    }
                     if let Some(sender) = sender {
                         overlay.sender_origins.insert(key, sender.before);
                     }
@@ -177,7 +186,10 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                     if row.issuer.is_some_and(|issuer| issuer != input.actor.0) {
                         authorize(store, input.actor, Role::Owner)?;
                     }
-                    policy.delete(relation, row, &author(input))?;
+                    let result = policy.delete(store, relation, row, Some(input.actor));
+                    if !report.admit(&mut policy, start, staged, result)? {
+                        continue;
+                    }
                     overlay.deletes.push(key);
                 }
                 continue;
@@ -185,11 +197,16 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
             let before = before.unwrap();
             let after = after.unwrap();
             let mut selected = BTreeSet::new();
+            let written = written.unwrap();
             let mut candidates = changed(before, after);
-            candidates.extend(written.unwrap());
-            // LIFE-18. A prior header lacks the labels of later columns.
-            // That absence does not mean the original event wrote them.
-            for field in candidates.into_iter().filter(|&id| !later.contains(id)) {
+            candidates.extend(&written);
+            // LIFE-18. A prior header lacks the labels of later columns, and
+            // the live row those of retired ones. That absence does not mean
+            // the original event wrote them.
+            candidates.retain(|id| {
+                !later.contains(*id) && (later.is_stored(*id) || written.contains(id))
+            });
+            for field in candidates {
                 let conflict = edit
                     .row
                     .into_iter()
@@ -203,7 +220,9 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                     conflict,
                     valid
                         && !same(field, before, after)
-                        && current.is_some_and(|row| same(field, row, after)),
+                        && current.is_some_and(|row| same(field, row, after))
+                        // A retired column has lost a value that was new.
+                        && (later.is_stored(field) || before.fields.contains_key(&field)),
                 ) {
                     selected.insert(field);
                 }
@@ -216,21 +235,37 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                 restore(&mut row.fields, &before.fields, field);
                 restore(&mut row.field_labels, &before.field_labels, field);
                 restore(&mut row.reference_labels, &before.reference_labels, field);
+                // An index uses the header's link for a reference without
+                // its own labels. This row keeps the current header.
+                if before.labels.link != row.labels.link
+                    && matches!(
+                        before.fields.get(&field),
+                        Some(crate::schema::Value::Ref(_))
+                    )
+                {
+                    row.reference_labels
+                        .entry(field)
+                        .or_insert(crate::binding::ReferenceLabels {
+                            link: before.labels.link,
+                            supplier: 0,
+                            requirement: 0,
+                        });
+                }
             }
-            policy.prepare(
+            let result = policy.prepare(
+                store,
                 relation,
                 &mut row,
                 current,
                 Some((before, &selected)),
-                Action::Restore(input, later),
-            )?;
-            overlay.upserts.push((relation, row));
+                Action::Undo(input.actor, later),
+            );
+            if report.admit(&mut policy, start, staged, result)? {
+                overlay.upserts.push((relation, row));
+            }
         }
         Ok((overlay, report))
     })?;
-    if !policy.failures.is_empty() {
-        return Err(Error::Floors(policy.failures));
-    }
     Ok((overlay, policy, report))
 }
 
@@ -285,6 +320,29 @@ fn matches_position(
 }
 
 impl UndoReport {
+    /// All selected fields of a row share its header and index entries.
+    /// A failed check leaves the whole row in place.
+    fn admit(
+        &mut self,
+        policy: &mut Policy,
+        start: usize,
+        staged: usize,
+        result: Result<()>,
+    ) -> Result<bool> {
+        match result {
+            Ok(()) if policy.failures.is_empty() => return Ok(true),
+            Ok(()) | Err(Error::WriteDenied(_)) => (),
+            Err(error) => return Err(error),
+        }
+        policy.discard_since(staged);
+        self.skipped.extend(
+            self.restored
+                .drain(start..)
+                .map(|at| (at, SkipReason::Policy)),
+        );
+        Ok(false)
+    }
+
     fn allow(&mut self, location: Location, conflict: Option<u64>, matches: bool) -> bool {
         let reason = if let Some(by_batch) = conflict {
             SkipReason::ModifiedSince { by_batch }

@@ -1,6 +1,7 @@
 //! Signed loopback sessions share one socket and reuse the same request IDs.
 
 use super::*;
+use crate::Label;
 use commonfabric_core_identity::{Kind, ReadsFor, Role};
 use commonfabric_core_protocol::lifecycle::open_bytes;
 use commonfabric_core_protocol::protocol::ClientMessage;
@@ -436,6 +437,9 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
             .await?;
         assert_eq!((a.session(), b.session()), (0, 7));
         assert_eq!(b.principal(), profile.signer.did());
+        assert_eq!(a.requester_home()?, a.home_address()?);
+        assert_eq!(b.requester_home()?, a.home_address()?);
+        assert_ne!(b.requester_home()?, b.home_address()?);
         assert_ne!(a.token(), b.token());
         assert_ne!(a.journal.0, b.journal.0);
         let Err(error) = a.open_further_session(person.clone()).await else {
@@ -497,6 +501,70 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
     Ok(())
 }
 
+#[tokio::test]
+async fn a_protocol_end_reaches_its_own_request_and_leaves_the_other_session_open() -> Result<()> {
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let vectors: Json = serde_json::from_str(include_str!("../../../abi/vectors/messages.json"))?;
+    let message =
+        |index: usize| hex::decode(vectors["accepted"][index]["hex"].as_str().unwrap()).unwrap();
+    let event = message(3);
+    let ServerMessage::Frame(mut frame) = ServerMessage::decode(&message(8))? else {
+        panic!()
+    };
+    frame.seq = 1;
+    let key = Key::Request(frame.deltas[0].sub_id);
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
+        assert_eq!(binary(&mut peer).await?, Further.encode());
+        let open = challenge(&mut peer, &server, 2, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 7, 60000).await?;
+        for id in [0, 7] {
+            let bytes = binary(&mut peer).await?;
+            assert_eq!(Routing::decode(&bytes).unwrap().session, id);
+        }
+        let closing = Control::Closing {
+            reason: Closing::Protocol,
+            retry_after_ms: None,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(closing.last(), Some(&4));
+        send(&mut peer, 0, closing).await?;
+        send(&mut peer, 7, ServerMessage::Frame(frame).encode()?).await
+    };
+    let clients = async {
+        let a = Client::authenticate(
+            socket,
+            "localhost".into(),
+            destination(&server)?,
+            person.clone(),
+            None,
+            None,
+        )
+        .await?;
+        let b = a.open_further_session(person.clone()).await?;
+        let mut replies = Vec::new();
+        for client in [&a, &b] {
+            replies.push(client.start_request(key, event.clone(), false).await?);
+        }
+        let error = replies[0].receive().await.unwrap_err();
+        let error = error.downcast::<Failure>().unwrap().0;
+        assert_eq!(
+            (&error["status"], &error["reason"]),
+            (&json!("closing"), &json!("protocol"))
+        );
+        assert!(!a.is_connected());
+        replies[1].receive().await?;
+        assert!(b.is_connected());
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, clients) }).await??;
+    Ok(())
+}
+
 #[test]
 fn private_roots_accept_pem_bundles_and_reject_empty_or_invalid_inputs() {
     let root = include_bytes!("test-root.crt.txt").as_slice();
@@ -520,11 +588,25 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
     let (socket, mut peer) = pair().await?;
     let server = SigningKey::from_seed(&[2; 32]);
     let person = Arc::new(credentials(1));
+    let (started, reading) = tokio::sync::oneshot::channel();
     let respond = async {
         let open = challenge(&mut peer, &server, 1, &person, None).await?;
         welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
-        for seq in 1..=2 {
-            let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(&mut peer).await?)?
+        let (ClientMessage::Subscribe(canceled), _) =
+            ClientMessage::decode_read(&binary(&mut peer).await?)?
+        else {
+            panic!()
+        };
+        started.send(()).unwrap();
+        assert_eq!(
+            ClientMessage::decode(&binary(&mut peer).await?)?,
+            ClientMessage::Unsubscribe(UnsubscribeMessage {
+                sub_id: canceled.sub_id
+            })
+        );
+        for seq in 1..=3 {
+            let (ClientMessage::Subscribe(sub), options) =
+                ClientMessage::decode_read(&binary(&mut peer).await?)?
             else {
                 panic!()
             };
@@ -544,6 +626,10 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
                 .encode()?,
             )
             .await?;
+            assert_eq!(options.once, seq == 1);
+            if options.once {
+                continue;
+            }
             assert_eq!(
                 ClientMessage::decode(&binary(&mut peer).await?)?,
                 ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: sub.sub_id })
@@ -562,6 +648,16 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
         )
         .await?;
         let base = client.home_address()?;
+        tokio::select! {
+            _ = client.open_read(&base, [7; 32], 1, Default::default(), true) => panic!("no reply"),
+            result = reading => result?,
+        }
+        // A completed one-time read needs no unsubscribe.
+        drop(
+            client
+                .open_read(&base, [7; 32], 1, Default::default(), true)
+                .await?,
+        );
         for explicit in [true, false] {
             let mut sub = client
                 .open_read(&base, [7; 32], 1, Default::default(), false)
@@ -571,6 +667,66 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
                 sub.unfollow().await?;
             }
         }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn canceling_a_description_sends_no_unsubscribe_before_the_next_request() -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::resolve::{Kind, Resolve, Resolved, ResolvedMessage};
+
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let space = client.principal().digest();
+    let address = crate::at(&client.home_address()?, crate::Entity::Row([6; 32]), vec![])?;
+    let canceled = tokio::select! {
+        _ = client.describe_labeled(&address) => panic!("The peer has not replied"),
+        bytes = binary(&mut peer) => Resolve::decode(&bytes?).unwrap(),
+    };
+    let respond = async {
+        // The next message must be the new resolution, even though the first
+        // request ended without an answer.
+        describe_target(&mut peer, space).await?;
+        let next = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        assert_ne!(next.request_id, canceled.request_id);
+        let reply = |seq, request_id, result| {
+            ResolvedMessage {
+                seq,
+                request_id,
+                result,
+            }
+            .encode()
+            .unwrap()
+        };
+        send(
+            &mut peer,
+            0,
+            reply(3, canceled.request_id, Resolved::NotFound),
+        )
+        .await?;
+        let found = Resolved::Found {
+            kind: Kind::Instance {
+                lineage: LineageId([4; 32]),
+                plan: PlanHash([5; 32]),
+            },
+            space,
+            entity: [6; 32],
+            canonical: next.address,
+        };
+        send(&mut peer, 0, reply(4, next.request_id, found)).await
+    };
+    let receive = async {
+        let described = client.describe(&address).await?;
+        assert_eq!(described["exports"][0]["name"], "items");
+        assert_eq!(described["exports"][1]["name"], "reset");
+        // A late miss for the canceled request leaves the cached description
+        // available after the server confirms the same plan.
+        let cached = client.describe_labeled(&address).await?;
+        assert_eq!(cached.plan_hash, PlanHash([5; 32]));
+        assert_eq!(cached.exports[0].name, "items");
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
@@ -841,6 +997,7 @@ async fn receipt_integers_bytes_and_rows_survive_native_json_and_typed_conversio
             event: None,
             request: None,
             generation: 1,
+            not_kept: vec![],
             observation: None,
             disposition: Disposition::Committed {
                 positions: Positions::default(),
@@ -937,6 +1094,117 @@ async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<
     Ok(())
 }
 
+/// Reads a type as `messages.json` writes it.
+fn declared(json: &Json) -> commonfabric_core_protocol::describe::Type {
+    use commonfabric_core_protocol::describe::{Field, Type};
+    let inner = || Box::new(declared(&json["element"]));
+    let number = |json: &Json| json.as_u64().unwrap().try_into().unwrap();
+    let fields = || {
+        let field = |f: &Json| Field {
+            id: number(&f["id"]),
+            name: f["name"].as_str().unwrap().into(),
+            optional: f["optional"].as_bool().unwrap(),
+            label: String::new(),
+            ty: declared(&f["type"]),
+        };
+        json["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(field)
+            .collect()
+    };
+    match json["kind"].as_str().unwrap() {
+        "scalar" => Type::Scalar(json["name"].as_str().unwrap().into()),
+        "array" => Type::Array(inner()),
+        "optional" => Type::Optional(inner()),
+        "record" => Type::Record(fields()),
+        "union" => Type::Union(fields()),
+        "reference" => Type::Reference(number(&json["rowType"])),
+        "instance" => Type::Instance(number(&json["interfaceId"])),
+        kind => panic!("Unknown kind {kind}"),
+    }
+}
+
+/// The file holds, for each kind of type, the JSON texts that an event takes.
+#[tokio::test]
+async fn an_event_takes_exactly_the_values_of_the_shared_file() -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::describe::{ExportKind, Field, Type};
+    use commonfabric_core_protocol::resolve::{Kind, Resolve, Resolved, ResolvedMessage};
+    let file: Json = serde_json::from_str(include_str!("../../../abi/vectors/arguments.json"))?;
+    let target = commonfabric_core_address::parse_strict(file["target"].as_str().unwrap())?;
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+
+    // Every address belongs to an instance.
+    let resolves = async {
+        for seq in 1.. {
+            let request = Resolve::decode(&binary(&mut peer).await?).unwrap();
+            let address = commonfabric_core_address::parse_strict(&request.address)?;
+            let reply = ResolvedMessage {
+                seq,
+                request_id: request.request_id,
+                result: Resolved::Found {
+                    kind: Kind::Instance {
+                        lineage: LineageId([1; 32]),
+                        plan: PlanHash([2; 32]),
+                    },
+                    space: crate::space(&address)?,
+                    entity: [0; 32],
+                    canonical: request.address,
+                },
+            };
+            send(&mut peer, 0, reply.encode().unwrap()).await?;
+        }
+        Ok(())
+    };
+    let checks = async {
+        for case in file["cases"].as_array().unwrap() {
+            let mut verb = items_query();
+            verb.kind = ExportKind::Verb;
+            verb.event = Some(Type::Record(vec![Field {
+                id: 0,
+                name: "value".into(),
+                optional: false,
+                label: String::new(),
+                ty: declared(&case["type"]),
+            }]));
+            for (list, taken) in [("takes", true), ("takesByNumber", true), ("refuses", false)] {
+                for value in case[list].as_array().into_iter().flatten() {
+                    let text = format!(r#"{{"value":{}}}"#, value.as_str().unwrap());
+                    let event = match serde_json::from_str(&text) {
+                        Ok(args) => {
+                            let plan = PlanHash([2; 32]);
+                            let id = [3; 32];
+                            crate::values::event(
+                                &mut client,
+                                &target,
+                                [1; 32],
+                                plan,
+                                &verb,
+                                id,
+                                &args,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e.into()),
+                    };
+                    assert_eq!(event.is_ok(), taken, "{} {text}", case["name"]);
+                }
+            }
+        }
+        Ok(())
+    };
+    timeout(TIMEOUT, async {
+        tokio::select! {
+            done = checks => done,
+            done = resolves => done,
+        }
+    })
+    .await?
+}
+
 /// Resolves one instance with an empty verb and a query backed by a separate view.
 async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
     describe_export(peer, space, items_query()).await
@@ -1026,6 +1294,465 @@ async fn handle_call_and_replay_report_a_lost_lease_without_rediscovery() -> Res
         Ok(())
     };
     tokio::try_join!(respond, call)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_writing_session_leaves_the_previous_one() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let (mut client, _peer) = journal_session(journal.clone()).await?;
+    let (writer, _writer_peer) = journal_session(journal.clone()).await?;
+    client.submit_through(Some(writer))?;
+    let (mut other, _other_peer) = journal_session(journal).await?;
+    other.branch = Some(1);
+    assert!(client.submit_through(Some(other)).is_err());
+    assert!(client.writer.is_some());
+    client.submit_through(None)?;
+    assert!(client.writer.is_none());
+    Ok(())
+}
+
+/// Answers the resolution and description of a space, whose existence has
+/// `label`.
+async fn describe_space(peer: &mut Socket, space: Id, label: Option<Label>) -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::{
+        describe::{Describe, Described},
+        outcome::ObservationLabel,
+        resolve::{Kind, Resolve, Resolved, ResolvedMessage},
+    };
+    let target = Resolve::decode(&binary(peer).await?).unwrap();
+    assert!(target.address.ends_with("/~space"), "{}", target.address);
+    let (lineage, plan) = (LineageId([4; 32]), PlanHash([5; 32]));
+    let resolved = ResolvedMessage {
+        seq: 1,
+        request_id: target.request_id,
+        result: Resolved::Found {
+            kind: Kind::Instance { lineage, plan },
+            space,
+            entity: [6; 32],
+            canonical: target.address,
+        },
+    };
+    send(peer, 0, resolved.encode().unwrap()).await?;
+    let request = Describe::decode(&binary(peer).await?).unwrap();
+    let description = Described {
+        origins: None,
+        seq: 2,
+        request_id: request.request_id,
+        lineage,
+        plan_hash: plan,
+        system: false,
+        exports: vec![],
+        existence: label.map(|label| ObservationLabel { id: 1, label }),
+        indexes: vec![],
+    };
+    send(peer, 0, description.encode().unwrap()).await
+}
+
+#[tokio::test]
+async fn the_label_of_a_space_is_the_one_the_server_states() -> Result<()> {
+    let readers = Label {
+        confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("did:ada".into())]],
+        ..Default::default()
+    };
+    for stated in [Some(Label::default()), Some(readers), None] {
+        let dir = tempfile::tempdir()?;
+        let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+        let row = crate::at(
+            &client.home_address()?,
+            crate::Entity::Row([6; 32]),
+            vec!["items".into()],
+        )?;
+        let space = client.principal().digest();
+        let respond = describe_space(&mut peer, space, stated.clone());
+        let ask = async { Ok(client.space_label(&row).await.ok()) };
+        // A space with no stated label is an error, not a public space.
+        assert_eq!(tokio::try_join!(ask, respond)?.0, stated);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_reading_session_learns_what_the_writing_one_is_not_told() -> Result<()> {
+    use commonfabric_core_protocol::{
+        outcome::{self, Disposition, Shown, Value},
+        outcome_query::{OutcomeQuery, Settled, SettledState},
+        protocol::{EventOutcome, FrameMessage, Outcome},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    let (writer, mut writer_peer) = journal_session(journal.clone()).await?;
+    client.submit_through(Some(writer))?;
+    let instance = crate::at(&client.home_address()?, crate::Entity::Row([6; 32]), vec![])?;
+    let verb = crate::at(&instance, crate::Entity::Row([6; 32]), vec!["reset".into()])?;
+    let id = [7; 32];
+    assert_eq!(client.journaled_target(id)?, None);
+    let space = client.principal().digest();
+    let receipt = |disposition| outcome::Outcome {
+        event: Some(id.to_vec()),
+        request: None,
+        generation: 1,
+        disposition,
+        observation: None,
+        not_kept: Default::default(),
+    };
+    let respond = async {
+        describe_target(&mut peer, space).await?;
+        let signed = interaction::Signed::decode(&binary(&mut writer_peer).await?).unwrap();
+        let interaction::Body::Invoke(event) = signed.body else {
+            panic!("Expected a signed verb call")
+        };
+        assert_eq!(event.client_event_id, id);
+        let hidden = FrameMessage {
+            seq: 1,
+            replies: vec![EventOutcome {
+                client_event_id: id.to_vec(),
+                kind: Outcome::Receipt(Box::new(receipt(Disposition::Undisclosed))),
+            }],
+            ..Default::default()
+        };
+        send(&mut writer_peer, 0, hidden.encode_batch(1, &[]).unwrap()).await?;
+        let query = OutcomeQuery::decode(&binary(&mut peer).await?).unwrap();
+        assert_eq!(query.client_event_id, id);
+        let settled = Settled {
+            seq: 3,
+            request_id: query.request_id,
+            state: SettledState::Found(receipt(Disposition::Committed {
+                positions: Default::default(),
+                result: Shown::Value(Value::Unit),
+                minted: vec![],
+            })),
+        };
+        send(&mut peer, 0, settled.encode().unwrap()).await
+    };
+    let call = async { client.call(&verb, json!({}), id, &mut |_| Ok(false)).await };
+    let (outcome, ()) = tokio::try_join!(call, respond)?;
+    assert_eq!(outcome["status"], "committed", "{outcome}");
+    assert_eq!(client.journaled_target(id)?, Some(instance));
+    assert!(journal.list(true)?.is_empty());
+    Ok(())
+}
+
+/// Accepts a client of the deployment `server` at `listener` up to its `open`.
+async fn accept_open(
+    listener: &TcpListener,
+    server: &SigningKey,
+    person: &Credentials,
+) -> Result<(Socket, (Open, interaction::Session))> {
+    let authority = listener.local_addr()?.to_string();
+    let description = signed_description(server, &authority, "/ws".into())?;
+    serve_description(listener, &description).await?;
+    let (mut peer, _) = accept_socket(listener).await?;
+    let open = challenge_for(&authority, &mut peer, server, 1, person, None).await?;
+    Ok((peer, open))
+}
+
+/// Accepts a client's session and, if it has a `writer`, a further session for
+/// its writes.
+async fn accept_session(
+    listener: &TcpListener,
+    server: &SigningKey,
+    person: &Credentials,
+    writer: bool,
+) -> Result<Socket> {
+    let (mut peer, open) = accept_open(listener, server, person).await?;
+    welcome(&mut peer, server, open, person.signer.did(), 0, 60000).await?;
+    if writer {
+        let authority = listener.local_addr()?.to_string();
+        assert_eq!(binary(&mut peer).await?, Further.encode());
+        let open = challenge_for(&authority, &mut peer, server, 2, person, None).await?;
+        welcome(&mut peer, server, open, person.signer.did(), 1, 60000).await?;
+    }
+    Ok(peer)
+}
+
+fn closing(reason: Closing, retry_after_ms: Option<u32>) -> Option<Control> {
+    Some(Control::Closing {
+        reason,
+        retry_after_ms,
+    })
+}
+
+/// How long a server that is away asks its clients to wait.
+const AWAY_MS: u32 = 400;
+
+/// Ends the session that sent a call, with `end` or without a message, and
+/// answers the call on the client's next connection. The call goes through a
+/// further session if the client has a `writer`. The server has recorded the
+/// call if `recorded`, and is `away` for the client's first two attempts to
+/// connect. Returns the time from the end to the next attempt.
+async fn call_through_an_ended_session(
+    writer: bool,
+    recorded: bool,
+    end: Option<Control>,
+    away: bool,
+) -> Result<Duration> {
+    use commonfabric_core_protocol::{
+        outcome::{self, Disposition, Shown, Value},
+        outcome_query::{OutcomeQuery, Settled, SettledState},
+        protocol::{EventOutcome, FrameMessage, Outcome},
+    };
+
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let id = [7; 32];
+    let receipt = || outcome::Outcome {
+        event: Some(id.to_vec()),
+        request: None,
+        generation: 1,
+        disposition: Disposition::Committed {
+            positions: Default::default(),
+            result: Shown::Value(Value::Unit),
+            minted: vec![],
+        },
+        observation: None,
+        not_kept: Default::default(),
+    };
+    let respond = async {
+        let slot = u32::from(writer);
+        let mut peer = accept_session(&listener, &server, &person, writer).await?;
+        describe_target(&mut peer, person.signer.did().digest()).await?;
+        let sent = binary(&mut peer).await?;
+        let check_call = |bytes: &[u8]| {
+            let signed = interaction::Signed::decode(bytes).unwrap();
+            assert_eq!(signed.session_slot, slot as u16);
+            let interaction::Body::Invoke(interaction::Invocation {
+                action: interaction::Action::Event(event),
+                ..
+            }) = signed.body
+            else {
+                panic!("Expected a signed verb call")
+            };
+            assert_eq!(event.authority, interaction::Authority::Export);
+        };
+        check_call(&sent);
+        let ended = Instant::now();
+        if let Some(end) = end {
+            send(&mut peer, slot, end.encode().unwrap()).await?;
+        }
+        drop(peer);
+        if away {
+            let (mut peer, _) = accept_open(&listener, &server, &person).await?;
+            let refused = Control::Refused {
+                reason: Refused::Unavailable,
+                features: vec![],
+                retry_after_ms: Some(AWAY_MS),
+            };
+            let refused_at = Instant::now();
+            send(&mut peer, 0, refused.encode().unwrap()).await?;
+            serve(&listener, "502 Bad Gateway", "").await?;
+            assert!(refused_at.elapsed() >= Duration::from_millis(AWAY_MS.into()));
+        }
+
+        let mut peer = accept_session(&listener, &server, &person, writer).await?;
+        let returned = ended.elapsed();
+        // The session that reads asks before anything is sent again.
+        let asked = binary(&mut peer).await?;
+        assert_eq!(Routing::decode(&asked).unwrap().session, 0);
+        let query = OutcomeQuery::decode(&asked).unwrap();
+        assert_eq!(query.client_event_id, id);
+        let state = if recorded {
+            SettledState::Found(receipt())
+        } else {
+            SettledState::NotRecorded {
+                trimmed_before_ms: 0,
+            }
+        };
+        let settled = Settled {
+            seq: 1,
+            request_id: query.request_id,
+            state,
+        };
+        send(&mut peer, 0, settled.encode().unwrap()).await?;
+        if !recorded {
+            let resent = binary(&mut peer).await?;
+            check_call(&resent);
+            let seq = if writer { 1 } else { 2 };
+            let frame = FrameMessage {
+                seq,
+                replies: vec![EventOutcome {
+                    client_event_id: id.to_vec(),
+                    kind: Outcome::Receipt(Box::new(receipt())),
+                }],
+                ..Default::default()
+            };
+            send(&mut peer, slot, frame.encode_batch(1, &[]).unwrap()).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((peer, returned))
+    };
+    let call = async {
+        let mut client = Client::connect(&endpoint, person.clone(), journal.clone(), None).await?;
+        if writer {
+            let session = client.open_further_session(person.clone()).await?;
+            client.submit_through(Some(session))?;
+        }
+        let verb = crate::at(
+            &client.home_address()?,
+            crate::Entity::Row([6; 32]),
+            vec!["reset".into()],
+        )?;
+        let outcome = client
+            .call(&verb, json!({}), id, &mut |_| Ok(false))
+            .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((client, outcome))
+    };
+    let both = async { tokio::try_join!(call, respond) };
+    let ((client, outcome), (_peer, returned)) = timeout(TIMEOUT, both).await??;
+    assert_eq!(outcome["status"], "committed", "{outcome}");
+    assert!(client.is_connected());
+    // Later writes go through a writing session of the new connection.
+    assert_eq!(
+        client.writer.as_ref().map(|w| w.is_connected()),
+        writer.then_some(true)
+    );
+    assert!(journal.list(true)?.is_empty());
+    Ok(returned)
+}
+
+#[tokio::test]
+async fn call_10_a_lost_writing_session_learns_of_a_recorded_call() -> Result<()> {
+    call_through_an_ended_session(true, true, None, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn call_10_a_lost_writing_session_sends_an_unrecorded_call_again() -> Result<()> {
+    call_through_an_ended_session(true, false, None, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn_27_a_call_waits_out_an_announced_restart() -> Result<()> {
+    let asked = Duration::from_millis(AWAY_MS.into());
+    for writer in [false, true] {
+        for recorded in [false, true] {
+            let end = closing(Closing::Restart, Some(AWAY_MS));
+            let returned = call_through_an_ended_session(writer, recorded, end, false).await?;
+            assert!(returned >= asked, "{returned:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn_27_a_call_connects_again_after_its_session_expired() -> Result<()> {
+    let end = closing(Closing::Expired, None);
+    call_through_an_ended_session(false, false, end, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn_27_a_call_waits_for_a_server_that_is_still_away() -> Result<()> {
+    for end in [None, closing(Closing::Restart, Some(0))] {
+        call_through_an_ended_session(false, false, end, true).await?;
+    }
+    Ok(())
+}
+
+/// Ends the session of a call with `end`. Checks that the client `prepare`
+/// has set up returns that end and keeps the call. The server answers no new
+/// connection. Returns how often the client tried to make one.
+async fn call_that_stays_ended(end: Control, prepare: impl Fn(&mut Client)) -> Result<usize> {
+    let Control::Closing { reason, .. } = &end else {
+        panic!("Expected closing")
+    };
+    let reason = json!(reason);
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let respond = async {
+        let mut peer = accept_session(&listener, &server, &person, false).await?;
+        describe_target(&mut peer, person.signer.did().digest()).await?;
+        binary(&mut peer).await?;
+        send(&mut peer, 0, end.encode().unwrap()).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(peer)
+    };
+    let call = async {
+        let mut client = Client::connect(&endpoint, person.clone(), journal.clone(), None).await?;
+        prepare(&mut client);
+        let verb = crate::at(
+            &client.home_address()?,
+            crate::Entity::Row([6; 32]),
+            vec!["reset".into()],
+        )?;
+        let result = client
+            .call(&verb, json!({}), [7; 32], &mut |_| Ok(false))
+            .await;
+        Ok(result.unwrap_err())
+    };
+    let both = async { tokio::try_join!(call, respond) };
+    let (error, _peer) = timeout(TIMEOUT, both).await??;
+    let reply = &error.downcast_ref::<Failure>().unwrap().0;
+    assert_eq!(reply["status"], "closing", "{reply}");
+    assert_eq!(reply["reason"], reason, "{reply}");
+    assert_eq!(journal.list(true)?.len(), 1);
+    let listener = listener.into_std()?;
+    let mut attempts = 0;
+    loop {
+        match listener.accept() {
+            Ok(_) => attempts += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(attempts),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn conn_27_other_ends_and_a_release_stay_errors() -> Result<()> {
+    for end in [
+        closing(Closing::Authority, Some(0)),
+        closing(Closing::Features, Some(0)),
+        closing(Closing::Restart, None),
+    ] {
+        assert_eq!(call_that_stays_ended(end.unwrap(), |_| ()).await?, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn_27_a_program_limits_the_wait_for_a_restart() -> Result<()> {
+    let restart = |ms| closing(Closing::Restart, Some(ms)).unwrap();
+    let max_wait = crate::BusyRetry::default().max_wait;
+    let beyond = u32::try_from(max_wait.as_millis())? + 1;
+    let no_retry = |client: &mut Client| client.set_busy_retry(None);
+    assert_eq!(call_that_stays_ended(restart(beyond), |_| ()).await?, 0);
+    assert_eq!(call_that_stays_ended(restart(0), no_retry).await?, 0);
+    let manual = Client::manual_recovery;
+    assert_eq!(call_that_stays_ended(restart(0), manual).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn_27_a_stalled_attempt_ends_within_the_limit() -> Result<()> {
+    let stalled = |connect_timeout| {
+        let restart = closing(Closing::Restart, Some(0)).unwrap();
+        call_that_stays_ended(restart, move |client| {
+            client.set_busy_retry(Some(crate::BusyRetry {
+                max_wait: Duration::from_secs(3),
+                jitter_pct: 0,
+                ..Default::default()
+            }));
+            client.config = Arc::new(ClientConfig {
+                connect_timeout,
+                ..Default::default()
+            });
+        })
+    };
+    // The limit cuts off an attempt that could go on for longer.
+    assert_eq!(stalled(TIMEOUT).await?, 1);
+    // An attempt that times out before the limit is followed by another.
+    assert!(stalled(Duration::from_millis(200)).await? > 1);
     Ok(())
 }
 
@@ -1262,6 +1989,7 @@ fn committed() -> commonfabric_core_protocol::protocol::Outcome {
             result: Shown::Value(Value::Unit),
             minted: vec![],
         },
+        not_kept: vec![],
         observation: None,
     }))
 }
@@ -1422,18 +2150,19 @@ async fn waiting_stops_before_it_would_overrun_the_budget() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
     let seen = notices(&mut client);
-    // Exponential backoff: 40 ms + 80 ms = 120 ms fit in 160 ms; a third wait
-    // (160 ms) would end at ~280 ms and exceed the budget.
+    // The waits are the requested delay times 1, 2 and 4: 10 ms, 20 ms and
+    // 59,980 ms. The third is within the budget alone, but not after the 30 ms
+    // that the first two take.
     client.set_busy_retry(Some(crate::BusyRetry {
-        max_wait: Duration::from_millis(160),
+        max_wait: Duration::from_secs(60),
         min_delay: Duration::from_millis(10),
+        max_delay: Duration::from_secs(60),
         jitter_pct: 0,
-        ..Default::default()
     }));
     let address = client.home_address()?;
     let respond = async {
-        for seq in 1..=3 {
-            resolution(&mut peer, seq, Some(40)).await?;
+        for (seq, delay) in [(1, 10), (2, 10), (3, 14_995)] {
+            resolution(&mut peer, seq, Some(delay)).await?;
         }
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
@@ -1442,13 +2171,12 @@ async fn waiting_stops_before_it_would_overrun_the_budget() -> Result<()> {
     let (result, ()) = timeout(TIMEOUT, async { tokio::try_join!(resolve, respond) }).await??;
     let error = result.unwrap_err();
     assert!(error.is_busy(), "{error:?}");
-    assert_eq!(error.retry_after_ms(), Some(40));
-    assert!(started.elapsed() >= Duration::from_millis(120));
+    assert_eq!(error.retry_after_ms(), Some(14_995));
+    assert!(started.elapsed() >= Duration::from_millis(30));
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0].wait, Duration::from_millis(40));
-    assert_eq!(seen[1].wait, Duration::from_millis(80));
-    assert!(seen.iter().map(|n| n.wait).sum::<Duration>() <= Duration::from_millis(160));
+    assert_eq!(seen[0].wait, Duration::from_millis(10));
+    assert_eq!(seen[1].wait, Duration::from_millis(20));
     Ok(())
 }
 
@@ -2045,5 +2773,61 @@ async fn a_session_on_another_host_authenticates_the_deployment_authority() -> R
     )?;
     assert_eq!(client.endpoint, endpoint);
     assert_eq!(client.authority.to_string(), authority);
+    Ok(())
+}
+
+/// The peer answers nothing, so only the bound lets through a further request.
+#[tokio::test]
+async fn a_session_leaves_room_in_the_mailbox_of_its_server() -> Result<()> {
+    let (client, _peer) = journal_session(Journal(Default::default())).await?;
+    let bytes =
+        ClientMessage::Unsubscribe(commonfabric_core_protocol::protocol::UnsubscribeMessage {
+            sub_id: 1,
+        })
+        .encode()?;
+    let mut waiting = Vec::new();
+    for id in 1..=routes::MAX_UNANSWERED as u32 {
+        waiting.push(
+            client
+                .start_request(Key::Request(id), bytes.clone(), false)
+                .await?,
+        );
+    }
+    let mut next = Box::pin(client.start_request(Key::Request(100), bytes.clone(), false));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(waiting.pop());
+    next.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn request_lists_stay_on_the_authenticated_deployment() -> Result<()> {
+    use crate::{Address, Entity, Read};
+    use commonfabric_core_protocol::argument::{Argument, encode_parameters};
+
+    let (mut client, _peer) = journal_session(Journal(Default::default())).await?;
+    let elsewhere = Address::new(
+        Authority::new("other.test", None)?,
+        client.requester_home()?.space().map(str::to_owned),
+        Some(Entity::SpaceInstance),
+        vec!["requests".into()],
+    )?;
+    let list = Read::all_requests();
+    let history = Read::request_history();
+    assert_eq!(
+        list.parameters,
+        encode_parameters(&[Argument::Bool(true)]).unwrap()
+    );
+    assert_eq!(
+        history.parameters,
+        encode_parameters(&[Argument::Bool(true), Argument::Bool(true)]).unwrap()
+    );
+    let err = client.read(&elsewhere, list).await.unwrap_err();
+    assert!(err.to_string().contains("another deployment"), "{err}");
+    let err = client
+        .follow(&elsewhere, history, |_| panic!("unexpected row"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("another deployment"), "{err}");
     Ok(())
 }

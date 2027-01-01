@@ -76,7 +76,6 @@ pub fn entry(format: WireFormat, url: &str, change: Value) -> Value {
         "adapter": adapter_of(format),
         "format": format.name(),
         "address": url,
-        "service": harness_records::Label::default(),
         "credential": { "kind": "api-key", "variable": "MODEL_KEY" },
         "models": { MODEL: { "context_tokens": 200000 } },
         "bounds": { "retry_delay_ms": 10 },

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    event::ToolCallOutcome,
     ids::{
         AttemptId, CallId, Class, Handle, ProfileName, ProviderName, ResponseId, RunId, SessionId,
         Timestamp, TurnId,
@@ -20,7 +21,7 @@ use crate::{
     snapshot::ReducedAssurance,
     tool::{
         Attachment, Content, Disposition, EffectClass, Owed, PendingOn, Referent, Resource,
-        ToolOutcome,
+        SourceRead, ToolOutcome,
     },
     usage::RunUsage,
 };
@@ -133,14 +134,13 @@ pub struct Failure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Check {
-    /// The gate: whether a call that is not a read has the authority of a
-    /// direct command (AGENT-30).
+    /// Whether the recipient may receive the inputs and a direct command
+    /// authorizes the outside change (AGENT-30, AGENT-56).
     Gate,
     /// Whether a label is within a ceiling (AGENT-27, AGENT-39, AGENT-40,
     /// AGENT-50).
     Ceiling,
-    /// Whether the conversation's label flows to the label of a destination
-    /// outside the deployment (AGENT-56).
+    /// Whether the recipient may receive the outgoing content (AGENT-56).
     Destination,
 }
 
@@ -150,6 +150,13 @@ pub enum Check {
 pub enum Subject {
     /// A tool call, or its outcome.
     Call(CallId),
+    /// One part of the returned view, by position in the provider's list.
+    OutcomePart {
+        /// The call that returned this part.
+        call: CallId,
+        /// Index in the outcome's parts.
+        index: u32,
+    },
     /// The host's declaration for the whole prompt.
     Prompt,
     /// The prompt part at this position of the turn's or the message's
@@ -188,7 +195,7 @@ pub enum LabelRole {
     Ceiling,
     /// The conversation's label.
     Conversation,
-    /// The label of a destination.
+    /// The destination label in events through revision 7.
     Destination,
 }
 
@@ -205,6 +212,9 @@ pub struct ComparedLabel {
 /// AH-CFC-16).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DecisionBasis {
+    /// Who receives the outgoing content, for a destination decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<crate::Recipient>,
     /// The labels compared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<ComparedLabel>,
@@ -464,6 +474,11 @@ impl HeldValue {
     pub fn identity(call: &CallId) -> String {
         format!("held:{call}")
     }
+
+    /// A held part names only its call and position, never its content.
+    pub fn part_identity(call: &CallId, index: u32) -> String {
+        format!("part:{}:{call}:{index}", call.as_str().len())
+    }
 }
 
 /// An outcome as the model was shown it.
@@ -505,8 +520,7 @@ pub struct ToolCallRecord {
     /// The decisions of the gate and of the check of the outcome's label.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<Decision>,
-    /// The `delegate` call of the parent's run that started this run, for a
-    /// call of a child that is not a read (AGENT-55).
+    /// The parent's `delegate` call that started this child run (AGENT-55).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegate: Option<CallId>,
     /// The receipts the call supplied, by name. A run resumed from the log
@@ -520,6 +534,9 @@ pub struct ToolCallRecord {
 /// RUN-10).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolCallRaw {
+    /// The original structured view when its parts need more than the inline bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_view: Option<Content>,
     /// The whole input.
     pub input: Content,
     /// The outcome as the provider returned it. Absent where no provider was
@@ -561,6 +578,15 @@ pub struct HeldValue {
     pub content: Content,
 }
 
+/// What a request or a parent supplied before a later return changed
+/// the handle's label. An absent label means the input was incomplete.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HandleInput {
+    /// The label supplied with the handle, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Label>,
+}
+
 /// One entry of a session's handle table (AGENT-37).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HandleEntry {
@@ -570,6 +596,9 @@ pub struct HandleEntry {
     pub referent: Referent,
     /// How the session came to hold it.
     pub source: HandleSource,
+    /// The original input when its label has since changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial: Option<HandleInput>,
     /// The value it names, where the session holds the value itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<HeldValue>,
@@ -618,6 +647,94 @@ pub struct CallResource {
     pub call: CallId,
     /// The resource.
     pub resource: Resource,
+}
+
+/// The most sources a terminal report lists.
+const REPORTED_SOURCES: usize = 1000;
+
+/// A source that the model of a run was shown, with the calls that read it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReportedSource {
+    /// The source, and whether one of the calls showed the model all of it.
+    #[serde(flatten)]
+    pub read: SourceRead,
+    /// The label of what the harness showed, including the visible parts.
+    /// Absent when neither the view nor any visible part has a label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Label>,
+    /// The calls, in the order of their outcomes.
+    pub calls: Vec<CallId>,
+}
+
+/// What a run read, apart from its children, each of which has a report of
+/// its own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReportedSources {
+    /// The sources, in the order in which they were first read. A source that
+    /// was read again at the same revision is listed once.
+    pub listed: Vec<ReportedSource>,
+    /// How many more reads of a source there were. The events hold them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+
+impl ReportedSources {
+    /// Whether the run read nothing that a tool named.
+    pub fn is_empty(&self) -> bool {
+        self.listed.is_empty()
+    }
+
+    /// Adds the sources of `outcome`. One that was withheld showed the model
+    /// nothing.
+    pub fn add(&mut self, outcome: &ToolCallOutcome, observed: Option<&Label>) {
+        let shown = &outcome.record.outcome;
+        let (Some(view), Some(raw)) = (&shown.view, &outcome.raw) else {
+            return;
+        };
+        let Some(returned) = &raw.outcome else {
+            return;
+        };
+        if matches!(shown.disposition, Disposition::Withheld { .. }) {
+            return;
+        }
+        let attached = returned.view.as_ref().map_or(0, |v| v.attachments.len());
+        let whole = view.cut.is_none()
+            && view.attachments.len() == attached
+            && !outcome
+                .record
+                .decisions
+                .iter()
+                .any(|d| d.verdict == Verdict::Withheld);
+        let label = observed.or(raw.label.as_ref());
+        for source in &returned.sources {
+            let read = SourceRead {
+                whole: source.whole && whole,
+                ..source.clone()
+            };
+            let known = self
+                .listed
+                .iter_mut()
+                .find(|listed| listed.read.source == read.source && listed.label.as_ref() == label);
+            if let Some(known) = known {
+                known.read.whole |= read.whole;
+                if known.calls.last() != Some(&outcome.record.call) {
+                    known.calls.push(outcome.record.call.clone());
+                }
+            } else if self.listed.len() < REPORTED_SOURCES {
+                self.listed.push(ReportedSource {
+                    read,
+                    label: label.cloned(),
+                    calls: vec![outcome.record.call.clone()],
+                });
+            } else {
+                self.left_out += 1;
+            }
+        }
+    }
 }
 
 /// How a run ended.
@@ -684,14 +801,7 @@ pub struct TerminalReport {
     /// Every resource the run's outcomes named (TOOL-6).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<CallResource>,
-}
-
-/// Policy codes shared by the command gate and independent replay.
-pub mod write_reason {
-    pub const FITS: &str = "cfc_enforce_explicit_write_fits_sink";
-    pub const EXCEEDS: &str = "cfc_enforce_explicit_write_exceeds_sink";
-    pub const UNKNOWN: &str = "cfc_enforce_explicit_write_label_unknown";
-    pub const DIRECT: &str = "cfc_enforce_explicit_requires_direct_command";
-    pub const OBSERVED: &str = "cfc_observe_write_fits_sink";
-    pub const WARNING: &str = "enforce-strict would refuse this write without a direct command.";
+    /// What the run read (TOOL-6).
+    #[serde(default, skip_serializing_if = "ReportedSources::is_empty")]
+    pub sources: ReportedSources,
 }

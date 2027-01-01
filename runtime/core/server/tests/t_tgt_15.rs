@@ -111,11 +111,15 @@ export default pattern((s:PatternState<State>)=>({
 
 const EDITOR: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
-type State={title:Default<string,"Room">;saved:TrustedActionWrite<Default<string,"">,typeof send,"Send","Room">};
+type State={title:Default<string,"Room">;saved:TrustedActionWrite<Default<string,"">,typeof send,"Send","Room">;
+ notes:Default<{key:string;at:{day:number}}[],[]>;found:Default<string,"">};
 const send=handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{s.saved=detail.value;});
 const edit=handler<{value:string},Pick<State,"title">>(({value},s)=>{s.title=value;});
+const find=handler<{value:string},Pick<State,"notes"|"found">>(({value},s)=>{
+ s.found=s.notes.find(n=>n.key===value)===undefined?"nothing":value;
+});
 export const Board=pattern((s:PatternState<State>)=>({
- send:send(s),saved:s.saved,edit:edit(s),title:s.title,
+ send:send(s),saved:s.saved,edit:edit(s),title:s.title,find:find(s),
  [UI]:<div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send" discloses={[s.title]} oncf-submit={send(s)}/>{s.saved}</div>
 }));
 "#;
@@ -154,11 +158,7 @@ async fn setup_source(
     }
     let (lock, plan, hash) = board::seed_members(dir, 7, source, people, members);
     board::populate_members(dir, &plan, &lock, size, members).await;
-    fs::write(
-        dir.join("creation.json"),
-        json!({"endorsed_plans":[hex::encode(hash.0)]}).to_string(),
-    )
-    .unwrap();
+    fs::write(dir.join("creation.json"), "{}").unwrap();
     (lock, plan, hash)
 }
 
@@ -308,7 +308,7 @@ fn reviewed_with_card(
             Stored::text(&"Ada".into()),
             Stored::text(&card.into()),
             Stored::text(&"Owner".into()),
-            Stored::Opaque(vec![]),
+            Stored::Opaque(b"https://example.com".to_vec()),
         ] {
             assert!(fields.contains(&&Some(v)));
         }
@@ -364,6 +364,7 @@ fn reviewed_with_card(
         snapshot_digest: snapshot_digest(&shown, sha256).unwrap(),
         discloses_digest: discloses_digest(&shown, sha256).unwrap(),
         inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
+        acts: vec![],
     };
     let detail = Value::Record([(0, Value::text(&value.into()))].into());
     let mut signed = wire::Signed {
@@ -389,6 +390,7 @@ fn reviewed_with_card(
                 session_scope_values: vec![0; 4],
                 sealed_burst: burst,
                 after_burst_id: None,
+                statement: vec![],
             })),
         }),
     };
@@ -599,25 +601,28 @@ async fn scale(
     );
     assert_eq!((journal_rows, space_rows), (6, 4));
     assert!(w.journal_reads < 128);
-    let measured = (w.all_space_rows, w.materialized);
-    assert!(w.all_space_rows + journal_rows <= 1340, "{w:?}");
-    eprintln!("all space rows and materialized {measured:?}");
+    // The independent check reads and materializes each item once. Subtract
+    // that scan so the same limits and scaling checks apply in both modes.
+    let scan = if std::env::var_os("CF_CHECK_LOADS").is_some() {
+        size
+    } else {
+        0
+    };
+    let measured = (
+        w.all_space_rows.checked_sub(scan as usize).unwrap(),
+        w.materialized.checked_sub(scan as usize).unwrap(),
+    );
+    assert!(measured.0 + journal_rows <= 1340, "{w:?}");
+    eprintln!("space rows and materialized rows excluding the check scan {measured:?}");
     eprintln!(
         "reviewed in one message, {} rows materialized",
         w.materialized
     );
     assert_eq!(w.messages, [41]);
     assert_eq!(w.verifies, 1);
-    assert!(w.materialized > 0 && w.materialized < 150);
+    assert!(measured.1 > 0 && measured.1 < 150);
     assert_eq!((w.syncs, w.journal, w.other_syncs), (1, 1, 0), "{w:?}");
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
-    let log = fs::read_to_string(std::env::var_os("CF_WORK_LOG").unwrap()).unwrap();
-    let event = log
-        .lines()
-        .rev()
-        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
-        .find(|v| v["request"] == "event")
-        .unwrap();
     let mut peer = server.connect(2).await;
     let mut leave = signed(
         &mut peer,
@@ -627,6 +632,16 @@ async fn scale(
         2,
     )
     .await;
+    // The server writes the line of the reviewed event when the event's turn
+    // ends, which can be after the answer. The review of the next event took a
+    // later turn of the space.
+    let log = fs::read_to_string(std::env::var_os("CF_WORK_LOG").unwrap()).unwrap();
+    let event = log
+        .lines()
+        .rev()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .find(|v| v["request"] == "event")
+        .unwrap();
     let created = now() + 30_000;
     leave.created_at_ms = created as f64;
     measure::start();
@@ -647,7 +662,11 @@ async fn scale(
     eprintln!("{size} rows {event}, reviewed and leave each 1 space + 1 restore sync");
     assert_eq!(event["writer"]["syncs"], 1);
     let reads = (
-        event["rows_read"].as_u64().unwrap(),
+        event["rows_read"]
+            .as_u64()
+            .unwrap()
+            .checked_sub(scan)
+            .unwrap(),
         event["writer"]["rows_read"].as_u64().unwrap(),
     );
     let total = reads.0 + reads.1 + (journal_rows + space_rows) as u64;
@@ -667,37 +686,27 @@ async fn scale(
 
 // The browser signs the rendered action directly, without requesting a nonce.
 #[tokio::test]
-async fn direct_signed_action_checks_the_deployment_policy_at_commit() -> HostResult<()> {
-    for settings in [json!({}), json!({"require_plan_endorsement":true})] {
-        let tmp = tempfile::tempdir()?;
-        let dir = tmp.path();
-        let (lock, plan, hash) = setup_board(dir, 100, &[1]).await;
-        let instance = installed::root(dir, 7, &key(1), &plan);
-        fs::write(dir.join("creation.json"), settings.to_string())?;
-        let server = Server::start(dir, 99).await;
-        let (browser, session) = signed_socket(&server).await;
-        let (mut browser, first) = socket::subscription(
-            browser,
-            id(7).to_vec(),
-            instance.to_vec(),
-            false,
-            lock.views.active["entry#default.[UI]"],
-        )
-        .await;
-        let signed = reviewed(&first, &session, instance, &plan, hash.0, 77, None);
-        let frame = FrameMessage::decode_batch(&exchange(&mut browser, signed).await)?.0;
-        let outcome = &frame.outcomes[0].kind;
-        if settings["require_plan_endorsement"] == true {
-            assert!(
-                matches!(outcome, Outcome::Refused { reason } if reason.class() == call::ReasonClass::Evidence),
-                "{frame:?}"
-            );
-        } else {
-            assert!(matches!(outcome, Outcome::Committed { .. }), "{frame:?}");
-        }
-        drop(browser);
-        server.stop().await;
-    }
+async fn direct_signed_action_uses_the_installed_template() -> HostResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let (lock, plan, hash) = setup_board(dir, 100, &[1]).await;
+    let instance = installed::root(dir, 7, &key(1), &plan);
+    let server = Server::start(dir, 99).await;
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        id(7).to_vec(),
+        instance.to_vec(),
+        false,
+        lock.views.active["entry#default.[UI]"],
+    )
+    .await;
+    let signed = reviewed(&first, &session, instance, &plan, hash.0, 77, None);
+    let frame = FrameMessage::decode_batch(&exchange(&mut browser, signed).await)?.0;
+    let outcome = &frame.outcomes[0].kind;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{frame:?}");
+    drop(browser);
+    server.stop().await;
     Ok(())
 }
 
@@ -849,7 +858,7 @@ async fn install_editor(dir: &Path, source: &str) -> Editor {
 
     fs::write(
         dir.join("creation.json"),
-        json!({"creators":{did(&id(1)):2},"endorsed_plans":[hex::encode(hash)]}).to_string(),
+        json!({"creators":{did(&id(1)):2}}).to_string(),
     )
     .unwrap();
     // Count syncs and verifications independently of host scheduling
@@ -1246,7 +1255,11 @@ async fn exercise_burst(
                         created_at_ms: now(),
                         branch: None,
                         action: wire::Action::Event(Box::new(wire::Event {
-                            target: target.clone(),
+                            // It looks up a row through an index.
+                            target: wire::Target {
+                                handler: lock.exports.active["verb:entry#Board.find"],
+                                ..target.clone()
+                            },
                             plan_hash: hash,
                             arguments: args("Ordinary"),
                             authority: wire::Authority::Ordinary,
@@ -1254,6 +1267,7 @@ async fn exercise_burst(
                             session_scope_values: vec![],
                             sealed_burst: Some(burst),
                             after_burst_id: None,
+                            statement: vec![],
                         })),
                     }),
                 };
@@ -1303,6 +1317,123 @@ fn assert_retry_window(dir: &Path, space: u8, key: &[u8], created: u64) {
         )
         .unwrap();
     assert!(through >= created + 86_400_000);
+}
+
+// A person types in a field and then presses a button, whose handler looks a
+// row up by an index. The two events have one batch.
+#[tokio::test]
+async fn an_edit_and_an_event_that_uses_an_index_commit_together() {
+    const NOTES: &str = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface Note { name: string; count: number }
+interface State { title: Default<string,"">; notes: Default<Note[],[]> }
+const edit=handler<{value:string},State>(({value},s)=>{s.title=value;});
+const add=handler<{name:string},State>(({name},s)=>{s.notes.push({name,count:0});});
+const count=handler<{name:string},State>(({name},s)=>{
+  const found=s.notes.find((note)=>note.name===name);
+  if(found) found.count=found.count+1;
+});
+const countTitle=handler<void,State>((_,s)=>{
+  const found=s.notes.find((note)=>note.name===s.title);
+  if(found) found.count=found.count+1;
+});
+export const Notes=pattern((s:PatternState<State>)=>({
+  title:s.title,summary:s.title+": "+s.notes.map((note)=>`${note.name} ${note.count}`).join(),
+  edit:edit(s),add:add(s),count:count(s),countTitle:countTitle(s),
+}));
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let Editor {
+        server,
+        mut owner,
+        target: space,
+        lock,
+        plan,
+        hash,
+    } = install_editor(tmp.path(), NOTES).await;
+    for name in ["count", "countTitle"] {
+        let verb = VerbId(lock.exports.active[&format!("verb:entry#Notes.{name}")]);
+        let mut handlers = plan.handlers.values();
+        let handler = handlers.find(|handler| handler.exported_verb == Some(verb));
+        let seeks = commonfabric_core_exec::eval::indexed::handler_reads(&plan, handler.unwrap());
+        assert_eq!(seeks.unwrap().seeks.len(), 1, "{name}");
+    }
+    let instance = instantiate(&mut owner, space, &lock, 2).await;
+    let (browser, session) = signed_socket(&server).await;
+    let summary = lock.views.active["entry#Notes.summary"];
+    let space = id(10).to_vec();
+    let (mut browser, _) =
+        socket::subscription(browser, space, instance.to_vec(), false, summary).await;
+    let text = |name: &str| arguments(&[(0, call::Value::text(&name.into()))].into()).unwrap();
+    let verb = |name: &str| wire::Target {
+        instance,
+        handler: lock.exports.active[&format!("verb:entry#Notes.{name}")],
+        owning_row: None,
+    };
+    let signer = key(1);
+    let mut last = 1u8;
+    let mut shown = vec![];
+    let mut send = async |verb: wire::Target, argument, edit: Option<(wire::Target, Vec<u8>)>| {
+        last += 2;
+        let burst = edit.map(|(target, coalesced_argument)| {
+            wire::SealedBurst::Replay(wire::ReplayBurst {
+                burst_id: [last; 16],
+                after_burst_id: None,
+                target,
+                plan_hash: hash,
+                created_at_ms: now(),
+                coalesced_argument,
+            })
+        });
+        let count = 1 + usize::from(burst.is_some());
+        let mut send = wire::Signed {
+            request_id: 90 + u32::from(last),
+            session_slot: session.session_slot,
+            space: key(10).public_key().to_vec(),
+            signature: vec![],
+            body: wire::Body::Invoke(wire::Invocation {
+                client_event_id: vec![last; 32],
+                event_seq: u64::from(last),
+                created_at_ms: now(),
+                branch: None,
+                action: wire::Action::Event(Box::new(wire::Event {
+                    target: verb,
+                    plan_hash: hash,
+                    arguments: argument,
+                    authority: wire::Authority::Ordinary,
+                    dependencies: vec![],
+                    session_scope_values: vec![],
+                    sealed_burst: burst,
+                    after_burst_id: None,
+                    statement: vec![],
+                })),
+            }),
+        };
+        let payload = send.payload(session.session_anchor, None, sha256).unwrap();
+        send.signature = signer.try_sign_cose(&payload).unwrap().to_vec();
+        let reply = exchange(&mut browser, send.encode().unwrap()).await;
+        let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+        assert_eq!(frame.outcomes.len(), count, "{frame:?}");
+        for outcome in &frame.outcomes {
+            assert!(
+                matches!(outcome.kind, Outcome::Committed { .. }),
+                "{frame:?}"
+            );
+        }
+        shown = reply;
+    };
+    send(verb("add"), text("milk"), None).await;
+    let edit = (verb("edit"), text("Shopping"));
+    send(verb("count"), text("milk"), Some(edit)).await;
+    // The lookup uses the title that came with the event, not the stored one.
+    let edit = (verb("edit"), text("milk"));
+    let nothing = arguments(&Default::default()).unwrap();
+    send(verb("countTitle"), nothing, Some(edit)).await;
+    let summary: Vec<_> = "milk: milk 2".encode_utf16().collect();
+    let summary: Vec<_> = summary.into_iter().flat_map(u16::to_le_bytes).collect();
+    assert!(shown.windows(summary.len()).any(|part| part == summary));
+    drop(browser);
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -1817,9 +1948,11 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
         w.parked_reads,
         w.parked_bytes
     );
+    // Checked loads evaluate the top of the diamond once more from scratch.
+    let checks = usize::from(std::env::var_os("CF_CHECK_LOADS").is_some());
     assert_eq!(
         (evaluated, w.wakes.len(), w.parked_reads, w.parked_bytes),
-        (1, 0, 0, 0)
+        (1 + checks, 0, 0, 0)
     );
     let (instance, view) = shelf_view.unwrap();
     for n in [0, 499, 999] {
@@ -3023,6 +3156,13 @@ async fn reviewed_after_edit(source: &str, change: ReviewEdit) -> HostResult<()>
     assert_original_disclosure(dir, 7, 79, 0, original)
 }
 
+fn assert_review_snapshot(payload: &[u8], slice: &[u8]) {
+    // These controls disclose a title and no space acts. The three digests
+    // end the signed review.
+    let digests = payload.last_chunk::<96>().unwrap();
+    assert_eq!(sha256(slice), digests[..32]);
+}
+
 fn assert_original_disclosure(
     dir: &Path,
     space: u8,
@@ -3050,10 +3190,7 @@ fn assert_original_disclosure(
         .unwrap();
     let (payload, slice) =
         evidence[4..].split_at(u32::from_le_bytes(evidence[..4].try_into()?) as usize);
-    assert_eq!(
-        sha256(slice),
-        payload[payload.len() - 96..payload.len() - 64]
-    );
+    assert_review_snapshot(payload, slice);
     assert!(slice.windows(title.len()).any(|w| w == title));
     assert!(slice.ends_with(&record.events[index].plan_hash));
     store.park()?;
@@ -3173,10 +3310,7 @@ async fn reviewed_slice_survives_history_trim_and_missing_claim_blocks_recovery(
         payload,
         event.signature.unwrap().signature().unwrap(),
     )?;
-    assert_eq!(
-        sha256(slice),
-        payload[payload.len() - 96..payload.len() - 64]
-    );
+    assert_review_snapshot(payload, slice);
     assert!(payload.windows(6).any(|w| w == br"\u006c"));
     assert!(slice.windows(4).any(|w| w == b"Room"));
     assert!(slice.ends_with(&hash.0));

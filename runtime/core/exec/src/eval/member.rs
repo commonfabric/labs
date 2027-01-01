@@ -2,8 +2,9 @@
 //! and results cross a dictionary boundary independently.
 
 use super::*;
-use crate::{across::transfer_observing, runtime::join_nested_labels};
-use commonfabric_core_verify::{MemberResult, Translation};
+use crate::{Reference, Row, across::transfer_observing, runtime::join_nested_labels};
+use commonfabric_core_ir::identity::{Cause, Derivation, Id, mint};
+use commonfabric_core_verify::{MemberResult, StoredRow, Translation};
 use std::{cell::RefCell, rc::Rc};
 
 /// Methods and plain fields use independent ordinal spaces.
@@ -163,7 +164,7 @@ pub(crate) fn window(
             return Err(FailedRead::after(Refusal::InvalidInput, label));
         }
     };
-    let mut membership = array.label.clone();
+    let mut membership = join(labels, &array.label, &array.label).map_err(FailedRead::unread)?;
     let mut failed = None;
     let mut values = Vec::with_capacity(window.count.min(items.len()));
     for item in items {
@@ -213,6 +214,10 @@ impl SourcePlan for commonfabric_core_verify::InstalledPlan {
     }
 }
 
+/// Where the queries of one instance are answered, or why this reader gets no answer,
+/// as in [`World::member_unavailable`].
+pub type QuerySources = PlanTable<Member, Result<Rc<QuerySource>, Datum>>;
+
 /// The provider's rows, identities and policy snapshot have the lifetime
 /// of this reader's projection. A new projection replaces the whole source.
 pub struct QuerySource {
@@ -221,6 +226,7 @@ pub struct QuerySource {
     session: Session,
     labels: Option<RefCell<LabelDictionary>>,
     audience: TimedLabel,
+    direct: bool,
     indexes: RefCell<crate::runtime::ProviderIndexes>,
 }
 
@@ -319,7 +325,11 @@ fn translate(
                 remaining,
             )?,
         },
-        (Translation::Record(columns), Value::Record(fields)) => {
+        // The fields of a stored row, until `Selection::keep_row` takes them.
+        (
+            Translation::Record(columns) | Translation::Row(StoredRow { columns, .. }),
+            Value::Record(fields),
+        ) => {
             let mut result = PlanTable::new();
             for column in columns {
                 match fields.get(&column.source) {
@@ -352,14 +362,23 @@ fn translate(
         }
         _ => return Err(Refusal::InvalidInput),
     };
-    let label = labels
-        .without_authorship(&value.label)
-        .map_err(|_| Refusal::Refused)?;
+    let label = if !selects(shape, &value.value) && data == *value.value {
+        value.label.clone()
+    } else {
+        let inputs = labels
+            .observed(&value.label)
+            .map_err(|_| Refusal::Refused)?;
+        labels.computed(&inputs)
+    };
     Ok(Datum::new(data, label))
 }
 
 /// The rows that one projected list can hold.
 const MAX_ROWS: usize = commonfabric_core_oplib::collections::MAX_ELEMENTS;
+
+/// The stored rows that the references in a value name, with the fields that
+/// the reader of the value gets.
+pub type Rows = BTreeMap<RowKey, Row>;
 
 /// Select columns before transferring a row. Membership and ordering are
 /// observations even when the selected window is empty.
@@ -369,9 +388,210 @@ pub fn result(
     floor: Option<&TimedLabel>,
     labels: &mut LabelDictionary,
     remaining: &mut u64,
-) -> Result<Datum, FailedRead> {
-    let result = window_result(shape, output, floor, labels, remaining, None)?;
-    Ok(wrap(shape, result))
+) -> Result<(Datum, Rows), FailedRead> {
+    let mut rows = Rows::new();
+    let result = window_result(shape, output, floor, labels, remaining, None, &mut rows)?;
+    Ok((
+        wrap(shape, result, labels).map_err(FailedRead::unread)?,
+        rows,
+    ))
+}
+
+/// Adds the rows of an instance that a value of its export names, as the
+/// session reads them, and the rows that these name. `held` tells which rows the
+/// reader of the value has itself. A row that the instance lacks, or that is more
+/// than one list can hold, is left out, so that a read of it fails.
+pub fn carry(
+    source: &Evaluator<'_>,
+    value: &Datum,
+    rows: &mut Rows,
+    held: impl Fn(&RowKey) -> bool,
+    labels: &mut LabelDictionary,
+    remaining: &mut u64,
+) -> Result<(), FailedRead> {
+    let mut pending = Vec::new();
+    named_rows(value, &mut pending);
+    for row in rows.values() {
+        for field in row.fields.values() {
+            named_rows(field, &mut pending);
+        }
+    }
+    // The rows that the value itself names come first.
+    let mut next = 0;
+    while let Some(key) = pending.get(next).cloned() {
+        next += 1;
+        if rows.len() >= MAX_ROWS {
+            break;
+        }
+        let limit = |labels: &mut LabelDictionary| {
+            FailedRead::after(Refusal::Limit, carried_label(value, next, rows, labels))
+        };
+        *remaining = remaining.checked_sub(1).ok_or_else(|| limit(labels))?;
+        if held(&key) || rows.contains_key(&key) || source.world.omitted.contains_key(&key) {
+            continue;
+        }
+        let Some(relation) = source.plan.relations.get(&key.relation) else {
+            continue;
+        };
+        // The rows of one user or session stay with it.
+        if relation.scope != Scope::PerSpace {
+            continue;
+        }
+        *remaining = remaining
+            .checked_sub(relation.fields.len() as u64)
+            .ok_or_else(|| limit(labels))?;
+        let Some(stored) = source.world.referenced(source.session, &key) else {
+            continue;
+        };
+        let existence =
+            cfc::row_membership(source.world, &key, labels).map_err(FailedRead::unread)?;
+        let existence = join(labels, &existence, &stored.existence).map_err(FailedRead::unread)?;
+        let mut fields = PlanTable::new();
+        for (&field, definition) in &relation.fields {
+            let column = FieldUse {
+                relation: key.relation,
+                field,
+            };
+            let scoped = source.plan.interface.field_scopes.contains_key(&column)
+                && !source.world.scoped_fields.contains(&column);
+            let value = match scoped {
+                true => Err(Refusal::Refused),
+                false => cfc::project_field(
+                    source.world,
+                    (key.relation, field),
+                    &definition.ty,
+                    stored.fields.get(&field),
+                    labels,
+                ),
+            };
+            // The read of such a field fails, and the others keep their values.
+            let value = value.unwrap_or_else(|_| {
+                Datum::new(Value::Reason(UnavailableReason::Refused), existence.clone())
+            });
+            named_rows(&value, &mut pending);
+            fields.insert(field, value);
+        }
+        rows.insert(key, Row { existence, fields });
+    }
+    Ok(())
+}
+
+/// On exhaustion, retrace only the path through the reference that reached
+/// the limit. A later reference has no say in the failure. The rows already
+/// projected can themselves have supplied references.
+fn carried_label(
+    value: &Datum,
+    mut reached: usize,
+    rows: &Rows,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    let mut label = value.label.clone();
+    for item in parts(value) {
+        label = join(labels, &label, &item.label)?;
+        if matches!(*item.value, Value::Reference(Reference::Row(_))) {
+            reached -= 1;
+            if reached == 0 {
+                break;
+            }
+        }
+    }
+    for row in rows.values() {
+        label = join(labels, &label, &row.existence)?;
+        for field in row.fields.values() {
+            let field = read_label(field, labels)?;
+            label = join(labels, &label, &field)?;
+        }
+    }
+    Ok(label)
+}
+
+/// Collects the stored rows that a value refers to. A reference to one field gives
+/// its reader no other field, so it does not count here.
+fn named_rows(value: &Datum, keys: &mut Vec<RowKey>) {
+    references(value, |reference| {
+        if let Reference::Row(key) = reference {
+            keys.push(key.clone());
+        }
+    });
+}
+
+fn references(value: &Datum, mut visit: impl FnMut(&Reference)) {
+    for item in parts(value) {
+        if let Value::Reference(reference) = &*item.value {
+            visit(reference);
+        }
+    }
+}
+
+/// Visits a value in the same order for both the projection and its failure label.
+fn parts(value: &Datum) -> impl Iterator<Item = &Datum> {
+    let mut stack = vec![value];
+    std::iter::from_fn(move || {
+        let item = stack.pop()?;
+        stack.extend(item.children());
+        Some(item)
+    })
+}
+
+/// Gives the rows of another space identities of their own for one reader. An
+/// identity from that space could otherwise name a row that the reader has, for
+/// example if one space is a copy of the other. That holds too for a row that is
+/// not among `rows`, which the reader then does not find.
+/// `handle` is the reader's name for the instance that gave the value.
+pub fn rename_rows(value: &mut Datum, rows: &mut Rows, handle: Id) {
+    let identity = SpaceIdentity::new(handle.as_bytes());
+    let name = |collection| {
+        let cause = Cause::Occurrence {
+            collection,
+            ingress: 0,
+            ordinal: 0,
+        };
+        mint(&identity, &cause)
+    };
+    rename_in(value, &name);
+    *rows = std::mem::take(rows)
+        .into_iter()
+        .map(|(mut key, mut row)| {
+            key.id = name(key.id);
+            for field in row.fields.values_mut() {
+                rename_in(field, &name);
+            }
+            (key, row)
+        })
+        .collect();
+}
+
+/// Lets a reader read the rows that a value names. The reader cannot change them
+/// through the value. A row that the reader has itself stays as it is, so a
+/// reference to it is one to change it with.
+pub fn receive(
+    world: &mut World,
+    session: &Session,
+    provider: Id,
+    rows: Rows,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let Some(reader) = session.reader() else {
+        return Ok(());
+    };
+    for (key, mut row) in rows {
+        if world.rows.contains_key(&key) || world.omitted.contains_key(&key) {
+            continue;
+        }
+        // Two exports can give different fields of one row.
+        if let Some(known) = world.references.get(&key).and_then(|r| r.get(session).ok()) {
+            row.existence = join(labels, &row.existence, &known.existence)?;
+            for (field, value) in &known.fields {
+                if !row.fields.contains_key(field) {
+                    row.fields.insert(*field, value.clone());
+                }
+            }
+        }
+        let mut read = crate::runtime::ReferenceRead::new(reader.clone(), Ok(row));
+        read.provider = Some(provider);
+        world.references.insert(key, read);
+    }
+    Ok(())
 }
 
 /// Converts the column of a singleton export that another host evaluated.
@@ -386,15 +606,19 @@ pub fn column(
         return Err(Refusal::InvalidInput);
     }
     let value = translate(value, &shape.value, labels, remaining)?;
-    Ok(wrap(shape, value))
+    wrap(shape, value, labels)
 }
 
-fn wrap(shape: &MemberResult, value: Datum) -> Datum {
+fn wrap(
+    shape: &MemberResult,
+    value: Datum,
+    labels: &mut LabelDictionary,
+) -> Result<Datum, Refusal> {
     if !shape.wrap || matches!(*value.value, Value::Reason(_)) {
-        return value;
+        return Ok(value);
     }
-    let label = value.label.clone();
-    Datum::new(Value::Some(value), label)
+    let label = join(labels, &value.label, &value.label)?;
+    Ok(Datum::new(Value::Some(value), label))
 }
 
 /// Makes a value from the rows of a query. A failure has the label of what
@@ -406,12 +630,14 @@ fn window_result(
     labels: &mut LabelDictionary,
     remaining: &mut u64,
     window: Option<&Window<'_>>,
+    rows: &mut Rows,
 ) -> Result<Datum, FailedRead> {
-    let rows = window.map_or(MAX_ROWS, |w| w.count).min(output.rows.len());
+    let count = window.map_or(MAX_ROWS, |w| w.count).min(output.rows.len());
     let mut selection = Selection {
         membership: output.existence.clone(),
-        values: Vec::with_capacity(rows),
+        values: Vec::with_capacity(count),
         failed: None,
+        rows,
     };
     let result = selection
         .fill(shape, output, labels, remaining, window)
@@ -428,14 +654,16 @@ fn window_result(
 }
 
 /// The values made from the rows of a query so far.
-struct Selection {
+struct Selection<'a> {
     /// The label of the rows, and of the values that a predicate compared.
     membership: TimedLabel,
     values: Vec<Datum>,
     failed: Option<UnavailableReason>,
+    /// The stored rows that the values refer to.
+    rows: &'a mut Rows,
 }
 
-impl Selection {
+impl Selection<'_> {
     fn observe(&mut self, label: &TimedLabel, labels: &mut LabelDictionary) -> Result<(), Refusal> {
         self.membership = join(labels, &self.membership, label)?;
         Ok(())
@@ -503,7 +731,10 @@ impl Selection {
                             Translation::Optional(_) | Translation::OptionalColumn(_)
                         ) =>
                     {
-                        missing = Datum::new(Value::Undefined, row.record.label.clone());
+                        let by = labels
+                            .observed(&row.record.label)
+                            .map_err(|_| Refusal::Refused)?;
+                        missing = Datum::new(Value::Undefined, labels.computed(&by));
                         &missing
                     }
                     Err(error) => return Err(error),
@@ -548,12 +779,39 @@ impl Selection {
             }
             let mut value = self.translate(source, &shape.value, labels, remaining)?;
             value.label = read(labels, &shape.value, &value, &row.record.label)?;
+            if let Translation::Row(stored) = &shape.value
+                && !matches!(*value.value, Value::Reason(_))
+            {
+                value = self.keep_row(value, stored, row.id)?;
+            }
             if shape.sequence {
                 value.set_occurrence(row.id, self.values.len() as u64);
             }
             self.values.push(value);
         }
         Ok(())
+    }
+
+    /// Keeps the fields of a stored row, and gives a reference to the row. The
+    /// reference has the label of the record, and so does the row's existence.
+    fn keep_row(&mut self, value: Datum, stored: &StoredRow, id: Id) -> Result<Datum, Refusal> {
+        let Value::Record(fields) = &*value.value else {
+            return Err(Refusal::InvalidInput);
+        };
+        let key = RowKey {
+            relation: stored.relation,
+            id,
+        };
+        let fields = fields
+            .iter()
+            .map(|(&field, value)| (FieldId(field), value.clone()))
+            .collect();
+        let existence = value.label.clone();
+        self.rows.insert(key.clone(), Row { existence, fields });
+        Ok(Datum::new(
+            Value::Reference(Reference::Row(key)),
+            value.label,
+        ))
     }
 
     /// Reports whether the window takes this item.
@@ -587,6 +845,46 @@ impl Selection {
     }
 }
 
+/// Whether a value refers to a stored row, or to a field of one.
+fn names_row(value: &Datum) -> bool {
+    let mut stack = vec![value];
+    while let Some(item) = stack.pop() {
+        if let Value::Reference(Reference::Row(_) | Reference::Field { .. }) = &*item.value {
+            return true;
+        }
+        stack.extend(item.value.children());
+    }
+    false
+}
+
+/// Gives new names to the rows that a value of another server refers to. That server
+/// chooses the identities, and one of them could be that of a row of the reader. An
+/// identity does not say its space yet (DATA-16), so each counts as a row of `space`,
+/// the space of the instance that gave the value. Its instances give a row the same
+/// name. The name is no secret, because `space` is known.
+pub fn rename(value: &mut Datum, space: &[u8; 32]) {
+    let identity = SpaceIdentity::new(space);
+    rename_in(value, &|id| {
+        let cause = Cause::Derived {
+            site: SiteId(*b"commonfabric/another-space/row/1"),
+            from: Derivation::Input(id),
+        };
+        mint(&identity, &cause)
+    });
+}
+
+/// Renames references without copying the contents of values that name no row.
+fn rename_in(value: &mut Datum, name: &impl Fn(Id) -> Id) {
+    if !names_row(value) {
+        return;
+    }
+    crate::instances::rename_references(value, &|reference| {
+        if let Reference::Row(key) | Reference::Field { row: key, .. } = reference {
+            key.id = name(key.id);
+        }
+    });
+}
+
 /// A cross-space transfer rebuilds nested values, even where the provider
 /// shared a child. Count each occurrence before copying the result.
 fn transfer_size(value: &Datum) -> Result<usize, Refusal> {
@@ -618,12 +916,16 @@ pub(crate) struct Answer {
 }
 
 impl QuerySource {
+    /// `audience` is the label of whatever the source answers. `direct` says
+    /// that it tells only who may read the source, and not also which instance
+    /// a private input names.
     pub fn new(
         plan: Rc<dyn SourcePlan>,
         world: World,
         session: Session,
         labels: Option<LabelDictionary>,
         audience: TimedLabel,
+        direct: bool,
     ) -> Self {
         Self {
             plan,
@@ -631,6 +933,7 @@ impl QuerySource {
             session,
             labels: labels.map(RefCell::new),
             audience,
+            direct,
             indexes: Default::default(),
         }
     }
@@ -696,6 +999,8 @@ impl QuerySource {
             // here too.
             let result = Evaluator {
                 isolated: reader.isolated,
+                unread_as_pending: reader.unread_as_pending,
+                needed_unread: reader.needed_unread,
                 provider_indexes: Some(Lookup {
                     query: view.query,
                     plan: &plan,
@@ -750,6 +1055,7 @@ impl QuerySource {
                 dictionary,
                 remaining,
                 window.as_ref(),
+                &mut Rows::new(),
             )?;
             sized(answer, dictionary)
         };
@@ -764,7 +1070,7 @@ impl QuerySource {
                 .map_err(FailedRead::unread)?;
             evaluate(arg, &mut dictionary)
                 .and_then(|(value, bytes)| {
-                    let plain = crate::across::unrestricted(&value, &dictionary);
+                    let plain = self.direct && crate::across::unrestricted(&value, &dictionary);
                     transfer_observing(&value, &dictionary, labels, &self.audience)
                         .map(|value| (value, bytes, plain))
                         .map_err(|refusal| {
@@ -775,8 +1081,7 @@ impl QuerySource {
         } else {
             let (mut value, bytes) = evaluate(argument, labels)
                 .map_err(|failed| failed.beside(labels, &self.audience))?;
-            value.label = labels
-                .observe(&value.label, &self.audience)
+            value.label = cfc::observe(labels, &value.label, &self.audience)
                 .map_err(|_| FailedRead::after(Refusal::Refused, Err(Refusal::Refused)))?;
             (value, bytes, false)
         };
@@ -826,6 +1131,68 @@ mod tests {
         assert_eq!(unknown.label, Err(Refusal::Refused));
     }
 
+    /// The new identity depends on the row and on its space.
+    #[test]
+    fn a_row_that_another_server_names_gets_an_identity_of_its_own() {
+        let public = LabelDictionary::new().public();
+        let datum = |value| Datum::new(value, public.clone());
+        let key = |n: u8| crate::RowKey {
+            relation: RelationId(1),
+            id: Id::from_bytes([n; 32]),
+        };
+        let row = |n| datum(Value::Reference(Reference::Row(key(n))));
+        let field = datum(Value::Reference(Reference::Field {
+            row: key(1),
+            field: FieldId(0),
+            writable: true,
+        }));
+        let record = datum(Value::Record([(0, row(1))].into_iter().collect()));
+        let value = datum(Value::Array(vec![
+            row(1),
+            row(2),
+            field,
+            datum(Value::Some(row(1))),
+            record,
+            datum(Value::Object(vec![("line".into(), row(1))])),
+            datum(Value::Set(vec![row(1)])),
+            datum(Value::Map(vec![(row(1), row(2))])),
+            datum(Value::Union {
+                tag: 0,
+                payload: row(1),
+            }),
+            datum(Value::Reference(Reference::Pattern {
+                use_id: SubPlanUseId(0),
+                bindings: [(InputId(0), row(1))].into_iter().collect(),
+            })),
+        ]));
+        let named = |route: &[u8]| {
+            let mut value = value.clone();
+            for &space in route {
+                rename(&mut value, &[space; 32]);
+            }
+            let (mut keys, mut stack) = (vec![], vec![&value]);
+            while let Some(item) = stack.pop() {
+                if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
+                    &*item.value
+                {
+                    assert_eq!(key.relation, RelationId(1));
+                    keys.push(key.id);
+                }
+                stack.extend(item.value.children());
+            }
+            keys.sort();
+            keys.dedup();
+            assert_eq!(keys.len(), 2, "{keys:?}");
+            keys
+        };
+        assert_eq!(named(&[8]), named(&[8]));
+        // A row passed to another server and back stays a foreign row.
+        let mut all = [named(&[]), named(&[8]), named(&[9]), named(&[8, 9])].concat();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 8, "{all:?}");
+    }
+
     #[test]
     fn an_optional_array_column_distinguishes_absence_from_a_present_empty_array() {
         let mut labels = LabelDictionary::new();
@@ -852,10 +1219,12 @@ mod tests {
                 cursors: Default::default(),
             };
             assert!(matches!(
-                result(&shape, &output, None, &mut labels, &mut 0).map_err(|e| e.refusal),
+                result(&shape, &output, None, &mut labels, &mut 0)
+                    .map(|(value, _)| value)
+                    .map_err(|e| e.refusal),
                 Err(Refusal::Limit)
             ));
-            let projected = result(&shape, &output, None, &mut labels, &mut 10).unwrap();
+            let (projected, _) = result(&shape, &output, None, &mut labels, &mut 10).unwrap();
             if present {
                 assert!(
                     matches!(&*projected.value,Value::Some(v) if matches!(&*v.value,Value::Array(a) if a.is_empty()))
@@ -942,7 +1311,7 @@ mod tests {
                 cursors: Default::default(),
             };
             let floor = Some(&declared);
-            let result = result(&shape, &output, floor, &mut labels, &mut 20).unwrap();
+            let (result, _) = result(&shape, &output, floor, &mut labels, &mut 20).unwrap();
             let people = match &*result.value {
                 Value::Array(items) => items.clone(),
                 Value::Some(person) => vec![person.clone()],
@@ -972,7 +1341,7 @@ mod tests {
     fn a_selected_record_keeps_absent_fields_and_the_label_of_each_value() {
         use commonfabric_core_kernel::{IntegrityAtom, Label};
         let mut labels = LabelDictionary::new();
-        let mut label = |reader: &str, authored: bool| {
+        let mut label = |reader: &str| {
             let represents = IntegrityAtom::RepresentsPrincipal {
                 subject: reader.into(),
             };
@@ -980,8 +1349,7 @@ mod tests {
                 sender: reader.into(),
                 message_id: None,
             };
-            let mut integrity = vec![represents];
-            integrity.extend(authored.then_some(author));
+            let integrity = vec![represents, author];
             let confidentiality = vec![vec![Atom::User(reader.into())]];
             labels
                 .intern(Label {
@@ -991,11 +1359,10 @@ mod tests {
                 .unwrap()
         };
         let [whole, presence, inner, load, dropped] =
-            ["whole", "presence", "inner", "load", "dropped"].map(|name| label(name, true));
-        let bare_whole = label("whole", false);
-        let joined = labels.join_ids(&inner, &presence).unwrap();
-        let bare_joined = labels.without_authorship(&joined).unwrap();
-        let bare_inner = labels.without_authorship(&inner).unwrap();
+            ["whole", "presence", "inner", "load", "dropped"].map(&mut label);
+        let bare_whole = labels.join_ids(&whole, &whole).unwrap();
+        let bare_joined = labels.join_ids(&inner, &presence).unwrap();
+        let bare_inner = labels.join_ids(&inner, &inner).unwrap();
         let record = |fields: Vec<(u32, Datum)>, label: &TimedLabel| {
             Datum::new(Value::Record(fields.into_iter().collect()), label.clone())
         };
@@ -1208,12 +1575,29 @@ mod tests {
             (&one, None, 100, &alice),
             (&own, None, 0, &public),
         ] {
-            let failed =
-                window_result(shape, &output, None, &mut labels, &mut { fuel }, window).err();
+            let failed = window_result(
+                shape,
+                &output,
+                None,
+                &mut labels,
+                &mut { fuel },
+                window,
+                &mut Rows::new(),
+            )
+            .err();
             let label = failed.map(|failed| failed.label.unwrap().unwrap());
             assert_eq!(label.as_ref(), Some(expected), "{fuel}");
         }
-        let answer = window_result(&own, &output, None, &mut labels, &mut 8, None).unwrap();
+        let answer = window_result(
+            &own,
+            &output,
+            None,
+            &mut labels,
+            &mut 8,
+            None,
+            &mut Rows::new(),
+        )
+        .unwrap();
         assert_eq!(read_label(&answer, &mut labels), Ok(both));
     }
 
@@ -1340,33 +1724,135 @@ mod tests {
                 existence: public.clone(),
                 cursors: Default::default(),
             };
-            let result = window_result(shape, &output, floor, &mut labels, &mut { fuel }, window);
+            let result = window_result(
+                shape,
+                &output,
+                floor,
+                &mut labels,
+                &mut { fuel },
+                window,
+                &mut Rows::new(),
+            );
             let label = result.map_err(|failed| failed.label.unwrap().unwrap());
             assert_eq!(label.as_ref().unwrap_err(), expected, "{fuel}");
         }
     }
 
+    fn verified(source: &str) -> Rc<commonfabric_core_verify::InstalledPlan> {
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&CompileRequest {
+            entry: "main.ts".into(),
+            modules: [("main.ts".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        })
+        else {
+            panic!("{source}")
+        };
+        let (_, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+        let plan = commonfabric_core_verify::InstalledPlan::install(&compiled.plan_bytes, hash);
+        Rc::new(plan.unwrap())
+    }
+
+    /// Another instance says that it needed the result of a call that the reader
+    /// may not read. When the reader asks again, that call reads as pending.
+    #[test]
+    fn a_query_of_another_instance_reads_a_withheld_call_as_its_reader_does() {
+        let provider = verified(
+            r#"import {handler, once, pattern, type PatternState} from "@commonfabric/pattern-language";
+type State = {title: string};
+const keep = handler<{note: string}, State>(({note}, s) => { s.title = note; });
+export const Page = pattern((s: PatternState<State>) => {
+  const kept = keep(s);
+  return {kept, detail: (q: {text: string}) => ({text: once(kept, {note: "x"}).pending ? q.text : "kept"})};
+});"#,
+        );
+        let reader = verified(
+            r#"import {pattern, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Card = {detail: (q: {text: string}) => {text: string}};
+export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
+  shown: s.card.detail({text: "waiting"}).text,
+}));"#,
+        );
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let [clearance, private] = ["reader", "other"].map(|name| Atom::User(name.into()));
+        let clearance = Clearance::new(
+            &make_principal(0, &[clearance]),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
+        let private = Label {
+            confidentiality: vec![vec![private]],
+            integrity: vec![],
+        };
+        let private = labels.intern(private).unwrap();
+        let session = Session::authenticated(
+            "reader".into(),
+            public.clone(),
+            clearance,
+            vec![1],
+            vec![],
+            0,
+        );
+        let finished = Datum::new(Value::Bool(false), public.clone());
+        let output = Datum::new(Value::Record([(1, finished)].into()), private);
+        let rule = *provider.verified().rules.keys().next().unwrap();
+        let state = RowKey {
+            relation: RelationId(rule.0),
+            id: crate::issues::held(rule, Id::from_bytes([0; 32])),
+        };
+        let mut world = World::default();
+        let row = crate::Row {
+            existence: public.clone(),
+            fields: [(FieldId(11), output)].into(),
+        };
+        world.rows.insert(state, row);
+        let source = QuerySource::new(provider, world, session.clone(), None, public.clone(), true);
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let reader = reader.verified();
+        let contract = reader.interface.requires.values().next().unwrap();
+        let method = *contract.queries.keys().next().unwrap();
+        let world = World::default();
+        let (bindings, authority) = Default::default();
+        let text = Datum::new(Value::Text("waiting".into()), public.clone());
+        let args = [Datum::new(
+            Value::Record([(0, text)].into()),
+            public.clone(),
+        )];
+        for unread_as_pending in [false, true] {
+            let needed = std::cell::Cell::new(false);
+            let evaluator = Evaluator {
+                isolated: true,
+                unread_as_pending,
+                needed_unread: Some(&needed),
+                ..Evaluator::new(&reader, &world, &session, &identity, &bindings, &authority)
+            };
+            let member = Member::Method(method);
+            let answer = source.call(
+                &evaluator,
+                contract,
+                member,
+                &args,
+                &mut labels,
+                &mut 1_000_000,
+            );
+            let answer = answer.ok().unwrap().value;
+            let waiting = Value::Text("waiting".into());
+            let shown = matches!(&*answer.value, Value::Record(fields)
+                if fields.get(&0).is_some_and(|text| *text.value == waiting));
+            assert_eq!(shown, unread_as_pending);
+            assert_eq!(needed.get(), !unread_as_pending);
+        }
+    }
+
     #[test]
     fn a_reader_pays_for_a_query_of_another_instance_that_fails() {
-        let verified = |source: &str| {
-            let CompileResponse::Analyzed {
-                executable: Some(compiled),
-                ..
-            } = compile_in_process(&CompileRequest {
-                entry: "main.ts".into(),
-                modules: [("main.ts".into(), source.into())].into(),
-                lock: None,
-                edits: Default::default(),
-                lock_mode: LockMode::Init,
-                limits: Default::default(),
-            })
-            else {
-                panic!("{source}")
-            };
-            let (_, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
-            let plan = commonfabric_core_verify::InstalledPlan::install(&compiled.plan_bytes, hash);
-            Rc::new(plan.unwrap())
-        };
         let provider = verified(
             r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
 const count = (text: string): number => {
@@ -1395,6 +1881,7 @@ export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
                 &make_principal(0, &[Atom::User("reader".into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],
@@ -1407,6 +1894,7 @@ export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
             session.clone(),
             None,
             public.clone(),
+            true,
         );
         let reader = reader.verified();
         let contract = reader.interface.requires.values().next().unwrap();
@@ -1557,6 +2045,7 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
                 &make_principal(0, &[Atom::User("reader".into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],
@@ -1708,6 +2197,7 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
                 &mut labels,
                 &mut 100_000_000,
                 Some(&window),
+                &mut Rows::new(),
             )
             .unwrap();
             let bytes = transfer_size(&selected).unwrap();
@@ -1774,6 +2264,35 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
     }
 
     #[test]
+    fn a_single_unavailable_row_keeps_its_reason() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let reason = Value::Reason(UnavailableReason::Syncing);
+        let output = QueryOutput {
+            existence: public.clone(),
+            rows: vec![OutputRow {
+                id: Id::from_bytes([1; 32]),
+                record: Datum::new(reason.clone(), public),
+                order: Rc::new(crate::runtime::QueryOrder::Ordinal(0)),
+            }],
+            cursors: Default::default(),
+        };
+        let shape = MemberResult {
+            view: ViewId(0),
+            column: None,
+            value: Translation::Row(StoredRow {
+                relation: RelationId(1),
+                columns: vec![],
+            }),
+            sequence: false,
+            wrap: false,
+        };
+        let (value, rows) = result(&shape, &output, None, &mut labels, &mut 100).unwrap();
+        assert_eq!(*value.value, reason);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
     fn each_value_of_a_list_has_the_label_of_all_its_rows() {
         let mut labels = LabelDictionary::new();
         let public = labels.public();
@@ -1800,7 +2319,7 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
             sequence: true,
             wrap: false,
         };
-        let list = result(&shape, &output, None, &mut labels, &mut 100).unwrap();
+        let (list, _) = result(&shape, &output, None, &mut labels, &mut 100).unwrap();
         let Value::Array(values) = &*list.value else {
             panic!("{list:?}");
         };
@@ -1846,13 +2365,91 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
             filter: Some((0, &Text::from("a"))),
         };
         for (shape, output) in [(&shape, &listed), (&column, &stored)] {
-            let list =
-                window_result(shape, output, None, &mut labels, &mut 100, Some(&window)).unwrap();
+            let list = window_result(
+                shape,
+                output,
+                None,
+                &mut labels,
+                &mut 100,
+                Some(&window),
+                &mut Rows::new(),
+            )
+            .unwrap();
             let Value::Array(values) = &*list.value else {
                 panic!("{list:?}");
             };
             let found: Vec<_> = values.iter().map(|value| &value.label).collect();
             assert_eq!((&list.label, found), (&own, vec![&own]));
         }
+    }
+
+    /// Rows of another space get names of their own, also where one row names
+    /// another. The reader keeps a row that it has itself.
+    #[test]
+    fn received_rows_do_not_replace_those_of_the_reader() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let key = |n: u8| RowKey {
+            relation: RelationId(1),
+            id: Id::from_bytes([n; 32]),
+        };
+        let link = |key: RowKey| Datum::new(Value::Reference(Reference::Row(key)), public.clone());
+        let row = |value: Datum| Row {
+            existence: public.clone(),
+            fields: [(FieldId(0), value)].into(),
+        };
+        let text = |text: &str| Datum::new(Value::Text(text.into()), public.clone());
+        let rows = Rows::from([(key(1), row(link(key(2)))), (key(2), row(text("given")))]);
+
+        let handles = [Id::from_bytes([8; 32]), Id::from_bytes([9; 32])];
+        let [first, second] = handles.map(|handle| {
+            let mut value = Datum::new(Value::Array(vec![link(key(1))]), public.clone());
+            let mut rows = rows.clone();
+            rename_rows(&mut value, &mut rows, handle);
+            let mut named = Vec::new();
+            named_rows(&value, &mut named);
+            let [name] = named.as_slice() else {
+                panic!("{named:?}")
+            };
+            named_rows(&rows[name].fields[&FieldId(0)], &mut named);
+            assert_eq!(rows[&named[1]], row(text("given")));
+            assert!(!rows.contains_key(&key(1)) && !rows.contains_key(&key(2)));
+
+            // A row that did not come with the value could be one of the reader's.
+            let place = Reference::Field {
+                row: key(3),
+                field: FieldId(0),
+                writable: true,
+            };
+            let place = Datum::new(Value::Reference(place), public.clone());
+            for foreign in [link(key(3)), place] {
+                let mut value = foreign.clone();
+                rename_rows(&mut value, &mut Rows::new(), handle);
+                assert_ne!(value, foreign);
+            }
+            named
+        });
+        assert!(first.iter().all(|name| !second.contains(name)));
+
+        let session = Session::authenticated(
+            "ada".into(),
+            public.clone(),
+            Clearance::new(
+                &make_principal(0, &[Atom::User("ada".into())]),
+                &[],
+                MemoPosition::default(),
+                None,
+            ),
+            vec![],
+            vec![],
+            0,
+        );
+        let mut world = World::default();
+        world.rows.insert(key(2), row(text("mine")));
+        receive(&mut world, &session, handles[0], rows, &mut labels).unwrap();
+        let read = |n| world.referenced(&session, &key(n)).unwrap().clone();
+        assert_eq!(read(1), row(link(key(2))));
+        assert_eq!(read(2), row(text("mine")));
+        assert!(!world.references.contains_key(&key(2)));
     }
 }

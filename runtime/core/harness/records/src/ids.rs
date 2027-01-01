@@ -369,6 +369,11 @@ impl Class {
         Self::named("evidence")
     }
 
+    /// A tool's recipient may not read the conversation (AGENT-56).
+    pub fn label() -> Self {
+        Self::named("label")
+    }
+
     /// The server rejected an event the model can correct (TOOL-18).
     pub fn invalid() -> Self {
         Self::named("invalid")

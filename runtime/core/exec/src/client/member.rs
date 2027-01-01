@@ -25,6 +25,8 @@ pub struct Request<'a> {
     pub interface: InterfaceId,
     pub mounts: BTreeMap<Id, (Id, ViewId)>,
     pub viewer: String,
+    pub clearance: &'a Clearance,
+    pub display: &'a Clearance,
     pub time: u64,
     pub identity: &'a SpaceIdentity,
 }
@@ -59,6 +61,7 @@ pub(super) fn project(
     source: &[crate::eval::OutputRow],
     output: &mut views::Output,
     labels: &LabelDictionary,
+    display: &Clearance,
 ) -> Result<(), Refusal> {
     let plan = evaluator.plan();
     let query = &plan.queries[&plan.views[&view].query];
@@ -152,6 +155,8 @@ pub(super) fn project(
         source.project(
             Request {
                 reader: plan,
+                clearance: evaluator.session.clearance(),
+                display,
                 input,
                 interface,
                 mounts,
@@ -204,14 +209,15 @@ pub fn inputs(
                 });
             }
         }
-        let output = evaluator.read_view(id, &[], None, labels, BUDGET, &mut counters)?;
+        let mut output = evaluator.read_view(id, &[], None, labels, BUDGET, &mut counters);
         if let Some(w) = window {
-            Ok(evaluator
-                .template_window(def.query, w, &[], &output, labels, BUDGET, &mut counters)?
-                .rows)
-        } else {
-            Ok(output.rows)
+            output = output.and_then(|rows| {
+                evaluator.template_window(def.query, w, &[], &rows, labels, BUDGET, &mut counters)
+            });
         }
+        let readers = [evaluator.session.clearance(), display];
+        let output = counters.listed(output, readers, labels)?;
+        Ok(output.map(|output| output.rows))
     })?;
     if fields.is_empty() {
         return Ok(Default::default());

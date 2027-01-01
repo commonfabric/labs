@@ -7,10 +7,17 @@ shown to them. This carries out statements 1 to 4 of the guide.
 
 **Assumes:**
 
+- Decided by the owner: somebody who joins a space later may find out that
+  something from another space, which they may not read, was written there, and
+  not what ([Target](#target)).
 - A field that declares no readers stores a private value, and the value keeps
   its limits (statement 3). If not, leave out change 5.
 - What decides _whether_ or _where_ something is written must be readable by the
   readers of the field (statement 2). If not, its label has to change.
+- Decided by the owner: a value whose readers are declared keeps only these when
+  it leaves the space, and does not get `Space(here)`. So Dan still reads a copy
+  of a private note after leaving the space that it came from
+  ([plan 16](16-groups.md), decision 15).
 - Decided by the owner, for 3b: an answer about membership from another server
   holds for one day.
 
@@ -23,8 +30,8 @@ is class 0, in memory `LabelDictionary::public()`.
 | --- | --- |
 | `cfc::resolve` (`exec/src/cfc/mod.rs`): `None => public` for a relation, field or existence without a declaration | constants of the plan, the clock |
 | `World::my_role`, local case (`exec/src/runtime/membership.rs`) | a declared empty list, such as `MaxConfidentiality<T, readonly []>` |
-| New instances: `first_rows` (`server/src/exec_core/composition/mod.rs`) and its copy in `directory/application/compose.rs` refuse any other label; `roles_with_references` (`application/inputs.rs`), through `LabelStore::is_public` | HTTP requests: `Request::public` (`exec/src/outbox/native.rs`), `exec/src/runtime/machine/operations.rs`, `server/src/exec_core/outbox.rs`, `server/src/directory/application/demand.rs` |
-| `target.existence != Default::default()` in `compose.rs` and `visible` in `directory/remote.rs` | `links::can_release` (`kernel/src/links.rs`), with `LinkAudience` (`exec/src/client/views.rs`) to compensate; component properties (`exec/src/cfc/sinks.rs`, `check_public` in `compiler/src/flow.rs`) |
+| New instances: `first_rows` (`server/src/exec_core/composition/mod.rs`) and its copy in `directory/application/compose.rs` refuse any other label; `roles_with_references` (`application/inputs.rs`), through `LabelStore::is_public` | HTTP requests to an `everyone` service. `Request::of_page` and `Request::of_handler` (`exec/src/outbox/native.rs`) encode the payload. `LabelDictionary::may_send` (`kernel/src/denied.rs`) checks the request label for the person and the service |
+| `target.existence != Default::default()` in `compose.rs` and `visible` in `directory/remote.rs` | `links::may_follow` (`kernel/src/links.rs`), which refuses every composed web address; component properties (`exec/src/cfc/sinks.rs`, `check_public` in `compiler/src/flow.rs`) |
 
 **A value that leaves its space gets a list of people.** `members_label`
 (`server/src/directory/views.rs`) makes one clause with every reader, or the
@@ -34,9 +41,11 @@ empty label if everyone may read. A copy keeps the list of that day.
 `exec/src/runtime/`, and the same in `reference/src/plan_exec/`). `use_label`
 (reference: `use_read_label`) adds the label of every stored value that a
 handler reads to the branch label, or refuses the read. `inspect` does so for
-every value that is written, and charges for its bytes. `commit` joins all
+every value that is written, and charges for its bytes. `commit` joins all these
 labels into every write, and `admit` compares that with the field's ceiling,
-which is empty without a declaration.
+which is empty without a declaration. The label of a value that a write replaces
+is joined only for a `Text` and where the value can belong to another person
+(`observes_replaced`).
 
 An event is stored as a whole or not at all. So if private data can make a write
 or the run fail, the other writes show that it did not. The label of a value
@@ -58,8 +67,10 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   `Space(S)`. `Unknown` names a space to ask about. If everyone may read S,
   every principal, and a request with none, is `Reader` of S. When that role is
   removed, copies elsewhere close too.
-- `cfc::resolve` gives a place without a declaration the label `Space(here)`.
-  Declared readers apply in addition, as now. A declared empty list means
+- `cfc::resolve` gives a place without a declaration the label `Space(here)`. A
+  place that declares its readers gets only these. Whether the reader has a role
+  in the space is checked for the session, beside the label
+  ([plan 16](16-groups.md#who-gets-an-answer)). A declared empty list means
   everyone.
 - **The short form at rest is the declaration.** A stored class says what the
   value adds to the label of its place; `declare` adds the rest at a read. A
@@ -70,8 +81,28 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   where, and has to fit the declared label of the place.
 - **The label of a value joins the control label of every write of the event**
   if a field can refuse the value, unless the declarations of all sources show
-  that it fits and it is stored without a further limit. The same applies if its
+  that it fits and it is stored without a further limit. The label of the stored
+  value does not count for this exception. The value's label also joins if its
   size or content sets what the run costs. Passing it on costs a constant.
+- **What decided a write fits a place if everybody who may read the place may
+  read it too.** So `Space(A)` fits a place in B if each of its readers also
+  reads A when the write is decided. Example: Ana and Ben share their orders
+  and, in another space, a shopping list, and a rule of the list adds an item
+  for each order. If Carl may read the list and not the orders, the rule's write
+  is refused with this reason. Two declarations change that. If the label of the
+  orders has a rule that releases them to the readers of the list (`PolicyOf`),
+  the item is stored and Carl sees it. If the list has `AllowListingSkip` and
+  the runtime chooses the key of the new row, the item is stored and Carl does
+  not see it. The release of plan 3 does not help, because nobody presses. An
+  item keeps `Space(Orders)` in its label. So if Carl later joins a list without
+  either declaration, they read "Not shown to you" in its place. From that Carl
+  learns that something from a space that they may not read was written there,
+  and never what. An author who wants to hide this too declares the orders as a
+  limit of the list. Then Carl reads "Not shown to you" with and without orders.
+  Of these three declarations an author can write only `AllowListingSkip` today.
+  The compiler accepts a release only to the readers of the space that the
+  policy is in (`compiler/src/types/exchange.rs`), and no space as a limit in
+  `Confidential`. Change 6 gives the other two a form in the language.
 
 ## Changes
 
@@ -79,9 +110,8 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
 `can_access`, and the case `Unknown` in `Access` (`kernel/src/denied.rs`), which
 `check_read` and `may_send` (plan 6) return. With the memberships, `can_write`
 lets `Space(T)` into a field declared for Ana if Ana reads T. Encode the atom in
-`store/src/labels/codec.rs`, `protocol/src/payload/evidence.rs` and
-`exec/src/remote/wire.rs` (not in the last one if change 10 of plan 9 has
-landed). _Tests:_ kernel vectors for one clause, alternatives with a user, two
+`store/src/labels/codec.rs` and `protocol/src/payload/evidence.rs`.
+_Tests:_ kernel vectors for one clause, alternatives with a user, two
 spaces, a missing answer. +350 −60. _Person:_ nothing, as in 2 and 3a.
 
 **2. Data of a space carries the clause in memory.** `resolve` and `my_role` use
@@ -89,13 +119,22 @@ spaces, a missing answer. +350 −60. _Person:_ nothing, as in 2 and 3a.
 already has. Remove what passes `Atom::SpaceReader` on: `take_reader`,
 `with_release_reader`, `policy_space`. Every check for the empty label (see the
 table) asks one kernel function whether the label fits `Space(here)`. Plans 3
-and 6 replace those checks and `LinkAudience`. `sender_may_read_row` keeps using
-the stored label alone, because the `sender` role cannot read the space. Until
+and 6 replace those checks, and change 3 of plan 14 replaces `may_follow`.
+In `may_follow`, a typed address with the limit `Space(here)` leaves for whoever
+may read this space. A web address that code composed stays refused until change
+3 of plan 14, which lets it leave if its labels admit everyone. With this change
+the labels say so for a value of a private space too. A constant of the plan
+that is drawn for a row of this space gets `Space(here)` from the row. Its link
+opens today, and goes on opening: for a constant, `may_follow` accepts that
+limit until change 3 of plan 14.
+`sender_may_read_row` keeps using the stored label alone, because the `sender`
+role cannot read the space. Until
 change 4, the callers of `members_label` replace `Space(here)` by the list of
 people, also inside a clause with alternatives: `User(Ana) or Space(here)`
-becomes Ana or one of the list. Whichever of this change and plan 6, change 2a
-lands second removes the condition of plan 6, change 1, that an `everyone`
-service takes requests only from a space that everybody may read.
+becomes Ana or one of the list. This change also removes the condition of
+LABEL-8 that an `everyone` service takes requests only from a space that
+everybody may read (`SinkSpec::serves`). `may_send` still compares the label of
+the value with everyone.
 
 _Exported policies:_ `resolve` takes the space of the instance as an argument
 that cannot be missing. `Space(here)` and the `PolicyRef.space` of an exported
@@ -107,6 +146,14 @@ on the server, from where `exec_core/composition` copies it, and `bind_space` in
 `exchange.rs` for the browser. `bind_space` goes too. Nothing under
 `server/src/directory` sets it. So on a space server a list with an exported
 policy is refused to everybody, also to its owner and while it is empty.
+
+_Views of the space itself:_ the rows of the members, the invitations and the
+history leave with an empty label today (`server/src/directory/views.rs`). The
+server states their label apart from them, in the description of the space
+(`space_label`), and only the harness joins the two, in `readers::govern`. From
+this change on, an empty label means everyone. So the server puts the label on
+the rows themselves: `Space(here)`, or their readers if only some members may
+read them, and `readers::govern` goes.
 
 _Agents:_ a session with an empty read bound now reads only what everyone may
 read. So the default profile (`harness/cf-harness/src/init.rs`) names its
@@ -132,17 +179,15 @@ into another space. In `server/tests/`, a list whose titles have the type
 rule of `patterns/examples/cfc-exchange-rules/direct-release.tsx`: the owner
 opens the page while the list is empty, adds a row and sees it. Another reader
 of the space sees it too, and a person with the role `sender` does not. Compare
-CPU for 1,000 rows (`server/tests/topics_scale.rs`). +380 −250. Depends on 1,
-labs#11075, and change 1 of plan 14 on every server.
+CPU for 1,000 rows (`server/tests/topics_scale.rs`). +380 −250. Depends on 1
+and labs#11075.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views
-that asked. Remove the role leases, which nothing uses: only
-`bind_remote_membership` adds one, and nothing calls it. That is `RoleLease`,
-`RoleCache`, `RoleCheck`, `Fence`, `bind_remote_membership`, and their test in
-`d51_cross_server.rs`. Between servers all stays as today: the list of people,
-and 15 seconds for exports (`LEASE`, `consumer/images.rs`). _Tests:_
-`server/tests/live_multi_space.rs`: joining, leaving. +250 −650. Depends on 2.
+that asked. [Plan 16](16-groups.md) adds groups to the same lookup. Between
+servers the list of people and 15 seconds for exports stay in effect
+(`LEASE`, `consumer/images.rs`). _Tests:_ `server/tests/live_multi_space.rs`:
+joining, leaving. +250 −650. Depends on 2.
 
 **3b. Membership on another server** comes with plan 9, change 6, and after 4.
 Add one question and one notice to the viewer's stream
@@ -157,35 +202,28 @@ a server that is away for less and for more than a day (test clock), a restart.
 +400 −150.
 
 **4. Values leave with the clause.** Every caller of `members_label` uses
-`Space(S)`, except toward another server (3b). The `audience` of `Exports` and
-`Foreign` goes. In `event/calls.rs`, `holds` and the comparison for `returned`
-go, and `added` is the one clause until plan 3 supplies the labels of arguments.
-_Tests:_ in `live_multi_space.rs`, with the place as a parameter: Ana copies a
-value of Family to a shared page. Cem joins Family and reads the copy; Dana
-leaves and does not. Copied back, the value is ordinary. The same with Ana's
-agent, and with a Family that everyone may read until that role is removed
-(`Request::public`). _Person:_ the first sentence of this plan. +250 −350.
-Depends on 3a.
-
-**5a. The store takes a copy of any size.** `commit_batch`
-(`server/src/directory/application/event.rs`) has no byte bound of its own, but
-the store undoes a commit of more than 48 MiB of changed pages (`COMMIT_PAGES`,
-`store/src/binding/mod.rs`), and the event is refused. A value over 512 bytes
-lies once in `blobs` under its hash, so a copy adds 512 bytes and the hash. Two
-things still grow with the text. The reference count lies in the row of the
-bytes, and going from 1 to 2 writes them again (`store/src/log/arguments.rs`):
-give it a table of its own. The text index is written in the same commit: repeat
-a commit that passes the bound without it, and fill it in parts, as after an
-upgrade (SEARCH-17). _Tests:_ `store/tests/sequencer.rs`: an event that copies
-100 texts of 1 MiB, all of them stored before, into a searched field is stored,
-and the search finds them. +250 −50. Depends on nothing.
+`Space(S)` for a value from a place without a declaration, and adds nothing to
+one whose readers are declared, except toward another server (3b). The
+`audience` of `Exports` and `Foreign` goes. In `event/calls.rs`, `holds` and the
+comparison for `returned` go. `added` is the one clause `Space(S)`, also for an
+argument whose readers are declared, until change 6 of plan 3 uses the labels of
+the arguments. _Tests:_ in `live_multi_space.rs`, with the place as a parameter:
+Ana copies a value of Family to a shared page. Cem joins Family and reads the
+copy; Dana leaves and does not. A page in Dana's Home that shows a note of
+Family which only Dana may read, and stores a copy of it without a call, still
+has the copy after that, and no longer the note. Copied back, the value is
+ordinary. The same with Ana's agent, and with a Family that everyone may read
+until that role is removed (`SinkSpec::serves` and `LabelDictionary::may_send`). _Person:_ the first sentence of
+this plan. +250 −350. Depends on 3a.
 
 **5. A write keeps the label of its value.** In both copies of the machine:
 
 - `use_label` and `inspect` add to the branch label only where a value decides:
   a condition, a lookup, a loop bound, an operand whose value can make an
   operation fail. Only there does `use_label` refuse, so Ben's "sort" no longer
-  fails on Ana's row.
+  fails on Ana's row. Inside a function that a policy names it refuses
+  only a list from which `AllowListingSkip` left rows out
+  ([plan 17](17-approved-functions.md), change 2).
 - Passing a value on, also into a store or a new record, charges a constant and
   adds nothing to `fuel_label`. For a stored field it is large enough that the
   fuel ends before the page bound (estimate: 128 units; measure it).
@@ -199,43 +237,85 @@ and the search finds them. +250 −50. Depends on nothing.
   the run, which covers a later `throw`; `fuel_label`, whether or not a bound
   was reached; the labels of values that a field could refuse.
 - `admit` checks the control label, and the value label only if the place
-  declares its readers. `WritePolicy::ceiling` becomes an `Option`, also in the
-  test runner (`execution.rs`, `effects.rs` in `workloads/src/pattern_test/`).
+  declares its readers. Where a value is replaced, the control label may instead
+  fit the label of the old value, which then joins it. `WritePolicy::ceiling`
+  becomes an `Option`, also in the test runner (`execution.rs`, `effects.rs` in
+  `workloads/src/pattern_test/`).
 
 In `compiler/src/flow.rs` and `verify/src/plan/flows.rs`, a destination without
 a declaration checks only `SinkBranch`, which includes the sources of amounts,
 and `SinkDestination` (PLAN-76). The verifier records the writes whose sources
 all declare fitting readers. The message for a refused write names the source
 and what helps: "`draft` decides what this handler stores. Declare its release,
-or store the result in a field whose readers may know it."
+or store the result in a field whose readers may know it." Today the compiler
+reports a private condition (D18), and says nothing about a text that is built
+from a private value, although the server refuses both beside a public write.
+With this change it reports both, because the length of the text sets an amount.
 
-_Tests:_ `exec/tests/execution/handler_admission.rs`, then the four places. Ana
+_Tests:_ `exec/tests/execution/handler_admission.rs`, then the five places. Ana
 pushes a private price and a public name; Ben reads the name, and can sort and
 remove. Ben receives the same for both values of a secret: the [example](#today)
 from a button, a query and a stored field; a shared write under a private
 condition, before a `throw`, or beside `note.repeat(n)` with a short and a long
 `note`. `mine = draft` beside a shared write is stored if `draft` declares Ana.
-A query that does not read the price stays on the index
-(`exec/src/eval/indexed.rs`) with 0, 1 and 100 private prices. _Person:_ the
-private price. +500 −250. Depends on 2, 5a, change 5 of plan 1 and change 1 of
-plan 4. Merge on the same day as plan 3, change 5: until then a button stores a
-private value that it passes on without its limits. Change 3 of plan 4 follows.
+If `secret` and `copied` both declare Ana, then beside `turns = turns + 1` in a
+public field `copied = secret` is stored, and until this change refused.
+`copied = secret + "!"` stays refused, also in a loop over rows, and so does
+`if (copied === "zzz") copied = "y"`. The compiler names the cause of both. A
+query that does not read the price stays on the index
+(`exec/src/eval/indexed.rs`) with 0, 1 and 100 private prices. In a shared field
+whose readers name the acting person, a private note of Ana's decides that
+something is written: refused if the field has Ben's value or none, and stored
+if it has Ana's. With `PerUser` it is stored in each case. A value without a
+name, from before change 1 of plan 13, counts as one that every reader of the
+space could read: refused in a shared space, and stored in a Home, which only
+its owner reads (`toggleTask` of Home on an old row). An event whose text
+only Ana may read replaces Ben's value there: stored, and until this change
+refused. In `live_multi_space.rs`, the rule that follows the orders, before and
+after Carl joins the list.
+
+_Before building it:_ find out who can read the spaces with private lists that
+are not a Home, such as those of the two inbox patterns of CFS. If somebody
+besides the owner can, a press that changes a row from before change 1 of plan
+13 would be refused there. Tell the owner of the project first, together with a
+way to give those rows the name of whoever they belong to.
+
+_Person:_ the private price. +500 −250. Depends on 2,
+3a and change 5 of plan 1. Merge on the same day as plan 3, change 5:
+until then a button stores a private value that it passes on without its limits.
+Change 3 of plan 4 follows.
+
+**6. An author can name the readers of another space.** `MembersOf<"orders">`
+stands in `Confidential` for "whoever may read the space of `orders`", an input
+that refers to an instance there. In a rule of `PolicyOf` it stands for the
+people to whom the rule releases. These are the two missing declarations of the
+[example](#target). Until they exist, the rule of the shopping list has only one
+way out, `AllowListingSkip`. [Plan 16](16-groups.md#open) uses the same form
+with a role, `MembersOf<"family", "writer">`. _Where:_
+`compiler/src/types/annotations.rs`, which gives the atom `Space(S)` of the
+input, `compiler/src/types/exchange.rs`, and the check of rules in the verifier.
+The refusal of the rule names both declarations. _Tests,_ in the five places:
+the example with Carl, once without a declaration and once with each of the
+three. _Person:_ an item for each order, in a list that more people read. +450
+−40. Depends on 4 and 5.
 
 ## Later
 
 When a real pattern meets the refusal of `x = condition ? next : x` under a
-private `condition`: let a conditional expression whose arms only compute a
-value add the label of the condition to its result, and not to the branch label.
+private `condition`, and at the latest with change 10 of plan 13, whose notice
+names this form: let a conditional expression add the label of the condition to
+its result, and not to the branch label. This holds if each arm only passes on a
+constant or a stored value. Otherwise an amount can depend on the condition.
 
 ## Stored data and running clients
 
-Class 0 means the label of the place, so stored rows need nothing. Opening a
-store moves the reference counts once (5a). A copy of a store under another
-space identifier (clone, branch, restore) changes who may read: whoever copies
-accepts that, or writes `Space(S)` into every such row. The update gate treats a
-pattern update that removes the space from a field's declared label as a release
-of all its values. Copies that list people keep it. Open pages need a reload
-after changes 2 and 4, and two servers that exchange data both need 3b.
+Class 0 means the label of the place, so stored rows need nothing. A copy of a
+store under another space identifier (clone, branch, restore) changes who may
+read: whoever copies accepts that, or writes `Space(S)` into every such row. The
+update gate treats a pattern update that removes the space from a field's
+declared label as a release of all its values. Copies that list people keep it.
+Open pages need a reload after changes 2 and 4, and two servers that exchange
+data both need 3b.
 
 ## Risks
 
@@ -259,15 +339,22 @@ after changes 2 and 4, and two servers that exchange data both need 3b.
 
 In XSPACE-65, an answer holds for the stated time, and only an act needs a fresh
 one. XSPACE-68 names the clause and not a list. PLAN-76, PLAN-80 and PLAN-87
-change with change 5, and CORE-73 (fuel) with its constant charge. STORE-76 and
-STORE-83 change with 5a. D12, LABEL-31 and PLAN-40 stay.
+change with change 5, and CORE-73 (fuel) with its constant charge. D12, LABEL-31 and PLAN-40 stay.
 
-CFC needs a ruling on §8.12.5 and on the open problem §14.3.5. _Proposed text:_
-"A store without an authored declaration has the declared component `Space(X)`
-of its space. No write changes it. A write stores the label of its value in the
-derived component. The confidentiality that decided whether the write happens,
-which path it changes, or what the attempt costs, MUST fit the declared
-component. If a declared component can refuse a value, what decided the value's
-label MUST fit the declared component of every store that the attempt writes.
-Otherwise the attempt is rejected, on every branch alike." §18.4.5 states how
-long a membership answer holds.
+CFC §8.12.5 gets the two labels of a write from
+[specs#173](https://github.com/commonfabric/specs/pull/173), which is open.
+Change 5 follows it in these points too:
+
+- An integrity floor, `maxConfidentiality` and a check of an opaque value can
+  refuse a value, so they count like a declaration of readers. They do not count
+  for a value that is passed on unchanged from a source with the same or a
+  stricter limit.
+- A private reason to write a field that names the acting person has to fit
+  without that person's clause, unless the value there is their own. In a part
+  of the store that each person has for themselves, it fits.
+- A private reason to add a row fits a collection that hides rows only if the
+  runtime chooses the row's key. Otherwise somebody who writes the same key
+  learns that there is one.
+
+It does not say yet that `Space(A)` can fit `Space(B)` through their members
+([Target](#target)). §18.4.5 states how long a membership answer holds.

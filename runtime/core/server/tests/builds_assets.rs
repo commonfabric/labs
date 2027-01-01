@@ -262,10 +262,13 @@ async fn check_asset(addr: SocketAddr, file: &Value) {
         "content-type: {}",
         file["contentType"].as_str().unwrap()
     )));
-    assert_eq!(
-        headers.contains("content-security-policy: default-src 'none'; script-src 'self' "),
-        file["name"] == "index.html"
-    );
+    for header in [
+        "content-security-policy: default-src 'none'; script-src 'self' ",
+        "referrer-policy: no-referrer",
+        "x-dns-prefetch-control: off",
+    ] {
+        assert_eq!(headers.contains(header), file["name"] == "index.html");
+    }
     assert_eq!(file["length"], response.len() - end);
     assert_eq!(
         file["sha256"],

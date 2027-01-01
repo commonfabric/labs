@@ -23,9 +23,6 @@ use crate::{
 pub const PROPOSALS_SOURCE: &str =
     include_str!("../../../../../patterns/system/proposals/main.tsx");
 pub const PROFILE_SOURCE: &str = include_str!("../../../../../patterns/system/profile/main.tsx");
-pub const REQUESTS_SOURCE: &str =
-    include_str!("../../../../../patterns/system/harness-requests/main.tsx");
-
 pub struct Pattern {
     pub request: CompileRequest,
     pub compiled: CompiledPlan,
@@ -34,7 +31,7 @@ pub struct Pattern {
 }
 
 impl Pattern {
-    fn compile(
+    pub(super) fn compile(
         modules: &[(&str, &str)],
         lineage: Option<[u8; 32]>,
         lock_edits: BTreeMap<String, LockEdits>,
@@ -64,6 +61,18 @@ impl Pattern {
             plan,
             lock_edits,
         }
+    }
+
+    /// Another version of a pattern, which some compiler made of `request`.
+    #[cfg(feature = "measure")]
+    #[doc(hidden)]
+    pub fn version(request: CompileRequest, compiled: CompiledPlan) -> HostResult<Self> {
+        Ok(Self {
+            plan: decode_executable(&compiled.plan_bytes)?,
+            request,
+            compiled,
+            lock_edits: BTreeMap::new(),
+        })
     }
 
     /// Selects only the declared lock edits whose targets remain active in `lock`.
@@ -105,6 +114,13 @@ impl Pattern {
         applicable
     }
 
+    /// The name that the pattern's source declares.
+    pub fn name(&self) -> &str {
+        // The lock names the declaration `entry#Name`.
+        let root = &self.compiled.root;
+        root.rsplit('#').next().unwrap_or(root)
+    }
+
     pub fn hash(&self) -> PlanHash {
         PlanHash(self.compiled.plan_hash)
     }
@@ -136,6 +152,10 @@ pub static HOME_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
                 include_str!("../../../../../patterns/system/home/main.tsx"),
             ),
             (
+                "asks.tsx",
+                include_str!("../../../../../patterns/system/home/asks.tsx"),
+            ),
+            (
                 "cards.tsx",
                 include_str!("../../../../../patterns/system/home/cards.tsx"),
             ),
@@ -146,6 +166,10 @@ pub static HOME_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
             (
                 "model.ts",
                 include_str!("../../../../../patterns/system/home/model.ts"),
+            ),
+            (
+                "saved-pieces.ts",
+                include_str!("../../../../../patterns/system/home/saved-pieces.ts"),
             ),
         ],
         Some(HOME_LINEAGE),
@@ -163,19 +187,26 @@ pub static PROFILE_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::compile(
         &[("main.tsx", PROFILE_SOURCE)],
         Some(content_hash(br#"["Profile"]"#)),
-        BTreeMap::new(),
+        BTreeMap::from([(
+            "handlers".into(),
+            LockEdits {
+                retire: vec!["entry#visibilityChanged".into()],
+                ..Default::default()
+            },
+        )]),
     )
 });
-pub static REQUESTS: LazyLock<Pattern> =
-    LazyLock::new(|| Pattern::compile(&[("main.tsx", REQUESTS_SOURCE)], None, BTreeMap::new()));
-
+pub(crate) mod defaults;
 mod publication;
 pub(crate) use publication::publish;
+#[cfg(feature = "measure")]
+#[doc(hidden)]
+pub use publication::{publish_at, published};
 
 /// Whether an installation without a directory runs `plan` as an instance of
 /// its own beside the root.
 pub(crate) fn standalone(plan: PlanHash) -> bool {
-    plan == PROPOSALS.hash() || plan == REQUESTS.hash()
+    plan == PROPOSALS.hash()
 }
 
 /// One release of the deployment's own Proposals pattern (EFFECT-54).
@@ -289,18 +320,13 @@ static CURRENT: LazyLock<Proposals> = LazyLock::new(|| {
     Proposals::new(PROPOSALS.hash(), &PROPOSALS.plan, lock)
 });
 
-/// Whether the server has a rule of its own for the verb that `surface` names.
-pub(super) fn decides(surface: &Surface) -> bool {
-    let mut decisions = CURRENT.decisions.iter();
-    decisions.any(|d| (&d.plan, d.kind, d.verb) == (&surface.plan, surface.kind, surface.verb))
-}
-
 /// The plans whose verbs the server binds to rules of its own. A Home can
 /// run an earlier release of the Proposals pattern than the one in this
 /// server, and the same rules apply to it.
 #[derive(Default)]
 pub struct Supplied {
     earlier: OnceLock<Vec<Proposals>>,
+    refused: OnceLock<BTreeMap<String, String>>,
 }
 
 impl Supplied {
@@ -312,8 +338,15 @@ impl Supplied {
         self.earlier.get()?.iter().find(|r| r.plan == plan)
     }
 
+    /// The system patterns that this server could not update at its start, each
+    /// with the rule that refused the update. Their installed versions stay in
+    /// use.
+    pub(crate) fn refused(&self) -> Option<&BTreeMap<String, String>> {
+        self.refused.get().filter(|refused| !refused.is_empty())
+    }
+
     pub(crate) fn contains(&self, plan: PlanHash) -> bool {
-        plan == REQUESTS.hash() || self.proposals(plan).is_some()
+        self.proposals(plan).is_some()
     }
 
     /// Adds every release of the pattern that this deployment published. Only
@@ -350,28 +383,18 @@ impl Supplied {
     }
 }
 
-/// EFFECT-54. A deployment can configure another verb of the same plan as
-/// reviewed. Its gesture still signs a nonce from the server.
+/// EFFECT-54. The same decisions need a press across releases.
 #[test]
 fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
     let earlier = publication::edited(&[("    expire: expire(", "    withdraw: expire(")]);
     let releases = [&*PROPOSALS, &earlier];
     assert_ne!(releases[0].hash(), releases[1].hash());
-    let propose = releases.map(|pattern| Surface {
-        plan: hex(&pattern.hash().0),
-        kind: super::SurfaceKind::Verb,
-        verb: pattern.verb("propose"),
-        template: hex(&[2; 32]),
-        action: "Propose".into(),
-        purpose: "propose".into(),
-        inputs: BTreeMap::new(),
-    });
     let lock = &earlier.compiled.updated_lock;
     let release = Proposals::new(earlier.hash(), &earlier.plan, lock);
     let policy = super::CreationPolicy {
-        reviewed_actions: propose.into(),
         supplied: Supplied {
             earlier: vec![release].into(),
+            ..Default::default()
         }
         .into(),
         ..Default::default()
@@ -379,7 +402,7 @@ fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
     for (pattern, last) in releases.into_iter().zip(["expire", "withdraw"]) {
         let view = |name| {
             let surface = policy.surface(pattern.hash(), pattern.verb(name), None);
-            surface.unwrap().1
+            surface.and_then(|binding| binding.1)
         };
         assert_eq!(view("propose"), None);
         for name in ["approve", "reject", last] {

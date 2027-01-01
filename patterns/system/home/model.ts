@@ -14,10 +14,12 @@ import {
   type PerSpace,
   type PerUser,
   type Principal,
+  principalOf,
   type RequiresOwner,
+  type Verb,
 } from "@commonfabric/pattern-language";
 
-import type { Piece, Refusal, SharedSpace } from "./cards.tsx";
+import type { Piece, Refusal, Resources, Run, SharedSpace } from "./cards.tsx";
 import { type InboxState, listedOffers, type Offer } from "./inbox.ts";
 
 interface Favorite {
@@ -55,6 +57,36 @@ export interface ProfileView {
   profile?: { principal: Principal; displayName: string; picture?: BlobRef };
 }
 
+/** Only the principal attested by the kernel can supply a profile name. */
+export function profileName(entry: ProfileEntry) {
+  if (isUnavailable(entry.target.profile) || isSyncing(entry.target.profile)) {
+    return undefined;
+  }
+  const record = entry.target.profile;
+  if (
+    record === undefined ||
+    principalOf(record.principal, "represents-principal") !== record.principal
+  ) {
+    return undefined;
+  }
+  return { name: record.displayName, principal: record.principal };
+}
+
+/** Lists the verified names of the profiles visible to the viewer. */
+export function profileNames(
+  entries: ProfileEntry[],
+  chosen: ProfileEntry | undefined,
+) {
+  return entries.flatMap((entry) => {
+    const name = profileName(entry);
+    return name === undefined ? [] : [{
+      isDefault: entry === chosen,
+      name: name.name,
+      principal: name.principal,
+    }];
+  });
+}
+
 /** One profile space registered in Home. */
 export interface ProfileEntry {
   target: InstanceRef<ProfileView>;
@@ -87,23 +119,22 @@ export interface Persona {
   label: string;
 }
 
+/** A private notice that an installed Home can still hold for an active run. */
 interface AgentNotice {
   requestId: string;
   space: string;
   queue: string;
 }
 
-/** One agent request. `title` is its identifier. */
-interface Run {
-  title: string;
-  status: string;
-  space: Default<string, "">;
-  queue: Default<string, "">;
-}
-
 interface Journal {
   narrative: string;
   timestamp: number;
+}
+
+/** A live piece whose reference the owner can offer to other patterns. */
+export interface SavedPiece {
+  /** Provider of the title, preview and pin action. */
+  item: InstanceRef<{ title: string; toggle: Verb<void> }>;
 }
 
 /** The owner's private directory and activity. */
@@ -123,6 +154,9 @@ interface HomeInput extends InboxState {
 
   /** Selected default profile amongst `profiles`. */
   defaultProfile?: PerSpace<MaxConfidentiality<ProfileEntry, readonly []>>;
+
+  /** Provider offered to the owner's wishes from any space. */
+  resources?: PerSpace<Private<InstanceRef<Resources>>>;
 
   /** Private `IDENT-11` / `IDENT-24` persona credentials controlled by this owner. */
   personas: PerSpace<Private<Default<Persona[], []>>>;
@@ -148,12 +182,18 @@ interface HomeInput extends InboxState {
   selected: Draft;
   title: Draft;
   spaceLabel: Draft;
+
+  /** References saved for reuse. The provider controls access to its content. */
+  savedPieces: PerSpace<Private<Default<SavedPiece[], []>>>;
+
+  selectedPiece?: PerSpace<Private<SavedPiece>>;
+
   pieces: PerSpace<Private<Default<Piece[], []>>>;
   favorites: PerSpace<Private<Default<Favorite[], []>>>;
 }
 
 /** Every durable action requires the authenticated Home owner. */
-function requireOwner(owner: Principal, issuer: Principal): void {
+export function requireOwner(owner: Principal, issuer: Principal): void {
   if (owner !== issuer) {
     throw new Error("Only the Home owner can make this change.");
   }
@@ -166,10 +206,7 @@ interface SpaceAct {
   complete: boolean;
 }
 
-/**
- * Follows one request. The notice lasts while the request is active, and the
- * run stays listed with its queue until the requester removes the request.
- */
+/** A worker records a run without copying its prompt or result into Home. */
 const announceAgent = handler<
   RequiresOwner<
     { requestId: string; space: string; queue: string; status: string }
@@ -177,10 +214,19 @@ const announceAgent = handler<
   Pick<HomeInput, "owner" | "agentNotices" | "runs">
 >(({ requestId, space, queue, status }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
-  const run = state.runs.find((r) => r.title === requestId);
+  // Only an installed notice follows a run that changes queues. Replacing
+  // it keeps the notice creation site in the lock for a server rollback.
   const notice = state.agentNotices.find((r) => r.requestId === requestId);
+  if (notice !== undefined) {
+    const ended = status === "removed" || status === "completed" ||
+      status === "canceled";
+    if (ended || notice.space !== space || notice.queue !== queue) {
+      state.agentNotices.remove(notice);
+      if (!ended) state.agentNotices.push({ requestId, space, queue });
+    }
+  }
+  const run = state.runs.find((r) => r.title === requestId);
   if (status === "removed") {
-    if (notice !== undefined) state.agentNotices.remove(notice);
     if (run !== undefined) state.runs.remove(run);
     return;
   }
@@ -188,11 +234,6 @@ const announceAgent = handler<
     run !== undefined &&
     (run.status === "Completed" || run.status === "Canceled")
   ) return;
-  if (status === "completed" || status === "canceled") {
-    if (notice !== undefined) state.agentNotices.remove(notice);
-  } else if (notice === undefined) {
-    state.agentNotices.push({ requestId, space, queue });
-  }
   const label = status === "completed"
     ? "Completed"
     : status === "canceled"
@@ -374,9 +415,10 @@ const setUrl = handler<Edit, Pick<HomeInput, "owner" | "defaultAppUrl">>(
   },
 );
 
+/** Lists a space, or names a listed one, and empties the label field. */
 const addSpace = handler<
   { did: string; name: string },
-  Pick<HomeInput, "owner" | "spaces">
+  Pick<HomeInput, "owner" | "spaces" | "spaceLabel">
 >(({ did, name }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
   const label = name.trim();
@@ -387,6 +429,7 @@ const addSpace = handler<
   if (row === undefined) {
     state.spaces.push({ did, name: label, membershipId: "", role: "" });
   } else if (label !== "") row.name = label;
+  state.spaceLabel = "";
 });
 
 const renameSpace = handler<
@@ -439,9 +482,10 @@ const editTitle = handler<Edit, Pick<HomeInput, "owner" | "title">>(
   },
 );
 
+/** Lists a new piece and empties its title field. */
 const createPiece = handler<
   { did: string; title: string; task: boolean },
-  Pick<HomeInput, "owner" | "spaces" | "pieces">
+  Pick<HomeInput, "owner" | "spaces" | "pieces" | "title">
 >(({ did, title, task }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
   if (
@@ -455,6 +499,7 @@ const createPiece = handler<
     summary: "",
     done: false,
   });
+  state.title = "";
 });
 
 const toggleTask = handler<
@@ -715,13 +760,15 @@ const removePersona = handler<
   if (existing !== undefined) state.personas.remove(existing);
 });
 
+/** Records an entry and empties its field. */
 const addJournalEntry = handler<
   { narrative: string },
-  Pick<HomeInput, "owner" | "journal">
+  Pick<HomeInput, "owner" | "journal" | "thought">
 >(({ narrative }, state, { issuer, time }) => {
   requireOwner(state.owner, issuer);
   if (narrative.trim() !== "") {
     state.journal.push({ narrative, timestamp: time });
+    state.thought = "";
   }
 });
 

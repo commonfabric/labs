@@ -1,13 +1,14 @@
 //! Resolves the live declarations attached to installed relation and field IDs.
-//! Only self-contained policy atoms can be evaluated here. Missing bindings,
-//! contextual rules and ambiguous plan versions fail closed.
+//! An undo keeps the recorded readers of a value whose declaration names
+//! the current person or the people of an input.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use commonfabric_core_ir::plan::{
-    AtomParameter, IntegrityExpr, PolicyDef, PolicyId, RelationDef, atom_kind,
+    AtomParameter, ContextValue, FieldId, IntegrityExpr, PolicyAtom, PolicyDef, PolicyId,
+    SearchIndexId, atom_kind,
 };
 use commonfabric_core_kernel::{
     Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, can_write,
@@ -20,10 +21,10 @@ use crate::{
     events::PrincipalId,
     labels::{self, LabelStore, PolicyKey, PolicySet},
     log::PlaneRecord,
-    schema::RelationKey,
+    schema::{Index, RelationKey},
 };
 
-use super::{Error, Input, Location, Result};
+use super::{Error, Location, Result, declarations::Declarations};
 
 /// An unmet requirement, with the exact declaration that imposed it.
 #[derive(Debug, Eq, PartialEq)]
@@ -39,11 +40,21 @@ struct Declaration {
     floor: Vec<IntegrityPattern>,
 }
 
-fn resolve(key: PolicyKey, definition: &PolicyDef) -> Result<Declaration> {
+/// Resolves a declaration, for a value with this label if there is one. A
+/// clause that names people through context keeps its recorded alternatives.
+/// The person asking for an undo and the people of an input can both differ
+/// from those at the time of the write.
+fn resolve(
+    key: PolicyKey,
+    definition: &PolicyDef,
+    data: Option<&FactoredLabel>,
+    check: Check,
+) -> Result<Declaration> {
     let unavailable = || Error::PolicyUnavailable(key);
-    if definition.authorship.is_some()
-        || definition.represented_principal.is_some()
-        || definition.authorized_writers.is_some()
+    if check != Check::Recover
+        && (definition.authorship.is_some()
+            || definition.represented_principal.is_some()
+            || definition.authorized_writers.is_some())
     {
         return Err(unavailable());
     }
@@ -58,46 +69,126 @@ fn resolve(key: PolicyKey, definition: &PolicyDef) -> Result<Declaration> {
     };
     let mut result = Declaration::default();
     for clause in &definition.confidentiality.clauses {
+        // Only the projection can resolve a live role. It evaluates the
+        // entire clause, including any named readers alongside the role.
+        let input = clause.alternatives.iter().any(names_input);
+        if check == Check::Project && input {
+            continue;
+        }
         let mut alternatives = Vec::new();
+        let mut current = false;
         for a in &clause.alternatives {
             alternatives.push(match a.kind {
+                atom_kind::USER if matches!(check, Check::Undo(_)) && names_input(a) => continue,
+                atom_kind::USER if names_current(a) => {
+                    current = true;
+                    continue;
+                }
+                atom_kind::CAVEAT => a
+                    .caveat()
+                    .and_then(|(kind, source)| Atom::caveat(kind, source))
+                    .ok_or_else(unavailable)?,
                 atom_kind::USER => Atom::User(principal(a)?),
                 atom_kind::SERVICE => Atom::Service(principal(a)?),
                 atom_kind::DISPLAYABLE_TO_USER => Atom::DisplayableToUser(principal(a)?),
                 _ => return Err(unavailable()),
             });
         }
+        if current || input {
+            let mut carried = data
+                .ok_or_else(unavailable)?
+                .confidentiality()
+                .iter()
+                .filter(|clause| carries(clause, &alternatives, input));
+            let Some(clause) = carried.next() else {
+                continue;
+            };
+            // A stored clause has no input ID. Two sets of people can
+            // both fit the same role, so neither identifies its readers.
+            if input && carried.next().is_some() {
+                return Err(unavailable());
+            }
+            alternatives.clone_from(clause);
+        }
         result.label.confidentiality.push(alternatives);
     }
+    let subject = |atom: &commonfabric_core_ir::plan::PolicyAtom| {
+        if let Check::Undo(actor) = check
+            && names_current(atom)
+        {
+            return Ok(commonfabric_core_identity::MlDsa65Did::from_digest(actor.0).to_string());
+        }
+        principal(atom)
+    };
     let mut pending = vec![&definition.integrity];
     while let Some(expr) = pending.pop() {
         match expr {
             IntegrityExpr::None => (),
             IntegrityExpr::All { terms } => pending.extend(terms),
-            IntegrityExpr::Atom { atom } => result.floor.push(match atom.kind {
-                atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                    sender: Some(principal(atom)?),
-                    message_id: None,
-                },
-                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
-                    principal: principal(atom)?,
-                },
-                atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
-                    subject: principal(atom)?,
-                },
-                _ => return Err(unavailable()),
-            }),
+            IntegrityExpr::Atom { atom } => {
+                let requirement: fn(String) -> IntegrityPattern = match atom.kind {
+                    atom_kind::AUTHORED_BY => |sender| IntegrityPattern::AuthoredBy {
+                        sender: Some(sender),
+                        message_id: None,
+                    },
+                    atom_kind::AUTHORED_FOR => {
+                        |principal| IntegrityPattern::AuthoredFor { principal }
+                    }
+                    atom_kind::REPRESENTS_PRINCIPAL => {
+                        |subject| IntegrityPattern::RepresentsPrincipal { subject }
+                    }
+                    _ => return Err(unavailable()),
+                };
+                // §8.12.10. A recovery validates the declaration. The recorded
+                // transaction already met the floor and named its own writer.
+                if check == Check::Recover {
+                    if !names_current(atom) {
+                        principal(atom)?;
+                    }
+                } else {
+                    result.floor.push(requirement(subject(atom)?));
+                }
+            }
             IntegrityExpr::Any { .. } => return Err(unavailable()),
         }
     }
     Ok(result)
 }
 
+/// Whether the readers of a clause include the people of an input.
+fn names_input(atom: &PolicyAtom) -> bool {
+    atom.kind == atom_kind::USER
+        && atom.guards.is_empty()
+        && atom.evidence.is_empty()
+        && matches!(atom.parameters.as_slice(), [AtomParameter::Input { .. }])
+}
+
+/// Whether an atom stands for the current person.
+fn names_current(atom: &PolicyAtom) -> bool {
+    atom.guards.is_empty()
+        && atom.evidence.is_empty()
+        && matches!(
+            atom.parameters.as_slice(),
+            [AtomParameter::Context {
+                value: ContextValue::Principal
+            }]
+        )
+}
+
+/// The current person contributes at most one reader. An input can name
+/// several. Either can repeat a person already named in the declaration.
+fn carries(clause: &[Atom], alternatives: &[Atom], input: bool) -> bool {
+    let mut others = clause.iter().filter(|atom| !alternatives.contains(atom));
+    alternatives.iter().all(|atom| clause.contains(atom))
+        && others.clone().all(|atom| matches!(atom, Atom::User(_)))
+        && (input || others.nth(1).is_none())
+}
+
 // LABEL-53. A proposed conjunction must entail the live confidentiality
 // clauses and retain or strengthen every integrity requirement.
 fn tighten(key: PolicyKey, current: &PolicyDef, proposed: &PolicyDef) -> Result<()> {
-    let old = resolve(key, current)?;
-    let new = resolve(key, proposed)?;
+    let old = resolve(key, current, None, Check::Inspect)?;
+    let new = resolve(key, proposed, None, Check::Inspect)?;
     if !can_write(&old.label, &new.label)
         || !labels::retains_floor(&current.integrity, &proposed.integrity)
     {
@@ -106,70 +197,51 @@ fn tighten(key: PolicyKey, current: &PolicyDef, proposed: &PolicyDef) -> Result<
     Ok(())
 }
 
-/// Only a restore replaces the carried evidence. Rehearsed writes come
-/// from the trusted branch executor and still require writer-fit.
+/// A recovery returns the whole space to a recorded point. An undo
+/// selects individual values and checks their floors against the live plan.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Check {
+    Project,
+    Inspect,
+    Write,
+    Recover,
+    Undo(PrincipalId),
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Action<'a> {
+    Project,
     Inspect,
     Branch(PrincipalId),
-    Restore(Input, &'a binding::LaterColumns),
+    Restore(PrincipalId, &'a binding::LaterColumns<'a>),
+    Undo(PrincipalId, &'a binding::LaterColumns<'a>),
 }
 
 /// One preflight over a stable main line. New class IDs are provisional
 /// until the sequencer writes the dictionary in the same transaction.
 pub(super) struct Policy {
     labels: LabelStore,
-    relations: BTreeMap<RelationKey, RelationDef>,
-    declarations: PolicySet,
+    declarations: Declarations,
     changes: PolicySet,
     staged: Vec<FactoredLabel>,
     ids: HashMap<FactoredLabel, LabelClassId>,
     pub failures: Vec<FloorFailure>,
-    retained: std::sync::Arc<binding::RetainedDeclarations>,
+    /// The labels that `overrides` declare for what was checked.
+    raised: Label,
 }
 
 impl Policy {
     pub fn load(store: &Store, changes: &PolicySet) -> Result<Self> {
         let labels = LabelStore::open(store)?;
-        let mut relations = BTreeMap::new();
-        let mut declarations = PolicySet::new();
-        // A lineage whose running plan does not decode has no declarations
-        // here, so no undo, merge or event on a branch can write its rows.
-        let retained = store.retained_declarations()?;
-        for plan in &retained.plans {
-            let lineage = plan.lineage;
-            match store.active_plan(lineage)? {
-                Some(head) if head != plan.hash => continue,
-                // Another plan can declare the relation differently.
-                None if !retained.complete(lineage) => continue,
-                _ => {}
-            }
-            for (&relation, def) in &plan.relations {
-                let key = RelationKey { lineage, relation };
-                if relations.get(&key).is_some_and(|prior| prior != def) {
-                    return Err(Error::AmbiguousPlan(key));
-                }
-                relations.insert(key, def.clone());
-            }
-            for (&id, def) in &plan.policies {
-                let key = (lineage, id);
-                if declarations.get(&key).is_some_and(|old| old != def)
-                    && !labels.policies().contains_key(&key)
-                {
-                    return Err(Error::PolicyUnavailable(key));
-                }
-                declarations.insert(key, def.clone());
-            }
-        }
-        declarations.extend(labels.policies().clone());
+        let recorded = labels.policies().clone();
         let mut policy = Self {
             labels,
-            relations,
-            declarations,
+            declarations: Declarations::load(store, recorded)?,
             changes: PolicySet::new(),
             staged: vec![],
             ids: HashMap::new(),
             failures: vec![],
-            retained,
+            raised: Label::default(),
         };
         for (&key, def) in changes {
             policy.propose(key, def.clone())?;
@@ -177,15 +249,17 @@ impl Policy {
         Ok(policy)
     }
 
+    /// Names people who can have rows of their own on a branch alone.
+    pub fn with_people(mut self, people: impl IntoIterator<Item = [u8; 32]>) -> Self {
+        self.declarations.people = people.into_iter().collect();
+        self
+    }
+
     pub fn propose(&mut self, key: PolicyKey, def: PolicyDef) -> Result<()> {
-        tighten(
-            key,
-            self.declarations
-                .get(&key)
-                .ok_or(Error::PolicyUnavailable(key))?,
-            &def,
-        )?;
-        self.declarations.insert(key, def.clone());
+        for current in self.declarations.replaced(key)? {
+            tighten(key, current, &def)?;
+        }
+        self.declarations.overrides.insert(key, def.clone());
         self.changes.insert(key, def);
         Ok(())
     }
@@ -200,17 +274,34 @@ impl Policy {
             .ok_or_else(|| labels::Error::Write("Unknown row label class").into())
     }
 
-    /// Uses the effective classes, including any private rehearsal labels.
-    pub fn check_read(
-        &self,
+    /// Checks that `reader` may read a row under the policies that a branch
+    /// proposes or that the space recorded, and that the row meets every
+    /// requirement. A projection applies the labels of the row and the
+    /// declarations of its plan, but not these policies.
+    pub fn check_raised(
+        &mut self,
+        store: &Store,
+        relation: RelationKey,
         row: &Row,
-        clearance: &commonfabric_core_kernel::Clearance,
+        reader: &commonfabric_core_kernel::Clearance,
         actor: PrincipalId,
     ) -> Result<()> {
-        for (_, class) in labels::row_label_positions(row) {
-            if !self.readable(class, clearance)? {
-                return Err(Error::Unauthorized(actor));
-            }
+        self.raised = Label::default();
+        self.prepare(
+            store,
+            relation,
+            &mut row.clone(),
+            None,
+            None,
+            Action::Project,
+        )?;
+        let failures = std::mem::take(&mut self.failures);
+        let raised = FactoredLabel::new(std::mem::take(&mut self.raised), vec![])?;
+        if !reader.allows(&raised) {
+            return Err(Error::Unauthorized(actor));
+        }
+        if !failures.is_empty() {
+            return Err(Error::Floors(failures));
         }
         Ok(())
     }
@@ -249,6 +340,19 @@ impl Policy {
         Ok(id)
     }
 
+    /// Staged classes already used by the rows that this undo will commit.
+    pub(super) fn staged_count(&self) -> usize {
+        self.staged.len()
+    }
+
+    /// A skipped row cannot leave its label classes in the dictionary.
+    pub(super) fn discard_since(&mut self, count: usize) {
+        for label in self.staged.drain(count..) {
+            self.ids.remove(&label);
+        }
+        self.failures.clear();
+    }
+
     pub fn records(&self) -> Result<Vec<PlaneRecord>> {
         let mut position = self.labels.position().policy;
         self.changes
@@ -281,26 +385,20 @@ impl Policy {
         write().map_err(|e| binding::Error::Io(std::io::Error::other(e)))
     }
 
-    /// Checks a membership or field write and returns its declared floor.
+    /// Checks a membership or field write against the declarations of one plan
+    /// and returns its declared floor.
     fn check(
         &mut self,
+        plan: usize,
         location: Location,
         evidence: &[IntegrityAtom],
         data: &FactoredLabel,
-        writing: bool,
+        check: Check,
     ) -> Result<Label> {
         let relation = location.relation;
-        let def = self.relations.get(&relation).ok_or_else(|| {
-            let lineage = relation.lineage;
-            let declared = self.relations.keys().any(|key| key.lineage == lineage);
-            if declared || self.retained.complete(lineage) {
-                Error::AmbiguousPlan(relation)
-            } else {
-                Error::Undecoded(lineage)
-            }
-        })?;
+        let def = &self.declarations.plan(plan).relations[&relation.relation];
         let p = &def.policies;
-        if writing
+        if matches!(check, Check::Write | Check::Undo(_))
             && (p.authorized_writers.is_some()
                 || p.authorship.is_some()
                 || p.represented_principal.is_some())
@@ -311,8 +409,8 @@ impl Policy {
             .field
             .map(|id| {
                 def.fields
-                    .get(&commonfabric_core_ir::plan::FieldId(id))
-                    .ok_or(Error::WriteDenied(location))
+                    .get(&FieldId(id))
+                    .ok_or(Error::Undeclared(location))
             })
             .transpose()?;
         let floor = field.and_then(|f| f.floor);
@@ -333,12 +431,35 @@ impl Policy {
                 continue;
             }
             let key = (relation.lineage, id);
-            let rule = resolve(
-                key,
-                self.declarations
-                    .get(&key)
-                    .ok_or(Error::PolicyUnavailable(key))?,
-            )?;
+            let check = if check == Check::Project && self.declarations.overrides.contains_key(&key)
+            {
+                Check::Inspect
+            } else {
+                check
+            };
+            let definition = self.declarations.policy(plan, key)?;
+            // A selective undo cannot stand in for a named handler or its press.
+            if matches!(check, Check::Undo(_))
+                && (definition.authorized_writers.is_some()
+                    || definition.authorship.is_some()
+                    || definition.represented_principal.is_some())
+            {
+                return Err(Error::WriteDenied(location));
+            }
+            // A ceiling alone leaves no record of who the input named.
+            // An unrelated set of readers cannot stand in for that input.
+            if matches!(check, Check::Undo(_))
+                && Some(id) == ceiling
+                && ![p.declared_floor, p.existence, floor].contains(&Some(id))
+                && definition
+                    .confidentiality
+                    .clauses
+                    .iter()
+                    .any(|clause| clause.alternatives.iter().any(names_input))
+            {
+                return Err(Error::PolicyUnavailable(key));
+            }
+            let rule = resolve(key, definition, Some(data), check)?;
             for required in rule.floor {
                 if !integrity_satisfies_floor(
                     evidence,
@@ -352,7 +473,7 @@ impl Policy {
                     });
                 }
             }
-            if writing && Some(id) == ceiling {
+            if matches!(check, Check::Write | Check::Undo(_)) && Some(id) == ceiling {
                 let mut dictionary = LabelDictionary::new();
                 let source = dictionary.intern(data.clone())?;
                 let destination = dictionary.intern(rule.label.clone())?;
@@ -363,16 +484,27 @@ impl Policy {
             if [p.declared_floor, p.existence, floor].contains(&Some(id))
                 || (location.field.is_none() && p.write_ceiling == Some(id))
             {
-                declared.confidentiality =
-                    join_confidentiality(&declared.confidentiality, &rule.label.confidentiality);
+                let clauses = &rule.label.confidentiality;
+                declared.confidentiality = join_confidentiality(&declared.confidentiality, clauses);
+                if self.declarations.overrides.contains_key(&key) {
+                    self.raised.confidentiality =
+                        join_confidentiality(&self.raised.confidentiality, clauses);
+                }
             }
         }
         Ok(declared)
     }
 
     /// Checks live and rehearsal floors when a source lookup misses.
-    pub fn public_absence(&mut self, relation: RelationKey, id: [u8; 32]) -> Result<bool> {
+    pub fn public_absence(
+        &mut self,
+        store: &Store,
+        relation: RelationKey,
+        id: [u8; 32],
+    ) -> Result<bool> {
+        let plan = self.declarations.select(store, relation, None)?;
         let floor = self.check(
+            plan,
             Location {
                 relation,
                 id,
@@ -380,35 +512,43 @@ impl Policy {
             },
             &[],
             &FactoredLabel::default(),
-            false,
+            Check::Inspect,
         )?;
         Ok(self.failures.is_empty() && floor.confidentiality.is_empty())
     }
 
     pub fn delete(
         &mut self,
+        store: &Store,
         relation: RelationKey,
         row: &Row,
-        evidence: &[IntegrityAtom],
+        undo: Option<PrincipalId>,
     ) -> Result<()> {
+        let plan = self.plan(store, relation, row)?;
         self.check(
+            plan,
             Location {
                 relation,
                 id: row.id,
                 field: None,
             },
-            evidence,
+            &[],
             &self.class(row.labels.existence)?,
-            true,
+            undo.map_or(Check::Write, Check::Undo),
         )?;
         Ok(())
     }
 
-    /// A policy migration verifies carried evidence on every row. A restore
-    /// checks only the slots it writes. It uses fresh evidence for restored
-    /// values and no writer evidence for defaults on later columns (LIFE-6).
+    fn plan(&mut self, store: &Store, relation: RelationKey, row: &Row) -> Result<usize> {
+        self.declarations
+            .select(store, relation, Some((row.owner, row.partition)))
+    }
+
+    /// Keeps each recorded value with its own evidence. A partial undo
+    /// carries the live header and the earlier labels of the selected fields.
     pub fn prepare(
         &mut self,
+        store: &Store,
         relation: RelationKey,
         row: &mut Row,
         live: Option<&Row>,
@@ -420,10 +560,12 @@ impl Policy {
             id: row.id,
             field: None,
         };
-        let (actor, fresh) = match action {
-            Action::Inspect => (None, None),
-            Action::Branch(actor) => (Some(actor), None),
-            Action::Restore(input, _) => (Some(input.actor), Some(author(input))),
+        let (actor, later, check) = match action {
+            Action::Inspect => (None, None, Check::Inspect),
+            Action::Project => (None, None, Check::Project),
+            Action::Branch(actor) => (Some(actor), None, Check::Write),
+            Action::Restore(actor, later) => (Some(actor), Some(later), Check::Recover),
+            Action::Undo(actor, later) => (Some(actor), Some(later), Check::Undo(actor)),
         };
         // DATA-57. Reinstating a statement is a write by its issuer.
         if let Some(actor) = actor
@@ -432,46 +574,41 @@ impl Policy {
             return Err(Error::WriteDenied(location));
         }
         let previous = self.class(row.labels.integrity)?;
-        let evidence = fresh.as_deref().unwrap_or(previous.integrity());
+        let evidence = previous.integrity();
         let mut base = self.class(row.labels.declared)?;
         if let Some(current) = live {
             base = combine(&base, &self.class(current.labels.declared)?, &[])?;
         }
         let derived = self.class(row.labels.derived)?;
+        let plan = self.plan(store, relation, row)?;
         let rule = self.check(
+            plan,
             location,
             evidence,
             &combine(&base, &derived, &[])?,
-            actor.is_some(),
+            check,
         )?;
         let declared = combine(&base, &FactoredLabel::new(rule, vec![])?, &[])?;
-        let old = combine(
-            &declared,
-            &derived,
-            fresh.as_deref().unwrap_or(derived.integrity()),
-        )?;
+        let old = combine(&declared, &derived, derived.integrity())?;
         row.labels.declared = self.intern(declared.clone())?;
         row.labels.derived = self.intern(old.clone())?;
         row.labels.integrity = self.intern(combine(&previous, &declared, evidence)?)?;
         for class in [&mut row.labels.existence, &mut row.labels.link] {
             let prior = self.class(*class)?;
-            *class = self.intern(combine(
-                &prior,
-                &declared,
-                fresh.as_deref().unwrap_or(prior.integrity()),
-            )?)?;
+            *class = self.intern(combine(&prior, &declared, prior.integrity())?)?;
         }
         let all;
         // Partial undo keeps the live header. Its restored fields also
         // carry the effective confidentiality of the earlier header.
         let (selected, source) = match partial {
             Some((prior, fields)) => {
+                let prior_data = self.class(prior.labels.derived)?;
                 let base = combine(
                     &self.class(prior.labels.declared)?,
-                    &self.class(prior.labels.derived)?,
-                    &[],
+                    &prior_data,
+                    prior_data.integrity(),
                 )?;
-                (fields, combine(&old, &base, &[])?)
+                (fields, combine(&old, &base, base.integrity())?)
             }
             None => {
                 all = row
@@ -484,86 +621,95 @@ impl Policy {
             }
         };
         for &id in selected {
+            let at = Location {
+                field: Some(id),
+                ..location
+            };
+            // Another version can declare a column that the table has lost.
+            if later.is_some_and(|columns| !columns.is_stored(id)) {
+                return Err(Error::WriteDenied(at));
+            }
             let label = match row.field_labels.get(&id) {
                 Some(&class) => self.class(class)?,
                 None => source.clone(),
             };
             // LIFE-6. A literal for a column added after the restored
             // version still faces the current floor without writer evidence.
-            let integrity = if matches!(action, Action::Restore(_, later) if later.contains(id)) {
+            let defaulted = later.is_some_and(|columns| columns.contains(id));
+            let integrity = if defaulted {
                 &[][..]
             } else {
-                fresh.as_deref().unwrap_or(label.integrity())
+                label.integrity()
             };
             let data = combine(&label, &source, integrity)?;
+            let declaring = self.declarations.having(store, plan, relation, |def| {
+                def.fields.contains_key(&FieldId(id))
+            })?;
             let rule = self.check(
-                Location {
-                    field: Some(id),
-                    ..location
-                },
+                declaring,
+                at,
                 integrity,
                 &data,
-                actor.is_some(),
+                if defaulted { Check::Write } else { check },
             )?;
-            if !row.fields.contains_key(&id) {
-                row.field_labels.remove(&id);
+            // A label without a value stays too. Without it, everybody who may
+            // read the row would learn that there is no value.
+            if !row.fields.contains_key(&id) && !row.field_labels.contains_key(&id) {
                 continue;
             }
             let value = combine(&data, &FactoredLabel::new(rule, vec![])?, integrity)?;
             let class = self.intern(value.clone())?;
-            if class != 0 || row.field_labels.contains_key(&id) {
+            // Without an explicit public class a restored field would inherit
+            // the live header's evidence, even if nobody authored the field.
+            if class != 0 || row.labels.derived != 0 || row.field_labels.contains_key(&id) {
                 row.field_labels.insert(id, class);
             }
             if let Some(reference) = row.reference_labels.get_mut(&id) {
                 for class in [&mut reference.link, &mut reference.supplier] {
                     let prior = self.class(*class)?;
-                    *class = self.intern(combine(
-                        &prior,
-                        &value,
-                        fresh.as_deref().unwrap_or(prior.integrity()),
-                    )?)?;
+                    *class = self.intern(combine(&prior, &value, prior.integrity())?)?;
                 }
             }
+        }
+        if let Some(later) = later {
+            // The version that wrote the row can have had other indexes. The
+            // loop below computes the class of each entry from the table's.
+            row.visibility = later.indexes().map(|index| (index, 0)).collect();
         }
         let first = self.labels.next_class(0)?;
         let public = FactoredLabel::default();
         for index in row.visibility.keys().copied().collect::<Vec<_>>() {
-            let shape = row
-                .index_label(
-                    self.relations
-                        .get(&relation)
-                        .ok_or(Error::WriteDenied(location))?,
-                    index,
-                    |id| {
-                        if id == 0 {
-                            Some(&public)
-                        } else {
-                            self.labels
-                                .class_shape(id)
-                                .or_else(|| self.staged.get(id.checked_sub(first)? as usize))
-                        }
-                    },
-                )
-                .ok_or(labels::Error::Write("Unknown index label class"))?;
+            let resolve = |id: u32| {
+                if id == 0 {
+                    Some(&public)
+                } else {
+                    self.labels
+                        .class_shape(id)
+                        .or_else(|| self.staged.get(id.checked_sub(first)? as usize))
+                }
+            };
+            let shape = if let Some(later) = later {
+                row.key_label(later.index_keys(index), resolve)
+            } else {
+                let declaring = match index {
+                    Index::Declared(id) => {
+                        let index = SearchIndexId(id);
+                        self.declarations.ordering(store, plan, relation, index)?
+                    }
+                    _ => plan,
+                };
+                let def = &self.declarations.plan(declaring).relations[&relation.relation];
+                row.index_label(def, index, resolve)
+            };
+            let shape = shape.ok_or(labels::Error::Write("Unknown index label class"))?;
             row.visibility.insert(index, self.intern(shape)?);
         }
         Ok(())
     }
 }
 
-pub(super) fn author(input: Input) -> Vec<IntegrityAtom> {
-    input
-        .author
-        .map(|resolve| IntegrityAtom::AuthoredBy {
-            sender: resolve(input.actor),
-            message_id: None,
-        })
-        .into_iter()
-        .collect()
-}
-
-// LIFE-19. Keep exchange units intact. Only this input supplies integrity.
-// RULING-PENDING(LIFE-19)
+// LIFE-19. The evidence belongs to the value, while the confidentiality
+// clauses and exchange units come from both labels.
 fn combine(
     a: &FactoredLabel,
     b: &FactoredLabel,

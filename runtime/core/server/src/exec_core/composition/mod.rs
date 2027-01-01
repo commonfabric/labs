@@ -5,10 +5,11 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
     cfc::Session,
-    eval::{EvalCounters, EventOrigin, QueryOutput},
+    eval::{EvalCounters, EventOrigin, QueryOutput, event_fields},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
-use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
+use commonfabric_core_kernel::{LabelDictionary, MemoPosition, TimedLabel};
+use commonfabric_core_verify::upgrade::Arguments;
 
 mod members;
 pub use commonfabric_core_compiler::PlanLock as Lock;
@@ -27,6 +28,32 @@ impl Declaration<'_> {
         let id = InputId(*self.lock.exports.active.get(&key).ok_or("Missing input")?);
         self.plan.inputs.get(&id).ok_or("Uninstalled input")?;
         Ok(id)
+    }
+
+    /// Finds an input by the number that it has in a contract of the pattern.
+    pub fn contract_input(&self, id: ExportFieldId) -> HostResult<InputId> {
+        let input = self.lock.contract_input(self.name, id);
+        Ok(input
+            .filter(|input| self.plan.inputs.contains_key(input))
+            .ok_or("Missing input")?)
+    }
+
+    /// Whether the pattern has a field that needs a value from its creator and that
+    /// `bound` does not supply. `State::new` has the same rule.
+    fn lacks_input<T>(&self, bound: &PlanTable<InputId, T>) -> bool {
+        self.plan.relations.iter().any(|(id, relation)| {
+            let path = format!("{}/{}", self.name, relation.scope_name());
+            let state = self.lock.relations.active.get(&path) == Some(&id.0);
+            state
+                && self.lock.fields[&id.0].active.iter().any(|(name, &field)| {
+                    let column = relation.fields.get(&FieldId(field));
+                    let input = self.input(name);
+                    column.is_none_or(|c| c.default.is_none() && !c.ty.optional)
+                        && input.is_ok_and(|id| {
+                            self.plan.inputs[&id].wish.is_none() && !bound.contains_key(&id)
+                        })
+                })
+        })
     }
 
     pub fn relation(&self, name: &str) -> HostResult<RelationId> {
@@ -255,6 +282,20 @@ impl State {
         self
     }
 
+    /// Gives bound values of a new instance the labels that the store keeps
+    /// with them.
+    pub(crate) fn with_stored_labels(mut self, inputs: BTreeMap<InputId, TimedLabel>) -> Self {
+        for (input, label) in inputs {
+            if let Some((key, field)) = self.base.inputs.get(&input)
+                && let Some(row) = self.base.rows.get_mut(key)
+                && let Some(value) = row.fields.get_mut(field)
+            {
+                value.label = label;
+            }
+        }
+        self
+    }
+
     /// Registers an installation-specific audience for a stored flag before
     /// the first event. Both the read floor and the write sink carry it.
     pub fn with_flag_audience(
@@ -352,7 +393,7 @@ impl State {
                 labels.intern(audience(def, &actor.principal, &roles)?)?,
             );
             policy.bindings.insert(id, class);
-            let floor = integrity_floor(&def.integrity, &actor.principal)?;
+            let floor = checked(integrity_floor(&def.integrity, &actor.principal))?;
             if !floor.is_empty() {
                 policy.floors.insert(id, floor);
             }
@@ -361,6 +402,7 @@ impl State {
         let mut world = checked(client::materialize(&policy, plan, [], labels, &classes))?;
         world.inputs = self.base.inputs.clone();
         world.rows = self.base.rows.clone();
+        world.patterns = self.base.patterns.clone();
         world.row_order = self.base.row_order.clone();
         // A confidentiality floor on a certified singleton is part of that field's
         // label. Joining with an unrelated, uncertified value would discard its evidence.
@@ -559,6 +601,7 @@ impl State {
 
         self.revision += 1;
         self.base.rows = world.rows;
+        self.base.patterns = world.patterns;
         self.base.row_order = world.row_order;
         self.base.text = world.text;
         self.base.positions = world.positions;
@@ -577,7 +620,7 @@ pub struct Frame {
     revision: u64,
     hidden: Vec<RowKey>,
     actor: BrowserSession,
-    instance: Id,
+    pub instance: Id,
     hash: PlanHash,
 }
 
@@ -719,6 +762,33 @@ impl Frame {
 
 /// The rows that a creation writes out for the new instance's own lists.
 pub type FirstRows = BTreeMap<RelationId, Vec<PlanTable<FieldId, Datum>>>;
+
+/// Gives a reference to a pattern the number and the name that `world` knows it by.
+/// `None` if the value is no such reference. A new number makes a new value, so
+/// that does not keep the evidence about the old one.
+pub fn number_pattern(
+    world: &mut World,
+    interface: InterfaceId,
+    value: &Datum,
+    (use_id, name): (SubPlanUseId, (LineageId, PlanHash)),
+    labels: &mut LabelDictionary,
+) -> HostResult<Option<Datum>> {
+    let Value::Reference(Reference::Pattern { bindings, .. }) = &*value.value else {
+        return Ok(None);
+    };
+    let bindings = bindings.clone();
+    let reference = Value::Reference(Reference::Pattern { use_id, bindings });
+    let label = if reference == *value.value {
+        value.label.clone()
+    } else {
+        let by = labels.observed(&value.label)?;
+        labels.computed(&by)
+    };
+    let value = Datum::new(reference, label);
+    world.patterns.insert(use_id, name);
+    world.configured.insert((interface, use_id), value.clone());
+    Ok(Some(value))
+}
 
 /// Separates the lists that a creating handler wrote out from the arguments
 /// that the new instance binds. The verifier admits a record for a list
@@ -909,12 +979,19 @@ impl State {
 
 impl Frame {
     /// Resolves the recipient's own handler ID by the name in the sender contract.
+    /// `number` gives each pattern reference of the event the number by which the
+    /// recipient's world knows it, and the pattern's source and plan.
     pub fn receive(
         &mut self,
         source: &Declaration,
         provider: &Declaration,
         entry: &commonfabric_core_exec::runtime::Staged,
         labels: &mut LabelDictionary,
+        mut number: impl FnMut(
+            SubPlanUseId,
+            &BTreeMap<InputId, Datum>,
+            &LabelDictionary,
+        ) -> Option<(SubPlanUseId, (LineageId, PlanHash))>,
     ) -> HostResult<(HandlerId, Datum)> {
         let Change::SendMember(target, interface, verb, event) = &entry.change else {
             return Err("Expected member send".into());
@@ -925,19 +1002,34 @@ impl Frame {
         {
             return Err("Wrong destination".into());
         }
-        let export = provider.receiver(source, *interface, *verb)?;
+        let Receiver {
+            arguments: received,
+            export,
+            ..
+        } = provider
+            .receiver(source, *interface, *verb)
+            .filter(|receiver| receiver.fits)
+            .ok_or("Incompatible verb")?;
+        let sent =
+            Arguments::required(&source.plan, *interface, *verb).ok_or("Missing contract")?;
         let mut event = commonfabric_core_exec::members::member_argument(
             &provider.plan,
-            export.argument_row_type,
+            sent,
+            received,
             event,
+            labels,
         )
         .map_err(|_| "Invalid verb argument")?;
+        // The sender can hold the value of an optional field as `Some`.
+        event_fields(&provider.plan, export.argument_row_type, &mut event, labels)
+            .map_err(|_| "Invalid verb argument")?;
         let (TypeDef::Row { fields }, Value::Record(values)) = (
             &provider.plan.types[export.argument_row_type.0 as usize],
             &*event.value,
         ) else {
             return Err("Invalid verb argument".into());
         };
+        let mut numbered = BTreeMap::new();
         for (field, ty) in fields {
             if let TypeDef::Reference {
                 kind: RefKind::PatternRef { interface },
@@ -947,98 +1039,95 @@ impl Frame {
                 if ty.optional && matches!(*value.value, Value::Undefined) {
                     continue;
                 }
-                let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
+                let Value::Reference(Reference::Pattern { use_id, bindings }) = &*value.value
+                else {
                     return Err("Expected pattern".into());
                 };
-                if !matches!(
-                    source.plan.sub_plans.get(use_id).map(|s| &s.target),
-                    Some(SubPlanTarget::Plan { .. })
-                ) || provider.plan.sub_plans.contains_key(use_id)
-                {
-                    return Err("Unknown pattern import".into());
-                }
-                self.world
-                    .configured
-                    .insert((interface, *use_id), value.clone());
+                let number = number(*use_id, bindings, labels).ok_or("Unknown pattern")?;
+                let value = number_pattern(&mut self.world, interface, value, number, labels)?;
+                numbered.insert(field.0, value.ok_or("Expected pattern")?);
             }
         }
-        let selection = labels.join_ids(&entry.label, &target.label)?;
-        event.label = labels.join_ids(&event.label, &selection)?;
+        if numbered
+            .iter()
+            .any(|(field, value)| values.get(field) != Some(value))
+        {
+            let mut values = values.clone();
+            values.extend(numbered);
+            let inputs = labels.observed(&event.label)?;
+            event = Datum::new(Value::Record(values), labels.computed(&inputs));
+        }
+        let mut by = labels.observed(&entry.label)?;
+        labels.depend(&mut by, &target.label)?;
+        event.label =
+            labels.passed_on(&[&event.label], commonfabric_core_kernel::LedBy::Data(&by))?;
         Ok((export.handler, event))
     }
 }
 
+/// The verb of a provider that a call names.
+pub struct Receiver<'a> {
+    pub arguments: Arguments<'a>,
+    pub export: &'a ExportVerb,
+
+    /// Whether the verb takes the arguments of the call and returns what the
+    /// caller expects. Otherwise one of the two patterns has changed.
+    pub fits: bool,
+}
+
 impl Declaration<'_> {
-    /// Finds the verb that a sender's contract names, if both plans agree on
-    /// its event and its result.
+    /// Finds the verb that a sender's contract names, and whether both plans
+    /// agree on its event and its result.
     pub fn receiver(
         &self,
         source: &Declaration,
         interface: InterfaceId,
         verb: VerbId,
-    ) -> HostResult<&ExportVerb> {
+    ) -> Option<Receiver<'_>> {
         let expected = source
             .plan
             .interface
             .requires
             .get(&interface)
-            .and_then(|i| i.verbs.get(&verb))
-            .ok_or("Missing contract")?;
+            .and_then(|i| i.verbs.get(&verb))?;
+        let sent = Arguments::required(&source.plan, interface, verb)?;
         let mut candidates = self
             .plan
             .interface
             .verbs
-            .values()
-            .filter(|v| v.name.accepts(&expected.name));
-        let export = candidates.next().ok_or("Missing verb")?;
-        if candidates.next().is_some()
-            || export.caller_requirements.is_some()
-            || !self.accepts_event(export.argument_row_type, source, expected.argument_row_type)
-            || !source
-                .plan
-                .accepts_export(expected.result, &self.plan, export.result)
-        {
-            return Err("Incompatible verb".into());
+            .iter()
+            .filter(|(_, v)| v.name.accepts(&expected.name));
+        let (&id, export) = candidates.next()?;
+        let arguments = Arguments::exported(&self.plan, id)?;
+        if candidates.next().is_some() || export.caller_requirements.is_some() {
+            return None;
         }
-        Ok(export)
+        let fits = self.accepts_event(arguments, source, sent)
+            && source
+                .plan
+                .accepts_export(expected.result, &self.plan, export.result);
+        Some(Receiver {
+            arguments,
+            export,
+            fits,
+        })
     }
 
-    fn accepts_event(&self, local: TypeId, source: &Declaration, remote: TypeId) -> bool {
+    fn accepts_event(
+        &self,
+        local: Arguments<'_>,
+        source: &Declaration,
+        remote: Arguments<'_>,
+    ) -> bool {
         commonfabric_core_verify::upgrade::accepts_arguments_with(
             &source.plan,
             remote,
             &self.plan,
             local,
             |field, other| {
-                if field.requires_integrity.is_some() || other.requires_integrity.is_some() {
-                    return false;
-                }
-                match (
-                    &self.plan.types[field.ty.0 as usize],
-                    &source.plan.types[other.ty.0 as usize],
-                ) {
-                    (
-                        TypeDef::Reference {
-                            kind: RefKind::Instance { interface: a },
-                        },
-                        TypeDef::Reference {
-                            kind: RefKind::Instance { interface: b },
-                        },
-                    )
-                    | (
-                        TypeDef::Reference {
-                            kind: RefKind::PatternRef { interface: a },
-                        },
-                        TypeDef::Reference {
-                            kind: RefKind::PatternRef { interface: b },
-                        },
-                    ) => self.lock.exports.active.iter().any(|(path, &i)| {
-                        path.starts_with("interface:")
-                            && i == a.0
-                            && source.lock.exports.active.get(path) == Some(&b.0)
-                    }),
-                    _ => self.plan.accepts_export(field.ty, &source.plan, other.ty),
-                }
+                field.requires_integrity.is_none()
+                    && other.requires_integrity.is_none()
+                    && self.plan.accepts_argument(field.ty, &source.plan, other.ty)
             },
         )
     }
@@ -1116,13 +1205,10 @@ pub(crate) fn mapped_edit(
         return Err(ReasonClass::Invalid);
     };
     let history = world.text.get(address).ok_or(ReasonClass::Invalid)?;
-    let prior = history
-        .edits
-        .get(
-            base.checked_sub(history.floor)
-                .ok_or(ReasonClass::Expired)? as usize..,
-        )
-        .ok_or(ReasonClass::Invalid)?;
+    let prior = history.since(base).map_err(|error| match error {
+        commonfabric_core_ir::collaborative::Error::Stale => ReasonClass::Expired,
+        _ => ReasonClass::Invalid,
+    })?;
     let units = previous.to_utf16();
     let len = prior.first().map_or(units.len() as u32, Edit::input_len);
     let edit = Edit::new(len, changes)

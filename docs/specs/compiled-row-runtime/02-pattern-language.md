@@ -274,7 +274,7 @@ State is declared by TypeScript types, and by nothing else.
   An invented example, in which the element names are invented too:
 
   ```text
-  interface Pointer { x: number; y: number; dragging?: Item }
+  interface Pointer { fractionX?: number; fractionY?: number; dragging?: Item }
 
   interface BoardState {
     items: Item[];
@@ -285,19 +285,22 @@ State is declared by TypeScript types, and by nothing else.
     ({ item, x, y }, state) => {
       item.x = x;
       item.y = y;
-      state.pointer = { x, y };
+      state.pointer = { fractionX: x, fractionY: y };
     },
   );
 
   <cf-board onPointerMove={state.pointer}>
     {present(state.pointer).map((entry) => (
-      <cf-pointer x={entry.value.x} y={entry.value.y} />
+      <cf-pointer x={entry.value.fractionX} y={entry.value.fractionY} />
     ))}
   </cf-board>
   ```
 
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
+  A child input that its page leaves out reads as the child's default. So
+  does one for which the page's view passes an absent value, subject to the
+  child's integrity requirement on the value that the page passes (LABEL-92).
 
   On an entry pattern, `Default<Row[], [{ title: "Dawn" }, { title: "Dusk" }]>`
   supplies starting rows for an ordinary per-space collection. Each row
@@ -405,9 +408,6 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-23.** A policy declaration is structured. An atom is an object with
   typed parameters, and a clause is a list of alternatives. No policy is
   given as a string or a list of strings.
-- **LANG-24.** A confidentiality clause keeps its alternatives. "Either of
-  two tasters, until Friday" is written as one clause with two alternative
-  principals and a separate expiry clause.
 - **LANG-25.** Authorship, the principal a row represents, and the
   principals authorized to write a field are three separate declarations. A
   tasting note written by one taster on behalf of another declares each.
@@ -417,7 +417,9 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-27.** Every policy value resolves at compile time to a constant. A
   declaration given through a value the compiler cannot resolve, and a
   declaration the compiler cannot carry into the plan exactly, are compile
-  errors. No policy type is treated as transparent.
+  errors. No policy type is treated as transparent. An exchange rule that
+  requires `TransformedBy` compiles with a notice, because no server gives
+  this evidence yet and the rule therefore never applies.
 - **LANG-28.** A policy type has its meaning by its definition, resolved to
   its declaration. A local alias of a policy type means what the type it
   names means, and a pattern-local type with the same spelling as a policy
@@ -443,6 +445,16 @@ states that the verb admits a principal whose role is `sender`, and
   through the written type of its `const` (LANG-102). A write by any
   other handler is a compile error at the write (LANG-80), and the commit
   check refuses it in a plan the compiler did not emit (LABEL-103).
+  A child drawn in a page can read such a field in its view and its handlers.
+  When only handlers of the page may write it, the child changes it through
+  a verb bound to one of them. For a separate instance that receives a list
+  at creation, the owner's writer requirement is checked at commit (LABEL-47).
+  When a handler creates a row and leaves out such a field, the row starts
+  with the field's declared default. Nobody writes that value (§8.15.4), so
+  it needs neither the named writer, nor the gesture of LANG-121, nor the
+  principal that the field's `ownerPrincipal` names. It carries no evidence
+  of them unless the event has all that the field declares. A value that the
+  handler gives, equal to the default or not, needs all of them.
 - **LANG-121.** `TrustedActionWrite<T, typeof h, "AddNote", "TastingRoom">`
   requires `h` and a verified gesture for the action `AddNote` on the
   surface `TastingRoom` (§8.15.9, CLIENT-65). The names are nonempty
@@ -451,6 +463,16 @@ states that the verb admits a principal whose role is `sender`, and
   a fifth argument, the ordered tuple of required certifications.
   `TrustedActionUiContract<T, "AddNote", "TastingRoom">` places the
   gesture condition on a field independently of its handler restrictions.
+  `CommandByAction<T, typeof h, "Ask", "Bakery">` is a `TrustedActionWrite`
+  whose press also gives a command: a text that the handler stores in this
+  field can start an agent run that may change something (LABEL-129). It takes
+  the same optional fifth argument. `T` is a text, or a list of rows with at
+  least one text field. Every other `T` is a compile error, because a stored
+  value has one label for everything in it (LABEL-90). Where a part of a prompt
+  is a field that a reviewed control writes without this declaration, the
+  compiler gives a notice. For a declared control without a typed payload, the
+  compiler also gives a notice if the control's full text cannot be a command.
+  A value listed in `discloses` can still be a command on its own (LABEL-129).
   A named review needs a single target. Use `TrustedActionWrite` to
   pair a collection row's field with a handler and its control.
   Under `WritePolicyAnyOf` each writer and its contract form one
@@ -539,7 +561,15 @@ ends.
   `break` in a `switch` leaves the `switch`. The parts `init` and `update`
   of a `for` can hold several steps with a comma between them. An
   assignment, `i++` included, is a statement and not a value, so
-  `a.at(i++)` is refused. A `switch` compares its value with `===` with
+  `a.at(i++)` is refused. It can be the whole body of an arrow function, as
+  in `(_, s) => s.open = true`. A function without a declared result that
+  ends with an assignment, with a call that changes stored data, with `set`
+  of a `Map`, or with `add` of a `Set` gives no value, and a caller that uses
+  its result is refused. This covers `return s.items.push(row)` in a handler,
+  which does not answer with the length. `delete` of a `Map` or a `Set`, and
+  a method of a local array such as `push`, give the value that JavaScript
+  gives. A callback whose result is used, as in `map`, returns
+  what JavaScript returns. A `switch` compares its value with `===` with
   each case in the order they are written, and `default` runs where none is
   equal. Cases without statements share those of the next case, and every
   other case but the last ends with `break`, `continue`, `return`, or
@@ -549,7 +579,43 @@ ends.
   after a `break`, a `continue`, a `return`, the test of a loop, or a
   `switch` depends on the values that decided it (LANG-80). This covers the
   rest of the pass, the passes after it, and the statements after the loop.
-  A handler returns a value only in its last statement.
+  A handler returns a value in the same places. Its result has the joined type
+  of all its ends, and an end without a value adds `undefined` to it. Such an
+  end is `return;`, `return undefined`, the end of the body, or the call of a
+  function that gives no value, as in `if (s.open) return close(s);`. A handler
+  that gives a value elsewhere cannot return an assignment or a change itself.
+  A parameter
+  of a helper can be optional, as in `note?: string`, or have a default value,
+  as in `width = 3`. A call can leave out the last arguments whose
+  parameters have a `?` or a default value. A default value stands for `undefined` and
+  not for `null`. It is computed at each call that leaves the argument out or
+  passes `undefined`. It can use the parameters before it, and what it reads,
+  writes and calls belongs to the function. A record can leave out the
+  optional fields of the type that is read, as an argument, as an item of a
+  list, as a result, and as one of the two values of `?:`, `??` or `||`. A
+  value can also have fields that its type lacks. An argument keeps them, and
+  so do a constant, the result of a function, and the values of `?:`, `??`,
+  `||` and a list literal whose type is not declared. A spread and a rest
+  pattern copy them. Where a declared type has no place for a field
+  that the type of the value names, the compiler refuses the record. In a
+  spread, or where neither type names the field, the copy leaves it out. The
+  compiler then refuses to read the copy, or any copy of the copy, through a
+  type that names the field, since the value would seem to lack it. It tells
+  types apart by their fields, so it refuses this for every record that has
+  the fields of the copy. A stored row is different. It keeps only the fields
+  that the type of the pushed or assigned value names, and lacks the others
+  without a refusal, as the result of `JSON.parse` does (LANG-141).
+  `Object.keys`, `Object.values`, `Object.entries` and `JSON.stringify` give
+  only the fields that the type names. A field that a
+  handler takes from its event, or that a callback takes from a row, can have
+  a default value too, as in `({ title, size = 1 }) => ...`. A default for the
+  whole event is refused, because a handler always gets one. A default for a
+  whole row is refused in a view's `filter` or `toSorted` over stored rows,
+  for the same reason, and a default for a whole value in every comparator,
+  because a sort puts `undefined` last without comparing it. A record as the
+  default of a parameter does not stand for a stored row that is absent. The
+  call chooses, as in `row ? show(row) : show()`. A default for a state field
+  stands in the state type (LANG-19), so it is refused in the parameter.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
@@ -586,7 +652,13 @@ ends.
   given the collection holds a copy of its rows. The compiler reports a
   notice at each of these calls that no index serves, also on a copy that
   a `const` or a parameter holds. The notice says why, and what to write
-  instead. A lookup's work is the rows it returns, at any size of the
+  instead. An `includes`, and a `find`, a `findLast` or a `some` whose
+  callback only compares the row itself with a reference, looks up that one
+  row if the reference is a `const` or a field of the event. An
+  optional reference needs a test before the call that found it present. With
+  any other reference, such as `state.chosen` in the call itself, the call
+  reads every row. An `includes` and a `findLast` give no notice then.
+  A lookup's work is the rows it returns, at any size of the
   collection, so it is not work over a large collection under LANG-39. A
   handler that is sent a thousand records, looks each up by its key, and
   changes the row it finds or creates one does a thousand lookups and
@@ -712,12 +784,14 @@ ends.
   `map` over the collection of groups, as
   `messages.filter((m) => m.conversation === conversation).toSorted(newest)[0]`,
   and is absent for a group with no row (LANG-153 has the case of a group of
-  `NaN`). The engine reads it from an index and sorts nothing. Where the groups
-  are the distinct values of that field (LANG-127), a `toSorted` of the result
-  by the same comparator followed by a `slice` is a window whose work is its
-  count ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest
-  message of each of the 50 most recent conversations reads about 50
-  messages, whatever the collection holds.
+  `NaN`). In a view, over a stored list grouped by a required field that cannot
+  be null, this is a _group query_: the engine reads the row from an index and
+  sorts nothing. Where the groups are the distinct values of that field
+  (LANG-127), a `toSorted` of the result by the same comparator followed by a
+  `slice` is a window whose work is its count
+  ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest message of
+  each of the 50 most recent conversations reads about 50 messages, whatever
+  the collection holds.
 
   ```ts
   // Shown for illustration only.
@@ -768,19 +842,35 @@ ends.
   the existing `cf-*` components and their two-way bindings, such as `$value`. A JSX expression is a _view
   value_, typed `JSX.Element`. A view value is held in a `const`,
   returned by a helper, chosen by a conditional expression, and placed as
-  a child of an element. A conditional child may pair an inline JSX
-  view with the literal `null` in either arm. Selecting `null` renders no
-  children and binds no event handlers for that arm. A child whose value is
-  `null` or absent shows no text. No field, input,
-  event, or output has a view type, and `[UI]` is a key of an object
-  literal and of no written type.
+  a child of an element. The two sides of a conditional child, and of `??`,
+  `||` and `&&` in a child, can be of different kinds, such as an element and
+  a text. The child shows the side that is chosen. The left side of `??` and
+  `||` cannot be a list of elements or instances, because it is there without
+  rows too, and `??` cannot have a left side that can be `null` before a side of
+  another kind, because `null` stays (LANG-96). If the sides of `&&` are of
+  different kinds, the child shows the right side or nothing, so it shows
+  nothing for a count of 0 before a text. Sides of one kind give one value, as
+  in JavaScript, so `count && total` can show 0. What the callback of a `map`
+  in a child returns for a row follows these rules too. For `null` a child
+  shows nothing and binds no event handlers. A child whose value is `null` or
+  absent shows no text, and a boolean shows as `true` or `false`. A list of
+  texts, numbers, or booleans shows them one after the other, and an element
+  that is absent or `null` adds nothing. Any other value that is no view and no
+  text, such as a row, a record, a `Map`, or bytes, is refused as a child,
+  because a page would show nothing for it. No field, input, event, or output
+  has a view type, and `[UI]` is a key of an object literal and of no written
+  type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
   keyed by row identity. An author writes no key.
 - **LANG-54.** An element named by an imported pattern is a sub-pattern. Its
   attributes are its inputs. Applied inside a `map`, it is applied per row,
   with its own state and its own handlers, and its state follows the row
   through a reorder
-  ([Data model](05-data-model.md#state-owned-by-a-row)).
+  ([Data model](05-data-model.md#state-owned-by-a-row)). When a page names
+  the sub-pattern directly and leaves out an optional input, the sub-pattern
+  reads its declared default or, without a default, `undefined`. Absence
+  needs no evidence and supplies none (LABEL-92). Fields kept for a person
+  or a tab, wishes and instance members have their own sources.
 - **LANG-55.** An element name that resolves to none of a known component,
   a pattern, a pattern reference (LANG-89), and a member of a collection
   of instances (LANG-84) is a compile error.
@@ -790,7 +880,13 @@ ends.
   reference takes, or as an arrow function whose body is one call of a
   verb reference, as `() => cast({ option, color })`. The call's arguments
   are expressions over the row, the view's values, and the arrow's
-  parameter, which is the component's event. The attribute's value may
+  parameter, which is the component's event, as
+  `(e) => rename({ row, name: e.value })`. The parameter has the type of
+  what this event of this element sends, and an event that sends nothing
+  takes an arrow without a parameter. An argument holds a value of the
+  event unchanged, and the host supplies it as it does for a handler bound
+  directly (CLIENT-30). An argument that computes with one is a compile
+  error, because the handler can compute the same. The attribute's value may
   also be a conditional expression each of whose branches is one of
   these forms or `undefined`, as `canMove ? move : undefined`. Where the
   value is `undefined`, as it also is for an optional input typed
@@ -862,7 +958,11 @@ ends.
   other caller, a rule, another handler, a row client, or an agent, the result
   is the reference and nothing more. `open` is written only as the operand of
   a handler's `return`. Anywhere else it is a compile error, so a derived
-  value, a rule, and a handler that does not return it open nothing.
+  value, a rule, and a handler that does not return it open nothing. A handler
+  can return `open` in several places and end without a value in others. The
+  result type is then `Opened<T | undefined>`. If one of its `return`
+  statements has `open`, every other one with a value has it too, with a row
+  of the same list or an instance of the same type.
 - **LANG-140.** A pattern supplies a title as the `[TITLE]` property of the
   record it returns, beside `[UI]`: a derived `string`, or `undefined` for
   none. Like `[UI]`, it is a key of an object literal and of no written type.
@@ -888,10 +988,22 @@ ends.
   outside the language, because TypeScript gives such a pattern no
   outputs. A pattern is applied by calling it with its inputs, or as a
   JSX element. Its result is its outputs, its verbs, and its views.
+  `pattern` takes one option after the function,
+  `{ runtimeUpdates: "never-relax" }`, written out at the declaration. With
+  it, the source states that a runtime update never loosens the pattern
+  ([LIFE-91](13-lifecycle-and-migration.md#saving-a-pattern)).
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
-  and write the same field.
+  and write the same field. A page can also pass an instance that it applies
+  itself, as `note` in `const note = Note({})` and `<Card item={note} />`.
+  No server makes that instance yet, so a server cannot open such a page,
+  and the compiler says so in a notice.
+  An input whose type is an `interface` refers to a row if a pattern that
+  uses this one has rows of that `interface`, in a list or in an input.
+  Otherwise it is a record if a use of the pattern gives it, or if a pattern
+  reference leaves it to be given. An input that no use gives is a row of
+  the pattern's own.
 - **LANG-60.** An input may be typed as a function from parameters to rows.
   The caller passes a closure over its own collections, such as
   `(route) => orders.filter((o) => o.route === route)`. The recipient calls
@@ -910,7 +1022,13 @@ ends.
   exports added after the wrapper was compiled. The input type states the
   minimum the body can use. An explicit output type must be satisfied by
   that minimum and the local fields. A local declaration takes precedence
-  in either source order, even if the caller cannot use it.
+  in either source order, even if the caller cannot use it. Whoever may not
+  read the input gets none of its exports through the wrapper. They can still
+  bind the wrapper. The members that the input type declares then count as its
+  exports, wherever the input leads. Pages and handlers get each value with
+  the label of the input as well ([DATA-12](05-data-model.md)). A handler
+  cannot send to a verb through an input that not everyone may read, because
+  what the receiver stores would tell where the input leads.
 
   Only the result spread delegates. Spread inside a data expression copies
   its statically known fields. A pattern that names individual fields in
@@ -932,13 +1050,25 @@ ends.
   listed, quoted, and shown through that minimum.
 - **LANG-84.** A member of a collection of instances is placed in JSX as a
   value, as `{member}` inside an element. That mounts the member's own view
-  there, or the reader's minimum where the member's plan exports no view
-  (CLIENT-41). A member that cannot be drawn leaves the rest of the page as
-  it is, and a short text stands in its place. The form holds inside an item
+  there. The reference can name an instance in any space on any server
+  (CLIENT-41). A member that cannot be drawn leaves the rest of the page
+  as it is, with a message or link in its place. The form holds inside an item
   of the reader's own sub-pattern, beside the reader's own elements, as in a
-  chat message that frames a body of a kind the chat does not name. The
-  spelling is a placeholder that [the language survey](#the-language-survey)
-  settles.
+  chat message that frames a body of a kind the chat does not name. A
+  reference that is absent or `null` has nothing in its place. In a
+  conditional, one arm can be a reference and the other an element or a
+  reference with another interface, and an element can follow a reference after
+  `??` (LANG-96) or `||`. The spelling is a placeholder that
+  [the language survey](#the-language-survey) settles.
+
+  A `map` in a child can go over a list of an instance that an optional field of
+  the state names, as in `s.board?.items.map(…)` and
+  `(s.board?.items ?? []).map(…)`. When the field is empty or the viewer cannot
+  read the reference, the list is `undefined` with the label of the field. If
+  the reference is readable but the target projection is unavailable, the
+  projection that needs it is also unavailable (VIEW-80). An empty field
+  keeps the label of what emptied it. A viewer who may not read that label gets
+  the list withheld, as any other value, whether the field is empty or not.
 - **LANG-85.** An interface can export a field typed `Writable<T>` and a
   verb. A reader writes such a field with `set`, and sends such a verb an
   event, through any member. The reader's plan declares the write and the
@@ -986,13 +1116,17 @@ ends.
 - **LANG-114.** A wished input is read as an input from another space is.
   An expression that uses no guard waits or propagates, and a guard tells
   apart a value that is pending, refused, or in error (LANG-92). An offer
-  that is empty reads as `undefined` where `T` includes it. That is not
-  the same as an offer that cannot be read, so a view offers to make a
-  profile only where the person's home says there is none. The rest of the
-  view does not need the wish and is shown. An event whose handler uses
-  the wish is refused with a message that names it (VIEW-84), except that
-  an optional wish whose offer the caller may not read is `undefined` there
-  (DATA-93).
+  that is empty reads as `undefined` where `T` includes it. In a view or
+  query an offer below the wish's integrity requirement also reads as
+  `undefined` then (DATA-93). A view can use `undefined` to offer to make a
+  missing profile if its wish has no integrity requirement. An offer the
+  person may not read is unavailable in the view. While the server
+  cannot open the home, the input reads as syncing, and an event whose
+  handler uses it waits ([SERVER-36](11-server-host.md#faults)). The rest of
+  the view does not need the wish and is shown. An event whose handler uses
+  a wish that is refused or in error is refused with a message that names it
+  (VIEW-84), except that an optional wish whose offer the caller may not read
+  is `undefined` there (DATA-93).
 - **LANG-115.** The name in a wish is a name that root patterns export.
   It has no meaning to the compiler, the core, or a host (SERVER-6), and
   this specification fixes none. Which names the root pattern of a home
@@ -1014,7 +1148,7 @@ interface Chooser { label: string }
 
 interface Input {
   taster?: Wish<Mine, "home", "taster">;
-  chooser: Wish<Chooser, "home", "tasterChooser">;
+  chooser: Wish<InstanceRef<Chooser>, "home", "tasterChooser">;
 }
 
 export default pattern((state: PatternState<Input>) => ({
@@ -1070,9 +1204,13 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (DATA-73). Binding makes no instance and runs nothing.
 - **LANG-88.** A handler makes an instance by calling a pattern reference
   with its remaining inputs, as it calls a pattern it names (LANG-41,
-  LANG-58). Each call makes a new instance. The result is a reference to
-  the instance, typed by `Output`, and it is a member like any other of a
-  collection typed by that interface (LANG-62).
+  LANG-58). Each call makes a new instance. One event can make several,
+  also in a loop, and all of them are saved with it or none is. The bounds
+  of [CALL-29](20-invocation-and-outcomes.md) limit how many, as they limit
+  the rows that an event writes, and the refusal states the bound. The
+  result of a call is a reference to the instance, typed by `Output`, and
+  it is a member like any other of a collection typed by that interface
+  (LANG-62).
 - **LANG-89.** In a view, a pattern reference is applied as an element.
   The element is named by the path that reads the reference, as
   `<state.editor text={draft} />` for an input and
@@ -1116,12 +1254,20 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   R>` on an input, on a field of a row type a query reads, or on an event
   argument. A value that does not carry `R` is withheld from that reader
   (LABEL-92): a handler is not run, a derived value is unavailable, and a
-  row falls under the read's row mode, so a list typed
-  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
-  kinds only. `hasIntegrity<R>(value)` is the guard for a reader that
-  wants both cases: it is true when the value carries `R`, and where it is
-  true the value's type is `Integrity<T, R>`. Its spelling is a
-  placeholder. This requirement is proposed with LABEL-92.
+  row falls under the read's row mode, so a list of rows typed
+  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed kinds
+  only. An array of values is one value with the join of its elements' labels
+  (LABEL-90), so for a `T` that is no row `RequiresIntegrity<T, R>[]` requires
+  the same as `RequiresIntegrity<T[], R>`: one element without `R` withholds
+  the array. A pattern that a view applies shows nothing at its position where
+  the view gives its input a value without `R`, and the rest of the view is
+  shown. An author is a claim about one value, as every claim except a
+  certificate is, so no array of values that a view makes has it. The compiler
+  refuses such an array where the input requires such a claim (PLAN-63).
+  `hasIntegrity<R>(value)` is the guard for a reader that wants both cases: it
+  is true when the value carries `R`, and where it is true the value's type is
+  `Integrity<T, R>`. Its spelling is a placeholder. This requirement is
+  proposed with LABEL-92.
 - **LANG-92.** A value that is not available (VIEW-79) is read only through
   a guard: `isPending`, `isSyncing`, `isRefused`, `hasError`, and
   `isObsolete`, each a type guard over a value of any type, with `message`
@@ -1177,7 +1323,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `members()` does (SPACE-21, LANG-129). A `sender` result and the `refused` result
   for a viewer with no role (XSPACE-56) are confidential to the viewer.
   With a reference, the role and the space label come from the space
-  the reference names. If its label is unavailable, the result stays
+  the reference names. A reference shows at most the role that the session's
+  delegation allows. If its label is unavailable, the result stays
   confidential to the viewer. The reference's own label joins the result
   in every case. A call in a handler or in a rule is a compile error.
   What a principal may send is the role its verb declares
@@ -1185,19 +1332,27 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   and what a handler decides about a person it decides from `issuer` and
   the pattern's own rows (LANG-30). The list of members is read with
   `members()` (LANG-129). No expression reads whether a space was deleted
-  (SPACE-23), and none makes a space or changes its members (CLIENT-93).
+  (SPACE-23). A handler can call `space().give`, `space().take`, `space().leave`
+  and `space().delete` in its own space (SPACE-25). A reviewed control shows
+  the changes that need evidence (CLIENT-93). Creation uses the shell.
   The spelling is a placeholder.
 - **LANG-129.** `members()` gives the list of members of the space the
   instance is in, and `members(ref)` gives that of the space that holds
   the instance or the row `ref` names. It is a collection that a pattern
-  reads and never writes: each row has `subject`, a `Principal`, or
-  `undefined` in the `everyone` entry, and `role`, typed as `myRole` is.
+  reads and never writes. Each row has a `role`, typed as `myRole` is.
+  A person's entry has a `subject` of type `Principal`. A group's entry has
+  a `group` string that identifies the group. Only the `everyone` entry has
+  both fields `undefined`. A plan whose member record has only `role` and
+  `subject` sees no group entries, including in counts and insertion rules.
   A row's identity is the entry's identifier
   ([SPACE-9](21-spaces-and-membership.md#members-and-roles)), so a list
-  keyed by it keeps a row's state while the entry's role changes. A
-  view, a derived value, a handler, and a rule read it as they read any
-  collection, each as its reader: the viewer in a view, and the acting
-  principal in a handler and in a rule. A commit that changes the member
+  keyed by it keeps a row's state while the entry's role changes. The
+  rows have a stable order: no change of a role moves a row, so a view of
+  them can be read in pages (READ-21). The order means nothing to a person,
+  and a pattern that shows members sorts them itself. A view, a derived
+  value, a handler, and a rule read it as they read any collection, each
+  as its reader: the viewer in a view, and the acting principal in a
+  handler and in a rule. A commit that changes the member
   relation is a change to it for every view, derived value, and rule
   that reads it. For a reader whose role in that space is below `reader`
   it is unavailable as `refused` (XSPACE-56), and a handler that reads
@@ -1330,7 +1485,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
 - **LANG-151.** A pattern used as an element of another pattern's view makes
   no request. Using a pattern that calls a function of LANG-65 as an element
   is a compile error. The outer pattern makes the request and passes the
-  answer as an input.
+  answer as an input. This is a limit for now. The [feature
+  plan](../../plans/language-and-runtime-features.md#after-the-cutover) lists
+  requests in sub-patterns.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
   `verb` at most once. `verb` is a reference to a verb that the pattern
   returns (LANG-111), and `event` is an expression over the pattern's values.
@@ -1345,14 +1502,15 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (LANG-12). It is in the space scope unless a scope type wraps its result
   type argument, as `once<PerUser<Result>>(verb, event)`. A space-scope call
   whose event reads a field of the user scope is a compile error that offers
-  `PerUser`. In the space scope the event is sent after the commit that first
+  `PerUser`. What an instance shows has the scope of the field that holds the
+  instance. In the space scope the event is sent after the commit that first
   makes `event` a value other than `undefined` for a key under which none was
   sent. Nobody has to be reading: what sends it is the data and not demand. In
   the user scope it is sent for a user by that user's own act: a commit of
   theirs after which the event has a value for them, or their first read of
-  the call's value while it has one. Nothing is sent for a user who may not
-  write to the space. Once they may, their next commit or the next view that
-  they open sends it. No person's event is sent because another person wrote
+  the call's value while it has one. A reader's commit sends the event, but
+  opening a view sends it only for someone who may write to the space.
+  No person's event is sent because another person wrote
   or looked ([EFFECT-61](10-effects-and-agents.md)). An author
   holds a send back by making the event `undefined`, and asks for another by
   changing the key. A later change of `event` under the same key sends
@@ -1414,13 +1572,19 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   event (LANG-136), and its scope decides how many runs there are.
   `agent<Result>` is in the space scope: there is one run for each instance,
   call site, row, and key, started when a write first gives the request a value, for the person whose event began the chain that led to the write (VIEW-90), and one result that each reader is shown where its
-  label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
+  label allows. A failure gives the caller's message in `error` and its class
+  in `stopClass` (EFFECT-62), both under the result label. A pending or
+  successful request has neither. `agent<PerUser<Result>>` is in the user scope: each user has a
   run and a result of their own, done by their own harness, started by their
   own write or their first read. The request is evaluated then, and a later
-  change of it under the same key starts no second run. A request carries no
-  direct command, whoever wrote its words and whatever they say. The run
-  reads, reports progress and gives its result, and the request gives it no
-  authority to change anything ([AGENT-30](26-agent-harness.md)). A part whose
+  change of it under the same key starts no second run. A part of the prompt
+  is a direct command where the person the run is for gave exactly this text by
+  the press that started the run, in a field that declares it (LABEL-129). The
+  run may then change something ([AGENT-30](26-agent-harness.md)). No other text
+  is a command, whoever wrote its words and whatever they say, and the request
+  then gives the run no authority to change anything. The command is a part of
+  its own: a text that the pattern puts together from it and other words is
+  none. A part whose
   label names another person or an outside source reaches the model marked as
   quoted material, and every other part is context. An author who quotes
   somebody stores that person's words in a field that declares authorship,
@@ -1574,7 +1738,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
   _expected type_ flows down from a written type, a parameter's type, a
   function's result type, or a field's type, into an object literal, an
   array literal, a conditional expression, the parameters of an arrow
-  function, and a literal. A literal has its literal type where its
+  function, and a literal. The left side of `??` and `||` gives an expected
+  type to a literal on the right side that has an empty array where the left
+  side has an array. A literal has its literal type where its
   expected type is a literal union or where it is the whole initializer of
   a `const`, and its base type elsewhere. The type of an array literal's
   elements, of a conditional expression, and of a function with several
@@ -1810,9 +1976,14 @@ declarations. Compiling a pattern requires no TypeScript type check.
     `new RegExp("a", "g")` with constant texts. In JavaScript such an
     expression with the flag `g` keeps a position from one call of `test` or
     `exec` to the next, so these calls are compile errors.
-  - A regular expression reads a text of at most 4,096 UTF-16 code units. A
-    longer one ends the event with a `Range` fault. `matchAll` puts a copy of
-    the text into each match as `m.input`, and is charged for it.
+  - A regular expression reads a text of any length that a text can have
+    (CORE-112). Its cost grows with the length of the text and not faster
+    (CORE-71). The fuel of a handler is enough to search about 100,000
+    characters once, and a few thousand with a class of whole texts such as
+    `\p{RGI_Emoji}`. The text `m.input` is the text that was searched, and costs
+    nothing. A result has at most 4,096 matches, as an array has at most 4,096
+    elements. A search for more ends the event with a `Range` fault, so a
+    handler first takes a part of the text.
 - **LANG-153.** `list[i]` has the type `T | undefined`, as `list.at(i)` has. A
   position without an element gives `undefined`, which includes a negative or
   fractional one.
@@ -1848,9 +2019,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
     can be absent. `list[i] = (list[i] ?? 0) + value` says what to add to.
   - `push`, `pop` and `list[i] = value` cost the same at every length. `shift`
     costs little more, so a loop can use an array as a queue. The cost of the
-    other methods grows with the length of the array. The first change after
-    the array went into a record, another array or a `Map` copies the elements,
-    so a loop that puts it back after each `push` pays for its length each time.
+    other methods grows with the length of the array. A record, another array or
+    a `Map` that holds the array changes none of these costs, so a loop can
+    group entries in the arrays of a `Map`.
   - `for (const x of list)`, and the same over `list.entries()`, `list.keys()`
     or `list.values()`, sees every change that the body makes. A method such as
     `forEach` or `map` goes through as many elements as there were at the call,
@@ -1877,6 +2048,20 @@ declarations. Compiling a pattern requires no TypeScript type check.
     `Object.assign(row, { a: row.b, b: row.a })` exchanges two fields. LANG-19
     says what an absent entry does. With a record literal as its target it gives
     a new record.
+- **LANG-156.** A function on a text costs what it reads.
+  - `length`, a read by index, `at`, `charAt`, `charCodeAt` and `codePointAt`
+    cost the same at every position of a text of any length. In a text with
+    characters outside ASCII they cost a little more.
+  - `slice`, `substring`, `startsWith` and `endsWith` cost in proportion to the
+    length of the part that they copy or compare. `indexOf`, `lastIndexOf` and
+    `includes` cost in proportion to the distance from the position where they
+    start to the match, or to the end of the text. A loop that finds each line
+    of a text with `text.indexOf("\n", start)` therefore reads the text once. A
+    search for half of a surrogate pair reads the whole text.
+  - `+`, `concat` and a template literal copy all their parts. A loop that
+    appends to a text copies the text in each pass. An array with one `join`
+    after the loop copies it once.
+  - Every other function reads the whole text.
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
   `as`. The type is built from booleans, numbers, strings, `null`, literals of
@@ -2012,6 +2197,55 @@ declarations. Compiling a pattern requires no TypeScript type check.
     server alone runs such a handler, and the browser shows the result when that
     arrives. The server keeps no `PerSession` state, so it is also a compile
     error if such a handler changes any.
+- **LANG-148.** `parseMail(raw)` reads the bytes of one mail message, as
+  RFC 5322 and MIME define it, and gives a `Mail`: its headers, addresses, date,
+  subject, identifiers, text, HTML and attachments. It accepts any bytes and has
+  no options.
+  - `headers` lists each header in the order of the message, with its lines
+    joined and its encoded words decoded. `subject` and `date` are the first
+    header of that name, and `messageId` comes from the first one that can be read. The address lists and
+    the lists of identifiers collect every header of their name. A text from a
+    header has a space in place of each control character, such as a line break
+    in an encoded word.
+  - The identifiers are those in angle brackets, without the text around them.
+    In a header without brackets, a word that is alone or holds an `@` is one.
+  - An address list holds the members of each group without the group's name,
+    which ends in a colon where a semicolon ends the group. Its addresses are
+    written as in the message, and comments are left out.
+  - `date` is the text of its header. `decode<Temporal.Instant>` reads the time
+    in it (LANG-167).
+  - `text` and `html` join the parts of their type that are neither attached nor
+    named, in their order. Their lines end in a line feed, and a paragraph that
+    the sender split over several lines stays split. Every other part is
+    in `attachments` with its bytes. That includes each part of an attached
+    multipart, and a message inside the message, which another `parseMail` can
+    read. `text` can be less than what a reader sees, such as the footer that a
+    mailing list adds to a message in HTML.
+  - The character sets are those of the Encoding Standard. Text that declares
+    none or `us-ascii` has the encoding of its byte order mark. Without a mark
+    it is UTF-8, or Windows-1252 if it is not valid UTF-8.
+  - `filename` is what the message says and can hold a path. The sender of a
+    message controls everything in it, also the address in `from`.
+  - What cannot be read is left out or kept as it is written, and `problems`
+    says so in a sentence for a person. The sentences are not an interface.
+  - Multiparts are followed 8 levels deep. A message can have up to 4096
+    parts, each header block up to 4096 headers and each address or identifier
+    list up to 4096 entries. A text is cut at 1,048,576
+    UTF-16 code units, and a header ends before the line that would take it past
+    1,048,576 bytes. The work and the memory follow the length of the message,
+    and each value of the result counts toward the fuel and the memory of the
+    run.
+  - An event pays for reading the bytes that it carries (CORE-111). Bytes that
+    the handler decodes from text, or reads from a field, come out of its own
+    fuel. For example, a handler can read a message with 1,200,000 bytes of a
+    base64 attachment directly from an event. When the handler first decodes
+    the message from base64, the same budget covers about 500,000 bytes with
+    a file or 300,000 bytes of text that it stores. The message structure and
+    other work in the handler affect these sizes.
+  - The browser build leaves the function out because of its tables of character
+    sets (CORE-17). So the last rule of LANG-144 holds for it too: only a handler
+    can call it, the server alone runs that handler, and the handler cannot
+    change `PerSession` state.
 - **LANG-165.** A pattern has a part of the standard `Temporal` object, with the
   names, the arguments and the results of the standard. It counts whole
   milliseconds, so finer digits of a text are dropped, and its calendar is that
@@ -2103,8 +2337,9 @@ with the fixtures that the compiler refuses.
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference | |
 | `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 | |
 | HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect | |
+| Mail | `parseMail` (LANG-148), in a handler | A message as it is written, and options that select parts | |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates | |
-| Dates | The context's coarse time and its day in UTC, `Temporal` (LANG-165), `decode` of a date (LANG-167), `new Date(ms).toISOString()`, and `Date.parse` of the ISO 8601 forms of ECMAScript and of the dates of mail (LANG-167). `Date.parse` is `NaN` for any other text, for a day that the month does not have, for a time without an offset, and for letters of a zone that RFC 5322 does not define | `Date.now`, `Temporal.Now`, `new Date()` with no argument, and any method that reads the host's time zone or locale | |
+| Dates | The context's coarse time and its day in UTC, `Date.now()` in a handler (the event's whole seconds times 1,000), `Temporal` (LANG-165), `decode` of a date (LANG-167), `new Date(ms).toISOString()`, and `Date.parse` of the ISO 8601 forms of ECMAScript and of the dates of mail (LANG-167). `Date.parse` is `NaN` for any other text, for a day that the month does not have, for a time without an offset, and for letters of a zone that RFC 5322 does not define | `Date.now` outside handlers, `Temporal.Now`, `new Date()` with no argument, and any method that reads the host's time zone or locale | |
 
 A `for ... of` loop over a local array reads its length before each step and
 visits elements appended during the loop. A `for ... of` loop over a stored
@@ -2124,7 +2359,7 @@ Each exclusion has a replacement in the language or outside it.
 | Excluded | Why | What replaces it |
 | --- | --- | --- |
 | `async`, `await`, promises, timers | A function has run completely when its event ends, and a derived value has no time | An effect request and its response as a later event; a rule; a time bucket from the context |
-| `Date.now()`, `Math.random()` | A function's result follows from its inputs | The context's coarse event time and seeded random source in a handler; the context's date or time bucket in a derived value |
+| `Date.now()` outside handlers, `Math.random()` | A function's result follows from its inputs | The context's coarse event time and seeded random source in a handler; the context's date or time bucket in a derived value |
 | `try`, `catch`, `finally` | A refusal ends its event | `throw` to refuse; an explicit test before the operation that could fail |
 | `eval`, `Function`, dynamic `import()`, `Proxy`, `Reflect`, prototype changes | The call graph is closed | A sub-pattern chosen through a tagged union; a pattern installed as an instance; a pattern reference (LANG-86) |
 | Classes with fields, inheritance, getters, setters, `this` | State is rows, and every value has a layout | Interfaces, records, and functions |

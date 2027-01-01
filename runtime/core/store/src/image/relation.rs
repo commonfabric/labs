@@ -179,9 +179,18 @@ impl OrderState {
         arena: &MemoryAccounting,
         build: impl FnOnce() -> Result<OrderedIndex>,
     ) -> Result<&OrderedIndex> {
-        if let Some(index) = self.index.get() {
-            return Ok(index);
+        match self.index.get() {
+            Some(index) => Ok(index),
+            None => self.build_alone(arena, build),
         }
+    }
+
+    /// Builds the index unless it was built while this reader waited for the lock.
+    fn build_alone(
+        &self,
+        arena: &MemoryAccounting,
+        build: impl FnOnce() -> Result<OrderedIndex>,
+    ) -> Result<&OrderedIndex> {
         let mut pending = self.patch.lock().expect("Ordered index state is available");
         if let Some(index) = self.index.get() {
             return Ok(index);
@@ -376,6 +385,15 @@ impl RelationImage {
     pub fn slots(&self) -> impl Iterator<Item = Slot> + '_ {
         self.touch();
         self.by_id.iter().map(|(_, slot)| *slot)
+    }
+
+    /// Returns the physical count for the owner tracked by this image.
+    /// Expired and hidden rows still contribute to the scan bound.
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub fn collection_len(&self, owner: &RowId) -> Option<usize> {
+        self.touch();
+        let (tracked, count) = self.header.collection?;
+        (tracked == *owner).then_some(count)
     }
 
     /// Reads the live header without allocating field or index maps.
@@ -976,6 +994,9 @@ fn store_39_concurrent_readers_build_one_index() {
         }
     });
     assert_eq!(builds.load(Relaxed), 1);
+    // A reader that saw no index takes the lock after the build has ended.
+    let late = order.build_alone(&arena, || panic!("The index exists"));
+    assert!(std::ptr::eq(late.unwrap(), order.index.get().unwrap()));
 }
 
 impl RelationImage {

@@ -57,6 +57,15 @@ impl<T: Binary> Binary for Vec<T> {
     }
 }
 
+impl<const N: usize> Binary for [u8; N] {
+    fn read(input: &mut Reader) -> Result<Self> {
+        input.fixed()
+    }
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        out.bytes(self)
+    }
+}
+
 impl<T: Binary> Binary for Option<T> {
     fn read(input: &mut Reader) -> Result<Self> {
         optional(input, T::read)
@@ -111,6 +120,13 @@ fields!(Label {
     integrity
 });
 fields!(PinnedSource { url, commit_sha });
+fields!(CommandCapture {
+    kernel_name,
+    subject,
+    surface,
+    event_id,
+    value_digest
+});
 fields!(PinnedSourcePattern { url, commit_sha });
 variants!(RuntimeEnvironment{
     0=>Local{device_id,platform,app_id,attestation},
@@ -156,6 +172,10 @@ impl Binary for Atom {
             2 => Self::DisplayableToUser(String::read(input)?),
             3 => Self::Expires(input.u64()?),
             4 => Self::Ttl(input.u64()?),
+            7 => Self::Caveat {
+                kind: String::read(input)?,
+                source: input.fixed()?,
+            },
             6 => Self::Redacted {
                 digest: input.fixed()?,
             },
@@ -169,6 +189,11 @@ impl Binary for Atom {
         match self {
             Self::ModulePolicy(_) | Self::CustodySeal | Self::SpaceReader { .. } => {
                 Err(Error::Encoding)
+            }
+            Self::Caveat { kind, source } => {
+                out.byte(7)?;
+                kind.write(out)?;
+                out.bytes(source)
             }
             Self::Redacted { digest } => {
                 out.byte(6)?;
@@ -224,6 +249,7 @@ impl Binary for IntegrityAtom {
                 principal: Binary::read(input)?,
                 delegate: Binary::read(input)?,
             },
+            6 => Self::PromptSlotBound(Box::new(Binary::read(input)?)),
             _ => return Err(Error::Encoding),
         })
     }
@@ -265,6 +291,10 @@ impl Binary for IntegrityAtom {
                 out.byte(5)?;
                 principal.write(out)?;
                 delegate.write(out)
+            }
+            Self::PromptSlotBound(capture) => {
+                out.byte(6)?;
+                capture.write(out)
             }
         }
     }
@@ -319,9 +349,64 @@ mod tests {
         }
     }
 
+    /// The client's own check of a label reads the same bytes
+    /// (`runtime/client/test/protocol.test.ts`).
+    #[test]
+    fn every_claim_that_may_travel_has_the_bytes_that_the_client_reads() {
+        let label = Label {
+            confidentiality: vec![
+                vec![Atom::User("did:ada".into())],
+                vec![Atom::Caveat {
+                    kind: commonfabric_core_kernel::PROMPT_RISK.into(),
+                    source: [42; 32],
+                }],
+            ],
+            integrity: vec![
+                IntegrityAtom::PolicyCertified {
+                    policy_id: "approved".into(),
+                    enforcer: None,
+                },
+                IntegrityAtom::AuthoredBy {
+                    sender: "did:ada".into(),
+                    message_id: None,
+                },
+                IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+                    channel: "feed".into(),
+                    audience: "did:ada".into(),
+                    received_at: "t".into(),
+                    value_digest: "digest".into(),
+                }),
+                IntegrityAtom::RuntimeImage {
+                    image_hash: "image".into(),
+                },
+                IntegrityAtom::RepresentsPrincipal {
+                    subject: "did:ada".into(),
+                },
+                IntegrityAtom::AuthoredFor {
+                    principal: "did:ada".into(),
+                    delegate: "did:agent".into(),
+                },
+                IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+                    kernel_name: "commonfabric-server".into(),
+                    subject: "did:ada".into(),
+                    surface: "bakery".into(),
+                    event_id: "e1".into(),
+                    value_digest: [2; 32],
+                })),
+            ],
+        };
+        let mut output = Writer::payload();
+        label.write(&mut output).unwrap();
+        let bytes = output.finish();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, include_str!("../../tests/label.hex").trim());
+        let read = Label::read(&mut Reader::payload(&bytes));
+        assert_eq!(read.unwrap(), label);
+    }
+
     #[test]
     fn preserves_evidence_and_rejects_trailing_bytes() {
-        let label = Label {
+        let mut label = Label {
             confidentiality: vec![
                 vec![
                     Atom::User("a😀".into()),
@@ -334,6 +419,10 @@ mod tests {
                     },
                 ],
                 vec![Atom::Expires(123)],
+                vec![Atom::Caveat {
+                    kind: commonfabric_core_kernel::PROMPT_RISK.into(),
+                    source: [42; 32],
+                }],
             ],
             integrity: vec![IntegrityAtom::ExternalIngest(ExternalIngest::Fetch {
                 kind: IngestKind::Fetch,
@@ -345,6 +434,15 @@ mod tests {
                 value_digest: "digest".into(),
             })],
         };
+        label
+            .integrity
+            .push(IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+                kernel_name: "commonfabric-server".into(),
+                subject: "did:ada".into(),
+                surface: "bakery".into(),
+                event_id: "e1".into(),
+                value_digest: [2; 32],
+            })));
         let mut output = Writer::payload();
         encode(&mut output, &label).unwrap();
         let mut bytes = output.finish();

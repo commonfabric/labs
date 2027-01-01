@@ -3,13 +3,13 @@
 //! AGENT-27 to AGENT-38, AGENT-47, AGENT-51, AGENT-53).
 
 use harness_records::{
-    Attachment, Awaited, CallContext, CallId, CallInFlight, Check, Class, Content, Cut, Decision,
-    DecisionBasis, DescribedTool, Disposition, EffectClass, Ending, EnforcementMode, EventBody,
-    FinishInput, HELD_KIND, HandleSource, HeldValue, Label, LabelRole, LimitName, LoopClass,
-    LoopTool, ModelView, Notice, NoticeBody, Owed, Referent, ReportProgressInput, ResponseId,
-    ShownOutcome, ShownView, Span, Subject, Timestamp, ToolCallOutcome, ToolCallRaw,
-    ToolCallRecord, ToolDescribed, ToolEffect, ToolOutcome, TrustKind, UsageRecord, Verdict,
-    run::ComparedLabel, usage::UsageSource,
+    Attachment, Awaited, CallContext, CallId, CallInFlight, Check, Class, Content, Cut,
+    DEFAULT_CHILD_RUNS_AT_ONCE, Decision, DecisionBasis, DescribedTool, Disposition, EffectClass,
+    Ending, EnforcementMode, EventBody, FinishInput, HELD_KIND, HandleSource, HeldValue, Label,
+    LabelRole, LimitName, LoopClass, LoopTool, ModelView, Notice, NoticeBody, Owed, Referent,
+    ReportProgressInput, ResponseId, ShownOutcome, ShownView, Span, Subject, Timestamp,
+    ToolCallOutcome, ToolCallRaw, ToolCallRecord, ToolDescribed, ToolEffect, ToolOutcome,
+    TrustKind, UsageRecord, Verdict, run::ComparedLabel, usage::UsageSource,
 };
 use serde_json::{Value, json};
 
@@ -274,6 +274,7 @@ fn ceiling_decision(
         class: (verdict != Verdict::Allowed).then_some(class),
         verdict,
         raw: Some(DecisionBasis {
+            recipient: None,
             labels: compared,
             evidence: Vec::new(),
         }),
@@ -283,16 +284,55 @@ fn ceiling_decision(
 impl Run {
     /// Handles the calls of the last response that have no outcome, in the
     /// order the response gives. Reads that may run beside others run at
-    /// the same time. A call that is not such a read starts after every
-    /// earlier call has an outcome, and where it is not a read its outcome
-    /// is durable before the next call starts. Every outcome is durable when
-    /// this returns (AGENT-13, AGENT-46).
+    /// the same time, and so do child runs that only read. A call that is
+    /// neither starts after every earlier call has an outcome, and where it
+    /// is not a read its outcome is durable before the next call starts.
+    /// Every outcome is durable when this returns (AGENT-13, AGENT-46).
     pub(crate) async fn calls(&mut self) -> Step<()> {
         let Some(head) = self.head() else {
             return Ok(());
         };
+        let mut group = Vec::new();
+        let handled = self.handle(&head, &mut group).await;
+        // The providers of a child that was planned and not started are open.
+        for prepared in group {
+            if let Action::Delegate(plan) = prepared.action {
+                self.abandon_child(*plan).await;
+            }
+        }
+        handled
+    }
+
+    /// Whether `call` may be looked up while `group` waits to run. A read can
+    /// withdraw a later command, so a call that could write waits for every
+    /// read before it, also where its class depends on its input. Child runs
+    /// go on beside each other only, as many as the profile allows.
+    fn joins(&self, group: &[Prepared], call: &ResponseCall) -> bool {
+        let children = group
+            .iter()
+            .filter(|held| matches!(held.action, Action::Delegate(_)))
+            .count();
+        let Some(tool) = self.live.tool(&call.tool) else {
+            return false;
+        };
+        if matches!(tool.source, Source::Loop(LoopTool::Delegate)) {
+            let at_once = self
+                .live
+                .profile()
+                .child_runs_at_once
+                .unwrap_or(DEFAULT_CHILD_RUNS_AT_ONCE);
+            let reads = group
+                .iter()
+                .any(|held| matches!(held.action, Action::Invoke { .. }));
+            return !reads && children < at_once.get() as usize;
+        }
+        children == 0 && tool.descriptor.concurrent && tool.descriptor.effect == ToolEffect::Read
+    }
+
+    /// Handles the open calls. On an error, `group` holds the calls that
+    /// were prepared and not run.
+    async fn handle(&mut self, head: &Head, group: &mut Vec<Prepared>) -> Step<()> {
         let limit = self.live.profile().limits.tool_calls;
-        let mut group: Vec<Prepared> = Vec::new();
         let mut synced = false;
         for (ordinal, call) in self.open() {
             if self.state.finish.is_some() {
@@ -302,20 +342,14 @@ impl Run {
             // A canceled run takes up what had started and starts nothing.
             self.check_running()?;
             if self.state.calls + group.len() as u64 >= limit {
-                self.settle(&head, group).await?;
+                self.settle(head, std::mem::take(group)).await?;
                 return Err(Stop::Fail(failure::limit(LimitName::ToolCalls)));
             }
-            // A read can withdraw a later command. Settle the group before
-            // looking up any call that could write, including ByInput tools.
-            if !group.is_empty()
-                && !self.live.tool(&call.tool).is_some_and(|tool| {
-                    tool.descriptor.concurrent && tool.descriptor.effect == ToolEffect::Read
-                })
-            {
-                self.settle(&head, std::mem::take(&mut group)).await?;
+            if !group.is_empty() && !self.joins(group, &call) {
+                self.settle(head, std::mem::take(group)).await?;
                 self.check_running()?;
             }
-            let prepared = self.prepare(&head, ordinal, call, self.resumed).await?;
+            let prepared = self.prepare(head, ordinal, call, self.resumed).await?;
             let read = prepared.effect == Some(EffectClass::Read);
             let beside = match &prepared.action {
                 Action::Done(_) => true,
@@ -325,26 +359,23 @@ impl Run {
                         .as_ref()
                         .is_some_and(|tool| tool.descriptor.concurrent)
                 }
-                Action::Loop(_) | Action::Delegate(_) => false,
+                Action::Loop(_) => false,
+                Action::Delegate(_) => read,
             };
             if beside {
                 group.push(prepared);
                 continue;
             }
-            if let Err(stop) = self.settle(&head, std::mem::take(&mut group)).await {
-                if let Action::Delegate(plan) = prepared.action {
-                    self.abandon_child(*plan).await;
-                }
-                return Err(stop);
-            }
-            self.settle(&head, vec![prepared]).await?;
+            let earlier = std::mem::replace(group, vec![prepared]);
+            self.settle(head, earlier).await?;
+            self.settle(head, std::mem::take(group)).await?;
             if !read {
                 self.sync().await?;
                 synced = true;
                 self.resumed = false;
             }
         }
-        self.settle(&head, group).await?;
+        self.settle(head, std::mem::take(group)).await?;
         self.resumed = false;
         if synced { Ok(()) } else { self.sync().await }
     }
@@ -360,7 +391,7 @@ impl Run {
     }
 
     /// Checks again between calls that can finish in the same poll.
-    fn check_running(&self) -> Step<()> {
+    pub(crate) fn check_running(&self) -> Step<()> {
         if self.flight.canceled.is_canceled() {
             return Err(Stop::Cancel);
         }
@@ -433,7 +464,7 @@ impl Run {
             let returned = match prepared.action {
                 Action::Delegate(plan) => {
                     prepared.action = Action::Done(Shown::ok(""));
-                    match Box::pin(self.run_child(&mut prepared, *plan, true)).await {
+                    match Box::pin(self.close_child(&mut prepared, *plan)).await {
                         Ok(done) => Some(done),
                         Err(Stop::Store(failure)) => return Err(Stop::Store(failure)),
                         Err(_) => None,
@@ -607,7 +638,7 @@ impl Run {
     }
 
     /// Looks a call's tool up, checks its input, resolves its handles, and
-    /// applies the gate and the check of its destination, in that order. No
+    /// checks what the call sends to its recipient. No
     /// provider is invoked here (AGENT-14, AGENT-30, AGENT-36, AGENT-56).
     async fn prepare(
         &mut self,
@@ -624,7 +655,16 @@ impl Run {
         };
         prepared.tool = Some(tool.clone());
         let descriptor = &tool.descriptor;
-        if let Err(found) = schema_check::check(&descriptor.input_schema, &prepared.call.input) {
+        let release = descriptor.release(&prepared.call.input);
+        if matches!(tool.source, Source::Provider(_)) && release.is_some() {
+            prepared
+                .resolved
+                .as_object_mut()
+                .unwrap()
+                .remove("cf_release");
+        }
+        if let Err(found) = schema_check::check(&descriptor.input_schema, &prepared.resolved) {
+            prepared.resolved = prepared.call.input.clone();
             let text = unmatched("The input does not match the tool's schema:", &found);
             let shown = Shown::failed(Class::invalid(), true, text);
             return Ok(self.done(prepared, shown));
@@ -690,23 +730,17 @@ impl Run {
         prepared.effect = Some(effect);
         prepared.action = action;
 
-        use harness_records::write_reason as reason;
-        use labels::SinkVerdict;
-        let snapshot = &self.live.snapshot;
-        let mut sink = SinkVerdict::None;
-        if effect == EffectClass::Change
-            && descriptor.effect == ToolEffect::Change
-            && matches!(prepared.action, Action::Invoke { .. })
-            && snapshot
-                .command(&prepared.call.tool)
-                .is_some_and(|(_, sink)| sink.is_some())
-        {
-            let mut input = labels::write_label(
+        if let Action::Invoke { place, .. } = prepared.action {
+            let opened = &self.live.providers[place];
+            let profile = self.live.profile();
+            let entry = &profile.providers[opened.entry];
+            let mut input = labels::inputs(
                 &head.conversation,
-                snapshot.profile.prompt_confidentiality.as_ref(),
+                profile.prompt_confidentiality.as_ref(),
                 head.label_assumed || prepared.has_assumed_input(),
                 self.bindings(),
             );
+            let mut known = true;
             for reference in &prepared.references {
                 if let Some(label) = reference
                     .held
@@ -716,159 +750,86 @@ impl Run {
                 {
                     labels::include_inputs(&mut input.label, label);
                 } else {
-                    input = labels::write_label(&input.label, None, true, &[]);
+                    known = false;
+                    labels::incomplete(&mut input);
                 }
             }
-            if let Some(response) = &self.state.response {
-                sink = labels::batch(
-                    &input,
-                    response
-                        .calls
-                        .iter()
-                        .filter(|c| !snapshot.loop_read(&c.tool))
-                        .map(|c| snapshot.command(&c.tool)),
-                );
-            }
-            prepared.ifc = Some(input);
-        }
-
-        if effect != EffectClass::Read && mode != EnforcementMode::Disabled {
-            let evidence = self.evidence();
-            // A child's call passes only as a call of a class its
-            // `delegate` call passed the gate as (AGENT-55).
-            let granted = self
-                .grant
-                .as_ref()
-                .is_none_or(|grant| effect <= grant.class);
-            // SPEC-PENDING https://github.com/commonfabric/specs/pull/131
-            // A host-declared sink cannot expand a delegated grant.
-            let reason = if evidence.is_empty() && granted && effect == EffectClass::Change {
-                match (mode, sink) {
-                    (EnforcementMode::EnforceExplicit, SinkVerdict::Fits) => Some(reason::FITS),
-                    (EnforcementMode::EnforceExplicit, SinkVerdict::Exceeds) => {
-                        Some(reason::EXCEEDS)
-                    }
-                    (EnforcementMode::EnforceExplicit, SinkVerdict::Unknown) => {
-                        Some(reason::UNKNOWN)
-                    }
-                    (EnforcementMode::EnforceExplicit, SinkVerdict::None) => Some(reason::DIRECT),
-                    (EnforcementMode::Observe, SinkVerdict::Fits) => Some(reason::OBSERVED),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let allowed = granted
-                && (!evidence.is_empty()
-                    || matches!(reason, Some(reason::FITS | reason::OBSERVED)));
-            prepared.decisions.push(Decision {
-                reason: reason.map(str::to_owned),
-                warning: (reason == Some(reason::OBSERVED)).then(|| reason::WARNING.into()),
-                check: Check::Gate,
-                subject: Subject::Call(prepared.call.call.clone()),
-                verdict: match (allowed, enforcing(mode)) {
-                    (true, _) => Verdict::Allowed,
-                    (false, true) => Verdict::Refused,
-                    (false, false) => Verdict::Gap,
-                },
-                class: (!allowed).then(Class::evidence),
-                raw: Some(DecisionBasis {
-                    labels: prepared
-                        .ifc
-                        .as_ref()
-                        .filter(|_| reason.is_some())
-                        .map(|input| {
-                            vec![ComparedLabel {
-                                role: LabelRole::Conversation,
-                                label: input.label.clone(),
-                            }]
-                        })
-                        .unwrap_or_default(),
-                    evidence,
-                }),
-            });
-            if !allowed && enforcing(mode) {
-                let message = match reason {
-                    Some(reason::EXCEEDS) => "The input exceeds the command's write sink.",
-                    Some(reason::UNKNOWN) => "The confidentiality of this write is unknown.",
-                    _ => NO_EVIDENCE,
-                };
-                return self
-                    .refuse(prepared, Shown::refused(Class::evidence(), message))
-                    .await;
-            }
-        }
-
-        // A call whose input leaves the deployment is sent only where what
-        // it carries flows to the destination's label: the conversation,
-        // joined with the label of every value the call passes by handle,
-        // so a value the model was not shown does not leave by its handle
-        // (AGENT-56, AGENT-38).
-        if let Action::Invoke { place, .. } = &prepared.action
-            && mode != EnforcementMode::Disabled
-        {
-            let entry = &self.live.profile().providers[self.live.providers[*place].entry];
-            if enforcing(mode) && !labels::within(&head.conversation, &self.live.profile().ceiling)
+            let leaving = entry.leaving(effect, descriptor.runs_in, &profile.network);
+            if mode != EnforcementMode::Disabled
+                && !opened.provider.selects_observation(&descriptor.name)
+                && let Some(leaving) = leaving
             {
-                return self
-                    .refuse(prepared, Shown::refused(LoopClass::Ceiling.into(), NO_FLOW))
-                    .await;
-            }
-            if let Some(destination) = &entry.destination
-                && !self.live.providers[*place]
+                let context = self.call_context(head, &prepared);
+                if let Some(extra) = opened
                     .provider
-                    .selects_observation(&descriptor.name)
-            {
-                let mut sent = head.conversation.clone();
-                if let Some(input) = &prepared.ifc {
-                    labels::include_inputs(&mut sent, &input.label);
+                    .call_inputs(&descriptor.name, &prepared.resolved, &context)
+                    .await?
+                {
+                    labels::include_inputs(&mut input.label, &extra);
                 }
-                for reference in &prepared.references {
-                    let passed = reference
-                        .held
-                        .as_ref()
-                        .map(|held| &held.label)
-                        .or(reference.referent.label.as_ref());
-                    if let Some(label) = passed {
-                        sent = labels::join(&sent, label);
-                    }
-                }
-                let target = self.h.setup().destinations.label(destination);
-                let allowed = target
-                    .as_ref()
-                    .is_some_and(|target| labels::flows(&sent, target));
-                let mut compared = vec![ComparedLabel {
-                    role: LabelRole::Conversation,
-                    label: sent,
-                }];
-                compared.extend(target.map(|label| ComparedLabel {
-                    role: LabelRole::Destination,
-                    label,
-                }));
+                let evidence = self.evidence();
+                let granted = self.grant.is_none()
+                    || !leaving.changes
+                    || self
+                        .live
+                        .snapshot
+                        .grants_change(&prepared.call.tool, leaving);
+                let commands = if granted { evidence } else { vec![] };
+                let sent = known.then_some(&input.label);
+                let denied = leaving
+                    .may_leave(sent, &commands, release)
+                    .err()
+                    .map(|check| {
+                        if check == commonfabric_core_kernel::Check::Integrity {
+                            (Class::evidence(), NO_EVIDENCE)
+                        } else {
+                            (Class::label(), NO_FLOW)
+                        }
+                    });
                 prepared.decisions.push(Decision {
                     reason: None,
                     warning: None,
-                    check: Check::Destination,
+                    check: if leaving.changes {
+                        Check::Gate
+                    } else {
+                        Check::Destination
+                    },
                     subject: Subject::Call(prepared.call.call.clone()),
-                    verdict: match (allowed, enforcing(mode)) {
+                    verdict: match (denied.is_none(), enforcing(mode)) {
                         (true, _) => Verdict::Allowed,
                         (false, true) => Verdict::Refused,
                         (false, false) => Verdict::Gap,
                     },
-                    class: (!allowed).then(|| LoopClass::Destination.into()),
+                    class: denied.as_ref().map(|(class, _)| class.clone()),
                     raw: Some(DecisionBasis {
-                        labels: compared,
-                        evidence: Vec::new(),
+                        recipient: Some(leaving.to),
+                        // Keep the known inputs for replay even when a
+                        // handle has no label. That partial value cannot
+                        // serve as the label of the complete conversation.
+                        labels: vec![ComparedLabel {
+                            role: if known {
+                                LabelRole::Conversation
+                            } else {
+                                LabelRole::Value
+                            },
+                            label: input.label.clone(),
+                        }],
+                        evidence: commands,
                     }),
                 });
-                if !allowed && enforcing(mode) {
-                    return self
-                        .refuse(
-                            prepared,
-                            Shown::refused(LoopClass::Destination.into(), NO_FLOW),
-                        )
-                        .await;
+                if enforcing(mode)
+                    && let Some((class, message)) = denied
+                {
+                    return self.refuse(prepared, Shown::refused(class, message)).await;
                 }
+            }
+            if self
+                .live
+                .snapshot
+                .command(&prepared.call.tool)
+                .is_some_and(|(_, sink)| sink.is_some())
+            {
+                prepared.ifc = Some(input);
             }
         }
         prepared.sent = matches!(prepared.action, Action::Invoke { resume: true, .. });
@@ -1113,25 +1074,17 @@ impl Run {
         head: &Head,
         group: &mut [Prepared],
     ) -> (Vec<Option<Performed>>, Option<Stop>) {
+        if group
+            .iter()
+            .any(|prepared| matches!(prepared.action, Action::Delegate(_)))
+        {
+            return Box::pin(self.run_children(group)).await;
+        }
         // A tool of the loop changes the run's own state, so it runs alone.
         if let [prepared] = group
-            && matches!(prepared.action, Action::Loop(_) | Action::Delegate(_))
+            && let Action::Loop(tool) = prepared.action
         {
-            let performed =
-                match std::mem::replace(&mut prepared.action, Action::Done(Shown::ok(""))) {
-                    Action::Loop(tool) => self.perform_loop(tool, prepared),
-                    Action::Delegate(plan) => match self.check_running() {
-                        Ok(()) => Box::pin(self.run_child(prepared, *plan, false)).await,
-                        Err(stop) => {
-                            self.abandon_child(*plan).await;
-                            Err(stop)
-                        }
-                    },
-                    Action::Done(_) | Action::Invoke { .. } => {
-                        Err(Stop::Fail(failure::corrupt("a call changed while it ran")))
-                    }
-                };
-            return match performed {
+            return match self.perform_loop(tool, prepared) {
                 Ok(done) => (vec![Some(done)], None),
                 Err(stop) => (vec![None], Some(stop)),
             };
@@ -1378,7 +1331,9 @@ impl Run {
                 receipts = outcome.receipts.clone();
                 let described = outcome.described.clone();
                 let usage = outcome.usage.clone();
-                let mediated = self.mediate(prepared, outcome, assigned, assumed).await?;
+                let mediated = self
+                    .mediate(prepared, outcome, assigned, assumed, entry.trust)
+                    .await?;
                 if let (Some(usage), Some(provider)) = (usage, &provider) {
                     self.push(
                         EventBody::Usage(UsageRecord {
@@ -1395,7 +1350,8 @@ impl Run {
                 mediated
             }
             Performed::Labeled { outcome, label } => {
-                self.mediate(prepared, *outcome, Some(label), false).await?
+                self.mediate(prepared, *outcome, Some(label), false, TrustKind::Mediator)
+                    .await?
             }
         };
 
@@ -1432,9 +1388,22 @@ impl Run {
             // before the process ended is not owed again (AGENT-15).
             receipts,
         };
+        let mut kept = mediated.kept;
+        let mut part_view = None;
+        if let Some(outcome) = &mut kept
+            && !outcome.parts.is_empty()
+            && let Some(view) = &mut outcome.view
+            && let content @ Content::File(_) = self.content(&json!(&*view)).await?
+        {
+            part_view = Some(content);
+            view.text.clear();
+            view.fields = None;
+            view.field_referents.clear();
+        }
         let raw = ToolCallRaw {
+            part_view,
             input,
-            outcome: mediated.kept,
+            outcome: kept,
             label: mediated.label.clone(),
         };
         let shown_label = mediated.raise;
@@ -1510,10 +1479,26 @@ impl Run {
         outcome: ToolOutcome,
         assigned: Option<Label>,
         assumed: bool,
+        trust: TrustKind,
     ) -> Step<Mediated> {
         let mode = self.mode();
         let ceiling = self.live.profile().ceiling.clone();
         let call = prepared.call.call.clone();
+        let public = Label::default();
+        let outer = assigned.as_ref().unwrap_or(&public);
+        let parts = outcome
+            .resolve_parts(outer, |stated, origin| match trust {
+                TrustKind::Mediator => Some(stated.clone()),
+                TrustKind::Unvouched => Some(outer.join(stated)),
+                TrustKind::LabeledByOrigin => labels::ingest(origin?, Some(stated)),
+            })
+            .map_err(|message| {
+                Stop::Fail(failure::failure(
+                    Class::fault(),
+                    harness_records::Boundary::Mediator,
+                    message,
+                ))
+            })?;
         let Some(view) = &outcome.view else {
             return Ok(Mediated {
                 shown: ShownOutcome {
@@ -1528,7 +1513,7 @@ impl Run {
 
         let within = assigned
             .as_ref()
-            .is_some_and(|label| labels::within(label, &ceiling));
+            .is_some_and(|label| labels::observable(label, &ceiling));
         #[cfg(feature = "faults")]
         let within = within || self.has(crate::config::Defect::LabelCheckSkipped);
         if mode != EnforcementMode::Disabled {
@@ -1557,6 +1542,11 @@ impl Run {
                 // and no handle is minted for it (AGENT-27).
                 let held = match &assigned {
                     Some(label) => {
+                        // A handle for the whole result also carries any private children.
+                        let label = parts
+                            .iter()
+                            .filter(|p| p.parent.is_none())
+                            .fold(label.clone(), |l, part| labels::join(&l, &part.held));
                         let held = json!({ "view": view, "referents": outcome.referents });
                         Some(self.handles.mint(
                             Referent {
@@ -1604,18 +1594,84 @@ impl Run {
             self.live.assume_label();
         }
 
-        // A handle is minted for each referent the outcome lists, and for
-        // nothing else.
+        let mut observed = assigned.clone();
+        let mut masked = std::borrow::Cow::Borrowed(view);
+        let mut hidden = vec![false; parts.len()];
+        for (i, part) in parts.iter().enumerate() {
+            // A hidden parent has one handle. Its children reveal no positions.
+            if part.parent.is_some_and(|parent| hidden[parent]) {
+                hidden[i] = true;
+                continue;
+            }
+            let within = labels::observable(&part.label, &ceiling);
+            hidden[i] = !within && enforcing(mode);
+            if mode != EnforcementMode::Disabled {
+                let verdict = if within {
+                    Verdict::Allowed
+                } else if hidden[i] {
+                    Verdict::Withheld
+                } else {
+                    Verdict::Gap
+                };
+                prepared.decisions.push(ceiling_decision(
+                    Subject::OutcomePart {
+                        call: call.clone(),
+                        index: part.index,
+                    },
+                    verdict,
+                    Some(&part.label),
+                    &ceiling,
+                    LoopClass::Ceiling.into(),
+                ));
+            }
+            if hidden[i] {
+                let held = HeldValue {
+                    label_assumed: assumed,
+                    label: part.held.clone(),
+                    content: self.content(&part.at.content(&outcome)).await?,
+                };
+                let handle = self.handles.mint(
+                    Referent {
+                        identity: HeldValue::part_identity(&call, part.index),
+                        kind: HELD_KIND.into(),
+                        space: None,
+                        label: Some(part.held.clone()),
+                        shape: "a withheld part".into(),
+                    },
+                    HandleSource::Outcome(call.clone()),
+                    Some(held),
+                )?;
+                part.at.withhold(masked.to_mut(), handle.as_str());
+            } else {
+                observed =
+                    Some(observed.map_or_else(|| part.label.clone(), |l| l.join(&part.label)));
+            }
+        }
+        let withheld = view.withheld_referents(masked.as_ref());
+        let view = masked.as_ref();
+        // Never disclose even a token for a reference inside a withheld part.
         let mut minted = Vec::with_capacity(outcome.referents.len());
-        for referent in &outcome.referents {
+        for (i, referent) in outcome.referents.iter().enumerate() {
+            if withheld.contains(&i) {
+                minted.push(None);
+                continue;
+            }
             let mut referent = referent.clone();
             if referent.label.is_none() {
                 referent.label = assigned.clone();
             }
-            minted.push(
-                self.handles
-                    .mint(referent, HandleSource::Outcome(call.clone()), None)?,
-            );
+            if let Some(label) = &mut referent.label {
+                for part in &parts {
+                    if part.at.names(view, i) {
+                        labels::include_inputs(label, &part.label);
+                    }
+                }
+            }
+            minted.push(Some(self.handles.mint(
+                referent,
+                HandleSource::Outcome(call.clone()),
+                None,
+            )?));
         }
         let locators: Vec<&str> = outcome
             .resources
@@ -1639,7 +1695,10 @@ impl Run {
                 echoed.push((space, handles::REMOVED));
             }
         }
-        let shown: Vec<&str> = minted.iter().map(|handle| handle.as_str()).collect();
+        let shown: Vec<Option<&str>> = minted
+            .iter()
+            .map(|h| h.as_ref().map(|v| v.as_str()))
+            .collect();
         let substituted = handles::substitute(view, &outcome.referents, &shown, &locators, &echoed)
             .map_err(|what| {
                 Stop::Fail(harness_records::Failure {
@@ -1690,9 +1749,8 @@ impl Run {
                     cut,
                 }),
             },
-            // An outcome shown with no label, as observing and disabled
-            // modes show one, is recorded with none: it is not public.
-            raise: assigned.clone(),
+            // A gap in the outer label does not erase a visible part's limits.
+            raise: observed,
             label: assigned,
             kept: Some(kept),
         })
@@ -1732,7 +1790,9 @@ impl Run {
             outcome.raw = Some(self.content(value).await?);
         }
         let inline = self.h.setup().options.inline_bytes;
-        if let Some(view) = &outcome.view {
+        if let Some(view) = &outcome.view
+            && outcome.parts.is_empty()
+        {
             // The file digest commits to sorted object keys, including nested records.
             let encoded = serde_json::to_value(view)
                 .and_then(|value| serde_json::to_vec(&value))

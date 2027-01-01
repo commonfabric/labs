@@ -101,6 +101,73 @@ fn row(root: &Root, relation: RelationKey, number: u32) -> Option<Row> {
     loaded.row(loaded.slot(&id(number))?)
 }
 
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[test]
+fn collection_counts_follow_the_root_through_moves_deletes_and_rollback() {
+    let mut image = MemoryImage::new(positions(0));
+    let count = |root: &Root, owner| root.relation(RELATION).unwrap().collection_len(&id(owner));
+    let owned = |number, owner, partition| Row {
+        owner: id(owner),
+        partition,
+        expiry: Some(1),
+        ..score_row(number, 3)
+    };
+    install(
+        &mut image,
+        RELATION,
+        &score_spec(),
+        [
+            owned(1, 7, 0),
+            owned(2, 7, 0),
+            owned(3, 8, 0),
+            owned(4, 7, 1),
+        ],
+    );
+    let first = image.reader().durable();
+    assert_eq!(count(&first, 7), Some(2));
+    assert_eq!(count(&first, 8), None);
+    let moves = || {
+        batch(
+            1,
+            [
+                delete(RELATION, 1),
+                upsert(RELATION, owned(2, 8, 0)),
+                upsert(RELATION, owned(5, 8, 0)),
+            ],
+        )
+    };
+    image.sequence(moves()).unwrap();
+    assert_eq!(count(image.sequenced(), 7), Some(0));
+    assert_eq!(count(image.sequenced(), 8), None);
+    image.abort_sequenced();
+    assert_eq!(count(image.sequenced(), 7), Some(2));
+    commit(&mut image, moves());
+    commit(
+        &mut image,
+        batch(
+            2,
+            [
+                upsert(RELATION, owned(1, 7, 0)),
+                upsert(RELATION, owned(3, 7, 0)),
+                upsert(RELATION, owned(4, 7, 0)),
+            ],
+        ),
+    );
+    commit(
+        &mut image,
+        batch(
+            3,
+            [
+                upsert(RELATION, owned(1, 7, 0)),
+                upsert(RELATION, owned(4, 7, 1)),
+                delete(RELATION, 5),
+            ],
+        ),
+    );
+    assert_eq!(count(image.sequenced(), 7), Some(2));
+    assert_eq!(count(&first, 7), Some(2));
+}
+
 #[test]
 fn store_34_shares_seven_of_eight_chunks_after_one_row_update() {
     let mut image = MemoryImage::new(positions(0));

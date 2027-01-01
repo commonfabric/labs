@@ -155,7 +155,8 @@ for (
     match && {
       match: [...match],
       index: match.index,
-      input: match.input,
+      // The library leaves this out, since its caller has the text.
+      input: undefined,
       groups: match.groups,
     };
   operators("regexp", [source, flags, input], {
@@ -1272,6 +1273,54 @@ for (const text of written) {
       () => orNothing(() => from().toString().replace(/(\.\d{3})\d+/, "$1")),
     );
   }
+}
+
+// Reads by position in texts that are longer than one block of the stored form.
+// A position can fall inside a pair of surrogates or inside a joined emoji.
+let state = 1;
+const below = (limit: number) => {
+  state = Math.imul(state, 1103515245) + 12345 >>> 0;
+  return (state >>> 16) % limit;
+};
+const pieces = [
+  "a",
+  "word ",
+  "\n",
+  "é",
+  "ñ",
+  "e\u0301",
+  "€",
+  "日本",
+  "😀",
+  "👍🏽",
+  "🇨🇷",
+  "👩\u200d👩\u200d👧",
+  "\ud83d",
+  "\ude00",
+];
+for (const kinds of [7, 12, pieces.length, pieces.length]) {
+  let value = "";
+  while (value.length < 400) value += pieces[below(kinds)];
+  const reads: unknown[] = [];
+  for (let i = 0; i < 10; i++) {
+    const at = below(value.length + 3);
+    const end = at + below(12);
+    const part = value.slice(at, at + 1 + below(4));
+    reads.push(
+      ["index", at, value[at]],
+      ["at", -at, value.at(-at)],
+      ["charAt", at, value.charAt(at)],
+      ["charCodeAt", at, value.charCodeAt(at)],
+      ["codePointAt", at, value.codePointAt(at)],
+      ["slice", at, end, value.slice(at, end)],
+      ["substring", end, at, value.substring(end, at)],
+      ["indexOf", part, end, value.indexOf(part, end)],
+      ["lastIndexOf", part, at, value.lastIndexOf(part, at)],
+      ["startsWith", part, end, value.startsWith(part, end)],
+      ["endsWith", part, end, value.endsWith(part, end)],
+    );
+  }
+  add("position", "reads", [value], () => reads);
 }
 
 /** Preserve JS values JSON cannot represent on its own. */

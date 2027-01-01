@@ -41,7 +41,10 @@ Neither build changes the Estuary deployment or replica service.
 One publication runs at a time and finishes even when newer commits land. The
 newest waiting commit is published next, so commits in between may have no
 publication of their own. A job or step that reaches its time limit ends the
-publication, and Watershed does not get that build.
+publication, and Watershed does not get that build. A run also reports whether
+the build can
+[go on with a deployment of the last published one](open-previous-deployment.md).
+A failure of that check does not stop the publication.
 
 Pin the full commit in `SHA` and the selected artifact's `binary_sha256` from
 the run summary in `BINARY_SHA256`. Set `RUN_ID` to the pinned run ID or let
@@ -63,7 +66,9 @@ chmod +x cf
 ```
 
 The archive also includes `SHA256SUMS`. The independently pinned digest above
-checks the downloaded binary against the version the consumer selected.
+checks the downloaded binary against the version the consumer selected. The file
+`commonfabric_core_wasm.wasm.names` names the functions of the browser module,
+for [the stack of a stopped module](../../runtime/core/README.md#core-17-browser-startup-budget).
 
 ## Reaching the bastion
 

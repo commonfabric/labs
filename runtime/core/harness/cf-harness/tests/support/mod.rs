@@ -13,7 +13,7 @@ use std::{
 };
 
 use harness_kit::{
-    binary::{self, Connection, Place, SUBJECT, SURFACE},
+    binary::{self, Connection, Place, SUBJECT},
     driver::{Captures, Setup},
     endpoint::{Endpoint, EndpointScript},
     expect::Export,
@@ -108,6 +108,13 @@ impl World {
         Self::with_endpoint(steps, bakery(), 0)
     }
 
+    /// A world with the bakery's endpoint, where `change` is a merge patch of
+    /// the kit's base profile.
+    pub fn with_changed_bakery(steps: Vec<Value>, change: Value) -> Self {
+        let endpoint = Some((bakery(), Duration::ZERO));
+        Self::with(steps, change, endpoint, Tier::First, WireFormat::Responses)
+    }
+
     /// A world whose endpoint holds each response for `delay` milliseconds.
     pub fn with_endpoint(steps: Vec<Value>, script: EndpointScript, delay: u64) -> Self {
         let delay = std::time::Duration::from_millis(delay);
@@ -143,7 +150,7 @@ impl World {
             };
             profile["providers"] = json!([{
                 "name": "bakery",
-                "source": { "tool_endpoint": {
+                "source": { "tool_endpoint": { "recipient":"deployment",
                     "connect": { "loopback": address.to_string() },
                     "secret": { "value": bakery().secret },
                 } },
@@ -548,11 +555,6 @@ pub fn positions(events: &[Value]) -> Vec<u64> {
         .iter()
         .map(|event| event["position"].as_u64().unwrap())
         .collect()
-}
-
-/// The kit's surface and subject, as a configuration names them.
-pub fn kit_commands() -> Value {
-    json!({ SURFACE: [SUBJECT] })
 }
 
 /// Stores `key` as the key of `owner` for the gateway `kit`.

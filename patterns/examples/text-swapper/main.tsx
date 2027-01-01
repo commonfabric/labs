@@ -6,6 +6,7 @@
 import {
   type Default,
   handler,
+  myRole,
   pattern,
   type PatternState,
   type PerSession,
@@ -62,6 +63,7 @@ export const TextSwapper = pattern((s: PatternState<Swapper>) => {
   const start = open(s);
   const change = edit(s);
   const finish = close(s);
+  const canSave = myRole() === "owner" || myRole() === "writer";
   const editing = s.editingSide !== "closed";
   const heading = s.editingSide === "left"
     ? "Edit Left Text"
@@ -88,7 +90,11 @@ export const TextSwapper = pattern((s: PatternState<Swapper>) => {
         >
           {s.leftText}
         </button>
-        <button type="button" disabled={editing} onClick={() => exchange({})}>
+        <button
+          type="button"
+          disabled={editing || !canSave}
+          onClick={() => exchange({})}
+        >
           ⇄ Swap
         </button>
         <button
@@ -129,9 +135,14 @@ export const TextSwapper = pattern((s: PatternState<Swapper>) => {
                 <button type="button" onClick={() => finish({ save: false })}>
                   Cancel
                 </button>
-                <button type="button" onClick={() => finish({ save: true })}>
-                  Save
-                </button>
+                {canSave && (
+                  <button
+                    type="button"
+                    onClick={() => finish({ save: true })}
+                  >
+                    Save
+                  </button>
+                )}
               </div>
             </section>
           </div>

@@ -124,9 +124,9 @@ modules declare, and a list of diagnostics.
   export that declare the plan's pattern, and the compiler's version. The
   version is a number. Every change after which the compiler can give
   another plan for the same source or refuse it, or the verifier can refuse
-  an installed plan, adds a line to a list in the compiler, and the version
-  is the length of that list. No line is ever removed, and a revert adds
-  one. A bundle that is stored holds the lock the compile returned.
+  an installed plan, is recorded in the compiler's sources, and the version
+  is the number of these records. No record is ever removed, and a revert
+  adds one. A bundle that is stored holds the lock the compile returned.
   Compiling a stored bundle again with the version its record names
   therefore changes no lock and gives the plan the record belongs to, byte
   for byte, and anyone who holds the bundle can check that. Two records name no single compiler
@@ -162,7 +162,16 @@ with it.
   unchanged pattern fails the same check. A lock can list an input for the
   response of a request that is not a dialog, `response:` and the request's
   name, which the compiler does not make. The input keeps its number while
-  the source has a request of that name.
+  the source has a request of that name. A contract with another pattern,
+  such as the type of an `InstanceRef`, is named by a hash of its fields, so
+  its name changes with them, and with those of a contract inside it. Where
+  one such name is gone and one is new, the new contract takes the identifier
+  of the earlier one, which stored references have. That holds also where the
+  source replaced one contract by an unrelated one. What the contract declares
+  goes with it by name. Where more names are gone or new, each new contract
+  takes a new identifier. The compiler never asks which contract continues
+  which, because a save writes these identifiers anew wherever they are
+  stored (LIFE-3).
 - **PLAN-12.** A site has a permanent identifier that the lock records
   ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
   its entry by the declaration that contains it and by what the site
@@ -210,6 +219,15 @@ with it.
   expressions and constants stand in each other.
   Such a call has no result for a constant to hold. Two calls with the same name
   need a function each, declared in the handler.
+
+  All calls of `push` that add to one list in a handler are one site, named by
+  the handler and the list. The list can also have a name that the handler takes
+  from its state, as in `({ title }, { items })`. The site numbers the rows that
+  an event adds (DATA-17), so a list can have a `push` in both branches of an
+  `if`. Another `push` changes neither the entry in the lock nor a row that
+  exists.
+  All places in a handler that create one pattern, bind its inputs or read its
+  result are one site in the same way, named by the handler and the pattern.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
@@ -266,7 +284,7 @@ struct Plan {
 | Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or that of an issue (VIEW-90), and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
-| Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
+| Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query. A value library that a handler uses in several places has bindings here only if all of them pass the same ones. An instance that a handler creates or binds has none here, because the operation in the handler holds them | Instance creation, the executor |
 | Policies | The portable policy representation of every declaration | The kernel |
 | Label derivations | For each operator output column, each element's existence, each handler write, each effect request, and each function result: an expression over the labels of its inputs | The verifier, the executor |
 | Interface | What the plan exports and what it costs | Binding, installation, the gates |
@@ -352,6 +370,10 @@ struct Plan {
   runs, which the space holds already (DATA-72). The verifier checks the
   site against its own stated interface, and the core checks the named
   plan against that interface when the site first applies it (DATA-74).
+  The named plan can be another program's, whose identifiers say nothing
+  about those of the plan with the site. The core therefore decides each
+  policy of the named plan, such as the integrity an input requires, by
+  that plan's own definition of it.
   A site is applied per row of a query, or once, where its owner is the
   instance. It states where it reads the reference: an input, a field of
   the instance's state, or a field of the row. The verifier rejects a
@@ -499,11 +521,32 @@ an `Apply`.
   Otherwise it declares both: the class of the longer key holds the
   labels of fields the shorter one does not compare, and a reader of the
   shorter key would be refused, or would miss, a row it may find
-  (LABEL-37). The plan's interface lists each index
-  with the expression that asked for it, and the results script reports
-  the bytes it adds for each row (STORE-33). A filter that compares no
+  (LABEL-37). The plan's interface lists the reads that deployed verifiers
+  accept in `index_reads`. For compound filters, optional fields, boolean
+  tests and projections of a filter without a window, the server finds an
+  ordered index in the relation by its key. These reads do not appear in
+  the CLI listing. The results script reports the bytes an index adds for
+  each row (STORE-33). A filter that compares no
   field for equality, and an order over a computed value, declare no index
   here. They are the cases of VIEW-17 and VIEW-19.
+
+  A filter compares a field for equality when it tests a boolean field or its
+  negation, and when it compares an optional field with `undefined`, because
+  the rows without a value have a range of their own (CORE-91). Tests joined
+  with `&&`, and filters that follow each other, give one key with up to four
+  distinct fields. A condition that reads no row leaves the key unchanged.
+  The core runs the whole filter on the rows of the range.
+
+  Patterns of one source that share a list keep its rows in one table, so
+  each plan declares the ordered indexes that any of them needs on that
+  list, under the same numbers. Whoever writes a row then gives it a class
+  in each index (STORE-73), also in those that only another pattern reads.
+  A key that is a prefix of a key in another of these plans stays an index of
+  its own, so that a read of one pattern never depends on the reads of another.
+  The store names an index by its number, so a new number builds the index
+  again. An index gets one only where its own stands for something else in
+  another of these plans, and then the entry's index keeps the number unless
+  the other one is the index of a search, which the lock numbers.
 - **PLAN-29.** A derived value that reads the viewer is a query with the
   viewer as a bound parameter and is marked `viewer_dependent`. The part of
   it that does not read the viewer is a separate query, so the core can
@@ -626,7 +669,20 @@ The instructions, by group:
   label. The representation has no field that says so, and the rule of the
   reference interpreter, that the branch label never shrinks (D12), is the
   only rule for the reference interpreter, the executor, and the static
-  flow check (LABEL-31).
+  flow check (LABEL-31). In a view, the compiler therefore computes a
+  property that takes public data only before the other expressions of its
+  page or list row, where each value it reads, also in the conditions
+  around it, is public by its declaration. All expressions that use a
+  list, a `Map` or a `Set` need whatever used it up to the last instruction
+  that could change it, or they keep their places. An instruction that
+  could change it makes it unavailable by a failure too (VIEW-79). A
+  property can leave an arm of a condition for a copy of the arm that holds
+  only what it needs, unless both would change a collection from before the
+  condition. A statement that can end the function of a page or a list row
+  runs before all of this, because each value shows that it did not end the
+  function. With it moves what it needs, and what used one of its collections
+  before a change that it can see. If it cannot run first, or if it
+  stands in an arm of a condition, nothing changes its place there.
 - **PLAN-41.** A handler's reads see the state its predecessors in the batch
   left, with its own writes applied. Its writes, the identifiers it mints,
   the order keys it takes, the events it sends, and the effects it enqueues
@@ -758,11 +814,13 @@ error: this write to a field anyone in the space may read reveals whether
   | --- | --- | --- |
   | Refused | Every term of the three derivations and the destination's label are declared, and the kernel refuses the flow | A diagnostic, as PLAN-80 says |
   | Allowed | The same, and the kernel allows the flow | The site compiles, and its pairs are known before the handler runs (LABEL-21) |
-  | Decided at run time | Paths disagree, the final batch can change the verdict, or a term is `Dynamic` or depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the ceiling of a sink | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
+  | Decided at run time | Paths disagree, the final batch can change the verdict, or a term is `Dynamic` or depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the recipient of a sink | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
 
   A write's reaching paths describe the assignment. Admission can also
-  depend on subsequent observations and the prior labels of other fields
-  overwritten in the same batch. An early return can commit the batch.
+  depend on subsequent observations. If the batch replaces a collaborative
+  text, its label contributes too. A write to a shared field whose readers
+  or list limit name the acting person can depend on the replaced value's label
+  at run time (LABEL-131). An early return can commit the batch.
   A fault abandons it. A static allowance must cover the observations at
   admission on every normal completion that includes the write.
 
@@ -823,6 +881,9 @@ error: this write to a field anyone in the space may read reveals whether
   or a handler that read the result, or an effect request computed from it.
   The influences are the predicates, the join keys, the order keys, the
   references followed, and the bounds of a window or an aggregate.
+  An output is no write. If its type declares no readers, the compiler
+  refuses no flow into it. The output carries the label of what it shows,
+  and the kernel decides for each reader.
 - **PLAN-85.** The analysis is part of the checker (PLAN-67). It needs type
   checking, resolution, and label derivation, and it needs no lowering and
   no engine. It reports on every body the checker accepts, so a handler is
@@ -843,9 +904,9 @@ know about a plan without reading its body.
 
 - **PLAN-51.** The interface lists each exported output with its row type
   and its label derivation, each exported query with its parameters, each
-  verb with its event type, its result type, its declared effects, and the
-  requirements a caller has to meet, and each minimum interface the plan
-  provides.
+  verb with its event type, the names of its arguments, its result type, its
+  declared effects, and the requirements a caller has to meet, and each
+  minimum interface the plan provides.
 - **PLAN-103.** A row type records the scope of each field, and `presence` is
   one of the four. For a presence field the plan states the type of its value,
   its declared label, and its default. Each handler lists the presence fields
@@ -875,8 +936,8 @@ know about a plan without reading its body.
   ([CLIENT-98](09-client-and-rendering.md#guest-frames)), and each file with
   its specifier, its SHA-256 hash, its size, and its media type, which a fixed
   table gives from the specifier's extension. A plan's hash therefore covers a
-  guest's code and its grants, and so do an endorsement of its template
-  (CLIENT-70) and a trust statement over the plan (PLAN-59). The verifier
+  guest's code and its grants. The gesture names that plan hash
+  (CLIENT-70). The verifier
   rejects a guest node whose bindings do not have the types the node states,
   whose verb binding is neither a bound handler nor a field reference, whose
   list names a file twice, or whose grants hold a name LANG-133 does not list.
@@ -917,7 +978,9 @@ know about a plan without reading its body.
   window and subscribes to it as it does to any view
   ([READ-14](19-interface-and-reads.md)). It is never exported as one
   array value, so its length is not bounded by the elements a value may
-  hold.
+  hold. A sort, a filter and a cut keep the identity of each row, so a
+  reader of the same lineage that asks for references to these rows gets
+  them (DATA-34).
 - **PLAN-52.** For each exported query and each verb, the interface states
   counts of work: whether its work grows with the rows returned, with the
   changes since the last read, or with the size of a relation; the number of
@@ -958,9 +1021,7 @@ know about a plan without reading its body.
   hash it computed. A hash that arrives with a plan is a claim and is
   compared, never trusted.
 - **PLAN-59.** Nothing in a plan is called signed unless it carries a
-  signature that something verifies. Trust in a plan is a statement by a
-  principal over the plan's hash, which can name the bundle's hash beside it
-  (LABEL-126), and it is evaluated by the kernel.
+  signature that something verifies.
 - **PLAN-60.** Debug information is a separate section with its own hash,
   linked to the plan by the plan's hash. A plan runs the same with it and
   without it.
@@ -987,13 +1048,15 @@ and allows the build to proceed.
 | Write to a copy | An assignment to a binding destructured from a row | Error |
 | Built identity | A reference would be made from data, or `issuer` or an identifier is assigned | Error |
 | Effect in a derived value | A derived value, directly or through a helper, writes, sends, or enqueues an effect that is not repeatable | Error |
-| Clock or randomness | `Date.now`, `Math.random`, or a timer anywhere; the event's time read in a derived value | Error |
+| Clock or randomness | `Date.now` outside a handler, `Math.random` or a timer anywhere; the event's time read in a derived value | Error |
 | Changing capture | A closure captures a variable assigned after the closure is created | Error |
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
+| Requirement that cannot hold | A view gives an array that it makes to an input that requires a claim about one value, such as an author (LANG-91) | Error |
 | Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
 | Blank control | A text control's `value` is a private field that the control never shows (CLIENT-62) | Error |
 | Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |
+| Handler of a part that cannot run | A page draws a sub-pattern with a handler that uses a field which the sub-pattern would store or which the page passes (DATA-36). The notice excludes an omitted session field, an omitted scalar field with a default or an optional value, and a stored field passed directly from the page to a part that the server can compose. | Notice, until a page can draw such a sub-pattern |
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
 | No index | A filter or an order has no index to serve it | Notice |
@@ -1216,8 +1279,9 @@ the language and counts which ones compile to a plan that runs.
   and a site it reports as allowed is never refused. Compiling the same
   sources with the analysis off changes no outcome of any event.
 - **T-PLAN-22. What a query reveals.** A count, a filter, and an order over
-  confidential rows, each reaching an output everyone may read, produce a
-  diagnostic that names the aggregate, the predicate, or the order key.
+  confidential rows, each reaching an output whose type declares a reader who
+  may not read the rows, produce a diagnostic that names the aggregate, the
+  predicate, or the order key.
 - **T-PLAN-23. Strings in the canonical encoding.** Two plans that differ
   only in one string constant, an unpaired surrogate in one and the
   replacement character in the other, have different canonical bytes and
@@ -1251,7 +1315,10 @@ the language and counts which ones compile to a plan that runs.
   further fields of the longer key carry the labels of the shorter one's,
   and two where a further field has a label of its own. A
   source whose filter compares no field for equality declares none and
-  carries the notice of VIEW-11.
+  carries the notice of VIEW-11. Two patterns of a source that read a shared
+  list by different keys declare the same indexes, each plan reads the one
+  with its own key, and the entry's keep their numbers. A row that an
+  instance of either pattern writes is found through the indexes of both.
 
 ## Interfaces to other modules
 

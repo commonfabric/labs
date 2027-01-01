@@ -111,8 +111,9 @@ lists what does.
   1. After an instance, one token names an export. A local declaration
      reserves its name. Only an absent name follows a plan's instance
      spread to the authenticated provider, with the same principal and
-     access checks at each step. A refusal, a failed lookup, a repeated
-     instance, or a path requiring more than sixteen edges ends resolution.
+     access checks at each step. A refusal, a failed lookup, an input that
+     the principal may not read, a repeated instance, or a path requiring
+     more than sixteen edges ends resolution.
      The canonical address names the declaring instance. More than one
      token designates nothing.
   2. After a row, each token names a field of the row's type, then a
@@ -379,9 +380,8 @@ enum Kind {
 | Item | Proposed here | Why it needs a ruling |
 | --- | --- | --- |
 | A name is readable by every reader of the space | ADDR-17: binding a name releases the name and the identifier it is bound to, and not the entity | A name says that an entity exists. The specification requires that existence be labeled |
-| Not found for every unreadable case | ADDR-15 | The specification requires one normalized outcome. That a deleted space is included is a choice |
 
-Both are rows of [Rulings needed](08-labels-and-policy.md#rulings-needed).
+This is a row of [Rulings needed](08-labels-and-policy.md#rulings-needed).
 
 ## Open questions
 

@@ -233,6 +233,7 @@ export function bindSelect(element: DomElement, change?: EventHandle<string>) {
 }
 
 export {
+  isPersonAddress,
   type PeopleProvider,
   type PersonAnswer,
   type PersonReference,
@@ -349,6 +350,12 @@ export const componentBindings: ComponentBindingRegistry = {
         if (property === "disabled") return bindButton(element);
     }
   },
+  readText(element) {
+    const tag = element.localName;
+    if (tag === "cf-input" || tag === "cf-textarea") {
+      return editor(element)?.value;
+    }
+  },
   readPayload(element, event, name) {
     if (
       event.type === "cf-submit" && name === "value" &&
@@ -366,7 +373,10 @@ export const componentBindings: ComponentBindingRegistry = {
       (event.type === "cf-drop" || event.type === "cf-drag-enter")
     ) {
       const row = detail(event, name);
-      if (typeof row === "string") return { handled: true, value: row };
+      // The core compares the row with those that it drew on this page.
+      if (typeof row === "string" || typeof row === "object" && row !== null) {
+        return { handled: true, value: row };
+      }
     }
     if (
       name === "value" && (tag === "cf-input" || tag === "cf-textarea") &&

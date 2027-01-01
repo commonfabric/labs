@@ -89,6 +89,58 @@ fn private_text_requires_both_the_viewers_partition_and_display_clearance() {
     }
 }
 
+/// A control that may not show the field gets the same empty text whatever the
+/// field holds, with the label of an empty text that nobody wrote.
+#[test]
+fn a_control_that_may_not_show_its_field_gets_the_same_empty_text() {
+    use commonfabric_core_exec::client::views;
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("owner".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let viewer = session(&labels, "owner", 1);
+    let (plan, relation, input) = text_control(Scope::PerUser, "cf-input", false);
+    let verified = verify_plan(&plan).unwrap();
+    let mut packed = |text: &str, writable: bool| {
+        let mut data = world(&labels);
+        let value = Value::Text(text.into());
+        let key = insert_ordered(&mut data, relation, &identity, &labels, 1, [(KEY, value)]);
+        data.partitions.insert(key.clone(), vec![1]);
+        data.field_labels.insert((relation, KEY), private.clone());
+        data.inputs.insert(input, (key, KEY));
+        let ceiling = if writable {
+            private.clone()
+        } else {
+            labels.public()
+        };
+        let policy = WritePolicy {
+            ceiling,
+            integrity: None,
+        };
+        data.destinations
+            .insert(Destination::Field(relation, KEY), policy);
+        let (bindings, authority) = Default::default();
+        let eval = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        let mut counters = Default::default();
+        let query = plan.views[&VIEW].query;
+        let output = eval.query(query, &[], &mut labels, 65536, &mut counters);
+        let clearance = viewer.clearance();
+        let window = views::pack_window(&eval, clearance, VIEW, &output.unwrap(), &mut labels);
+        window.unwrap().rows[0].fields[&KEY.0].clone()
+    };
+    let shown = packed("first", true);
+    assert_ne!(shown.labels, [Label::default()]);
+    let empty = packed("", false);
+    assert_eq!(empty.labels, shown.labels);
+    for text in ["first", "another text"] {
+        assert_eq!(packed(text, false), empty);
+    }
+}
+
 fn display_plan(tag: &str, name: &str, sink: SinkClass) -> (ExecutablePlan, RelationId) {
     let (mut plan, relation, _) = text_control(Scope::PerSpace, "cf-input", false);
     let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
@@ -138,7 +190,8 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
             "cf-markdown",
             "content",
             property("content"),
-            ["first", "second"],
+            // A page draws a picture in Markdown as its `alt` text.
+            ["first", "![image](https://example.org/private)"],
         ),
         ("cf-avatar", "name", property("name"), ["Ada", "Ben"]),
         ("cf-chip", "label", property("label"), ["Ada", "Ben"]),
@@ -270,7 +323,10 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
                         (Err(Refusal::Refused), Some(Cause::Clearance))
                     );
                     assert!(matches!(delivery.deltas.as_slice(), [Delta::Refused]));
-                    assert_eq!(delivery.render.changes, [Change::Refused { event: None }]);
+                    assert_eq!(
+                        delivery.render.changes,
+                        [Change::ViewRefused { subscription: 0 }]
+                    );
                 }
             }
         }
@@ -312,19 +368,19 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             "color: url(private)",
         ),
         (
-            "cf-markdown",
+            "cf-card",
             "content",
             SinkClass::ComponentProperty {
                 property: "content".into(),
             },
             SinkKind::Property,
-            "![image](https://example.org/private)",
+            "private",
         ),
         (
-            "cf-card",
-            "content",
+            "cf-select",
+            "value",
             SinkClass::ComponentProperty {
-                property: "content".into(),
+                property: "value".into(),
             },
             SinkKind::Property,
             "private",
@@ -578,21 +634,30 @@ mod outside_links {
         arguments: &[Datum],
         labels: &mut LabelDictionary,
     ) -> views::Output {
+        packed_within(None, plan, data, arguments, labels)
+    }
+
+    /// The page of the owner, whose session states this limit.
+    fn packed_within(
+        limit: Option<commonfabric_core_kernel::ReadLimit>,
+        plan: &ExecutablePlan,
+        data: &World,
+        arguments: &[Datum],
+        labels: &mut LabelDictionary,
+    ) -> views::Output {
         let verified = verify_plan(plan).unwrap();
-        let (viewer, _) = BrowserPolicy {
+        let mut policy = BrowserPolicy {
             viewer_role: Some(commonfabric_core_store::schema::Role::Owner),
             partition: 1,
             ..Default::default()
-        }
-        .session(
-            &BrowserSession {
-                principal: "owner".into(),
-                id: vec![],
-            },
-            0,
-            labels,
-        )
-        .unwrap();
+        };
+        let session = BrowserSession {
+            principal: "did:owner".into(),
+            id: vec![],
+        };
+        let (viewer, _) = policy.session(&session, 0, labels).unwrap();
+        policy.access.limit = limit;
+        let (limited, _) = policy.session(&session, 0, labels).unwrap();
         let identity = SpaceIdentity::new(&[6; 32]);
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
@@ -606,18 +671,12 @@ mod outside_links {
                 &mut Default::default(),
             )
             .unwrap();
-        views::pack_window(&eval, viewer.clearance(), VIEW, &output, labels).unwrap()
+        views::pack_window(&eval, limited.clearance(), VIEW, &output, labels).unwrap()
     }
 
     fn check_release(plan: &ExecutablePlan, output: views::Output, expected: &str) {
         let mut image = views::Image::from([((VIEW, 0), output)]);
-        views::release_links(
-            plan,
-            Default::default(),
-            &mut image,
-            |_| unreachable!(),
-            |_| true,
-        );
+        views::release_links(plan, "did:owner", &mut image, |_| unreachable!(), |_| true);
         assert_eq!(
             image[&(VIEW, 0)].rows[0].fields[&KEY.0].value,
             Some(Stored::Opaque(expected.as_bytes().to_vec()))
@@ -647,80 +706,6 @@ mod outside_links {
     }
 
     #[test]
-    fn a_role_read_through_pure_helpers_withholds_a_constant_url() {
-        let mut plan = projection(Projection::Constant);
-        let principal = plan_type(&mut plan, TypeDef::Principal);
-        let role = plan_type(&mut plan, viewer_role_type());
-        let mut helper = PureBody::new(vec![principal]);
-        let value = helper.add(
-            role,
-            Operation::MyRole {
-                viewer: ValueId(0),
-                reference: None,
-            },
-        );
-        let leaf = helper.finish(&mut plan, role, value);
-        let mut helper = PureBody::new(vec![principal]);
-        let value = helper.add(
-            role,
-            Operation::Call {
-                function: leaf,
-                arguments: vec![ValueId(0)],
-            },
-        );
-        let caller = helper.finish(&mut plan, role, value);
-        plan.functions[caller.0 as usize].calls.insert(leaf);
-
-        let text = plan.templates[&TemplateId(0)].holes[&HoleId(0)].ty;
-        let row = plan.views[&VIEW].row_type;
-        let rows = plan_type(&mut plan, TypeDef::Array { element: row });
-        let mut body = PureBody::new(vec![principal]);
-        body.add(
-            role,
-            Operation::Call {
-                function: caller,
-                arguments: vec![ValueId(0)],
-            },
-        );
-        let url = body.constant(
-            text,
-            plan_constant(
-                &mut plan,
-                text,
-                Literal::String {
-                    value: FIXED.into(),
-                },
-            ),
-        );
-        let record = body.record(row, &[url]);
-        let result = body.add(
-            rows,
-            Operation::ArrayNew {
-                elements: vec![record],
-            },
-        );
-        let function = body.finish(&mut plan, rows, result);
-        plan.functions[function.0 as usize].calls.insert(caller);
-        let view = plan.views.get_mut(&VIEW).unwrap();
-        view.inputs.insert(ViewInput::Viewer);
-        let query = plan.queries.get_mut(&view.query).unwrap();
-        query.inputs.insert(ViewInput::Viewer);
-        query.viewer_dependent = true;
-        query.parameters[0].ty = principal;
-        query.parameters[0].source = ParameterSource::Viewer;
-        let Operator::ApplyWithArguments { function: root, .. } = &mut query.nodes[0].operator
-        else {
-            unreachable!()
-        };
-        *root = function;
-        let mut labels = LabelDictionary::new();
-        let output = packed(&plan, &world(&labels), &[], &mut labels);
-        assert_eq!(output.rows[0].label, Label::default());
-        assert_eq!(output.existence, Label::default());
-        check_release(&plan, output, "");
-    }
-
-    #[test]
     fn nested_return_cannot_establish_a_constant_url() {
         check_projection(Projection::EarlyReturn, "");
     }
@@ -746,7 +731,7 @@ mod outside_links {
     }
 
     #[test]
-    fn confidential_row_withholds_a_public_constant_url() {
+    fn a_constant_url_opens_from_a_confidential_row() {
         let plan = projection(Projection::Constant);
         let mut labels = LabelDictionary::new();
         let argument = Datum::new(Value::Text(INPUT.into()), labels.public());
@@ -755,12 +740,12 @@ mod outside_links {
         output.rows[0]
             .label
             .confidentiality
-            .push(vec![Atom::User("owner".into())]);
-        check_release(&plan, output, "");
+            .push(vec![Atom::User("did:owner".into())]);
+        check_release(&plan, output, FIXED);
     }
 
     #[test]
-    fn confidential_scan_withholds_a_public_direct_event_url() {
+    fn a_typed_url_opens_from_a_confidential_scan() {
         let (plan, relation) = display_plan("a", "href", SinkClass::OutsideLink);
         let mut labels = LabelDictionary::new();
         let mut data = world(&labels);
@@ -770,7 +755,8 @@ mod outside_links {
             &SpaceIdentity::new(&[6; 32]),
             &labels,
             1,
-            [(KEY, Value::Text(INPUT.into()))],
+            // A person can paste spaces around an address.
+            [(KEY, Value::Text(format!(" {INPUT}\n").as_str().into()))],
         );
         let direct = Label {
             integrity: vec![commonfabric_core_kernel::links::direct_event(
@@ -787,37 +773,74 @@ mod outside_links {
             .label = labels.intern(direct.clone()).unwrap();
         check_release(&plan, packed(&plan, &data, &[], &mut labels), INPUT);
         let private = Label {
-            confidentiality: vec![vec![Atom::User("owner".into())]],
+            confidentiality: vec![vec![Atom::User("did:owner".into())]],
             ..Default::default()
         };
         data.existence
             .insert(relation, labels.intern(private.clone()).unwrap());
-        let mut output = packed(&plan, &data, &[], &mut labels);
+        let output = packed(&plan, &data, &[], &mut labels);
         assert_eq!(output.existence, private);
         assert_eq!(output.rows[0].fields[&KEY.0].labels, [direct]);
-        check_release(&plan, output.clone(), "");
-        // The existence ceiling applies independently of the row label.
-        output.rows[0].label = Label::default();
-        check_release(&plan, output, "");
+        check_release(&plan, output, INPUT);
+    }
+
+    #[test]
+    fn a_private_address_is_withheld_from_a_session_that_may_not_read_it() {
+        let (plan, relation) = display_plan("a", "href", SinkClass::OutsideLink);
+        let mut labels = LabelDictionary::new();
+        let mut data = world(&labels);
+        let key = insert_ordered(
+            &mut data,
+            relation,
+            &SpaceIdentity::new(&[6; 32]),
+            &labels,
+            1,
+            [(KEY, Value::Text(INPUT.into()))],
+        );
+        let private = Label {
+            confidentiality: vec![vec![Atom::User("did:owner".into())]],
+            integrity: vec![commonfabric_core_kernel::links::direct_event(
+                "did:owner".into(),
+            )],
+        };
+        data.rows
+            .get_mut(&key)
+            .unwrap()
+            .fields
+            .get_mut(&KEY)
+            .unwrap()
+            .label = labels.intern(private).unwrap();
+        for (limit, expected) in [(None, INPUT), (Some(vec![]), "")] {
+            let output = packed_within(limit, &plan, &data, &[], &mut labels);
+            check_release(&plan, output, expected);
+        }
     }
 }
 
-#[test]
-fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_viewer() {
+fn nested_commands(
+    child: &commonfabric_core_exec::InstalledPlan,
+    data: &World,
+    confirmed: Option<&World>,
+    viewer: &Session,
+    identity: &SpaceIdentity,
+    labels: &mut LabelDictionary,
+) -> Vec<commonfabric_core_exec::render::Command> {
     use commonfabric_core_exec::{
         InstalledPlan,
-        render::{ChildKey, ChildSnapshot, Command, Composition, Snapshot},
+        render::{ChildKey, ChildSnapshot, Composition, Snapshot},
     };
 
-    struct Nested<'a>(&'a InstalledPlan, &'a World);
+    struct Nested<'a>(&'a InstalledPlan, &'a World, Option<&'a World>);
 
     impl Snapshot for Nested<'_> {
         fn child(
             &self,
             _: &ChildKey,
             _: &PlanTable<InputId, Datum>,
+            _: &mut commonfabric_core_kernel::LabelDictionary,
         ) -> Result<ChildSnapshot<'_>, Refusal> {
             Ok(ChildSnapshot {
+                confirmed: self.2,
                 installed: self.0,
                 instance: vec![3],
                 world: self.1,
@@ -835,6 +858,48 @@ fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_vie
         }
     }
 
+    let hash = child.verified().hash();
+    let mut parent = fixture();
+    let sub_plan = SubPlanUseId(0);
+    parent.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            site: SiteId([3; 32]),
+            mode: SubPlanMode::Once,
+            target: SubPlanTarget::Plan { hash },
+            bindings: Default::default(),
+        },
+    );
+    parent.handlers.get_mut(&HANDLER).unwrap().bound = false;
+    let root = parent.templates.get_mut(&TemplateId(0)).unwrap();
+    root.holes.clear();
+    root.root = TemplateNode::Application {
+        sub_plan,
+        bindings: Default::default(),
+    };
+    let parent = commonfabric_core_verify::verify_plan_with_imports(&parent, &[child]).unwrap();
+    let own = world(labels);
+    let batch = Composition::default().refresh(
+        &Evaluator::new(
+            &parent,
+            &own,
+            viewer,
+            identity,
+            &Default::default(),
+            &Default::default(),
+        ),
+        &request(&parent, viewer.clone()),
+        &Nested(child, data, confirmed),
+        labels,
+        &mut Default::default(),
+        65536,
+    );
+    batch.unwrap().commands
+}
+
+#[test]
+fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_viewer() {
+    use commonfabric_core_exec::{InstalledPlan, render::Command};
     let identity = SpaceIdentity::new(&[6; 32]);
     let mut labels = LabelDictionary::new();
     let private = labels
@@ -873,44 +938,8 @@ fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_vie
             data.field_labels.insert((relation, KEY), private.clone());
         }
 
-        let mut parent = fixture();
-        let sub_plan = SubPlanUseId(0);
-        parent.sub_plans.insert(
-            sub_plan,
-            SubPlanUse {
-                site: SiteId([3; 32]),
-                mode: SubPlanMode::Once,
-                target: SubPlanTarget::Plan { hash },
-                bindings: Default::default(),
-            },
-        );
-        parent.handlers.get_mut(&HANDLER).unwrap().bound = false;
-        let root = parent.templates.get_mut(&TemplateId(0)).unwrap();
-        root.holes.clear();
-        root.root = TemplateNode::Application {
-            sub_plan,
-            bindings: Default::default(),
-        };
-        let parent =
-            commonfabric_core_verify::verify_plan_with_imports(&parent, &[&child]).unwrap();
-        let own = world(&labels);
-        let batch = Composition::default().refresh(
-            &Evaluator::new(
-                &parent,
-                &own,
-                &viewer,
-                &identity,
-                &Default::default(),
-                &Default::default(),
-            ),
-            &request(&parent, viewer.clone()),
-            &Nested(&child, &data),
-            &mut labels,
-            &mut Default::default(),
-            65536,
-        );
+        let commands = nested_commands(&child, &data, None, &viewer, &identity, &mut labels);
         // The child stays on the page, without the value that it may not send.
-        let commands = batch.unwrap().commands;
         let mounted = |command: &Command| matches!(command, Command::MountSlot { .. });
         assert!(commands.iter().any(mounted), "{tag} {name}");
         assert_eq!(
@@ -922,4 +951,137 @@ fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_vie
             "{tag} {name}"
         );
     }
+}
+
+#[test]
+fn an_embedded_view_draws_a_pending_value_beside_its_confirmed_trusted_text() {
+    use commonfabric_core_exec::{InstalledPlan, render::Command};
+
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 1);
+    let (mut plan, relation) = display_plan("span", "title", SinkClass::Text);
+    plan.header.lineage = LineageId([7; 32]);
+    let policy = PolicyId(7);
+    plan.policies.insert(
+        policy,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: Default::default(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    let mut hole = template.holes[&HoleId(0)].clone();
+    hole.sink = SinkClass::Trusted { policy };
+    template.holes.insert(HoleId(1), hole);
+    template.root = TemplateNode::Fragment {
+        children: vec![
+            TemplateNode::Hole { hole: HoleId(0) },
+            TemplateNode::Hole { hole: HoleId(1) },
+        ],
+    };
+    let hash = executable_hash(&plan).unwrap();
+    let child = InstalledPlan::install(&encode_executable(&plan).unwrap(), hash).unwrap();
+    let draw = |text: &str| {
+        let mut data = world(&labels);
+        data.policies.insert(policy, labels.public());
+        insert_ordered(
+            &mut data,
+            relation,
+            &identity,
+            &labels,
+            1,
+            [(KEY, Value::Text(text.into()))],
+        );
+        data
+    };
+    let confirmed = draw("Ada");
+    let pending = draw("Ben");
+    let commands = nested_commands(
+        &child,
+        &pending,
+        Some(&confirmed),
+        &viewer,
+        &identity,
+        &mut labels,
+    );
+    for (index, expected) in [
+        (0, Value::Text("Ben".into())),
+        (1, Value::Trusted(policy, "Ada".into())),
+    ] {
+        assert!(
+            commands.iter().any(|command| matches!(command,
+                Command::Render(Change::SetHole { hole, value, .. })
+                    if *hole == HoleId(index) && *value.value == expected
+            )),
+            "{commands:?}"
+        );
+    }
+}
+
+// DATA-82. The server sends carets only for the fields that this function names.
+#[test]
+fn the_fields_of_editors_in_parts_of_a_page_are_followed() {
+    let (mut plan, relation, input) = text_control(Scope::PerSpace, "cf-textarea", false);
+    let state = plan.relations.get_mut(&relation).unwrap();
+    let text = state.fields[&KEY].clone();
+    let columns = [KEY, FieldId(20), FieldId(21), FieldId(22)];
+    for column in columns {
+        let mut field = text.clone();
+        field.storage = StorageClass::CollaborativeText;
+        state.fields.insert(column, field);
+    }
+    let followed = |plan: &ExecutablePlan| -> Vec<FieldId> {
+        let inputs = (columns.into_iter().enumerate())
+            .map(|(i, field)| (InputId(input.0 + i as u32), FieldUse { relation, field }))
+            .collect();
+        let policy = BrowserPolicy {
+            inputs,
+            ..Default::default()
+        };
+        let fields = presence::fields(plan, &policy, VIEW);
+        fields.into_iter().map(|field| field.field).collect()
+    };
+    assert_eq!(followed(&plan), []);
+
+    // The view has one editor. A list item and both arms of a condition have
+    // one each. The list shows its own view again.
+    let edits = |i| PlanMap::from([(HoleId(0), InputId(input.0 + i))]);
+    plan.interface.text_editors.insert(VIEW, edits(0));
+    let [root, item, arm, other] = [0, 1, 2, 3].map(TemplateId);
+    let part = TemplateDef {
+        root: TemplateNode::Fragment { children: vec![] },
+        ..plan.templates[&root].clone()
+    };
+    for (i, template) in [(1, item), (2, arm), (3, other)] {
+        plan.templates.insert(template, part.clone());
+        plan.interface.region_editors.insert(template, edits(i));
+    }
+    plan.templates.get_mut(&root).unwrap().root = TemplateNode::Fragment {
+        children: vec![
+            TemplateNode::List {
+                view: VIEW,
+                item,
+                key: ElementIdentity::Input { from: NodeId(0) },
+                window: Window {
+                    order: vec![],
+                    anchor: WindowAnchor::Start,
+                    direction: Direction::Ascending,
+                    offset: None,
+                    count: QueryArgument::Constant { id: ConstantId(0) },
+                },
+            },
+            TemplateNode::Region {
+                selector: HoleId(0),
+                arms: [(1, arm)].into(),
+                default: Some(other),
+            },
+        ],
+    };
+    assert_eq!(followed(&plan), columns);
 }

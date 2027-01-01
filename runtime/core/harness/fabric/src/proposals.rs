@@ -148,3 +148,114 @@ impl Engine {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use commonfabric_core_client::{TypedField, TypedRow};
+
+    use super::*;
+    use crate::tests::{field, sample, text};
+
+    const NAMES: [&str; 8] = [
+        "summary",
+        "proposalId",
+        "args",
+        "delegate",
+        "target",
+        "verb",
+        "status",
+        "settlement",
+    ];
+
+    fn view() -> Export {
+        let fields = (1..).zip(NAMES).map(|(id, name)| text(id, name)).collect();
+        let rows = Type::Array(Box::new(Type::Record(fields)));
+        Export {
+            rows: Some(Type::Record(vec![field(1, "proposals", rows)])),
+            ..sample("proposals", ExportKind::Query)
+        }
+    }
+
+    fn offer() -> Value {
+        json!({"proposalId":"07","args":"{}","delegate":"did:agent","summary":"Reset the stock",
+            "target":"cf://example.com/did:space/did:row","verb":"reset"})
+    }
+
+    /// The decision on `offer()`, of an inbox that holds it with `changes`.
+    fn decided(changes: &[(&str, &str)]) -> Result<Option<Decision>> {
+        let view = view();
+        let names = fields(Some(&view))?;
+        let mut row = offer();
+        for (name, value) in changes {
+            row[*name] = json!(value);
+        }
+        let record = names
+            .iter()
+            .filter_map(|(name, id)| Some((*id, TypedValue::Text(row[*name].as_str()?.into()))));
+        let column = |value| TypedField {
+            field_id: 1,
+            field_name: Some("proposals".into()),
+            value,
+            labels: vec![],
+            wrapped: false,
+            reason: None,
+            references: BTreeMap::new(),
+        };
+        let rows = vec![None, Some(TypedValue::Record(record.collect()))];
+        let update = TypedRow {
+            id: [1; 32],
+            row_label: None,
+            support: None,
+            fields: vec![column(None), column(Some(TypedValue::Array(rows)))],
+            removed: vec![],
+        };
+        let delivery = TypedDelivery {
+            delta: false,
+            position: 1,
+            user_position: None,
+            generation: None,
+            changes: BTreeMap::from([(
+                (1, 0),
+                vec![TypedEdit::Remove([2; 32]), TypedEdit::Update(update)],
+            )]),
+        };
+        decision(&delivery, &names, &offer())
+    }
+
+    #[test]
+    fn a_proposal_is_settled_only_by_the_status_of_its_own_row() {
+        let settlement = hex::encode([9; 32]);
+        let approved = decided(&[("status", "approved"), ("settlement", &settlement)]);
+        assert!(matches!(approved, Ok(Some(Decision::Approved(id))) if id == [9; 32]));
+        for status in ["rejected", "expired"] {
+            let declined = decided(&[("status", status)]);
+            assert!(matches!(declined, Ok(Some(Decision::Declined))), "{status}");
+        }
+        assert!(matches!(decided(&[("status", "pending")]), Ok(None)));
+        let other = decided(&[("status", "approved"), ("proposalId", "08")]);
+        assert!(matches!(other, Ok(None)));
+    }
+
+    #[test]
+    fn a_row_that_differs_from_the_offer_approves_nothing() {
+        let settlement = hex::encode([9; 32]);
+        for name in ["args", "delegate", "summary", "target", "verb"] {
+            let changes = [
+                ("status", "approved"),
+                ("settlement", settlement.as_str()),
+                (name, "other"),
+            ];
+            assert!(decided(&changes).is_err(), "{name}");
+        }
+        assert!(decided(&[("status", "approved")]).is_err());
+        assert!(decided(&[("status", "unheard")]).is_err());
+        assert!(decided(&[]).is_err());
+    }
+
+    #[test]
+    fn a_view_of_another_shape_is_no_inbox() {
+        assert!(fields(None).is_err());
+        assert!(fields(Some(&sample("proposals", ExportKind::Query))).is_err());
+        assert_eq!(fields(Some(&view())).unwrap().len(), NAMES.len());
+    }
+}
