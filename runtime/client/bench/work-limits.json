@@ -1,12 +1,12 @@
 {
   "topics, 100 topics: open after a restart": {
-    "rowsRead": 2642,
+    "rowsRead": 2643,
     "rowsDecoded": 1501,
-    "steps": 66448,
+    "steps": 66481,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 63990
+    "bytes": 63949
   },
   "topics, 100 topics: open": {
     "rowsRead": 69,
@@ -15,52 +15,52 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 63990
+    "bytes": 63949
   },
   "topics, 100 topics: open a topic": {
-    "rowsRead": 123,
+    "rowsRead": 122,
     "rowsDecoded": 0,
-    "steps": 1614,
+    "steps": 1589,
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
     "bytes": 496719
   },
   "topics, 100 topics: comment": {
-    "rowsRead": 206,
+    "rowsRead": 205,
     "rowsDecoded": 2,
-    "steps": 2751,
+    "steps": 2726,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
     "bytes": 9393
   },
   "topics, 100 topics: file a topic": {
-    "rowsRead": 198,
+    "rowsRead": 197,
     "rowsDecoded": 1,
-    "steps": 2697,
+    "steps": 2672,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
     "bytes": 9114
   },
   "topics, 100 topics: search": {
-    "rowsRead": 97,
+    "rowsRead": 96,
     "rowsDecoded": 12,
-    "steps": 1754,
+    "steps": 1729,
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
     "bytes": 11382
   },
   "topics, 500 topics: open after a restart": {
-    "rowsRead": 6811,
+    "rowsRead": 6812,
     "rowsDecoded": 4062,
-    "steps": 168505,
+    "steps": 168538,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 64039
+    "bytes": 64000
   },
   "topics, 500 topics: open": {
     "rowsRead": 69,
@@ -69,39 +69,39 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 64039
+    "bytes": 64000
   },
   "topics, 500 topics: open a topic": {
-    "rowsRead": 123,
+    "rowsRead": 122,
     "rowsDecoded": 0,
-    "steps": 1614,
+    "steps": 1589,
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
     "bytes": 774557
   },
   "topics, 500 topics: comment": {
-    "rowsRead": 206,
+    "rowsRead": 205,
     "rowsDecoded": 2,
-    "steps": 2751,
+    "steps": 2726,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
     "bytes": 9393
   },
   "topics, 500 topics: file a topic": {
-    "rowsRead": 198,
+    "rowsRead": 197,
     "rowsDecoded": 1,
-    "steps": 2697,
+    "steps": 2672,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
     "bytes": 9114
   },
   "topics, 500 topics: search": {
-    "rowsRead": 173,
+    "rowsRead": 172,
     "rowsDecoded": 50,
-    "steps": 3920,
+    "steps": 3895,
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
@@ -110,25 +110,25 @@
   "fabrichat, 100 messages: open after a restart": {
     "rowsRead": 270,
     "rowsDecoded": 206,
-    "steps": 9377,
+    "steps": 9393,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 198983
+    "bytes": 195111
   },
   "fabrichat, 100 messages: open": {
     "rowsRead": 14,
     "rowsDecoded": 0,
-    "steps": 506,
+    "steps": 522,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 198552
+    "bytes": 194680
   },
   "fabrichat, 100 messages: send a message": {
-    "rowsRead": 143,
+    "rowsRead": 138,
     "rowsDecoded": 0,
-    "steps": 12956,
+    "steps": 12800,
     "transactions": 5,
     "syncs": 6,
     "messages": 3,
@@ -137,38 +137,38 @@
   "fabrichat, 1000 messages: open after a restart": {
     "rowsRead": 2072,
     "rowsDecoded": 2006,
-    "steps": 77863,
+    "steps": 77879,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 199013
+    "bytes": 195141
   },
   "fabrichat, 1000 messages: open": {
     "rowsRead": 14,
     "rowsDecoded": 0,
-    "steps": 506,
+    "steps": 522,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 198582
+    "bytes": 194710
   },
   "fabrichat, 1000 messages: send a message": {
-    "rowsRead": 143,
+    "rowsRead": 138,
     "rowsDecoded": 0,
-    "steps": 12956,
+    "steps": 12800,
     "transactions": 5,
     "syncs": 6,
     "messages": 3,
     "bytes": 15835
   },
   "lunch-poll, 14 votes: open after a restart": {
-    "rowsRead": 78,
+    "rowsRead": 79,
     "rowsDecoded": 31,
-    "steps": 4471,
+    "steps": 4504,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 65983
+    "bytes": 62650
   },
   "lunch-poll, 14 votes: open": {
     "rowsRead": 12,
@@ -177,25 +177,25 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 66008
+    "bytes": 62675
   },
   "lunch-poll, 14 votes: vote": {
-    "rowsRead": 12,
+    "rowsRead": 11,
     "rowsDecoded": 0,
-    "steps": 307,
+    "steps": 282,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
-    "bytes": 7893
+    "bytes": 8159
   },
   "lunch-poll, 140 votes: open after a restart": {
-    "rowsRead": 213,
+    "rowsRead": 214,
     "rowsDecoded": 166,
-    "steps": 8251,
+    "steps": 8284,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 68029
+    "bytes": 64696
   },
   "lunch-poll, 140 votes: open": {
     "rowsRead": 12,
@@ -204,16 +204,16 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 67997
+    "bytes": 64664
   },
   "lunch-poll, 140 votes: vote": {
-    "rowsRead": 12,
+    "rowsRead": 11,
     "rowsDecoded": 0,
-    "steps": 307,
+    "steps": 282,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
-    "bytes": 7896
+    "bytes": 8162
   },
   "home, 10 spaces: open after a restart": {
     "rowsRead": 113,
@@ -222,7 +222,7 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 123828
+    "bytes": 120512
   },
   "home, 10 spaces: open": {
     "rowsRead": 9,
@@ -231,25 +231,25 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 123828
+    "bytes": 120512
   },
   "home, 10 spaces: rename a space": {
-    "rowsRead": 57,
+    "rowsRead": 56,
     "rowsDecoded": 1,
-    "steps": 555,
+    "steps": 530,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
-    "bytes": 7733
+    "bytes": 8011
   },
   "home, 10 spaces: search": {
-    "rowsRead": 10,
+    "rowsRead": 9,
     "rowsDecoded": 0,
-    "steps": 262,
+    "steps": 237,
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
-    "bytes": 7111
+    "bytes": 7250
   },
   "home, 100 spaces: open after a restart": {
     "rowsRead": 293,
@@ -258,7 +258,7 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 145233
+    "bytes": 139538
   },
   "home, 100 spaces: open": {
     "rowsRead": 9,
@@ -267,24 +267,24 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 145233
+    "bytes": 139538
   },
   "home, 100 spaces: rename a space": {
-    "rowsRead": 57,
+    "rowsRead": 56,
     "rowsDecoded": 1,
-    "steps": 555,
+    "steps": 530,
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
-    "bytes": 7815
+    "bytes": 8101
   },
   "home, 100 spaces: search": {
-    "rowsRead": 10,
+    "rowsRead": 9,
     "rowsDecoded": 0,
-    "steps": 262,
+    "steps": 237,
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
-    "bytes": 9819
+    "bytes": 9962
   }
 }
