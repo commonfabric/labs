@@ -3747,7 +3747,7 @@ export const keep = test("a removed task", t => {
 });"#,
     );
     let test = &plan.tests[0];
-    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let mut runner = start(&plan, test);
     let source = runner.instances[0].source;
     let (relation, columns) = source
         .names
