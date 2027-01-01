@@ -2106,11 +2106,14 @@ export class RowClientHost {
         const control = new FrameWriter();
         control.messageKind(0x48);
         control.u8(calledValues ? 1 : 0);
-        return this.#enter(
+        // The core takes messages in order and this reply holds nothing, so the
+        // queue goes on. A first drawing then shows before the core has loaded.
+        const reply = this.#enter(
           "deliver",
           () => core.deliver(control.finishMessage()),
           () => {},
         );
+        if (reply) reply.catch((error) => this.#fail(error));
       });
     }
     // The initial subscription belongs to the journal's boot sequence.

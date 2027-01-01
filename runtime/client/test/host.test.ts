@@ -290,6 +290,8 @@ function fixture(
       editor?: boolean;
       prepare?: boolean | "error" | "stall";
       commit?: CoreBridge["submit"];
+      /** The core's reply when it learns whether the server reads called values. */
+      calledValuesReply?: Promise<Bytes>;
     },
 ) {
   const {
@@ -302,6 +304,7 @@ function fixture(
     editor,
     prepare,
     commit,
+    calledValuesReply,
     ...limits
   } = options ?? {};
   const { document, root } = testDom();
@@ -452,6 +455,7 @@ function fixture(
       const { kind, body } = readEnvelope(bytes);
       if (kind === 0x48) {
         calledValues.push(body[0] === 1);
+        if (calledValuesReply) return calledValuesReply;
         const writer = new FrameWriter();
         writer.u8(0);
         return writer.finish();
@@ -2825,37 +2829,67 @@ describe("host", () => {
       }
     });
 
+    const welcome = (offers: ("base" | "called-values")[]) => ({
+      kind: "welcome" as const,
+      offers,
+      principal: "viewer",
+      expires: 1000n,
+      renewalNonce: empty,
+      retryWindowMs: 100n,
+      limits: { message: 100000, window: 100, eventsPerSecond: 10 },
+      token: empty,
+      serverSignature: empty,
+    });
+    const reconnect = (
+      f: ReturnType<typeof fixture>,
+      offers: ("base" | "called-values")[],
+    ) => {
+      f.transport.setConnected(false);
+      f.transport.welcome = welcome(offers);
+      f.transport.setConnected(true);
+      f.transport.receive(first(f.transport.subscriptions().at(-1)!, 1n));
+    };
+
     it("tells the core on each connection whether the server reads the values of called instances", () => {
       const f = fixture();
-      const welcome = (offers: ("base" | "called-values")[]) => ({
-        kind: "welcome" as const,
-        offers,
-        principal: "viewer",
-        expires: 1000n,
-        renewalNonce: empty,
-        retryWindowMs: 100n,
-        limits: { message: 100000, window: 100, eventsPerSecond: 10 },
-        token: empty,
-        serverSignature: empty,
-      });
-      const reconnect = (offers: ("base" | "called-values")[]) => {
-        f.transport.setConnected(false);
-        f.transport.welcome = welcome(offers);
-        f.transport.setConnected(true);
-        f.transport.receive(first(f.transport.subscriptions().at(-1)!, 1n));
-      };
 
       f.show();
       // A new core expects no offer.
       expect(f.calledValues).toEqual([]);
-      reconnect(["base", "called-values"]);
+      reconnect(f, ["base", "called-values"]);
       expect(f.calledValues).toEqual([true]);
-      reconnect(["base", "called-values"]);
+      reconnect(f, ["base", "called-values"]);
       expect(f.calledValues).toEqual([true]);
       // An earlier server can follow a later one.
-      reconnect(["base"]);
+      reconnect(f, ["base"]);
       expect(f.calledValues).toEqual([true, false]);
       expect(f.errors).toEqual([]);
+    });
+
+    it("delivers a view before the core has answered about called values", async () => {
+      const reply = Promise.withResolvers<Bytes>();
+      const f = fixture(undefined, { calledValuesReply: reply.promise });
+      f.show();
+      const before = f.deliveries.length;
+      reconnect(f, ["base", "called-values"]);
+      await Promise.resolve();
+      expect(f.calledValues).toEqual([true]);
+      expect(f.deliveries.slice(before).map(({ kind }) => kind))
+        .toEqual(["first"]);
+      reply.resolve(success());
+      await reply.promise;
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("ends the session if the core fails on the message about called values", async () => {
+      const reply = Promise.withResolvers<Bytes>();
+      const f = fixture(undefined, { calledValuesReply: reply.promise });
+      f.show();
+      reconnect(f, ["base", "called-values"]);
+      reply.reject(new Error("core failed"));
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.errors).toEqual([new Error("core failed")]);
     });
 
     it("delivers an unsolicited First without a mount reuse tag", () => {
