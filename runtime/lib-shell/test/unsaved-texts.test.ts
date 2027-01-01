@@ -194,4 +194,22 @@ describe("unsavedTexts", () => {
     expect(textsOf("ada", storage).take("garden").length).toBe(1);
     texts.keep("one");
   });
+
+  it("keeps nothing where the browser denies the page its storage", () => {
+    const original = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "sessionStorage",
+    )!;
+    Object.defineProperty(globalThis, "sessionStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("Access is denied", "SecurityError");
+      },
+    });
+    try {
+      expect(unsavedTexts("server", "ada")).toBeUndefined();
+    } finally {
+      Object.defineProperty(globalThis, "sessionStorage", original);
+    }
+  });
 });
