@@ -165,6 +165,11 @@ pub trait SpaceCore {
         true
     }
 
+    /// Retry delay for a busy space read by this view, if it can return here.
+    fn opens_in_ms(&self, _id: SessionId) -> Option<u32> {
+        None
+    }
+
     /// The subscriptions of a session that were refused at a limit and that a
     /// commit can bring back.
     fn refused_views(&self, _id: SessionId) -> Vec<u32> {
@@ -939,6 +944,8 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                     }
                     match reply {
                         ViewReply::Delivery(mut first) if mode == super::ViewMode::Once => {
+                            // Only a live view can fill a gap on refresh (CLIENT-25).
+                            let retry = self.core.opens_in_ms(acting.id);
                             self.core.unsubscribe(
                                 CoreRead {
                                     worlds: self.worlds,
@@ -948,9 +955,13 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                                 acting,
                                 sub_id,
                             );
-                            first.sub_id = sub_id;
-                            first.request_id = request_id;
-                            ServerMessage::First(first)
+                            if let Some(retry_after_ms) = retry {
+                                refusal(sub_id, request_id, Refusal::Busy { retry_after_ms })
+                            } else {
+                                first.sub_id = sub_id;
+                                first.request_id = request_id;
+                                ServerMessage::First(first)
+                            }
                         }
                         ViewReply::Delivery(mut first) => {
                             active.insert(sub_id);

@@ -6336,26 +6336,9 @@ export const Page=pattern((s:PatternState<State>)=>({
                 include_changes: false,
                 session_values: vec![],
             };
-            let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
-            let held = shared.turn(space(note)?).await?;
-            let live = subscribe.encode_read(&ReadOptions::default()).unwrap();
-            let reply = exchange(&mut tab, live).await;
-            if wishes {
-                let ServerMessage::Refusal(refusal) = &reply else {
-                    panic!("page {n}: {reply:?}")
-                };
-                assert_eq!((refusal.sub_id, refusal.request_id), (1, 41));
-                assert_eq!(refusal.reason, Refusal::Refused);
-                continue;
-            }
-            let ServerMessage::First(first) = reply else {
-                panic!("page {n}: {reply:?}")
-            };
-            if tests {
-                assert!(shows(&first.rows, "gone"));
-                drop(held);
-            } else {
-                assert_eq!(reasons(&first.rows, false), [UnavailableReason::Syncing]);
+            // A refresh can hold the page while it waits for the note. Finish
+            // the one-shot read before the live page starts that refresh.
+            if !wishes && !tests {
                 let mut reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
                 let once = subscribe
                     .encode_read(&ReadOptions {
@@ -6363,6 +6346,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                         ..Default::default()
                     })
                     .unwrap();
+                let held = shared.turn(space(note)?).await?;
                 let reply = exchange(&mut reader, once.clone()).await;
                 let ServerMessage::Refusal(refusal) = &reply else {
                     panic!("page {n}: {reply:?}")
@@ -6379,6 +6363,42 @@ export const Page=pattern((s:PatternState<State>)=>({
                 assert!(
                     matches!(&reply, ServerMessage::First(first) if shows(&first.rows, &current)),
                     "page {n}: {reply:?}"
+                );
+            }
+
+            let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let held = shared.turn(space(note)?).await?;
+            let live = subscribe.encode_read(&ReadOptions::default()).unwrap();
+            let reply = exchange(&mut tab, live).await;
+            drop(held);
+            if wishes {
+                let ServerMessage::Refusal(refusal) = &reply else {
+                    panic!("page {n}: {reply:?}")
+                };
+                assert_eq!((refusal.sub_id, refusal.request_id), (1, 41));
+                assert_eq!(refusal.reason, Refusal::Refused);
+                continue;
+            }
+            let ServerMessage::First(first) = reply else {
+                panic!("page {n}: {reply:?}")
+            };
+            if tests {
+                assert!(shows(&first.rows, "gone"));
+            } else {
+                // The editor also sends prediction rows. Read the view's
+                // fields for the editor and the title without those rows.
+                let (rows, _) = commonfabric_core_abi::describe::project_rows(
+                    &first.rows,
+                    false,
+                    subscribe.view,
+                    &[0, 1].into(),
+                    subscribe.window.count,
+                )
+                .unwrap();
+                assert_eq!(
+                    reasons(&rows, false),
+                    [UnavailableReason::Syncing],
+                    "page {n}"
                 );
             }
             follow(&mut tab, |delta| shows(delta, &current)).await;

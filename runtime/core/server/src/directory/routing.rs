@@ -5611,20 +5611,25 @@ impl Shared {
                 let stage = read.as_ref().map(|_| StageGuard::begin(id, peer, live));
                 let mut refused = None;
                 let mut repeats = false;
-                let mut turn = |slot: &mut SpaceSlot, message, permit: &mut Option<WritePermit>| {
+                let mut turn = |slot: &mut SpaceSlot,
+                                message,
+                                permit: &mut Option<WritePermit>|
+                 -> HostResult<bool> {
+                    let mut sent = false;
                     slot.update(|live| {
                         live.engine_turn(
                             peer,
                             message,
-                            options.once,
+                            options.once.then_some(&mut sent),
                             &self.policy,
                             permit,
                             &mut refused,
                             &mut repeats,
                         )
-                    })
+                    })?;
+                    Ok(sent)
                 };
-                turn(slot, message, permit)?;
+                let once_sent = turn(slot, message, permit)?;
                 if let Some((sub_id, instance, installed, view)) = read {
                     let subscribed = peer
                         .subs
@@ -5633,13 +5638,7 @@ impl Shared {
                         .get(&sub_id)
                         == Some(&id.to_vec());
                     let mut held = None;
-                    // The queue can have no session left for this browser.
-                    let connected = slot
-                        .live
-                        .as_ref()
-                        .and_then(|live| live.engine.as_ref())
-                        .is_some_and(|engine| engine.has_client(peer));
-                    if subscribed || options.once && connected {
+                    if subscribed || once_sent {
                         slot.update(|mut live| {
                             live.application.writer = Arc::downgrade(peer);
                             let (live, changed, at) = live.fire_read_issues(
@@ -9625,10 +9624,17 @@ export const Title = pattern((s: PatternState<{ title: Default<string, "Untitled
         Ok(())
     }
 
-    /// The queue refuses a read when it has no session left for the browser.
-    /// Such a read sends no event (VIEW-90).
+    /// A refused read sends no event, whether the browser has a session
+    /// or the queue has no session left for it (VIEW-90).
     #[tokio::test]
     async fn a_single_read_that_the_queue_refuses_sends_no_event() -> HostResult<()> {
+        for once in [false, true] {
+            retry_refused_read(once)?;
+        }
+        Ok(())
+    }
+
+    fn retry_refused_read(once: bool) -> HostResult<()> {
         const GREETING: &str = r#"
 import { pattern, once, handler, UI, type Default, type PerUser, type PatternState } from "@commonfabric/pattern-language";
 interface State {
@@ -9668,7 +9674,7 @@ export const Work = pattern((s: PatternState<State>) => {
         let (instance, ..) = install_setter(live, &author, GREETING)?;
         let plan = live.instance_plan(&first, instance, None).unwrap();
         let view = crate::http::root_view(&plan.plan).unwrap().0;
-        let mut read = |peer: &Arc<Peer>, once: bool| -> HostResult<bool> {
+        let mut read = |peer: &Arc<Peer>, once: bool, cursor: Vec<u8>| -> HostResult<bool> {
             let mut wrote = false;
             shared.serve(
                 &mut turn.slot,
@@ -9681,10 +9687,7 @@ export const Work = pattern((s: PatternState<State>) => {
                         instance: instance.to_vec(),
                         view,
                         parameters: vec![],
-                        window: ViewWindow {
-                            cursor: vec![],
-                            count: 10,
-                        },
+                        window: ViewWindow { cursor, count: 10 },
                         held_plan_hashes: vec![],
                         positions: None,
                         include_changes: false,
@@ -9702,15 +9705,21 @@ export const Work = pattern((s: PatternState<State>) => {
             )?;
             Ok(wrote)
         };
+        // The queue connects the browser but refuses its incomplete cursor.
+        assert!(!read(&first, true, vec![1])?);
+        assert!(matches!(
+            ServerMessage::decode(&first_out.try_recv()?.0)?,
+            ServerMessage::Refusal(_)
+        ));
         assert!(
-            read(&first, false)?,
+            read(&first, once, vec![])?,
             "the first person's page sends an event"
         );
         assert!(matches!(
             ServerMessage::decode(&first_out.try_recv()?.0)?,
             ServerMessage::First(_)
         ));
-        assert!(!read(&other, true)?, "a refused read sends no event");
+        assert!(!read(&other, true, vec![])?);
         assert!(matches!(
             ServerMessage::decode(&other_out.try_recv()?.0)?,
             ServerMessage::Refusal(_)
