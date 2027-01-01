@@ -463,6 +463,7 @@ export interface MountAddress {
 
 export type DeliveredMount =
   | number
+  | { parent: number; index: number }
   | MountAddress & {
     windows: ReturnType<typeof readWindows>;
   };
@@ -542,6 +543,7 @@ function mountedWindows(r: FrameReader): DeliveredMount[] {
     ? r.list(() => {
       const parent = r.u32();
       if (parent === 0xffff_ffff) return r.u32();
+      if (parent === 0xffff_fffe) return { parent: r.u32(), index: r.u32() };
       const step = {
         template: r.u32(),
         row: r.bytes(32).toHex(),

@@ -803,6 +803,51 @@ async fn a_non_local_linked_space_in_a_gated_directory_is_busy_not_absent() -> H
 }
 
 impl Live {
+    /// Rechecks a delivered file with the engine that resolved the page's
+    /// wishes. Keep the source turns until the bytes have been read, but do
+    /// not install dependencies for a download.
+    pub(super) fn check_file(
+        mut self,
+        peer: &Peer,
+        at: super::files::Location,
+        delivery: crate::directory::files::Delivery,
+        sources: &mut BTreeMap<SpaceId, super::create::Turn>,
+        needed: &mut std::collections::BTreeSet<SpaceId>,
+    ) -> HostResult<(Self, crate::directory::files::Rechecked)> {
+        let mut engine = self.engine.take().expect("delivering engine");
+        let actor = engine.clients[&peer.id].session.acting;
+        let prior = std::mem::replace(
+            &mut *engine.link_reads.lock().unwrap(),
+            LinkReads {
+                reserved: std::mem::take(sources),
+                ..Default::default()
+            },
+        );
+        let (store, resume) = self.core.pause_rows()?;
+        let (engine, store, file) = engine.worlds.clone().run(move |worlds| {
+            let mut running = engine.paused.take().expect("paused engine").resume(store);
+            let source = engine
+                .members
+                .as_ref()
+                .map(super::application::Members::source);
+            let run = || running.check_file(engine.core.get_mut(), worlds, actor, &at, delivery);
+            let file = match source {
+                Some(source) => commonfabric_core_exec::client::member::with_source(source, run),
+                None => run(),
+            };
+            let (store, paused) = running.pause();
+            engine.paused = Some(Box::new(paused));
+            Ok((engine, store, file))
+        })?;
+        let reads = std::mem::replace(&mut *engine.link_reads.lock().unwrap(), prior);
+        *sources = reads.reserved;
+        needed.extend(reads.busy);
+        needed.extend(reads.remote.lacking.union(&reads.remote.closed));
+        self.engine = Some(engine);
+        self.core = resume(store)?;
+        Ok((self, file))
+    }
+
     pub(super) fn finish_links(&mut self) {
         let Some(engine) = &mut self.engine else {
             return;
@@ -2762,7 +2807,7 @@ impl Engine {
                                     peer.log_refusals(&self.id, &frame);
                                     let mut ids = peer.ids.lock().unwrap();
                                     let frame = ServerMessage::Frame(frame);
-                                    ids.batch(self.id, &frame, &[]);
+                                    ids.batch(self.id, &frame, &[], peer.verified.mount_moves);
                                     for end in ended {
                                         ids.end(self.id, end.sub_id);
                                     }
@@ -2786,7 +2831,8 @@ impl Engine {
                                 ids.resume(self.id, *head);
                                 Some(sub)
                             } else {
-                                if let Some(compact) = ids.batch(self.id, message, &[])
+                                if let Some(compact) =
+                                    ids.batch(self.id, message, &[], peer.verified.mount_moves)
                                     && peer.verified.mount_reuse
                                     && let ServerMessage::Frame(frame) = message
                                 {
