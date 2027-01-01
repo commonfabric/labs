@@ -920,7 +920,7 @@ pub(super) fn settle_removed(
     reader: &commonfabric_core_kernel::Clearance,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
-    if policy.removed.is_empty() {
+    if policy.removed.is_empty() && world.omitted.is_empty() {
         return Ok(());
     }
     let held = |key: &RowKey| policy.removed.binary_search(&key.id).is_err();
@@ -977,7 +977,6 @@ fn settle_row(
         held: exists,
         loaded,
         reader,
-        shared: definition.scope != Scope::PerSession,
         labels,
         gone: Gone::default(),
     };
@@ -994,6 +993,12 @@ fn settle_row(
     let mut row = row.clone();
     for (id, value) in row.fields.iter_mut() {
         let before = of_tab.then(|| value.clone());
+        let column = FieldUse {
+            relation: key.relation,
+            field: *id,
+        };
+        let scope = plan.interface.field_scopes.get(&column);
+        references.scope = scope.copied().unwrap_or(definition.scope);
         references.settle(&definition.fields[id].ty, value)?;
         if let Some(before) = before.filter(|before| *before != *value) {
             held.push(((key.clone(), *id), (value.clone(), before)));
@@ -1091,7 +1096,6 @@ impl SessionValue {
             held: &|_| false,
             loaded: &|relation| Ok(loaded(relation)),
             reader,
-            shared: false,
             labels,
             gone: Gone::default(),
         };
@@ -1507,16 +1511,13 @@ fn has_readers_by_role(plan: &ExecutablePlan, def: &RelationDef) -> bool {
 struct References<'a> {
     plan: &'a ExecutablePlan,
     world: &'a World,
-    /// The scope of the row that has the value.
+    /// The scope of the field that holds the reference.
     scope: Scope,
     /// Whether a row exists that `world` can lack.
     held: Held<'a>,
     /// Whether the image has every row of a relation that the reader can have.
     loaded: Loaded<'a>,
     reader: &'a commonfabric_core_kernel::Clearance,
-    /// Whether others can read the value too. The label of the reference says
-    /// who can.
-    shared: bool,
     labels: &'a mut LabelDictionary,
     /// The rows that a read does not find, each with the label of that read.
     gone: Gone,
@@ -1644,9 +1645,9 @@ impl References<'_> {
             let membership = crate::cfc::membership_bound(self.world, relation, self.labels)?;
             bound = crate::cfc::join(self.labels, &bound, &membership)?;
         }
-        known &= match self.shared {
-            false => self.labels.can_access_id(self.reader, &bound),
-            true => self.labels.can_write_ids(&bound, label),
+        known &= match self.scope {
+            Scope::PerSession => self.labels.can_access_id(self.reader, &bound),
+            Scope::PerSpace | Scope::PerUser => self.labels.can_write_ids(&bound, label),
         }
         .map_err(|_| Refusal::Refused)?;
         Ok(Some((home.unwrap_or(key.relation), bound, known)))
@@ -1654,6 +1655,9 @@ impl References<'_> {
 
     /// Whether the row does not exist, or this reader may not know of it.
     fn is_missing(&mut self, key: &RowKey) -> Result<bool, Refusal> {
+        if self.world.omitted.contains_key(key) {
+            return Ok(true);
+        }
         let Some(row) = self.world.rows.get(key) else {
             return Ok(!(self.held)(key));
         };

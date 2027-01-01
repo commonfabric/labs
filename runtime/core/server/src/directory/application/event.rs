@@ -5859,8 +5859,13 @@ impl Execution<'_> {
                             }
                         }
                         let existence = stored.labels.existence;
-                        let stored = (&mut stored.fields, &mut stored.field_labels);
-                        columns::share((field, def), stored, default, existence);
+                        columns::share(
+                            (field, def),
+                            (&mut stored.fields, &mut stored.field_labels),
+                            &mut stored.reference_labels,
+                            default,
+                            existence,
+                        );
                         continue;
                     }
                     // A removed row reads as absent (DATA-15). A stored pattern

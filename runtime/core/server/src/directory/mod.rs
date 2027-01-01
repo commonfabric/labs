@@ -318,7 +318,10 @@ fn compact(schedule: &mut ParkSchedule) {
 }
 
 pub(crate) mod application;
-pub use crate::exec_core::columns::{fits_personal, flag_key, flags};
+pub use crate::exec_core::columns::{
+    default as column_default, encode as encode_column, fits_personal, flag_key, flags,
+    place as place_column, share as share_column,
+};
 #[doc(hidden)]
 #[cfg(feature = "measure")]
 pub use application::COMPOSITIONS;

@@ -2625,6 +2625,9 @@ impl Read<'_, '_> {
             self.observe(tombstone)?;
             return Ok(None);
         }
+        if world.omitted.contains_key(key) {
+            return Ok(None);
+        }
         let row = match world.lookup_reference(self.evaluator.session, key) {
             Ok(Some(row)) => row,
             Ok(None) => return Ok(None),

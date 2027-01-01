@@ -1245,11 +1245,11 @@ fn a_point_read_does_not_observe_a_removal_in_another_collection() {
     };
     w.existence.insert(CHILD, private.clone());
     w.tombstones.insert(target.clone(), private.clone());
-    let args = [Datum::new(
-        Value::Reference(Reference::Row(target)),
-        labels.public(),
-    )];
-    let read = |w: &World, labels: &mut LabelDictionary| {
+    let read = |w: &World, labels: &mut LabelDictionary, target: RowKey| {
+        let args = [Datum::new(
+            Value::Reference(Reference::Row(target)),
+            labels.public(),
+        )];
         Evaluator::new(
             &verified,
             w,
@@ -1260,10 +1260,26 @@ fn a_point_read_does_not_observe_a_removal_in_another_collection() {
         )
         .query(DETAIL, &args, labels, 10000, &mut EvalCounters::default())
     };
-    let result = read(&w, &mut labels).unwrap();
-    assert_eq!(result.rows.len(), 1);
-    assert_eq!(*result.rows[0].record.value, Value::Undefined);
-    assert_eq!(result.existence, labels.public());
+    let cached = key(&identity, 2);
+    w.rows.insert(
+        cached.clone(),
+        Row {
+            existence: labels.public(),
+            fields: [(KEY, Datum::new(Value::Int(7), labels.public()))].into(),
+        },
+    );
+    let found = read(&w, &mut labels, cached.clone()).unwrap();
+    assert_ne!(*found.rows[0].record.value, Value::Undefined);
+    w.omitted.insert(cached.clone(), ());
+    for row in [target, cached.clone()] {
+        let result = read(&w, &mut labels, row).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(*result.rows[0].record.value, Value::Undefined);
+        assert_eq!(result.existence, labels.public());
+    }
     w.existence.insert(REL, private);
-    assert!(matches!(read(&w, &mut labels), Err(Refusal::Refused)));
+    assert!(matches!(
+        read(&w, &mut labels, cached),
+        Err(Refusal::Refused)
+    ));
 }

@@ -202,7 +202,7 @@ type Encoded<T> = std::result::Result<T, commonfabric_core_exec::Refusal>;
 const ABSENT: Stored = Stored::Union(u32::MAX, None);
 
 /// Encodes a value that a person or a session gives to a scoped field.
-pub(crate) fn encode(plan: &ExecutablePlan, field: &FieldDef, value: &Datum) -> Encoded<Stored> {
+pub fn encode(plan: &ExecutablePlan, field: &FieldDef, value: &Datum) -> Encoded<Stored> {
     // No room shows the presence field of a row to other sessions, so without a
     // default nobody can give it a value.
     let presence = field.storage == StorageClass::Presence;
@@ -217,7 +217,7 @@ pub(crate) fn encode(plan: &ExecutablePlan, field: &FieldDef, value: &Datum) -> 
 
 /// Encodes what a person or a session without a value of its own reads in a
 /// scoped field: the declared default, or no value if none is declared.
-pub(crate) fn default(plan: &ExecutablePlan, field: &FieldDef) -> Encoded<Stored> {
+pub fn default(plan: &ExecutablePlan, field: &FieldDef) -> Encoded<Stored> {
     let Some(id) = field.default else {
         return Ok(ABSENT);
     };
@@ -248,20 +248,22 @@ pub(crate) fn put(
 /// Writes the default of a scoped field into the shared row. If the field requires
 /// a value and declares no default, a row keeps the value that it got before the
 /// field had this scope. No reader receives that value.
-pub(crate) fn share(
+pub fn share(
     (field, def): (FieldId, &FieldDef),
     (fields, labels): (&mut BTreeMap<u32, Stored>, &mut BTreeMap<u32, u32>),
+    references: &mut BTreeMap<u32, binding::ReferenceLabels>,
     default: Stored,
     existence: u32,
 ) {
     let kept = default == ABSENT && !def.ty.optional && fields.contains_key(&field.0);
     if !kept {
+        references.remove(&field.0);
         put(fields, labels, field, default, existence);
     }
 }
 
 /// Gives a scoped field of a row the reader's own value.
-pub(crate) fn place(column: &FieldUse, row: &mut image::Row, own: &Labeled) {
+pub fn place(column: &FieldUse, row: &mut image::Row, own: &Labeled) {
     let (fields, labels) = (&mut row.fields, &mut row.field_labels);
     put(fields, labels, column.field, own.value.clone(), own.label);
 }

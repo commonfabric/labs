@@ -427,7 +427,13 @@ impl Edits {
                     }
                     let stored = (&mut row.fields, &mut row.field_labels);
                     let existence = row.labels.existence;
-                    columns::share((*field, def), stored, default, existence);
+                    columns::share(
+                        (*field, def),
+                        stored,
+                        &mut row.reference_labels,
+                        default,
+                        existence,
+                    );
                     continue;
                 }
                 // The event may have read less than is stored: it reads a

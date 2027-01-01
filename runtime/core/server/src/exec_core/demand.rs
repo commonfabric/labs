@@ -1359,6 +1359,10 @@ impl Demand {
             .chain(&self.tab_targets)
             .chain(&self.relations)
         {
+            // The tab supplies its own lists. They have no committed table.
+            if plan.relations[&relation].scope == Scope::PerSession {
+                continue;
+            }
             let source = root
                 .relation(key(plan, relation))
                 .ok_or("Missing support relation")?;

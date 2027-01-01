@@ -63,7 +63,8 @@ impl Machine<'_, '_, '_> {
             .environment
             .gone
             .is_some_and(|gone| gone.contains_key(key));
-        if (gone || self.environment.world.tombstones.contains_key(key))
+        let world = self.environment.world;
+        if (gone || world.tombstones.contains_key(key) || world.omitted.contains_key(key))
             && !self.overlay.rows.contains_key(key)
         {
             return None;

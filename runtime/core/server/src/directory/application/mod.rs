@@ -2340,11 +2340,12 @@ impl Execution<'_> {
             }
         }
         let clearance = crate::describe::clearance_at(actor, &store, time, limit);
-        let as_person = delegated.zip(peer).map(|(person, peer)| {
+        let grant = delegated.zip(peer).map(|(person, peer)| {
             let members = SpaceRoles::new(self.store.members());
-            let grant = peer
-                .verified
-                .reading_as(person, self.application.space_id, &members);
+            peer.verified
+                .reading_as(person, self.application.space_id, &members)
+        });
+        let as_person = grant.as_ref().map(|grant| {
             let principal = commonfabric_core_kernel::make_principal(time, &grant.facts);
             commonfabric_core_kernel::Clearance::new(
                 &principal,
@@ -2997,9 +2998,14 @@ impl Execution<'_> {
             )
         } else {
             let (caller, _) = policy.session(&session, 0, labels).ok()?;
+            // A delegated page can also find rows within the grant's limit.
+            let own = caller.clearance();
+            let effective = grant
+                .as_ref()
+                .map(|g| own.or_as(&g.facts, g.limit.as_ref()));
             let missing = client::MissingTarget::Gone {
                 loaded: &|r| stored_targets.contains(&r),
-                reader: caller.clearance(),
+                reader: effective.as_ref().unwrap_or(own),
             };
             let mut world = client::materialize_restricted(
                 &policy,

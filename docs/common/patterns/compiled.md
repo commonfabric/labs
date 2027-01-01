@@ -1647,10 +1647,11 @@ default. An optional field, as in `mine?: PerUser<string>`, needs none and then
 reads as `undefined`. So does one that a handler sets back to `undefined`. With
 a required field that has no `Default`, a person without a value sees the rest of
 the row and nothing in the place of the field, and an event that reads it is
-refused. `cf check` lists a notice with the rule `DATA-23` for such a field. A
-row, a record, a date and a file cannot be a default, so make a field of such a
-type optional. `cf test` refuses every event that adds, changes or removes a row
-of a list with such a field.
+refused. `cf check` lists a notice with the rule `DATA-23` for such a field,
+except in a wished list, whose provider stores the rows. A row, a record, a
+date and a file cannot be a default, so make a field of such a type optional.
+In a pattern test, a second session of the same person reads
+that person's `PerUser` value and has its own `PerSession` value.
 
 A value that a handler read from `Confidential` data makes the whole new row
 confidential, because the row then shows something about that value. So `push`

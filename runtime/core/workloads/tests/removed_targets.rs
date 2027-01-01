@@ -339,6 +339,49 @@ fn a_shared_list_can_refer_to_a_row_that_only_one_person_has() {
     );
 }
 
+#[test]
+fn a_personal_field_of_a_shared_row_loses_a_removed_choice() {
+    passes(
+        r#"import {type Default, handler, pattern, type PatternState, type PerUser, type PerSession} from "@commonfabric/pattern-language";
+interface Choice { title: string }
+type Vote = { title: string; pick?: PerUser<Choice>; draft?: PerSession<Choice> };
+type State = { choices: PerUser<Default<Choice[], []>>; votes: Default<Vote[], []> };
+const add = handler<void, State>((_, s) => {
+  s.choices.push({ title: "soup" });
+  s.votes.push({ title: "lunch" });
+});
+const pick = handler<{ choice: Choice }, State>(({ choice }, s) => {
+  for (const vote of s.votes) { vote.pick = choice; vote.draft = choice; }
+});
+const clear = handler<void, State>((_, s) => {
+  for (const vote of s.votes) { vote.pick = undefined; vote.draft = undefined; }
+});
+const remove = handler<{ choice: Choice }, State>(({ choice }, s) => { s.choices.remove(choice); });
+export const Links = pattern((s: PatternState<State>) => ({
+  choices: s.choices, add: add(s), pick: pick(s), clear: clear(s), remove: remove(s),
+  empty: s.votes.map(v => v.pick === undefined),
+  picks: s.votes.map(v => v.pick?.title ?? "none"),
+  drafts: s.votes.map(v => v.draft?.title ?? "none"),
+}));"#,
+        r#"
+  ada.sends(page.add, undefined),
+  ada.sends(page.pick, ({ read }) => ({ choice: read(page.choices)[0] })),
+  ada.sees(page.picks, ["soup"]),
+  ada.sees(page.drafts, ["soup"]),
+  sam.sees(page.picks, ["none"]),
+  sam.sees(page.drafts, ["none"]),
+  ada.sends(page.clear, undefined),
+  ada.sees(page.empty, [true]),
+  ada.sees(page.drafts, ["none"]),
+  ada.sends(page.pick, ({ read }) => ({ choice: read(page.choices)[0] })),
+  ada.sees(page.empty, [false]),
+  ada.sends(page.remove, ({ read }) => ({ choice: read(page.choices)[0] })),
+  ada.sees(page.empty, [true]),
+  ada.sees(page.picks, ["none"]),
+  ada.sees(page.drafts, ["none"]),"#,
+    );
+}
+
 /// A tab and a person refer to rows that only this person has.
 const OWN_CHOICE: &str = r#"import {type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState, type PerSession, type PerUser} from "@commonfabric/pattern-language";
 interface Draft { title: string }
