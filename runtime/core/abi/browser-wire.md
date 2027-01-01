@@ -167,21 +167,24 @@ canonical envelopes.
   page applied after the person made the gesture, and a u32 with the number of
   the press that has waited, or zero. The first of these numbers counts all
   views. The core finds out which of them concern the view of the gesture. It
-  keeps what the page showed of each view before the last new baseline, so it
-  refuses a gesture that two new baselines of its own view overtook. Each entry
-  of a list is text then a value. Payload values use tags 0, 1, 2, 3, 4, 5, and
-  8 below. Handles use tags 10, 21, and 22. The core resolves each reference
-  against the mounted row or one of its reference fields. Missing or ill-typed
-  arguments refuse only that gesture. The reply is a render batch followed by an
-  outcome byte. Outcome 0 has no payload. After 1 come a u32 subscription number
-  and a blob containing the complete CRAB `event` message, then the list of
-  identifiers of pending events that this event can run before (CLIENT-139).
-  After 2 come a u32 subscription number, the u32 number of the press, a blob
-  with the identifier that its event would have, a byte that is 1 if the press
-  repeats an earlier one, and a list of blobs with the identifiers of the
-  presses that it waits for (CLIENT-141). When each of these has ended, the host
-  submits the same gesture again with the number of the press. The optional
-  publications extension can follow any of the three outcomes.
+  keeps the values of a control while a gesture made on it can still arrive.
+  Each entry of a list is text then a value. Payload values use tags 0, 1, 2, 3,
+  4, 5, and 8 below. Handles use tags 10, 21, and 22. The core resolves each
+  reference against the mounted row or one of its reference fields. Missing or
+  ill-typed arguments refuse only that gesture. The reply is a render batch
+  followed by an outcome byte. Outcome 0 has no payload. After 1 come a u32
+  subscription number and a blob containing the complete CRAB `event` message,
+  then the list of identifiers of pending events that this event can run before
+  (CLIENT-139). After 2 come a u32 subscription number, the u32 number of the
+  press, a blob with the identifier that its event would have, a byte that is 1
+  if the press repeats an earlier one, and a list of blobs with the identifiers
+  of the presses that it waits for (CLIENT-141). When each of these has ended,
+  the host submits the same gesture again with the number of the press. The core
+  checks the control and its displayed arguments separately from the values the
+  handler reads. On retry the handler reads the tab as it was at the press, with
+  the changes from the earlier answers. Typing after the press does not change
+  those inputs. The optional publications extension can follow any of the three
+  outcomes.
 
   The instance identifier names the durable event target. Tagged field 1 carries
   the 32-byte hash of the plan that supplied the binding. The field may occur
@@ -221,10 +224,11 @@ canonical envelopes.
   adds: the hole of the editor in the template, and the number that the host
   gave the editor when it mounted it. The mount number distinguishes two editors
   even when every other part of their address is the same.
-- `tick` accepts only the binary64 host time and replies with a render batch.
-  When a future stored deadline exists, the earliest one follows the batch as
-  u64 seconds. The host schedules another paint at that deadline, even if the
-  transport is idle.
+- `tick` accepts the binary64 host time and an optional u32 counting the
+  Baseline commands since the oldest queued gesture (zero by default). It
+  replies with a render batch. When a future stored deadline exists, the
+  earliest one follows the batch as u64 seconds. The host schedules another
+  paint at that deadline, even if the transport is idle.
 - `unsubscribe` accepts tag 0 with a u32 subscription or tag 1 with a session
   identifier. It replies with a render batch.
 
@@ -522,30 +526,29 @@ through 4 are column (u32), compute (u32), handle (text), constant (u32), and
 payload (text). Prediction tags are 0 confirmed only, 1 with a list of u32 hole
 numbers, and 2 session local.
 
-| Command     | Tag | Payload                                                                |
-| ----------- | --- | ---------------------------------------------------------------------- |
-| Mount       | 0   | u32 instance, plan hash, u32 template, parent                          |
-| Unmount     | 1   | Instance reference                                                     |
-| SetHole     | 2   | Instance reference, u32 hole, value                                    |
-| SetRegion   | 3   | Instance reference, u32 region, optional u32 arm                       |
-| ListInsert  | 4   | List reference, row identity, optional row identity before, u32 item   |
-| ListMove    | 5   | List reference, row identity, optional row identity before             |
-| ListRemove  | 6   | List reference, row identity                                           |
-| Rekey       | 7   | List reference, old row identity, new row identity                     |
-| Refused     | 8   | Optional event identifier and the event reply reason                   |
-| Threw       | 11  | Text with the message of a handler that refused in the browser         |
-| Outdated    | 12  | Nothing. See below                                                     |
-| Baseline    | 13  | Nothing. The batch paints a new baseline of a view already on the page |
-| TextLost    | 15  | Nothing. See below                                                     |
-| ViewRefused | 16  | u32 subscription whose view is withheld                                |
-| Ended       | 17  | u32 subscription ended by the server                                   |
-| Unreturned  | 18  | Event identifier. See below                                            |
+| Command     | Tag | Payload                                                              |
+| ----------- | --- | -------------------------------------------------------------------- |
+| Mount       | 0   | u32 instance, plan hash, u32 template, parent                        |
+| Unmount     | 1   | Instance reference                                                   |
+| SetHole     | 2   | Instance reference, u32 hole, value                                  |
+| SetRegion   | 3   | Instance reference, u32 region, optional u32 arm                     |
+| ListInsert  | 4   | List reference, row identity, optional row identity before, u32 item |
+| ListMove    | 5   | List reference, row identity, optional row identity before           |
+| ListRemove  | 6   | List reference, row identity                                         |
+| Rekey       | 7   | List reference, old row identity, new row identity                   |
+| Refused     | 8   | Optional event identifier and the event reply reason                 |
+| Threw       | 11  | Text with the message of a handler that refused in the browser       |
+| Outdated    | 12  | Nothing. See below                                                   |
+| Baseline    | 13  | Nothing. The batch replaces a view or what a control stands for      |
+| TextLost    | 15  | Nothing. See below                                                   |
+| ViewRefused | 16  | u32 subscription whose view is withheld                              |
+| Ended       | 17  | u32 subscription ended by the server                                 |
+| Unreturned  | 18  | Event identifier. See below                                          |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
-on. Its element is gone, or stands for another row, template or view, or two new
-baselines of its view overtook the gesture. A reviewed gesture also gets it if
-one new baseline of its view overtook it, because the evidence names an earlier
-delivery (CLIENT-65).
+on. Its element is gone or stands for another row, template, handler or view. A
+binding the element never offered gives a Refused command. Both outcomes use a
+successful reply envelope.
 
 A TextLost command follows the first paint of a new version of the pattern that
 has no place for a text that the person typed (CLIENT-26).
