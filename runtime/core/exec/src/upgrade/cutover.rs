@@ -656,6 +656,7 @@ impl<'s> UpgradeSpace<'s> {
             .collect();
         for (ingress, _, rows) in deletes.into_inner() {
             if applied.contains(&ingress) {
+                report.reshaped.extend(rows.iter().map(|&(key, _)| key));
                 changes.extend(rows);
             }
         }
