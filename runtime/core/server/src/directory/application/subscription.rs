@@ -892,6 +892,8 @@ impl Subscription {
 
 pub(super) struct PreviewRows {
     entries: Vec<client::ConfirmedRow>,
+    /// The relations of which `entries` has every row that the reader can have.
+    complete: BTreeSet<super::RelationId>,
     reservation: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -917,6 +919,7 @@ impl PreviewRows {
     // and absent array slots, which still occupy space in a decoded row.
     pub(super) fn capture(
         rows: &[client::ConfirmedRow],
+        complete: &BTreeSet<super::RelationId>,
         policy: &client::BrowserPolicy,
         budget: &std::sync::Arc<tokio::sync::Semaphore>,
     ) -> Option<Self> {
@@ -943,6 +946,7 @@ impl PreviewRows {
             .ok()?;
         Some(Self {
             entries: live.cloned().collect(),
+            complete: complete.clone(),
             reservation,
         })
     }
@@ -1000,11 +1004,16 @@ impl Preview {
         for setter in setters {
             setter.apply(&mut rows)?;
         }
-        let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        let (caller, display) = policy.session(&self.session, 0, &labels).ok()?;
+        let missing = client::MissingTarget::Gone {
+            loaded: &|r| self.rows.complete.contains(&r),
+            reader: caller.clearance(),
+        };
+        let mut world =
+            client::materialize_with(&policy, plan, rows, &mut labels, &classes, missing).ok()?;
         super::inputs::attach(plan, &policy, &mut world)?;
         crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
         world.wishes.reset(live.core.space_id());
-        let (caller, display) = policy.session(&self.session, 0, &labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let eval = Evaluator::new(

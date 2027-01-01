@@ -62,6 +62,32 @@ pub fn given_list(
 }
 
 impl TabValues {
+    /// The values of the fields and of the rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn iter(&self) -> impl Iterator<Item = (FieldUse, &Datum)> {
+        let slot = |relation, field| FieldUse { relation, field };
+        let fields = self.fields.iter();
+        let fields = fields.map(move |((row, field), value)| (slot(row.relation, *field), value));
+        let listed = self.lists.iter().flat_map(move |(&relation, rows)| {
+            let values = rows.iter().flat_map(|row| row.fields.iter());
+            values.map(move |(&field, value)| (slot(relation, field), value))
+        });
+        fields.chain(listed)
+    }
+
+    /// As `iter`, to change the values.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (FieldUse, &mut Datum)> {
+        let slot = |relation, field| FieldUse { relation, field };
+        let fields = self.fields.iter_mut();
+        let fields = fields.map(move |((row, field), value)| (slot(row.relation, *field), value));
+        let listed = self.lists.iter_mut().flat_map(move |(&relation, rows)| {
+            let values = rows.iter_mut().flat_map(|row| row.fields.iter_mut());
+            values.map(move |(&field, value)| (slot(relation, field), value))
+        });
+        fields.chain(listed)
+    }
+
     /// The rows in the lists of other instances.
     pub fn called_rows(&self) -> impl Iterator<Item = &TabRow> {
         let lists = self.called.values().flat_map(PlanTable::values);
@@ -515,20 +541,24 @@ pub(super) fn of_called(
     Ok(lists)
 }
 
-/// As `session_payload`, for the fields of rows.
+/// As `event_payload`, for the fields of rows.
 pub(super) fn payload(
     plan: &ExecutablePlan,
+    world: &World,
     mut lists: TabLists,
     labels: &mut LabelDictionary,
 ) -> Result<TabLists, Refusal> {
     for (relation, rows) in lists.iter_mut() {
-        for (field, value) in rows.iter_mut().flat_map(|row| row.fields.iter_mut()) {
-            field_payload(
-                plan,
-                &plan.relations[relation].fields[field].ty,
-                value,
-                labels,
-            )?;
+        for row in rows {
+            let key = RowKey {
+                relation: *relation,
+                id: row.id,
+            };
+            for (field, value) in row.fields.iter_mut() {
+                world.restore_reference(&key, *field, value);
+                let ty = &plan.relations[relation].fields[field].ty;
+                field_payload(plan, ty, value, labels)?;
+            }
         }
     }
     Ok(lists)
@@ -616,13 +646,14 @@ pub fn fits_called(
         })
 }
 
-/// Whether the person may name every row that the stated rows refer to. The
-/// stated rows themselves have to be in the evaluator's world.
+/// Whether the person may name every row that the stated rows refer to, or the
+/// event knows that the person does not find it. The stated rows themselves have
+/// to be in the evaluator's world.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn may_name(evaluator: &Evaluator, lists: &TabLists, labels: &mut LabelDictionary) -> bool {
     let rows = lists.values().flatten();
     rows.flat_map(|row| row.fields.values())
-        .all(|value| evaluator.may_name(value, labels))
+        .all(|value| evaluator.finds(value, evaluator.gone, labels))
 }
 
 /// Whether the run of a handler on the server knew every field and list of the
@@ -739,6 +770,20 @@ pub fn state_lists(world: &mut World, lists: &TabLists, session: &Session, label
                 fields,
             };
             world.rows.insert(key, row);
+        }
+    }
+}
+
+/// Gives the rows that `state_lists` put into `world` the values that they have
+/// after `settle_tab_values`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn restate_lists(world: &mut World, lists: &TabLists) {
+    for (&relation, rows) in lists {
+        for row in rows {
+            let id = row.id;
+            if let Some(stated) = world.rows.get_mut(&RowKey { relation, id }) {
+                stated.fields.extend(row.fields.clone());
+            }
         }
     }
 }

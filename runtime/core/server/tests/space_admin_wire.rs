@@ -7333,6 +7333,8 @@ mod part_requirements;
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
 mod prediction_rows;
+#[path = "support/private_instances.rs"]
+mod private_instances;
 #[path = "support/recompiled_plans.rs"]
 mod recompiled_plans;
 #[path = "support/refused_plans.rs"]
