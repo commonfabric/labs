@@ -29,6 +29,7 @@ pub(super) use root::event_reads_home;
 mod selected;
 use selected::{Selected, Wanted};
 mod subscription;
+pub(super) mod unanswered;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
 
@@ -104,6 +105,21 @@ pub(super) type RuleRun = (
 pub(in crate::directory) struct Reach {
     shared: std::sync::Weak<super::create::Shared>,
     copied: Option<Copied>,
+}
+
+/// The server's own session for the creator of instances, and what their rules
+/// read. It has no subscription that says so.
+pub(super) struct Creator {
+    peer: Arc<Peer>,
+    /// The handles of the instances of other spaces that each rule of an
+    /// instance last read.
+    reads: BTreeMap<[u8; 32], BTreeMap<RuleId, std::collections::BTreeSet<Id>>>,
+}
+
+impl Creator {
+    pub(super) fn forget_reads(&mut self) {
+        self.reads.clear();
+    }
 }
 
 impl Reach {
@@ -242,7 +258,7 @@ pub(super) struct Worker {
     /// person have run. The rest of their events is sent in later rounds.
     served_causes: std::collections::BTreeSet<i64>,
     /// The server's own session for each creator whose rules have run.
-    pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
+    pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Creator>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
     /// The fields for which the operator was told that an instance on an
@@ -1643,7 +1659,8 @@ impl Execution<'_> {
                 if self.capture.is_none()
                     && self.creation.is_none()
                     && let Some(labels) = self.event_labels.and_then(|slot| slot.take())
-                    && labels.current_at(s)
+                    && let Some(core) = self.core
+                    && labels.current_for_event(s, core.store())
                 {
                     return Ok(Some((*labels, s.image_positions()?, None)));
                 }

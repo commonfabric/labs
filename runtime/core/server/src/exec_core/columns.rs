@@ -841,9 +841,7 @@ impl Tab {
         {
             return Err(ReasonClass::Unavailable);
         }
-        let mut given = self.given(owner);
-        let lists = self.changed_lists(owner).into_iter();
-        given.extend(lists.flat_map(|id| client::tab_lists::given_list(plan, id)));
+        let mut given = self.given_now(plan, owner);
         // A page that does not learn which of its fields can hold stored data
         // could later send that data to another space without its label.
         if self.of_event && !named && !given.is_empty() {

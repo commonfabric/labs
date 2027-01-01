@@ -749,6 +749,7 @@ export class Renderer {
         return;
       case "Baseline":
       case "Unreturned":
+      case "Restated":
         return;
       case "Unmount":
       case "SetHole":
