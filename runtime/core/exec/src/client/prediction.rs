@@ -622,13 +622,13 @@ impl Pending {
             failed.insert(self.id.clone());
             return None;
         };
+        // Filter both runs even on the first replay after a new local edit.
+        run.changes
+            .retain(|edit| !self.superseded(edit, replay.local, replay.through));
         if missing(&run, replay.plan.executable(), replay.computed, &stated) {
             failed.insert(self.id.clone());
             return None;
         }
-        // Filter both runs even on the first replay after a new local edit.
-        run.changes
-            .retain(|edit| !self.superseded(edit, replay.local, replay.through));
         if self.shifted(&run, replay.local, replay.through) {
             failed.insert(self.id.clone());
             return Some(Replayed::Shifted(run));

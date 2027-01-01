@@ -586,17 +586,20 @@ pub(crate) fn follow(
     hole: &Hole,
     datum: &Datum,
     links: &Links,
-    labels: &LabelDictionary,
+    labels: &mut LabelDictionary,
 ) -> Result<Datum, Refusal> {
     let plan = evaluator.plan();
     let (mut ty, mut value) = (hole.ty, datum);
-    let mut found = vec![portable(labels, &value.label)?];
+    let mut label = datum.label.clone();
+    let mut found = vec![portable(labels, &label)?];
     while let TypeDef::Optional { value: inner } = plan.types[ty.0 as usize] {
         ty = inner;
     }
     while let Value::Some(inner) = &*value.value {
         value = inner;
         found.push(portable(labels, &value.label)?);
+        let joined = labels.join_ids(&label, &value.label);
+        label = joined.map_err(|_| Refusal::Refused)?;
     }
     if matches!(*value.value, Value::Opaque(_)) {
         return Ok(datum.clone());
@@ -608,7 +611,7 @@ pub(crate) fn follow(
         destination(&hole.sink, &value, &found, viewer, constant, address)
     });
     let shown = shown.map_or(Value::Undefined, |to| Value::Opaque(Bytes(to.into_bytes())));
-    Ok(Datum::new(shown, datum.label.clone()))
+    Ok(Datum::new(shown, label))
 }
 
 /// Replaces link columns with the checked display values before diffing.

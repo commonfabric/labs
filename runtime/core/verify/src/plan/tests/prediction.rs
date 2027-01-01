@@ -105,6 +105,34 @@ fn a_policy_about_readers_alone_leaves_a_write_predictable() {
     }
 }
 
+/// A field can name several rules. The server checks all of them.
+#[test]
+fn a_rule_beside_another_one_can_ask_for_evidence() {
+    let rules: [fn(&mut FieldDef) -> &mut Option<PolicyId>; 3] = [
+        |field| &mut field.floor,
+        |field| &mut field.write_ceiling,
+        |field| &mut field.ty.requires_integrity,
+    ];
+    for asks in rules {
+        let mut plan = fixture();
+        let effects = &mut plan.handlers.get_mut(&HANDLE).unwrap().effects;
+        effects.creates.insert(RELATION);
+        let readers = PolicyId(POLICY.0 + 1);
+        plan.policies
+            .insert(readers, plan.policies[&POLICY].clone());
+        asks_for_evidence(&mut plan);
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let field = relation.fields.get_mut(&FIELD).unwrap();
+        for rule in rules {
+            *rule(field) = Some(readers);
+        }
+        assert!(admits(&plan));
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        *asks(relation.fields.get_mut(&FIELD).unwrap()) = Some(POLICY);
+        assert!(!admits(&plan));
+    }
+}
+
 #[test]
 fn a_write_through_an_input_must_fit_every_relation_of_its_row_type() {
     for parameter in [REF_PARAM, FIELD_PARAM] {

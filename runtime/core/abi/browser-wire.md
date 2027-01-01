@@ -494,7 +494,14 @@ starts with a u32 that no count can have:
 | `0xfffffffb` | The views that the page computes: a list of u32                                                                                                                                           |
 | `0xfffffffa` | The addresses of links: a list of UTF-8 blob and list of 32-byte rows or instances. An address that ends in `cfrow1:` lacks the identifier of its row, which the reader adds for each one |
 | `0xfffffff9` | The looked-up values, in a blob                                                                                                                                                           |
-| `0xffffffff` | The embedded patterns                                                                                                                                                                     |
+| `0xffffffff` | The windows of instances and patterns that the server draws inside the page, as listed below                                                                                              |
+
+A window is a u32 parent, u32 template, 32-byte row, u32 slot, 32-byte instance,
+32-byte plan hash, u32 view and its view changes. Parent 0 is the page, and n is
+the nth window of this list. In a frame that reuses windows, a parent of
+`0xffffffff` stands for a whole window of the preceding policy and is followed
+by its u32 index. A parent of `0xfffffffe` does the same with a new u32 parent
+before the index.
 
 A list of u32 input, u32 relation and u32 field ends the record.
 

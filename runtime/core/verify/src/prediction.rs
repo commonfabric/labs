@@ -54,10 +54,13 @@ pub fn predictable(
             && relation.fields.get(&field).is_some_and(|column| {
                 // The write also records who wrote the value if a floor asks for
                 // it, even where another policy decides about the write.
-                let floors = [relation.policies.declared_floor, column.floor];
-                let requirement = column.write_requirement(&relation.policies);
-                let mut rules = floors.into_iter().flatten().chain(requirement);
-                rules.all(readers_only)
+                let rules = [
+                    relation.policies.declared_floor,
+                    column.floor,
+                    column.write_policy(&relation.policies),
+                    column.ty.requires_integrity,
+                ];
+                rules.into_iter().flatten().all(readers_only)
             })
     };
     for write in &effects.writes {

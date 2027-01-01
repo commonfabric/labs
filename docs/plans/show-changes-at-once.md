@@ -66,9 +66,10 @@ decision before choosing input holds. An instance added to a space begins
 with finished views for the whole page. So does a root with a field private
 to one person, a computed link, title or image, a reviewed control, or a value
 of another instance. `exec_core/holds.rs` then tests which individual views can
-use rows. A view with such an image, control or value of another instance stays
-finished, and the other views of its page can use rows. A view with such a link or
-title stays finished too if the page is of a version that cannot compute links.
+use rows. A view with such an image or control stays finished, and the other views
+of its page can use rows. A view with such a link or title, or with a value of
+another instance, stays finished too if the page is of a version that cannot
+compute it.
 
 143 of the 186 entries have a page. The table counts the reasons for finished
 views on a page that is the root of its space:
@@ -141,8 +142,8 @@ server has to do these things:
 
 - **Decide for each view.** A shared list can be independent of the page's
   private fields. A checked link can depend on a field of the same list.
-  The view with the link then stays finished, and another view of the list
-  can use its rows.
+  If the page is of a version that cannot compute links, the view with the link
+  stays finished, and another view of the list can use its rows.
   "Not the root of its space" protects values that are not in the instance's own
   rows. The pattern that creates an instance passes inputs to it, and a field
   can be linked to a value of another instance. The server adds an input where
@@ -168,7 +169,8 @@ server has to do these things:
   - The list is short. The bound follows from the measurement of the drawing,
     and not from the number of bytes alone.
   - The view reads no search and no list of another space. What a wish found
-    and the fields of other instances go as looked-up values (REPLICA-60). A
+    and the fields of other instances go as looked-up values (REPLICA-60), if the
+    page is of a version that can use them. Otherwise the view stays finished. A
     view that reads an ordered index keeps its window even if a later
     installation removes the index.
 - **Leave out the finished views** that read only such rows. This includes
@@ -211,10 +213,10 @@ row keeps the entire list on the server. The byte test comes after the
 clearance checks.
 
 If a later change breaks one of the conditions, the server sends finished views
-from then on. The owner decided on December 25, 2026 that it may do so without a
+until all of them hold again. The owner decided on December 25, 2026 that it may do so without a
 further rule. For example, Ada and Ben share a list, and Ben's ticks show at
 once. Ada adds an item that Ben may not read. Ben's page does not show it, but
-from then on each tick waits for the server. Ben can conclude that the list
+while the item is in the list each tick waits for the server. Ben can conclude that the list
 holds something withheld, but not what it is. REPLICA-10 permits this
 switch without any further refusal.
 
