@@ -49,6 +49,9 @@ impl Live {
             return Ok(Named::Complete);
         }
         // What is not valid here is refused where the event runs.
+        if crate::lifecycle::statement::read(&message.statement).is_err() {
+            return Ok(Named::Complete);
+        }
         let mut labels = LabelDictionary::new();
         let Some((mut values, causes)) =
             Core::unresolved_tab_values(&message.session_values, &labels.public())
