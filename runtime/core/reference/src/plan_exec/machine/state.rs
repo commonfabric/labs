@@ -118,7 +118,6 @@ impl Machine<'_, '_, '_> {
             .get(&(key.relation, field))
             .ok_or(RunFault::PolicyUnavailable)?
             .clone();
-        self.use_read_label(&declared)?;
         let row = self.existence(key, link)?.ok_or(RunFault::MissingRow)?;
         let definition = self
             .plan
@@ -131,11 +130,15 @@ impl Machine<'_, '_, '_> {
             .get(&field)
             .cloned()
             .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
+        // The value's own label includes what its field declares. Neither led
+        // to the value, so its evidence may release both (§5.3.5).
+        let led_by = self.operation_label()?;
+        self.use_read_label(&declared)?;
         self.use_read_label(&value.label)?;
         self.check_field_integrity(&definition.ty, &value.label)?;
         self.remember_representation(&value)?;
-        let observed = self.operation_label()?;
-        value.label = self.overwrite_label(&observed, &value.label)?;
+        let own = self.labels.declare(&value.label, &declared)?;
+        value.label = self.labels.observe(&own, &led_by)?;
         Ok(value)
     }
 
