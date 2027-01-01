@@ -430,13 +430,15 @@ source with the plan.
   that the core does not run, or that links such a plan (LIFE-98). An
   _outdated_ plan runs, but has a form that the compiler no longer gives and
   that a space serves only in part, or it links such a plan. The core names
-  each such form. There is one: a page that reads the response to a request
-  through an input, and so shows only the input's default. An _unfixed_ plan
-  runs too. Its compiler predates a fix listed for installed patterns. The
-  compiler lists what each fix does. A change belongs there only if installed
-  patterns show a wrong result without it, or if measurements on installed
-  patterns show that it saves enough work. No plan is replaced for its age
-  alone.
+  each such form. There are two. In one, a page reads the response to a
+  request through an input, and so shows only the input's default. In the
+  other, the type of a stored field contains `undefined` itself (LANG-96).
+  Where only that type says that the field is optional, no event can empty it.
+  An _unfixed_ plan runs too. Its compiler predates a fix listed for installed
+  patterns. The compiler lists what each fix does. A change belongs there only
+  if installed patterns show a wrong result without it, or if measurements on
+  installed patterns show that it saves enough work. No plan is replaced for
+  its age alone.
 
   The space is open meanwhile, and an outdated or unfixed plan runs until it
   is replaced. The server compiles only a plan whose source record names a

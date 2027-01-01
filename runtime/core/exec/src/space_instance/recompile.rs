@@ -21,10 +21,12 @@ const INVALID: Error = Error::Format("Invalid recompile");
 /// patterns are to get the compiler's correction (LIFE-90) and most plans do not
 /// have the form. `INSTALLED_FIXES` in the compiler covers every older plan.
 pub fn outdated(plan: &ExecutablePlan) -> bool {
-    // A page shows the default of this input and never the response.
+    // A page shows the default of this input and never the response. No event can
+    // empty a field that is optional by its type only.
     plan.inputs
         .keys()
         .any(|&input| is_response_input(plan, input))
+        || plan.wraps_stored_field()
 }
 
 /// What a server knows of compiling one installed plan again.

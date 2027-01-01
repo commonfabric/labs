@@ -90,7 +90,7 @@ impl Album {
     fn install() -> (tempfile::TempDir, Self) {
         let plan = compile(ALBUM);
         let dir = tempfile::tempdir().unwrap();
-        let photos = Harness::seed_members(dir.path(), &plan, &[1, 2], None);
+        let photos = Harness::seed_members(dir.path(), &plan, &[1, 2], None, 0);
         let reader = decode_executable(&plan.plan_bytes).unwrap();
         let album = Self {
             path: installed::path(dir.path(), SPACE),

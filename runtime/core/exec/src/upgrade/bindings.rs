@@ -671,7 +671,9 @@ fn own_scope(plan: &PlanSchema<'_>, relation: RelationId, field: FieldId) -> Opt
     plan.interface.field_scopes.get(&column).copied()
 }
 
+/// Compares two stored fields.
 fn field_fits(old: &PlanSchema<'_>, a: &FieldType, new: &PlanSchema<'_>, b: &FieldType) -> bool {
+    let (a, b) = (a.held(&old.types), b.held(&new.types));
     a.optional == b.optional && old.accepts_export(a.ty, new, b.ty)
 }
 
@@ -719,9 +721,11 @@ fn reference_fits(
             .get(id)
             .zip(relation.fields.get(&FieldId(column)))
             .is_some_and(|(local, actual)| {
-                accepts_field(reader, local, provider, &actual.ty)
+                let local = local.held(&reader.types);
+                let actual = actual.ty.held(&provider.types);
+                accepts_field(reader, &local, provider, &actual)
                     && (!(writable || writes.contains(id))
-                        || accepts_field(provider, &actual.ty, reader, local))
+                        || accepts_field(provider, &actual, reader, &local))
             })
     })
 }
@@ -938,9 +942,11 @@ fn handle_fits(
                     // child whose plan already differs does not stop other updates.
                     let scope = own_scope(provider, *id, field);
                     actual.fields.get(&field).is_some_and(|column| {
+                        let wanted = declared.ty.held(&reader.types);
+                        let given = column.ty.held(&provider.types);
                         declared.storage == column.storage
-                            && accepts_field(reader, &declared.ty, provider, &column.ty)
-                            && accepts_field(provider, &column.ty, reader, &declared.ty)
+                            && accepts_field(reader, &wanted, provider, &given)
+                            && accepts_field(provider, &given, reader, &wanted)
                     }) && (scope == own_scope(reader, *id, field)
                         || scope == own_scope(bound, *id, field))
                 });

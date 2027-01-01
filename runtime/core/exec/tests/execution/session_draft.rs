@@ -818,8 +818,8 @@ fn a_run_with_stated_rows_reads_only_what_the_event_stated() {
         ("rows of the space", reads(&[row(kept, 2)], &[kept]), true),
     ] {
         let run = run(observed, None);
-        assert_eq!(knew_reads(&plan, &run, &values), known, "{what}");
-        let without = knew_reads(&plan, &run, &TabValues::default());
+        assert_eq!(knew_reads(&plan, &run, &values, false), known, "{what}");
+        let without = knew_reads(&plan, &run, &TabValues::default(), false);
         assert_eq!(without, what == "rows of the space", "{what}");
     }
 
@@ -895,11 +895,13 @@ fn a_kept_choice_loses_a_line_missing_from_the_answer() {
         };
         let result = SessionResult {
             event: event.id.clone(),
+            called: None,
             plan: event.plan,
             changes: TabChanges {
                 fields: Some(vec![]),
                 kept: vec![(chosen.clone(), Label::default())],
                 lists: Some(vec![(*lines, list)]),
+                given: vec![],
             },
         };
         let mut frame = settled(2, event.id, Outcome::Committed);
@@ -927,6 +929,183 @@ fn a_kept_choice_loses_a_line_missing_from_the_answer() {
             .any(|value| matches!(*value.value, Value::Reference(_)));
         assert_eq!(names, withheld);
     }
+}
+
+/// Only the server runs the verbs that a handler calls. A press waits for an earlier
+/// one only if that one can still change a value which the new press reads
+/// (CLIENT-53).
+#[test]
+fn a_press_waits_only_for_a_value_that_it_reads() {
+    let source = r#"
+    import { type Default, handler, type InstanceRef, pattern, type PatternState,
+        type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
+    interface Page {
+        saved: Default<string, "">;
+        draft: PerSession<Default<string, "">>;
+        other: PerSession<Default<string, "">>;
+        board?: InstanceRef<{ add: Verb<{ text: string }> }>;
+    }
+    const send = handler<void, Page>((_, s) => {
+        const board = s.board;
+        if (board) board.add({ text: s.draft });
+    });
+    const fill = handler<void, Page>((_, s) => { s.FILLED = s.saved; });
+    const set = handler<void, Page>((_, s) => { s.SET = "set"; });
+    export const ListView = pattern((s: PatternState<Page>) => ({
+        set: set(s),
+        [UI]: <div>
+            <button onClick={send(s)}>Send</button>
+            <button onClick={fill(s)}>Fill</button>
+        </div>,
+    }));
+    "#;
+    // The first press sends or fills. The browser cannot tell which instance the
+    // reference names, and it lacks the saved text.
+    for (first, filled, set, waits) in [
+        (0, "other", "draft", true),
+        (0, "other", "other", false),
+        (0, "other", "saved", false),
+        (1, "draft", "other", true),
+        (1, "other", "other", false),
+    ] {
+        let source = source.replace("FILLED", filled).replace("SET", set);
+        let (mut core, instance) = mount_draft(&source, |_| {});
+        core.send_called_values(true);
+        let press = |core: &mut BrowserCore, binding, time| {
+            let gesture = Gesture {
+                binding,
+                ..click(instance)
+            };
+            core.submit(gesture, time).unwrap()
+        };
+        let earlier = press(&mut core, first, 2.).event.unwrap();
+        let next = press(&mut core, 0, 3.);
+        let what = (first, filled, set);
+        assert_eq!(next.event.is_none(), waits, "{what:?}");
+        assert_eq!(next.wait.is_some(), waits, "{what:?}");
+        if let Some(wait) = next.wait {
+            assert_eq!(wait.earlier, std::slice::from_ref(&earlier.id), "{what:?}");
+            core.frame(settled(2, earlier.id, Outcome::Committed))
+                .unwrap();
+            core.tick(4.).unwrap();
+            let gesture = Gesture {
+                binding: 0,
+                ..click(instance)
+            };
+            let mode = GestureMode::Commit {
+                behind: 0,
+                waited: wait.number,
+            };
+            let again = core.gesture_with(gesture, 5., mode, Ok).unwrap();
+            assert!(again.wait.is_none() && again.event.is_some(), "{what:?}");
+        }
+    }
+}
+
+/// The browser does not know what a called verb uses. A press after one that calls
+/// it and still waits therefore keeps its place (CLIENT-141).
+#[test]
+fn a_press_stays_behind_a_waiting_press_that_calls_an_instance() {
+    let source = r#"
+    import { type Default, handler, type InstanceRef, pattern, type PatternState,
+        type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
+    interface Page {
+        count: Default<number, 0>;
+        draft: PerSession<Default<string, "">>;
+        board?: InstanceRef<{ add: Verb<{ text: string }> }>;
+    }
+    const send = handler<void, Page>((_, s) => {
+        const board = s.board;
+        if (board) board.add({ text: s.draft });
+    });
+    const count = handler<void, Pick<Page, "count">>((_, s) => { s.count = s.count + 1; });
+    const set = handler<void, Page>((_, s) => { s.draft = "set"; });
+    export const ListView = pattern((s: PatternState<Page>) => ({
+        set: set(s),
+        [UI]: <div>
+            <button onClick={send(s)}>Send</button>
+            <button onClick={count(s)}>Count</button>
+        </div>,
+    }));
+    "#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    core.send_called_values(true);
+    let press = |core: &mut BrowserCore, binding, time| {
+        let gesture = Gesture {
+            binding,
+            ..click(instance)
+        };
+        core.submit(gesture, time).unwrap()
+    };
+    let first = press(&mut core, 0, 2.).event.unwrap();
+    // Nothing waits yet, so this one goes out behind the first.
+    assert!(press(&mut core, 1, 3.).event.is_some());
+    let held = press(&mut core, 0, 4.).wait.unwrap();
+    assert_eq!(held.earlier, [first.id]);
+    let later = press(&mut core, 1, 5.).wait.unwrap();
+    assert_eq!(later.earlier, [held.id]);
+}
+
+/// The result for the event's own instance has what its handler changed and what a
+/// called verb did. Only the latter can be data that the space stores (CLIENT-53).
+#[test]
+fn an_event_names_only_the_fields_that_a_called_verb_wrote() {
+    let source = r#"
+    import { type Default, handler, type InstanceRef, pattern, type PatternState,
+        type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
+    interface Page {
+        draft: PerSession<Default<string, "">>;
+        state: PerSession<Default<string, "">>;
+        board?: InstanceRef<{ add: Verb<{ text: string }> }>;
+    }
+    const send = handler<void, Page>((_, s) => {
+        const board = s.board;
+        if (board) board.add({ text: s.draft + s.state });
+        s.draft = "";
+    });
+    const set = handler<void, Page>((_, s) => { s.state = "set"; });
+    export const ListView = pattern((s: PatternState<Page>) => ({
+        set: set(s),
+        [UI]: <button onClick={send(s)}>Send</button>,
+    }));
+    "#;
+    let plan = decode_executable(&compile_pattern(source).plan_bytes).unwrap();
+    let (mut core, instance) = mount_draft(source, |_| {});
+    core.send_called_values(true);
+    let labels = LabelDictionary::new();
+    let event = core.submit(click(instance), 2.).unwrap().event.unwrap();
+    assert!(event.spare_values.given.is_empty());
+    let relations = plan.relations.iter();
+    let mut tab = relations.filter(|(_, def)| def.scope == Scope::PerSession);
+    let (&relation, def) = tab.next().unwrap();
+    let slots = def.fields.keys().map(|&field| FieldUse { relation, field });
+    let slots: Vec<_> = slots.collect();
+    let left = slots.iter().map(|slot| {
+        let text = Datum::new(Value::Text("left".into()), labels.public());
+        let ty = &def.fields[&slot.field].ty;
+        let value = views::Field::pack(&plan, ty, &text, &labels).unwrap();
+        (slot.clone(), value)
+    });
+    let left = left.collect::<Vec<_>>();
+    assert_eq!(left.len(), 2);
+    let result = SessionResult {
+        event: event.id.clone(),
+        called: Some(event.instance.as_slice().try_into().unwrap()),
+        plan: event.plan,
+        changes: TabChanges {
+            fields: Some(left),
+            given: vec![slots[1].clone()],
+            ..Default::default()
+        },
+    };
+    let mut frame = settled(2, event.id, Outcome::Committed);
+    frame.deltas.push(session_delta(2, vec![result]));
+    core.frame(frame).unwrap();
+    core.tick(3.).unwrap();
+    let next = core.submit(click(instance), 4.).unwrap().event.unwrap();
+    let own = <[u8; 32]>::try_from(next.instance.as_slice()).unwrap();
+    let given = [(own, [slots[1].clone()].into())].into();
+    assert_eq!(next.spare_values.given, given);
 }
 
 /// CLIENT-54: the page lacks the stored text that the button reads, so the value
@@ -1029,6 +1208,7 @@ pub(super) fn session_change(
         sequence,
         vec![SessionResult {
             event: event.id.clone(),
+            called: None,
             plan: event.plan,
             changes: TabChanges {
                 fields: Some(vec![(slot, left)]),
@@ -1100,6 +1280,48 @@ fn using_a_counter_that_the_page_lacks_requires_the_server() {
             );
         }
     }
+}
+
+/// CLIENT-53: a new connection does not change what the tab holds.
+#[test]
+fn a_session_value_is_sent_after_the_tab_connects_again() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type List = { draft: PerSession<Default<string, "">>; kept: Default<string, ""> };
+    const edit = handler<void, Pick<List, "draft">>((_, s) => { s.draft = "Milk"; });
+    const keep = handler<void, List>((_, s) => { s.kept = s.draft; });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <div><button onClick={edit(s)}>{s.draft}</button><button onClick={keep(s)}>Keep</button></div>,
+    }));
+    "#;
+    let (mut first, _) = draft(source, |_| {});
+    let mut core = BrowserCore::default();
+    core.first(first.clone()).unwrap();
+    let mounted = |batch: RenderBatch| {
+        let mut changes = batch.changes.iter();
+        changes.find_map(|change| match change {
+            Change::Mount { instance, .. } => Some(*instance),
+            _ => None,
+        })
+    };
+    let instance = mounted(core.tick(1.).unwrap()).unwrap();
+    assert_draft(core.submit_with(click(instance), 2., Ok).unwrap(), "Milk");
+
+    core.reconnect();
+    first.sequence += 1;
+    first.request_id += 1;
+    first.session.id = vec![2];
+    core.first(first).unwrap();
+    let instance = mounted(core.tick(3.).unwrap()).unwrap_or(instance);
+    let keep = Gesture {
+        binding: 1,
+        ..click(instance)
+    };
+    let event = core.submit_with(keep, 4., Ok).unwrap().event.unwrap();
+    let mut values = event.session_values.fields.values();
+    assert!(values.any(|value| *value.value == Value::Text("Milk".into())));
 }
 
 /// A page sends its drafts with an event. The space holds the other fields of
@@ -1227,6 +1449,7 @@ fn a_lost_session_answer_is_checked_with_current_access() {
     let packed = views::Field::pack(&plan, ty, &value, &labels).unwrap();
     let result = SessionResult {
         event: vec![1],
+        called: None,
         plan: first.subscription.plan,
         changes: TabChanges {
             fields: Some(vec![(slot, packed)]),
@@ -1306,9 +1529,8 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
         let mut told = |told| {
             tab_changes(
                 &plan,
-                HANDLER,
+                &Ran::once(&HANDLER, &run),
                 &world,
-                &run,
                 (instance, 0),
                 &mut labels,
                 delivery(told),
@@ -1330,6 +1552,48 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
         let cause = labels.resolve(label).unwrap();
         assert_eq!(kept.1.confidentiality, cause.confidentiality());
         assert_eq!((kept.0.relation, kept.0.field), (REL, KEY));
+    }
+}
+
+/// CLIENT-53: the server keeps a pattern reference without its bound inputs, so a
+/// later call finds the field unavailable. It must not find the value before.
+#[test]
+fn a_called_verb_that_sets_a_pattern_reference_replaces_the_kept_value() {
+    use commonfabric_core_exec::{
+        client::called_writes,
+        runtime::{Change, Staged},
+    };
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let labels = LabelDictionary::new();
+    let instance = [9; 32];
+    let write = |value| Staged {
+        bound_verbs: Default::default(),
+        text: None,
+        change: Change::Set(
+            session_key(instance, REL, 0),
+            KEY,
+            Datum::new(value, labels.public()),
+        ),
+        destination: Destination::Field(REL, KEY),
+        site: InstructionSite {
+            function: FunctionId(0),
+            block_path: vec![],
+            instruction: 0,
+        },
+        label: labels.public(),
+    };
+    let pattern = commonfabric_core_exec::Reference::Pattern {
+        use_id: SubPlanUseId(1),
+        bindings: Default::default(),
+    };
+    let changes = [write(Value::Int(3)), write(Value::Reference(pattern))];
+    for (count, reason) in [(1, None), (2, Some(UnavailableReason::Refused))] {
+        let kept = called_writes(&plan, &changes[..count], instance, 0, &labels).unwrap();
+        let [kept] = kept.values().collect::<Vec<_>>()[..] else {
+            panic!("one field");
+        };
+        assert_eq!((kept.reason, kept.value.is_none()), (reason, count == 2));
     }
 }
 
@@ -1459,9 +1723,8 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
         let owner = (instance, 0);
         let changes = tab_changes(
             &plan,
-            HANDLER,
+            &Ran::once(&HANDLER, &run),
             &world,
-            &run,
             owner,
             &mut labels,
             delivery(Told::Places),
@@ -1487,9 +1750,8 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
         // A session with limits does not learn on what the handler branched.
         let limited = tab_changes(
             &plan,
-            HANDLER,
+            &Ran::once(&HANDLER, &run),
             &world,
-            &run,
             owner,
             &mut labels,
             delivery(Told::Rows),
@@ -1507,9 +1769,8 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
         // A page without the feature gets no list at all.
         let older = tab_changes(
             &plan,
-            HANDLER,
+            &Ran::once(&HANDLER, &run),
             &world,
-            &run,
             owner,
             &mut labels,
             delivery(Told::Nothing),
@@ -1580,9 +1841,8 @@ fn a_private_condition_shows_neither_in_a_constant_nor_in_another_list() {
         let owner = ([9; 32], 0);
         let changes = tab_changes(
             &plan,
-            HANDLER,
+            &Ran::once(&HANDLER, run),
             &world,
-            run,
             owner,
             &mut labels,
             delivery(Told::Rows),
@@ -1635,9 +1895,8 @@ fn a_private_condition_shows_neither_in_a_constant_nor_in_another_list() {
     ] {
         let changes = tab_changes(
             &plan,
-            HANDLER,
+            &Ran::once(&HANDLER, &both),
             &world,
-            &both,
             ([9; 32], 0),
             &mut labels,
             ListDelivery {
@@ -1657,9 +1916,8 @@ fn a_private_condition_shows_neither_in_a_constant_nor_in_another_list() {
     let much = run(vec![staged(REL, set, &public)]);
     let changes = tab_changes(
         &plan,
-        HANDLER,
+        &Ran::once(&HANDLER, &much),
         &world,
-        &much,
         ([9; 32], 0),
         &mut labels,
         delivery(Told::Rows),

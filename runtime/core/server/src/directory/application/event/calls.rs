@@ -158,7 +158,10 @@ pub(super) struct Edits {
     /// What the run leaves in the tab (CLIENT-54).
     returned: Option<Kept>,
     plan: PlanHash,
-    columns: Arc<Mutex<super::super::SessionColumns>>,
+    /// What the event leaves in the session besides the fields of the page.
+    session: Arc<Mutex<super::super::SessionValues>>,
+    /// The called instances of this space that they belong to.
+    others: Vec<SpaceId>,
 }
 
 impl Edits {
@@ -166,33 +169,30 @@ impl Edits {
     pub(super) fn new(
         ui: Option<&bindings::Ui>,
         mounted: Option<bindings::State>,
-        instance: SpaceId,
-        plan: PlanHash,
+        (instance, plan): (SpaceId, PlanHash),
         event: &EventMessage,
-        columns: super::super::SessionColumns,
+        results: Vec<client::SessionResult>,
+        session: super::super::SessionValues,
     ) -> Self {
-        let returned = ui.and_then(|ui| ui.returned.take()).map(|changes| {
-            let result = client::SessionResult {
-                event: event.client_event_id.clone(),
-                plan,
-                changes,
-            };
-            Kept::new(event, instance, result)
-        });
+        let others = session.fields.keys().map(|mount| mount.1);
+        let others = others.chain(session.lists.iter().map(|(mount, _)| mount.1));
+        let others: BTreeSet<_> = others.filter(|other| *other != instance).collect();
+        let returned = (!results.is_empty()).then(|| Kept::new(event, (instance, plan), results));
         Self {
             mounted: mounted.as_ref().map(Arc::downgrade),
             values: ui.map(|ui| ui.edits.take()).unwrap_or_default(),
             held: false,
             returned,
             plan,
-            columns: Arc::new(Mutex::new(columns)),
+            session: Arc::new(Mutex::new(session)),
+            others: others.into_iter().collect(),
         }
     }
 
     fn is_empty(&self) -> bool {
         self.values.is_empty()
             && self.returned.is_none()
-            && self.columns.lock().expect("waiting columns").is_empty()
+            && self.session.lock().expect("waiting values").is_empty()
     }
 
     /// Leaves the values in the page of `peer` until `call` has an outcome.
@@ -226,7 +226,13 @@ impl Edits {
         } else {
             Some(Controls::default())
         };
-        if values.is_none() {
+        if let Some(values) = &values {
+            let mut session = self.session.lock().expect("waiting values");
+            let own = session.fields.iter_mut();
+            for (_, fields) in own.filter(|(mount, _)| mount.1 == instance) {
+                fields.retain(|field, _| values.contains_key(field));
+            }
+        } else {
             self.returned = None;
         }
         self.values = values.unwrap_or_default();
@@ -369,12 +375,18 @@ pub(in crate::directory::application) struct Dispatch {
     limits: Option<Arc<SessionLimits>>,
 }
 
+/// The routes and first sequence assigned to one event by the writer.
+pub(in crate::directory::application) struct Sent {
+    first: u64,
+    routes: BTreeSet<(SpaceId, PrincipalId)>,
+}
+
 impl Dispatch {
     /// A caller commits the records in handler order with its own writes.
     pub(in crate::directory::application) fn commit(
         &self,
         writer: &binding::Writer<'_>,
-    ) -> binding::Result<()> {
+    ) -> binding::Result<Sent> {
         let cause = Cause {
             principal: self.principal,
             target: &self.target,
@@ -400,7 +412,14 @@ impl Dispatch {
                 return Err(binding::Error::Format("Nonconsecutive calls"));
             }
         }
-        Ok(())
+        Ok(Sent {
+            first: first.ok_or(binding::Error::Format("Empty call dispatch"))?,
+            routes: self
+                .records
+                .iter()
+                .map(|(space, _)| (*space, self.principal))
+                .collect(),
+        })
     }
 }
 
@@ -643,14 +662,19 @@ impl Execution<'_> {
     }
 
     /// The page supplied only the outer event. All local calls it makes
-    /// carry the same restrictions on data that the page could have sent.
+    /// carry the same restrictions on data that the page could have sent. A
+    /// called verb wrote the `given` fields in this event, and in earlier ones
+    /// those that the browser has `stated`.
     pub(super) fn call_page(
         &self,
+        peer: &Peer,
         installed: &InstancePlan,
         (instance, handler): (SpaceId, HandlerId),
-        world: &World,
-        home_inputs: &BTreeMap<InputId, Datum>,
+        (world, home_inputs): (&World, &BTreeMap<InputId, Datum>),
+        stated: &client::TabValues,
+        mut given: BTreeSet<FieldUse>,
     ) -> Result<Page, ReasonClass> {
+        given.extend(self.given_fields(peer, instance, &installed.plan, stated));
         let unavailable = |_| ReasonClass::Unavailable;
         let bound = self
             .reader
@@ -675,12 +699,14 @@ impl Execution<'_> {
                 .into_keys()
                 .chain(home_inputs.keys().copied())
                 .collect(),
+            given,
         };
         Ok(page(&installed.plan, &inputs, handler))
     }
 
     /// Checks a send. A local receiver can pass the argument on, so it
-    /// also needs to know whether the caller used data of this space.
+    /// also needs to know whether the caller used data of this space. `paired` is
+    /// true for an event that also carries an edit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn outgoing(
         &self,
@@ -921,6 +947,16 @@ struct Reads<'a> {
     observed: &'a Observations,
     /// The called instance. The call itself names it.
     called: Id,
+}
+
+/// Whether a handler read fields of its session.
+pub(super) fn reads_session(plan: &ExecutablePlan, run: &Run, given: &Given) -> bool {
+    let reads = Reads {
+        given,
+        observed: &run.observations,
+        called: Id::from_bytes([0; 32]),
+    };
+    !reads.session(plan).is_empty()
 }
 
 impl Reads<'_> {
@@ -1180,9 +1216,10 @@ impl Live {
         };
         // The page sends the session's fields with its event.
         let tab = Core::tab_values(&event.session_values, &public, &Default::default())?;
-        if let Some((_, value)) = (tab.fields.iter())
-            .find(|((key, field), _)| key.relation == column.relation && *field == column.field)
-        {
+        // It can bring fields of a called instance too.
+        let policy = &state.policy;
+        let key = client::session_key(policy.instance, column.relation, policy.partition);
+        if let Some(value) = tab.fields.get(&(key, column.field)) {
             return Some(value.instances());
         }
         if let Some(rows) = tab.lists.get(&column.relation) {
@@ -1323,42 +1360,27 @@ impl super::super::Worker {
         session: Option<&Peer>,
     ) -> binding::Result<BatchReport> {
         let time = queued.admitted_at_ms;
-        let routes = prepared
-            .2
-            .calls
-            .iter()
-            .map(|call| (call.to.space, sender.writer.actor))
-            .collect::<BTreeSet<_>>();
-        let mut origin = None;
-        if !routes.is_empty() {
-            // Only the session that actually ran this event can lend its
-            // read grant. A creator or a different branch author cannot
-            // borrow the connection that caused the work.
-            let live = session.is_some_and(|peer| {
+        // Only the session that ran the event can lend its read grant.
+        let live = !prepared.2.calls.is_empty()
+            && session.is_some_and(|peer| {
                 !peer.detached
                     && std::ptr::eq(self.writer.as_ptr(), peer)
                     && sender.writer == RuleWriter::new(peer.session.principal, Some(peer))
             });
-            Dispatch::prepare(
-                generation,
-                sender,
-                target,
-                &queued,
-                (time, time),
-                None,
-                false,
-                &mut prepared,
-            )
-            .map_err(|_| binding::Error::Format("Cannot record outgoing calls"))?;
-            if live && let Some(dispatch) = &prepared.2.dispatch {
-                origin = Some(table::Waiting {
-                    principal: dispatch.principal,
-                    target: dispatch.target,
-                    event: dispatch.event.clone(),
-                });
-            }
-        }
-        let report = commit(
+        Dispatch::prepare(
+            generation,
+            sender,
+            target,
+            &queued,
+            (time, time),
+            None,
+            false,
+            &mut prepared,
+        )
+        .map_err(|_| binding::Error::Format("Cannot record outgoing calls"))?;
+        let (report, sent) = super::commit_batch(
+            None,
+            None,
             store,
             &mut self.sequencing,
             &self.effects,
@@ -1367,29 +1389,22 @@ impl super::super::Worker {
             prepared,
             caller,
         )?;
-        if !routes.is_empty()
-            && report
-                .outcomes
-                .first()
-                .is_some_and(|(_, outcome)| outcome.applied())
-        {
-            if let Some(group) = origin {
-                let cause = Cause {
-                    principal: group.principal,
-                    target: &group.target,
-                    event: &group.event,
-                };
-                let first = store
-                    .read(|s| table::waiting(s, cause))?
-                    .ok_or(binding::Error::Format("Missing outgoing call"))?;
-                self.calls.waiting.entry(first).or_default().origin = self.writer.clone();
-            }
-            self.calls.routes.extend(&routes);
+        if let Some(sent) = sent {
+            self.record_sent(&sent, live);
             if let Some(shared) = self.directory.upgrade() {
-                shared.deliver_calls(self.space_id, &routes);
+                shared.deliver_calls(self.space_id, &sent.routes);
             }
         }
         Ok(report)
+    }
+
+    /// A rule or an onward call can use the originating session even when
+    /// no page waits for its answer.
+    fn record_sent(&mut self, sent: &Sent, live: bool) {
+        if live {
+            self.calls.waiting.entry(sent.first).or_default().origin = self.writer.clone();
+        }
+        self.calls.routes.extend(&sent.routes);
     }
 }
 
@@ -1489,30 +1504,10 @@ impl Dispatch {
 }
 
 impl Live {
-    /// Restores the routes and finds the first sequence of the event.
-    pub(super) fn sent(
-        &mut self,
-        principal: PrincipalId,
-        target: EventTarget,
-        event: &[u8],
-    ) -> HostResult<u64> {
-        let target = content_hash(&target.encode());
-        let cause = Cause {
-            principal,
-            target: &target,
-            event,
-        };
-        let (routes, sequence) = self
-            .reader
-            .borrow_mut()
-            .read(|s| Ok((table::routes(s)?, table::waiting(s, cause)?)))?;
-        let sequence = sequence.ok_or("Missing outgoing call")?;
-        self.application.calls.routes = routes.into_iter().collect();
-        // An onward call can use the original session to load a rule's
-        // inputs even though no tab waits for the forwarding verb's calls.
-        let waiting = self.application.calls.waiting.entry(sequence).or_default();
-        waiting.origin = self.application.writer.clone();
-        Ok(sequence)
+    /// The first sequence identifies the session even when a later call answers last.
+    pub(super) fn sent(&mut self, sent: &Sent) -> u64 {
+        self.application.record_sent(sent, true);
+        sent.first
     }
 
     pub(super) fn wait_for_answers(
@@ -1530,12 +1525,18 @@ impl Live {
                 .upgrade()
                 .ok_or("Directory stopped")?
                 .columns
-                .wait(&peer.columns, sequence, &edits.columns);
+                .wait(&peer.columns, sequence, &edits.session);
             edits.wait(
                 self.engine.as_mut(),
                 peer,
                 message.instance.as_slice().try_into()?,
                 sequence,
+            );
+            self.wait_in_called(
+                peer,
+                message.instance.as_slice().try_into()?,
+                sequence,
+                edits,
             );
         }
         self.application.receipts.wait(
@@ -1554,6 +1555,92 @@ impl Live {
             && let Some(sender) = Caller::new(&writer, message, edits, opened, not_kept)
         {
             waiting.callers.push(sender);
+        }
+        Ok(())
+    }
+
+    /// Leaves the fields of called instances in the pages that the session has
+    /// of them, so that what the person changes there takes precedence.
+    fn wait_in_called(&mut self, peer: &Peer, own: SpaceId, call: u64, edits: &Edits) {
+        let session = edits.session.lock().expect("waiting values");
+        let others = session.fields.iter().filter(|(mount, _)| mount.1 != own);
+        for (&(_, instance, plan), fields) in others {
+            if let Some(engine) = &mut self.engine {
+                engine.await_call(peer, (instance, plan), call, fields);
+            }
+            if let Some(page) = self
+                .application
+                .mounts
+                .borrow()
+                .get(peer, 0, instance, plan)
+            {
+                let mut page = page.lock().expect("live controls");
+                page.waiting.add(call, fields.clone());
+            }
+        }
+    }
+
+    /// Keeps of those fields what no page of them has changed since. Without a
+    /// page, the session keeps all of them.
+    fn resume_in_called(&mut self, peer: &Peer, own: SpaceId, call: u64, edits: &Edits) {
+        let mut session = edits.session.lock().expect("waiting values");
+        let others = session.fields.iter_mut();
+        for (&(_, instance, plan), fields) in others.filter(|(mount, _)| mount.1 != own) {
+            let engine = self.engine.as_mut();
+            let shown = engine.and_then(|engine| engine.awaited(peer, (instance, plan), call));
+            let page = self
+                .application
+                .mounts
+                .borrow()
+                .get(peer, 0, instance, plan);
+            let page = page.and_then(|page| {
+                let mut page = page.lock().expect("live controls");
+                page.waiting.take(call)
+            });
+            for left in [shown, page].into_iter().flatten() {
+                fields.retain(|field, _| left.contains_key(field));
+            }
+        }
+    }
+
+    /// Leaves in the session of `peer` what an event changed there: in its own
+    /// `page`, whose browser also gets what the event `returned`, and in the
+    /// instances that it called. `call` is the one that the values waited for.
+    pub(super) fn leave_values(
+        engine: &mut Option<Engine>,
+        application: &super::super::Worker,
+        peer: &Peer,
+        page: (SpaceId, PlanHash),
+        (batch, call): (u64, Option<u64>),
+        (edits, returned): (Option<&Controls>, Option<Kept>),
+        session: super::super::SessionValues,
+    ) -> HostResult<()> {
+        let columns = session.columns.keys().map(|key| key.1).collect();
+        if let Some(engine) = engine {
+            let (instance, plan) = page;
+            engine.commit_controls(peer, instance, plan, batch, edits, call, returned, &columns);
+        }
+        // A called instance can also have a page of its own in this session.
+        for (&(_, called, plan), fields) in &session.fields {
+            if called == page.0 {
+                continue;
+            }
+            if let Some(engine) = engine {
+                let fields = Some(fields);
+                engine.commit_controls(peer, called, plan, batch, fields, call, None, &columns);
+            }
+            if let Some(page) = application.mounts.borrow().get(peer, 0, called, plan) {
+                let mut page = page.lock().expect("live controls");
+                page.write(fields.clone(), call);
+            }
+        }
+        if !session.is_empty() {
+            application
+                .directory
+                .upgrade()
+                .ok_or("Directory stopped")?
+                .columns
+                .apply(&peer.columns, session, call);
         }
         Ok(())
     }
@@ -1980,14 +2067,10 @@ impl Live {
             false,
             &mut prepared,
         )?;
-        let forwards = prepared.2.dispatch.is_some();
         let previous_members = self.core.membership_position();
         let report;
         (self, report, _) =
             self.commit_alone(Some(&installed.plan), queued, prepared, settings, None)?;
-        if forwards && report.outcomes.last().is_some_and(|(_, o)| o.applied()) {
-            self.sent(actor, target, &delivery.key)?;
-        }
         if self.core.membership_position() > previous_members || self.core.deleted() {
             let mut frames = BTreeMap::new();
             let mut ended = Vec::new();
@@ -2164,9 +2247,10 @@ impl Live {
             let Some((peer, message, edits)) = caller.take() else {
                 continue;
             };
-            if let Some(edits) = edits
-                .and_then(|edits| edits.resume(self.engine.as_mut(), &peer, call.caller, first))
-            {
+            if let Some(edits) = edits.and_then(|edits| {
+                self.resume_in_called(&peer, call.caller, first, &edits);
+                edits.resume(self.engine.as_mut(), &peer, call.caller, first)
+            }) {
                 author = Some(Author {
                     peer: peer.clone(),
                     message: message.clone(),
@@ -2319,7 +2403,13 @@ impl Live {
                     }
                 }
                 let origin = peer.verified.delivery_origin(&message, true);
-                Publication::Session(call.caller, origin)
+                if edits.others.is_empty() {
+                    Publication::Session(call.caller, origin)
+                } else {
+                    // A called instance can have a page of its own in this session.
+                    let person = Some(PrincipalId(call.principal));
+                    Publication::Application(call.caller, edits.others, origin, person)
+                }
             }
             None => Publication::Private,
         };
@@ -2358,7 +2448,9 @@ impl Live {
             .then(|| Journal::begin(&mut self.application.journal, &store))
             .transpose()?;
         let sequencing = &mut self.application.sequencing;
-        let report = match commit(
+        let (report, sent) = match super::commit_batch(
+            None,
+            None,
             &mut store,
             sequencing,
             &registry,
@@ -2372,9 +2464,12 @@ impl Live {
                 let mut effects = Effects::default();
                 effects.received = received;
                 let refused = (EventOverlay::new(decision), vec![], effects);
-                commit(
-                    &mut store, sequencing, &registry, plan, queued, refused, None,
-                )?
+                (
+                    commit(
+                        &mut store, sequencing, &registry, plan, queued, refused, None,
+                    )?,
+                    None,
+                )
             }
             report => report?,
         };
@@ -2393,26 +2488,16 @@ impl Live {
             if !self.application.receipts.always_shown(&store, message)? {
                 edits.returned = None;
             }
-            let columns = std::mem::take(&mut *edits.columns.lock().expect("waiting columns"));
-            let changed = self
-                .application
-                .directory
-                .upgrade()
-                .ok_or("Directory stopped")?
-                .columns
-                .apply(&peer.columns, columns, settles);
-            if let Some(engine) = &mut self.engine {
-                engine.commit_controls(
-                    peer,
-                    message.instance.as_slice().try_into()?,
-                    edits.plan,
-                    report.durable.batch,
-                    Some(&edits.values),
-                    settles,
-                    edits.returned.clone(),
-                    changed,
-                );
-            }
+            let session = std::mem::take(&mut *edits.session.lock().expect("waiting values"));
+            Self::leave_values(
+                &mut self.engine,
+                &self.application,
+                peer,
+                (message.instance.as_slice().try_into()?, edits.plan),
+                (report.durable.batch, settles),
+                (Some(&edits.values), edits.returned.clone()),
+                session,
+            )?;
             combine.insert(peer.id);
             origin = peer.verified.delivery_origin(message, true);
         }
@@ -2436,6 +2521,9 @@ impl Live {
         }
         if let Some(previous) = guard {
             Journal::complete(&mut self.application.journal, previous);
+        }
+        if let Some(sent) = sent {
+            self.sent(&sent);
         }
         Ok((self, report, frames))
     }

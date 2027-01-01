@@ -1036,6 +1036,40 @@ fn type_identity_uses_the_verified_shape_across_separate_type_tables() {
     );
 }
 
+/// LANG-96. A field is optional by its flag or by its own type. Both forms store the
+/// same values, so a version can change from one to the other.
+#[test]
+fn a_field_can_state_in_either_way_that_it_is_optional() {
+    let lock = lock(&[]);
+    let with = |fields: &[(FieldId, FieldType)], value| {
+        let mut plan = plan();
+        plan.types.push(TypeDef::Optional { value });
+        stored(&mut plan, fields);
+        plan
+    };
+    let wrapped = field(TypeId(plan().types.len() as u32));
+    let flagged = with(&[(F, optional(INT))], INT);
+    let typed = with(&[(F, wrapped.clone())], INT);
+    let both = with(&[(F, optional(wrapped.ty))], INT);
+    for (a, b) in [
+        (&flagged, &typed),
+        (&typed, &flagged),
+        (&both, &flagged),
+        (&flagged, &both),
+    ] {
+        assert!(compare(a, b, &lock, &lock).is_ok());
+    }
+    let required = with(&[(F, field(INT))], INT);
+    assert!(compare(&required, &typed, &lock, &lock).is_ok());
+    let other = with(&[(F, wrapped.clone())], BOOL);
+    for (a, b) in [(&typed, &required), (&typed, &other), (&flagged, &other)] {
+        assert_eq!(
+            compare(a, b, &lock, &lock),
+            Err(IncompatibleTypeWithoutMigration(FIELD))
+        );
+    }
+}
+
 /// XSPACE-37. A stored reference says which instance or pattern it names. Each use of it
 /// checks the contract, so the next version can declare another one.
 #[test]
