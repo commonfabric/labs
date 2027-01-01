@@ -79,13 +79,17 @@ fn is_contextual((relations, policies): Declared<'_>, relation: RelationId) -> b
 
 /// Takes the rows for the directory's branch log out of what an event wrote. A
 /// row that the log already has stays there, because it can have a field that no
-/// plan of the store declares.
+/// plan of the store declares. The store checks the rows of other instances
+/// that this page called, even when their relation numbers match this page's.
 pub(super) fn extract(
     store: &Store,
     plan: &ExecutablePlan,
     logged: &Edits,
     overlay: &mut EventOverlay,
 ) -> history::Result<Vec<Edit>> {
+    let own = |key: &RelationKey| {
+        key.lineage == plan.header.lineage && plan.relations.contains_key(&key.relation)
+    };
     // LABEL-112. A branch cannot record authorship. Check the plan of the
     // instance before either journal takes any part of the event. Other
     // versions affect where a row is kept, not what this instance declares.
@@ -94,13 +98,11 @@ pub(super) fn extract(
         .iter()
         .map(|(key, _)| key)
         .chain(overlay.deletes.iter().map(|(key, _)| key))
-        .filter(|key| key.lineage == plan.header.lineage)
+        .filter(|key| own(key))
         .map(|key| key.relation)
         .collect::<BTreeSet<_>>();
     for id in writes {
-        let Some(relation) = plan.relations.get(&id) else {
-            continue;
-        };
+        let relation = &plan.relations[&id];
         if relation.policies.authorship.is_some()
             || relation.fields.values().any(|field| {
                 field
@@ -113,7 +115,7 @@ pub(super) fn extract(
     }
     let contextual = contextual(store, plan)?;
     let stays = |key: RelationKey, id| {
-        contextual.contains(&key.relation) || logged.0.contains_key(&(key, id))
+        own(&key) && (contextual.contains(&key.relation) || logged.0.contains_key(&(key, id)))
     };
     let mut edits = vec![];
     for (key, row) in overlay
