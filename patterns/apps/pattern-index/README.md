@@ -165,7 +165,8 @@ A signal is public, and only the key that sends it keeps it apart from a person.
 ## CFC debt
 
 Signals are a prototype that cuts one corner of Contextual Flow Control. This
-section records the cut so that it can be paid down.
+section records the cut so that it can be paid down. Alex Komoroske approved
+this one cut on 2027-01-01. The approval covers no other.
 
 **The intended policy.** Which person signaled for which listing is secret, and
 so is the day. Only the two counts for a listing are released, to every reader.
