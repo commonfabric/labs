@@ -523,6 +523,20 @@ pub(super) struct Windows {
 }
 
 impl Windows {
+    pub(super) fn changed(&self, old: &Self) -> bool {
+        self.entries.len() != old.entries.len()
+            || self.entries.iter().zip(&old.entries).any(|(a, b)| {
+                a.id != b.id
+                    || a.verbs != b.verbs
+                    || a.instance != b.instance
+                    || a.path != b.path
+                    || crate::render::Mounted::root_changed(
+                        self.renderer.root(a.id),
+                        old.renderer.root(b.id),
+                    )
+            })
+    }
+
     /// The children that are drawn, each with the slot that shows it.
     pub(super) fn parts(&self) -> impl Iterator<Item = provenance::Part<'_>> {
         self.entries.iter().filter_map(|entry| {
@@ -559,6 +573,7 @@ impl Windows {
             plan: node.plan,
             template: node.template,
             row: node.row.as_ref(),
+            arm: node.arm.as_ref(),
             owner: slots::Owner::Window(entry),
         })
     }

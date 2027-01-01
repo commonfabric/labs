@@ -34,6 +34,7 @@ fn the_log_keeps_the_place_of_a_row_in_the_number_of_its_ordinal() {
         assert_eq!(decoded, row(ordinal, read));
         let report = serde_json::to_value(row(ordinal, place)).unwrap();
         assert_eq!(report["ordinal"], ordinal);
+        assert!(report.get("place").is_none());
     }
 }
 
