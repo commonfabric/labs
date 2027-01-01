@@ -67,7 +67,6 @@ use super::{
     compose::{Effects, ProjectionFor, Trail},
     layout,
 };
-use commonfabric_core_exec::runtime::Staged;
 use commonfabric_core_store::schema::outcome::ObservationLabel;
 use deliver::{Delivered, Participant, Runs};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -562,6 +561,7 @@ impl Live {
         let delta = BatchReport {
             durable: report.durable.clone(),
             changed: report.changed.clone(),
+            reshaped: report.reshaped.clone(),
             parts: report.parts.clone(),
             ..Default::default()
         };
@@ -1915,6 +1915,10 @@ impl Live {
                                     std::mem::take(&mut session),
                                 )?;
                             }
+                            if let Some((engine, ui)) = self.engine.as_mut().zip(ui) {
+                                let page = (instance, installed.hash);
+                                engine.carry(peer, page, &ui.named.take());
+                            }
                         }
                         let outcome = Outcome::Receipt(receipt);
                         if editor && let Some(engine) = &mut self.engine {
@@ -2747,6 +2751,7 @@ impl ExecSpaceCore {
                         child.ui = Some(Ui {
                             inputs: None,
                             edits: Default::default(),
+                            named: Default::default(),
                             returned: Default::default(),
                         });
                         application = Some(Box::new(applied));
@@ -3650,6 +3655,7 @@ impl Execution<'_> {
             origins,
             policy,
             session,
+            complete: complete_relations,
             mut world,
             home_inputs,
             external_fields,
@@ -3817,16 +3823,12 @@ impl Execution<'_> {
                     crate::resolve::valid_tab_values(plan, definition, &policy, &world, &values)
                 })
                 .ok_or(ReasonClass::Invalid)?;
-            let fields = values
-                .fields
-                .iter_mut()
-                .map(|((row, field), value)| (row.relation, *field, value));
-            let listed = values.lists.iter_mut().flat_map(|(&relation, rows)| {
-                rows.iter_mut()
-                    .flat_map(move |row| row.fields.iter_mut().map(move |(&f, v)| (relation, f, v)))
-            });
-            for (relation, field, value) in fields.chain(listed) {
-                let ty = plan.relations[&relation].fields[&field].ty.ty;
+            if let Some(ui) = &installed.ui {
+                let named = crate::exec_core::demand::stated_rows(plan, &values);
+                ui.named.replace(named);
+            }
+            for (slot, value) in values.iter_mut() {
+                let ty = plan.relations[&slot.relation].fields[&slot.field].ty.ty;
                 super::inputs::instance_arguments(plan, ty, value, &mut kept, &mut external, true)
                     .ok_or(ReasonClass::Invalid)?;
             }
@@ -4124,6 +4126,36 @@ impl Execution<'_> {
                 &mut labels,
             );
         }
+        // The browser holds no session field of an instance that the
+        // server draws inside a page.
+        let mut drawn_by_server = false;
+        if installed.ui.is_some()
+            && matches!(input, Input::Verb(..))
+            && let (Some(live), Some(peer)) = (self.live, peer)
+            && installed.branch.is_none()
+            && !self.replaying
+            && !live.has_page(peer, instance, installed.hash)
+        {
+            drawn_by_server = true;
+            let fields = self.session_fields(peer, instance, installed.hash);
+            for (slot, field) in fields.unwrap_or_default() {
+                let key = client::session_key(instance, slot.relation, policy.partition);
+                let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+                let held = field.restore(plan, ty, &mut labels)?;
+                values.fields.entry((key, slot.field)).or_insert(held);
+            }
+        }
+        let gone = client::settle_tab_values(
+            &world,
+            plan,
+            &mut values,
+            caller.clearance(),
+            &|relation| complete_relations.contains(&relation),
+            &mut labels,
+        )?;
+        if !gone.is_empty() {
+            client::tab_lists::restate_lists(&mut world, &values.lists);
+        }
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let fetched = std::cell::RefCell::new(commonfabric_core_exec::World::default());
@@ -4299,11 +4331,11 @@ impl Execution<'_> {
             evaluator.seek = Some(&seek);
         }
         evaluator.text_edits = Some(&text_edits);
-        let mut drawn_by_server = false;
         let allocations = Default::default();
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
         {
+            evaluator.gone = Some(&gone);
             if template.is_none()
                 && m.owning_row.as_deref().is_some_and(|id| {
                     client::tab_lists::has_row(&values.lists, id)
@@ -4312,22 +4344,6 @@ impl Execution<'_> {
                 || !client::tab_lists::may_name(&evaluator, &values.lists, &mut labels)
             {
                 return Err(ReasonClass::NotFound);
-            }
-            // The browser holds no session field of an instance that the
-            // server draws inside a page.
-            if let (Some(live), Some(peer)) = (self.live, peer)
-                && installed.branch.is_none()
-                && !self.replaying
-                && !live.has_page(peer, instance, installed.hash)
-            {
-                drawn_by_server = true;
-                let fields = self.session_fields(peer, instance, installed.hash);
-                for (slot, field) in fields.unwrap_or_default() {
-                    let key = client::session_key(instance, slot.relation, policy.partition);
-                    let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
-                    let held = field.restore(plan, ty, &mut labels)?;
-                    values.fields.entry((key, slot.field)).or_insert(held);
-                }
             }
             evaluator.session_inputs = Some(&values.fields);
         }
@@ -5597,6 +5613,19 @@ impl Execution<'_> {
                     changed.entry(source.0).or_default().extend(declared);
                 }
             }
+            let mut written = std::collections::BTreeSet::new();
+            let mut created = std::collections::BTreeSet::new();
+            for entry in &part.changes {
+                match &entry.change {
+                    Change::Set(key, field, _) => {
+                        written.insert((key, *field));
+                    }
+                    Change::Create(key, _) => {
+                        created.insert(key);
+                    }
+                    _ => {}
+                }
+            }
             let wished = super::wish_columns(plan, installed.lock.as_deref());
             let fresh = effects
                 .children
@@ -5651,16 +5680,10 @@ impl Execution<'_> {
                 // the types of the plan that ran.
                 let known = &plan.relations[&k.relation];
                 let holder = lender.map_or(&**plan, |lender| &*lender.installed.plan);
-                let created = part
-                    .changes
-                    .iter()
-                    .any(|s| matches!(&s.change, Change::Create(row, _) if *row == k));
-                // An instance that was called before the one that created the row can have
-                // placed the row with less than its creator gave it.
-                let set = |field: FieldId| {
-                    let sets = |s: &Staged| matches!(&s.change, Change::Set(row, f, _) if *row == k && *f == field);
-                    created || part.changes.iter().any(sets)
-                };
+                let created = created.contains(&k);
+                // An instance called before the creator can have placed the
+                // row with less than its creator gave it.
+                let set = |field: FieldId| created || written.contains(&(&k, field));
                 let relation = relation_key(k.relation);
                 let def = &holder.relations[&k.relation];
                 if let Some(at) = state.get(&k) {
@@ -5889,14 +5912,8 @@ impl Execution<'_> {
                     })
                     .map(|field| field.0)
                     .collect();
-                // An instance on an earlier plan leaves the fields as they are
-                // that only a later plan has.
-                let unknown = |id: &u32| !known.fields.contains_key(&FieldId(*id));
-                let mut before = BTreeMap::new();
                 if !changes_lent {
-                    let fields = std::mem::take(&mut stored.fields).into_iter();
-                    (stored.fields, before) = fields.partition(|(id, _)| unknown(id));
-                    stored.field_labels.retain(|id, _| unknown(id));
+                    stored.rewrite(known, created);
                     stored.labels.existence = class(&row.existence)?;
                 }
                 for (&field, v) in &row.fields {
@@ -5917,6 +5934,8 @@ impl Execution<'_> {
                             );
                             return Err(ReasonClass::Unsupported(Unsupported::Linked));
                         }
+                        stored.fields.remove(&field.0);
+                        stored.field_labels.remove(&field.0);
                         continue;
                     }
                     if def.scope == Scope::PerSpace
@@ -5933,9 +5952,7 @@ impl Execution<'_> {
                         let default =
                             commonfabric_core_exec::eval::constant_datum(value, &labels.public());
                         let default = client::encode_field(holder, def.ty.ty, &default)?;
-                        let written = part.changes.iter().any(|s| {
-                            matches!(&s.change, Change::Set(row, f, _) if *row == k && *f == field)
-                        });
+                        let written = written.contains(&(&k, field));
                         if written || created {
                             let value = commonfabric_core_store::instances::Labeled {
                                 value: client::encode_field(plan, known.fields[&field].ty.ty, v)?,
@@ -6003,6 +6020,13 @@ impl Execution<'_> {
                         stored.field_labels.insert(field.0, stored.labels.existence);
                         continue;
                     }
+                    // A removed row reads as absent (DATA-15). A stored pattern
+                    // reference can also be unavailable. Keep either reference
+                    // until the event writes the field.
+                    if !set(field) && stored.has_stored(field.0, def.fields[&field].ty.optional) {
+                        continue;
+                    }
+                    stored.fields.remove(&field.0);
                     stored.field_labels.insert(field.0, class(&v.label)?);
                     if let Some(original) = originals.get(&(relation, id, field.0)) {
                         stored.fields.insert(field.0, original.clone());
@@ -6018,15 +6042,6 @@ impl Execution<'_> {
                         bindings,
                     }) = &*content.value
                     {
-                        let written = part.changes.iter().any(|entry| {
-                        matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)
-                    });
-                        // An event that writes another field of the row keeps the
-                        // reference, whether or not its pattern can be used.
-                        if !written && let Some(reference) = before.remove(&field.0) {
-                            stored.fields.insert(field.0, reference);
-                            continue;
-                        }
                         let own = (&**installed.plan, Id::from_bytes(instance));
                         let reference = origins
                             .find(*use_id, bindings, own)
@@ -6062,10 +6077,6 @@ impl Execution<'_> {
                             field.0,
                             client::encode_field(plan, known.fields[&field].ty.ty, v)?,
                         );
-                    } else if changes_lent {
-                        // Only a lent row still has its previous values here. The loop
-                        // visits just the fields that this event set on that row.
-                        stored.fields.remove(&field.0);
                     }
                 }
                 if columns_only {

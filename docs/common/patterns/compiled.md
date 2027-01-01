@@ -1912,6 +1912,25 @@ unambiguously, so use distinct interfaces for separate collections.
   list itself, still test the whole list.
   [Budget Tracker](../../../patterns/apps/budget-tracker/confidential.tsx) links
   each user's notes to shared expenses and marks the description confidential.
+- **Removed rows.** A stored reference stays when its row is removed. Make the
+  field optional if people can remove the row, as in `lesson?: Lesson`. It is
+  then `undefined`, so `note.lesson?.title ?? "No lesson"` works in a view and in
+  a handler that runs on the server. Through a required field, a view shows
+  nothing in that one place. If the `filter` or the sort of a list reads through
+  it, the whole list is unavailable. In a view or a handler,
+  `isUnavailable(note.lesson.title)` is `true`. A handler that needs the title
+  is refused. It can still compare the reference, replace it, or remove the row
+  that holds it.
+  - The optional field is `undefined` only for people who can know that the row
+    was there. If a role or the signed-in person decides who sees the rows of
+    that list, a shared reference stays, and reading through it shows nothing.
+  - In a view that the browser evaluates, the fallback needs a session with
+    [`removed-rows`](../../specs/compiled-row-runtime/17-connection-and-compatibility.md).
+    A browser without that feature, or a session routed through another server,
+    still shows the reference as present.
+  - When a handler copies a reference between `PerSession` fields in the
+    browser, the server learns of that copy from the next event that carries
+    it. Until then the tab can still show the reference as present.
 
 Omit `Default` inside `Presence<T>` when publishing should require an explicit
 action. With `Default`, the session automatically publishes the default value

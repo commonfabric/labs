@@ -375,8 +375,11 @@ impl<'a> Walk<'a, '_> {
             Some(self.source.1)
         } else {
             self.miss.targets.push(key.clone());
-            self.world.rows.get(key)
+            self.world.target(key)
         };
+        if row.is_none() && self.world.partial && !self.world.tombstones.contains_key(key) {
+            return None;
+        }
         self.trace.relations.push(key.relation);
         self.trace.labels.push(row.map(|r| r.existence.clone()));
         self.trace
