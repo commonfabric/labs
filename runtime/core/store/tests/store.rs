@@ -3019,6 +3019,52 @@ fn a_required_field_becomes_optional_without_a_new_table() {
     }
 }
 
+/// LANG-96. A field whose own type is optional is optional too. The store reads the
+/// rows of either form with the other, and neither needs a value.
+#[test]
+fn a_field_can_state_in_either_way_that_it_is_optional() {
+    let form = |wrapped: bool| {
+        let mut plan = plan();
+        let ty = TypeId(plan.types.len() as u32);
+        let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+        let field = relation.fields.get_mut(&FieldId(2)).unwrap();
+        if wrapped {
+            plan.types.push(TypeDef::Optional { value: field.ty.ty });
+            (field.ty.ty, field.ty.optional) = (ty, false);
+        }
+        let ty = field.ty.clone();
+        let TypeDef::Row { fields } = &mut plan.types[relation.row_type.0 as usize] else {
+            panic!()
+        };
+        fields.insert(FieldId(2), ty);
+        plan
+    };
+    for (first, second) in [(false, true), (true, false)] {
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_plan(&form(first)).unwrap();
+        let rows = [1, 2, 3, 4].map(|n| {
+            let mut row = row(n, GRANTED);
+            if n % 2 == 0 {
+                row.fields.remove(&2);
+            }
+            row
+        });
+        for row in &rows[..2] {
+            store.write(|write| write.upsert(RELATION, row)).unwrap();
+        }
+        let changed = store.read(|s| binding::changed_type(s, None, &form(second)));
+        assert_eq!(changed.unwrap(), None);
+        store.install_plan(&form(second)).unwrap();
+        for row in &rows[2..] {
+            store.write(|write| write.upsert(RELATION, row)).unwrap();
+        }
+        for row in &rows {
+            let stored = store.read(|s| s.get(RELATION, &row.id)).unwrap().unwrap();
+            assert_eq!(stored.fields, row.fields);
+        }
+    }
+}
+
 #[test]
 fn upgraded_projection_indexes_isolate_colliding_partitions() -> binding::Result<()> {
     use binding::RowScope;

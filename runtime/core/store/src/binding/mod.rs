@@ -2913,6 +2913,12 @@ impl Reader {
         if self.pinned.as_ref().is_none_or(|pin| !pin.catalog_ready) {
             let previous = self.db.snapshot_version();
             Self::prepare_catalog(&self.db, &mut self.catalog, epoch)?;
+            if let (Some((old, before)), Some((data, now))) = (previous, self.db.snapshot_version())
+                && before == now
+                && old != data
+            {
+                self.gate.combined.external_read(now);
+            }
             if !self.db.memory
                 && (self.db.snapshot_version().is_none()
                     || previous

@@ -578,10 +578,33 @@ impl Combined {
         {
             return Ok(());
         }
+        // The local dirty keys cannot describe another connection's writes.
+        // Without a change set, finish() discards every shared order.
+        db.changed_groups.take();
+        self.external.store(self.epoch(), Ordering::Release);
         db.writer_data.take();
         db.writer_mark()?;
-        self.external.store(self.epoch(), Ordering::Release);
         Ok(())
+    }
+
+    /// Retires the rankings when a reader detects an external commit
+    /// between two snapshots of the same local epoch. A pinned reader
+    /// of the old epoch can then build only a private order.
+    pub(super) fn external_read(&self, epoch: u64) {
+        let mut held = self.orders.lock().expect("aggregate orders");
+        if self
+            .epoch
+            .compare_exchange(
+                epoch,
+                epoch.wrapping_add(2),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            held.clear();
+            self.external.fetch_max(epoch + 1, Ordering::Release);
+        }
     }
 
     pub(super) fn external_epoch(&self) -> u64 {
@@ -780,6 +803,33 @@ mod tests {
                 .unwrap(),
             Some(vec![])
         );
+    }
+
+    #[test]
+    fn an_external_commit_retires_the_shared_group_order() {
+        for local_write in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("groups");
+            let mut store = setup(&path);
+            let mut reader = store.reader().unwrap();
+            let groups = |reader: &mut Reader| {
+                reader
+                    .read(|s| s.combined_groups(DEF.target, &[0], 1, true))
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(groups(&mut reader).len(), 1);
+            let sql = format!("DELETE FROM {}_totals", name(DEF.target));
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(&sql, [])
+                .unwrap();
+            if local_write {
+                store.write(|_| Ok(())).unwrap();
+            }
+            assert!(groups(&mut reader).is_empty());
+            assert!(groups(&mut store.reader().unwrap()).is_empty());
+        }
     }
 
     #[test]

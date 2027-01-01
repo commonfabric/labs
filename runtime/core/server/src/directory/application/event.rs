@@ -17,7 +17,7 @@ use crate::{
         routing::{NOBODY, Publication, RuleWriter, press_id},
         views::InstancePlan,
     },
-    exec_core::{ExecSpaceCore, Retry, answers::Kept},
+    exec_core::{ExecSpaceCore, Retry, answers::Kept, columns},
     lifecycle::{now, statement},
     plans::verified::{SpacePlans, declared},
     protocol::{
@@ -390,7 +390,7 @@ impl Live {
             || peer.session.acts_for
             || peer.access(self).is_none_or(|r| !r.can_write() || r < role)
             || !self.core.admits_verb(actor, Some(role))
-            || !peer.ids.lock().map_err(|_| ReasonClass::Unavailable)?.permits(m)
+            || !peer.permits_event(m)
             || Some(installed.hash.0) != m.plan
             || m.owning_row.is_some()
             || installed.ui.is_some()
@@ -655,7 +655,7 @@ impl Live {
                         - commonfabric_core_store::events::AdmissionConfig::default()
                             .retry_window_ms as f64
                 || m.created_at_ms > stamp as f64 + settings.clock_lead_ms.unwrap_or(60_000) as f64
-                || !peer.ids.lock().unwrap().permits(m)
+                || !peer.permits_event(m)
             {
                 break;
             }
@@ -1042,7 +1042,7 @@ impl Live {
                     Some(&edits),
                     None,
                     None,
-                    false,
+                    &Default::default(),
                 );
                 let (store, resume) = self.core.pause_rows()?;
                 let labels = LabelStore::open(&store)?;
@@ -1104,7 +1104,13 @@ impl Live {
                 .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
             return Ok((self, Some(outcome), None));
         }
-        let time = self.application.sequencing.event_time(self.core.store())?;
+        // The queue takes the latest writer claim when it publishes a
+        // browser frame. Check that claim before reading the log header.
+        let time = if native && let Some(queue) = &mut self.engine {
+            super::Sequencing::time_at(self.core.store(), Some(queue.paused().sequencing()))?
+        } else {
+            self.application.sequencing.event_time(self.core.store())?
+        };
         if peer.verified.live(now()).is_err() || !peer.active() {
             let ended = ReasonClass::ENDED;
             return Ok((self, Some(rejected(ended)), None));
@@ -1217,22 +1223,24 @@ impl Live {
         {
             self.application.admission = None;
         }
-        if native
-            && let Some(queue) = &self.engine
-            && self.application.needs_ingress(self.core.store())?
-            && let Some(block) = queue.take_ingress(
-                commonfabric_core_store::events::reserved_bound(self.core.store())?,
-                if edit.is_some() { 2 } else { 1 },
-            )
-        {
-            self.application.admission =
-                Some(commonfabric_core_store::events::ReadAdmission::open(
-                    self.core.store(),
-                    super::admission_config(),
-                    block,
-                )?);
+        if self.application.needs_ingress(self.core.store())? {
+            if native
+                && let Some(queue) = &self.engine
+                && let Some(block) = queue.take_ingress(
+                    commonfabric_core_store::events::reserved_bound(self.core.store())?,
+                    if edit.is_some() { 2 } else { 1 },
+                )
+            {
+                self.application.admission =
+                    Some(commonfabric_core_store::events::ReadAdmission::open(
+                        self.core.store(),
+                        super::admission_config(),
+                        block,
+                    )?);
+            } else {
+                self = self.reserve_ingress()?;
+            }
         }
-        self = self.with_ingress()?;
         let mut prefix = Prefix::new();
         let mut paired = None;
         let mut burst_entry = None;
@@ -1511,7 +1519,7 @@ impl Live {
                     execution.run(input, &installed, instance, handler, &queued, registry)
                 };
                 let prepared = prepared.and_then(|writes| {
-                    if !writes.2.session_columns.is_empty() {
+                    if !writes.2.session.is_empty() {
                         let directory = self
                             .application
                             .directory
@@ -1519,7 +1527,7 @@ impl Live {
                             .ok_or(ReasonClass::Unavailable)?;
                         if !directory.columns.fits(
                             &peer.columns,
-                            [&writes.2.session_columns],
+                            [&writes.2.session],
                             !writes.2.calls.is_empty(),
                         ) {
                             return Err(ReasonClass::Budget);
@@ -1612,10 +1620,12 @@ impl Live {
                 }
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
-                let mut session_columns = prepared
-                    .as_mut()
-                    .ok()
-                    .map(|(_, _, effects)| std::mem::take(&mut effects.session_columns));
+                let mut session = super::SessionValues::default();
+                let mut called = vec![];
+                if let Ok((_, _, effects)) = &mut prepared {
+                    session = std::mem::take(&mut effects.session);
+                    called = std::mem::take(&mut effects.called);
+                }
                 if let Ok((_, _, effects)) = &prepared {
                     others.extend(effects.others().map(|(id, _)| *id));
                 }
@@ -1852,6 +1862,7 @@ impl Live {
                             && !consumes_claim
                             && changes_one_person(&report, &installed.plan);
                         if applied && waiting.is_none() {
+                            session_changed = !session.is_empty();
                             // The answer to a paired edit is read from the log,
                             // which does not keep this notice (CALL-31).
                             for (_, outcome) in &outcomes {
@@ -1859,47 +1870,34 @@ impl Live {
                                     receipt.not_kept.extend_from_slice(&edit.not_kept);
                                 }
                             }
-                            if let Some(flags) = session_columns.take()
-                                && !flags.is_empty()
-                            {
-                                self.application
-                                    .directory
-                                    .upgrade()
-                                    .ok_or("Directory stopped")?
-                                    .columns
-                                    .install(&peer.columns, flags);
-                                session_changed = true;
-                            }
-                            if let Some(changes) = ui.and_then(|ui| ui.returned.take())
+                            // The author's page gets the results of the calls too,
+                            // also if it does not show the called instances.
+                            let page = (instance, installed.hash);
+                            let results = results(message, ui, page, std::mem::take(&mut called));
+                            if !results.is_empty()
                                 && self.application.receipts.always_shown(&store, message)?
                             {
-                                let result = commonfabric_core_exec::client::SessionResult {
-                                    event: message.client_event_id.clone(),
-                                    plan: installed.hash,
-                                    changes,
-                                };
-                                let kept = Kept::new(message, instance, result);
+                                let kept = Kept::new(message, page, results);
                                 if branch.is_none() {
                                     self.application.keep_answer(peer, message, &kept);
                                 }
-                                returned = Some(kept);
+                                returned = Some(kept.for_session(&peer.verified));
                             }
-                            if let Some(engine) = &mut self.engine
-                                && (session_changed
-                                    || returned.is_some()
-                                    || ui.is_some_and(|ui| !ui.edits.borrow().is_empty()))
+                            let edits = ui.map(|ui| ui.edits.borrow());
+                            if session_changed
+                                || returned.is_some()
+                                || edits.as_ref().is_some_and(|edits| !edits.is_empty())
                             {
-                                engine.commit_controls(
+                                session_changed |= self.engine.is_some();
+                                Self::leave_values(
+                                    &mut self.engine,
+                                    &self.application,
                                     peer,
-                                    instance,
-                                    installed.hash,
-                                    report.durable.batch,
-                                    ui.map(|ui| ui.edits.borrow()).as_deref(),
-                                    None,
-                                    returned.clone(),
-                                    session_changed,
-                                );
-                                session_changed = true;
+                                    page,
+                                    (report.durable.batch, None),
+                                    (edits.as_deref(), returned.clone()),
+                                    std::mem::take(&mut session),
+                                )?;
                             }
                         }
                         let outcome = Outcome::Receipt(receipt);
@@ -1939,11 +1937,11 @@ impl Live {
                 }
                 if let Some(sent) = &waiting {
                     let sequence = self.sent(sent);
-                    let mut columns = session_columns.unwrap_or_default();
-                    columns.retain(|key, _| !removed.contains(&key.3));
-                    let edits = (ui.is_some() || !columns.is_empty()).then(|| {
-                        calls::Edits::new(ui, controls, instance, installed.hash, message, columns)
-                    });
+                    session.columns.retain(|key, _| !removed.contains(&key.3));
+                    let page = (instance, installed.hash);
+                    let results = results(message, ui, page, called);
+                    let edits = (ui.is_some() || !session.is_empty() || !results.is_empty())
+                        .then(|| calls::Edits::new(ui, controls, page, message, results, session));
                     let notices = match &outcome {
                         Outcome::Receipt(receipt) => receipt.not_kept.clone(),
                         _ => vec![],
@@ -1952,10 +1950,8 @@ impl Live {
                 } else if applied && let (Some(ui), Some(controls)) = (ui, controls) {
                     let edits = ui.edits.take();
                     session_changed |= !edits.is_empty() || returned.is_some();
-                    let mut mount = controls.lock().expect("live controls");
-                    mount.write(edits, None);
-                    drop(mount);
-                    left = returned.map(|result| (controls, result));
+                    controls.lock().expect("live controls").write(edits, None);
+                    left = returned.map(|kept| (controls, kept));
                 }
                 outcome
             }
@@ -1985,7 +1981,9 @@ impl Live {
         // The events of rules publish before this outcome, and the browser uses
         // the values only in the frame with the outcome.
         if let Some((controls, kept)) = left {
-            self.give_back(peer, &kept, Some(&controls));
+            // An embedded instance has no mount of its own that lasts.
+            let _ = self.give_back(peer, &kept, Some(&controls))
+                || branch.is_none() && self.give_back(peer, &kept, None);
         }
         let waiting = waiting.is_some();
         if !waiting {
@@ -1996,11 +1994,12 @@ impl Live {
                 self.open_reply(peer, &mut outcome);
             }
         }
+        // A called instance can have a page of its own in this session.
         let publication = if !ended.is_empty() {
             Some(Publication::DepartedWithWrites(peer.id, ended))
         } else if membership {
             Some(Publication::Merge)
-        } else if changed {
+        } else if changed || (session_changed && !others.is_empty()) {
             let person = personal.then_some(actor);
             Some(Publication::Application(instance, others, origin, person))
         } else if session_changed {
@@ -2159,7 +2158,6 @@ impl Live {
                 .lock()
                 .unwrap()
                 .predecessor(self.core.space_id(), id)
-                .filter(|t| t.instance.as_slice() == message.instance)
             else {
                 return Err(ReasonClass::Dependency);
             };
@@ -2653,6 +2651,7 @@ fn resolved_input_bytes_match_the_browser_record() {
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
+        spare_values: Default::default(),
         created_at: 1.,
         owning_row: None,
         provenance: Default::default(),
@@ -2697,13 +2696,13 @@ impl ExecSpaceCore {
         live: Live,
         peer: &Peer,
         message: &EventMessage,
-        invocation: crate::directory::engine::Invocation,
+        (invocation, plan): (crate::directory::engine::Invocation, Option<InstancePlan>),
         policy: &CreationPolicy,
         registry: &Registry,
     ) -> HostResult<(Live, Option<Outcome>, Option<Publication>)> {
         use crate::directory::engine::Invocation;
         let instance = message.instance.as_slice().try_into()?;
-        let Some(installed) = live.instance_plan(peer, instance, None) else {
+        let Some(installed) = plan.or_else(|| live.instance_plan(peer, instance, None)) else {
             if live.withheld(peer, instance, None).is_none() {
                 return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
             }
@@ -2806,6 +2805,31 @@ struct Acting {
     delegated: bool,
 }
 
+/// What the press of `message` changed in its tab: the values of its own page, and
+/// those of each instance whose verbs it `called`.
+fn results(
+    message: &EventMessage,
+    ui: Option<&super::bindings::Ui>,
+    (instance, hash): (SpaceId, PlanHash),
+    called: Vec<super::compose::Called>,
+) -> Vec<client::SessionResult> {
+    let result = |called, plan, changes| client::SessionResult {
+        event: message.client_event_id.clone(),
+        called,
+        plan,
+        changes,
+    };
+    let own = ui.and_then(|ui| ui.returned.take());
+    // It names its instance if a verb that the event called changed the tab here.
+    let own = own.map(|changes: client::TabChanges| {
+        let given = !changes.given.is_empty();
+        result(given.then_some(instance), hash, changes)
+    });
+    let called = called.into_iter();
+    let called = called.map(|c| result(Some(c.instance), c.plan, c.changes));
+    own.into_iter().chain(called).collect()
+}
+
 /// A receipt alone cannot start a rule. An answer from a service has a
 /// separate path because its transaction writes the answer itself.
 fn causes_rules(overlay: &EventOverlay, requests: &[OutboxRequest], effects: &Effects) -> bool {
@@ -2861,6 +2885,21 @@ fn handler_site(instance: [u8; 32], effect: EffectId) -> SiteId {
     bytes.extend(instance);
     bytes.extend(effect.0.to_be_bytes());
     SiteId(commonfabric_core_ir::bundle::content_hash(&bytes))
+}
+
+/// The tab's values of other instances that an event brings.
+fn carried_values(
+    carried: &mut columns::Carried,
+) -> impl Iterator<Item = &mut commonfabric_core_exec::Datum> {
+    let lists = carried
+        .called
+        .values_mut()
+        .flat_map(|lists| lists.values_mut());
+    let listed = lists
+        .flatten()
+        .flatten()
+        .flat_map(|row| row.fields.values_mut());
+    carried.fields.values_mut().chain(listed)
 }
 
 impl Execution<'_> {
@@ -3737,6 +3776,7 @@ impl Execution<'_> {
         };
         let mut external = BTreeMap::new();
         let mut values = client::TabValues::default();
+        let mut carried = columns::Carried::default();
         // The instances in the tab's values of which the handler can read a field.
         let mut kept = std::collections::BTreeSet::new();
         let mut protected = BTreeMap::new();
@@ -3751,10 +3791,12 @@ impl Execution<'_> {
                 &supplied,
                 &Default::default(),
             )
-            .filter(|values| {
-                crate::resolve::valid_tab_values(plan, definition, &policy, &world, values)
-            })
             .ok_or(ReasonClass::Invalid)?;
+            carried = crate::resolve::take_called(plan, definition, &policy, &mut values)
+                .filter(|_| {
+                    crate::resolve::valid_tab_values(plan, definition, &policy, &world, &values)
+                })
+                .ok_or(ReasonClass::Invalid)?;
             let fields = values
                 .fields
                 .iter_mut()
@@ -3772,7 +3814,14 @@ impl Execution<'_> {
             // Its label therefore applies before the limit on field reads.
             if let Some(live) = self.live {
                 let branch = installed.branch.as_ref().map(|(view, _)| view.branch_id);
-                for &(id, _) in &kept {
+                let mut named: std::collections::BTreeSet<_> =
+                    kept.iter().map(|&(id, _)| id).collect();
+                for value in carried_values(&mut carried) {
+                    super::inputs::store_handles(value, &mut external)
+                        .ok_or(ReasonClass::Invalid)?;
+                    named.extend(value.instances());
+                }
+                for id in named {
                     if !external.contains_key(&id)
                         && let Some((_, existence)) = live.visible_instance(peer, id, branch)
                         && existence != Default::default()
@@ -3780,6 +3829,12 @@ impl Execution<'_> {
                         let label = labels.intern(existence).map_err(|_| ReasonClass::Policy)?;
                         protected.insert(id, label);
                     }
+                }
+            }
+            if !protected.is_empty() {
+                for value in carried_values(&mut carried) {
+                    super::inputs::observe_instances(value, &protected, &mut labels)
+                        .ok_or(ReasonClass::Policy)?;
                 }
             }
             kept.retain(|&(_, interface)| {
@@ -4014,6 +4069,7 @@ impl Execution<'_> {
             }
             supplied = Some(argument);
         }
+        let stated = tab_label.clone().unwrap_or_else(|| labels.public());
         if let Some(label) = tab_label {
             // Copy the rows only after each reference has the label of the
             // instance's existence (LABEL-32).
@@ -4223,6 +4279,7 @@ impl Execution<'_> {
             evaluator.seek = Some(&seek);
         }
         evaluator.text_edits = Some(&text_edits);
+        let mut drawn_by_server = false;
         let allocations = Default::default();
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
@@ -4235,6 +4292,22 @@ impl Execution<'_> {
                 || !client::tab_lists::may_name(&evaluator, &values.lists, &mut labels)
             {
                 return Err(ReasonClass::NotFound);
+            }
+            // The browser holds no session field of an instance that the
+            // server draws inside a page.
+            if let (Some(live), Some(peer)) = (self.live, peer)
+                && installed.branch.is_none()
+                && !self.replaying
+                && !live.has_page(peer, instance, installed.hash)
+            {
+                drawn_by_server = true;
+                let fields = self.session_fields(peer, instance, installed.hash);
+                for (slot, field) in fields.unwrap_or_default() {
+                    let key = client::session_key(instance, slot.relation, policy.partition);
+                    let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+                    let held = field.restore(plan, ty, &mut labels)?;
+                    values.fields.entry((key, slot.field)).or_insert(held);
+                }
             }
             evaluator.session_inputs = Some(&values.fields);
         }
@@ -4526,62 +4599,39 @@ impl Execution<'_> {
                     })
                 })
         };
-        if let Some(ui) = &installed.ui {
-            if !client::tab_lists::knew_reads(plan, &run, &values) {
-                return Err(ReasonClass::Invalid);
-            }
-            // The page keeps the rows of its lists itself. Only the fields that a
-            // tab has once take part in what the server shows.
-            let own = |key: &commonfabric_core_exec::RowKey| {
-                plan.relations[&key.relation].scope == Scope::PerSession
-                    && *key == client::session_key(policy.instance, key.relation, policy.partition)
-            };
-            for entry in &run.changes {
-                if let Change::Set(key, field, value) = &entry.change
-                    && own(key)
-                {
-                    let ty = &plan.relations[&key.relation].fields[field].ty;
-                    ui.edits.borrow_mut().insert(
-                        FieldUse {
-                            relation: key.relation,
-                            field: *field,
-                        },
-                        client::views::Field::pack(plan, ty, value, &labels)?,
-                    );
-                }
-            }
-            *ui.returned.borrow_mut() = disclosed(&disposition, &observation)
-                .then(|| {
-                    client::tab_changes(
-                        plan,
-                        handler,
-                        &world,
-                        &run,
-                        (policy.instance, policy.partition),
-                        &mut labels,
-                        client::ListDelivery {
-                            told: peer.map_or(client::Told::Nothing, |peer| peer.verified.told()),
-                            bytes: commonfabric_core_abi::list_change_bytes,
-                        },
-                    )
-                })
-                .flatten();
-        }
-        // An invocation without a page starts with the session values that the
-        // instance was created with, or their defaults. Its draft resets, like
-        // a mounted editor's, never enter the durable overlay.
-        if matches!(input, Input::Verb(..) | Input::Call(_)) {
-            run.changes.retain(|entry| match &entry.change {
-                Change::Set(k, ..)
-                | Change::Remove(k)
-                | Change::Create(k, _)
-                | Change::MoveAfter(k, _) => {
-                    state.contains_key(k) || plan.relations[&k.relation].scope != Scope::PerSession
-                }
-                _ => true,
-            });
+        if installed.ui.is_some()
+            && !client::tab_lists::knew_reads(plan, &run, &values, drawn_by_server)
+        {
+            return Err(ReasonClass::Invalid);
         }
         let mut effects = Effects::default();
+        let from_tab = installed.ui.is_some() && matches!(input, Input::Verb(..));
+        let mut tab = columns::Tab::of_event(&values);
+        let mut sends = run.changes.iter();
+        if from_tab && sends.any(|entry| matches!(entry.change, Change::SendMember(..))) {
+            // A called verb can call back into this instance, in the same tab.
+            for ((key, field), value) in &values.fields {
+                if let Some(row) = world.rows.get_mut(key) {
+                    row.fields.insert(*field, value.clone());
+                }
+            }
+            tab.carry(
+                &carried,
+                None,
+                plan,
+                &policy,
+                &mut world,
+                &caller,
+                &stated,
+                &mut labels,
+            )
+            .ok_or(ReasonClass::Invalid)?;
+        }
+        // No store keeps the values of a tab. A caller without one starts with
+        // the values that the instance was created with, or their defaults, and
+        // the changes end with the event.
+        let left = tab.record(plan, handler, &mut run, |key| state.contains_key(key));
+        apply_rows(&mut world, left, &policy.partition.to_le_bytes());
         if let Input::Issue(_, rule, ..) = input
             && let Some((value, label)) =
                 commonfabric_core_exec::firing::returned(plan, rule, &run, &mut labels)?
@@ -4680,6 +4730,7 @@ impl Execution<'_> {
             seeks,
             state,
             contextual,
+            tab,
             changes: vec![],
             changed: Default::default(),
             ordinals: Default::default(),
@@ -4695,12 +4746,16 @@ impl Execution<'_> {
             known: &effects.external.clone(),
             written,
             allocations: &allocations,
+            carried: from_tab.then_some((&carried, &stated)),
             revision: positions.space,
             full: full || complete,
         };
         let mut fuel = fuel.saturating_sub(run.fuel_used.max(1));
         let mut required = required;
         let mut pending = std::collections::VecDeque::new();
+        // What the tab can have sent to the handler of a run, by the run's number.
+        let mut call_page = None;
+        let mut runs = 0;
         // The participant whose handler ran, and whether the event names it.
         let (mut at, mut handler, mut direct) = (0, handler, true);
         let mut made = Vec::new();
@@ -4719,6 +4774,7 @@ impl Execution<'_> {
                 home_inputs,
                 origins,
                 state,
+                tab,
                 changes,
                 changed,
                 ordinals,
@@ -4761,7 +4817,6 @@ impl Execution<'_> {
             // What each request discloses, with its nested values and what decided that
             // it is made.
             let mut disclosed = BTreeMap::new();
-            let mut call_page = None;
             for (index, entry) in run.changes.iter().enumerate() {
                 if let Change::Enqueue(_, payload) = &entry.change {
                     let label =
@@ -5056,18 +5111,29 @@ impl Execution<'_> {
                         return Err(ReasonClass::Unsupported(Unsupported::Linked));
                     }
                     Change::SendMember(..) => {
-                        if direct && matches!(input, Input::Verb(..)) && call_page.is_none() {
-                            call_page = Some(self.call_page(
+                        if let Input::Verb(peer, ..) = input
+                            && call_page.as_ref().is_none_or(|(of, _)| *of != runs)
+                            && (direct || calls::reads_session(plan, &run, &given))
+                        {
+                            let owner = (instance, policy.partition);
+                            let mut page = self.call_page(
+                                peer,
                                 installed,
                                 (instance, handler),
-                                world,
-                                home_inputs,
-                            )?);
+                                (world, home_inputs),
+                                &carried,
+                                tab.given_now(plan, owner),
+                            )?;
+                            // No page supplied the argument of a called verb. `given`
+                            // has what the caller took from the space.
+                            page.argument &= direct;
+                            call_page = Some((runs, page));
                         }
+                        let page = call_page.as_ref().filter(|(of, _)| *of == runs);
                         let (outgoing, stored) = self.outgoing(
                             input,
                             installed,
-                            call_page.as_ref(),
+                            page.map(|(_, page)| page),
                             &run,
                             entry,
                             &given,
@@ -5258,11 +5324,80 @@ impl Execution<'_> {
             given.stored |= stored;
             run = called.run;
             (at, handler, direct) = (called.at, called.handler, false);
+            runs += 1;
+            let part = &mut participants[at];
+            let state = &part.state;
+            let plan = &part.installed.plan;
+            let left = part
+                .tab
+                .record(plan, handler, &mut run, |key| state.contains_key(key));
+            apply_rows(&mut part.world, left, &part.policy.partition.to_le_bytes());
         }
-        if let Some(ui) = &installed.ui
-            && !disclosed(&disposition, &observation)
-        {
-            ui.returned.borrow_mut().take();
+        if let Some(ui) = &installed.ui {
+            // The page keeps the rows of its lists itself. Only the fields that a
+            // tab has once take part in what the server shows.
+            let part = &participants[0];
+            let owner = (part.instance, part.policy.partition);
+            let edits = part.tab.edits(&installed.plan, owner, &labels)?;
+            ui.edits.replace(edits);
+            ui.returned.take();
+        }
+        let shown = disclosed(&disposition, &observation);
+        // An event on a branch and its replay leave nothing in a tab.
+        let gives_back = from_tab && !self.replaying && installed.branch.is_none();
+        for (index, part) in participants.iter().enumerate().filter(|_| gives_back) {
+            let own = index == 0;
+            let plan = &part.installed.plan;
+            let owner = (part.instance, part.policy.partition);
+            if !own || drawn_by_server || part.tab.called() {
+                let fields = part.tab.kept(plan, owner, &labels)?;
+                let space = self.core.ok_or(ReasonClass::Policy)?.space_id();
+                let mount = (space, part.instance, part.installed.hash);
+                let lists = part.tab.changed_lists(owner);
+                effects
+                    .session
+                    .lists
+                    .extend(lists.into_iter().map(|id| (mount, id)));
+                let given = part.tab.given(owner).into_iter();
+                effects
+                    .session
+                    .given
+                    .extend(given.map(|field| (mount, field)));
+                if !fields.is_empty() {
+                    effects.session.fields.insert(mount, fields);
+                }
+            }
+            if !shown {
+                continue;
+            }
+            let named = peer.is_some_and(|peer| peer.verified.called_values);
+            let told = peer.map_or(client::Told::Nothing, |peer| match &peer.verified {
+                // An older browser cannot read what a call left.
+                _ if !own && !named => client::Told::Nothing,
+                session => session.told(),
+            });
+            let told = (told, named);
+            let changes = match part.tab.left(plan, &part.world, owner, told, &mut labels) {
+                Ok(changes) => changes,
+                Err(class) => {
+                    return refuse(call::Reason::new(class), &disposition, &observation);
+                }
+            };
+            if own {
+                if let Some(ui) = &installed.ui {
+                    ui.returned.replace(changes);
+                }
+            } else if let Some(mut changes) = changes.filter(|changes| !changes.is_empty()) {
+                // The caller has these values from another instance, so they tell
+                // that it exists. Each read by another instance adds this label
+                // again.
+                changes.add_confidentiality(&part.installed.existence.confidentiality);
+                effects.called.push(super::compose::Called {
+                    instance: part.instance,
+                    plan: part.installed.hash,
+                    changes,
+                });
+            }
         }
         // A called handler can read additional sources. Record each cut once, in
         // log order, before the directory releases its reservations.
@@ -5558,9 +5693,8 @@ impl Execution<'_> {
                             }
                             Scope::PerSession => {
                                 let space = self.core.ok_or(ReasonClass::Policy)?.space_id();
-                                effects
-                                    .session_columns
-                                    .insert(at.tab(space, &column), value);
+                                let column = at.tab(space, &column);
+                                effects.session.columns.insert(column, value);
                             }
                         }
                     }
@@ -5809,7 +5943,7 @@ impl Execution<'_> {
                                         )
                                         && peer.is_some() =>
                                 {
-                                    effects.session_columns.insert(
+                                    effects.session.columns.insert(
                                         (
                                             self.core.ok_or(ReasonClass::Policy)?.space_id(),
                                             instance,

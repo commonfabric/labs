@@ -133,9 +133,7 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
             "AllowListingSkip" | "Wish" | "Default" | "PerSpace" | "PerUser" | "PerSession"
             | "Presence" => {}
             _ => {
-                return Err(policy_error(&format!(
-                    "unsupported policy or wrapper {n} on {path}"
-                )));
+                return Err(policy_error(&crate::advice::unsupported(n, path)));
             }
         }
     }
@@ -444,7 +442,10 @@ pub(super) fn inventory(
                             || a.0 == "Confidential" && source.attributes.is_empty())
                     })
                 {
-                    return Err("incompatible collection policy or shape".into());
+                    return Err(format!(
+                        "The list supplied for `{name}` has different fields or policies. Give \
+                         this input the same row type and declarations as the supplied list."
+                    ));
                 }
                 if source.attributes.is_empty() && !f.attributes.is_empty() {
                     provider.collection = Some(f.clone());
@@ -1593,7 +1594,13 @@ impl Lower<'_, '_> {
         Ok(self.ty(definition))
     }
 
-    pub(super) fn schema(&mut self, root: &str, rows: Vec<Row>) -> Result<()> {
+    pub(super) fn schema(
+        &mut self,
+        root: &str,
+        rows: Vec<Row>,
+        file: &str,
+        declared: Span,
+    ) -> Result<()> {
         for row in &rows {
             if row.key.is_none() && row.collection.is_none() && row.scope == Scope::PerSpace {
                 for (name, f) in &row.fields {
@@ -1702,10 +1709,15 @@ impl Lower<'_, '_> {
                 } else {
                     StorageClass::Column
                 };
-                let ty = self.scalar(match &f.ty {
+                let held = match &f.ty {
                     Ty::Optional(t) if row.collection.is_some() => t,
                     Ty::Optional(t) => writable_input(&f.ty).unwrap_or(t),
                     Ty::Writable(t) => t,
+                    other => other,
+                };
+                let optional = optional || matches!(held, Ty::Optional(_));
+                let ty = self.scalar(match held {
+                    Ty::Optional(t) => t,
                     other => other,
                 })?;
                 if optional && !attribute_present(f) && attribute(f, "Default").is_some() {
@@ -1716,6 +1728,16 @@ impl Lower<'_, '_> {
                     .transpose()?
                     .map(|literal| self.constant(ty, literal));
                 let floor = self.policy(&path, f, "Confidential")?;
+                if !lent
+                    && row.scope == Scope::PerSpace
+                    && row.collection.is_none()
+                    && row.key.is_none()
+                    && floor.is_some_and(|id| {
+                        self.plan.policies[&id].confidentiality == viewer_policy().confidentiality
+                    })
+                {
+                    self.notice(file, declared, "D18", &crate::advice::shared(name));
+                }
                 let write_ceiling = self.policy(&path, f, "MaxConfidentiality")?;
                 let policy = if row.collection.is_some() || row.key.is_some() {
                     row_policy(f)
