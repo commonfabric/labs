@@ -347,12 +347,15 @@ async fn a_card_writes_after_its_page_got_another_version() {
     }
     // Each line has the default of the page, also those that a card added.
     assert_eq!(desk.read(1, page, ["plain"]).await, [3]);
-    assert_eq!(desk.press(1, nested, "remove", "Milk").await, None);
+    // LABEL-47. Removing the row writes `note` even though it is absent.
+    let refusal = desk.press(1, nested, "remove", "Milk").await;
+    assert_eq!(refusal, Some(ReasonClass::Label));
+    assert_eq!(desk.read(1, page, ["Milk"]).await, [1]);
     let mut desk = desk.restart().await;
     desk.add(nested, "Rice").await;
     for shown in [page, card, nested] {
         let read = desk.read(2, shown, ["Milk", "Bread", "Salt", "Rice"]);
-        assert_eq!(read.await, [0, 1, 1, 1]);
+        assert_eq!(read.await, [1, 1, 1, 1]);
     }
 }
 

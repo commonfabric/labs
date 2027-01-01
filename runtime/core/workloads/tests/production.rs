@@ -119,7 +119,16 @@ async fn nested_authors_survive_reopen_and_subsequent_edits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compiled_ballot_converges_recomputes_and_upgrades() {
-    let mut module = Module::compile("lunch-poll/main.tsx");
+    // A vote belongs to one UTC day. Keep that day fixed across live
+    // presses, replay, and the first view after the upgrade.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.tsx");
+    let source = include_str!("../../../../base/pattern-language/survey/lunch-poll/main.tsx");
+    let context = ", utcDay }) => {";
+    assert_eq!(source.matches(context).count(), 3);
+    let ballot = source.replace(context, " }) => { const utcDay = 20000;");
+    std::fs::write(&path, ballot).unwrap();
+    let mut module = Module::compile(path.to_str().unwrap());
     let service = module.start().await;
     let mut host = service.socket(1).await;
     let mut guest = service.socket(2).await;

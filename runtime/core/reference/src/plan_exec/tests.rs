@@ -2406,6 +2406,74 @@ fn copying_a_one_field_record_requires_the_portable_btree_charge() {
 }
 
 #[test]
+fn removing_a_row_requires_its_field_writer_even_when_the_field_is_absent() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut remover = || {
+        let mut body = Body::new(&[OTHER]);
+        body.add(Operation::RowRemove { row: v(0) }, None);
+        handler(&mut plan, body.finish(Exit::Return { value: None }), &[])
+    };
+    let writer = remover();
+    let other = remover();
+    let policy = PolicyId(0);
+    let named = PolicyAtom {
+        kind: atom_kind::HANDLER,
+        parameters: vec![AtomParameter::Int {
+            value: writer.0.into(),
+        }],
+        guards: BTreeMap::new(),
+        evidence: BTreeMap::new(),
+    };
+    plan.policies.insert(
+        policy,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: BTreeSet::new(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: Some(Confidentiality {
+                clauses: BTreeSet::from([PolicyClause {
+                    alternatives: BTreeSet::from([named]),
+                }]),
+            }),
+        },
+    );
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .write_ceiling = Some(policy);
+
+    for present in [true, false] {
+        if !present {
+            fixture
+                .world
+                .rows
+                .get_mut(&fixture.row)
+                .unwrap()
+                .fields
+                .clear();
+        }
+        let refused = fixture.run(&plan, other, vec![fixture.link()], 96);
+        assert!(matches!(
+            refused.result.unwrap_err().fault,
+            RunFault::WriteRefused(_)
+        ));
+        assert!(refused.changes.is_empty());
+        let accepted = fixture.run(&plan, writer, vec![fixture.link()], 96);
+        assert!(accepted.result.is_ok());
+        let mut after = fixture.world.clone();
+        accepted.apply_rows(&mut after);
+        assert!(!after.rows.contains_key(&fixture.row));
+    }
+}
+
+#[test]
 fn an_uncertified_membership_transition_cannot_produce_a_certified_row_exists() {
     let mut fixture = Fixture::new();
     let mut plan = plan();

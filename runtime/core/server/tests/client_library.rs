@@ -1443,3 +1443,46 @@ async fn a_list_reads_the_same_in_each_form_of_delivery() {
     }
     assert_eq!(rows, [(1, 1), (2, 1), (2, 2)]);
 }
+
+#[tokio::test]
+async fn only_a_writer_of_the_field_can_delete_its_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut owner = server.connect(Journal(dir.path().join("owner")), 1).await;
+    let source = r#"
+import { Default, handler, pattern, PatternState, type WriteAuthorizedBy } from "@commonfabric/pattern-language";
+interface Note { title: WriteAuthorizedBy<string, typeof edit> }
+type State = { notes: Default<Note[], []> };
+const edit = handler<void, State>((_, s) => {
+    const note = s.notes.at(0);
+    if (note !== undefined) s.notes.remove(note);
+    else s.notes.push({ title: "saved" });
+});
+const erase = handler<void, State>((_, s) => {
+    const note = s.notes.at(0);
+    if (note !== undefined) s.notes.remove(note);
+});
+export const List = pattern((s: PatternState<State>) => ({
+    edit: edit(s), erase: erase(s), items: s.notes.map(n => n.title)
+}));
+"#;
+    let (app, _) = setup_source(&mut owner, source).await;
+    for (id, verb, status, count) in [
+        (5, "edit", "committed", 1),
+        (6, "erase", "refused", 1),
+        (7, "edit", "committed", 0),
+    ] {
+        let response = owner
+            .call(&export(&app, verb), json!({}), [id; 32], &mut |_| Ok(false))
+            .await
+            .unwrap();
+        assert_eq!(response["status"], status, "{response}");
+        let read = owner
+            .read(&export(&app, "items"), Read::default())
+            .await
+            .unwrap();
+        assert_eq!(read["rows"].as_array().unwrap().len(), count, "{read}");
+    }
+    drop(owner);
+    server.stop().await;
+}

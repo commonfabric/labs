@@ -856,6 +856,9 @@ fn check_list_reads(name: &str, directory: bool) {
     // The independent load oracle also reads the full snapshot.
     if std::env::var_os("CF_CHECK_LOADS").is_none() {
         if directory {
+            // A warm change uses the instance found while routing the press
+            // and checks its ingress reservation once before admission.
+            assert!(alone.iter().all(|&[_, reads]| reads <= 25), "{alone:?}");
             for series in decoded.values() {
                 assert!(
                     series.iter().all(|reads| *reads == series[0]),
