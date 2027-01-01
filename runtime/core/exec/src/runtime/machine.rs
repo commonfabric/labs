@@ -4,7 +4,7 @@ use crate::try_map;
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
 
 use commonfabric_core_ir::{identity::content_hash, plan::*};
-use commonfabric_core_kernel::{LabelDictionary, LedBy, Observed, TimedLabel};
+use commonfabric_core_kernel::{LabelDictionary, LedBy, Observed, RunLabels, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,
     collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES},
@@ -383,10 +383,9 @@ struct Machine<'p, 'e, 'k> {
     labels: &'k mut LabelDictionary,
     fuel: Fuel,
     input: InputFuel,
-    fuel_label: Observed,
+    /// What the run has depended on so far.
+    seen: RunLabels,
     shared: Option<(FunctionId, TimedLabel)>,
-    branch: Observed,
-    operands: Observed,
     overlay: super::Overlay,
     represented_rows: super::RowTable<String>,
 
@@ -544,10 +543,8 @@ pub(crate) fn execute(
         labels,
         fuel: Fuel::new(budget),
         input: InputFuel::default(),
-        fuel_label: Observed::default(),
+        seen: RunLabels::new(branch),
         shared: None,
-        branch,
-        operands: Observed::default(),
         overlay: Default::default(),
         handler,
         handler_inputs: None,
@@ -662,7 +659,7 @@ pub(crate) fn execute(
             Err(FaultObservation { fault, label })
         }
     };
-    let fuel_label = vm.labels.computed(&vm.fuel_label);
+    let fuel_label = vm.labels.computed(vm.seen.work());
     // Freezing, later instructions and commit can add dependencies after
     // a nested return. Recheck both observations at the admission boundary.
     let shared = result.as_ref().ok().and_then(|value| {
@@ -678,7 +675,7 @@ pub(crate) fn execute(
         counters.0.set((vm.ordinals, vm.occurrence_ordinal));
     }
     let run = Run {
-        branch_label: vm.labels.computed(&vm.branch),
+        branch_label: vm.labels.computed(vm.seen.branch()),
         result,
         changes: vm.overlay.staged,
         observations: vm.overlay.reads,
@@ -751,59 +748,47 @@ impl<'p> Machine<'p, '_, '_> {
         led_by: &Observed,
         label: &mut TimedLabel,
     ) -> Step<()> {
-        if led_by.is_empty() {
-            labels.resolve(label)?;
-            return Ok(());
-        }
-        let mut all = led_by.clone();
-        labels.depend(&mut all, label)?;
-        *label = labels.computed(&all);
+        *label = labels.joined_by(label, led_by)?;
         Ok(())
     }
 
     fn observe(&mut self, label: &TimedLabel) -> Step<()> {
-        Ok(self.labels.depend(&mut self.fuel_label, label)?)
+        Ok(self.seen.observe(self.labels, label)?)
     }
 
     fn operand(&mut self, label: &TimedLabel) -> Step<()> {
-        self.observe(label)?;
-        Ok(self.labels.depend(&mut self.operands, label)?)
+        Ok(self.seen.operand(self.labels, label)?)
     }
 
     /// What led to the operation, with its operands.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn led_by(&mut self) -> Step<Observed> {
-        Ok(self.labels.combined(&self.branch, &self.operands)?)
+        Ok(self.seen.led_by(self.labels)?)
     }
 
     /// The label of a value that the operation computes (LABEL-108).
     fn operation_label(&mut self) -> Step<TimedLabel> {
-        let led_by = self.led_by()?;
-        Ok(self.labels.computed(&led_by))
+        Ok(self.seen.computed(self.labels)?)
     }
 
     /// The label of a value that the operation passes on unchanged.
     fn passed(&mut self, value: &TimedLabel) -> Step<TimedLabel> {
-        let led_by = self.led_by()?;
-        Ok(self.labels.passed_on(&[value], LedBy::Data(&led_by))?)
+        Ok(self.seen.passed(self.labels, value)?)
     }
 
     /// The label of a value that a handle or a container with the label `through`
     /// leads to.
     fn passed_through(&mut self, value: &TimedLabel, through: &TimedLabel) -> Step<TimedLabel> {
-        let through = self.labels.observed(through)?;
-        Ok(self.labels.passed_on(&[value], LedBy::Data(&through))?)
+        Ok(self.labels.passed_through(value, through)?)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn branch_on(&mut self) -> Step<()> {
-        self.branch = self.led_by()?;
-        Ok(())
+        Ok(self.seen.branch_on(self.labels)?)
     }
 
     fn with_branch(&mut self, mut value: Datum) -> Step<Datum> {
-        let led_by = LedBy::Data(&self.branch);
-        value.label = self.labels.passed_on(&[&value.label], led_by)?;
+        value.label = self.seen.carried(self.labels, &value.label)?;
         Ok(value)
     }
 
@@ -940,21 +925,18 @@ impl<'p> Machine<'p, '_, '_> {
     /// of each stays on it. It does not say how many there are, or where they
     /// are (LABEL-117).
     fn members<T>(&mut self, read: impl FnOnce(&mut Self) -> Step<T>) -> Step<T> {
-        let shape = self.operands.clone();
+        let shape = self.seen.operands().clone();
         let members = read(self)?;
-        self.operands = shape;
+        self.seen.put(shape);
         Ok(members)
     }
 
     /// Reads values that the operation adds to a container. The container keeps
     /// only the evidence that they have too.
     fn added<T>(&mut self, read: impl FnOnce(&mut Self) -> Step<T>) -> Step<T> {
-        let mut shape = self.operands.clone();
+        let shape = self.seen.operands().clone();
         let members = read(self)?;
-        if !shape.is_empty() {
-            self.labels.certify_together(&mut shape, &self.operands)?;
-            self.operands = shape;
-        }
+        self.seen.added(self.labels, shape)?;
         Ok(members)
     }
 
@@ -983,7 +965,7 @@ impl<'p> Machine<'p, '_, '_> {
             label = &joined;
         }
         self.operand(label)?;
-        let label = self.labels.passed_on(&[label], LedBy::Data(&self.branch))?;
+        let label = self.seen.carried(self.labels, label)?;
         Ok(Slot {
             datum: slot.datum.with_label(label),
             mutable: slot.mutable.clone(),
@@ -1080,8 +1062,8 @@ impl<'p> Machine<'p, '_, '_> {
     /// array may since have lost the element that decided that height.
     #[cold]
     fn too_deep(&mut self, child: &Datum) -> Step<()> {
-        if !self.fuel_label.is_empty() {
-            let seen = self.labels.computed(&self.fuel_label);
+        if !self.seen.work().is_empty() {
+            let seen = self.labels.computed(self.seen.work());
             self.operand(&seen)?;
         }
         self.inspect(child, false)?;
@@ -1313,8 +1295,8 @@ impl<'p> Machine<'p, '_, '_> {
         }
         if let Some(bound) = self.environment.result_bound(function, self.labels)
             && result.label == bound
-            && !self.fuel_label.is_empty()
-            && self.labels.computed(&self.fuel_label) == bound
+            && !self.seen.work().is_empty()
+            && self.labels.computed(self.seen.work()) == bound
         {
             self.shared = Some((function, bound));
         }
@@ -1347,7 +1329,7 @@ impl<'p> Machine<'p, '_, '_> {
         stack.push(root);
         #[cfg(not(target_arch = "wasm32"))]
         let mut prefix = if let Some(project) = self.projection.take() {
-            let entry = self.branch.clone();
+            let entry = self.seen.branch().clone();
             if entry.is_empty() {
                 return Err(Failure::invalid_plan());
             }
@@ -1399,7 +1381,7 @@ impl<'p> Machine<'p, '_, '_> {
         #[cfg(not(target_arch = "wasm32"))] prefix: &mut Option<(Projection, Observed, u64)>,
     ) -> Step<Datum> {
         loop {
-            self.operands = Observed::default();
+            self.seen.next();
             self.charge(1)?;
             let top = stack.last_mut().ok_or_else(Failure::invalid_plan)?;
             if let Some(instruction) = top.block.instructions.get(top.next) {
@@ -1507,7 +1489,7 @@ impl<'p> Machine<'p, '_, '_> {
                             return Err(Failure::unavailable());
                         }
                     }
-                    let dependencies = self.operands.clone();
+                    let dependencies = self.seen.operands().clone();
                     Some(Slot::of(self.nested_call(
                         *callee,
                         inputs,
@@ -1588,7 +1570,8 @@ impl<'p> Machine<'p, '_, '_> {
             };
             if leave == 0 && stack[0].view {
                 self.reached = if stack.len() > 1 {
-                    (!self.branch.is_empty()).then(|| self.labels.computed(&self.branch))
+                    (!self.seen.branch().is_empty())
+                        .then(|| self.labels.computed(self.seen.branch()))
                 } else {
                     stack[0].reached.clone()
                 };
@@ -1629,10 +1612,10 @@ impl<'p> Machine<'p, '_, '_> {
         }
         let public = self.labels.public();
         if frame.view
-            && self.labels.computed(&self.branch) != public
+            && self.labels.computed(self.seen.branch()) != public
             && self.can_end(frame.function, instruction)?
         {
-            frame.reached = Some(self.labels.computed(&self.branch));
+            frame.reached = Some(self.labels.computed(self.seen.branch()));
         }
         Ok(())
     }
@@ -1660,7 +1643,7 @@ impl<'p> Machine<'p, '_, '_> {
         depth: usize,
     ) -> Step<Datum> {
         self.branch_on()?;
-        let mut branch = self.branch.clone();
+        let mut branch = self.seen.branch().clone();
         if branch.is_empty() {
             branch = self.labels.observed_public();
         }

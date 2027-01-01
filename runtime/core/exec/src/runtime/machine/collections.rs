@@ -388,7 +388,7 @@ impl Machine<'_, '_, '_> {
         let mut elements = Vec::new();
         let mut data = Vec::with_capacity(arguments.len());
         for (i, &id) in arguments.iter().enumerate() {
-            let shape = self.operands.clone();
+            let shape = self.seen.operands().clone();
             let value = self.frozen_arg(frame, id)?;
             let first = elements.len();
             data.push(match &*value.value {
@@ -407,7 +407,7 @@ impl Machine<'_, '_, '_> {
                 _ if i == 0 => return Err(Failure::invalid_value()),
                 _ if i >= from => {
                     // The label of an element does not say where it goes.
-                    self.operands = shape;
+                    self.seen.put(shape);
                     elements.push(value);
                     Data::number(first as f64)
                 }

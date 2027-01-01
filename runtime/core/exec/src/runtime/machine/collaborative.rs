@@ -439,7 +439,7 @@ impl Machine<'_, '_, '_> {
             // The provider resolved the exact setter value and its evidence.
             // Looking up the target contributes its own confidentiality.
             let direct = self.overwrite_label(&observed, &value.label)?;
-            self.branch = self.labels.observed(&direct)?;
+            self.seen.branch_on_label(self.labels, &direct)?;
             direct
         } else {
             observed

@@ -674,6 +674,35 @@ impl LabelDictionary {
         }
     }
 
+    /// The label of a value that a handle or a container with the label `through`
+    /// leads to.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn passed_through(
+        &mut self,
+        value: &TimedLabel,
+        through: &TimedLabel,
+    ) -> Result<TimedLabel, KernelFault> {
+        let through = self.observed(through)?;
+        self.passed_on(&[value], LedBy::Data(&through))
+    }
+
+    /// The label of a result with the label `value` after `led_by` led to it. The
+    /// result keeps only the certificates that everything that led to it has.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn joined_by(
+        &mut self,
+        value: &TimedLabel,
+        led_by: &Observed,
+    ) -> Result<TimedLabel, KernelFault> {
+        if led_by.is_empty() {
+            self.resolve(value)?;
+            return Ok(value.clone());
+        }
+        let mut all = led_by.clone();
+        self.depend(&mut all, value)?;
+        Ok(self.computed(&all))
+    }
+
     /// Keeps only the evidence shared by all sources of the same value.
     #[inline(never)]
     fn common_source<T: Borrow<TimedLabel>>(

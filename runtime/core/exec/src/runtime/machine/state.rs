@@ -1365,7 +1365,7 @@ impl Machine<'_, '_, '_> {
     /// Checks the whole batch under the dependencies of atomic admission.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn commit(&mut self) -> Step<()> {
-        self.operands = Observed::default();
+        self.seen.next();
         let mut changes = std::mem::take(&mut self.overlay.staged);
         let world = self.environment.world;
         for entry in &changes {
@@ -1424,7 +1424,7 @@ impl Machine<'_, '_, '_> {
         if self.environment.committed_session {
             changes.retain(|entry| entry.is_session(self.plan));
         }
-        let admission = self.branch.clone();
+        let admission = self.seen.branch().clone();
         let mut overwrite = Observed::default();
         if !admission.is_empty() {
             let label = self.labels.computed(&admission);
@@ -1505,7 +1505,7 @@ impl Machine<'_, '_, '_> {
                 Self::join_into(self.labels, &admission, &mut row.existence)?;
                 self.keep_readers(key.relation, None, None, &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
-                    self.join_write(&self.branch.clone(), value)?;
+                    self.join_write(&self.seen.branch().clone(), value)?;
                     self.stamp_field(&entry.site, value)?;
                     self.label_write(key, *field, value, true, None)?;
                     self.charge(1)?;

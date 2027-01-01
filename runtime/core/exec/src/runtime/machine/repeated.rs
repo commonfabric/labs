@@ -205,11 +205,8 @@ struct Start {
 /// What a call leaves behind besides its result.
 #[derive(Debug, Eq, PartialEq)]
 struct Outcome {
-    branch: Observed,
     /// The caller continues with the operands of the last instruction.
-    operands: Observed,
-    /// The work of the run through the end of this call.
-    observed: Observed,
+    seen: RunLabels,
     /// What decided that a view's function gives its values. Each of them takes
     /// this label.
     reached: Option<TimedLabel>,
@@ -266,9 +263,9 @@ impl Machine<'_, '_, '_> {
             return result;
         };
         let start = Start {
-            work: self.fuel_label.clone(),
+            work: self.seen.work().clone(),
             partial: self.environment.partial,
-            branch: self.branch.clone(),
+            branch: self.seen.branch().clone(),
             calls,
             isolated: self.isolated,
             outermost: calls == self.environment.depth,
@@ -334,11 +331,8 @@ impl Machine<'_, '_, '_> {
     ) -> Step<(Datum, Outcome)> {
         let (fuel, allocated) = (self.fuel.remaining(), self.allocated);
         let result = self.compute(function, args, calls)?;
-        let observed = self.fuel_label.clone();
         let outcome = Outcome {
-            branch: self.branch.clone(),
-            operands: self.operands.clone(),
-            observed,
+            seen: self.seen.clone(),
             reached: self.reached.clone(),
             fuel: fuel - self.fuel.remaining(),
             allocated: self.allocated - allocated,
@@ -350,9 +344,7 @@ impl Machine<'_, '_, '_> {
     fn repeat(&mut self, outcome: &Outcome, cells: Vec<Collection>) -> Step<()> {
         self.charge(outcome.fuel)?;
         self.allocated += outcome.allocated;
-        self.fuel_label.clone_from(&outcome.observed);
-        self.branch.clone_from(&outcome.branch);
-        self.operands.clone_from(&outcome.operands);
+        self.seen.clone_from(&outcome.seen);
         self.reached.clone_from(&outcome.reached);
         self.collections.extend(cells);
         Ok(())
@@ -370,8 +362,7 @@ impl Machine<'_, '_, '_> {
     ) -> Step<()> {
         let id = function.0;
         let (fuel, allocated) = (self.fuel.remaining(), self.allocated);
-        let (branch, operands) = (self.branch.clone(), self.operands.clone());
-        let (work, shared) = (self.fuel_label.clone(), self.shared.clone());
+        let (seen, shared) = (self.seen.clone(), self.shared.clone());
         let reached = self.reached.clone();
         let collections = self.collections.len();
         let varies = self.varies.replace(false);
@@ -398,7 +389,7 @@ impl Machine<'_, '_, '_> {
         self.fuel = Fuel::new(fuel);
         self.allocated = allocated;
         self.varies.set(varies);
-        (self.branch, self.operands, self.fuel_label) = (branch, operands, work);
+        self.seen = seen;
         self.reached = reached;
         Ok(())
     }
