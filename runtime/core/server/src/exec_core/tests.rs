@@ -2771,6 +2771,75 @@ export const Page = pattern((s: PatternState<State>) => ({
     Ok(())
 }
 
+/// LABEL-41. A list with `listWithSkip` tells its reader nothing about a row
+/// that it leaves out, also if the list then fails for another reason.
+#[test]
+fn a_failed_list_tells_nothing_about_a_row_that_it_left_out() -> HostResult<()> {
+    let compiled = compile(
+        r#"
+import { type AllowListingSkip, type Default, listWithSkip, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface State { items: AllowListingSkip<Default<{ title: string }[], []>> }
+const known = (title: string): boolean => {
+  if (title !== "Tea") throw new Error("unknown");
+  return true;
+};
+export const Page = pattern((s: PatternState<State>) => ({
+  [UI]: <ul>{listWithSkip(s.items).filter(i => known(i.title)).map(i => <li>{i.title}</li>)}</ul>
+}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let lock = &compiled.updated_lock;
+    let relation = lock.relations.active["entry#Page.items"];
+    let title = lock.fields[&relation].active["title"];
+    let list = key(&plan, RelationId(relation));
+    let view = lock.views.active["entry#Page.[UI]"];
+    let seed = tempfile::tempdir()?;
+    let database = seed.path().join("db");
+    Store::open(&database)?.park()?;
+    let open = |hidden_rows: &[u8]| -> HostResult<_> {
+        let dir = tempfile::tempdir()?;
+        std::fs::copy(&database, dir.path().join("db"))?;
+        let (mut core, mut store, mut labels, actor, request) =
+            prepared_view(dir.path(), &plan, view);
+        let mut session =
+            crate::lifecycle::chain::direct(actor.principal, None, 1, [0; 32]).unwrap();
+        session.list_reason = true;
+        core.bindings.roots.sessions.insert(actor.id, session);
+        let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+        let private = labels.intern_labels(&mut store, &[private(&did(&[2; 32]))])?[0];
+        let indexes = store.indexes(list)?;
+        for (id, hidden) in [(10, false)]
+            .into_iter()
+            .chain(hidden_rows.iter().map(|id| (*id, true)))
+        {
+            let mut row = empty([id; 32], instance, 0, &indexes);
+            row.version = 1;
+            row.occurrence = Some((u64::from(id) * 100).to_be_bytes().to_vec());
+            row.fields.insert(title, Stored::text(&"Read".into()));
+            if hidden {
+                row.labels.existence = private;
+            }
+            store.write(|w| w.upsert(list, &row))?;
+        }
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let read = CoreRead {
+            worlds: &mut Worlds::default(),
+            sequencer: &sequencer,
+            labels: &mut labels,
+        };
+        let ViewReply::Delivery(first) = core.subscribe(read, actor, request)? else {
+            panic!("Missing page")
+        };
+        Ok((first.rows, first.support_rows, first.dictionaries.labels))
+    };
+    let whole = open(&[])?;
+    // Before and after the row that the list shows.
+    assert_eq!(whole, open(&[5])?);
+    assert_eq!(whole, open(&[15])?);
+    Ok(())
+}
+
 /// A refused address stays out of the view that would lead there. Another view
 /// of the same row gets the row, because its reader may read every field. So
 /// does the view of a text control, which the browser can leave blank.

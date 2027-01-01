@@ -2140,11 +2140,45 @@ impl BrowserBindings {
         actor: ActingSession,
         request: &SubscribeMessage,
     ) -> HostResult<FirstMessage> {
+        let (reply, demand) = self.open_view(image, read, actor, request, None)?;
+        let peer = self.peers.get_mut(&actor.id).expect("subscribing peer");
+        if !demand.missing_requests.is_empty() {
+            self.pending_requests
+                .entry(actor.id)
+                .or_default()
+                .insert(request.sub_id);
+        }
+        self.publication
+            .dependencies
+            .lock()
+            .expect("handle table")
+            .replace(
+                engine::Owner::Subscription(actor.id, request.sub_id),
+                demand.targets_read.clone(),
+            );
+        peer.demand.insert(request.sub_id, demand);
+        peer.presence_dirty = true;
+        Ok(reply)
+    }
+
+    /// Checks the first delivery without installing the subscription. A file
+    /// fetch reads the plan and controls of just the delivering subscription.
+    fn open_view(
+        &mut self,
+        image: &mut MemoryImage,
+        read: &mut CoreRead,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+        fetch: Option<(PlanHash, &mut Recipient)>,
+    ) -> HostResult<(FirstMessage, Demand)> {
         if !self.roots.can_read(actor) {
             return Err("Space read refused".into());
         }
         let row = self.resolve_root(read.store(), &request.instance)?;
         let hash = row.plan;
+        if fetch.as_ref().is_some_and(|(plan, _)| *plan != hash) {
+            return Err("The page changed plans".into());
+        }
         let verified = self
             .assets
             .root(hash)
@@ -2187,11 +2221,12 @@ impl BrowserBindings {
             .map(|(field, value)| (field, (batch, value)));
         demand.controls.extend(resumed);
         if let Some(peer) = self.peers.get(&actor.id) {
-            for other in peer
-                .demand
-                .values()
-                .filter(|d| d.subscription.instance == subscription.instance)
-            {
+            for (&sub, other) in &peer.demand {
+                if other.subscription.instance != subscription.instance
+                    || (fetch.is_some() && sub != request.sub_id)
+                {
+                    continue;
+                }
                 // A sibling subscription can hold a newer value.
                 demand.controls.extend(other.controls.clone());
                 if other.subscription.plan == demand.subscription.plan {
@@ -2409,24 +2444,12 @@ impl BrowserBindings {
             &mut checked_first,
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )?;
-        checked(peer.recipient.admit(&checked_first))?;
-        if !demand.missing_requests.is_empty() {
-            self.pending_requests
-                .entry(actor.id)
-                .or_default()
-                .insert(request.sub_id);
-        }
-        self.publication
-            .dependencies
-            .lock()
-            .expect("handle table")
-            .replace(
-                engine::Owner::Subscription(actor.id, request.sub_id),
-                demand.targets_read.clone(),
-            );
-        peer.demand.insert(request.sub_id, demand);
-        peer.presence_dirty = true;
-        Ok(reply)
+        let recipient = match fetch {
+            Some((_, recipient)) => recipient,
+            None => &mut peer.recipient,
+        };
+        checked(recipient.admit(&checked_first))?;
+        Ok((reply, demand))
     }
 
     /// Preserves the viewer's checked reader alternative when the private
@@ -4857,6 +4880,62 @@ impl ExecSpaceCore {
         }
     }
 
+    /// Releases the view to a temporary recipient. A download cannot advance
+    /// the page's delivery position or change the sources it watches.
+    pub(crate) fn check_file(
+        &mut self,
+        mut read: CoreRead,
+        actor: ActingSession,
+        at: &crate::directory::files::Location,
+        delivery: crate::directory::files::Delivery,
+    ) -> crate::directory::files::Rechecked {
+        use crate::directory::files::Rechecked;
+        let request = &delivery.request;
+        let sub = (actor.id, request.sub_id);
+        let previous = read.worlds.active.get(&sub).copied();
+        let Some(image) = self.image.as_mut() else {
+            return Rechecked::Unavailable;
+        };
+        let Some(peer) = self.bindings.peers.get(&actor.id) else {
+            return Rechecked::Missing;
+        };
+        let mut recipient = Recipient::new(peer.session.clone());
+        let result = self.bindings.open_view(
+            image,
+            &mut read,
+            actor,
+            request,
+            Some((delivery.hash, &mut recipient)),
+        );
+        read.worlds.set_subscription(sub, previous);
+        self.bindings.publish(image.sequenced());
+        let demand = match result {
+            Ok((_, demand)) => demand,
+            Err(error) => {
+                if error
+                    .downcast_ref::<roots::WishRefused>()
+                    .is_some_and(|wish| wish.waits.is_some())
+                {
+                    return Rechecked::Unavailable;
+                }
+                diagnostics::subscription(request, "fetch", &*error);
+                return Rechecked::Missing;
+            }
+        };
+        let current = crate::directory::application::delivered_file(
+            &recipient,
+            request.sub_id,
+            at,
+            demand.subscription.view,
+            false,
+        );
+        if current == Some(&delivery.file) {
+            Rechecked::Released(delivery.file)
+        } else {
+            Rechecked::Missing
+        }
+    }
+
     pub(crate) fn delivered_file(
         &self,
         session: SessionId,
@@ -4877,7 +4956,6 @@ impl ExecSpaceCore {
             )?;
             Some(crate::directory::files::Delivery {
                 hash: s.plan,
-                controls: demand.control_values(),
                 request: SubscribeMessage {
                     sub_id: sub,
                     request_id: demand.request_id,

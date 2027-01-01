@@ -433,16 +433,16 @@ fn a_grouped_window_needs_the_group_index_and_the_same_ranking_inside_and_out() 
         compare: rank,
     });
     let order = vec![asc(OrderColumn::InputOrder), asc(OrderColumn::RowIdentity)];
-    append(&mut plan, |from| Operator::Window {
-        from,
-        spec: Window {
-            order,
-            anchor: WindowAnchor::Slice,
-            direction: Direction::Ascending,
-            offset: None,
-            count: QueryArgument::Constant { id: ConstantId(0) },
-        },
-    });
+    let spec = Window {
+        order,
+        anchor: WindowAnchor::Slice,
+        direction: Direction::Ascending,
+        offset: None,
+        count: QueryArgument::Constant { id: ConstantId(0) },
+    };
+    // A comparator that resolves row references cannot sort whole records.
+    assert_eq!(numeric_window_sort(&plan, rank, &spec), None);
+    append(&mut plan, |from| Operator::Window { from, spec });
     assert!(row_lookup(&plan, QUERY).is_none());
     let sorted = sorted_window_key(RANK, Direction::Ascending);
     let mut keys = vec![key(ROOM)];

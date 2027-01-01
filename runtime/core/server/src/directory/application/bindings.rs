@@ -67,6 +67,15 @@ impl Ui {
         }))
     }
 
+    /// The state of a configured instance whose inputs read these columns.
+    pub(super) fn with_inputs(inputs: Vec<[u32; 3]>) -> Self {
+        Self {
+            inputs: Some(inputs),
+            edits: Default::default(),
+            returned: Default::default(),
+        }
+    }
+
     pub(super) fn supplied(&self, classes: &LabelStore, actor: PrincipalId) -> Option<u32> {
         let label = FactoredLabel::try_from(event::authored(actor)).ok()?;
         classes.find_class(&label)
@@ -580,13 +589,14 @@ pub(super) fn collection<'a>(
                                     return render.state.source(snapshot, key, id);
                                 }
                                 if let Some((branch, contextual)) = branch {
-                                    // Contextual edits live in the directory branch log. The
-                                    // projection has already applied its current policy checks.
+                                    // Contextual edits live in the directory branch log.
+                                    // `Projection::stored` applies the labels, as it does
+                                    // to a row of the main line.
                                     if key.lineage == installed.plan.header.lineage
                                         && installed.plan.relations.contains_key(&key.relation)
-                                        && context::contextual(&installed.plan, key.relation)
+                                        && let Some(row) = contextual.get(key, *id)
                                     {
-                                        return Ok(contextual.get(&(key, *id)).cloned());
+                                        return Ok(row.cloned());
                                     }
                                     // The evaluator applies the limit of the session.
                                     let clearance = crate::describe::clearance_at(
@@ -1391,23 +1401,6 @@ pub(super) struct Browser {
 }
 
 impl Subscription {
-    /// A fetch uses a private copy of the delivering engine demand's controls.
-    pub(in crate::directory) fn for_fetch(
-        &mut self,
-        hash: PlanHash,
-        controls: Controls,
-    ) -> Option<()> {
-        if self.hash != hash {
-            return None;
-        }
-        let Some(browser) = self.browser.as_mut() else {
-            return controls.is_empty().then_some(());
-        };
-        browser.controls = Arc::new(Mutex::new(controls.into()));
-        browser.detached = true;
-        Some(())
-    }
-
     pub(in crate::directory) fn take_session_inputs(&mut self) -> Option<BTreeSet<[u8; 32]>> {
         self.browser.as_mut()?.session_inputs.take()
     }
