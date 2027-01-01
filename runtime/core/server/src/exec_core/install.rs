@@ -1867,7 +1867,7 @@ mod storage_tests {
         assert!(first.registered.is_empty());
         store.take_work();
         assert!(plans.imports(&store, hash).unwrap().registered.is_empty());
-        assert_eq!(store.take_work().rows_read, 1);
+        assert_eq!(store.take_work().rows_read, 0);
         let position = store.plan_cache_position().unwrap();
         let record = Installation {
             owner: [41; 32],

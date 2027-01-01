@@ -179,6 +179,7 @@ impl Office {
                 session: &context.session,
                 workspace: "/workspace",
                 parent: None,
+                hops: 0,
             })
             .await?;
         Ok(Agent {

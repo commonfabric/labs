@@ -32,8 +32,7 @@ import { signedSocket } from "../session.fixture.ts";
 import { readEnvelope } from "../../src/protocol/binary.ts";
 import { ReviewLabels, snapshotDigest } from "../../src/trusted/interaction.ts";
 import { gesturePayload } from "../../src/trusted/review.ts";
-import type { DomElement } from "../../src/render/dom.ts";
-import { testDom } from "../dom.ts";
+import { testDom, trusted } from "../dom.ts";
 import {
   binding,
   element,
@@ -180,19 +179,6 @@ function browser(document: unknown) {
 interface Held {
   readonly seq: bigint;
   readonly positions: { readonly space: bigint; readonly user: bigint };
-}
-
-/** An event as the browser marks one that a person made. */
-function trusted(event: Event, target: DomElement | EventTarget): Event {
-  return new Proxy(event, {
-    get(source, name) {
-      if (name === "isTrusted") return true;
-      if (name === "eventPhase") return Event.AT_TARGET;
-      if (name === "composedPath") return () => [target];
-      const value = Reflect.get(source, name, source);
-      return typeof value === "function" ? value.bind(source) : value;
-    },
-  });
 }
 
 interface PageOptions {

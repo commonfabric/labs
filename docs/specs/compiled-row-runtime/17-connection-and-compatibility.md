@@ -176,6 +176,10 @@ named features.
   it the call runs all the same, and the tab keeps the values of the called
   instance that it has. The server of a client that comes through a router does not learn the
   feature.
+  With `unanswered-events`, an event can name earlier events of the session that
+  the page has no answer to yet, and the server puts in the values per tab that
+  they left (CLIENT-53). Without it the page waits for those answers first. The
+  server offers it only to a session that also understands `called-values`.
   An engine client that lists `first-drawing` draws the change list of a
   `first` before its core has rendered
   ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in
@@ -330,6 +334,11 @@ closes that connection without an `open`.
   2,048 UTF-8 bytes). This requests reads on the authenticated session.
   The address grants no authority and does not enter the signature or
   the session anchor.
+  A harness states the number of firings that led to its run in tag 18 of
+  `open` (VIEW-70), a positive four-byte little-endian unsigned integer.
+  The server counts at most 32 and uses zero if the field is absent. The
+  count carries no authority and is outside the signature. A router or
+  another server that omits this field starts a new count.
   When `challenge` offers `held-plans`, an engine client that lists it in
   `understands` may name in tag 17 of `open` the hashes of plans that it
   keeps ([REPLICA-59](30-client-replica.md#kept-plans)): 1 to 64 distinct

@@ -188,7 +188,22 @@ impl ExternalInstance {
 
 impl Snapshot<'_> {
     pub fn external_instance(&self, handle: Id) -> Result<Option<ExternalInstance>> {
-        external_instance(self.db(), handle)
+        // Resolving the arguments and recording the call can visit the same
+        // address. Only the mapping belongs to this snapshot.
+        let db = self.db();
+        if let Some((id, target)) = db.instances.borrow().external
+            && id == handle
+        {
+            crate::binding::check_wanted()?;
+            return Ok(Some(target));
+        }
+        let target = external_instance(db, handle)?;
+        if db.reader_snapshot()
+            && let Some(found) = target
+        {
+            db.instances.borrow_mut().external = Some((handle, found));
+        }
+        Ok(target)
     }
 
     /// Whether the space holds a reference to an instance of another space.

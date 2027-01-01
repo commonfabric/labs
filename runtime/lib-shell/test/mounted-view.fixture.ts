@@ -182,6 +182,7 @@ class Worker {
               sessionValues: none,
             }));
             w.u32(0);
+            w.bool(false);
           });
         },
       },
