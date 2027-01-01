@@ -3048,10 +3048,13 @@ value. A press with a text that the person typed in between goes out at once, an
 so does a press that uses no field that the earlier one can change, such as "+1"
 on a stored number.
 
-The rule also covers a press that calls another pattern of the same space, such
-as `s.board.finish()`, if an earlier press can still change a `PerSession` value
-that `finish` reads. While such a press waits, later presses on the page wait
-behind it. Typing goes on.
+A press that calls another pattern of the same space, such as
+`s.board.finish()`, goes out at once. If an earlier press can still change a
+`PerSession` value that `finish` reads, the server gives `finish` the value that
+the earlier press left. If the server no longer has that value, the page waits
+for the earlier answer and sends the press again. The press waits in the page if
+an earlier press can change a `PerSession` list of the board that the tab has
+changed itself. Later presses on the page then wait behind it. Typing goes on.
 
 Otherwise the rule covers one page and one instance. A program that calls the
 verb twice runs it twice. If the page of a parent passes its own field to a part, a press in

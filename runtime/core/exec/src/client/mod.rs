@@ -1550,15 +1550,21 @@ impl BrowserCore {
                 rejected.entry(entry.id.clone()).or_insert_with(reason);
             }
         }
-        let settled = completed.iter().chain(&undisclosed).chain(rejected.keys());
-        for id in settled {
+        // In the order of the events, so that what the last one left counts.
+        for index in 0..self.pending.len() {
+            let event = &self.pending[index];
+            let id = &event.id;
+            let hidden = undisclosed.contains(id);
+            let refused = rejected.contains_key(id);
+            if !hidden && !refused && !completed.contains(id) {
+                continue;
+            }
             let results: Vec<_> = returned.iter().filter(|left| left.event == *id).collect();
-            let lost = !rejected.contains_key(id)
+            let lost = !refused
                 && results.is_empty()
-                && (undisclosed.contains(id)
-                    || answers.contains(id)
-                    || (self.pending.iter()).any(|event| event.id == *id && event.lacks_results()));
-            self.answer_named(id, (!lost).then_some(&results[..]), &plans);
+                && (hidden || answers.contains(id) || event.lacks_results());
+            let id = id.clone();
+            self.answer_named(&id, (!lost).then_some(&results[..]), &plans);
         }
         let mut pending = Vec::new();
         // The loop below discards the allocations of rejected events.

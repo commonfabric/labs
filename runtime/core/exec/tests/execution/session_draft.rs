@@ -1069,8 +1069,8 @@ impl BesideBoard {
         (core, page, board.unwrap())
     }
 
-    /// The event `id` committed, and the verb left `text` as the draft.
-    fn leaves(&self, sequence: u64, id: &[u8], text: &str) -> Frame {
+    /// The verb that the event `id` called left `text` as the draft.
+    fn left(&self, id: &[u8], text: &str) -> SessionResult {
         let labels = LabelDictionary::new();
         let mut relations = self.plan.relations.iter();
         let tab = relations.find(|(_, def)| def.scope == Scope::PerSession);
@@ -1078,7 +1078,7 @@ impl BesideBoard {
         let (&field, def) = def.fields.first_key_value().unwrap();
         let text = Datum::new(Value::Text(text.into()), labels.public());
         let value = views::Field::pack(&self.plan, &def.ty, &text, &labels).unwrap();
-        let result = SessionResult {
+        SessionResult {
             event: id.to_vec(),
             called: Some([8; 32]),
             plan: self.board.subscription.plan,
@@ -1086,9 +1086,14 @@ impl BesideBoard {
                 fields: Some(vec![(FieldUse { relation, field }, value)]),
                 ..Default::default()
             },
-        };
+        }
+    }
+
+    /// The event `id` committed, and the verb left `text` as the draft.
+    fn leaves(&self, sequence: u64, id: &[u8], text: &str) -> Frame {
         let mut frame = settled(sequence, id.to_vec(), Outcome::Committed);
-        frame.deltas.push(session_delta(sequence, vec![result]));
+        let left = self.left(id, text);
+        frame.deltas.push(session_delta(sequence, vec![left]));
         frame
     }
 }
@@ -1241,6 +1246,58 @@ fn a_press_waits_for_the_values_of_one_that_is_itself_sent_again() {
     assert_eq!(again, [(ids[1].clone(), "first".to_string())]);
     let again = next(9., beside.leaves(6, &ids[1], "second"));
     assert_eq!(again, [(ids[2].clone(), "second".to_string())]);
+}
+
+/// One frame can answer several presses. What the last of them left counts, in the
+/// order of the presses, whatever their identifiers and outcomes are.
+#[test]
+fn a_press_gets_what_the_last_of_several_answered_presses_left() {
+    let beside = BesideBoard::new();
+    let count = |id: &[u8]| id[id.len() - 8];
+    let mut drafts = vec![];
+    for (what, first_outcome) in [
+        ("committed", Outcome::Committed),
+        ("undisclosed", Outcome::Undisclosed),
+    ] {
+        let (mut core, page, _) = beside.open(true);
+        let press = |core: &mut BrowserCore| {
+            let pressed = core.submit(click(page), 3.).unwrap();
+            pressed.event.unwrap().id
+        };
+        // The lowest byte of the number comes first in an identifier, so the one
+        // of press 256 sorts before the one of press 255.
+        let mut sequence = 2;
+        let mut first = press(&mut core);
+        while count(&first) != 255 {
+            sequence += 1;
+            core.frame(beside.leaves(sequence, &first, "typed"))
+                .unwrap();
+            core.tick(3.).unwrap();
+            first = press(&mut core);
+        }
+        let second = press(&mut core);
+        assert!(second < first);
+        let third = press(&mut core);
+
+        let mut results = vec![beside.left(&second, "second")];
+        if matches!(first_outcome, Outcome::Committed) {
+            results.insert(0, beside.left(&first, "first"));
+        }
+        let mut frame = settled(sequence + 1, first, first_outcome);
+        let next = settled(sequence + 1, second, Outcome::Committed);
+        frame.settlements.extend(next.settlements);
+        frame.deltas.push(session_delta(sequence + 1, results));
+        core.frame(frame).unwrap();
+        core.frame(lacking(sequence + 2, &third)).unwrap();
+        let again = restated(core.tick(4.).unwrap());
+        assert_eq!(again.len(), 1, "{what}");
+        drafts.push((what, stated(&again[0])));
+    }
+    let second = Some("second".to_string());
+    assert_eq!(
+        drafts,
+        [("committed", second.clone()), ("undisclosed", second)]
+    );
 }
 
 /// The next connection can be to an earlier server, which reads no event that names

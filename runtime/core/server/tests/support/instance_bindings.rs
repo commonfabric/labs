@@ -10876,6 +10876,65 @@ export const Page=pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// CLIENT-53: a statement that the server cannot read makes an event invalid, also
+/// if the event names one that the server does not know. The page must not send it
+/// again.
+#[tokio::test]
+async fn a_press_with_an_unreadable_statement_is_invalid_whatever_it_names() {
+    use super::gesture::click;
+    let (_dir, server, mut app) = page_with_drawn_board().await;
+    let _unsent = app.submit(0, click("Mark"));
+    let mut take = app.submit(0, click("Take"));
+    take.event.as_mut().unwrap().statement = vec![255];
+    app.send(&take).await;
+    let answer = app.answer(&take).await;
+    let class = super::cross_space_verbs::refused(&answer);
+    assert_eq!(class, Some(ReasonClass::Invalid), "{answer:?}");
+    server.stop().await;
+}
+
+/// CLIENT-54: a called verb cannot add a private row to a list of the tab, because the
+/// result has no place for the row's readers. So no later event gets such a row. A
+/// button of the board itself can add it, since the page runs that handler too.
+#[tokio::test]
+async fn a_called_verb_adds_no_private_row_to_a_list_of_the_tab() {
+    use super::gesture::{Harness, click};
+    let board = r#"
+import {type Confidential,type CurrentPrincipal,handler,type MaxConfidentiality,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type Mine=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State={
+    secret:Confidential<Default<string,"hidden">,Mine>;
+    lines:PerSession<MaxConfidentiality<Default<{text:string}[],[]>,Mine>>;
+};
+const load=handler<void,State>((_,s)=>{s.lines.push({text:s.secret});});
+const add=handler<void,State>((_,s)=>{s.lines.push({text:"open"});});
+const clear=handler<void,State>((_,s)=>{s.secret="";});
+export const Page=pattern((s:PatternState<State>)=>({
+    one:load(s),two:add(s),three:clear(s),[UI]:<p><button onClick={load(s)}>Load</button></p>
+}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, BOARD_PAGE, 3).await;
+    let named = [("board", Value::Ref(board.1))];
+    let shown = instance(&mut owner, space, &page, 4, &named).await;
+
+    let beside = page.views.active["entry#Page.[UI]"];
+    let own = lock.views.active["entry#Page.[UI]"];
+    for (place, view, name, reason) in [
+        (shown, beside, "One", Some(ReasonClass::Unavailable)),
+        (shown, beside, "Two", None),
+        (board, own, "Load", None),
+    ] {
+        let mut app = Harness::visit(server.addr, &[(place, view, 1)]).await;
+        let outcome = app.fire(0, click(name)).await.outcome.unwrap();
+        let class = super::cross_space_verbs::refused(&outcome);
+        assert_eq!(class, reason, "{name}: {outcome:?}");
+    }
+    server.stop().await;
+}
+
 /// CLIENT-53: a value that the server puts into an event keeps its label. The board
 /// can store it where only the person reads it, and nowhere else.
 #[tokio::test]
