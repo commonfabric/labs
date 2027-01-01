@@ -1839,7 +1839,9 @@ impl BrowserCore {
                 }
                 snapshot.clearance_changed |= snapshot.policy.position != policy.position
                     || snapshot.policy.access != policy.access
-                    || snapshot.policy.bindings != policy.bindings;
+                    || snapshot.policy.bindings != policy.bindings
+                    || snapshot.policy.viewer_role != policy.viewer_role
+                    || snapshot.policy.floors != policy.floors;
                 snapshot.policy = policy;
             }
             if refresh_lists {
@@ -3736,6 +3738,9 @@ impl BrowserCore {
         }
         let browser = self.session.as_ref()?;
         let (_, display) = policy.session(browser, time, &self.labels).ok()?;
+        // A nested pattern or another view can have replaced the records.
+        let plan = self.plans[&snapshot.request.plan].verified();
+        crate::cfc::install_exchange(plan.executable(), &policy, &mut self.labels).ok()?;
         for (&policy, label) in &rights.audiences {
             let label = label.as_ref();
             if label.is_some_and(|it| self.labels.can_access_id(&display, it) == Ok(true)) {

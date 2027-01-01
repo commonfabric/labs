@@ -326,6 +326,72 @@ fn a_press_does_not_count_after_the_person_left_an_audience() {
     }
 }
 
+/// The rules of a module policy belong to one pattern. Another view of the page,
+/// painted later, has none.
+#[test]
+fn an_audience_with_a_module_policy_is_checked_with_the_rules_of_its_own_pattern() {
+    use commonfabric_core_ir::plan::{ExchangeGuard, ExchangeRule, ModulePolicy};
+    use commonfabric_core_store::schema::Role;
+    const SPACE: [u8; 32] = [7; 32];
+    let reader = baseline(&fixture()).session.principal.to_string();
+    let mut plan = cards(true);
+    let mut policy = review_policy(atom_kind::REVIEWED_HANDLER);
+    policy.authorized_writers = None;
+    plan.policies.insert(PolicyId(0), policy);
+    let module = ModulePolicy {
+        module: [6; 32],
+        symbol: "rules".into(),
+        rules: vec![ExchangeRule {
+            name: "readers".into(),
+            guard: ExchangeGuard::Reader {
+                variable: "reader".into(),
+            },
+        }],
+    };
+    let digest = module.digest().unwrap();
+    plan.interface.module_policies.insert(digest, module);
+    verify_plan(&plan).unwrap();
+    let rules = Atom::ModulePolicy(Box::new(commonfabric_core_kernel::PolicyRef {
+        module: [6; 32],
+        symbol: "rules".into(),
+        digest,
+        space: SPACE,
+    }));
+    let label = |names: &[&str]| Label {
+        confidentiality: vec![
+            names.iter().map(|&it| Atom::User(it.into())).collect(),
+            vec![rules.clone()],
+        ],
+        ..Default::default()
+    };
+    let page = |sequence, number| {
+        let mut first = view(&plan, sequence, &[(1, number)]);
+        first.subscription.space = SPACE.to_vec();
+        first.policy.viewer_role = Some(Role::Reader);
+        first.policy.bindings = [(PolicyId(0), sequence as u32)].into();
+        first.policy.position.policy = sequence;
+        first
+    };
+    for (audience, expected) in [
+        (vec!["owner"], None),
+        (vec!["owner", "guest", reader.as_str()], Some(7)),
+    ] {
+        let mut core = BrowserCore::default();
+        let before = label(&["owner", &reader]);
+        core.first_with_labels(page(1, 7), vec![(1, before)])
+            .unwrap();
+        let mut other = view(&cards(true), 2, &[(3, 5)]);
+        other.subscription.id = 2;
+        core.first(other).unwrap();
+        let button = hole(&core.tick(0.).unwrap(), 7);
+        core.first_with_labels(page(3, 8), vec![(3, label(&audience))])
+            .unwrap();
+        core.tick(0.).unwrap();
+        let submission = press(&mut core, button, 1);
+        assert_eq!(sent(&submission), expected, "{audience:?}");
+    }
+}
+
 #[test]
 fn a_press_counts_after_the_person_got_a_higher_role() {
     use commonfabric_core_store::schema::Role;
