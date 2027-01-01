@@ -20,6 +20,7 @@ import {
 import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { browserFrame } from "../../client/scripts/browser-transfers.ts";
 import {
   chrome,
   type Page,
@@ -200,8 +201,8 @@ async function loseRedemptionReceipt(page: Page, space: string) {
       upstream.send(payload);
     });
     upstream.onMessage((payload) => {
-      if (redeem && typeof payload !== "string" && payload[5] === 5) {
-        const frame = decodeServerMessage(new Uint8Array(payload));
+      if (redeem && typeof payload !== "string") {
+        const frame = decodeServerMessage(browserFrame(payload));
         if (
           frame.kind === "frame" &&
           frame.outcomes.some((outcome) =>

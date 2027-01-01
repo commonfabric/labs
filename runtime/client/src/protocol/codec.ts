@@ -404,9 +404,14 @@ export function encodeMessage(message: RowMessage): Bytes {
   return writer.finishMessage(extensions, message.session);
 }
 
+/** Whether the frame carries an editor request or update. */
+export function isEditorMessage(kind: number): kind is 34 | 35 | 36 | 45 {
+  return kind === 34 || kind === 35 || kind === 36 || kind === 45;
+}
+
 /** How to pass over the payload of a message kind that has a session route. */
 function routedPayload(kind: number): "message" | "seq" | "fields" | undefined {
-  if (kind <= 12 || kind >= 34 && kind <= 36 || kind === 45) return "message";
+  if (kind <= 12 || isEditorMessage(kind)) return "message";
   if (kind >= 20 && kind <= 29) return kind % 2 ? "seq" : "fields";
   if (kind === 17 || kind === 37 || kind === 38) return "fields";
 }
@@ -688,12 +693,8 @@ function readMessage(
   read: FrameReader,
   kind: number,
 ): RowMessage | UnknownMessage {
+  if (isEditorMessage(kind)) return readEditor(read, kind);
   switch (kind) {
-    case 34:
-    case 35:
-    case 36:
-    case 45:
-      return readEditor(read, kind);
     case 0: {
       const subId = read.u32();
       const requestId = positive(read.u32());
