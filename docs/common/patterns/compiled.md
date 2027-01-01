@@ -1904,7 +1904,12 @@ unambiguously, so use distinct interfaces for separate collections.
   `interface Note { lesson: Lesson; body: string }`, append
   `s.notes.push({ lesson, body })` and read
   `s.notes.filter((n) => n.lesson === lesson)`. The same comparison works for
-  `PerUser` and `Confidential` collections.
+  `PerUser` and `Confidential` collections. On readable `PerSpace` lists, the server
+  can use a lookup for comparisons with `===` on text, principals, references
+  and flags, including conditions joined with `&&` or `||`. It tests every
+  row if it cannot prove that skipping rows preserves the result, labels and
+  fuel. A filter followed by `.length`, and calls to `.find` or `.some` on the
+  list itself, still test the whole list.
   [Budget Tracker](../../../patterns/apps/budget-tracker/confidential.tsx) links
   each user's notes to shared expenses and marks the description confidential.
 
