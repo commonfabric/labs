@@ -208,6 +208,7 @@ function declarations(ts: typeof TS) {
     "cf-heading",
     "cf-separator",
     "cf-progress",
+    "cf-tones",
     "cf-hover-reveal",
     "cf-chip",
     "cf-list-item",

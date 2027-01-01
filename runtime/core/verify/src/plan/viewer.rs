@@ -40,6 +40,7 @@ const DRAWN: &[(&str, &[&str])] = &[
     ("cf-submit-input", &["buttonText", "disabled", "placeholder"]),
     ("cf-text", &["block", "tone", "truncate", "variant"]),
     ("cf-textarea", &["disabled", "error", "placeholder", "readonly", "rows", "size"]),
+    ("cf-tones", &["notes"]),
     ("cf-vstack", &[
         "align", "gap", "justify", "padding", "pb", "pl", "pr", "pt", "px", "py", "reverse",
     ]),
@@ -97,8 +98,8 @@ const DRAW: &str = "
     cf-markdown cf-message-input cf-pattern-install cf-people cf-person-input cf-principal
     cf-principal-input cf-profile-badge cf-progress cf-render cf-resizable-handle cf-resizable-panel
     cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
-    cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
-    cf-vscroll cf-vstack
+    cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-tones
+    cf-url-param cf-vscroll cf-vstack
 ";
 
 /// Whether a template can have this component. A new one needs a place in one of

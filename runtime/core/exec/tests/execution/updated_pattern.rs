@@ -142,6 +142,7 @@ impl Page {
             frame.deltas.push(ConfirmedDelta {
                 session: vec![SessionResult {
                     event: event.id,
+                    called: None,
                     plan: event.plan,
                     changes: commonfabric_core_exec::client::TabChanges {
                         fields: Some(vec![(

@@ -265,6 +265,7 @@ export declare namespace JSX {
     input:
       & Omit<NativeIntrinsic["input"], "type" | "onInput" | "onChange">
       & InputBinding;
+    "cf-tones": { notes: string };
     "cf-file": {
       name?: string;
       src?: BlobRef;
