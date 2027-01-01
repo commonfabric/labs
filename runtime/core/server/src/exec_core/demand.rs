@@ -1225,6 +1225,23 @@ pub(crate) fn include_type_targets(
     type_targets(plan, work, Some(relations)).map(|_| ())
 }
 
+/// Whether a row keeps a reference to a pattern (DATA-72).
+pub(crate) fn stores_patterns(plan: &ExecutablePlan) -> bool {
+    let mut fields = plan.relations.values().flat_map(|r| r.fields.values());
+    fields.any(|field| {
+        let mut ty = field.ty.ty;
+        while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
+            ty = value;
+        }
+        matches!(
+            plan.types[ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { .. }
+            }
+        )
+    })
+}
+
 /// Whether a stored field can supply a provider handle, including a handle
 /// nested inside a compound value. Row references name separate relations.
 pub(super) fn carries_instances(plan: &ExecutablePlan, relation: &RelationDef) -> Option<bool> {

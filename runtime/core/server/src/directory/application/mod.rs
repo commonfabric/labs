@@ -2873,7 +2873,7 @@ impl Execution<'_> {
             let indexed = self
                 .windows
                 .is_some_and(|keys| keys.contains(&row.relation));
-            if indexed || !configured && !plan.interface.requires.is_empty() {
+            if indexed || !plan.interface.requires.is_empty() {
                 let targets = crate::exec_core::targets(&row.row.fields);
                 if !targets.is_empty() {
                     if indexed {
@@ -2888,7 +2888,7 @@ impl Execution<'_> {
                             targets,
                         );
                     }
-                    if !configured && !plan.interface.requires.is_empty() {
+                    if !plan.interface.requires.is_empty() {
                         handles.push(commonfabric_core_exec::RowKey {
                             relation: row.relation,
                             id: Id::from_bytes(row.row.id),

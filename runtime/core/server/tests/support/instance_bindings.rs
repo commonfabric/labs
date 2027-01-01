@@ -12571,6 +12571,154 @@ async fn a_page_with_a_text_editor_reads_another_instance() {
     each_front(|rooted, elsewhere| reads_and_follows(editing_front(), rooted, elsewhere)).await;
 }
 
+/// A [`FRONT`] page that also shows the answer of a model. The directory serves it,
+/// also as the root of its space.
+fn asking(front: String) -> String {
+    let source = front
+        .replace("{handler,", "{generateText,handler,")
+        .replace(
+            "<section>",
+            r#"<section><b>{generateText({prompt:""}).result ?? "idle"}</b>"#,
+        );
+    assert_eq!(source.matches("generateText").count(), 2);
+    source
+}
+
+#[tokio::test]
+async fn a_page_that_asks_a_model_reads_another_instance() {
+    each_front(|rooted, elsewhere| reads_and_follows(asking(FRONT.into()), rooted, elsewhere))
+        .await;
+}
+
+/// Person 3 can read the space of the page, and not the other one.
+#[tokio::test]
+async fn a_page_that_asks_a_model_opens_for_a_reader_who_may_not_read_the_other_instance() {
+    each_front(|rooted, elsewhere| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let source = asking(guarded_front());
+        let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
+        let mut owner = front.server.connect(1).await;
+        let grant = SpaceVerb::Grant(person(3), Role::Reader);
+        commit(&mut owner, front.spaces[0], 30, grant).await;
+        front.show_note(20).await;
+        shows(front.open(2).await, "first");
+        let (mut reader, page) = front.read(3).await;
+        assert_value(&page.rows, text("mine"));
+        let title = if elsewhere { "gone" } else { "first" };
+        assert_value(&page.rows, text(title));
+        assert_eq!(contains_value(&page.rows, text("first")), !elsewhere);
+        front.rename("second", 21).await;
+        if !elsewhere {
+            page_shows(&mut reader, "second").await;
+        }
+        drop(reader);
+        let page = shows(front.open(3).await, "mine");
+        assert_eq!(contains_value(&page.rows, text("second")), !elsewhere);
+    })
+    .await;
+}
+
+/// A call from outside of the page runs in the directory, also for a root.
+#[tokio::test]
+async fn a_called_handler_of_a_root_reads_another_instance() {
+    for rooted in [false, true] {
+        let source = FRONT
+            .replace("InstanceRef,", "Default,type InstanceRef,")
+            .replace("type State = {", r#"type State = {own:Default<string,"mine">,"#)
+            .replace(
+                "export const Page",
+                r#"const keep = handler<RequiresOwner<{}>,State>((_,s)=>{s.own = s.shown === undefined ? "none" : s.shown.title;});
+export const Page"#,
+            )
+            .replace("show:show(s),", "show:show(s), keep:keep(s),")
+            .replace("{s.shown === undefined ? null : <p>{s.shown.title}</p>}", "<i>{s.own}</i>");
+        let dir = tempfile::tempdir().unwrap();
+        let mut front = Front::new(dir.path(), &source, NOTE, rooted, false).await;
+        front.show_note(20).await;
+        shows(front.open(1).await, "mine");
+        front
+            .call(front.app, "keep", serde_json::json!({}), 21)
+            .await;
+        shows(front.open(1).await, "first");
+    }
+}
+
+/// A space can hold a plan whose lock it does not have. A call to its root does not
+/// fail because the root names another instance.
+#[tokio::test]
+async fn a_root_without_a_lock_runs_a_call_when_it_names_an_instance() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    let source = guarded_front()
+        .replace(
+            "export const Page",
+            r#"const keep = handler<RequiresOwner<{}>,State>((_,s)=>{s.own = "kept";});
+export const Page"#,
+        )
+        .replace("show:show(s),", "show:show(s), keep:keep(s),");
+    let compiled = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source)].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compiled
+    else {
+        panic!("{compiled:?}")
+    };
+    let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("page.plan");
+    fs::write(&file, &compiled.plan_bytes).unwrap();
+    installed::seed(
+        dir.path(),
+        10,
+        &plan,
+        commonfabric_core_server::http::PlanAssets::load(&[file]).unwrap(),
+        &[1],
+        commonfabric_core_server::exec_core::Bootstrap {
+            inputs: bundle::singleton_inputs(&compiled.updated_lock),
+            ..Default::default()
+        },
+    );
+    let (space, root) = {
+        let path = installed::path(dir.path(), 10);
+        let store = commonfabric_core_store::binding::Store::open(path).unwrap();
+        let admin = commonfabric_core_server::resolve::space_instance(&store).unwrap();
+        let root = store.read(|s| s.root_instance()).unwrap().unwrap();
+        ((id(10), *admin.as_bytes()), *root.id.as_bytes())
+    };
+    fs::write(dir.path().join("creation.json"), r#"{"creators":{}}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let card = pattern(&mut owner, space, NOTE, 5).await;
+    let note = instance(&mut owner, space, &card, 6, &[("title", text("first"))]).await;
+    let client = Front::client(&server, dir.path()).await;
+    let mut front = Front {
+        server,
+        client,
+        spaces: [space, space],
+        app: (space.0, root),
+        page: compiled.updated_lock,
+        note,
+        card,
+    };
+    // The lock has the names of the arguments too.
+    let shown = front.at(front.note, &[]).to_string();
+    let args = serde_json::json!({ "0": shown });
+    front.call(front.app, "show", args, 20).await;
+    front
+        .call(front.app, "keep", serde_json::json!({}), 21)
+        .await;
+    shows(front.open(1).await, "kept");
+}
+
 async fn reads_and_follows(source: String, rooted: bool, elsewhere: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
