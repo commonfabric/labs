@@ -1,7 +1,7 @@
 //! Component properties whose value can be private to the viewer, and elements that
 //! hand out what they get.
 
-use commonfabric_core_ir::plan::{PlanTable, PlanTemplate, TemplateId, TemplateNode};
+use commonfabric_core_ir::plan::{PlanKeys, PlanTable, PlanTemplate, TemplateId, TemplateNode};
 
 /// Properties that only change what the viewer's own page shows. The entry `*`
 /// holds for every component. The component does not load, open or send the
@@ -156,7 +156,12 @@ pub fn hands_out(node: &TemplateNode) -> bool {
 /// condition or in the rows of a list too.
 pub fn hands_out_inside(templates: &PlanTable<TemplateId, PlanTemplate>, id: TemplateId) -> bool {
     let mut pending = vec![id];
+    let mut seen = PlanKeys::new();
     while let Some(id) = pending.pop() {
+        // A template can refer back to itself.
+        if !seen.insert(id) {
+            continue;
+        }
         let Some(template) = templates.get(&id) else {
             continue;
         };
@@ -251,6 +256,36 @@ mod tests {
             assert!(component(name) && component_hands_out(name), "{name}");
         }
         assert!(!component("cf-unknown") && component_hands_out("cf-unknown"));
+    }
+
+    #[test]
+    fn a_template_that_refers_to_itself_is_read_once() {
+        use commonfabric_core_ir::plan::{HoleId, TemplateDef, ViewId};
+        const ITSELF: TemplateId = TemplateId(0);
+        const GUEST: TemplateId = TemplateId(1);
+        let templates = |default| -> PlanTable<TemplateId, PlanTemplate> {
+            let region = TemplateNode::Region {
+                selector: HoleId(0),
+                arms: [(0, ITSELF)].into(),
+                default,
+            };
+            let guest = TemplateNode::Component {
+                component: "cf-map".into(),
+                properties: PlanTable::new(),
+                children: vec![],
+                events: PlanTable::new(),
+            };
+            let template = |root| {
+                PlanTemplate::from(TemplateDef {
+                    view: ViewId(0),
+                    root,
+                    holes: PlanTable::new(),
+                })
+            };
+            [(ITSELF, template(region)), (GUEST, template(guest))].into()
+        };
+        assert!(!hands_out_inside(&templates(None), ITSELF));
+        assert!(hands_out_inside(&templates(Some(GUEST)), ITSELF));
     }
 
     #[test]
