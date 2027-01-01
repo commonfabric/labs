@@ -53,6 +53,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
 const LIST: &str = "{s.names.map((n) => <i>{n.name}</i>)}<b>{s.names.length}</b>";
 const MINE: &str = "<b>{s.mine}</b>";
 const CHOICE: &str = "<b>{s.chosen ? s.names.length : 0}</b>";
+const CLOSED: &str = "{s.chosen && <p>{s.names.map((n) => <i>{n.name}</i>)}</p>}<b />";
 const PUBLIC: &str = "string";
 
 /// Only the first person may read the text.
@@ -64,12 +65,13 @@ async fn open(view: &str, note: &str) -> Made {
 
 /// Makes the instance with the values in `given`.
 async fn open_with(view: &str, note: &str, given: &[(&str, Stored)]) -> Made {
+    Made::of(&page(view, note), given).await
+}
+
+fn page(view: &str, note: &str) -> String {
     let owner = format!("{:?}", socket::key(1).did().to_string());
-    let page = PAGE
-        .replace("VIEW", view)
-        .replace("NOTE", note)
-        .replace("OWNER", &owner);
-    Made::of(&page, given).await
+    let page = PAGE.replace("VIEW", view).replace("NOTE", note);
+    page.replace("OWNER", &owner)
 }
 
 fn names(made: &Made, person: usize) -> usize {
@@ -100,6 +102,19 @@ async fn a_list_with_a_row_that_the_page_also_looks_up_shows_a_new_row_at_once()
     made.app.submit(0, click("Add"));
     assert_eq!(names(&made, 0), 2);
     made.app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_list_that_a_page_did_not_show_yet_opens_at_once() {
+    let instances = "<ul>{s.cards.map((c) => <li>{c.card}</li>)}</ul>";
+    let page = page(CLOSED, PUBLIC);
+    for page in [page.clone(), page.replace(instances, "")] {
+        let mut made = Made::of(&page, &[]).await;
+        made.press(0, "Add").await;
+        made.app.submit(0, click("Pick"));
+        assert_eq!(names(&made, 0), 1, "{page}");
+        made.app.shutdown().await;
+    }
 }
 
 /// The page gets no list of more than 50 rows.
