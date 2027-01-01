@@ -2179,12 +2179,16 @@ export default pattern((s:PatternState<Open>)=>({
         // can still read which delegations are revoked.
         const journal = spacePath(root, "restore", home) + ".entries";
         using entries = new DatabaseSync(journal);
+        // Sign-in can still be writing the Home. Wait for the journal's write
+        // lock and install both triggers before the server can write again.
+        entries.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
         for (const table of ["statements", "bounds"]) {
           entries.exec(
             `CREATE TRIGGER full_${table} BEFORE INSERT ON ${table}
              BEGIN SELECT RAISE(ABORT,'No space left'); END;`,
           );
         }
+        entries.exec("COMMIT");
         // This write closes the Home and ends the connection, unless the page
         // has written to the Home before it.
         const ended = { kind: "ended" } as const;
