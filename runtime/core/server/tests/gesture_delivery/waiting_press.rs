@@ -20,19 +20,19 @@ interface State {
 }
 type Edit = { detail: { value: string } };
 const typed = handler<Edit, State>(({ detail }, s) => { s.title = detail.value; });
-// Checking the size of the list leaves the title on screen until the answer.
-const entered = handler<Edit, State>(({ detail }, s) => {
-  if (detail.value === "" || s.topics.length >= 20) return;
+// Only the server draws random numbers, so the title stays until the answer.
+const entered = handler<Edit, State>(({ detail }, s, ctx) => {
+  if (detail.value === "" || ctx.random() >= 1) return;
   s.topics.push({ title: detail.value });
   s.title = "";
 });
-const file = handler<{ title: string }, State>(({ title }, s) => {
-  if (title === "" || s.topics.length >= 20) return;
+const file = handler<{ title: string }, State>(({ title }, s, ctx) => {
+  if (title === "" || ctx.random() >= 1) return;
   s.topics.push({ title });
   s.title = "";
 });
-const strict = handler<{ title: string }, State>(({ title }, s) => {
-  if (!s.open || s.topics.length >= 20) throw new Error("closed");
+const strict = handler<{ title: string }, State>(({ title }, s, ctx) => {
+  if (!s.open || ctx.random() >= 1) throw new Error("closed");
   s.topics.push({ title });
   s.title = "";
 });
@@ -43,8 +43,8 @@ const count = handler<void, State>((_, s) => {
   s.topics.push({ title });
   s.title = "";
 });
-const trim = handler<void, State>((_, s) => {
-  s.votes = s.topics.length + 1;
+const trim = handler<void, State>((_, s, ctx) => {
+  s.votes = s.votes + (ctx.random() >= 1 ? 0 : 1);
   s.title = s.title.trim();
 });
 const mark = handler<{ title: string; votes: number }, State>(({ title, votes }, s) => {
