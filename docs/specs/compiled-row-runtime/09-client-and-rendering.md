@@ -1678,7 +1678,10 @@ the server and in the browser.
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
   representation the response carries: rows, support rows, filled holes,
-  diagnostics, and error text. A component property that stays in the
+  diagnostics, and error text. In a view that the page computes (CLIENT-49), the
+  server checks the rows for the viewer and the display. The core in the page
+  then checks each value against the sink class of its hole, with the same
+  kernel, and draws the same replacement. A component property that stays in the
   viewer's page is a display sink, whose audience is the viewer (CFC
   section 8.10.6). Every other property takes public data only, except the
   `value` of a text control and the text of an editor. That text carries the

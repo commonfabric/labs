@@ -2797,7 +2797,7 @@ export const List = pattern((s: PatternState<State>) => {
 "#;
 
 #[tokio::test]
-async fn guest_row_supplier_commits_without_optimistic_prediction() {
+async fn an_event_of_a_guest_shows_its_result_before_the_answer() {
     let plan = compile_modules([
         ("main.tsx".into(), r#"
 import { guest, handler, pattern, principalOf, UI, type PatternState, type Default } from "@commonfabric/pattern-language";
@@ -2830,8 +2830,7 @@ export const List = pattern((s: PatternState<State>) => ({
     }
     assert_eq!(app.view(1).one("span").text, "0");
     let result = app.guest_bump(1).await;
-    // Guest verbs are ConfirmedOnly, so the predicted view stays unchanged until commit.
-    assert_eq!(result.submission.predicted.one("span").text, "0");
+    assert_eq!(result.submission.predicted.one("span").text, "1");
     assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("span").text, "1");
     assert_eq!(app.view(1).one("span").text, "1");

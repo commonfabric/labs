@@ -170,14 +170,14 @@ server has to do these things:
     ordered index keeps its window even if a later installation removes
     the index.
 - **Leave out the finished views** that read only such rows. This includes
-  ordinary native text fields such as `value={item.title}`. A component
-  that can require public text keeps the server's checked result.
+  text fields such as `value={item.title}`. If a component may not have the
+  text, the page leaves the control blank, by the same rule as the server.
 
 The server keeps its projection for checking the next change. It considers
 holds for views that a predicted handler changes, including counts and lists
 outside the control's template. Unrelated lists keep their windows and
-delta resume. A view with a checked address, a reviewed control or an editor of
-shared text stays with the server for now. So does a view with an embedded
+delta resume. A view with a file, a reviewed control or an editor of shared text stays
+with the server for now. So does a view with an embedded
 pattern if the server draws the parts of the page or the browser opens each of
 them by itself. A tab keeps sending its selections for a collection even when
 its complete rows replace a window. Where the browser cannot identify all the

@@ -44,9 +44,9 @@ because the page shows the author's text and not the result.
 
 | The browser can also compute | Controls, of 849 | With a preview, of 151 |
 | --- | ---: | ---: |
-| What it computes now | 137 | 6 |
-| Every view that needs nothing but rows | 165 | 13 |
-| Views with links, titles and images | 238 | 15 |
+| What it computes now | 179 | 8 |
+| Every view that needs nothing but rows | 228 | 15 |
+| Views with files | 238 | 15 |
 | Views that read looked-up values or other instances | 513 | 94 |
 | Pages with embedded patterns | 686 | 137 |
 
@@ -55,20 +55,20 @@ pages on a server. It reaches 932 presses:
 
 | What the page shows before the answer | Presses |
 | --- | ---: |
-| Everything that the answer changes | 411 |
-| A part of it | 76 |
-| Nothing | 377 |
-| The answer changes nothing on the page either | 68 |
+| Everything that the answer changes | 427 |
+| A part of it | 71 |
+| Nothing | 365 |
+| The answer changes nothing on the page either | 69 |
 | Something that the answer then changes | 0 |
 
-For the 453 presses with a missing part it names what the browser lacked:
+For the 436 presses with a missing part it names what the browser lacked:
 
 | Missing | Presses |
 | --- | ---: |
-| A view that comes finished | 145 |
+| A view that comes finished | 131 |
 | Inputs of the handler | 137 |
-| Work that only the server does | 132 |
-| Rows or labels | 39 |
+| Work that only the server does | 131 |
+| Rows or labels | 37 |
 
 Most pages without an input of the handler lack it because its row refers to
 another row or to an instance, which the browser would not have (`whole` in
@@ -344,7 +344,7 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | Change | Content | Where | Done when |
 | --- | --- | --- | --- |
 | R2.1 | Decide for each view, not for the page. Built | `server/src/exec_core/holds.rs`, `demand.rs` | A list beside a link, a reviewed control or an embedded frame changes before the answer |
-| R2.2 | Links, titles and images in the browser | `holds.rs`, `links.rs`, `projection.rs`, `exec/src/client/{views,projected}.rs`, `abi/src/browser/` | A press on a page with links shows its result at once |
+| R2.2 | Links, titles and text fields in the browser. Built | `holds.rs`, `links.rs`, `exec/src/client/{views,projected}.rs`, `abi/src/browser/` | A press on a page with links shows its result at once |
 | R2.3 | Looked-up values as inputs | `holds.rs` (`inputs`), `demand.rs`, `exec/src/client/views.rs`, `abi/src/browser/` | A list that mixes own rows with names from Home shows a press at once |
 | R2.4 | Relative places, then longer lists | `holds.rs`, `exec_core.rs`, `abi/src/browser/`, `exec/src/client/` | Removing one row sends one row. 1,000 rows and 512 KiB for a page. The first message stays below that of the finished page, or the list is not held |
 | R2.5 | Keep the last pages open | `shell/src/row/{navigation,pattern-history,entry}.ts`, `client/src/host/row-client-host.ts` | Going back shows the page within one frame of the screen, with its scroll position |
@@ -352,6 +352,7 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.7 | Send the inputs of a handler that no view needs. Built | `server/src/exec_core/holds.rs`, `exec/src/client/{views,mod}.rs` | A button that saves a draft shows the result at once, also if no view reads the saved row |
 | R2.8 | Rows for pages that the directory evaluates. Built | `server/src/directory/application/`, `server/src/exec_core/holds.rs` | A list on a page with embedded instances changes before the answer |
 | R2.9 | Writes to fields that limit their readers. Built | `verify/src/prediction.rs` | A note that only its owner may read shows at once when the owner writes it |
+| R2.10 | Files in the browser | `holds.rs`, `server/src/directory/files.rs`, `server/src/directory/application/subscription.rs`, `exec/src/client/views.rs` | A list with pictures of people shows a press at once |
 
 **R2.1.** A page starts from finished views if `finished` in `demand.rs` finds a
 reason for it. `Holds::new` then decides for each view whether its rows go
@@ -360,22 +361,22 @@ it, or if this view needs something that the browser does not have:
 
 | Condition | What stays finished |
 | --- | --- |
-| A file, or a checked value of a text field | The view that has it, until the next part of R2.2 |
+| A file | The view that has it, until R2.10 |
 | A reviewed control or a trusted surface | The view that has it |
 | Embedded instances and member interfaces | The view that shows the instance. 12.5 removes most of this |
 | Answers to requests | The view that reads the answer |
 | Shared text and its editors | The view with the editor |
 | Rows that refer to other rows or to instances | The views that read these rows, until R2.3 and R3.2 |
 
-On pages with a reason to start finished, 116 views need nothing but rows. The
-browser computes 38 of them. The others stay windows, because no press that the
+On pages with a reason to start finished, 141 views need nothing but rows. The
+browser computes 58 of them. The others stay windows, because no press that the
 browser can predict changes them, because their rows refer to other rows or to
 instances, or because the view shows an embedded pattern.
 
 One rule still reaches further than its reason. If a template has a reviewed
 control, the browser draws the whole template from what the server confirmed
 (`Node::restore` in `exec/src/render/mod.rs`), with the lists in it. Only the
-surface that the person signs needs that. This narrows with R2.2, which touches
+surface that the person signs needs that. This narrows with R3.5, which touches
 the same place.
 
 **A refused link.** A row can reach the browser through one view while another view
@@ -390,8 +391,7 @@ plan, the stored labels and the number and size of rows that the person may read
 ([What may reach the page](show-changes-at-once.md#what-may-reach-the-page)).
 
 **R2.2.** The kernel runs in the browser already and checks values that the last
-stage of a view computes (CLIENT-55). Links and titles are built. A title needs
-only the kernel, and so does an outside link: its labels say whether a person
+stage of a view computes (CLIENT-55). A title needs only the kernel, and so does an outside link: its labels say whether a person
 entered the address (CLIENT-110). For an inside link one answer is missing in the
 browser, the address of the row or instance (`LinkResolver::inside`). The server
 sends these addresses beside the rows of the views that the browser computes. A
@@ -400,10 +400,9 @@ shows the text of the link. An address that a person just entered also becomes a
 link with the answer, because only the server has the evidence that they entered
 it.
 
-Files and the values of text fields are the next part. The server replaces a file
-by an address that is good for one person, and sends this address in the same way.
-`redact_properties` in `projection.rs` moves to the shared crate, so that both
-sides replace a refused text in the same way.
+A view with a text control or a guest frame can also go as rows. The core leaves
+a text control blank if the component may not have the text (CLIENT-62). The
+server has the same rule for finished views.
 
 **R2.3.** `inputs` in `holds.rs` returns nothing for a view that reads a wish,
 another space, a search, or a function that only the server runs. After the
@@ -473,6 +472,16 @@ value needs evidence that only the server has, and such a write waits. In the
 paired run this shows 15 more presses at once. 72 other presses no longer wait for
 the work of the server but for a row that refers to another row or to an instance,
 which R2.3 and R3.2 change.
+
+**R2.10.** The page asks for the bytes of a file by the place where it shows the
+file, and never by the file's hash (EFFECT-59). The server answers only for a
+place in a finished view that it sent. For a view that the page computes, it
+evaluates the view for this person when the request comes, and answers with the
+file that is there then. A place can have another file before the answer to a press
+than after it. So the page shows a file only if the confirmed view has the same
+file in the same place, and a picture that the press adds or moves appears with the
+answer. Most lists with pictures also read names from Home. This change comes
+after R2.3 for that reason: alone it completes 10 of the 849 controls.
 
 ### R3. One store in memory
 
@@ -793,11 +802,11 @@ not keep a space awake (REPLICA-28).
 ## Order
 
 ```text
-R1.4 ─ R2.1 ─ R2.6 ─ R2.7 ─ R2.8 ─ R2.9 ─ R2.2 ─ R2.3 ─ R2.4 ─┐
-R1.3 ─ R3.1 ───────────────────────────────────────────┴─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─┬─ R4 ─ R9
-R1.1, R1.2 ─ before R4                                                               ├─ R6 (after R6.0)
-R2.5 ─ at any time                                                                   ├─ R7
-12.5, 9.2 ─ before R5                                                                └─ R5 ─ R8
+R1.4 ─ R2.1 ─ R2.6 ─ R2.7 ─ R2.8 ─ R2.9 ─ R2.2 ─ R2.3 ─ R2.10 ─ R2.4 ─┐
+R1.3 ─ R3.1 ──────────────────────────────────────────────────────────┴─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─┬─ R4 ─ R9
+R1.1, R1.2 ─ before R4                                                                              ├─ R6 (after R6.0)
+R2.5 ─ at any time                                                                                  ├─ R7
+12.5, 9.2 ─ before R5                                                                               └─ R5 ─ R8
 ```
 
 R1 to R4 come first and in this order. R2 and R3.1 can run at the same time. R3.2
@@ -837,6 +846,8 @@ needs another one names it in its pull request.
 | Kind | What | Change |
 | --- | --- | --- |
 | Wait | A part that a press opens stays closed until the answer if it has a value that only the server can compute, in a view that the server finishes | R1.4 |
+| Wait | A link to a row that the press adds, or to an address that was just typed, shows as its text until the answer. Before, its whole view waited | R2.2 |
+| Wait | A file that a press adds or moves appears with the answer. Before, its whole view waited | R2.10 |
 | Wait | An event is sent after it is saved on disk (REPLICA-33). The result is on the page before that | R4.6 |
 | Wait | A view waits if a press changed the input of a lookup. Today such a view always waits | R2.3 |
 | Wait | An event waits for one round trip if the server dropped its copy of the tab's rows | R7.2 |
@@ -847,6 +858,7 @@ needs another one names it in its pull request.
 | Limit | 1,000 queued events, 10 MB and 30 days. At the limit a press that would send an event is refused with the reason. A change of the tab alone still works | R9.3 |
 | Refusal | None beside the last line. A file that cannot be used turns saving off and refuses nothing | R4, R9 |
 | Label | None. `Expires` is set where an author wrote a lifetime | R1.2 |
+| State | A page learns which views it computes (`computed-views`), and the addresses of the links in them (`computed-links`) | R2.7, R2.2 |
 | State | A view is `stored` or `current` (REPLICA-14). The shell reads it, a pattern cannot | R4.3 |
 | State | A subscription is `held` (REPLICA-24) | R2.5 |
 
