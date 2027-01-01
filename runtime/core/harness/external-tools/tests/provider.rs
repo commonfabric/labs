@@ -135,6 +135,7 @@ async fn open(provider: &ExternalTools) -> Result<Vec<String>, Fault> {
         entry: &held,
         workspace: "/workspace",
         parent: None,
+        hops: 0,
     };
     let described = provider.open(opening).await?;
     Ok(described

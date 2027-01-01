@@ -534,7 +534,7 @@ impl SequencerState {
     /// or a failed write of this one, makes it `false`. Each transaction
     /// still verifies the epoch before it writes (STORE-27).
     pub fn holds(&self, store: &Store) -> Result<bool> {
-        Ok(!self.needs_reopen && commit::holds_head(&store.db(), self.epoch, &self.durable)?)
+        Ok(!self.needs_reopen && commit::holds_head(store, self.epoch, &self.durable)?)
     }
 }
 

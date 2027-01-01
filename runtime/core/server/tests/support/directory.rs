@@ -437,7 +437,7 @@ async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
             assert_eq!(outcome.client_event_id, m.client_event_id);
             return frame;
         }
-        // A frame for a view that was read before can come first.
+        // A frame can carry rows from an earlier read or event.
         bytes = receive(s).await;
     }
 }

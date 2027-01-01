@@ -210,6 +210,7 @@ impl mounts::Source for DirectoryWindows<'_> {
                 .columns
                 .lock()
                 .expect("session columns")
+                .columns
                 .get(&key)
                 .cloned()
         } else {

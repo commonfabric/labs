@@ -503,8 +503,11 @@ export default pattern((state: PatternState<Input>) => {
   a row also joins the labels of the values that the map reads.
   Removing a row writes none of the rows that refer to it (DATA-15), so
   their entries in an index stay as they are. A search whose functions read
-  an optional reference therefore scans the collection while the page has a
-  reference to a row of that type that its reader does not find.
+  an optional reference therefore scans the collection while its image
+  has a missing target of that type, withholds a row of a possible target
+  collection or is partial (VIEW-11). A partial image cannot establish that
+  all the targets are present. The scan counts each row against the work
+  limit before testing the terms.
 - **SEARCH-40.** A search over any other computed collection reads an
   index only when the collection is kept (LANG-83). That includes a map
   whose function follows a reference or reads another collection, a filter

@@ -111,6 +111,7 @@ pub fn carries(message: &ServerMessage, text: &str) -> bool {
 pub struct View {
     elements: Vec<Element>,
     pub refused: bool,
+    replaced: bool,
     wait: Option<Wait>,
     /// The page does not know what a saved event changed in it (CLIENT-144).
     pub unreturned: bool,
@@ -187,6 +188,13 @@ impl<'a> Gesture<'a> {
     }
 }
 
+/// A gesture of a viewer that the core does not have yet.
+pub struct Made {
+    actor: usize,
+    request: Vec<u8>,
+    page: u32,
+}
+
 /// Immediate DOM and outbound message before any network round trip.
 pub struct Submission {
     actor: usize,
@@ -196,11 +204,23 @@ pub struct Submission {
     waits: Option<Vec<u8>>,
 }
 
+impl Submission {
+    /// Whether the core keeps the press until `earlier` has its answer.
+    #[allow(dead_code)]
+    pub fn waits_for(&self, earlier: &Submission) -> bool {
+        let id = &earlier.event.as_ref().unwrap().client_event_id;
+        let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+        let wait = self.predicted.wait.as_ref();
+        wait.is_some_and(|wait| wait.earlier.contains(&id))
+    }
+}
+
 /// What the core tells the host about such a press.
 #[derive(Clone, Debug, Deserialize)]
 struct Wait {
     number: u32,
     repeats: bool,
+    earlier: Vec<String>,
 }
 
 /// The actor's submission and correlated server outcome. Local gestures have no outcome.
@@ -208,6 +228,8 @@ pub struct Delivery {
     pub submission: Submission,
     pub outcome: Option<Outcome>,
     pub broadcasts: usize,
+    /// The event as the page sent it again, because the server lacked a value.
+    pub restated: Option<EventMessage>,
     /// What the server sent to the actor's page with the outcome.
     #[allow(dead_code)]
     pub answer: Option<FrameMessage>,
@@ -257,6 +279,10 @@ pub struct Viewer {
     core: Core,
     renderer: Renderer,
     view: View,
+    // Counts the changes of what the page's elements stand for.
+    paint_count: u32,
+    // The host keeps each paint until its last queued gesture reaches the core.
+    queued: Vec<u32>,
     request: u32,
     subscription: u32,
     positions: Positions,
@@ -268,6 +294,10 @@ pub struct Viewer {
     received: Vec<u8>,
     /// What the core told the renderer since `commands_hold` last asked.
     commands: Vec<u8>,
+    /// The space and the view of a page of `visit` that opened again.
+    page: Option<([u8; 32], u32)>,
+    /// An event that the page wants to send again with its values.
+    restated: Option<EventMessage>,
 }
 
 /// Whether `bytes` contain `text` in the encoding of rows and commands.
@@ -313,6 +343,8 @@ impl Viewer {
             core: Core::default(),
             renderer: Renderer::new(),
             view: View::default(),
+            paint_count: 0,
+            queued: vec![],
             request: first.request_id,
             subscription: first.sub_id,
             positions: first.positions,
@@ -320,14 +352,26 @@ impl Viewer {
             delivered: 0,
             received: vec![],
             commands: vec![],
+            page: None,
+            restated: None,
         };
+        viewer.offer_event_values(3);
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
+    }
+
+    /// Says to the core whether the server offers `called-values` (1), and also
+    /// `unanswered-events` (3), as the host of a page does.
+    fn offer_event_values(&mut self, offered: u8) {
+        let mut control = b"CRAB\x01\x48\x05\0\0\0".to_vec();
+        control.extend([offered, 0, 0, 0, 0]);
+        assert!(success(&self.core.deliver(&control)).is_empty());
     }
 
     fn paint(&mut self, op: u8, reply: Vec<u8>) -> Option<EventMessage> {
         self.commands.extend(&reply);
         self.view = serde_json::from_slice(&self.renderer.request(op, success(&reply))).unwrap();
+        self.paint_count += u32::from(self.view.replaced);
         let bytes = self.renderer.read();
         if bytes.is_empty() {
             return None;
@@ -364,8 +408,18 @@ impl Viewer {
             let count = u32::from_le_bytes(*count) as usize;
             self.held = hashes.as_chunks::<32>().0[..count].to_vec();
         }
-        let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
-        assert!(self.paint(b'T', batch).is_none());
+        let oldest = self
+            .queued
+            .iter()
+            .min()
+            .copied()
+            .unwrap_or(self.paint_count);
+        let mut request = timed(b"CRAB\x01".to_vec());
+        request.extend((self.paint_count - oldest).to_le_bytes());
+        let batch = self.core.tick(&request);
+        if let Some(event) = self.paint(b'T', batch) {
+            assert!(self.restated.replace(event).is_none());
+        }
     }
 
     /// Returns the values that the core gives for the control `request`.
@@ -399,10 +453,43 @@ impl Viewer {
             .unwrap();
     }
 
+    /// Sends an event and paints up to its answer.
+    async fn answer_to(&mut self, event: &EventMessage) -> (Outcome, FrameMessage) {
+        self.send(ClientMessage::Event(event.clone())).await;
+        self.answer(event).await
+    }
+
+    /// Paints up to the answer to an event that was sent.
+    async fn answer(&mut self, event: &EventMessage) -> (Outcome, FrameMessage) {
+        // Changes of other people can come before the answer.
+        let frame = loop {
+            let frame = self.frame().await;
+            if !frame.outcomes.is_empty() {
+                break frame;
+            }
+        };
+        let [receipt] = frame.outcomes.as_slice() else {
+            panic!("Expected one settlement, got {:?}", frame.outcomes)
+        };
+        assert_eq!(
+            receipt.client_event_id, event.client_event_id,
+            "{receipt:?}"
+        );
+        (receipt.kind.clone(), frame)
+    }
+
     async fn frame(&mut self) -> FrameMessage {
-        let message = timeout(LIMIT, receive(&mut self.socket))
+        let message = self.message().await;
+        self.paint_frame(message)
+    }
+
+    async fn message(&mut self) -> ServerMessage {
+        timeout(LIMIT, receive(&mut self.socket))
             .await
-            .unwrap_or_else(|_| panic!("Missing server frame. The page: {:?}", self.view));
+            .unwrap_or_else(|_| panic!("Missing server frame. The page: {:?}", self.view))
+    }
+
+    fn paint_frame(&mut self, message: ServerMessage) -> FrameMessage {
         self.deliver(&message, 0);
         let ServerMessage::Frame(frame) = message else {
             panic!("Expected a frame, got {message:?}")
@@ -419,9 +506,7 @@ impl Viewer {
         }
     }
 
-    /// A peer may have no visible delta. A correlated window reply bounds its
-    /// stream without a sleep. Count only unsolicited frames as broadcasts.
-    async fn sync(&mut self) -> usize {
+    async fn ask_for_window(&mut self) {
         self.request += 1;
         self.send(ClientMessage::Window(WindowMessage {
             sub_id: self.subscription,
@@ -432,6 +517,31 @@ impl Viewer {
             },
         }))
         .await;
+    }
+
+    /// Returns what the server answered before the reply to a later request. That
+    /// reply can also be a refusal, because the view reads other spaces.
+    async fn answers_so_far(&mut self) -> Vec<EventOutcome> {
+        self.ask_for_window().await;
+        let mut answers = vec![];
+        loop {
+            let message = self.message().await;
+            if matches!(&message, ServerMessage::Refusal(m) if m.request_id == self.request) {
+                return answers;
+            }
+            let frame = self.paint_frame(message);
+            answers.extend(frame.outcomes);
+            let mut replies = frame.deltas.iter().map(|delta| delta.request_id);
+            if replies.any(|id| id == Some(self.request)) {
+                return answers;
+            }
+        }
+    }
+
+    /// A peer may have no visible delta. A correlated window reply bounds its
+    /// stream without a sleep. Count only unsolicited frames as broadcasts.
+    async fn sync(&mut self) -> usize {
+        self.ask_for_window().await;
         let mut broadcasts = 0;
         loop {
             let before = self.view.elements.clone();
@@ -452,6 +562,9 @@ impl Viewer {
         }
     }
 }
+
+/// An instance with its space, the view to open and the number of the person.
+pub type Address = (([u8; 32], [u8; 32]), u32, u8);
 
 /// A page whose device has no connection.
 #[allow(dead_code)]
@@ -640,7 +753,14 @@ impl Harness {
     /// Installs two independent roots under the reader's ordered member input.
     pub async fn members(plan: CompiledPlan, signers: &[u8], note_reader: Option<u8>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        Self::members_in(dir, plan, signers, note_reader, None).await
+        Self::members_in(dir, plan, signers, note_reader, None, 0).await
+    }
+
+    /// Does the same with `copies` more instances of the first member.
+    #[allow(dead_code)]
+    pub async fn crowd(plan: CompiledPlan, signers: &[u8], copies: u32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self::members_in(dir, plan, signers, None, None, copies).await
     }
 
     /// Does the same in a folder that can already hold other spaces. Without a
@@ -651,8 +771,9 @@ impl Harness {
         signers: &[u8],
         note_reader: Option<u8>,
         policy: Option<commonfabric_core_server::directory::CreationPolicy>,
+        copies: u32,
     ) -> Self {
-        let providers = Self::seed_members(dir.path(), &plan, signers, note_reader);
+        let providers = Self::seed_members(dir.path(), &plan, signers, note_reader, copies);
         let mut app = Self::start_with_policy(dir, plan, signers, policy).await;
         app.providers = providers;
         app
@@ -665,6 +786,7 @@ impl Harness {
         plan: &CompiledPlan,
         signers: &[u8],
         note_reader: Option<u8>,
+        copies: u32,
     ) -> BTreeMap<String, ([u8; 32], u32)> {
         use commonfabric_core_ir::{
             identity::{Cause, Id, Partition, mint},
@@ -698,6 +820,8 @@ impl Harness {
         site[..4].copy_from_slice(&cards.to_le_bytes());
         let mut providers = BTreeMap::new();
         let mut signers_for_rows = signers.iter();
+        let mut members = vec![];
+        let mut first = None;
         for (i, link) in plan.links.iter().enumerate() {
             let mut provider = decode_executable(&link.plan_bytes).unwrap();
             if !provider.interface.provides.contains_key(&interface) {
@@ -705,9 +829,22 @@ impl Harness {
             }
             provider.header.lineage = LineageId([i as u8 + 10; 32]);
             let hash = executable_hash(&provider).unwrap();
+            first.get_or_insert_with(|| (provider.clone(), hash));
             let file = path.join(format!("{i}.plan"));
             fs::write(&file, encode_executable(&provider).unwrap()).unwrap();
             paths.push(file);
+            let name = link.root.split_once('#').unwrap().1;
+            let owner = store.configured_instance(provider.header.lineage).unwrap();
+            let view = plan.updated_lock.views.active[&format!("{}.[UI]", link.root)];
+            providers.insert(name.to_string(), (*owner.as_bytes(), view));
+            members.push((name, owner, hash));
+        }
+        // The page itself is a member if it has the interface.
+        if reader.interface.provides.contains_key(&interface) {
+            let owner = store.configured_instance(reader.header.lineage).unwrap();
+            members.push(("Self", owner, executable_hash(&reader).unwrap()));
+        }
+        for (name, owner, hash) in members {
             let user = key(*signers_for_rows.next().unwrap())
                 .did()
                 .to_string()
@@ -721,10 +858,6 @@ impl Harness {
                     partition: Partition::User(&user),
                 },
             );
-            let name = link.root.split_once('#').unwrap().1;
-            let owner = store.configured_instance(provider.header.lineage).unwrap();
-            let view = plan.updated_lock.views.active[&format!("{}.[UI]", link.root)];
-            providers.insert(name.to_string(), (*owner.as_bytes(), view));
             // The occurrence has its own identity. The handle names the
             // installed provider, whose live membership the server checks.
             let row = InterfaceRow {
@@ -754,23 +887,33 @@ impl Harness {
                 .unwrap();
         }
         drop(store);
-        // A handler of the reader can make an instance of a linked pattern, which
-        // needs the plan as it was compiled.
-        for link in &plan.links {
-            let made = (reader.sub_plans.values()).any(
-                |sub| matches!(sub.target, SubPlanTarget::Plan { hash } if hash.0 == link.plan_hash),
-            );
-            if made {
-                let file = path.join(format!("{}.plan", hex(&link.plan_hash)));
+        // The parts that the reader draws, and the linked patterns of which its
+        // handlers make instances. A link comes after those that it uses.
+        let targets = |plan: &ExecutablePlan| {
+            let parts = plan
+                .sub_plans
+                .values()
+                .filter_map(|part| match part.target {
+                    SubPlanTarget::Plan { hash } => Some(hash.0),
+                    SubPlanTarget::Reference { .. } => None,
+                });
+            parts.collect::<Vec<_>>()
+        };
+        let mut used = targets(&reader);
+        let mut parts = vec![];
+        for link in plan.links.iter().rev() {
+            if used.contains(&link.plan_hash) {
+                used.extend(targets(&decode_executable(&link.plan_bytes).unwrap()));
+                let file = path.join(format!("part{}.plan", parts.len()));
                 fs::write(&file, &link.plan_bytes).unwrap();
-                paths.push(file);
+                parts.push(file);
             }
         }
         installed::seed(
             path,
             SPACE,
             &reader,
-            PlanAssets::load(&paths).unwrap(),
+            PlanAssets::with_libraries(&paths, &parts).unwrap(),
             signers,
             Bootstrap {
                 inputs,
@@ -792,6 +935,66 @@ impl Harness {
                 ..Default::default()
             },
         );
+        if let Some((provider, hash)) = first.filter(|_| copies > 0) {
+            use commonfabric_core_exec::space_instance::{PrincipalId, Session, SpaceInstance};
+            use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
+            let lineage = provider.header.lineage;
+            let principal = PrincipalId(key(signers[0]).did().digest());
+            let session = Session {
+                principal,
+                session_signing_key: principal.0,
+                acts_for: false,
+            };
+            let mut store = Store::open(installed::path(path, SPACE)).unwrap();
+            // The server finds the inputs of an added instance by its lock.
+            let mut lock = plan.updated_lock.clone();
+            lock.lineage = lineage.0.iter().map(|byte| format!("{byte:02x}")).collect();
+            let files = SourceFiles {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), vec![])].into(),
+                lock: lock.to_json().unwrap().into_bytes(),
+            };
+            let member = SourcePlan {
+                plan: &provider,
+                entry: &files.entry,
+                export: "Note",
+                debug: None,
+            };
+            let record = files.record("test").unwrap();
+            store
+                .install_plans_with_source(&[member], &record, Some(&files))
+                .unwrap();
+            let mut core = SpaceInstance::open(store, false).unwrap();
+            let made = (0..copies)
+                .map(|n| {
+                    let event = [n.to_le_bytes(); 8].concat();
+                    let from = Some((&event[..], u64::from(n) + 1));
+                    let inputs = Default::default();
+                    let made = core.instantiate_event(session, lineage, &inputs, false, 8, from);
+                    made.unwrap().instance_id
+                })
+                .collect::<Vec<_>>();
+            let mut store = core.into_store().unwrap();
+            store
+                .write(|w| {
+                    for id in &made {
+                        let value = Stored::text(&Text::from("Copy"));
+                        let cell = InterfaceCell::Value(Labeled { label: 0, value });
+                        let row = InterfaceRow {
+                            instance: *id.as_bytes(),
+                            plan: hash.0,
+                            existence: 0,
+                            allow_skip: false,
+                            fields: [(title, cell)].into(),
+                        };
+                        let kinds = [(FieldId(title), Kind::Text)].into();
+                        w.put_interface(Id::from_bytes(collection), *id, &row, &kinds, &[])?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            store.park().unwrap();
+        }
         if let Some(reader) = note_reader {
             use commonfabric_core_kernel::{Atom, Label};
             use commonfabric_core_store::labels::LabelStore;
@@ -931,6 +1134,87 @@ impl Harness {
         self.viewers.len() - 1
     }
 
+    /// Opens one viewer for each address of a server that another fixture runs.
+    #[allow(dead_code)]
+    pub(super) async fn visit(addr: SocketAddr, pages: &[Address]) -> Self {
+        let mut viewers = vec![];
+        for &((space, instance), view, signer) in pages {
+            let socket = authenticate_url(format!("ws://{addr}/ws"), signer).await;
+            let (socket, first) =
+                subscription(socket, space.to_vec(), instance.to_vec(), false, view).await;
+            viewers.push(Viewer::start(socket, first, signer));
+        }
+        Self {
+            addr,
+            hash: PlanHash([0; 32]),
+            root: 0,
+            viewers,
+            providers: Default::default(),
+            stop: oneshot::channel().0,
+            task: tokio::spawn(async { Ok(()) }),
+            _dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    /// Closes the page of a viewer and opens one of another instance in the same
+    /// tab: the same session, browser core and renderer.
+    #[allow(dead_code)]
+    pub(super) async fn turn(&mut self, index: usize, at: ([u8; 32], [u8; 32]), view: u32) {
+        let viewer = &mut self.viewers[index];
+        let old = viewer.subscription;
+        viewer
+            .send(ClientMessage::Unsubscribe(UnsubscribeMessage {
+                sub_id: old,
+            }))
+            .await;
+        let mut end = b"CRAB\x01\0".to_vec();
+        end.extend(old.to_le_bytes());
+        let unmounted = viewer.core.unsubscribe(&end);
+        assert!(viewer.paint(b'T', unmounted).is_none());
+        self.open_beside(index, at, view).await;
+    }
+
+    /// Opens a page of another instance beside the one that a viewer has, in the
+    /// same tab. Later events wait for the frames of the new page.
+    #[allow(dead_code)]
+    pub(super) async fn open_beside(&mut self, index: usize, at: ([u8; 32], [u8; 32]), view: u32) {
+        let viewer = &mut self.viewers[index];
+        viewer.subscription += 1;
+        viewer.request += 1;
+        let (sub_id, request_id) = (viewer.subscription, viewer.request);
+        viewer
+            .send(ClientMessage::Subscribe(SubscribeMessage {
+                sub_id,
+                request_id,
+                space: at.0.to_vec(),
+                instance: at.1.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }))
+            .await;
+        loop {
+            let message = timeout(LIMIT, receive(&mut viewer.socket))
+                .await
+                .expect("Missing first delivery");
+            let first = matches!(message, ServerMessage::First(_));
+            viewer.deliver(&message, 0);
+            if let ServerMessage::First(first) = message {
+                viewer.positions = first.positions;
+            }
+            if first {
+                return;
+            }
+        }
+    }
+
     pub(super) async fn start(dir: tempfile::TempDir, plan: CompiledPlan, signers: &[u8]) -> Self {
         Self::start_with_policy(dir, plan, signers, None).await
     }
@@ -990,7 +1274,9 @@ impl Harness {
         let understands = vec!["base".into()];
         let session = open_with_features(url, signer, browser(), None, understands).await;
         let (socket, first) = view_in(session, self.addr, SPACE, self.hash, false, self.root).await;
-        self.viewers.push(Viewer::start(socket, first, signer));
+        let mut viewer = Viewer::start(socket, first, signer);
+        viewer.offer_event_values(0);
+        self.viewers.push(viewer);
         self.viewers.len() - 1
     }
 
@@ -1049,9 +1335,38 @@ impl Harness {
 
     /// Stage a gesture separately to model two users acting on the same baseline.
     pub fn submit(&mut self, actor: usize, gesture: Gesture<'_>) -> Submission {
+        let made = self.make(actor, gesture);
+        self.submit_made(made)
+    }
+
+    /// Makes a gesture on the present page. The core gets it later.
+    pub fn make(&mut self, actor: usize, gesture: Gesture<'_>) -> Made {
         let viewer = &mut self.viewers[actor];
-        let encoded = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
-        self.predict(actor, encoded)
+        let request = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        let page = viewer.paint_count;
+        viewer.queued.push(page);
+        Made {
+            actor,
+            request,
+            page,
+        }
+    }
+
+    /// Hands the core a gesture that a person can have made on an earlier page.
+    pub fn submit_made(&mut self, made: Made) -> Submission {
+        let Made {
+            actor,
+            mut request,
+            page,
+        } = made;
+        // The number of pages precedes the number of a waiting press.
+        let viewer = &mut self.viewers[actor];
+        let index = viewer.queued.iter().position(|&p| p == page).unwrap();
+        viewer.queued.swap_remove(index);
+        let behind = viewer.paint_count - page;
+        let end = request.len() - 4;
+        request[end - 4..end].copy_from_slice(&behind.to_le_bytes());
+        self.predict(actor, request)
     }
 
     /// Runs an SDK call on the rendered guest port and returns its final receipt.
@@ -1090,7 +1405,7 @@ impl Harness {
     fn submit_timed(&mut self, actor: usize, encoded: Vec<u8>) -> Submission {
         let viewer = &mut self.viewers[actor];
         let reply = viewer.core.submit(&encoded);
-        let event = viewer.paint(b'S', reply);
+        let event = viewer.paint(b'S', reply.clone());
         Submission {
             actor,
             predicted: viewer.view.clone(),
@@ -1124,22 +1439,17 @@ impl Harness {
         let mut broadcasts = 0;
         let mut outcome = None;
         let mut answer = None;
+        let mut restated = None;
         if let Some(event) = &submission.event {
             let viewer = &mut self.viewers[submission.actor];
-            viewer.send(ClientMessage::Event(event.clone())).await;
-            // Changes of other people can come before the answer.
-            let frame = loop {
-                let frame = viewer.frame().await;
-                if !frame.outcomes.is_empty() {
-                    break frame;
-                }
-            };
-            let [receipt] = frame.outcomes.as_slice() else {
-                panic!("Expected one settlement, got {:?}", frame.outcomes)
-            };
-            assert_eq!(receipt.client_event_id, event.client_event_id);
-            outcome = Some(receipt.kind.clone());
-            answer = Some(frame);
+            let mut response = viewer.answer_to(event).await;
+            restated = viewer.restated.take();
+            if let Some(restated) = &restated {
+                assert_eq!(restated.client_event_id, event.client_event_id);
+                response = viewer.answer_to(restated).await;
+            }
+            outcome = Some(response.0);
+            answer = Some(response.1);
             for (index, peer) in self.viewers.iter_mut().enumerate() {
                 if index != submission.actor && peer.connected {
                     broadcasts += peer.sync().await;
@@ -1150,8 +1460,52 @@ impl Harness {
             submission,
             outcome,
             broadcasts,
+            restated,
             answer,
         }
+    }
+
+    /// Sends an event that waits for a closed space, until it waits there. The
+    /// server asks for it again if it comes while the server tries to open the
+    /// space (SERVER-65).
+    #[allow(dead_code)]
+    pub async fn send_to_closed_space(&mut self, submission: &Submission) {
+        loop {
+            self.send(submission).await;
+            let answers = self.viewers[submission.actor].answers_so_far().await;
+            let [answer] = answers.as_slice() else {
+                assert!(answers.is_empty(), "{answers:?}");
+                return;
+            };
+            let Outcome::Busy { retry_after_ms } = answer.kind else {
+                panic!("{answer:?}")
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+        }
+    }
+
+    /// Sends an event and does not wait for the answer.
+    #[allow(dead_code)]
+    pub async fn send(&mut self, submission: &Submission) {
+        let event = submission.event.clone().unwrap();
+        let viewer = &mut self.viewers[submission.actor];
+        viewer.send(ClientMessage::Event(event)).await;
+    }
+
+    /// Waits for the answer to an event of `send`.
+    #[allow(dead_code)]
+    pub async fn answer(&mut self, submission: &Submission) -> Outcome {
+        let event = submission.event.as_ref().unwrap();
+        self.viewers[submission.actor].answer(event).await.0
+    }
+
+    /// An event as the page sends it once it has the values that the server
+    /// lacked.
+    #[allow(dead_code)]
+    pub fn restated(&mut self, mut submission: Submission) -> Submission {
+        let restated = self.viewers[submission.actor].restated.take();
+        submission.event = Some(restated.expect("a restated event"));
+        submission
     }
 
     /// Lets a viewer send each press at once, as the page of an older build
@@ -1417,6 +1771,38 @@ impl Harness {
         self.subscribe(index, plans, values, current, true).await
     }
 
+    /// Continues the same page on a session where neither side names
+    /// `called-values` or `unanswered-events`, as with an earlier build of the
+    /// browser or the server.
+    #[allow(dead_code)]
+    pub async fn reconnect_earlier(&mut self, index: usize) {
+        self.reconnect_without(index, false).await;
+    }
+
+    /// Continues the same page on a session without `unanswered-events`.
+    #[allow(dead_code)]
+    pub async fn reconnect_without(&mut self, index: usize, called_values: bool) {
+        let held = self.viewers[index].held.clone();
+        let values = self.resumed(index);
+        let current = values.is_none().then_some(self.viewers[index].positions);
+        let url = format!("ws://{}/ws", self.addr);
+        let mut features = vec!["base".into()];
+        features.extend(called_values.then(|| "called-values".to_string()));
+        let signer = self.viewers[index].signer;
+        let (socket, _) = open_with_features(url, signer, browser(), None, features).await;
+        self.replace(index, socket, u8::from(called_values)).await;
+        self.subscribe(index, held, values, current, true).await;
+    }
+
+    /// Continues a page of `visit` on a new session of its person.
+    #[allow(dead_code)]
+    pub(super) async fn reconnect_at(&mut self, index: usize, at: ([u8; 32], [u8; 32]), view: u32) {
+        let viewer = &mut self.viewers[index];
+        viewer.socket.instance = at.1;
+        viewer.page = Some((at.0, view));
+        self.reconnect_holding(index, vec![]).await;
+    }
+
     /// Continues a page on a new session, with `values` in place of its own.
     #[allow(dead_code)]
     pub async fn reconnect_stating(&mut self, index: usize, values: Vec<u8>) -> ServerMessage {
@@ -1432,16 +1818,24 @@ impl Harness {
         .await
     }
 
-    /// Replaces the connection of a page.
+    /// Connects a page again.
     async fn connect(&mut self, index: usize) {
+        let viewer = &self.viewers[index];
+        let socket = open_page(self.addr, viewer.signer, &viewer.chain).await;
+        self.replace(index, socket, 3).await;
+    }
+
+    /// Replaces the connection of a page. Its server can offer `called-values`
+    /// and `unanswered-events`.
+    async fn replace(&mut self, index: usize, mut socket: Socket, event_values: u8) {
         if self.viewers[index].connected {
             self.disconnect(index).await;
         }
         let viewer = &mut self.viewers[index];
         viewer.connected = true;
-        let mut socket = open_page(self.addr, viewer.signer, &viewer.chain).await;
         socket.instance = viewer.socket.instance;
         viewer.socket = socket;
+        viewer.offer_event_values(event_values);
     }
 
     /// Asks for the current version with the values that the tab brings to it.
@@ -1457,12 +1851,13 @@ impl Harness {
         let viewer = &mut self.viewers[index];
         viewer.request += 1;
         let (session_values, options) = values.unwrap_or_default();
+        let (space, view) = viewer.page.unwrap_or((installed::id(SPACE), self.root));
         let request = SubscribeMessage {
             sub_id: viewer.subscription,
             request_id: viewer.request,
-            space: installed::id(SPACE).to_vec(),
+            space: space.to_vec(),
             instance: viewer.socket.instance.to_vec(),
-            view: self.root,
+            view,
             parameters: vec![],
             window: ViewWindow {
                 cursor: vec![],

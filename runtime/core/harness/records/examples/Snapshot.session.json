@@ -2,7 +2,7 @@
   "prompt_from_request": true,
   "schema": {
     "name": "Snapshot",
-    "revision": 9
+    "revision": 10
   },
   "session": "ses_7f3a",
   "opened": 1797238800000,
@@ -353,6 +353,7 @@
       "provider": "bakery"
     }
   ],
+  "hops": 2,
   "attribution": {
     "invoker": {
       "value": "service",

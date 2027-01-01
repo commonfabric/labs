@@ -138,7 +138,6 @@ impl Machine<'_, '_, '_> {
             .get(&(key.relation, field))
             .ok_or(RunFault::PolicyUnavailable)?
             .clone();
-        self.use_read_label(&declared)?;
         let row = self.existence(key, link)?.ok_or(RunFault::MissingRow)?;
         let definition = self
             .plan
@@ -151,11 +150,15 @@ impl Machine<'_, '_, '_> {
             .get(&field)
             .cloned()
             .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
+        // The value's own label includes what its field declares. Neither led
+        // to the value, so its evidence may release both (§5.3.5).
+        let led_by = self.operation_label()?;
+        self.use_read_label(&declared)?;
         self.use_read_label(&value.label)?;
         self.check_field_integrity(&definition.ty, &value.label)?;
         self.remember_representation(&value)?;
-        let observed = self.operation_label()?;
-        value.label = self.overwrite_label(&observed, &value.label)?;
+        let own = self.labels.declare(&value.label, &declared)?;
+        value.label = self.labels.observe(&own, &led_by)?;
         Ok(value)
     }
 
@@ -801,6 +804,18 @@ impl Machine<'_, '_, '_> {
         for entry in &mut changes {
             entry.label = self.joined(admission.as_ref(), &entry.label)?;
             self.charge(1)?;
+            if let Change::Remove(key) = &entry.change {
+                let relation = self
+                    .plan
+                    .relations
+                    .get(&key.relation)
+                    .ok_or(RunFault::InvalidPlan)?;
+                for &field in relation.fields.keys() {
+                    if !self.writer_allowed(&Destination::Field(key.relation, field))? {
+                        return Err(RunFault::WriteRefused(entry.site.clone()).into());
+                    }
+                }
+            }
             if let Change::Set(key, field, value) = &mut entry.change {
                 let label = self.joined(overwrite.as_ref(), &value.label)?;
                 let label = self.attest(key, *field, value, label, false)?;

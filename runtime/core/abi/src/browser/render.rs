@@ -93,6 +93,7 @@ enum Tag {
     ViewRefused = 16,
     Ended = 17,
     Unreturned = 18,
+    Restated = 19,
 }
 
 pub(super) fn commands(
@@ -240,6 +241,10 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
         Change::Ended { subscription } => {
             write.byte(Tag::Ended as u8)?;
             write.u32(*subscription)
+        }
+        Change::Restated { event } => {
+            write.byte(Tag::Restated as u8)?;
+            super::blob_out(write, &super::event_message(event)?)
         }
         Change::Unreturned { event } => {
             write.byte(Tag::Unreturned as u8)?;

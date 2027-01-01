@@ -498,7 +498,10 @@ core reads the wish from a _root instance_.
   matches the records of the list by the names of their fields, as DATA-34
   says, whether the root exports the list as one value or as a view with a
   row for each item. Any other wish takes the whole value of a field, so a
-  record inside it has exactly the wisher's type.
+  record inside it has exactly the wisher's type. Where the value is an
+  instance reference, the root and the wisher can name different interfaces.
+  The reader checks each member it uses against the instance that the
+  reference names (DATA-95, [XSPACE-37](12-across-spaces-and-servers.md#contracts-at-binding)).
   Where the source space does not exist, has no root instance, or exports
   no such name, the space offers nothing: the input reads as `undefined`
   if its type includes that, and is unavailable otherwise. Where the
@@ -835,6 +838,9 @@ they typed.
   changes when an edit moves them.
 
 ### Removal
+
+Deleting a row writes its membership and its fields. The requirements of
+each apply together (LANG-44, LABEL-47, LABEL-103).
 
 - **DATA-53.** Removing a row removes the rows that it owns: its state rows
   and the occurrences of collections it owns. It removes no row owned

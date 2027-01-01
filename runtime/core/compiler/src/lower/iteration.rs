@@ -939,6 +939,10 @@ impl<'a> Lower<'a, '_> {
                            as in `(a ?? 0) - (b ?? 0)`.";
             return Err(self.graph.error(&module, param.span, "PLAN-61", message));
         }
+        if body.params.items.len() != 2 {
+            let message = "use a comparator with two parameters";
+            return Err(self.graph.error(file, cb.span(), "PLAN-61", message));
+        }
         let mut f = self.frame(&module, true);
         f.in_turn = true;
         let mut elements = function::Allocations::default();
@@ -1986,6 +1990,9 @@ impl<'a> Lower<'a, '_> {
         let from =
             matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name == "from";
         let source = if from { args[0] } else { m.object() };
+        if matches!(name.as_str(), "reduce" | "reduceRight") {
+            self.notice_total(f, source, c.span);
+        }
         // Identity tests need only the handles.
         let handles = matches!(name.as_str(), "includes" | "indexOf" | "lastIndexOf");
         let mut array = self.read_list(f, source, handles, c.span)?;

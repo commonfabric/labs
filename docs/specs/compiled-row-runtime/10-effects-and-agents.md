@@ -701,7 +701,10 @@ and the server treats its events as it treats any session's.
   person who asked takes it from the space that asked. A lease is a row of the
   space's store beside the outbox request. It records who holds the request and
   until when, how often it was claimed, the holder's latest milestone, and the
-  result. The space instance shows the leases in the view `requests` and
+  result. The outbox request carries the number of rule firings that led
+  to it (VIEW-70). The `requests` view shows this number as `hops` under the
+  request label. An older request without a count has zero.
+  The space instance shows the leases in the view `requests` and
   changes them with these verbs:
 
   | Verb | Arguments | Admitted |
@@ -904,8 +907,10 @@ to them.
 - **EFFECT-59.** A client fetches bytes by naming where it was sent the
   reference: the instance, the view, the row, and the column, with the
   session's token in a header. The server evaluates that value for the
-  session's principal at that moment (DATA-11) and returns the bytes of
-  the reference it holds, whole or as a range. Where the value was read
+  session's principal at that moment (DATA-11), resolving the reader's
+  wishes and using the controls of the subscription that sent the
+  reference. If it still holds that reference, the server returns its
+  bytes, whole or as a range. Where the value was read
   from another space (XSPACE-56), the bytes come from the store of the
   space the reference belongs to (EFFECT-56), and the principal needs a
   role that reads in that space at that same moment. If the server

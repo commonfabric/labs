@@ -2076,9 +2076,42 @@ fn assert_certified_overwrite(requires_floor: bool) {
     assert_eq!(snapshot.rows[&fixture.row].fields[&FIELD], replacement);
 }
 
+#[test]
+fn a_certified_edit_of_a_private_text_stays_private_and_keeps_its_certificate() {
+    let mut fixture = Fixture::new();
+    let (certified, floor) = policy_certificate(&mut fixture, "field");
+    let private = fixture.secret.clone();
+    let row = fixture.world.rows.get_mut(&fixture.row).unwrap();
+    let previous = Datum::new(Value::Text(text("previous")), private.clone());
+    row.fields.insert(FIELD, previous);
+    let (place, destination) = ((RELATION, FIELD), Destination::Field(RELATION, FIELD));
+    fixture.world.field_labels.insert(place, private.clone());
+    let policy = WritePolicy {
+        ceiling: private.clone(),
+        integrity: Some(floor),
+    };
+    fixture.world.destinations.insert(destination, policy);
+
+    let replacement = Datum::new(Value::Text(text("replacement")), certified.clone());
+    let plan = text_plan(StorageClass::CollaborativeText);
+    let run = overwrite_field_in(plan, &mut fixture, replacement);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let mut snapshot = fixture.world.clone();
+    run.apply_rows(&mut snapshot);
+    let stored = &snapshot.rows[&fixture.row].fields[&FIELD].label;
+    let [stored, private, certified] =
+        [stored, &private, &certified].map(|label| fixture.labels.resolve(label).unwrap());
+    assert_eq!(stored.confidentiality(), private.confidentiality());
+    assert_eq!(stored.integrity(), certified.integrity());
+}
+
 /// Runs a field overwrite whose row lookup carries the attempted certificate.
 fn overwrite_field(fixture: &mut Fixture, replacement: Datum) -> Run {
-    let certified = &replacement.label;
+    overwrite_field_in(plan(), fixture, replacement)
+}
+
+fn overwrite_field_in(mut plan: ExecutablePlan, fixture: &mut Fixture, value: Datum) -> Run {
+    let certified = value.label.clone();
     fixture.world.existence.insert(RELATION, certified.clone());
     fixture
         .world
@@ -2086,8 +2119,8 @@ fn overwrite_field(fixture: &mut Fixture, replacement: Datum) -> Run {
         .insert(RELATION, certified.clone());
     fixture.world.rows.get_mut(&fixture.row).unwrap().existence = certified.clone();
 
-    let mut plan = plan();
-    let mut body = Body::new(&[OTHER, INT]);
+    let field = plan.relations[&RELATION].fields[&FIELD].ty.ty;
+    let mut body = Body::new(&[OTHER, field]);
     body.add(
         Operation::RowSet {
             row: v(0),
@@ -2098,8 +2131,27 @@ fn overwrite_field(fixture: &mut Fixture, replacement: Datum) -> Run {
     );
     let write = handler(&mut plan, body.finish(ret(1)), &[]);
     let mut link = fixture.link();
-    link.label = certified.clone();
-    fixture.run(&plan, write, vec![link, replacement], 128)
+    link.label = certified;
+    fixture.run(&plan, write, vec![link, value], 256)
+}
+
+/// A plan whose field is a text in the given storage.
+fn text_plan(storage: StorageClass) -> ExecutablePlan {
+    let mut plan = plan();
+    let field = FieldType {
+        ty: TEXT,
+        optional: false,
+        requires_integrity: None,
+    };
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        panic!()
+    };
+    fields.insert(FIELD, field.clone());
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    let column = relation.fields.get_mut(&FIELD).unwrap();
+    column.ty = field;
+    column.storage = storage;
+    plan
 }
 
 #[test]
@@ -2187,21 +2239,7 @@ fn only_the_collaborative_text_edit_observes_the_previous_string() {
         (StorageClass::Packed, false),
         (StorageClass::CollaborativeText, true),
     ] {
-        let mut plan = plan();
-        let field = FieldType {
-            ty: TEXT,
-            optional: false,
-            requires_integrity: None,
-        };
-        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
-            panic!()
-        };
-        fields.insert(FIELD, field.clone());
-        let relation = plan.relations.get_mut(&RELATION).unwrap();
-        let column = relation.fields.get_mut(&FIELD).unwrap();
-        column.ty = field;
-        column.storage = storage;
-
+        let mut plan = text_plan(storage);
         let mut body = Body::new(&[OTHER, TEXT]);
         body.add(
             Operation::RowSet {
@@ -2364,6 +2402,74 @@ fn copying_a_one_field_record_requires_the_portable_btree_charge() {
             run.result.map(|_| ()).map_err(|error| error.fault),
             expected
         );
+    }
+}
+
+#[test]
+fn removing_a_row_requires_its_field_writer_even_when_the_field_is_absent() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut remover = || {
+        let mut body = Body::new(&[OTHER]);
+        body.add(Operation::RowRemove { row: v(0) }, None);
+        handler(&mut plan, body.finish(Exit::Return { value: None }), &[])
+    };
+    let writer = remover();
+    let other = remover();
+    let policy = PolicyId(0);
+    let named = PolicyAtom {
+        kind: atom_kind::HANDLER,
+        parameters: vec![AtomParameter::Int {
+            value: writer.0.into(),
+        }],
+        guards: BTreeMap::new(),
+        evidence: BTreeMap::new(),
+    };
+    plan.policies.insert(
+        policy,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: BTreeSet::new(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: Some(Confidentiality {
+                clauses: BTreeSet::from([PolicyClause {
+                    alternatives: BTreeSet::from([named]),
+                }]),
+            }),
+        },
+    );
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .write_ceiling = Some(policy);
+
+    for present in [true, false] {
+        if !present {
+            fixture
+                .world
+                .rows
+                .get_mut(&fixture.row)
+                .unwrap()
+                .fields
+                .clear();
+        }
+        let refused = fixture.run(&plan, other, vec![fixture.link()], 96);
+        assert!(matches!(
+            refused.result.unwrap_err().fault,
+            RunFault::WriteRefused(_)
+        ));
+        assert!(refused.changes.is_empty());
+        let accepted = fixture.run(&plan, writer, vec![fixture.link()], 96);
+        assert!(accepted.result.is_ok());
+        let mut after = fixture.world.clone();
+        accepted.apply_rows(&mut after);
+        assert!(!after.rows.contains_key(&fixture.row));
     }
 }
 

@@ -1,5 +1,6 @@
 import type { UploadedFile } from "../protocol/blob.ts";
 import type { PatternStep } from "../protocol/collaborative.ts";
+import type { EventMessage } from "../protocol/messages.ts";
 import type { Reason } from "../protocol/outcome.ts";
 import type { HoleId, TemplateKey } from "./ir.ts";
 
@@ -104,7 +105,9 @@ export type Change =
   | { readonly kind: "Ended"; readonly subId: number }
   /** An event was saved, but the page does not know what it changed in the tab. */
   | { readonly kind: "Unreturned"; readonly event: string }
-  /** The batch paints the new baseline of a view that the page already showed. */
+  /** An event states the values now that it left to the server before. */
+  | { readonly kind: "Restated"; readonly event: EventMessage }
+  /** The batch replaces a view or changes what a control stands for. */
   | { readonly kind: "Baseline" };
 
 /** A guest record carries the plan's numeric field order. */

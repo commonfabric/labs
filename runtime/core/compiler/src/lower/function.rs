@@ -61,8 +61,6 @@ impl Value {
 pub(super) enum Binding {
     State,
     Field(String),
-    Row(RelationId, ValueId),
-    Column(RelationId, ValueId, String),
     Context,
     ContextField(String),
     Event,
@@ -85,6 +83,16 @@ impl Binding {
             _ => None,
         }
     }
+}
+
+/// What an expression reads from the frame around it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Captures {
+    Nothing,
+    /// The parameters of the frame. A query can take them as its own.
+    Inputs,
+    /// The result of an instruction in the frame.
+    Computed,
 }
 
 const NO_VALUE: &str = "This function ends with a change and gives no value here. Return the \
@@ -202,6 +210,23 @@ impl Frame {
             calls: vec![],
             branch: Trace::new(),
             earlier: Rc::default(),
+        }
+    }
+
+    /// Reports whether code that uses `binding` needs a value that this
+    /// frame computes. Parameters have the first value IDs.
+    pub(super) fn captures(&self, binding: &Binding) -> Captures {
+        let parameters = self.block.parameters.len() as u32;
+        match binding {
+            Binding::Local(value) if value.id.0 >= parameters => Captures::Computed,
+            Binding::Mutable(..) => Captures::Computed,
+            Binding::Dialog(fields) => fields
+                .values()
+                .map(|field| self.captures(field))
+                .max()
+                .unwrap_or(Captures::Nothing)
+                .max(Captures::Inputs),
+            _ => Captures::Inputs,
         }
     }
 
@@ -594,7 +619,6 @@ impl Frame {
                 .cloned()
                 .ok_or_else(|| self.fail("unknown dialog output"))?,
             Binding::State => Binding::Field(name.into()),
-            Binding::Row(rel, row) => Binding::Column(*rel, *row, name.into()),
             Binding::Context => Binding::ContextField(name.into()),
             Binding::Event => Binding::EventField(name.into()),
             Binding::EventField(root) => Binding::EventPath(root.clone(), vec![name.into()]),
@@ -782,7 +806,7 @@ impl<'a> Lower<'a, '_> {
                     .or_default()
                     .insert(FieldId(i as u32), floor);
             }
-            if field.attributes.iter().any(|(n, _)| {
+            if let Some((policy, _)) = field.attributes.iter().find(|(n, _)| {
                 !matches!(
                     n.as_str(),
                     "Default"
@@ -798,7 +822,7 @@ impl<'a> Lower<'a, '_> {
                     file,
                     body.params.span,
                     "PLAN-50",
-                    "unsupported event policy",
+                    crate::advice::unsupported(policy, name),
                 ));
             }
             let ty = self.scalar(&field.ty)?;
@@ -1083,9 +1107,6 @@ impl<'a> Lower<'a, '_> {
                 Binding::State => Some(Binding::Field(m.property.name.to_string())),
                 Binding::Context => Some(Binding::ContextField(m.property.name.to_string())),
                 Binding::Event => Some(Binding::EventField(m.property.name.to_string())),
-                Binding::Row(rel, row) => {
-                    Some(Binding::Column(rel, row, m.property.name.to_string()))
-                }
                 _ => None,
             },
             _ => None,
@@ -1112,24 +1133,6 @@ impl<'a> Lower<'a, '_> {
                     value = self.member(f, value, &name, s)?
                 }
                 Ok(value)
-            }
-            Binding::Column(relation, row, name) => {
-                let field = FieldId(
-                    *self.lock.fields[&relation.0]
-                        .active
-                        .get(&name)
-                        .ok_or_else(|| f.fail("unknown row column"))?,
-                );
-                let def = &self.plan.relations[&relation].fields[&field];
-                let read = self.influence(f, &name, s, def.floor, def.write_ceiling.is_some());
-                if self.holds_reference(def.ty.ty) {
-                    self.reference_reads.insert(read.place());
-                }
-                Ok(f.push(
-                    self.read_type(&def.ty.clone()),
-                    Operation::RowGet { row, field },
-                    [read].into(),
-                ))
             }
             Binding::ContextField(name) if f.pure && name == "time" => {
                 Err(self.graph.error(&f.file, s, "LANG-47", TIME))
@@ -1209,7 +1212,7 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    /// Binds the names of a parameter that stands for an event, a stored row,
+    /// Binds the names of a parameter that stands for an event,
     /// the state or the context. A name without a default reads its field where
     /// it is used. Other patterns read the field here.
     pub(super) fn bind_fields(
@@ -1218,10 +1221,7 @@ impl<'a> Lower<'a, '_> {
         p: &'a BindingPattern<'a>,
         b: Binding,
     ) -> Result<()> {
-        let whole = matches!(
-            b,
-            Binding::Event | Binding::Row(..) | Binding::State | Binding::Context
-        );
+        let whole = matches!(b, Binding::Event | Binding::State | Binding::Context);
         let parts = whole
             || matches!(
                 b,
@@ -1434,6 +1434,30 @@ impl<'a> Lower<'a, '_> {
         LabelExpr::Join { terms }
     }
 
+    pub(super) fn notice_total(&mut self, f: &Frame, rows: &Expression, at: Span) {
+        if !f.pure {
+            return;
+        }
+        let mut source = rows;
+        while let Expression::CallExpression(call) = source.get_inner_expression()
+            && let Some(member) = call.callee.as_member_expression()
+            && matches!(
+                member.static_property_name(),
+                Some("filter" | "toSorted" | "toReversed" | "slice")
+            )
+        {
+            source = member.object();
+        }
+        if let Some(Binding::Field(name)) = self.binding(f, source)
+            && let Some(slot) = self.state.get(&name)
+            && slot.field.is_none()
+            && let Some(id) = self.plan.relations[&slot.relation].policies.existence
+            && flow::restricts_readers(&self.plan.policies[&id])
+        {
+            self.notice(&f.file, at, "D18", &crate::advice::total(&name));
+        }
+    }
+
     pub(super) fn write_flow(
         &self,
         f: &Frame,
@@ -1456,6 +1480,7 @@ impl<'a> Lower<'a, '_> {
         .collect();
         Sink {
             write: true,
+            membership: false,
             observes_replaced: false,
             direct: None,
             destination: Trace::new(),
@@ -1927,6 +1952,7 @@ impl<'a> Lower<'a, '_> {
             Expression::StaticMemberExpression(m)
                 if m.property.name == "length" && self.is_measured(f, &m.object)? =>
             {
+                self.notice_total(f, &m.object, s);
                 let v = self.method_operand(f, &m.object)?;
                 if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
                     && let Ty::Tuple(items) = self
@@ -2374,6 +2400,18 @@ impl<'a> Lower<'a, '_> {
             0 => ((frame, value), (other, last)),
             _ => ((other, last), (frame, value)),
         };
+        // The test can show that an optional value is present. The checker then
+        // gives both branches one type, but the stored type stays optional.
+        if a.ty != b.ty
+            && !matches!(
+                self.graph.checked(&f.file, span)?,
+                Ty::Optional(_) | Ty::Nullable(_)
+            )
+            && self.payload(a.ty) == self.payload(b.ty)
+        {
+            a = self.present(&mut yes, a)?;
+            b = self.present(&mut no, b)?;
+        }
         if a.ty != b.ty {
             let checked = &self.graph.checked(&f.file, span)?.clone();
             if let Ty::Record(_) = checked {
@@ -3080,9 +3118,6 @@ impl<'a> Lower<'a, '_> {
         };
         for k in captures {
             if let Some(b) = f.env.get(&k) {
-                if matches!(b, Binding::Row(..) | Binding::Column(..)) {
-                    return Err(f.fail("pass the projected field as a scalar helper argument"));
-                }
                 let b = if let Binding::Mutable(local, v, _) = b.clone() {
                     let value = f
                         .push(v.ty, Operation::LocalGet { local }, v.trace.clone())
@@ -4259,14 +4294,17 @@ impl<'a> Lower<'a, '_> {
                         rows.push(row.id)
                     }
                     let op = match rows.as_slice() {
-                        [row] if !move_after => Operation::RowRemove { row: *row },
+                        [row] if !move_after => {
+                            self.notice_removal(f, c.span, &name)?;
+                            Operation::RowRemove { row: *row }
+                        }
                         [row, previous] if move_after => Operation::RowMoveAfter {
                             row: *row,
                             previous: *previous,
                         },
                         _ => return Err(f.fail("invalid collection mutation")),
                     };
-                    self.sink(
+                    let mutation = self.sink(
                         f,
                         c.span,
                         &name,
@@ -4275,8 +4313,9 @@ impl<'a> Lower<'a, '_> {
                             .policies
                             .clone(),
                         None,
-                    )?
-                    .destination = destination;
+                    )?;
+                    mutation.membership = !move_after;
+                    mutation.destination = destination;
                     f.effect(op);
                     if !move_after && let Some(row) = c.arguments[0].as_expression() {
                         self.remove_row(f, row, self.state[&name].relation);
@@ -4591,8 +4630,9 @@ impl<'a> Lower<'a, '_> {
             .lock
             .site_id(path)
             .map_err(|_| f.fail("missing allocation site"))?;
-        self.sink(f, span, name, trace, &rel.policies.clone(), None)?
-            .dynamic |= field_checks;
+        let creation = self.sink(f, span, name, trace, &rel.policies.clone(), None)?;
+        creation.membership = true;
+        creation.dynamic |= field_checks;
         let ty = self.ty(TypeDef::Reference {
             kind: RefKind::RowRef { row_type },
         });

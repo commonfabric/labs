@@ -1184,10 +1184,11 @@ impl Runner<'_> {
                             for (&field, v) in &current.fields {
                                 // The stored value stays (DATA-15).
                                 if !written.contains(&(&k, field))
-                                    && row.has_stored(
-                                        field.0,
-                                        plan.relations[&k.relation].fields[&field].ty.optional,
-                                    )
+                                    && (matches!(*v.value, Value::Undefined)
+                                        || row.has_stored(
+                                            field.0,
+                                            plan.relations[&k.relation].fields[&field].ty.optional,
+                                        ))
                                 {
                                     continue;
                                 }

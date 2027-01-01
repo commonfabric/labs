@@ -508,12 +508,8 @@ pub(super) fn last_batch(db: &crate::binding::ReadOnlyDb<'_>) -> Result<(u64, u6
 }
 
 /// The comparisons of [`verify_head`], as an answer instead of a refusal.
-pub(super) fn holds_head(
-    db: &crate::binding::ReadOnlyDb<'_>,
-    epoch: u64,
-    positions: &SpacePositions,
-) -> Result<bool> {
-    Ok(db.query(HEAD, [], head)?[0] == expected(epoch, positions))
+pub(super) fn holds_head(store: &Store, epoch: u64, positions: &SpacePositions) -> Result<bool> {
+    Ok(store.sequencer_head()? == expected(epoch, positions))
 }
 
 /// Runs an administrative write and unpublishes the text indexes over the
@@ -797,8 +793,12 @@ fn one_head_read_checks_the_epoch_and_each_position() -> Result<()> {
     let mut store = Store::open(&path)?;
     let (epoch, positions, _) = claim_epoch(&mut store)?;
     store.take_work();
-    assert!(holds_head(&store.db(), epoch, &positions)?);
+    assert!(holds_head(&store, epoch, &positions)?);
     assert_eq!(store.take_work().rows_read, 1);
+    assert!(holds_head(&store, epoch, &positions)?);
+    let (generation, batch, _) = store.plan_cache_position()?;
+    assert_eq!((generation, batch), (positions.generation, positions.batch));
+    assert_eq!(store.take_work().rows_read, 0);
     assert_eq!(
         last_batch(&store.db())?,
         (positions.generation, positions.batch)
@@ -818,7 +818,7 @@ fn one_head_read_checks_the_epoch_and_each_position() -> Result<()> {
             )
         };
         change(value + 1)?;
-        assert!(!holds_head(&store.db(), epoch, &positions)?);
+        assert!(!holds_head(&store, epoch, &positions)?);
         let result = store.write(|w| verify_head(w.db(), epoch, &positions));
         match key {
             "writer_epoch" => assert!(matches!(result, Err(Error::Format("Stale writer epoch")))),
@@ -830,7 +830,7 @@ fn one_head_read_checks_the_epoch_and_each_position() -> Result<()> {
             )),
         }
         change(value)?;
-        assert!(holds_head(&store.db(), epoch, &positions)?);
+        assert!(holds_head(&store, epoch, &positions)?);
     }
     Ok(())
 }
