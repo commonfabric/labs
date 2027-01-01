@@ -1704,6 +1704,20 @@ impl Store {
         Ok(value)
     }
 
+    /// A projection reader holds the catalog of the writer that dispatched
+    /// it. While the writer waits for its readers, it cannot install a new
+    /// catalog. Keep the read gate, transaction and work accounting.
+    pub fn read_projection<T>(&self, query: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
+        if !self.projection {
+            return self.read_accounted(query);
+        }
+        unwanted::check()?;
+        let _request = self.readers.enter(false)?;
+        let (value, work) = self.read_request(ReadConnection::Lease, query)?;
+        self.add_work(work);
+        Ok(value)
+    }
+
     /// Measures the complete snapshot, including opening a cold connection,
     /// validating its catalog and releasing its mapping.
     pub fn read_counted<T>(
@@ -4324,6 +4338,12 @@ mod tests {
         write_position(&mut store, 2)?;
         let reused = store.projection_reader()?;
         assert_eq!(reused.store().read(read_position)?, [2_u64.to_le_bytes()]);
+        reused.store().take_work();
+        assert_eq!(
+            reused.store().read_projection(read_position)?,
+            [2_u64.to_le_bytes()]
+        );
+        assert_eq!(reused.store().take_work().rows_read, 1);
         store.finish_projection(reused);
         store.require_closed_readers()?;
         assert_eq!(store.read(read_position)?, [2_u64.to_le_bytes()]);

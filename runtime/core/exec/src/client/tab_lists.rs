@@ -32,9 +32,9 @@ pub struct TabValues {
     pub lists: TabLists,
     /// The lists of other instances, which a handler of the event can call.
     pub called: PlanTable<[u8; 32], CalledLists>,
-    /// The fields of the event's own instance that a called verb wrote. They can
-    /// hold data that the space stores.
-    pub given: PlanSet<FieldUse>,
+    /// The fields that called verbs wrote in each instance. They can hold data that
+    /// the space stores.
+    pub given: PlanTable<[u8; 32], PlanSet<FieldUse>>,
     /// The earlier events whose answers the browser lacked, in their order.
     pub after: Vec<Unanswered>,
 }
@@ -111,7 +111,8 @@ impl TabValues {
     /// Puts in the values that an earlier event left in the instances that this one
     /// calls, as a browser states them that has its answer `results`. `sender` is the
     /// instance of that event, and `own` the one of these values. `plans` has the
-    /// plans of the results.
+    /// plans of the results. It also states what those verbs wrote, which a new
+    /// session of the tab does not know.
     ///
     /// Fails if the result does not say what the browser would state. The values
     /// can then be a mix of old and new ones.
@@ -128,6 +129,10 @@ impl TabValues {
         for result in results {
             let changes = &result.changes;
             let instance = result.called.unwrap_or(sender);
+            if !changes.given.is_empty() {
+                let given = self.given.entry(instance).or_default();
+                given.extend(changes.given.iter().cloned());
+            }
             if instance == own {
                 continue;
             }

@@ -57,7 +57,7 @@ use commonfabric_core_store::{
     members::Members,
     schema::RelationKey,
     sequencer::{
-        BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer,
+        BatchLimits, BatchOptions, BatchReport, CallCommit, EventOverlay, QueuedEvent, Sequencer,
         SequencerState,
     },
     signers::SignedBy,
@@ -1109,7 +1109,7 @@ impl Live {
             let ended = ReasonClass::ENDED;
             return Ok((self, Some(rejected(ended)), None));
         }
-        if branch.is_none() && self.await_call(peer, message)? {
+        if branch.is_none() && self.await_call(peer, message, opened)? {
             return Ok((self, None, None));
         }
         if branch.is_some() {
@@ -1339,6 +1339,8 @@ impl Live {
         let mut others = Vec::new();
         let previous_members = self.core.membership_position();
         let mut journal_guard = None;
+        let mut waiting = false;
+        let mut removed = Default::default();
         let mut outcome = match decision {
             Admission::Redelivery { outcome, .. } => {
                 let EventOutcome::Invocation { receipt, .. } = EventOutcome::decode(&outcome)?
@@ -1509,9 +1511,21 @@ impl Live {
                     execution.run(input, &installed, instance, handler, &queued, registry)
                 };
                 let prepared = prepared.and_then(|writes| {
-                    crate::exec_core::columns::fits(&peer.columns, [&writes.2.session])
-                        .then_some(writes)
-                        .ok_or(ReasonClass::Budget)
+                    if !writes.2.session.is_empty() {
+                        let directory = self
+                            .application
+                            .directory
+                            .upgrade()
+                            .ok_or(ReasonClass::Unavailable)?;
+                        if !directory.columns.fits(
+                            &peer.columns,
+                            [&writes.2.session],
+                            !writes.2.calls.is_empty(),
+                        ) {
+                            return Err(ReasonClass::Budget);
+                        }
+                    }
+                    Ok(writes)
                 });
                 let over_day = execution.over_day.get();
                 // A busy source or conflicting source cuts require a fresh
@@ -1585,33 +1599,20 @@ impl Live {
                         return Ok((self, Some(outcome), None));
                     }
                 }
-                if let Ok((overlay, _, effects)) = &mut prepared
-                    && let Some(call) = effects.call.take()
-                {
-                    release(&mut self.application)?;
-                    let review = overlay
-                        .plane_records
-                        .iter()
-                        .find_map(|record| match record {
-                            PlaneRecord::ConsumedClaim { claim } => Some(*claim),
-                            _ => None,
-                        });
-                    let made = (overlay.commit_decision.clone(), std::mem::take(effects));
-                    let admitted = (queued, admitted_at_ms);
-                    let edits = ui.map(|ui| {
-                        calls::Edits::new(ui, controls, instance, installed.hash, message)
-                    });
-                    let (live, outcome) = self.make_call(
+                if let Ok(prepared) = &mut prepared {
+                    self.dispatch(
                         peer,
-                        message,
-                        admitted,
-                        signed,
-                        (call, review),
-                        made,
-                        edits,
+                        target,
+                        &queued,
+                        (message.created_at_ms as i64, admitted_at_ms),
+                        signed.as_ref(),
+                        None,
+                        prepared,
                     )?;
-                    return Ok((live, outcome, None));
                 }
+                let sends = prepared
+                    .as_ref()
+                    .is_ok_and(|(_, _, effects)| effects.dispatch.is_some());
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
                 let mut session = super::SessionValues::default();
@@ -1836,6 +1837,10 @@ impl Live {
                             let press = press_id(self.application.space_id, ingress);
                             self.application.pressed(&report.durable, &[press]);
                         }
+                        waiting = sends && report.outcomes.last().is_some_and(|(_, o)| o.applied());
+                        if waiting {
+                            removed = report.removed.clone();
+                        }
                         let mut outcomes = std::mem::take(&mut report.outcomes);
                         let Some((_, EventOutcome::Invocation { mut receipt, .. })) =
                             outcomes.pop()
@@ -1851,8 +1856,8 @@ impl Live {
                             && others.iter().all(|&id| id == instance)
                             && !consumes_claim
                             && changes_one_person(&report, &installed.plan);
-                        if applied {
-                            session_changed = session != super::SessionValues::default();
+                        if applied && !waiting {
+                            session_changed = !session.is_empty();
                             // The answer to a paired edit is read from the log,
                             // which does not keep this notice (CALL-31).
                             for (_, outcome) in &outcomes {
@@ -1860,84 +1865,34 @@ impl Live {
                                     receipt.not_kept.extend_from_slice(&edit.not_kept);
                                 }
                             }
-                            let result = |called, plan, changes| client::SessionResult {
-                                event: message.client_event_id.clone(),
-                                called,
-                                plan,
-                                changes,
-                            };
-                            let own = ui.and_then(|ui| ui.returned.take());
-                            // It names its instance if a verb that the event called
-                            // changed the tab here.
-                            let own = own.map(|changes| {
-                                let given = !changes.given.is_empty();
-                                result(given.then_some(instance), installed.hash, changes)
-                            });
-                            let called = called
-                                .into_iter()
-                                .map(|c| result(Some(c.instance), c.plan, c.changes));
-                            let results: Vec<_> = own.into_iter().chain(called).collect();
                             // The author's page gets the results of the calls too,
                             // also if it does not show the called instances.
+                            let page = (instance, installed.hash);
+                            let results = results(message, ui, page, std::mem::take(&mut called));
                             if !results.is_empty()
                                 && self.application.receipts.always_shown(&store, message)?
                             {
-                                let kept = Kept::new(message, (instance, installed.hash), results);
+                                let kept = Kept::new(message, page, results);
                                 if branch.is_none() {
                                     self.application.keep_answer(peer, message, &kept);
                                 }
                                 returned = Some(kept.for_session(&peer.verified));
                             }
-                            let columns = session.columns.keys().map(|key| key.1).collect();
-                            let batch = report.durable.batch;
-                            if let Some(engine) = &mut self.engine
-                                && (session_changed
-                                    || returned.is_some()
-                                    || ui.is_some_and(|ui| !ui.edits.borrow().is_empty()))
+                            let edits = ui.map(|ui| ui.edits.borrow());
+                            if session_changed
+                                || returned.is_some()
+                                || edits.as_ref().is_some_and(|edits| !edits.is_empty())
                             {
-                                engine.commit_controls(
+                                session_changed |= self.engine.is_some();
+                                Self::leave_values(
+                                    &mut self.engine,
+                                    &self.application,
                                     peer,
-                                    instance,
-                                    installed.hash,
-                                    batch,
-                                    ui.map(|ui| ui.edits.borrow()).as_deref(),
-                                    None,
-                                    returned.clone(),
-                                    &columns,
-                                );
-                                session_changed = true;
-                            }
-                            // A called instance can also have a page of its own in
-                            // this session.
-                            for ((_, called, plan), fields) in &session.fields {
-                                if *called == instance {
-                                    continue;
-                                }
-                                if let Some(engine) = &mut self.engine {
-                                    engine.commit_controls(
-                                        peer,
-                                        *called,
-                                        *plan,
-                                        batch,
-                                        Some(fields),
-                                        None,
-                                        None,
-                                        &columns,
-                                    );
-                                }
-                                let mounts = self.application.mounts.borrow();
-                                if let Some(page) = mounts.get(peer, 0, *called, *plan) {
-                                    let mut page = page.lock().expect("live controls");
-                                    page.write(fields.clone(), None);
-                                }
-                            }
-                            if session != super::SessionValues::default() {
-                                self.application
-                                    .directory
-                                    .upgrade()
-                                    .ok_or("Directory stopped")?
-                                    .columns
-                                    .install(&peer.columns, session);
+                                    page,
+                                    (report.durable.batch, None),
+                                    (edits.as_deref(), returned.clone()),
+                                    std::mem::take(&mut session),
+                                )?;
                             }
                         }
                         let outcome = Outcome::Receipt(receipt);
@@ -1975,7 +1930,19 @@ impl Live {
                     self.core = SpaceInstance::open(store, settings.sender_role)?;
                     settings.configure(&mut self.core);
                 }
-                if applied && let (Some(ui), Some(controls)) = (ui, controls) {
+                if waiting {
+                    let sequence = self.sent(actor, target, &message.client_event_id)?;
+                    session.columns.retain(|key, _| !removed.contains(&key.3));
+                    let page = (instance, installed.hash);
+                    let results = results(message, ui, page, called);
+                    let edits = (ui.is_some() || !session.is_empty() || !results.is_empty())
+                        .then(|| calls::Edits::new(ui, controls, page, message, results, session));
+                    let notices = match &outcome {
+                        Outcome::Receipt(receipt) => receipt.not_kept.clone(),
+                        _ => vec![],
+                    };
+                    self.wait_for_answers(peer, message, sequence, edits, opened, notices)?;
+                } else if applied && let (Some(ui), Some(controls)) = (ui, controls) {
                     let edits = ui.edits.take();
                     session_changed |= !edits.is_empty() || returned.is_some();
                     controls.lock().expect("live controls").write(edits, None);
@@ -2013,11 +1980,13 @@ impl Live {
             let _ = self.give_back(peer, &kept, Some(&controls))
                 || branch.is_none() && self.give_back(peer, &kept, None);
         }
-        self.application
-            .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
-        self.name_lost_fields(peer, &mut outcome)?;
-        if opened {
-            self.open_reply(peer, &mut outcome);
+        if !waiting {
+            self.application
+                .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
+            self.name_lost_fields(peer, &mut outcome)?;
+            if opened {
+                self.open_reply(peer, &mut outcome);
+            }
         }
         // A called instance can have a page of its own in this session.
         let publication = if !ended.is_empty() {
@@ -2038,7 +2007,7 @@ impl Live {
         // CLIENT-16 keeps the author's reply with this batch even when
         // follow-up issues advance the same Engine subscription again.
         if frames.is_empty() {
-            return Ok((self, Some(outcome), publication));
+            return Ok((self, (!waiting).then_some(outcome), publication));
         }
         let event = crate::protocol::EventOutcome {
             client_event_id: message.client_event_id.clone(),
@@ -2047,7 +2016,7 @@ impl Live {
         let replies = self
             .paired_reply(peer, message)?
             .into_iter()
-            .chain([event])
+            .chain((!waiting).then_some(event))
             .map(|outcome| (peer, outcome));
         self.release_frames(
             replies,
@@ -2806,7 +2775,7 @@ impl Live {
         mut outcome: Outcome,
     ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
         // One whose call still waits for another space gets that outcome.
-        if self.await_call(peer, message)? {
+        if self.await_call(peer, message, false)? {
             return Ok((self, None, None));
         }
         let key = Retry::from_message(peer.session.principal, message);
@@ -2830,6 +2799,31 @@ struct Acting {
     delegated: bool,
 }
 
+/// What the press of `message` changed in its tab: the values of its own page, and
+/// those of each instance whose verbs it `called`.
+fn results(
+    message: &EventMessage,
+    ui: Option<&super::bindings::Ui>,
+    (instance, hash): (SpaceId, PlanHash),
+    called: Vec<super::compose::Called>,
+) -> Vec<client::SessionResult> {
+    let result = |called, plan, changes| client::SessionResult {
+        event: message.client_event_id.clone(),
+        called,
+        plan,
+        changes,
+    };
+    let own = ui.and_then(|ui| ui.returned.take());
+    // It names its instance if a verb that the event called changed the tab here.
+    let own = own.map(|changes: client::TabChanges| {
+        let given = !changes.given.is_empty();
+        result(given.then_some(instance), hash, changes)
+    });
+    let called = called.into_iter();
+    let called = called.map(|c| result(Some(c.instance), c.plan, c.changes));
+    own.into_iter().chain(called).collect()
+}
+
 /// A receipt alone cannot start a rule. An answer from a service has a
 /// separate path because its transaction writes the answer itself.
 fn causes_rules(overlay: &EventOverlay, requests: &[OutboxRequest], effects: &Effects) -> bool {
@@ -2839,7 +2833,6 @@ fn causes_rules(overlay: &EventOverlay, requests: &[OutboxRequest], effects: &Ef
         || !overlay.parts.is_empty()
         || !requests.is_empty()
         || effects.editor.is_some()
-        || effects.call.is_some()
         || !effects.children.is_empty()
 }
 
@@ -4642,23 +4635,6 @@ impl Execution<'_> {
         }
 
         effects.external = external;
-        effects.call = self.outgoing(
-            input,
-            installed,
-            (instance, handler),
-            &run,
-            &given,
-            &world,
-            &home_inputs,
-            &effects.external,
-            &carried.given,
-            prefix.is_some(),
-            &mut labels,
-        )?;
-        // The other space receives the call after this event is durable.
-        if effects.call.is_some() {
-            run.changes.clear();
-        }
         let access = match self.core {
             Some(core) => core.role(actor),
             None => commonfabric_core_exec::space_instance::role(self.store.members(), actor),
@@ -4771,6 +4747,9 @@ impl Execution<'_> {
         let mut fuel = fuel.saturating_sub(run.fuel_used.max(1));
         let mut required = required;
         let mut pending = std::collections::VecDeque::new();
+        // What the tab can have sent to the handler of a run, by the run's number.
+        let mut call_page = None;
+        let mut runs = 0;
         // The participant whose handler ran, and whether the event names it.
         let (mut at, mut handler, mut direct) = (0, handler, true);
         let mut made = Vec::new();
@@ -4786,8 +4765,10 @@ impl Execution<'_> {
                 policy,
                 caller,
                 world,
+                home_inputs,
                 origins,
                 state,
+                tab,
                 changes,
                 changed,
                 ordinals,
@@ -5123,7 +5104,44 @@ impl Execution<'_> {
                     Change::Collection(_) => {
                         return Err(ReasonClass::Unsupported(Unsupported::Linked));
                     }
-                    Change::SendMember(..) => pending.push_back((at, entry.clone())),
+                    Change::SendMember(..) => {
+                        if let Input::Verb(peer, ..) = input
+                            && call_page.as_ref().is_none_or(|(of, _)| *of != runs)
+                            && (direct || calls::reads_session(plan, &run, &given))
+                        {
+                            let owner = (instance, policy.partition);
+                            let mut page = self.call_page(
+                                peer,
+                                installed,
+                                (instance, handler),
+                                (world, home_inputs),
+                                &carried,
+                                tab.given_now(plan, owner),
+                            )?;
+                            // No page supplied the argument of a called verb. `given`
+                            // has what the caller took from the space.
+                            page.argument &= direct;
+                            call_page = Some((runs, page));
+                        }
+                        let page = call_page.as_ref().filter(|(of, _)| *of == runs);
+                        let (outgoing, stored) = self.outgoing(
+                            input,
+                            installed,
+                            page.map(|(_, page)| page),
+                            &run,
+                            entry,
+                            &given,
+                            world,
+                            &effects.external,
+                            prefix.is_some(),
+                            &mut labels,
+                        )?;
+                        if let Some(call) = outgoing {
+                            effects.calls.push(call);
+                        } else {
+                            pending.push_back((at, entry.clone(), stored));
+                        }
+                    }
                     Change::Send(..) | Change::SendVerb(..) => {
                         return Err(ReasonClass::Unsupported(Unsupported::Call));
                     }
@@ -5262,7 +5280,7 @@ impl Execution<'_> {
                 made.extend(ran);
             }
 
-            let Some((from, entry)) = pending.pop_front() else {
+            let Some((from, entry, stored)) = pending.pop_front() else {
                 break;
             };
             let sent = deliver::Sent {
@@ -5296,8 +5314,11 @@ impl Execution<'_> {
             seen.replace(Some(observation.clone()));
             fuel = fuel.saturating_sub(called.run.fuel_used.max(1));
             required = required.max(called.role);
+            given = called.given;
+            given.stored |= stored;
             run = called.run;
             (at, handler, direct) = (called.at, called.handler, false);
+            runs += 1;
             let part = &mut participants[at];
             let state = &part.state;
             let plan = &part.installed.plan;
@@ -7761,6 +7782,19 @@ fn commit_batch(
         BatchOptions {
             signatures,
             signer_keys,
+            call: if effects.received {
+                Some(CallCommit::Receiving {
+                    through_ms: time
+                        .saturating_add_unsigned(commonfabric_core_store::calls::RECEIPT_MS),
+                })
+            } else if effects.settles.is_some() {
+                Some(CallCommit::Settling)
+            } else {
+                effects
+                    .dispatch
+                    .is_some()
+                    .then_some(CallCommit::Sending { ingress })
+            },
             remote_basis: effects.basis.clone(),
             derive: Some(&mut prepare),
             write_plane: Some(Box::new(|writer, records| {
@@ -7794,6 +7828,13 @@ fn commit_batch(
                 }
                 effects.commit(writer, ingress, actor, creator_delegate)?;
                 if let Some(settled) = &effects.settles {
+                    commonfabric_core_store::calls::answer(
+                        writer,
+                        settled.first,
+                        settled.sequence,
+                        &settled.answer,
+                        time,
+                    )?;
                     commonfabric_core_store::calls::remove(
                         writer,
                         settled.sequence,
