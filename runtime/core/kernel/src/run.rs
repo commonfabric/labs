@@ -160,3 +160,129 @@ impl RunLabels {
         self.work = work.clone();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Atom, IntegrityAtom, Label};
+
+    fn private(labels: &mut LabelDictionary, person: &str) -> TimedLabel {
+        let atom = Atom::User(person.into());
+        let label = Label {
+            confidentiality: vec![vec![atom]],
+            integrity: vec![],
+        };
+        labels.intern(label).unwrap()
+    }
+
+    fn certified(labels: &mut LabelDictionary, policies: &[&str]) -> TimedLabel {
+        let certificate = |name: &&str| IntegrityAtom::PolicyCertified {
+            policy_id: (*name).into(),
+            enforcer: None,
+        };
+        let label = Label {
+            confidentiality: vec![],
+            integrity: policies.iter().map(certificate).collect(),
+        };
+        labels.intern(label).unwrap()
+    }
+
+    #[test]
+    fn a_result_has_the_readers_of_what_led_to_it() {
+        let labels = &mut LabelDictionary::new();
+        let [tested, used, read, value] =
+            ["tested", "used", "read", "value"].map(|person| private(labels, person));
+        let both = labels.join_ids(&tested, &used).unwrap();
+
+        let mut run = RunLabels::new(labels.observed(&tested).unwrap());
+        run.operand(labels, &used).unwrap();
+        run.observe(labels, &read).unwrap();
+        assert_eq!(run.computed(labels), Ok(both.clone()));
+        assert_eq!(run.passed(labels, &value), labels.join_ids(&both, &value));
+        assert_eq!(
+            run.carried(labels, &value),
+            labels.join_ids(&tested, &value)
+        );
+        assert_eq!(
+            labels.computed(run.work()),
+            labels.join_ids(&used, &read).unwrap()
+        );
+
+        // The next instruction depends on `used` only after a test of it.
+        let mut next = run.clone();
+        next.next();
+        assert!(next.operands().is_empty());
+        assert_eq!(next.computed(labels), Ok(tested));
+        run.branch_on(labels).unwrap();
+        run.next();
+        assert_eq!(run.computed(labels), Ok(both));
+        assert_eq!(run.work(), next.work());
+    }
+
+    #[test]
+    fn a_tested_value_keeps_its_certificates() {
+        let labels = &mut LabelDictionary::new();
+        let certificate = certified(labels, &["checked"]);
+        let public = labels.public();
+        let mut run = RunLabels::new(labels.observed(&certificate).unwrap());
+        run.operand(labels, &public).unwrap();
+        run.branch_on_label(labels, &certificate).unwrap();
+        run.next();
+        assert_eq!(run.computed(labels), Ok(certificate));
+    }
+
+    #[test]
+    fn a_container_does_not_get_the_readers_of_the_values_in_it() {
+        let labels = &mut LabelDictionary::new();
+        let certificates = certified(labels, &["first", "second"]);
+        let value = certified(labels, &["second", "third"]);
+        let value = labels.join_ids(&value, &value).unwrap();
+        let person = private(labels, "alice");
+        let value = labels.observe(&value, &person).unwrap();
+
+        let mut run = RunLabels::default();
+        run.operand(labels, &certificates).unwrap();
+        let shape = run.operands().clone();
+        run.operand(labels, &value).unwrap();
+        let read = run.clone();
+        run.put(shape.clone());
+        assert_eq!(run.computed(labels), Ok(certificates.clone()));
+
+        // A value that is added takes away the certificates that it lacks.
+        let mut run = read.clone();
+        run.added(labels, shape).unwrap();
+        let second = certified(labels, &["second"]);
+        assert_eq!(run.computed(labels), Ok(second));
+
+        // A container that depends on nothing else has the label of the value.
+        let mut run = read;
+        let operands = run.operands().clone();
+        run.added(labels, Observed::default()).unwrap();
+        assert_eq!(*run.operands(), operands);
+    }
+
+    #[test]
+    fn a_resumed_run_depends_on_what_the_earlier_one_did() {
+        let labels = &mut LabelDictionary::new();
+        let [tested, used] = ["tested", "used"].map(|person| private(labels, person));
+        let mut earlier = RunLabels::new(labels.observed(&tested).unwrap());
+        earlier.operand(labels, &used).unwrap();
+        let mut run = RunLabels::default();
+        run.resume(earlier.branch(), earlier.work());
+        assert_eq!(run.branch(), earlier.branch());
+        assert_eq!(run.work(), earlier.work());
+        assert_eq!(run.computed(labels), Ok(tested));
+    }
+
+    #[test]
+    fn what_a_handle_leads_to_has_the_readers_of_both() {
+        let labels = &mut LabelDictionary::new();
+        let [handle, value] = ["handle", "value"].map(|person| private(labels, person));
+        let both = labels.join_ids(&handle, &value).unwrap();
+        assert_eq!(labels.passed_through(&value, &handle), Ok(both.clone()));
+        let led_by = labels.observed(&handle).unwrap();
+        assert_eq!(labels.joined_by(&value, &led_by), Ok(both));
+        let nothing = Observed::default();
+        assert_eq!(labels.joined_by(&value, &nothing), Ok(value));
+    }
+}
