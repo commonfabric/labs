@@ -85,7 +85,6 @@ impl Holds {
         self.views.is_empty() && self.handlers.is_empty()
     }
 
-    #[cfg(feature = "measure")]
     pub fn contains(&self, view: ViewId) -> bool {
         self.views.contains_key(&view)
     }
@@ -109,14 +108,6 @@ impl Holds {
     /// The views of the last delivery that the page computes, if it is told.
     pub fn computed(&self) -> PlanKeys<ViewId> {
         self.views().filter(|_| self.told).collect()
-    }
-
-    /// Whether a view that the browser computes has a link to a row or an
-    /// instance. Only the server knows the address of one.
-    pub fn links_inside(&self, plan: &ExecutablePlan) -> bool {
-        let templates = plan.templates.values();
-        let mut computed = templates.filter(|t| self.views.contains_key(&t.view));
-        computed.any(|t| t.holes.values().any(|h| h.sink == SinkClass::InsideLink))
     }
 
     pub fn omit(&self, image: &mut views::Image) {

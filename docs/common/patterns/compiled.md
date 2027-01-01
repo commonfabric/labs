@@ -3053,7 +3053,9 @@ the affected views need. With those rows, a handler can check
 `items.includes(item)`, change a field, add a row or remove one. The page
 uses the same filter and order as it does for confirmed rows. A refusal
 undoes the prediction. Trusted displays and evidence of who authored a
-new value wait for confirmation.
+new value wait for confirmation. So does a link to a row that the press adds or
+to an address that the person just typed. Until then the page shows its
+children.
 
 A write to a field with `Confidential` or `MaxConfidentiality` shows at once if
 the readers of the new value fit the field. If they do not, the page shows

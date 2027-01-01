@@ -888,10 +888,10 @@ the only source of confirmed state.
     without them, so the page is refused if the person may not read one.
   - A connected page can hold the complete rows of a short list
     ([REPLICA-10](30-client-replica.md#holds)). The server decides this for
-    each view. A view with a value that only the server checks, such as the
-    address of a link, or with a reviewed control comes finished, and the
-    views beside it do not. A value that an input was given goes with the
-    row of the instance, under its own label. The row stays on the server if
+    each view. A view with a value that only the server checks, such as a
+    file, or with a reviewed control comes finished, and the views beside it
+    do not. A value that an input was given goes with the row of the instance,
+    under its own label. The row stays on the server if
     an input in it is a link or a reference, because the server checks those
     again at each read. If one row or field becomes unreadable, that same
     frame removes the rows and supplies the finished windows of the views
@@ -903,6 +903,13 @@ the only source of confirmed state.
     view from the present choice of the tab if the rows go. To a session
     without the feature the server sends a view finished if the page would not
     send a field that the view reads.
+  - To a session that also names the feature `computed-links`, a view with links
+    can go as rows. The page then decides with the kernel of the server whether
+    a link opens (CLIENT-110). Only the server knows the address of a row or an
+    instance, so it sends with these views each such address that the person may
+    open. A later frame has only the addresses that changed. Until the page has
+    the address, for example of a row that it just added, it draws the link as
+    its children.
   - Such a page also gets the stored inputs of the handlers of its controls if no
     view that it computes reads them. The server checks these rows in the same
     way. If the person may not read a field of such a row, the page does not get
@@ -2157,8 +2164,10 @@ LANG-140](02-pattern-language.md#views)).
   instance or to a row (CLIENT-27). Where the viewer may not read the
   reference, or the existence of its target, the hole is refused, the client
   is sent no address, and the link is drawn as its children (DATA-61,
-  ADDR-15). The host acts on the person's own activation of the element and on
-  nothing else: a pointer or keyboard event that the browser marks as trusted.
+  ADDR-15). For a view that the page computes, the server sends the addresses
+  beside the rows, by the same rule (CLIENT-49). The host acts on the person's
+  own activation of the element and on nothing else: a pointer or keyboard
+  event that the browser marks as trusted.
   The shell then shows the address as [ADDR-21](18-addresses.md#resolution)
   places it in a location, in a new tab where the person asked the browser for
   one, and by a session with the deployment the address names where that is
@@ -2175,11 +2184,13 @@ LANG-140](02-pattern-language.md#views)).
   also names a host and holds no user name and no password. The server sends the
   value only where [LABEL-109](08-labels-and-policy.md#observations) admits its
   release to the destination, and the host decides nothing about it (CLIENT-2).
+  In a view that the page computes, the core makes this decision from the labels
+  of the value, with the same kernel.
   A refused link is drawn as its children, and the view that has the link
   contains no URL for it. The client can still hold the row that has the
-  address, for another view (REPLICA-10). The person and the display may read
-  every field of that row. A refusal is about leading the person to the
-  address.
+  address, for another view or to compute this one (REPLICA-10). The person and
+  the display may read every field of that row. A refusal is about leading the
+  person to the address.
   The anchor has the URL as its `href`, with `rel="noopener noreferrer"` and
   `target="_blank"`, so that the browser can show, copy and open it. A link in
   Markdown text has the same two attributes and no title, because a title could

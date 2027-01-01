@@ -38,7 +38,7 @@ impl LinkWindow {
         );
     }
 
-    pub(super) fn release_checked(
+    pub(crate) fn release_checked(
         &mut self,
         plan: &ExecutablePlan,
         actor: ActingSession,
@@ -101,9 +101,14 @@ impl LinkWindow {
         }
     }
 
-    /// The addresses of the rows and instances that the released links lead to.
-    pub(super) fn addresses(&self) -> views::Links {
-        let rows = self.rows.values().flat_map(|(_, rows)| rows.values());
+    /// The addresses of the rows and instances to which the links lead that the
+    /// page draws in the views of `holds`. Only the server knows them.
+    pub(crate) fn addresses(&self, holds: &holds::Holds) -> views::Links {
+        let computed = self
+            .rows
+            .iter()
+            .filter(|((view, _), _)| holds.contains(*view));
+        let rows = computed.flat_map(|(_, (_, rows))| rows.values());
         rows.flat_map(|(raw, shown)| {
             raw.fields.iter().filter_map(|(field, raw)| {
                 let (Some(Stored::Ref(id)), Some(Stored::Opaque(address))) =
@@ -120,7 +125,7 @@ impl LinkWindow {
 }
 
 impl ExecSpaceCore {
-    /// Installs the host's authority and URL checks for projection.
+    /// Installs the host's authority checks for projection.
     pub fn set_link_resolver(&mut self, resolver: Arc<dyn LinkResolver>) {
         self.bindings.links = Some(resolver);
         for peer in self.bindings.peers.values_mut() {

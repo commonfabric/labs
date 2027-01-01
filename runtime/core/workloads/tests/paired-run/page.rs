@@ -3,7 +3,9 @@
 use super::review::ReviewedPress;
 use commonfabric_core_abi::{
     Core,
-    session::{COMPUTED_LINKS, COMPUTED_VIEWS, ClientKind, Control, CoreSupport, Open, TAB_LIST_CHANGES},
+    session::{
+        COMPUTED_LINKS, COMPUTED_VIEWS, ClientKind, Control, CoreSupport, Open, TAB_LIST_CHANGES,
+    },
 };
 use commonfabric_core_client::{Entity, at, parse_lenient, random};
 use commonfabric_core_compiler::isolated::{read_frame, write_frame};
@@ -184,9 +186,15 @@ async fn open_session(addr: SocketAddr, key: &SigningKey, kind: ClientKind) -> R
     };
     let open = Control::Open(Open {
         kind,
-        understands: ["base", "list-reason", TAB_LIST_CHANGES, COMPUTED_VIEWS, COMPUTED_LINKS]
-            .map(String::from)
-            .into(),
+        understands: [
+            "base",
+            "list-reason",
+            TAB_LIST_CHANGES,
+            COMPUTED_VIEWS,
+            COMPUTED_LINKS,
+        ]
+        .map(String::from)
+        .into(),
         requires: vec![],
         client_nonce: random().map_err(debug)?,
         keys: vec![],

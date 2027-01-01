@@ -3262,6 +3262,23 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn a_page_keeps_its_links_by_the_changes_alone() {
+        let links = |links: &[(u8, &str)]| -> Links {
+            let links = links.iter();
+            links
+                .map(|&(n, to)| (Id::from_bytes([n; 32]), to.to_owned()))
+                .collect()
+        };
+        let old = links(&[(1, "stays"), (2, "moves"), (3, "closes")]);
+        let new = links(&[(1, "stays"), (2, "moved"), (4, "opens")]);
+        let changes = link_changes(&old, &new);
+        assert_eq!(changes, links(&[(2, "moved"), (3, ""), (4, "opens")]));
+        let mut shown = old;
+        change_links(&mut shown, changes);
+        assert_eq!(shown, new);
+    }
+
+    #[test]
     fn the_address_of_a_part_replaces_only_its_reference() {
         let (view, column) = (ViewId(1), 0);
         let mut image = window(2);

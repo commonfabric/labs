@@ -360,7 +360,7 @@ it, or if this view needs something that the browser does not have:
 
 | Condition | What stays finished |
 | --- | --- |
-| A checked link, title, image or value | The view that has it, until R2.2 |
+| A file, or a checked value of a text field | The view that has it, until the next part of R2.2 |
 | A reviewed control or a trusted surface | The view that has it |
 | Embedded instances and member interfaces | The view that shows the instance. 12.5 removes most of this |
 | Answers to requests | The view that reads the answer |
@@ -390,15 +390,20 @@ plan, the stored labels and the number and size of rows that the person may read
 ([What may reach the page](show-changes-at-once.md#what-may-reach-the-page)).
 
 **R2.2.** The kernel runs in the browser already and checks values that the last
-stage of a view computes (CLIENT-55). For a link two answers are missing there:
-the address of a stored reference (`LinkResolver::inside`), and whether the
-operator admits an outside address (`LinkResolver::outside`). The server sends
-both with the row, as an entry for the field. The browser draws a link only if it
-has the entry. A view whose function makes an address that has no entry keeps the
-server's result. An image from outside is a request to another server, so it
-follows the same rule. A title needs only the kernel. `redact_properties` in
-`projection.rs` moves to the shared crate, so that both sides replace a refused
-text in the same way.
+stage of a view computes (CLIENT-55). Links and titles are built. A title needs
+only the kernel, and so does an outside link: its labels say whether a person
+entered the address (CLIENT-110). For an inside link one answer is missing in the
+browser, the address of the row or instance (`LinkResolver::inside`). The server
+sends these addresses beside the rows of the views that the browser computes. A
+link to a row that the page just added opens after the answer. Until then the page
+shows the text of the link. An address that a person just entered also becomes a
+link with the answer, because only the server has the evidence that they entered
+it.
+
+Files and the values of text fields are the next part. The server replaces a file
+by an address that is good for one person, and sends this address in the same way.
+`redact_properties` in `projection.rs` moves to the shared crate, so that both
+sides replace a refused text in the same way.
 
 **R2.3.** `inputs` in `holds.rs` returns nothing for a view that reads a wish,
 another space, a search, or a function that only the server runs. After the

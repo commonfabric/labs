@@ -6,6 +6,7 @@ use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
     exec_core::{
+        LinkWindow,
         demand::{passes_storage, shows_members},
         embedded, install,
     },
@@ -489,26 +490,20 @@ impl Live {
             .unwrap_or_else(|| Some(Label::default()))
     }
 
-    /// Releases the links of `image` and returns the addresses inside it.
+    /// Releases the links of `image` without an earlier decision about them.
     pub(super) fn release_links(
         &self,
         peer: &Peer,
         plan: &ExecutablePlan,
         image: &mut views::Image,
         dependencies: &mut BTreeSet<[u8; 32]>,
-    ) -> Addresses {
-        let mut addresses = Addresses::default();
-        views::release_links(
-            plan,
-            &crate::auth::did(&peer.session.principal.0),
-            image,
-            |id| {
-                let address = self.link_address(peer, id, dependencies)?;
-                addresses.0.insert(id, address.clone());
-                Some(address)
-            },
-        );
-        addresses
+    ) -> LinkWindow {
+        let mut window = LinkWindow::default();
+        let dependencies = std::cell::RefCell::new(dependencies);
+        let address = |id| self.link_address(peer, id, &mut dependencies.borrow_mut());
+        let targets = &mut Default::default();
+        window.release_checked(plan, acting(peer), Some(address), image, targets);
+        window
     }
 }
 
@@ -963,9 +958,8 @@ impl Mounts {
     }
 }
 
-/// The addresses of the rows and instances that links lead to.
-#[derive(Clone, Default)]
-pub(super) struct Addresses(BTreeMap<[u8; 32], String>);
+#[derive(Default)]
+struct Addresses(BTreeMap<[u8; 32], String>);
 
 impl crate::exec_core::LinkResolver for Addresses {
     fn inside(&self, _: crate::session::ActingSession, id: [u8; 32]) -> Option<String> {
@@ -986,7 +980,7 @@ struct Authority {
 /// require the same published source and authority as the original lookup.
 #[derive(Default)]
 pub(super) struct Destinations {
-    window: crate::exec_core::LinkWindow,
+    window: LinkWindow,
     authority: Option<Authority>,
     batch: u64,
     addresses: Addresses,
@@ -1141,7 +1135,7 @@ impl Destinations {
         }
         if installed.branch.is_some() || !peer.direct() {
             *self = Self {
-                addresses: live.release_links(peer, plan, image, dependencies),
+                window: live.release_links(peer, plan, image, dependencies),
                 ..Default::default()
             };
             return Some(());
@@ -1238,17 +1232,24 @@ impl Destinations {
             self.window = Default::default();
         }
         self.handles = handles;
-        let actor = crate::session::ActingSession {
-            id: crate::session::SessionId(u64::from_le_bytes(peer.id[..8].try_into().ok()?)),
-            principal: peer.session.principal,
-        };
+        let targets = &mut Default::default();
         self.window
-            .release(plan, actor, Some(&next), image, &mut Default::default());
+            .release(plan, acting(peer), Some(&next), image, targets);
         self.batch = position.batch;
         self.authority = Some(authority);
         self.foreign = foreign;
         self.addresses = next;
         Some(())
+    }
+}
+
+fn acting(peer: &Peer) -> crate::session::ActingSession {
+    let [id, ..] = peer.id.as_chunks().0 else {
+        unreachable!("an identifier has 32 bytes")
+    };
+    crate::session::ActingSession {
+        id: crate::session::SessionId(u64::from_le_bytes(*id)),
+        principal: peer.session.principal,
     }
 }
 
@@ -1573,12 +1574,11 @@ impl Subscription {
             }
         }
         views::release_parts(&mut image, &parts);
-        let addresses = if browser && cursor::check_loads() && !projection.narrowed {
-            // The reference read must not inherit cached destination decisions.
-            live.release_links(peer, plan, &mut image, dependencies)
-        } else {
-            let mut destinations = self.destinations.borrow_mut();
-            destinations.release(
+        // The reference read must not inherit cached destination decisions.
+        let reference = browser && cursor::check_loads() && !projection.narrowed;
+        let checked = reference.then(|| live.release_links(peer, plan, &mut image, dependencies));
+        if !reference {
+            self.destinations.borrow_mut().release(
                 live,
                 peer,
                 installed,
@@ -1587,8 +1587,7 @@ impl Subscription {
                 &mut image,
                 dependencies,
             )?;
-            destinations.addresses.clone()
-        };
+        }
         if !saved.is_empty() {
             for ((view, _), output) in &mut image {
                 // Conditional regions share the enclosing view's columns.
@@ -1708,10 +1707,8 @@ impl Subscription {
                 confirmed.retain(|entry| !holds.complete().contains(&entry.relation));
                 confirmed.extend(held);
                 policy.computed = holds.computed();
-                if holds.links_inside(plan) {
-                    let addresses = addresses.0.into_iter();
-                    policy.links = addresses.map(|(id, to)| (Id::from_bytes(id), to)).collect();
-                }
+                let window = &self.destinations.borrow().window;
+                policy.links = checked.as_ref().unwrap_or(window).addresses(holds);
             }
             // A finished view contains the fields that it shows. The row of an
             // input goes to the page only if the person may read all of it.
@@ -3238,12 +3235,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         let mut image =
             view_image(&plan, &request, &eval(), &display, &mut labels, true, None).unwrap();
         views::check_window(eval(), &request, display, &image, &mut labels).unwrap();
-        views::release_links(
-            &plan,
-            &member.principal,
-            &mut image,
-            |_| unreachable!(),
-        );
+        views::release_links(&plan, &member.principal, &mut image, |_| unreachable!());
         // A released and a withheld link share the row with the button.
         // Neither display encoding is a string that its argument can read.
         let delivered = views::restore(&plan, &image, &mut labels).unwrap();
@@ -3632,12 +3624,7 @@ type State = {{"#,
             let mut image =
                 view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
             views::check_window(eval, &request, display.clone(), &image, &mut labels).unwrap();
-            views::release_links(
-                &plan,
-                &member.principal,
-                &mut image,
-                |_| unreachable!(),
-            );
+            views::release_links(&plan, &member.principal, &mut image, |_| unreachable!());
             let mut actual = vec![];
             for output in image.values() {
                 for row in &output.rows {
@@ -4047,15 +4034,10 @@ export const Links=pattern((s:PatternState<State>)=>({
                 view_image(plan, &request, &eval, &display, &mut labels, true, None).unwrap();
             views::check_window(eval, &request, display, &image, &mut labels).unwrap();
             let mut resolved = vec![];
-            views::release_links(
-                plan,
-                &member.principal,
-                &mut image,
-                |id| {
-                    resolved.push(id);
-                    Some(ADDRESS.to_owned())
-                },
-            );
+            views::release_links(plan, &member.principal, &mut image, |id| {
+                resolved.push(id);
+                Some(ADDRESS.to_owned())
+            });
             let withheld = |sink: SinkClass| {
                 plan.templates
                     .values()

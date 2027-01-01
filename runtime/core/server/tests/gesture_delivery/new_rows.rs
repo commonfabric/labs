@@ -1162,8 +1162,8 @@ const count ="#,
     app.shutdown().await;
 }
 
-/// Only the view with the link needs the server. The list beside it shows
-/// each change at once, and a total beside the link waits.
+/// A list and a total beside a link show each change at once, also if the link
+/// does not open.
 #[tokio::test]
 async fn a_list_beside_a_link_changes_before_the_answer() {
     for address in ["https://example.com/", "javascript:forbidden"] {
@@ -1183,7 +1183,8 @@ async fn a_list_beside_a_link_changes_before_the_answer() {
         let finish = app.submit(0, click("Finish"));
         assert_eq!(texts(&finish.predicted, "p"), ["milk done", "rice done"]);
         let count = app.submit(0, click("Count"));
-        assert_eq!(count.predicted.one("b").text, "42");
+        assert_eq!(count.predicted.one("b").text, "2");
+        assert_eq!(texts(&count.predicted, "a").len(), links);
         app.settle(finish).await;
         app.settle(count).await;
         assert_eq!(app.view(0).one("b").text, "2");

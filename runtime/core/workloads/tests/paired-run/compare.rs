@@ -128,9 +128,12 @@ pub fn compare(
         for name in names {
             let [x, y, z] = [a, b, c].map(|part| part.and_then(|part| part.get(name)));
             let line = || format!("{number} <{}> {name}: {x:?} {y:?} {z:?}", shown["tag"]);
+            // A link whose address the page does not have yet shows as its text.
+            let mut later = with_answer.iter();
+            let linked = name == "text" && later.any(|new| new["tag"] == "a" && new.get(name) == y);
             // Of an element that the answer removes, nothing says what it
             // would show.
-            if c.is_some() && y != z && (a.is_none() || y != x) {
+            if c.is_some() && y != z && (a.is_none() || y != x) && !linked {
                 wrong.push(line());
             } else if c.is_none() || y != z {
                 missing.push(line());
@@ -196,6 +199,16 @@ mod tests {
                 found, class,
                 "{before:?} {predicted:?} {settled:?}: {detail:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_text_that_becomes_a_link_is_a_missing_part() {
+        for (link, class) in [("new", Class::Partly), ("other", Class::Different)] {
+            let mut settled = page(&["", link]);
+            settled[1].tag = "a".into();
+            let (found, detail) = compare(&page(&[]), &page(&["new"]), &settled);
+            assert_eq!(found, class, "{link}: {detail:?}");
         }
     }
 

@@ -2025,12 +2025,7 @@ impl BrowserBindings {
             });
         }
         policy.computed = demand.holds.computed();
-        let page = self.assets.entries[&demand.subscription.plan]
-            .installed
-            .verified();
-        if demand.holds.links_inside(&page) {
-            policy.links = demand.links.addresses();
-        }
+        policy.links = demand.links.addresses(&demand.holds);
         policy.members.clone_from(members);
         let children = self
             .assets

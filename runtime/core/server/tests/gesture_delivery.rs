@@ -21,10 +21,10 @@ mod bundle;
 mod collection_reads;
 #[path = "gesture_delivery/directory_rows.rs"]
 mod directory_rows;
-#[path = "support/gesture.rs"]
-mod gesture;
 #[path = "gesture_delivery/drawn_links.rs"]
 mod drawn_links;
+#[path = "support/gesture.rs"]
+mod gesture;
 #[path = "gesture_delivery/given_inputs.rs"]
 mod given_inputs;
 #[path = "gesture_delivery/hidden_fields.rs"]

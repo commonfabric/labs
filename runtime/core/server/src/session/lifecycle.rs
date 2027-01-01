@@ -21,8 +21,8 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    COMPACT_VIEWS, COMPUTED_LINKS, COMPUTED_VIEWS, ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce,
-    Open, PARTS, RELEASE_SESSION, Refused, TAB_LIST_CHANGES,
+    COMPACT_VIEWS, COMPUTED_LINKS, COMPUTED_VIEWS, ClientKind, Closing, Control, FIRST_DRAWING,
+    Limits, Nonce, Open, PARTS, RELEASE_SESSION, Refused, TAB_LIST_CHANGES,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
