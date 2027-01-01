@@ -546,7 +546,7 @@ export class RowClientHost {
   #eventValues = 0;
 
   /**
-   * The events for which the server lacked a value, with its answer. They wait
+   * The events for which the server lacks a value, with its answer. They wait
    * for the message that the core makes with the value.
    */
   readonly #lacking = new Map<string, EventOutcome>();
@@ -2151,10 +2151,16 @@ export class RowClientHost {
         return this.#enter(
           "deliver",
           () => core.deliver(control.finishMessage()),
-          () => {},
+          () => {
+            // For this server the core states again the events that name others.
+            if (eventValues === 3) return;
+            this.#dirty = true;
+            this.#requestPaint();
+          },
         );
       });
     }
+    const held = this.#pending.nameOthers(eventValues === 3);
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {
       // A sequence gap or a position reset keeps the socket session. Only
@@ -2177,6 +2183,15 @@ export class RowClientHost {
         });
       }
       this.#recoverJournal(reason !== "positionReset");
+    }
+    // The journal has started its recovery and sends nothing before its end.
+    for (const clientEventId of held) {
+      this.#lacking.set(clientEventId, {
+        kind: "rejected",
+        clientEventId,
+        reason: { class: "dependency" },
+      });
+      this.#outcome({ kind: "busy", clientEventId, retryAfterMs: Infinity });
     }
     this.#enqueue(() => {
       this.#subscribeAgain();
@@ -3228,7 +3243,7 @@ export class RowClientHost {
         reply.kind === "fault" || reply.kind === "unknown";
     }
     const origin = this.#activations.get(reply.clientEventId);
-    this.#activations.delete(reply.clientEventId);
+    if (reply.kind !== "busy") this.#activations.delete(reply.clientEventId);
     if (
       origin && reply.kind === "committed" && reply.opened &&
       insideAddress(reply.opened) && reply.result.kind === "value" &&
@@ -3659,8 +3674,13 @@ export class RowClientHost {
     const retryAt = this.#pending.flush(
       now,
       this.#reloadingSpaces,
-      (bytes, independentOf) =>
-        this.#options.transport.send(bytes, undefined, independentOf),
+      (bytes, independentOf, unanswered) =>
+        this.#options.transport.send(
+          bytes,
+          undefined,
+          independentOf,
+          unanswered,
+        ),
       { limit },
     );
     if (retryAt !== undefined) {

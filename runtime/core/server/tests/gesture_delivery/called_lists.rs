@@ -11,20 +11,21 @@ import { type Default, handler, type InstanceRef, type Members, pattern, type Pa
 interface Line { text: string }
 interface Pin {
   sent: Default<number, 0>;
+  open: Default<number, 1>;
   mark: PerSession<Default<string, "none">>;
   lines: PerSession<Default<Line[], []>>;
 }
 interface Card { title: string; take: Verb<void> }
 const write = handler<void, Pin>((_, s) => { s.lines.push({ text: "draft" }); });
 const take = handler<void, Pin>((_, s) => { TAKE });
-const save = handler<void, Pin>((_, s) => { s.sent = 10; SAVE });
+const save = handler<void, Pin>((_, s) => { SAVE s.sent = 10; });
 export const Note = pattern((s: PatternState<Pin>) => ({
   title: "Note", take: take(s),
-  [UI]: <div><b>{s.sent}</b><i>{s.lines.length}</i><code>{s.mark}</code><button onClick={write(s)}>Write</button><button onClick={save(s)}>Save</button></div>,
+  [UI]: <div><b>{s.sent}</b><i>{s.lines.length}</i><code>{s.mark}</code><span>{s.open}</span><button onClick={write(s)}>Write</button><button onClick={save(s)}>Save</button></div>,
 }));
 export const Poll = pattern((s: PatternState<Pin>) => ({
   title: "Poll", take: take(s),
-  [UI]: <div><b>{s.sent}</b><i>{s.lines.length}</i><code>{s.mark}</code><button onClick={write(s)}>Write</button><button onClick={save(s)}>Save</button></div>,
+  [UI]: <div><b>{s.sent}</b><i>{s.lines.length}</i><code>{s.mark}</code><span>{s.open}</span><button onClick={write(s)}>Write</button><button onClick={save(s)}>Save</button></div>,
 }));
 const Adapter = pattern((s: PatternState<{ item: InstanceRef<Card> }>) => ({ [UI]: <div>{s.item}</div> }));
 export const Gallery = pattern((_: PatternState<{}>) => {
@@ -67,6 +68,15 @@ fn committed(answer: &Delivery) {
     let outcome = &answer.outcome;
     assert!(
         matches!(outcome, Some(Outcome::Committed { .. })),
+        "{outcome:?}"
+    );
+}
+
+#[track_caller]
+fn unavailable(outcome: &Option<Outcome>) {
+    assert!(
+        matches!(outcome, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
+            if reason.class() == ReasonClass::Unavailable),
         "{outcome:?}"
     );
 }
@@ -151,11 +161,7 @@ async fn an_earlier_browser_cannot_lose_a_list_of_the_member() {
     app.reconnect_earlier(0).await;
     write(&mut app, 0, 0).await;
     let refused = app.fire(0, click("Note")).await.outcome;
-    assert!(
-        matches!(&refused, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
-            if reason.class() == ReasonClass::Unavailable),
-        "{refused:?}"
-    );
+    unavailable(&refused);
     assert_eq!(shown(&app, 0)[0], ["0", "1", "none"]);
     app.reconnect(0).await;
     committed(&app.fire(0, click("Note")).await);
@@ -282,8 +288,30 @@ async fn a_press_is_sent_again_with_its_values_if_the_server_lacks_them() {
     app.shutdown().await;
 }
 
-/// An event can name only events that its own session has sent. A session that does
-/// not name the feature can name none.
+/// The first press commits, and the server restarts before the page has the
+/// answer. The values that the press left are gone with it (DATA-24). The next
+/// press must not use the lines that the first one has already counted.
+#[tokio::test]
+async fn a_press_does_not_reuse_a_list_after_a_restart_lost_the_answer() {
+    let source = PAGE.replace("TAKE", EMPTY).replace("SEND", "item.take();");
+    let source = source.replace("SAVE", "");
+    let mut app = Harness::members(compile(&source), &[1, 2, 1], None).await;
+    write(&mut app, 2, 0).await;
+    let first = app.submit(2, click("Note"));
+    let second = app.submit(2, click("Note"));
+    app.miss_reply(&first).await;
+    let offline = app.go_offline().await;
+    let mut app = app.restart(compile(&source), &[1, 2]).await;
+    app.come_back(offline).await;
+    assert!(!app.ask(&first).await);
+    let refused = app.settle(second).await;
+    assert!(refused.restated.is_some());
+    unavailable(&refused.outcome);
+    assert_eq!(shown(&app, 2)[0][0], "1");
+    app.shutdown().await;
+}
+
+/// An event can name only events that its own session has sent.
 #[tokio::test]
 async fn a_press_gets_nothing_from_the_event_of_another_session() {
     for other in [1, 2] {
@@ -306,20 +334,45 @@ async fn a_press_gets_nothing_from_the_event_of_another_session() {
         lacks_a_value(&answer.outcome);
         app.shutdown().await;
     }
+}
 
-    let mut app = page(EMPTY, "item.take();").await;
-    write(&mut app, 0, 0).await;
+/// The next connection is to a server that reads no event that names others. The
+/// page sends the press with its values instead, or without them to a server that
+/// takes none.
+#[tokio::test]
+async fn an_earlier_server_gets_a_press_that_named_another_with_its_values() {
+    for called_values in [true, false] {
+        let mut app = page(EMPTY, "item.take();").await;
+        write(&mut app, 0, 0).await;
+        let first = app.submit(0, click("Note"));
+        let second = app.submit(0, click("Note"));
+        committed(&app.settle(first).await);
+        app.reconnect_without(0, called_values).await;
+        let second = app.restated(second);
+        let answer = app.settle(second).await;
+        if called_values {
+            committed(&answer);
+        } else {
+            unavailable(&answer.outcome);
+        }
+        assert_eq!(shown(&app, 0)[0], ["1", "0", "none"]);
+        app.shutdown().await;
+    }
+}
+
+/// What the first press left does not fit into the second one. The verb that reads
+/// it is refused, as it is for a text that the page has itself.
+#[tokio::test]
+async fn a_press_cannot_take_along_more_than_an_event_holds() {
+    let take = "s.sent = s.sent + s.mark.length; s.mark = \"x\".repeat(70000);";
+    let mut app = page(take, "item.take();").await;
     let first = app.submit(0, click("Note"));
     let second = app.submit(0, click("Note"));
     committed(&app.settle(first).await);
-    app.reconnect_earlier(0).await;
-    let refused = app.settle(second).await.outcome;
-    assert!(
-        matches!(&refused, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
-            if reason.class() == ReasonClass::Invalid),
-        "{refused:?}"
-    );
-    assert_eq!(shown(&app, 0)[0][0], "1");
+    let answer = app.settle(second).await;
+    assert!(answer.restated.is_some());
+    unavailable(&answer.outcome);
+    assert_eq!(shown(&app, 0)[0][0], "4");
     app.shutdown().await;
 }
 
@@ -345,6 +398,42 @@ async fn a_press_depends_on_a_press_of_the_member_that_it_calls() {
         assert_eq!(shown(&app, 0)[0][0], stored, "{save}");
         app.shutdown().await;
     }
+}
+
+/// The page gives up a press if one that it depends on was refused. A later press
+/// that names it does not wait for its answer.
+#[tokio::test]
+async fn a_press_goes_out_again_if_the_one_that_it_names_was_given_up() {
+    let take = "if (s.mark === \"none\") s.open = 1 - s.open; else s.mark = s.mark + \"+\"; \
+                s.sent = s.sent + 1; \
+                for (const line of s.lines) s.lines.remove(line);";
+    let save = "if (s.open === 0) throw new Error(\"closed\"); s.mark = \"saved\";";
+    let mut app = page_with(take, "item.take();", save).await;
+    write(&mut app, 0, 0).await;
+    let [saved, first, again, second] =
+        ["Save", "Note", "Save", "Note"].map(|name| app.submit(0, click(name).nth(0)));
+    let id = |press: &gesture::Submission| press.event.clone().unwrap().client_event_id;
+    let needs = |press: &gesture::Submission| press.event.clone().unwrap().dependencies;
+    assert_eq!(needs(&first), [id(&saved)]);
+    assert_eq!(needs(&second), [id(&again)]);
+
+    // The other tab closes the note, and opens it again after the first save.
+    let close = app.submit(2, click("Note"));
+    app.send(&close).await;
+    let closed = app.answer(&close).await;
+    assert!(matches!(closed, Outcome::Committed { .. }), "{closed:?}");
+    let refused = app.settle(saved).await.outcome;
+    assert!(
+        matches!(refused, Some(Outcome::Refused { .. })),
+        "{refused:?}"
+    );
+    committed(&app.fire(2, click("Note")).await);
+    committed(&app.settle(again).await);
+    let answer = app.settle(second).await;
+    committed(&answer);
+    assert!(answer.restated.is_some());
+    assert_eq!(shown(&app, 0)[0], ["11", "0", "saved+"]);
+    app.shutdown().await;
 }
 
 /// The verb writes only what everyone shares, so the next press does not wait.

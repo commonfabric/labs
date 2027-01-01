@@ -57,7 +57,7 @@ import {
   ReviewLabels,
   templateEvidence,
 } from "../src/trusted/interaction.ts";
-import { testDom } from "./dom.ts";
+import { testDom, trusted } from "./dom.ts";
 import { refusingCore } from "./refusing-core.fixture.ts";
 import {
   binding,
@@ -738,6 +738,27 @@ function fixture(
   };
 }
 
+/** Connects to a server with these features and sends the view again. */
+function reopen(transport: MemoryTransport, offers: Feature[]): void {
+  transport.welcome = {
+    kind: "welcome",
+    offers,
+    principal: "viewer",
+    expires: 1000n,
+    renewalNonce: empty,
+    retryWindowMs: 100n,
+    limits: { message: 100000, window: 100, eventsPerSecond: 10 },
+    token: empty,
+    serverSignature: empty,
+  };
+  transport.setConnected(true);
+  transport.receive(first(transport.subscriptions().at(-1)!, 1n));
+}
+
+const ROW_ADDRESS =
+  "cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL" +
+  "/cfrow1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
 describe("host", () => {
   it("gives the replacement page the title while a part stays open", async () => {
     const titles: (string | undefined)[] = [];
@@ -965,6 +986,9 @@ describe("host", () => {
         onRestated: (event) => restated.push(event),
       });
       f.show();
+      f.transport.setConnected(false);
+      reopen(f.transport, ["base", "called-values", "unanswered-events"]);
+      f.scheduler.paint();
       f.submit({ event: event("mine"), changes: [], unanswered });
       let seq = 2n;
       const answer = (outcomes: EventOutcome[], ...changes: Change[]) => {
@@ -997,6 +1021,28 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("waits for the core on a connection to a server that reads no such event", async () => {
+      const f = pressed(true);
+      f.answer([committed("mine")]);
+      f.transport.setConnected(false);
+      f.submit({ event: event("later"), changes: [], unanswered: true });
+      reopen(f.transport, ["base", "called-values"]);
+      f.scheduler.paint();
+      f.scheduler.advance(60000);
+      expect(f.eventValues).toEqual([3, 1]);
+      expect(f.transport.events()).toEqual([event("mine")]);
+      expect(f.outcomes).toEqual(["committed", "busy"]);
+
+      const stated = { ...event("later"), sessionValues: Uint8Array.of(9) };
+      f.stage([{ kind: "Restated", event: stated }]);
+      f.transport.receive(frame(2n));
+      f.scheduler.paint();
+      expect(f.restated).toEqual([stated]);
+      expect(f.transport.events()).toEqual([event("mine"), stated]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("is refused if it names no other event, or if the core gives it up", async () => {
       for (const unanswered of [false, true]) {
         const f = pressed(unanswered);
@@ -1015,6 +1061,37 @@ describe("host", () => {
       expect(f.outcomes).toEqual(["busy", "rejected"]);
       await f.host.close();
     });
+  });
+
+  it("opens the result of a press that the server did not run at first", async () => {
+    const opened: string[] = [];
+    const f = fixture(undefined, {
+      renderer: { onOpenAddress: (address) => opened.push(address) },
+    });
+    f.show();
+    f.gestures.push({ event: event("mine"), changes: [], subId: 1 });
+    const button = f.root.elements("button")[0]!;
+    button.dispatch(trusted(new CustomEvent("click"), button));
+    const { clientEventId } = event("mine");
+    f.transport.receive(
+      frame(2n, [{ kind: "busy", clientEventId, retryAfterMs: 5 }]),
+    );
+    expect(opened).toEqual([]);
+    f.transport.receive(frame(3n, [{
+      kind: "committed",
+      clientEventId,
+      generation: 1n,
+      positions: { space: 11n },
+      result: {
+        kind: "value",
+        value: { kind: "ref", value: ROW_ADDRESS.slice(-64) },
+      },
+      minted: [],
+      opened: ROW_ADDRESS,
+    }]));
+    expect(opened).toEqual([ROW_ADDRESS]);
+    expect(f.errors).toEqual([]);
+    await f.host.close();
   });
 
   describe("texts that a component has sent", () => {
@@ -2901,22 +2978,9 @@ describe("host", () => {
 
     it("tells the core on each connection which values of an event the server reads", () => {
       const f = fixture();
-      const welcome = (offers: Feature[]) => ({
-        kind: "welcome" as const,
-        offers,
-        principal: "viewer",
-        expires: 1000n,
-        renewalNonce: empty,
-        retryWindowMs: 100n,
-        limits: { message: 100000, window: 100, eventsPerSecond: 10 },
-        token: empty,
-        serverSignature: empty,
-      });
       const reconnect = (offers: Feature[]) => {
         f.transport.setConnected(false);
-        f.transport.welcome = welcome(offers);
-        f.transport.setConnected(true);
-        f.transport.receive(first(f.transport.subscriptions().at(-1)!, 1n));
+        reopen(f.transport, offers);
       };
 
       f.show();

@@ -526,7 +526,7 @@ impl Deployment {
         let compact_views = supports(COMPACT_VIEWS);
         let failed_parts = supports("failed-parts");
         let called_values = supports("called-values");
-        let unanswered_events = supports(UNANSWERED_EVENTS);
+        let unanswered_events = called_values && supports(UNANSWERED_EVENTS);
         let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);

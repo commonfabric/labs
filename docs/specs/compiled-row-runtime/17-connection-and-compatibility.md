@@ -175,7 +175,7 @@ named features.
   With `unanswered-events`, an event can name earlier events of the session that
   the page has no answer to yet, and the server puts in the values per tab that
   they left (CLIENT-53). Without it the page waits for those answers first. The
-  feature has a meaning only together with `called-values`.
+  server offers it only to a session that also understands `called-values`.
   An engine client that lists `first-drawing` draws the change list of a
   `first` before its core has rendered
   ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in

@@ -533,11 +533,19 @@ struct Sent {
     event: Event,
     /// The earlier events that have no answer yet.
     after: Vec<Unanswered>,
-    /// The server lacks what an earlier event left, and needs the values.
+    /// The server lacks what an earlier event left, or reads no event that names
+    /// others. It needs the values.
     again: bool,
 }
 
 impl Pending {
+    /// Whether the event can have changed the tab in a way that only results of
+    /// the server's run would show.
+    fn lacks_results(&self) -> bool {
+        let changes_tab = self.changes_tab || !self.session_writes.is_empty();
+        !self.known && changes_tab && !self.projected
+    }
+
     /// A loop gives several creations the same place. Even a unique
     /// element match cannot authorize a gesture sent before confirmation.
     fn unresolved(
@@ -969,9 +977,17 @@ impl BrowserCore {
 
     /// Says whether the server of the current session offers
     /// `unanswered-events`. To an earlier server an event goes only with all its
-    /// values (CLIENT-53).
+    /// values (CLIENT-53). That includes the events that name others already.
     pub fn name_unanswered_events(&mut self, offered: bool) {
         self.unanswered_events = offered;
+        if !offered {
+            for event in &mut self.pending {
+                if let Some(sent) = &mut event.sent {
+                    sent.again = true;
+                }
+            }
+            self.state_again();
+        }
     }
 
     /// Marks the start of a new socket session before its first delivery.
@@ -1526,10 +1542,23 @@ impl BrowserCore {
         for (index, result) in called {
             self.called_session(index, result);
         }
+        // This browser also gives up the events that depend on a rejected one.
+        for entry in &self.pending {
+            let mut needs = entry.dependencies.iter();
+            if !undisclosed.contains(&entry.id) && needs.any(|id| rejected.contains_key(id)) {
+                let reason = || Reason::new(ReasonClass::Dependency);
+                rejected.entry(entry.id.clone()).or_insert_with(reason);
+            }
+        }
         let settled = completed.iter().chain(&undisclosed).chain(rejected.keys());
         for id in settled {
             let results: Vec<_> = returned.iter().filter(|left| left.event == *id).collect();
-            self.answer_named(id, &results, &plans);
+            let lost = !rejected.contains_key(id)
+                && results.is_empty()
+                && (undisclosed.contains(id)
+                    || answers.contains(id)
+                    || (self.pending.iter()).any(|event| event.id == *id && event.lacks_results()));
+            self.answer_named(id, (!lost).then_some(&results[..]), &plans);
         }
         let mut pending = Vec::new();
         // The loop below discards the allocations of rejected events.
@@ -1537,14 +1566,7 @@ impl BrowserCore {
         if !self.waiting.is_empty() && (!rejected.is_empty() || !undisclosed.is_empty()) {
             for entry in &self.pending {
                 if !undisclosed.contains(&entry.id) && !rejected.contains_key(&entry.id) {
-                    if !entry
-                        .dependencies
-                        .iter()
-                        .any(|id| rejected.contains_key(id))
-                    {
-                        continue;
-                    }
-                    rejected.insert(entry.id.clone(), Reason::new(ReasonClass::Dependency));
+                    continue;
                 }
                 let mut lost = entry.varied.clone().unwrap_or_default();
                 lost.extend(entry.allocations.keys().copied());
@@ -1606,8 +1628,7 @@ impl BrowserCore {
                     for overlay in &mut self.session_local {
                         overlay.doubt(&entry);
                     }
-                    let changes_tab = entry.changes_tab || !entry.session_writes.is_empty();
-                    if !entry.known && changes_tab && !entry.projected {
+                    if entry.lacks_results() {
                         if answers.contains(&entry.id) {
                             // Replaying on the new baseline can count this press
                             // twice. Keep the tab as it was before it (CLIENT-144).
@@ -3360,7 +3381,7 @@ impl BrowserCore {
             }
         });
         for id in &retired {
-            self.answer_named(id, &[], &PlanMap::default());
+            self.answer_named(id, None, &PlanMap::default());
         }
         self.state_again();
         self.subscriptions.unsubscribe(id, &mut self.staged);
@@ -3619,14 +3640,14 @@ impl BrowserCore {
         })
     }
 
-    /// Puts what the event `id` left into the later events that name it. It
-    /// changed nothing if there are no `results`. An event that is no longer
-    /// pending gets no answer here, so what it left stays unknown.
+    /// Puts what the event `id` left into the later events that name it. Without
+    /// `results` this browser cannot know what that is, and the later events have
+    /// no value there. The same holds for an event that is no longer pending.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn answer_named(
         &mut self,
         id: &[u8],
-        results: &[&SessionResult],
+        results: Option<&[&SessionResult]>,
         plans: &PlanMap<PlanHash, SharedPlan>,
     ) {
         let mut pending = self.pending.iter();
@@ -3647,17 +3668,19 @@ impl BrowserCore {
             let sent = self.pending[index].sent.as_mut();
             let sent = sent.expect("an event that names others");
             let named = sent.after.remove(at);
-            if sender.is_some() && results.is_empty() {
+            let known = sender.is_some() && results.is_some();
+            let results = results.into_iter().flatten();
+            let results: Vec<_> = results.map(|&left| left.clone()).collect();
+            if known && results.is_empty() {
                 continue;
             }
-            let results: Vec<_> = results.iter().map(|&left| left.clone()).collect();
             let held = results.iter().filter_map(|left| plans.get(&left.plan));
             let held: Vec<_> = held.map(|plan| plan.verified()).collect();
             let held = held.iter().map(|plan| (plan.hash(), plan.executable()));
             let held = held.collect();
             let values = &mut sent.event.spare_values;
             let labels = &mut self.labels;
-            let answered = sender.is_some_and(|sender| {
+            let answered = sender.filter(|_| known).is_some_and(|sender| {
                 let of = (sender, own);
                 (values.answer(&named, &results, of, partition, &held, labels)).is_ok()
             });
@@ -3667,8 +3690,8 @@ impl BrowserCore {
         }
     }
 
-    /// Sends the events again for which the server lacked a value, once this
-    /// browser has the answers that they name.
+    /// Sends the events again for which the server lacked a value or that it
+    /// cannot read, once this browser has the answers that they name.
     fn state_again(&mut self) {
         for index in 0..self.pending.len() {
             let sent = &mut self.pending[index].sent;
@@ -3676,6 +3699,9 @@ impl BrowserCore {
                 continue;
             }
             let mut event = sent.take().expect("an event to send").event;
+            if !self.called_values {
+                event.spare_values = TabValues::default();
+            }
             let mut fields = event.spare_values.fields.clone();
             fields.extend(event.session_values.fields.clone());
             event.provenance.fields = self.stated_fields(&fields);

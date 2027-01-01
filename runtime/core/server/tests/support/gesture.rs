@@ -338,16 +338,16 @@ impl Viewer {
             page: None,
             restated: None,
         };
-        viewer.offer_event_values(true);
+        viewer.offer_event_values(3);
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
     }
 
-    /// Says to the core whether the server offers `called-values` and
-    /// `unanswered-events`, as the host of a page does.
-    fn offer_event_values(&mut self, offered: bool) {
+    /// Says to the core whether the server offers `called-values` (1), and also
+    /// `unanswered-events` (3), as the host of a page does.
+    fn offer_event_values(&mut self, offered: u8) {
         let mut control = b"CRAB\x01\x48\x05\0\0\0".to_vec();
-        control.extend([if offered { 3 } else { 0 }, 0, 0, 0, 0]);
+        control.extend([offered, 0, 0, 0, 0]);
         assert!(success(&self.core.deliver(&control)).is_empty());
     }
 
@@ -1364,6 +1364,15 @@ impl Harness {
         self.viewers[submission.actor].answer(event).await
     }
 
+    /// An event as the page sends it once it has the values that the server
+    /// lacked.
+    #[allow(dead_code)]
+    pub fn restated(&mut self, mut submission: Submission) -> Submission {
+        let restated = self.viewers[submission.actor].restated.take();
+        submission.event = Some(restated.expect("a restated event"));
+        submission
+    }
+
     /// Lets a viewer send each press at once, as the page of an older build
     /// does (CLIENT-141).
     #[allow(dead_code)]
@@ -1632,12 +1641,21 @@ impl Harness {
     /// browser or the server.
     #[allow(dead_code)]
     pub async fn reconnect_earlier(&mut self, index: usize) {
+        self.reconnect_without(index, false).await;
+    }
+
+    /// Continues the same page on a session without `unanswered-events`.
+    #[allow(dead_code)]
+    pub async fn reconnect_without(&mut self, index: usize, called_values: bool) {
         let held = self.viewers[index].held.clone();
         let values = self.resumed(index);
         let current = values.is_none().then_some(self.viewers[index].positions);
         let url = format!("ws://{}/ws", self.addr);
-        let socket = authenticate_earlier(url, self.viewers[index].signer).await;
-        self.replace(index, socket, false).await;
+        let mut features = vec!["base".into()];
+        features.extend(called_values.then(|| "called-values".to_string()));
+        let signer = self.viewers[index].signer;
+        let (socket, _) = open_with_features(url, signer, browser(), None, features).await;
+        self.replace(index, socket, u8::from(called_values)).await;
         self.subscribe(index, held, values, current, true).await;
     }
 
@@ -1669,12 +1687,12 @@ impl Harness {
     async fn connect(&mut self, index: usize) {
         let viewer = &self.viewers[index];
         let socket = open_page(self.addr, viewer.signer, &viewer.chain).await;
-        self.replace(index, socket, true).await;
+        self.replace(index, socket, 3).await;
     }
 
     /// Replaces the connection of a page. Its server can offer `called-values`
     /// and `unanswered-events`.
-    async fn replace(&mut self, index: usize, mut socket: Socket, event_values: bool) {
+    async fn replace(&mut self, index: usize, mut socket: Socket, event_values: u8) {
         if self.viewers[index].connected {
             self.disconnect(index).await;
         }

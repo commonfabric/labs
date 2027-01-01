@@ -31,10 +31,8 @@ pub(in crate::directory) enum Named {
         session_values: Vec<u8>,
         statement: Vec<u8>,
     },
-    /// An earlier event still waits for another space.
-    Waits,
     /// This server does not have what an earlier event left. The page has it, or
-    /// gets it with the answer.
+    /// gets it with the answer. That answer can wait for another space.
     Lacks,
 }
 
@@ -75,15 +73,14 @@ impl Live {
         let mut limits = Stated::default();
         for named in named.iter().filter(|_| !ended) {
             let id = &named.event;
-            let known = peer.ids.lock().unwrap();
-            let known = known.predecessor(self.core.space_id(), id);
+            let known = {
+                let ids = peer.ids.lock().unwrap();
+                ids.predecessor(self.core.space_id(), id)
+            };
             let Some(at) = known.filter(|_| *id != message.client_event_id) else {
                 return Ok(Named::Lacks);
             };
             let target = EventMessage::target_for(at.instance, at.handler, at.owning_row);
-            if self.waits_for_call(peer, &target, id)? {
-                return Ok(Named::Waits);
-            }
             let store = self.core.store();
             let Some(mut receipt) = store.space_receipt(actor, at, id)? else {
                 return Ok(Named::Lacks);
@@ -95,10 +92,12 @@ impl Live {
                 &mut receipt,
                 Some(&self.application.plans),
             )?;
-            // Any other outcome left nothing that this session may learn.
-            let Disposition::Committed { .. } = receipt.disposition else {
-                continue;
-            };
+            match receipt.disposition {
+                Disposition::Committed { .. } => {}
+                // Whether it changed the tab is not for this session to learn.
+                Disposition::Undisclosed => return Ok(Named::Lacks),
+                _ => continue,
+            }
             let kept = answers.find(&Asked {
                 signer: peer.verified.signer().digest(),
                 space: self.core.space_id(),

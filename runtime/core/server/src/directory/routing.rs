@@ -5466,10 +5466,6 @@ impl Shared {
                     event.statement = statement;
                     None
                 }
-                // The event before it runs, so this one waits.
-                Named::Waits => Some(crate::protocol::Outcome::Busy {
-                    retry_after_ms: peer.limits.retry_after_ms,
-                }),
                 // The page sends the event again with its own values.
                 Named::Lacks => Some(crate::queue::rejected(ReasonClass::Dependency)),
             };

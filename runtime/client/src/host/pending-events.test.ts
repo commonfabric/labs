@@ -161,6 +161,93 @@ describe("pending-events", () => {
     expect(saved?.map(({ bytes }) => bytes)).toEqual([message]);
   });
 
+  describe("an event that names an earlier one", () => {
+    /** Queues the first and the second event, which names the first. */
+    function naming() {
+      const queue = new PendingEvents();
+      const [first, second, other] = events();
+      const named = { ...second, dependencies: [] };
+      const stated = { ...named, sessionValues: Uint8Array.of(9) };
+      const wire: EventMessage[] = [];
+      return {
+        queue,
+        first,
+        named,
+        stated,
+        other: { ...other, space: first.space },
+        add: () => {
+          queue.add(1, first);
+          queue.add(1, named, undefined, undefined, [], true);
+        },
+        flush(now = 1) {
+          wire.length = 0;
+          queue.flush(now, new Map(), (bytes) => {
+            const message = decodeClientMessage(bytes);
+            if (message.kind === "event") wire.push(message);
+            return true;
+          });
+          return [...wire];
+        },
+      };
+    }
+
+    it("is not sent twice before the first answer to it", () => {
+      const { queue, first, named, stated, other, add, flush } = naming();
+      add();
+      queue.add(1, other);
+      expect(flush()).toEqual([first, named, other]);
+      const { clientEventId } = first;
+      queue.settle([{ kind: "busy", clientEventId, retryAfterMs: 5 }], 1);
+      expect(flush(10)).toEqual([first, other]);
+
+      const lacks = {
+        kind: "rejected",
+        clientEventId: named.clientEventId,
+        reason: { class: "dependency" },
+      } as const;
+      queue.settle([queue.read(lacks)], 10);
+      expect(flush(60_000)).toEqual([]);
+      expect(queue.restate(stated)).toBe(true);
+      expect(flush(60_000)).toEqual([stated, other]);
+      expect(queue.read(lacks)).toBe(lacks);
+    });
+
+    it("waits for all its values if the server reads no such event", () => {
+      const { queue, first, named, stated, other, add, flush } = naming();
+      add();
+      expect(flush()).toEqual([first, named]);
+      queue.disconnect([]);
+      expect(queue.nameOthers(false)).toEqual([named.clientEventId]);
+      queue.resend();
+      const { clientEventId } = named;
+      queue.add(1, other, undefined, undefined, [clientEventId]);
+      expect(flush()).toEqual([first, other]);
+
+      // It still waits on the connection after that one.
+      queue.disconnect([]);
+      queue.resend();
+      expect(flush()).toEqual([first, other]);
+      expect(queue.restate(stated)).toBe(true);
+      expect(flush()).toEqual([stated]);
+      expect(queue.nameOthers(false)).toEqual([]);
+    });
+
+    it("waits also if the page makes it after it knows the server", () => {
+      const { queue, first, named, stated, add, flush } = naming();
+      queue.nameOthers(false);
+      add();
+      expect(flush()).toEqual([first]);
+      expect(queue.restate(stated)).toBe(true);
+      expect(flush()).toEqual([stated]);
+
+      const later = naming();
+      later.queue.nameOthers(false);
+      later.queue.nameOthers(true);
+      later.add();
+      expect(later.flush()).toEqual([first, named]);
+    });
+  });
+
   it("keeps an event with an unknown answer until the next session, and sends the later ones (T-CONN-19)", () => {
     const queue = new PendingEvents();
     const [first, ...later] = events();

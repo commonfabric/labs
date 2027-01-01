@@ -379,6 +379,30 @@ async fn a_signed_session_learns_the_membership_format_even_with_custom_offers()
     server.shutdown().await;
 }
 
+/// An event that names others carries values of called instances (CLIENT-53).
+#[tokio::test]
+async fn a_session_can_name_unanswered_events_only_with_called_values() {
+    use commonfabric_core_protocol::session::UNANSWERED_EVENTS;
+    let server = Server::start().await;
+    server.sessions.set_features(Features {
+        offers: vec!["base".into()],
+        requires: vec!["base".into()],
+    });
+    for called_values in [false, true] {
+        let (mut socket, mut open) = server.challenge().await;
+        open.understands.push(UNANSWERED_EVENTS.into());
+        if called_values {
+            open.understands.push("called-values".into());
+        }
+        let Control::Welcome { offers, .. } = exchange(&mut socket, open).await else {
+            panic!("expected a session");
+        };
+        let named = offers.iter().any(|name| name == UNANSWERED_EVENTS);
+        assert_eq!(named, called_values);
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn compact_withdrawal_closes_signed_sessions_and_refuses_new_ones() {
     use commonfabric_core_server::lifecycle::D52_COMPACT;

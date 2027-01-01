@@ -1003,12 +1003,15 @@ fn a_press_waits_only_for_a_value_that_it_reads() {
     }
 }
 
-/// To a server that fills in what an earlier press left, the next press goes out
-/// at once (CLIENT-53). It names the field that the earlier one can still change.
-/// If the server lacks the value, the browser sends the same press again with it.
-#[test]
-fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
-    let source = r#"
+/// A page whose button calls the verb `post` of a board. The same tab has the
+/// board open too.
+struct BesideBoard {
+    board: First,
+    plan: ExecutablePlan,
+}
+
+impl BesideBoard {
+    const PAGE: &str = r#"
     import { handler, type InstanceRef, pattern, type PatternState, UI, type Verb }
         from "@commonfabric/pattern-language";
     interface Page { board?: InstanceRef<{ post: Verb<void> }> }
@@ -1020,7 +1023,9 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
         [UI]: <button onClick={send(s)}>Send</button>,
     }));
     "#;
-    let board = r#"
+
+    /// The verb uses up the draft.
+    const BOARD: &str = r#"
     import { type Default, handler, pattern, type PatternState, type PerSession, UI }
         from "@commonfabric/pattern-language";
     interface Board {
@@ -1036,32 +1041,89 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
         [UI]: <cf-input value={s.draft} oncf-input={edit(s)} />,
     }));
     "#;
-    let (mut board, compiled) = draft(board, |_| {});
-    board.sequence = 2;
-    board.subscription.id = 2;
-    board.subscription.instance = vec![8; 32];
-    let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    let labels = LabelDictionary::new();
-    let open = |known: bool| {
-        let (mut core, page) = mount_draft(source, |_| {});
-        core.first(board.clone()).unwrap();
+
+    fn new() -> Self {
+        let (mut board, compiled) = draft(Self::BOARD, |_| {});
+        board.sequence = 2;
+        board.subscription.id = 2;
+        board.subscription.instance = vec![8; 32];
+        Self {
+            board,
+            plan: decode_executable(&compiled.plan_bytes).unwrap(),
+        }
+    }
+
+    /// Opens both with a typed draft. `known` says whether the server takes an
+    /// event that names others. Returns the mounts of the page and the board.
+    fn open(&self, known: bool) -> (BrowserCore, u32, u32) {
+        let (mut core, page) = mount_draft(Self::PAGE, |_| {});
+        core.first(self.board.clone()).unwrap();
         let mounted = core.tick(1.).unwrap().changes;
-        let editor = mounted.iter().find_map(|change| match change {
+        let board = mounted.iter().find_map(|change| match change {
             Change::Mount { instance, .. } => Some(*instance),
             _ => None,
         });
         core.send_called_values(true);
         core.name_unanswered_events(known);
-        core.submit(typed(editor.unwrap(), "typed"), 2.).unwrap();
-        (core, page, editor.unwrap())
-    };
-    let stated = |event: &Event| {
-        let mut fields = event.spare_values.fields.values();
-        fields.find_map(|value| match &*value.value {
-            Value::Text(text) => Some(String::from_utf16(&text.to_utf16()).unwrap()),
-            _ => None,
-        })
-    };
+        core.submit(typed(board.unwrap(), "typed"), 2.).unwrap();
+        (core, page, board.unwrap())
+    }
+
+    /// The event `id` committed, and the verb left `text` as the draft.
+    fn leaves(&self, sequence: u64, id: &[u8], text: &str) -> Frame {
+        let labels = LabelDictionary::new();
+        let mut relations = self.plan.relations.iter();
+        let tab = relations.find(|(_, def)| def.scope == Scope::PerSession);
+        let (&relation, def) = tab.unwrap();
+        let (&field, def) = def.fields.first_key_value().unwrap();
+        let text = Datum::new(Value::Text(text.into()), labels.public());
+        let value = views::Field::pack(&self.plan, &def.ty, &text, &labels).unwrap();
+        let result = SessionResult {
+            event: id.to_vec(),
+            called: Some([8; 32]),
+            plan: self.board.subscription.plan,
+            changes: TabChanges {
+                fields: Some(vec![(FieldUse { relation, field }, value)]),
+                ..Default::default()
+            },
+        };
+        let mut frame = settled(sequence, id.to_vec(), Outcome::Committed);
+        frame.deltas.push(session_delta(sequence, vec![result]));
+        frame
+    }
+}
+
+/// The text that an event states for a called instance.
+fn stated(event: &Event) -> Option<String> {
+    let mut fields = event.spare_values.fields.values();
+    fields.find_map(|value| match &*value.value {
+        Value::Text(text) => Some(String::from_utf16(&text.to_utf16()).unwrap()),
+        _ => None,
+    })
+}
+
+/// The server lacks a value that the event `id` reads.
+fn lacking(sequence: u64, id: &[u8]) -> Frame {
+    let reason = Reason::new(ReasonClass::Dependency);
+    settled(sequence, id.to_vec(), Outcome::NotRun(reason))
+}
+
+fn restated(batch: RenderBatch) -> Vec<Event> {
+    let changes = batch.changes.into_iter();
+    let events = changes.filter_map(|change| match change {
+        Change::Restated { event } => Some(*event),
+        _ => None,
+    });
+    events.collect()
+}
+
+/// To a server that fills in what an earlier press left, the next press goes out
+/// at once (CLIENT-53). It names the field that the earlier one can still change.
+/// If the server lacks the value, the browser sends the same press again with it.
+#[test]
+fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
+    let beside = BesideBoard::new();
+    let open = |known| beside.open(known);
 
     // A server of an earlier version gets no such event.
     let (mut core, page, _) = open(false);
@@ -1077,10 +1139,6 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
     assert!(next.session_values.after.is_empty());
     assert_eq!(stated(&next).as_deref(), Some("newer"));
 
-    let not_run = |id: &[u8]| {
-        let reason = Reason::new(ReasonClass::Dependency);
-        settled(0, id.to_vec(), Outcome::NotRun(reason))
-    };
     for (saved, asked_first) in [(true, false), (true, true), (false, false), (false, true)] {
         let what = (saved, asked_first);
         let (mut core, page, _) = open(true);
@@ -1094,41 +1152,17 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
         };
         assert_eq!(named.event, first.id, "{what:?}");
         assert!(named.lists.is_empty(), "{what:?}");
-        let (key, field) = named.fields.first().unwrap();
         assert_eq!(named.fields.len(), 1, "{what:?}");
 
         let answer = |sequence| {
-            let outcome = if saved {
-                Outcome::Committed
-            } else {
-                Outcome::Refused(Reason::new(ReasonClass::Handler))
-            };
-            let mut frame = settled(sequence, first.id.clone(), outcome);
             if saved {
-                let ty = &plan.relations[&key.relation].fields[field].ty;
-                let text = Datum::new(Value::Text("left".into()), labels.public());
-                let slot = FieldUse {
-                    relation: key.relation,
-                    field: *field,
-                };
-                let value = views::Field::pack(&plan, ty, &text, &labels).unwrap();
-                let result = SessionResult {
-                    event: first.id.clone(),
-                    called: Some([8; 32]),
-                    plan: board.subscription.plan,
-                    changes: TabChanges {
-                        fields: Some(vec![(slot, value)]),
-                        ..Default::default()
-                    },
-                };
-                frame.deltas.push(session_delta(sequence, vec![result]));
+                beside.leaves(sequence, &first.id, "left")
+            } else {
+                let refused = Outcome::Refused(Reason::new(ReasonClass::Handler));
+                settled(sequence, first.id.clone(), refused)
             }
-            frame
         };
-        let asked = |sequence| Frame {
-            sequence,
-            ..not_run(&next.id)
-        };
+        let asked = |sequence| lacking(sequence, &next.id);
         let frames = if asked_first {
             [asked(3), answer(4)]
         } else {
@@ -1138,11 +1172,7 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
         for (time, frame) in frames.into_iter().enumerate() {
             assert!(again.is_empty(), "{what:?}");
             core.frame(frame).unwrap();
-            let batch = core.tick(5. + time as f64).unwrap();
-            again.extend(batch.changes.into_iter().filter_map(|change| match change {
-                Change::Restated { event } => Some(event),
-                _ => None,
-            }));
+            again.extend(restated(core.tick(5. + time as f64).unwrap()));
         }
         let [again] = &again[..] else {
             panic!("{what:?}: {again:?}");
@@ -1153,16 +1183,94 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
         assert_eq!(stated(again).as_deref(), Some(draft), "{what:?}");
 
         // The event names no other one now, so a second refusal is final.
-        core.frame(Frame {
-            sequence: 5,
-            ..not_run(&next.id)
-        })
-        .unwrap();
+        core.frame(lacking(5, &next.id)).unwrap();
         let batch = core.tick(8.).unwrap();
         let refused = batch.changes.iter().any(
             |change| matches!(change, Change::Refused { event: Some(id), .. } if *id == next.id),
         );
         assert!(refused, "{what:?}");
+    }
+}
+
+/// The browser asked what became of the earlier press, and got only that it
+/// committed. The next press must not use the draft from before it (CLIENT-53).
+#[test]
+fn a_press_does_not_state_a_draft_that_a_press_without_values_has_used() {
+    let refused = Outcome::Refused(Reason::new(ReasonClass::Handler));
+    let beside = BesideBoard::new();
+    for (what, outcome, asked, draft) in [
+        ("asked", Outcome::Committed, true, None),
+        ("undisclosed", Outcome::Undisclosed, true, None),
+        // The server says what a verb left in the tab. This one left nothing.
+        ("answered", Outcome::Committed, false, Some("typed")),
+        ("refused", refused, true, Some("typed")),
+    ] {
+        let (mut core, page, _) = beside.open(true);
+        let first = core.submit(click(page), 3.).unwrap().event.unwrap();
+        let next = core.submit(click(page), 4.).unwrap().event.unwrap();
+        assert_eq!(next.session_values.after[0].event, first.id, "{what}");
+        let frame = settled(3, first.id, outcome);
+        core.frame_from_host(frame, vec![], Default::default(), Some(&[asked]))
+            .unwrap();
+        core.frame(lacking(4, &next.id)).unwrap();
+        let again = restated(core.tick(5.).unwrap());
+        assert_eq!(again.len(), 1, "{what}");
+        assert_eq!(stated(&again[0]).as_deref(), draft, "{what}");
+    }
+}
+
+/// The server lacks what the second of three presses left. Each later one goes out
+/// again with what the one before it left.
+#[test]
+fn a_press_waits_for_the_values_of_one_that_is_itself_sent_again() {
+    let beside = BesideBoard::new();
+    let (mut core, page, _) = beside.open(true);
+    let ids = [3., 4., 5.].map(|time| {
+        let event = core.submit(click(page), time).unwrap().event.unwrap();
+        event.id
+    });
+    let mut next = |time: f64, frame| {
+        core.frame(frame).unwrap();
+        let events = restated(core.tick(time).unwrap()).into_iter();
+        let events = events.map(|event| (event.id.clone(), stated(&event).unwrap()));
+        events.collect::<Vec<_>>()
+    };
+    assert_eq!(next(6., lacking(3, &ids[2])), []);
+    assert_eq!(next(7., lacking(4, &ids[1])), []);
+    let again = next(8., beside.leaves(5, &ids[0], "first"));
+    assert_eq!(again, [(ids[1].clone(), "first".to_string())]);
+    let again = next(9., beside.leaves(6, &ids[1], "second"));
+    assert_eq!(again, [(ids[2].clone(), "second".to_string())]);
+}
+
+/// The next connection can be to an earlier server, which reads no event that names
+/// others. Each such event is stated again, at once or with the answer that it needs.
+#[test]
+fn an_earlier_server_gets_the_values_of_an_event_that_named_others() {
+    let beside = BesideBoard::new();
+    for (answered, called_values) in [(true, true), (false, true), (true, false)] {
+        let what = (answered, called_values);
+        let (mut core, page, _) = beside.open(true);
+        let first = core.submit(click(page), 3.).unwrap().event.unwrap();
+        let next = core.submit(click(page), 4.).unwrap().event.unwrap();
+        let mut answer = Some(beside.leaves(3, &first.id, "left"));
+        if answered {
+            core.frame(answer.take().unwrap()).unwrap();
+            assert!(restated(core.tick(5.).unwrap()).is_empty(), "{what:?}");
+        }
+        core.send_called_values(called_values);
+        core.name_unanswered_events(false);
+        let mut again = restated(core.tick(6.).unwrap());
+        assert_eq!(again.len(), usize::from(answered), "{what:?}");
+        if let Some(answer) = answer {
+            core.frame(answer).unwrap();
+            again = restated(core.tick(7.).unwrap());
+        }
+        assert_eq!(again.len(), 1, "{what:?}");
+        assert_eq!(again[0].id, next.id, "{what:?}");
+        assert!(again[0].session_values.after.is_empty(), "{what:?}");
+        let draft = called_values.then_some("left");
+        assert_eq!(stated(&again[0]).as_deref(), draft, "{what:?}");
     }
 }
 

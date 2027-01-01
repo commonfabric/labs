@@ -1274,18 +1274,31 @@ server's durable store (DATA-24).
     what this session may see.
   - An earlier event that was refused left nothing. The values that the new event
     carries stay.
-  - If an earlier event still waits for another space, the new one is answered
-    `busy`.
-  - If the server does not have what an earlier event left, for example after a
-    restart, it does not run the new event. The same applies if it kept nothing
-    because no handler that ran for the earlier event can change a value of the
-    tab. It answers `rejected` with the reason `dependency` and keeps no outcome.
-    The browser takes this answer as a question. It keeps the event pending and
+  - If the server does not have what an earlier event left, it does not run the
+    new event. This is so after a restart, and while the earlier event still
+    waits for another space. The same applies if it kept nothing because no
+    handler that ran for the earlier event can change a value of the tab. It
+    answers `rejected` with the reason `dependency` and keeps no outcome. The
+    browser takes this answer as a question. It keeps the event pending and
     waits for the outstanding answers. Then it sends the event again with the
-    same identifier. This message has all values and names no other event. The
-    answer to it is final. If no page is left that holds the values, the first
-    answer is final too, and the change does not happen. This is the case after
-    a reload and when the view was closed.
+    same identifier. This message names no other event, and the answer to it is
+    final. If no page is left that holds the values, the first answer is final
+    too, and the change does not happen. This is the case after a reload and when
+    the view was closed.
+
+  An event that the browser sends again states the open fields and lists as the
+  answers left them. An answer that comes without what its event left, for
+  example because the server restarted in between, does not say that the event
+  left nothing. The browser then states the open fields and lists of that event
+  as unavailable, and so it does if the view of the earlier event was closed
+  before its answer. A verb that reads one of them is refused as unavailable.
+  An event that the browser gave up, because one that it depends on was refused,
+  left nothing.
+
+  The browser sends no second copy of an event that names others while the first
+  has no answer on the connection. If a new connection reaches a server that does
+  not offer `unanswered-events`, the browser does not send such an event as it
+  is. It waits for the outstanding answers and sends the event with its values.
 
   A new gesture waits in the core for the answer, as CLIENT-141 says, in these
   cases:
@@ -1304,11 +1317,11 @@ server's durable store (DATA-24).
   `called-values` (CONN-5). In a session without this feature, the server cannot
   know what the tab has changed. It then refuses the event as unavailable if a
   called verb reads a field or a list of an instance that the browser draws.
-  An event that waits for its answer is sent again with the same bytes. If the
-  tab then reaches a server that does not offer the feature, that server
-  refuses an event with such values as invalid. The change does not happen,
-  the page says that the action could not be completed, and a new press goes
-  without the values.
+  An event that waits for its answer and names no other event is sent again with
+  the same bytes. If the tab then reaches a server that does not offer
+  `called-values`, that server refuses an event with such values as invalid. The
+  change does not happen, the page says that the action could not be completed,
+  and a new press goes without the values.
 - **CLIENT-140.** With the feature `event-provenance` (CONN-5), an `event`
   states where the control was and where its values are from. The place is the
   subscription, the template with its nested patterns and its row, the number of
