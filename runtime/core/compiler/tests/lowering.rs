@@ -7270,6 +7270,7 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
 <cf-separator orientation="vertical" decorative/>
 <cf-progress value={s.count} max={10}/>
 <cf-progress indeterminate/>
+<cf-tones notes={s.picked}/>
 <cf-hover-reveal revealed={s.open}><span>Message</span><cf-text slot="actions">React</cf-text></cf-hover-reveal>
 <cf-chip label={s.picked} color="primary" size="sm" removable interactive oncf-remove={up} oncf-click={() => up({})}/>
 <cf-chip label="Clear" removable oncf-remove={clear(s)}/>
@@ -7335,6 +7336,7 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
             "",
         ),
         ("cf-text", "slot", ""),
+        ("cf-tones", "notes", ""),
     ]
     .into_iter()
     .map(|(tag, properties, events)| (tag.into(), names(properties), names(events)))
@@ -7360,6 +7362,10 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
         ("max={10}", r#"max="10""#),
         ("max={10}", "min={1}"),
         ("max={10}", "max={10} oncf-click={up}"),
+        (
+            "<cf-tones notes={s.picked}/>",
+            "<cf-tones notes={s.picked} muted/>",
+        ),
         (
             "<cf-progress indeterminate",
             "<cf-progress indeterminate={s.count}",
