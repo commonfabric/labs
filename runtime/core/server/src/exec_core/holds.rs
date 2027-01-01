@@ -244,8 +244,11 @@ impl Holds {
         ) -> HostResult<Option<Vec<ConfirmedRow>>>,
     ) -> HostResult<Vec<ConfirmedRow>> {
         self.complete.clear();
+        // Without an output, a page that is not told which views it computes
+        // takes the view for one in a closed region.
+        let told = self.told;
         self.views
-            .retain(|view, _| image.keys().any(|(id, _)| id == view));
+            .retain(|view, _| told || image.keys().any(|(id, _)| id == view));
         let mut available = BTreeMap::new();
         let mut remaining = MAX_ROWS;
         let mut bytes = MAX_INPUT_BYTES;
