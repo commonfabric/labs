@@ -59,13 +59,12 @@ counter would tell Ben what `cond` is.
 ```rust
 // `SpaceReader` is no longer an atom.
 pub enum Atom { User(String), Space([u8; 32]), /* … */ }
-pub enum Membership { Reader, NotReader }   // no entry: not known
-pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
 ```
 
-- `Clearance` holds `spaces: BTreeMap<[u8; 32], Membership>`. `Reader` satisfies
-  `Space(S)`. `Unknown` names a space to ask about. If everyone may read S,
-  every principal, and a request with none, is `Reader` of S. When that role is
+- `Clearance::with_spaces` states which spaces a person may read. `Reader`
+  satisfies `Space(S)`. Where a missing answer decides, `check_read` returns
+  `Access::Unknown` with a space to ask about. If everyone may read S, every
+  principal, and a request with none, is `Reader` of S. When that role is
   removed, copies elsewhere close too.
 - `cfc::resolve` gives a place without a declaration the label `Space(here)`. A
   place that declares its readers gets only these. Whether the reader has a role
@@ -105,14 +104,6 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   `Confidential`. Change 6 gives the other two a form in the language.
 
 ## Changes
-
-**1. The atom in the kernel.** Add `Space`, `Membership` and the case in
-`can_access`, and the case `Unknown` in `Access` (`kernel/src/denied.rs`), which
-`check_read` and `may_send` (plan 6) return. With the memberships, `can_write`
-lets `Space(T)` into a field declared for Ana if Ana reads T. Encode the atom in
-`store/src/labels/codec.rs` and `protocol/src/payload/evidence.rs`.
-_Tests:_ kernel vectors for one clause, alternatives with a user, two
-spaces, a missing answer. +350 −60. _Person:_ nothing, as in 2 and 3a.
 
 **2. Data of a space carries the clause in memory.** `resolve` and `my_role` use
 `Space(here)`. The clearance gets its membership from the role that the session
@@ -179,8 +170,8 @@ into another space. In `server/tests/`, a list whose titles have the type
 rule of `patterns/examples/cfc-exchange-rules/direct-release.tsx`: the owner
 opens the page while the list is empty, adds a row and sees it. Another reader
 of the space sees it too, and a person with the role `sender` does not. Compare
-CPU for 1,000 rows (`server/tests/topics_scale.rs`). +380 −250. Depends on 1
-and labs#11075.
+CPU for 1,000 rows (`server/tests/topics_scale.rs`). +380 −250. Depends on
+labs#11075.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views
@@ -214,7 +205,9 @@ Family which only Dana may read, and stores a copy of it without a call, still
 has the copy after that, and no longer the note. Copied back, the value is
 ordinary. The same with Ana's agent, and with a Family that everyone may read
 until that role is removed (`SinkSpec::serves` and `LabelDictionary::may_send`). _Person:_ the first sentence of
-this plan. +250 −350. Depends on 3a.
+this plan. +250 −350. Depends on 3a. Merge it when every server that opens these
+stores, or exchanges data with this one, runs a release that reads the atom
+`Space`. An older server does not open a store that has it.
 
 **5. A write keeps the label of its value.** In both copies of the machine:
 
@@ -241,6 +234,10 @@ this plan. +250 −350. Depends on 3a.
   fit the label of the old value, which then joins it. `WritePolicy::ceiling`
   becomes an `Option`, also in the test runner (`execution.rs`, `effects.rs` in
   `workloads/src/pattern_test/`).
+- `Space(T)` fits a field declared for Ana if Ana reads T, and `Space(A)` fits a
+  place in B if each reader of B reads A. `check_write` compares only labels, so
+  it needs these memberships. A missing answer is `Access::Unknown`. No
+  specification says this yet: it goes into specs#173 first.
 
 In `compiler/src/flow.rs` and `verify/src/plan/flows.rs`, a destination without
 a declaration checks only `SinkBranch`, which includes the sources of amounts,

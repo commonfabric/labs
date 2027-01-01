@@ -106,6 +106,10 @@ impl Recipient {
 pub enum Access {
     Allowed,
     Refused(Denied),
+
+    /// The answer depends on who may read the space, which the clearance does not
+    /// know for each of its persons. The value is not read until that is known.
+    Unknown([u8; 32]),
 }
 
 /// A fault says that the kernel could not decide, for example because the record
@@ -115,7 +119,8 @@ pub type Checked = Result<Access, KernelFault>;
 impl LabelDictionary {
     /// Decides whether this person may read the value. A clearance can also
     /// require evidence. The refusal says that evidence is missing only if the
-    /// person could read the value without the requirement.
+    /// person could read the value without the requirement. Where a missing
+    /// answer about a space decides, it names one such space to ask about.
     pub fn check_read(&mut self, who: &Clearance, value: &TimedLabel) -> Checked {
         if self.can_access_id(who, value)? {
             return Ok(Access::Allowed);
@@ -123,13 +128,37 @@ impl LabelDictionary {
         for facts in who.facts() {
             self.check_exchange(value, facts)?;
         }
-        let readable = who.requires_evidence() && self.can_access_id(&who.requiring(&[]), value)?;
-        let check = if readable {
+        let person = who.requiring(&[]);
+        let check = if who.requires_evidence() && self.can_access_id(&person, value)? {
             Check::Integrity
+        } else if let Some(space) = self.missing_answer(&person, value)? {
+            return Ok(Access::Unknown(space));
         } else {
             Check::Readers
         };
         Ok(refused(check, value, None))
+    }
+
+    /// For a value that this session cannot read by what is known: a space whose
+    /// readers would have to be asked about. `None` if no answer would help.
+    fn missing_answer(
+        &mut self,
+        who: &Clearance,
+        value: &TimedLabel,
+    ) -> Result<Option<[u8; 32]>, KernelFault> {
+        let mut asked = self.resolve(value)?.spaces();
+        asked.retain(|space| who.must_ask(space));
+        if asked.is_empty() || !self.can_access_id(&who.supposing(&asked), value)? {
+            return Ok(None);
+        }
+        // Leave out each space that is not needed beside the others.
+        for i in (0..asked.len()).rev() {
+            let space = asked.remove(i);
+            if !self.can_access_id(&who.supposing(&asked), value)? {
+                asked.insert(i, space);
+            }
+        }
+        Ok(asked.first().copied())
     }
 
     /// Decides whether a request of the person `asking` may carry the value to a
@@ -137,7 +166,8 @@ impl LabelDictionary {
     /// can read takes only labels without confidentiality restrictions.
     pub fn may_send(&mut self, asking: &Clearance, value: &TimedLabel, to: Recipient) -> Checked {
         let read = self.check_read(&asking.for_service(to), value)?;
-        if read == Access::Allowed && !to.accepts(self.is_public(value)) {
+        // No answer about a space makes such a value fit for this recipient.
+        if !matches!(read, Access::Refused(_)) && !to.accepts(self.is_public(value)) {
             return Ok(refused(Check::Readers, value, None));
         }
         Ok(read)
@@ -174,10 +204,12 @@ fn refused(check: Check, value: &TimedLabel, field: Option<&TimedLabel>) -> Acce
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::{
-        Atom, ExchangeFailure, ExchangeRule, IntegrityAtom, IntegrityPattern, Label, MemoPosition,
-        ModulePolicy, PolicyRef, make_principal,
+        Atom, ExchangeFailure, ExchangeRule, ExchangeUnit, FactoredLabel, IntegrityAtom,
+        IntegrityPattern, Label, Membership, MemoPosition, ModulePolicy, PolicyRef, make_principal,
     };
 
     fn user(name: &str) -> Atom {
@@ -194,9 +226,11 @@ mod tests {
     }
 
     fn check_of(access: Checked) -> Option<Check> {
-        match access.unwrap() {
-            Access::Allowed => None,
+        let access = access.unwrap();
+        assert!(!matches!(access, Access::Unknown(_)), "{access:?}");
+        match access {
             Access::Refused(denied) => Some(denied.check()),
+            _ => None,
         }
     }
 
@@ -231,6 +265,241 @@ mod tests {
         let nobody = person(&[], &certified("bakery"));
         let access = labels.check_evidence(&nobody, &note);
         assert_eq!(check_of(access), Some(Check::Integrity));
+    }
+
+    #[test]
+    fn a_space_admits_its_readers_and_a_missing_answer_is_no_refusal() {
+        let (a, b) = ([1; 32], [2; 32]);
+        let [in_a, in_b] = [a, b].map(Atom::Space);
+        let ada = || person(&[user("ada")], &[]);
+        let mut labels = LabelDictionary::new();
+        let mut label = |confidentiality: &[&[Atom]]| {
+            let confidentiality = confidentiality.iter().map(|c| c.to_vec()).collect();
+            labels
+                .intern(Label {
+                    confidentiality,
+                    ..Label::default()
+                })
+                .unwrap()
+        };
+        let one = label(&[from_ref(&in_a)]);
+        let shared = label(&[&[user("ben"), in_a.clone()]]);
+        let both = label(&[from_ref(&in_a), from_ref(&in_b)]);
+        let either = label(&[&[in_a.clone(), in_b.clone()]]);
+        let of_ben = label(&[from_ref(&in_a), &[user("ben")]]);
+        let nested = FactoredLabel::new(
+            Label::default(),
+            vec![ExchangeUnit::new(vec![vec![user("ben")]], vec![vec![in_a]], vec![]).unwrap()],
+        );
+        let nested = labels.intern(nested.unwrap()).unwrap();
+
+        // `None` is "allowed", and `Some(None)` is "refused".
+        let mut read =
+            |who: &Clearance, value: &TimedLabel| match labels.check_read(who, value).unwrap() {
+                Access::Allowed => None,
+                Access::Refused(denied) => {
+                    assert_eq!(denied.check(), Check::Readers);
+                    Some(None)
+                }
+                Access::Unknown(space) => Some(Some(space)),
+            };
+        use Membership::{NotReader, Reader};
+        for value in [&one, &shared, &nested] {
+            assert_eq!(read(&ada(), value), Some(Some(a)));
+            assert_eq!(read(&ada().with_spaces(|_| [(a, Reader)]), value), None);
+            assert_eq!(
+                read(&ada().with_spaces(|_| [(a, NotReader)]), value),
+                Some(None)
+            );
+        }
+        assert_eq!(read(&person(&[user("ben")], &[]), &shared), None);
+        // No answer about a space helps against the clause of another person.
+        assert_eq!(read(&ada(), &of_ben), Some(None));
+
+        for (known, of_both, of_either) in [
+            (vec![], Some(Some(a)), Some(Some(a))),
+            (vec![(a, Reader)], Some(Some(b)), None),
+            (vec![(a, NotReader)], Some(None), Some(Some(b))),
+            (vec![(a, NotReader), (b, Reader)], Some(None), None),
+            (vec![(a, NotReader), (b, NotReader)], Some(None), Some(None)),
+            (vec![(a, Reader), (b, Reader)], None, None),
+        ] {
+            let who = ada().with_spaces(|_| known.clone());
+            assert_eq!(read(&who, &both), of_both, "{known:?}");
+            assert_eq!(read(&who, &either), of_either, "{known:?}");
+        }
+
+        // A later answer replaces the one before, also where a decision is kept.
+        let left = ada()
+            .with_spaces(|_| [(a, Reader)])
+            .with_spaces(|_| [(a, NotReader)]);
+        assert_eq!(read(&left, &one), Some(None));
+        assert!(!left.must_ask(&a) && left.must_ask(&b));
+    }
+
+    #[test]
+    fn each_person_of_a_session_needs_an_answer_about_the_space() {
+        use Membership::{NotReader, Reader};
+        let space = [1; 32];
+        let mut labels = LabelDictionary::new();
+        let note = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::Space(space)]],
+                ..Label::default()
+            })
+            .unwrap();
+        let limit = vec![vec![user("ben")], vec![user("cleo")]];
+        let ada = [user("ada")];
+        let new = |limit| {
+            let position = MemoPosition::default();
+            Clearance::new(&make_principal(0, &ada), &[], position, limit)
+        };
+        // Ada, whose session may read only what Ben or Cleo may read too.
+        let limited = new(Some(&limit));
+        // Ada's session, which may also read as Ben.
+        let granted = new(None).or_as(&limit[0], None);
+        let unknown = Ok(Access::Unknown(space));
+        for (who, answers, expected) in [
+            (&limited, vec![("ada", Reader)], None),
+            (&limited, vec![("ben", Reader)], None),
+            (&limited, vec![("ada", Reader), ("ben", NotReader)], None),
+            (
+                &limited,
+                vec![("ada", Reader), ("cleo", Reader)],
+                Some(true),
+            ),
+            (&limited, vec![("ada", NotReader)], Some(false)),
+            (
+                &limited,
+                vec![("ada", Reader), ("ben", NotReader), ("cleo", NotReader)],
+                Some(false),
+            ),
+            (&granted, vec![("ada", NotReader)], None),
+            (
+                &granted,
+                vec![("ada", NotReader), ("ben", Reader)],
+                Some(true),
+            ),
+            (
+                &granted,
+                vec![("ada", NotReader), ("ben", NotReader)],
+                Some(false),
+            ),
+        ] {
+            let who = who.with_spaces(|facts| {
+                let mut known = answers
+                    .iter()
+                    .filter(|(name, _)| facts.contains(&user(name)));
+                known.next().map(|(_, membership)| (space, *membership))
+            });
+            let read = labels.check_read(&who, &note);
+            match expected {
+                None => assert_eq!(read, unknown, "{answers:?}"),
+                Some(true) => assert_eq!(read, Ok(Access::Allowed), "{answers:?}"),
+                Some(false) => assert_eq!(check_of(read), Some(Check::Readers), "{answers:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_waits_for_an_answer_about_a_space_only_if_it_could_be_sent() {
+        let space = [1; 32];
+        let mut labels = LabelDictionary::new();
+        let note = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::Space(space)]],
+                ..Label::default()
+            })
+            .unwrap();
+        let ada = person(&[user("ada")], &[]);
+        for to in [Recipient::Service, Recipient::LabeledService] {
+            assert_eq!(labels.may_send(&ada, &note, to), Ok(Access::Unknown(space)));
+        }
+        let refused = labels.may_send(&ada, &note, Recipient::Everyone);
+        assert_eq!(check_of(refused), Some(Check::Readers));
+    }
+
+    #[test]
+    fn an_atom_of_a_later_version_admits_nobody() {
+        let unknown = crate::UnknownAtom::new("group".into(), vec![1, 2, 3]).unwrap();
+        let unknown = Atom::Unknown(Box::new(unknown));
+        let mut labels = LabelDictionary::new();
+        let mut label = |clause: &[Atom]| {
+            labels
+                .intern(Label {
+                    confidentiality: vec![clause.to_vec()],
+                    ..Label::default()
+                })
+                .unwrap()
+        };
+        let alone = label(std::slice::from_ref(&unknown));
+        let shared = label(&[user("ada"), unknown.clone()]);
+        let public = labels.public();
+        // Also not for somebody who states the same atom as a fact.
+        let ben = person(&[user("ben"), unknown], &[]);
+        let ada = person(&[user("ada")], &[]);
+        for (who, value, check) in [
+            (&ben, &alone, Some(Check::Readers)),
+            (&ben, &shared, Some(Check::Readers)),
+            (&ada, &alone, Some(Check::Readers)),
+            (&ada, &shared, None),
+        ] {
+            assert_eq!(check_of(labels.check_read(who, value)), check);
+        }
+        for (field, check) in [(&alone, None), (&public, Some(Check::FieldReaders))] {
+            assert_eq!(check_of(labels.check_write(&alone, field)), check);
+        }
+    }
+
+    #[test]
+    fn a_missing_answer_comes_before_missing_evidence() {
+        let space = [1; 32];
+        let mut labels = LabelDictionary::new();
+        let note = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::Space(space)]],
+                ..Label::default()
+            })
+            .unwrap();
+        let floor = [IntegrityPattern::PolicyCertified {
+            policy_id: Some("kitchen".into()),
+            enforcer: None,
+        }];
+        let ada = person(&[user("ada")], &floor);
+        assert_eq!(labels.check_read(&ada, &note), Ok(Access::Unknown(space)));
+        for (membership, check) in [
+            (Membership::Reader, Check::Integrity),
+            (Membership::NotReader, Check::Readers),
+        ] {
+            let ada = ada.clone().with_spaces(|_| [(space, membership)]);
+            assert_eq!(check_of(labels.check_read(&ada, &note)), Some(check));
+        }
+    }
+
+    #[test]
+    fn a_write_compares_the_spaces_of_two_labels() {
+        let mut labels = LabelDictionary::new();
+        let mut in_space = |space| {
+            labels
+                .intern(Label {
+                    confidentiality: vec![vec![Atom::Space([space; 32])]],
+                    ..Label::default()
+                })
+                .unwrap()
+        };
+        let (a, b) = (in_space(1), in_space(2));
+        let both = labels.join_ids(&a, &b).unwrap();
+        let public = labels.public();
+        for (value, field, expected) in [
+            (&a, &a, None),
+            (&public, &a, None),
+            (&a, &both, None),
+            (&a, &b, Some(Check::FieldReaders)),
+            (&both, &a, Some(Check::FieldReaders)),
+            (&a, &public, Some(Check::FieldReaders)),
+        ] {
+            assert_eq!(check_of(labels.check_write(value, field)), expected);
+        }
     }
 
     #[test]

@@ -282,9 +282,12 @@ fn a_check_refuses_what_its_boolean_form_refuses() {
         ..
     } = vectors();
     let (mut dictionary, ids) = intern_labels(labels);
-    let compared = |access: Access| match access {
-        Access::Allowed => None,
-        Access::Refused(denied) => Some((denied.value().clone(), denied.field().cloned())),
+    let compared = |access: Access| {
+        assert!(!matches!(access, Access::Unknown(_)), "{access:?}");
+        match access {
+            Access::Refused(denied) => Some((denied.value().clone(), denied.field().cloned())),
+            _ => None,
+        }
     };
     for case in kernel_only_access {
         let label = &ids[&case.label];

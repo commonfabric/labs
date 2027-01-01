@@ -685,7 +685,9 @@ impl Machine<'_, '_, '_> {
             let asking = environment.clearance;
             return match self.labels.may_send(asking, label, recipient)? {
                 Access::Allowed => Ok(()),
-                Access::Refused(_) => Err(RunFault::WriteRefused(site.clone()).into()),
+                Access::Refused(_) | Access::Unknown(_) => {
+                    Err(RunFault::WriteRefused(site.clone()).into())
+                }
             };
         }
         let policy = self

@@ -7,6 +7,14 @@ use crate::{
     Principal, integrity_satisfies_floor, make_principal,
 };
 
+/// Whether a person may read a space. Without this answer, a clearance does not
+/// know.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Membership {
+    Reader,
+    NotReader,
+}
+
 /// The facts of each person whom a session names as a limit of what it reads
 /// (IDENT-17). The limit admits a label if each of its clauses admits one of these
 /// persons. A limit without persons admits public data only.
@@ -37,6 +45,31 @@ pub(crate) struct AccessRequirements {
     hash: u64,
 }
 
+/// What is known about one person.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct Person {
+    /// Sorted and unique. A space is here if the person may read it.
+    facts: Vec<Atom>,
+    /// The spaces that the person may not read, sorted and unique.
+    closed: Vec<[u8; 32]>,
+}
+
+impl Person {
+    fn new(mut facts: Vec<Atom>, mut closed: Vec<[u8; 32]>) -> Self {
+        crate::sort_unique(&mut facts);
+        crate::sort_unique(&mut closed);
+        Self { facts, closed }
+    }
+
+    fn membership(&self, space: &[u8; 32]) -> Option<Membership> {
+        if self.facts.contains(&Atom::Space(*space)) {
+            Some(Membership::Reader)
+        } else {
+            self.closed.contains(space).then_some(Membership::NotReader)
+        }
+    }
+}
+
 /// A person as whom a session reads, and the limit that the session has on it.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(
@@ -44,32 +77,33 @@ pub(crate) struct AccessRequirements {
     derive(Ord, PartialOrd)
 )]
 struct Reader {
-    /// Sorted and unique.
-    facts: Vec<Atom>,
-    /// The facts of each person whom the limit names.
-    limit: Option<ReadLimit>,
+    person: Person,
+    /// Each person whom the limit names.
+    limit: Option<Vec<Person>>,
 }
 
 impl Reader {
     fn new(facts: &[Atom], limit: Option<&ReadLimit>) -> Self {
-        let mut facts = facts.to_vec();
-        crate::sort_unique(&mut facts);
-        let mut limit = limit.cloned();
+        let person = |facts: &[Atom]| Person::new(facts.to_vec(), Vec::new());
+        let named = limit.map(|limit| limit.iter().map(|facts| person(facts)).collect());
+        Self::of(person(facts), named)
+    }
+
+    fn of(person: Person, mut limit: Option<Vec<Person>>) -> Self {
         if let Some(limit) = &mut limit {
-            limit.iter_mut().for_each(crate::sort_unique);
             crate::sort_unique(limit);
         }
-        Self { facts, limit }
+        Self { person, limit }
     }
 
     /// Whether the person may read the label, and one person whom the limit names
     /// may read it too. A limit that names nobody admits public data.
     fn may_read(&self, may_read: &impl Fn(&[Atom]) -> bool, public: bool) -> bool {
-        may_read(&self.facts)
+        may_read(&self.person.facts)
             && self
                 .limit
                 .as_ref()
-                .is_none_or(|limit| public || limit.iter().any(|facts| may_read(facts)))
+                .is_none_or(|limit| public || limit.iter().any(|person| may_read(&person.facts)))
     }
 }
 
@@ -207,13 +241,76 @@ impl Clearance {
         self
     }
 
+    /// States which spaces each person may read as whom the session reads, or whom
+    /// one of its limits names. This replaces what was known. `spaces` gets the
+    /// other facts of one person and answers for that person.
+    pub fn with_spaces<I>(&self, spaces: impl Fn(&[Atom]) -> I) -> Self
+    where
+        I: IntoIterator<Item = ([u8; 32], Membership)>,
+    {
+        self.map_persons(|person| {
+            let mut facts = person.facts.clone();
+            facts.retain(|fact| !matches!(fact, Atom::Space(_)));
+            let answers = spaces(&facts);
+            let mut closed = Vec::new();
+            for (space, membership) in answers {
+                match membership {
+                    Membership::Reader => facts.push(Atom::Space(space)),
+                    Membership::NotReader => closed.push(space),
+                }
+            }
+            Person::new(facts, closed)
+        })
+    }
+
+    /// Whether an answer about the space is missing for one of the persons.
+    pub(crate) fn must_ask(&self, space: &[u8; 32]) -> bool {
+        self.persons()
+            .any(|person| person.membership(space).is_none())
+    }
+
+    /// The same session if each person without an answer about one of these spaces
+    /// could read it.
+    pub(crate) fn supposing(&self, spaces: &[[u8; 32]]) -> Self {
+        self.map_persons(|person| {
+            let mut facts = person.facts.clone();
+            let open = spaces.iter().filter(|s| person.membership(s).is_none());
+            facts.extend(open.copied().map(Atom::Space));
+            Person::new(facts, person.closed.clone())
+        })
+    }
+
+    fn map_persons(&self, change: impl Fn(&Person) -> Person) -> Self {
+        let readers = self.requirements.readers.iter().map(|reader| {
+            let limit = reader.limit.as_ref();
+            Reader::of(
+                change(&reader.person),
+                limit.map(|named| named.iter().map(&change).collect()),
+            )
+        });
+        Self {
+            requirements: AccessRequirements::new(
+                readers.collect(),
+                &self.requirements.required_integrity,
+                self.requirements.labeled_delivery,
+            ),
+            ..self.clone()
+        }
+    }
+
+    /// Everybody whose facts can affect this decision, including the people named
+    /// by a read limit.
+    fn persons(&self) -> impl Iterator<Item = &Person> {
+        self.requirements.readers.iter().flat_map(|reader| {
+            let named = reader.limit.iter().flatten();
+            std::iter::once(&reader.person).chain(named)
+        })
+    }
+
     /// Every set of facts whose policy exchange can affect this decision,
     /// including those of the people named by a read limit.
     pub(crate) fn facts(&self) -> impl Iterator<Item = &[Atom]> {
-        self.requirements.readers.iter().flat_map(|reader| {
-            let named = reader.limit.iter().flatten().map(Vec::as_slice);
-            std::iter::once(reader.facts.as_slice()).chain(named)
-        })
+        self.persons().map(|person| person.facts.as_slice())
     }
 
     pub(crate) fn requires_evidence(&self) -> bool {
@@ -501,5 +598,22 @@ mod tests {
         assert_eq!(dictionary.can_access_id(&part, &uncertified), Ok(false));
         assert_eq!(dictionary.can_access_id(&part, &private), Ok(false));
         assert_eq!(page.requiring(&floor(concept)), part);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn readers_differ_by_what_is_known_about_a_space_and_not_by_the_time() {
+        let alice = [Atom::User("did:key:alice".into())];
+        let position = MemoPosition::default();
+        let at = |now| Clearance::new(&make_principal(now, &alice), &[], position, None);
+        let space = [1; 32];
+        let reader = |now| at(now).with_spaces(|_| [(space, Membership::Reader)]);
+        let closed = |now| at(now).with_spaces(|_| [(space, Membership::NotReader)]);
+        assert!(reader(30).same_except_time(&reader(31)));
+        assert!(closed(30).same_except_time(&closed(31)));
+        for other in [at(30), reader(30)] {
+            assert!(!closed(30).same_requirements(&other));
+        }
+        assert!(!at(30).same_requirements(&reader(30)));
     }
 }
