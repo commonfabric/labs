@@ -922,6 +922,9 @@ none (D6).
   that flowed into what is written, and the supplier of the reference it is
   written through.
 - **LABEL-47.** A write has to satisfy every requirement that applies to it.
+  Deleting a row counts as writing its membership and every field of the
+  row. The commit checks each field's writer requirements even when the
+  handler never reads the field. If one fails, the whole event is refused.
   A requirement can be stated in three places:
 
   | Where | Stated by | What it requires |
@@ -962,7 +965,9 @@ none (D6).
   conditions, reference contracts and LABEL-86 still apply. The new set
   governs later writes to all rows. Each gesture still needs fresh
   evidence. A write under a trusted-action policy (LANG-121) is
-  subject to §8.15.9. The handler that writes must be authorized. The
+  subject to §8.15.9. Deleting a row with a `TrustedActionWrite` field
+  requires the declared press just as setting that field does. The
+  handler that writes must be authorized. The
   binding's action, surface and ordered integrity requirements must match
   that writer's contract. The event carries evidence that the server verified
   (CLIENT-66) for a reviewed binding of that handler, in a template of

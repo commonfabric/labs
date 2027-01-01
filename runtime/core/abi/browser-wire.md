@@ -155,6 +155,12 @@ canonical envelopes.
   first blob is empty. Each subscription must get a new baseline before a live
   resync can reuse its confirmed request. The first accepted baseline names the
   new session.
+- The host says whether the server of a connection offers `called-values`
+  (CLIENT-53) with a local control of kind `0x48`, whose body is one byte, 1 or
+  0, and an empty list of optional fields. It calls `deliver` with it before the
+  first message on a connection whose offer differs from the last one. A new
+  core expects no offer. The control consumes no delivery number, and its
+  success payload is empty.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, a list
   of named payload fields, a u32 with the number of Baseline commands that the
@@ -187,11 +193,21 @@ canonical envelopes.
   u32 0xffffffff and one target — tag 0 with u32 handler and captured value
   list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
   field. The session input blob is empty or a list of row target, u32 field, and
-  value triples. If the event carries lists of the tab, a list of them follows:
-  each is a u32 relation and a list of its rows in order, which can be empty,
-  and each row is its 32-byte identifier and a list of u32 field numbers and
-  values. An expected refusal succeeds with a Refused, a Threw, or an Outdated
-  command and no outbound event.
+  value triples. The value tag 18 with byte 2 names a field of a called instance
+  whose value the browser holds and may not send (CLIENT-53). If the event
+  carries lists of the tab, a list of them follows: each is a u32 relation and a
+  list of its rows in order, which can be empty, and each row is its 32-byte
+  identifier and a list of u32 field numbers and values. If the event names
+  lists of called instances, a list with one item for each of these instances
+  follows, and the list before it can then be empty. An item has the 32-byte
+  identity of the instance and a list of its lists: the u32 relation, a byte
+  that is 1 if the rows follow, and the rows. The byte is 0 if the browser may
+  not send the rows or they do not fit. Last comes a list of the instances in
+  which a called verb wrote fields in this tab, if there are any. An item has
+  the 32-byte identity of the instance and a list of these fields, each a u32
+  relation and a u32 field. The lists before it can then be empty. An expected
+  refusal succeeds with a Refused, a Threw, or an Outdated command and no
+  outbound event.
 - `submit` with a u64 of `0xfffffffffffffffd` in place of the time, followed by
   a list of instance references, asks where the painted templates belong. The
   reply is a list with one optional entry for each: the u32 subscription, the
@@ -346,10 +362,12 @@ transport carries unchanged.
   count, then the policy record. A nonempty frame identifiers blob is a list of
   u32 subscription and policy record pairs. A split frame carries the full
   dictionary. Each fragment installs only its subscriptions' policy records.
-  When a policy carries child slots or member bindings, their tables follow the
-  policy records in subscription order. If any child has a durable event target,
-  one more table per policy follows in the same order. Each entry pairs a
-  32-byte child plan hash with a 32-byte instance ID.
+  Every first message of one session names the same session identifier,
+  whichever space and instance it is for. When a policy carries child slots or
+  member bindings, their tables follow the policy records in subscription order.
+  If any child has a durable event target, one more table per policy follows in
+  the same order. Each entry pairs a 32-byte child plan hash with a 32-byte
+  instance ID.
 - A first or correlated delta carries the subscribe or window request ID it
   answers. Zero on a delta denotes an unsolicited update. The server checks the
   requested slice and the browser applies the same window to its confirmed query
@@ -391,28 +409,34 @@ transport carries unchanged.
   relation and a row identity to remove. Tag 2 carries a support row. A tag 0
   update preserves an existing row's support status. Tag 3 carries the edits of
   the views. Tag 4 carries a blob with the values that one event of this session
-  left in its session fields: the identifier of the event, a plan hash, and a
-  list of values. A value is a u32 relation, a u32 field, the state and value of
-  a view field, a list of label blobs, and a list of row references, each with
-  its u32 relation. Tag 5 carries a blob with the changes that the event made in
-  the tab. The same identifier and plan hash precede a byte that is 1 if a list
-  of lists follows and 0 otherwise. The lists have ascending relations. Each is
-  a u32 relation, a label blob that says who may know its rows, a byte that is 1
-  if the tab may not learn the changes and 0 otherwise, and its steps in order.
-  A list with flag 1 has zero steps. A step is a byte and the 32-byte identifier
-  of a row. After 0, which removes the row, nothing follows. After 1 the row
-  stays in its place. After 2 it is new and the last one, and the 32-byte site
-  and the u64 number of its creation follow, as in a receipt. After 3 it goes
-  behind the row whose identifier follows. Then 1, 2 and 3 have a strictly
-  ascending list of u32 field numbers. Each number is followed by a byte that is
-  0 if the tab may not learn the value, or 1 followed by the field state and
-  value, label blobs and row references of tag 4. The relation and field numbers
-  do not repeat here. In both tags the references ascend strictly by row
-  identifier. After the optional lists comes a list of the fields whose values
-  the tab keeps, each a u32 relation and a u32 field. Both this list and the
-  fields of tag 4 ascend strictly by relation and field. The server sends tag 5
-  only to a session that names `tab-list-changes`. A tag 5 blob always begins
-  with the event identifier and plan hash.
+  left in the session fields of its own instance: the identifier of the event, a
+  plan hash, and a list of values. A value is a u32 relation, a u32 field, the
+  state and value of a view field, a list of label blobs, and a list of row
+  references, each with its u32 relation. Tag 5 carries a blob with the changes
+  that the event made in the tab. The same identifier and plan hash precede a
+  byte that is 1 if a list of lists follows and 0 otherwise. The lists have
+  ascending relations. Each is a u32 relation, a label blob that says who may
+  know its rows, a byte that is 1 if the tab may not learn the changes and 0
+  otherwise, and its steps in order. A list with flag 1 has zero steps. A step
+  is a byte and the 32-byte identifier of a row. After 0, which removes the row,
+  nothing follows. After 1 the row stays in its place. After 2 it is new and the
+  last one, and the 32-byte site and the u64 number of its creation follow, as
+  in a receipt. After 3 it goes behind the row whose identifier follows. Then 1,
+  2 and 3 have a strictly ascending list of u32 field numbers. Each number is
+  followed by a byte that is 0 if the tab may not learn the value, or 1 followed
+  by the field state and value, label blobs and row references of tag 4. The
+  relation and field numbers do not repeat here. In both tags the references
+  ascend strictly by row identifier. After the optional lists comes a list of
+  the fields whose values the tab keeps, each a u32 relation and a u32 field.
+  Both this list and the fields of tag 4 ascend strictly by relation and field.
+  The server sends tag 5 only to a session that names `tab-list-changes`. A tag
+  5 blob always begins with the event identifier and plan hash.
+- Tag 6 carries what the event left for an instance if a handler of the event
+  called its verb and the verb changed the tab (CLIENT-54). That instance can be
+  the event's own. The tag has a blob with the 32-byte identity of the instance,
+  a byte 4 or 5, the blob that this tag has, and a list of the fields that
+  called verbs wrote, each a u32 relation and a u32 field. The server sends tag
+  6 only to a session that understands `called-values`.
 - A zero-length frame delta blob leaves rows unchanged. To confirm a window
   change, the correlated delta appends an optional 32-byte cursor and a u32
   count after the edit list, including an explicit zero edit count when the rows

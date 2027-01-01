@@ -311,26 +311,6 @@ impl States<'_> {
         Ok(())
     }
 
-    /// Whether a page that returns holds what its reader now gets of the state
-    /// `row`. A state that they may not know of does not count. An earlier
-    /// session can have had a limit that left out what is not public.
-    pub fn returns(&self, row: &Row, same_session: bool) -> HostResult<bool> {
-        let Classes { existence, output } = classes(row);
-        if !self.readable(existence) {
-            return Ok(true);
-        }
-        if !self.readable(output) {
-            return Ok(false);
-        }
-        for class in [existence, output].into_iter().filter(|&id| id != 0) {
-            let label = portable_class(self.labels, class)?;
-            if !same_session && !label.confidentiality.is_empty() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     fn readable(&self, class: u32) -> bool {
         if class == 0 {
             return true;

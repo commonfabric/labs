@@ -2266,6 +2266,8 @@ describe("Compiled-row shell", () => {
       records.map((record) => detachDelegation(record).statement),
     );
     expect(open.keys).toEqual([root.publicKey]);
+    // Only a session with a browser core can read what a called verb wrote.
+    expect(open.understands).toContain("called-values");
     expect(
       verifySignature(
         open.signingKey,

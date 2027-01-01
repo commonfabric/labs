@@ -1166,7 +1166,6 @@ mod tests {
             binding: None,
             rows: [0u32; 2].map(u32::to_le_bytes).concat(),
             delta: false,
-            positions: Default::default(),
             generation: None,
             dictionaries: Default::default(),
         };
@@ -1188,7 +1187,6 @@ mod tests {
             binding: None,
             rows: [&baseline[..], &one, &view, &slot, &one, &edit].concat(),
             delta: false,
-            positions: Default::default(),
             generation: None,
             dictionaries: Default::default(),
         };

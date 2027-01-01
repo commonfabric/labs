@@ -263,6 +263,7 @@ impl Lower<'_, '_> {
         let settled = receive.param(response);
         self.sinks.push(Sink {
             write: false,
+            membership: false,
             observes_replaced: false,
             direct: None,
             site: receive.site(),

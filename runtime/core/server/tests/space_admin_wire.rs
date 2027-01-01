@@ -8887,5 +8887,14 @@ export const Requests = pattern((s: PatternState<State>) => {{
     }
 }
 
+#[allow(dead_code)]
+#[path = "support/bundle.rs"]
+mod bundle;
+#[allow(dead_code)]
+#[path = "support/gesture.rs"]
+mod gesture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
 #[path = "support/referenced_rows.rs"]
 mod referenced_rows;

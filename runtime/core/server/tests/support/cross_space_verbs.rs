@@ -1,5 +1,6 @@
 //! A view in one space calls a verb of an instance in another space.
 
+use super::instance_bindings::{instance, pattern};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_identity::Covered;
@@ -1830,6 +1831,174 @@ async fn a_call_records_the_label_of_refusal_text_the_person_may_read() {
             .any(|clause| clause.as_slice() == std::slice::from_ref(&owner)),
         "{clauses:?}"
     );
+}
+
+/// The composer clears its draft with each call. Another instance in the tab can
+/// call its verbs too, and its argument is data of the view's space.
+fn composing(exports: &str) -> String {
+    drafting()
+        .replace(r#"s.note="Sent";"#, r#"s.draft=0; s.note="Sent";"#)
+        .replace(
+            "const reset =",
+            "const edit = handler<{by:number},State>(({by},s)=>{s.draft=by;});
+            const reset =",
+        )
+        .replace("send:send(s),", exports)
+        .replace(
+            "<p>{s.note}</p>",
+            "<p>{s.note}</p><button onClick={()=>edit(s)({by:3})}>Edit</button>",
+        )
+}
+
+#[tokio::test]
+async fn an_exported_verb_can_send_a_draft_and_clear_it() {
+    for exports in ["send:send(s),", "send:send(s),edit:edit(s),"] {
+        let mut spaces = Spaces::new(&composing(exports)).await;
+        let mut page = spaces.page(2).await;
+        for draft in [4.0, 5.0] {
+            let press = spaces.submit(&page, "send", draft);
+            let called = reply(&mut page, press).await;
+            assert_eq!(refused(&called), None, "{exports}: {draft}: {called:?}");
+        }
+        spaces.count(9.0).await;
+        spaces.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_verb_that_another_instance_calls_can_call_another_space() {
+    let caller = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb} from "@commonfabric/pattern-language";
+type Composer = InstanceRef<{send:Verb<void>;edit:Verb<{by:number}>}>;
+type State = {composer:Composer};
+const ask = handler<void,State>((_,{composer})=>{composer.send();});
+const fill = handler<void,State>((_,{composer})=>{composer.edit({by:3});});
+export const Page = pattern((s:PatternState<State>)=>({ask:ask(s),fill:fill(s)}));
+"#;
+    let mut spaces = Spaces::new(&composing("send:send(s),edit:edit(s),")).await;
+    spaces.restart(Spaces::open_view).await;
+    let lock = pattern(&mut spaces.owner, spaces.view_home, caller, 200).await;
+    let bound = [("composer", Value::Ref(spaces.view.1))];
+    let caller = instance(&mut spaces.owner, spaces.view_home, &lock, 201, &bound).await;
+    let shape = described(&mut spaces.tab, caller).await;
+    for name in ["fill", "ask"] {
+        let verb = export(&shape, name).id;
+        let event = spaces.event(caller, shape.plan_hash, verb, BTreeMap::new());
+        let called = reply(&mut spaces.tab, event).await;
+        assert_eq!(refused(&called), None, "{name}: {called:?}");
+    }
+    spaces.stop().await;
+    // Only the second one has called the board.
+    assert_receipts(&spaces, 1);
+}
+
+/// A verb of the composer that another instance called fills the draft with data of
+/// the view's space. The draft then gets the label of that space when the person
+/// sends it to the board, also from a new session, and in no other tab.
+#[tokio::test]
+async fn a_draft_that_another_instance_filled_keeps_its_space() {
+    use super::gesture::{Harness, click};
+    let caller = r#"
+import {pattern,handler,type Default,type PatternState,type InstanceRef,type Verb,UI}
+    from "@commonfabric/pattern-language";
+type State = {composer:InstanceRef<{edit:Verb<{by:number}>;send:Verb<void>}>;secret:Default<number,7>};
+const fill = handler<void,State>((_,s)=>{s.composer.edit({by:s.secret});});
+const ask = handler<void,State>((_,s)=>{s.composer.send();});
+const both = handler<void,State>((_,s)=>{s.composer.edit({by:s.secret});s.composer.send();});
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<main><button onClick={fill(s)}>Fill</button><button onClick={ask(s)}>Ask</button>
+        <button onClick={both(s)}>Both</button></main>
+}));
+"#;
+    let composer =
+        composing("send:send(s),edit:edit(s),").replace("<p>{s.note}</p>", "<b>{s.draft}</b>");
+    let mut spaces = Spaces::new(&composer).await;
+    let lock = pattern(&mut spaces.owner, spaces.view_home, caller, 200).await;
+    let bound = [("composer", Value::Ref(spaces.view.1))];
+    let caller = instance(&mut spaces.owner, spaces.view_home, &lock, 201, &bound).await;
+    let page = lock.views.active["entry#Page.[UI]"];
+    let view = spaces.view_lock.views.active["entry#View.[UI]"];
+    let addr = spaces.server.as_ref().unwrap().addr;
+    let mut tab = Harness::visit(addr, &[(spaces.view, view, 2), (spaces.view, view, 2)]).await;
+    let draft = |tab: &Harness, index| tab.view(index).one("b").text.clone();
+
+    let policy = Some(ReasonClass::Policy);
+    tab.turn(0, caller, page).await;
+    let sent = tab.fire(0, click("Both")).await.outcome.unwrap();
+    assert_eq!(refused(&sent), policy, "{sent:?}");
+    let filled = tab.fire(0, click("Fill")).await.outcome.unwrap();
+    assert_eq!(refused(&filled), None, "{filled:?}");
+    tab.turn(0, spaces.view, view).await;
+    assert_eq!(draft(&tab, 0), "7");
+    for reconnected in [false, true] {
+        if reconnected {
+            tab.reconnect_at(0, spaces.view, view).await;
+            assert_eq!(draft(&tab, 0), "7");
+        }
+        let sent = tab.fire(0, click("Send")).await.outcome.unwrap();
+        assert_eq!(refused(&sent), policy, "{reconnected}: {sent:?}");
+        // The browser says so for a composer that another instance calls too.
+        tab.turn(0, caller, page).await;
+        let sent = tab.fire(0, click("Ask")).await.outcome.unwrap();
+        assert_eq!(refused(&sent), policy, "{reconnected}: {sent:?}");
+        tab.turn(0, spaces.view, view).await;
+    }
+    spaces.count(0.0).await;
+
+    tab.fire(1, click("Edit")).await;
+    let sent = tab.fire(1, click("Send")).await.outcome.unwrap();
+    assert_eq!(refused(&sent), None, "{sent:?}");
+    spaces.count(3.0).await;
+    spaces.stop().await;
+}
+
+/// Another instance in the tab can start the call of the composer. It sends the draft
+/// that the person typed there, and the composer clears it if the board accepts it.
+#[tokio::test]
+async fn a_call_from_another_instance_sends_the_draft_and_clears_it() {
+    use super::gesture::{Harness, click};
+    let caller = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,UI}
+    from "@commonfabric/pattern-language";
+type State = {composer:InstanceRef<{send:Verb<void>}>};
+const ask = handler<void,State>((_,{composer})=>{composer.send();});
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<button onClick={ask(s)}>Ask</button>
+}));
+"#;
+    // The board refuses 13.
+    for (by, refusal, left, sum) in [
+        ("3", None, "0", 3.0),
+        ("13", Some(ReasonClass::Handler), "13", 0.0),
+    ] {
+        let composer = composing("send:send(s),")
+            .replace("<p>{s.note}</p>", "<b>{s.draft}</b>")
+            .replace("edit(s)({by:3})", &format!("edit(s)({{by:{by}}})"));
+        let mut spaces = Spaces::new(&composer).await;
+        spaces.restart(Spaces::open_view).await;
+        let lock = pattern(&mut spaces.owner, spaces.view_home, caller, 200).await;
+        let bound = [("composer", Value::Ref(spaces.view.1))];
+        let caller = instance(&mut spaces.owner, spaces.view_home, &lock, 201, &bound).await;
+        let page = lock.views.active["entry#Page.[UI]"];
+        let view = spaces.view_lock.views.active["entry#View.[UI]"];
+        let addr = spaces.server.as_ref().unwrap().addr;
+        let shown = (spaces.view, view, 2);
+        let mut tab = Harness::visit(addr, &[shown, shown]).await;
+        let draft = |tab: &Harness, index| tab.view(index).one("b").text.clone();
+
+        for index in [0, 1] {
+            tab.fire(index, click("Edit")).await;
+            assert_eq!(draft(&tab, index), by);
+        }
+        tab.turn(0, caller, page).await;
+        let asked = tab.fire(0, click("Ask")).await.outcome.unwrap();
+        assert_eq!(refused(&asked), refusal, "{by}: {asked:?}");
+        spaces.count(sum).await;
+        tab.turn(0, spaces.view, view).await;
+        assert_eq!(draft(&tab, 0), left);
+        assert_eq!(draft(&tab, 1), by);
+        spaces.stop().await;
+    }
 }
 
 /// A board with a field that only the person who wrote it can read.

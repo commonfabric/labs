@@ -530,6 +530,8 @@ export class RowClientHost {
   #inFlight: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
   #connected = false;
+  /** Whether the core sends the values of called instances (CLIENT-53). */
+  #calledValues = false;
   #restoringConnection = false;
   #lastSeq = 0n;
   #sessionId?: string;
@@ -1518,6 +1520,8 @@ export class RowClientHost {
             wait = result.wait;
             this.#held.push({ wait, run, end });
             observer?.waiting(true);
+            // A signed press is signed again when it comes back.
+            if (entered && this.#pressed === entered) this.#pressed = earlier;
             return this.#apply(result);
           }
           // A guest needs the outcome even when the page omits its notice.
@@ -2093,6 +2097,25 @@ export class RowClientHost {
       return;
     }
     if (reason !== "positionReset") this.#pending.nextSession();
+    const calledValues = welcome?.offers?.includes("called-values") === true;
+    if (calledValues !== this.#calledValues) {
+      this.#calledValues = calledValues;
+      const initial = this.#recoveryEpoch === 1;
+      this.#enqueue(() => {
+        const control = new FrameWriter();
+        control.messageKind(0x48);
+        control.u8(calledValues ? 1 : 0);
+        const reply = this.#enter(
+          "deliver",
+          () => core.deliver(control.finishMessage()),
+          () => {},
+        );
+        // The worker processes calls in order. Let the initial subscription
+        // and the server's drawing proceed while it loads WebAssembly.
+        if (!initial) return reply;
+        reply?.catch((error) => this.#fail(error));
+      });
+    }
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {
       // A sequence gap or a restored space keeps the socket session. Only

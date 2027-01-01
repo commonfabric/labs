@@ -235,6 +235,11 @@ temporary directory. Production admission always uses the workspace verifier.
 
 ## Browser host and wire contract
 
+On `/ws`, the shell offers
+[per-delivery compression](../core/server/README.md#open-a-session) when the
+browser supports it. The session socket expands each compressed delivery before
+routing its CRAB frame to the host.
+
 `RowClientHost` connects an authenticated row transport, a browser core, and the
 renderer. The TypeScript CRAB v1 envelope in
 [`src/protocol/codec.ts`](src/protocol/codec.ts) defines the browser-host wire
