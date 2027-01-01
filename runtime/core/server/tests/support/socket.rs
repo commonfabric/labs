@@ -15,7 +15,7 @@ use commonfabric_core_exec::{Datum, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_protocol::session::{COMPUTED_VIEWS, TAB_LIST_CHANGES};
+use commonfabric_core_protocol::session::{COMPUTED_LINKS, COMPUTED_VIEWS, TAB_LIST_CHANGES};
 use commonfabric_core_server::{auth::PROTOCOL, protocol::*};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -218,6 +218,7 @@ pub(super) async fn open_with_reader(
         understands.push("list-reason".into());
         understands.push(TAB_LIST_CHANGES.into());
         understands.push(COMPUTED_VIEWS.into());
+        understands.push(COMPUTED_LINKS.into());
     }
     open_with_features(url, signer, kind, reads_for, understands).await
 }
@@ -264,7 +265,14 @@ pub(super) async fn open_with_scope(
 /// Opens the session of a page whose signer acts through the delegations.
 #[allow(dead_code)]
 pub(super) async fn open_page(addr: SocketAddr, signer: u8, chain: &[Vec<u8>]) -> Socket {
-    let understands = ["base", "list-reason", TAB_LIST_CHANGES, COMPUTED_VIEWS].map(String::from);
+    let understands = [
+        "base",
+        "list-reason",
+        TAB_LIST_CHANGES,
+        COMPUTED_VIEWS,
+        COMPUTED_LINKS,
+    ]
+    .map(String::from);
     let url = format!("ws://{addr}/ws");
     open_session(
         url,

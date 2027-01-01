@@ -65,7 +65,6 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     /// the first that returns counts.
     fn opens_in_ms(&self) -> Option<u32>;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
-    fn outside(&self, url: &str) -> bool;
     /// The address of an instance that the page shows, wherever it is stored.
     fn part(&self, target: &commonfabric_core_store::instances::ExternalInstance)
     -> Option<String>;
@@ -2026,6 +2025,12 @@ impl BrowserBindings {
             });
         }
         policy.computed = demand.holds.computed();
+        let page = self.assets.entries[&demand.subscription.plan]
+            .installed
+            .verified();
+        if demand.holds.links_inside(&page) {
+            policy.links = demand.links.addresses();
+        }
         policy.members.clone_from(members);
         let children = self
             .assets
@@ -2840,6 +2845,7 @@ impl BrowserBindings {
                         prior.mounts != policy.mounts
                             || prior.undrawn != policy.undrawn
                             || prior.computed != policy.computed
+                            || prior.links != policy.links
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;

@@ -75,6 +75,9 @@ pub struct BrowserPolicy {
     /// The views that the page computes. The server left their windows out, and
     /// draws them again if the page may no longer have the rows that they read.
     pub computed: PlanKeys<ViewId>,
+    /// Where the links of the page lead, if a view that the page computes has a
+    /// link to a row or an instance. A frame has only what changes in them.
+    pub links: views::Links,
     /// Verified library hashes and their instance state columns.
     pub children: PlanTable<PlanHash, PlanTable<InputId, FieldUse>>,
     /// The installed provider for each member handle.
@@ -1662,6 +1665,9 @@ impl BrowserCore {
                     policy.children = std::mem::take(&mut snapshot.policy.children);
                     policy.targets = std::mem::take(&mut snapshot.policy.targets);
                 }
+                let changes = std::mem::take(&mut policy.links);
+                policy.links = std::mem::take(&mut snapshot.policy.links);
+                views::change_links(&mut policy.links, changes);
                 snapshot.policy = policy;
             }
             if refresh_lists {
@@ -3641,6 +3647,7 @@ impl BrowserCore {
                     Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
                 evaluator.delivered = Some((delivered, &sub.parameters));
                 evaluator.empty_rooms = Some(&empty_rooms);
+                evaluator.links = Some(&snapshot.policy.links);
                 crate::subs::compose_from(
                     &evaluator,
                     &sub,

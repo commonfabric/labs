@@ -818,10 +818,16 @@ impl Harness {
     /// Opens each page again as a page that does not learn how its lists change.
     #[allow(dead_code)]
     pub async fn reopen_older(&mut self) {
+        self.reopen_with(&["base"]).await;
+    }
+
+    /// Opens each page again as a page that understands only these features.
+    #[allow(dead_code)]
+    pub async fn reopen_with(&mut self, features: &[&str]) {
         for viewer in &mut self.viewers {
             let url = format!("ws://{}/ws", self.addr);
-            let base = vec!["base".into()];
-            let opened = open_with_features(url, viewer.signer, browser(), None, base).await;
+            let features = features.iter().map(ToString::to_string).collect();
+            let opened = open_with_features(url, viewer.signer, browser(), None, features).await;
             let (socket, first) =
                 view_in(opened, self.addr, SPACE, self.hash, false, self.root).await;
             *viewer = Viewer::start(socket, first, viewer.signer);

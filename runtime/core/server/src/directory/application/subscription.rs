@@ -1081,7 +1081,6 @@ impl Preview {
                 needs_address = true;
                 None
             },
-            super::outside_url,
         );
         if needs_address || (!peer.verified.list_reason && views::has_reason(&image)) {
             return None;
@@ -1491,6 +1490,7 @@ fn abilities(peer: &Peer) -> Abilities {
     Abilities {
         parts: peer.verified.parts,
         computed_views: peer.verified.computed_views,
+        computed_links: peer.verified.computed_links,
     }
 }
 

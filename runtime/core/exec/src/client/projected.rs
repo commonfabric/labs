@@ -457,6 +457,8 @@ impl PartialEq for Basis {
             policy_space,
             mounts: _,
             undrawn: _,
+            // A part comes finished, so its links have their addresses.
+            links: _,
             instance,
             targets,
             inputs,

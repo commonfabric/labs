@@ -59,6 +59,10 @@ pub const TAB_LIST_CHANGES: &str = "tab-list-changes";
 /// finished views (CLIENT-49).
 pub const COMPUTED_VIEWS: &str = "computed-views";
 
+/// The feature name for the links of such views: the page decides where they
+/// lead, from the addresses that the server sends (CLIENT-49).
+pub const COMPUTED_LINKS: &str = "computed-links";
+
 /// Encodes a release with just its session route.
 pub fn release(session: u32) -> Option<Vec<u8>> {
     Routing {

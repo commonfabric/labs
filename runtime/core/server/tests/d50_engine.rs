@@ -445,9 +445,6 @@ fn t_view_28_link_release_retains_blob_and_checks_only_changed_destinations() {
             self.0.fetch_add(1, Ordering::Relaxed);
             (id == [7; 32]).then(|| "cf://example".into())
         }
-        fn outside(&self, url: &str) -> bool {
-            url == "https://example.org"
-        }
     }
 
     let actor = ActingSession {

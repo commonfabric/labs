@@ -174,10 +174,7 @@ impl Read<'_> {
             links.release_checked(
                 plan,
                 self.actor,
-                Some((
-                    |handle| resolver.inside(self.store, handle),
-                    |url: &str| resolver.outside(url),
-                )),
+                Some(|handle| resolver.inside(self.store, handle)),
                 image,
                 targets,
             );

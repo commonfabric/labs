@@ -956,10 +956,6 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         }
     }
 
-    fn outside(&self, url: &str) -> bool {
-        super::application::outside_url(url)
-    }
-
     fn part(&self, target: &ExternalInstance) -> Option<String> {
         embedded::address(&self.peer.upgrade()?.authority, target)
     }

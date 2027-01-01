@@ -631,6 +631,7 @@ impl Roots {
         session.map_or_else(Default::default, |session| demand::Abilities {
             parts: session.parts,
             computed_views: session.computed_views,
+            computed_links: session.computed_links,
         })
     }
 }

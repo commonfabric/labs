@@ -5,23 +5,23 @@ use super::*;
 /// `VIEW` shows the state. Everyone may read all of it.
 const PAGE: &str = r#"
 import {
-  type Default, generateText, handler, pattern, type PatternState, TITLE, UI,
+  type Default, handler, type InstanceRef, pattern, type PatternState, TITLE, UI,
 } from "@commonfabric/pattern-language";
 interface Entry { text: string; done: Default<boolean, false> }
 interface State {
+  cards: Default<{ card: InstanceRef<{ title: string }> }[], []>;
   entries: Default<Entry[], []>; address: Default<string, "">; count: Default<number, 0>;
 }
 const add = handler<void, State>((_, s) => { s.entries.push({ text: "milk" }); });
 const finish = handler<{ entry: Entry }, State>(({ entry }) => { entry.done = true; });
 const more = handler<void, State>((_, s) => { s.count = s.count + 1; });
-const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
-  s.address = detail.value;
-});
+const save = handler<{ value: string }, State>(({ value }, s) => { s.address = value; });
 const make = handler<void, State>((_, s) => { s.address = `https://example.com/${s.count}`; });
 export default pattern((s: PatternState<State>) => ({ [TITLE]: `Page ${s.count}`, [UI]: <main>
   <button onClick={add(s)}>Add</button><button onClick={more(s)}>More</button>
-  <button onClick={make(s)}>Make</button><cf-input value="" oncf-input={save(s)} />
-  VIEWANSWER
+  <button onClick={make(s)}>Make</button><cf-input oncf-submit={save(s)} />
+  INSTANCES
+  VIEW
 </main> }));"#;
 
 const ENTRIES: &str = r#"{s.entries.map((entry) => <p>
@@ -33,9 +33,9 @@ const ADDRESS: &str = "<p><a href={s.address}>{s.address}</a></p>";
 
 /// The page with this view, served by the engine and by the directory.
 async fn pages(view: &str) -> [Harness; 2] {
-    let answer = r#"<i>{generateText({ prompt: "" }).result ?? "idle"}</i>"#;
-    let [engine, directory] = ["", answer].map(|answer| {
-        let page = PAGE.replace("VIEW", view).replace("ANSWER", answer);
+    let instances = "<ul>{s.cards.map((c) => <li>{c.card}</li>)}</ul>";
+    let [engine, directory] = ["", instances].map(|instances| {
+        let page = PAGE.replace("VIEW", view).replace("INSTANCES", instances);
         Harness::install(compile(&page), &[1, 2])
     });
     [engine.await, directory.await]
@@ -83,16 +83,37 @@ async fn a_new_row_shows_at_once_and_gets_its_link_with_the_answer() {
     }
 }
 
+/// Only the server has evidence that a person entered an address.
 #[tokio::test]
-async fn an_address_that_a_person_enters_is_a_link_at_once() {
+async fn an_address_that_a_person_enters_is_a_link_after_the_answer() {
     for mut app in pages(ADDRESS).await {
         let address = "https://example.com/a";
-        let submitted = app.submit(0, edit(address));
-        assert_eq!(addresses(app.view(0)), [address]);
+        let submitted = app.submit(0, publish(address));
+        assert_eq!(texts(app.view(0), "p"), [address]);
+        assert_eq!(app.view(0).all("a").count(), 0);
         app.settle(submitted).await;
+        let submitted = app.submit(0, click("More"));
         for person in [0, 1] {
             assert_eq!(addresses(app.view(person)), [address]);
         }
+        app.settle(submitted).await;
+        app.shutdown().await;
+    }
+}
+
+/// A page of an earlier version does not decide where a link leads.
+#[tokio::test]
+async fn a_page_that_cannot_draw_links_gets_them_from_the_server() {
+    for mut app in pages(ENTRIES).await {
+        press(&mut app, "Add").await;
+        let linked = addresses(app.view(0)).concat();
+        app.reopen_with(&["base", "computed-views"]).await;
+        assert_eq!(addresses(app.view(0)), [&linked]);
+        let submitted = app.submit(0, click("Finish"));
+        assert_eq!(app.view(0).all("em").count(), 0);
+        app.settle(submitted).await;
+        assert_eq!(app.view(0).one("em").text, "done");
+        assert_eq!(addresses(app.view(0)), [&linked]);
         app.shutdown().await;
     }
 }

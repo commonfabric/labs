@@ -232,6 +232,7 @@ pub struct CheckedFrame<'a> {
     labels: &'a [(u32, Label)],
     next: Recipient,
     views: views::Frames,
+    links: BTreeMap<u32, views::Links>,
 }
 
 impl<'a> CheckedFrame<'a> {
@@ -241,6 +242,11 @@ impl<'a> CheckedFrame<'a> {
 
     pub fn views(&self) -> &views::Frames {
         &self.views
+    }
+
+    /// What changes in the addresses of the links of each subscription.
+    pub fn links(&self) -> &BTreeMap<u32, views::Links> {
+        &self.links
     }
 
     pub fn into_recipient(self) -> Recipient {
@@ -381,6 +387,7 @@ impl<'a> CheckedFrame<'a> {
                 }
             }
         }
+        let mut links = BTreeMap::new();
         let mut used = BTreeSet::new();
         let table = next
             .labels
@@ -404,6 +411,8 @@ impl<'a> CheckedFrame<'a> {
                 &table,
                 &mut used,
             )?;
+            let changes = views::link_changes(&state.policy.links, &release.policy.links);
+            links.insert(sub, changes);
             state.policy = release.policy.clone();
         }
         check_table(labels, &used)?;
@@ -412,6 +421,7 @@ impl<'a> CheckedFrame<'a> {
             labels,
             next,
             views,
+            links,
         })
     }
 }

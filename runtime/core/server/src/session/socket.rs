@@ -292,6 +292,7 @@ fn authenticate(
             (lease.list_reason, "list-reason"),
             (lease.tab_list_changes, session::TAB_LIST_CHANGES),
             (lease.computed_views, session::COMPUTED_VIEWS),
+            (lease.computed_links, session::COMPUTED_LINKS),
             (lease.release_session, session::RELEASE_SESSION),
             (lease.parts, session::PARTS),
         ] {
@@ -1138,6 +1139,7 @@ pub(crate) fn register(
     verified.parts = lease.parts;
     verified.tab_list_changes = lease.tab_list_changes;
     verified.computed_views = lease.computed_views;
+    verified.computed_links = lease.computed_links;
     verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction
     // binding, so nothing it signs verifies.

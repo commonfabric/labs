@@ -402,6 +402,9 @@ pub struct Abilities {
 
     /// It learns which views it computes.
     pub computed_views: bool,
+
+    /// It decides where the links of these views lead.
+    pub computed_links: bool,
 }
 
 impl Demand {
@@ -1033,7 +1036,7 @@ impl Demand {
                 relations
             },
         };
-        demand.holds = holds::Holds::new(&verified, policy, &demand, abilities.computed_views);
+        demand.holds = holds::Holds::new(&verified, policy, &demand, abilities);
         Ok(demand)
     }
 }

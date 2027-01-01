@@ -295,6 +295,11 @@ describe("row deliveries from the signed socket", () => {
     policies.u32(2);
     policies.u32(7);
     policies.u32(8);
+    policies.u32(0xffff_fffa); // An address with the rows that links name.
+    policies.u32(1);
+    policies.blob(new TextEncoder().encode("cf://host/space/cfrow1:"));
+    policies.u32(2);
+    policies.bytes(new Uint8Array(2 * 32));
     policies.u32(0xffff_ffff); // One mount, which stays as it was.
     policies.u32(1);
     policies.u32(0xffff_ffff);

@@ -10,8 +10,7 @@ use crate::{
     runtime::QueryOrder,
 };
 use commonfabric_core_kernel::Label;
-#[cfg(not(target_arch = "wasm32"))]
-use commonfabric_core_kernel::links::may_follow;
+use commonfabric_core_kernel::links::{may_follow, outside_url};
 use commonfabric_core_store::schema::Value as Stored;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -475,7 +474,6 @@ pub fn single_summary(plan: &ExecutablePlan, view: ViewId) -> bool {
     single_record(body, root).is_some() && !has_nested_return(body)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn constant_column(plan: &ExecutablePlan, view: ViewId, field: FieldId) -> bool {
     let query = &plan.queries[&plan.views[&view].query];
     let function = match query.nodes[query.output.node.0 as usize].operator {
@@ -503,7 +501,6 @@ fn constant_column(plan: &ExecutablePlan, view: ViewId, field: FieldId) -> bool 
         .any(|e| e.field == field.0 && matches!(op(e.value), Some(Operation::Constant { .. })))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn has_nested_return(body: &Block) -> bool {
     fn push_nested<'a>(block: &'a Block, pending: &mut Vec<&'a Block>) {
         for instruction in &block.instructions {
@@ -533,6 +530,88 @@ fn has_nested_return(body: &Block) -> bool {
     false
 }
 
+/// The addresses of the rows and instances that the links of a page lead to. In
+/// a change, an empty text says that a link to the row no longer opens.
+pub type Links = PlanTable<Id, String>;
+
+/// What changes `old` into `new`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn link_changes(old: &Links, new: &Links) -> Links {
+    let gone = old.keys().filter(|id| !new.contains_key(id));
+    let gone = gone.map(|id| (*id, String::new()));
+    let changed = new.iter().filter(|(id, to)| old.get(id) != Some(to));
+    gone.chain(changed.map(|(id, to)| (*id, to.clone())))
+        .collect()
+}
+
+/// Applies the changes that [`link_changes`] gave.
+pub(super) fn change_links(links: &mut Links, changes: Links) {
+    for (id, to) in changes {
+        if to.is_empty() {
+            links.remove(&id);
+        } else {
+            links.insert(id, to);
+        }
+    }
+}
+
+/// The address of a link with this value, for `viewer`. `None` if the link does
+/// not open. `labels` are those of the value and of each wrapper around it, its
+/// own label last. `constant` says whether the value is a constant of the plan.
+fn destination(
+    sink: &SinkClass,
+    value: &Stored,
+    labels: &[Label],
+    viewer: &str,
+    constant: bool,
+    address: impl FnOnce([u8; 32]) -> Option<String>,
+) -> Option<String> {
+    match (sink, value) {
+        (SinkClass::InsideLink, Stored::Ref(id)) => address(*id),
+        (SinkClass::OutsideLink, Stored::Text(bytes)) => {
+            // A browser also ignores spaces around an address.
+            let url = std::str::from_utf8(bytes).ok()?.trim_ascii();
+            let opens = outside_url(url) && may_follow(url, labels, viewer, constant);
+            opens.then(|| url.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Replaces the value of a link in a view that the browser computes by the
+/// address that [`release_links`] would send. `links` has the addresses that
+/// only the server knows.
+pub(crate) fn follow(
+    evaluator: &Evaluator,
+    view: ViewId,
+    hole: &Hole,
+    datum: &Datum,
+    links: &Links,
+    labels: &LabelDictionary,
+) -> Result<Datum, Refusal> {
+    let plan = evaluator.plan();
+    let (mut ty, mut value) = (hole.ty, datum);
+    let mut found = vec![portable(labels, &value.label)?];
+    while let TypeDef::Optional { value: inner } = plan.types[ty.0 as usize] {
+        ty = inner;
+    }
+    while let Value::Some(inner) = &*value.value {
+        value = inner;
+        found.push(portable(labels, &value.label)?);
+    }
+    if matches!(*value.value, Value::Opaque(_)) {
+        return Ok(datum.clone());
+    }
+    let viewer = std::str::from_utf8(evaluator.session.principal_key()).unwrap_or_default();
+    let constant = constant_column(plan, view, hole.field);
+    let shown = encode_field(plan, ty, value).ok().and_then(|value| {
+        let address = |id| links.get(&Id::from_bytes(id)).cloned();
+        destination(&hole.sink, &value, &found, viewer, constant, address)
+    });
+    let shown = shown.map_or(Value::Undefined, |to| Value::Opaque(Bytes(to.into_bytes())));
+    Ok(Datum::new(shown, datum.label.clone()))
+}
+
 /// Replaces link columns with the checked display values before diffing.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn release_links(
@@ -540,7 +619,6 @@ pub fn release_links(
     viewer: &str,
     image: &mut Image,
     mut address: impl FnMut([u8; 32]) -> Option<String>,
-    valid: impl Fn(&str) -> bool,
 ) {
     for (&(view, _), output) in image {
         let mut released = PlanSet::new();
@@ -564,20 +642,16 @@ pub fn release_links(
                 if field.reason.is_some() {
                     continue;
                 }
-                let value = match (&hole.sink, &field.value) {
-                    (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
-                    (SinkClass::OutsideLink, Some(Stored::Text(bytes))) => {
-                        // A browser also ignores spaces around an address.
-                        std::str::from_utf8(bytes)
-                            .ok()
-                            .map(str::trim_ascii)
-                            .filter(|url| {
-                                valid(url) && may_follow(url, &field.labels, viewer, constant)
-                            })
-                            .map(str::to_owned)
-                    }
-                    _ => None,
-                };
+                let value = field.value.as_ref().and_then(|value| {
+                    destination(
+                        &hole.sink,
+                        value,
+                        &field.labels,
+                        viewer,
+                        constant,
+                        &mut address,
+                    )
+                });
                 if let Some(value) = value {
                     field.show(value.into_bytes());
                 } else {

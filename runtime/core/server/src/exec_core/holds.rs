@@ -37,9 +37,10 @@ impl Holds {
         verified: &commonfabric_core_exec::VerifiedPlan,
         policy: &BrowserPolicy,
         demand: &Demand,
-        told: bool,
+        abilities: demand::Abilities,
     ) -> Self {
         let plan = verified.executable();
+        let told = abilities.computed_views;
         if plan.views[&demand.subscription.view].template.is_none() {
             return Self::default();
         }
@@ -50,7 +51,8 @@ impl Holds {
         }
         let mut holds = BTreeMap::new();
         let affected = affected_views(plan, policy, demand, &browser.handlers);
-        let checked = checked_views(verified, policy, demand);
+        let links = told && abilities.computed_links;
+        let checked = checked_views(verified, policy, demand, links);
         for &id in demand.remote.difference(&checked) {
             // Keep unrelated lists as windows. A control can change several
             // views, including a list outside the template of the button.
@@ -107,6 +109,14 @@ impl Holds {
     /// The views of the last delivery that the page computes, if it is told.
     pub fn computed(&self) -> PlanKeys<ViewId> {
         self.views().filter(|_| self.told).collect()
+    }
+
+    /// Whether a view that the browser computes has a link to a row or an
+    /// instance. Only the server knows the address of one.
+    pub fn links_inside(&self, plan: &ExecutablePlan) -> bool {
+        let templates = plan.templates.values();
+        let mut computed = templates.filter(|t| self.views.contains_key(&t.view));
+        computed.any(|t| t.holes.values().any(|h| h.sink == SinkClass::InsideLink))
     }
 
     pub fn omit(&self, image: &mut views::Image) {
@@ -327,8 +337,7 @@ impl Holds {
         let plan = verified.executable();
         let mut demand = Demand::new(assets, plan, request.clone(), policy, true, abilities)?;
         demand.project_children |= draws_parts;
-        let told = abilities.computed_views;
-        Ok(Self::new(&verified, policy, &demand, told))
+        Ok(Self::new(&verified, policy, &demand, abilities))
     }
 
     /// Delivers the relations that a page of the directory has read whole.
@@ -362,14 +371,16 @@ pub(crate) struct WholeRows {
     pub stored: Vec<ConfirmedRow>,
 }
 
-/// The views with a value that only the server checks or adds, such as the
-/// address of a link. The browser gets them finished. Another view can still
-/// get the rows that such a view reads, because each of these rows needs the
-/// clearance of the person and of the display.
+/// The views with a value that only the server checks or adds, such as a file.
+/// The browser gets them finished. Another view can still get the rows that
+/// such a view reads, because each of these rows needs the clearance of the
+/// person and of the display. `links` says whether the browser can decide where
+/// a link leads.
 fn checked_views(
     verified: &commonfabric_core_exec::VerifiedPlan,
     policy: &BrowserPolicy,
     demand: &Demand,
+    links: bool,
 ) -> BTreeSet<ViewId> {
     let plan = verified.executable();
     let templates = plan.templates.iter().filter(|&(&id, template)| {
@@ -380,7 +391,8 @@ fn checked_views(
                 SinkClass::ComponentProperty { property } => {
                     commonfabric_core_verify::emptied_property(property.index_key())
                 }
-                sink => demand::checked_destination(sink),
+                SinkClass::InsideLink | SinkClass::OutsideLink => !links,
+                sink => *sink == SinkClass::BlobSource,
             })
             || checked_value(&template.root, &|hole| {
                 // A verified draft is read only from this session.

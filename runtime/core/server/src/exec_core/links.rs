@@ -6,7 +6,6 @@ use super::*;
 /// The caller invalidates affected sessions on a target or authority change.
 pub trait LinkResolver: Send + Sync {
     fn inside(&self, actor: ActingSession, handle: [u8; 32]) -> Option<String>;
-    fn outside(&self, url: &str) -> bool;
 }
 
 type ReleasedRows = BTreeMap<Id, (views::Row, views::Row)>;
@@ -33,10 +32,7 @@ impl LinkWindow {
         self.release_checked(
             plan,
             actor,
-            resolver.is_some().then_some((
-                |handle| resolver?.inside(actor, handle),
-                |url: &str| resolver.is_some_and(|r| r.outside(url)),
-            )),
+            resolver.map(|resolver| move |handle| resolver.inside(actor, handle)),
             image,
             targets,
         );
@@ -46,7 +42,7 @@ impl LinkWindow {
         &mut self,
         plan: &ExecutablePlan,
         actor: ActingSession,
-        resolver: Option<(impl Fn([u8; 32]) -> Option<String>, impl Fn(&str) -> bool)>,
+        resolver: Option<impl Fn([u8; 32]) -> Option<String>>,
         image: &mut views::Image,
         targets: &mut BTreeSet<Target>,
     ) {
@@ -93,13 +89,9 @@ impl LinkWindow {
                 delta.existence = output.existence.clone();
                 delta.rows.push(raw.clone());
                 let mut delta = views::Image::from([(slot, delta)]);
-                views::release_links(
-                    plan,
-                    &viewer,
-                    &mut delta,
-                    |handle| (resolver.as_ref()?.0)(handle),
-                    |url| resolver.as_ref().is_some_and(|r| (r.1)(url)),
-                );
+                views::release_links(plan, &viewer, &mut delta, |handle| {
+                    resolver.as_ref()?(handle)
+                });
                 *row = delta.remove(&slot).unwrap().rows.pop().unwrap();
                 next.insert(row.id, (raw, row.clone()));
             }
@@ -107,6 +99,23 @@ impl LinkWindow {
                 self.rows.insert(slot, (output.existence.clone(), next));
             }
         }
+    }
+
+    /// The addresses of the rows and instances that the released links lead to.
+    pub(super) fn addresses(&self) -> views::Links {
+        let rows = self.rows.values().flat_map(|(_, rows)| rows.values());
+        rows.flat_map(|(raw, shown)| {
+            raw.fields.iter().filter_map(|(field, raw)| {
+                let (Some(Stored::Ref(id)), Some(Stored::Opaque(address))) =
+                    (&raw.value, &shown.fields.get(field)?.value)
+                else {
+                    return None;
+                };
+                let address = String::from_utf8(address.clone()).ok()?;
+                (!address.is_empty()).then_some((Id::from_bytes(*id), address))
+            })
+        })
+        .collect()
     }
 }
 

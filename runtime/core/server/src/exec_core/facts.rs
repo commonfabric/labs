@@ -190,6 +190,7 @@ pub fn page(
     };
     let abilities = Abilities {
         computed_views: true,
+        computed_links: true,
         ..Default::default()
     };
     let demand = Demand::new(assets, plan, subscription, &policy, false, abilities)?;

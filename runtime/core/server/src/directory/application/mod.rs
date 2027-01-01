@@ -37,7 +37,7 @@ mod windows;
 pub(super) use windows::Action as TemplateAction;
 pub(crate) use windows::review_path;
 
-pub(super) use bindings::{Ui, append_delta, combine_deliveries, outside_url};
+pub(super) use bindings::{Ui, append_delta, combine_deliveries};
 
 use super::{CreationPolicy, Peer, create::Live, views::InstancePlan};
 use crate::queue::journal;

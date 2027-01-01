@@ -676,7 +676,7 @@ mod outside_links {
 
     fn check_release(plan: &ExecutablePlan, output: views::Output, expected: &str) {
         let mut image = views::Image::from([((VIEW, 0), output)]);
-        views::release_links(plan, "did:owner", &mut image, |_| unreachable!(), |_| true);
+        views::release_links(plan, "did:owner", &mut image, |_| unreachable!());
         assert_eq!(
             image[&(VIEW, 0)].rows[0].fields[&KEY.0].value,
             Some(Stored::Opaque(expected.as_bytes().to_vec()))

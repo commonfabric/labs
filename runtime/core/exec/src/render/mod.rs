@@ -237,7 +237,7 @@ enum Slot {
 
 /// Places whose values come exclusively from a confirmed drawing.
 fn protected_hole(hole: &Hole) -> bool {
-    matches!(hole.sink, SinkClass::Trusted { .. } | SinkClass::Title)
+    matches!(hole.sink, SinkClass::Trusted { .. })
 }
 
 fn protected_template(def: &PlanTemplate) -> bool {
@@ -748,8 +748,7 @@ fn display_value(
     target: Target,
     mut datum: Datum,
 ) -> Result<Datum, Refusal> {
-    // A prediction contains ordinary authored strings or references.
-    // Only the checked server projection carries a link destination.
+    // Only an address that the server or `views::follow` released is opaque.
     if matches!(hole.sink, SinkClass::InsideLink | SinkClass::OutsideLink) {
         let shown = match &*datum.value {
             Value::Opaque(bytes) => {
