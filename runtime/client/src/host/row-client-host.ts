@@ -539,6 +539,8 @@ export class RowClientHost {
   #drainingDeferredFrame = false;
   #running = false;
   #inFlight: Promise<void> | undefined;
+  /** The core's reply about the values of an event, for which the queue does not wait. */
+  #eventValuesReply: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
   #connected = false;
 
@@ -1858,12 +1860,13 @@ export class RowClientHost {
       this.#options.transport.close();
       this.#renderer.dispose();
 
-      if (this.#inFlight) {
+      const inFlight = this.#inFlight ?? this.#eventValuesReply;
+      if (inFlight) {
         // An owned worker can terminate now. A caller-owned core needs its
         // current entry to settle before it can release the session.
         if (!releaseCore) {
           const unsubscribe = () => this.#unsubscribeSession();
-          this.#inFlight.then(unsubscribe, unsubscribe).catch((error) => {
+          inFlight.then(unsubscribe, unsubscribe).catch((error) => {
             onError?.(error);
           });
         }
@@ -2148,7 +2151,9 @@ export class RowClientHost {
         const control = new FrameWriter();
         control.messageKind(0x48);
         control.u8(eventValues);
-        return this.#enter(
+        // The core takes messages in order and this reply holds nothing, so the
+        // queue goes on. A first drawing then shows before the core has loaded.
+        const reply = this.#enter(
           "deliver",
           () => core.deliver(control.finishMessage()),
           () => {
@@ -2158,6 +2163,13 @@ export class RowClientHost {
             this.#requestPaint();
           },
         );
+        if (!reply) return;
+        const settled = reply.catch((error) => this.#fail(error)).then(() => {
+          if (this.#eventValuesReply === settled) {
+            this.#eventValuesReply = undefined;
+          }
+        });
+        this.#eventValuesReply = settled;
       });
     }
     const held = this.#pending.nameOthers(eventValues === 3);

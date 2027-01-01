@@ -203,18 +203,18 @@ canonical envelopes.
   follows, and the list before it can then be empty. An item has the 32-byte
   identity of the instance and a list of its lists: the u32 relation, a byte
   that is 1 if the rows follow, and the rows. The byte is 0 if the browser may
-  not send the rows or they do not fit. Last comes a list of the instances in
-  which a called verb wrote fields in this tab, if there are any. An item has
-  the 32-byte identity of the instance and a list of these fields, each a u32
-  relation and a u32 field. The lists before it can then be empty. If the event
-  names earlier ones that the page has no answer to, a list of them ends the
-  values, and each list before it can be empty. An item has the identifier of
-  the event, a list of the fields that it can still change, each a u32 relation,
-  a 32-byte row and a u32 field, and a list of the lists that it can still
-  change, each the 32-byte identity of the instance and a u32 relation. After
-  the list of the events that the new one can run before comes a byte that is 1
-  if the event names earlier ones, else 0. An expected refusal succeeds with a
-  Refused, a Threw, or an Outdated command and no outbound event.
+  not send the rows or they do not fit. If a called verb wrote fields in this
+  tab, a list of the instances in which it did so follows. An item has the
+  32-byte identity of the instance and a list of these fields, each a u32
+  relation and a u32 field. If the event names earlier ones that the page has no
+  answer to, a list of them comes last. Each list before one that is present can
+  be empty. An item has the identifier of the event, a list of the fields that
+  it can still change, each a u32 relation, a 32-byte row and a u32 field, and a
+  list of the lists that it can still change, each the 32-byte identity of the
+  instance and a u32 relation. After the list of the events that the new one can
+  run before comes a byte that is 1 if the event names earlier ones, else 0. An
+  expected refusal succeeds with a Refused, a Threw, or an Outdated command and
+  no outbound event.
 - `submit` with a u64 of `0xfffffffffffffffd` in place of the time, followed by
   a list of instance references, asks where the painted templates belong. The
   reply is a list with one optional entry for each: the u32 subscription, the

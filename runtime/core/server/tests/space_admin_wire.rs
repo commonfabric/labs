@@ -2,6 +2,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "support/emptied_fields.rs"]
+mod emptied_fields;
 #[allow(dead_code)]
 #[path = "support/first_drawing.rs"]
 mod first_drawing;
@@ -8665,3 +8667,5 @@ mod gesture;
 mod installed;
 #[path = "support/referenced_rows.rs"]
 mod referenced_rows;
+#[path = "../../exec/tests/support/wrapped_fields.rs"]
+mod wrapped_fields;

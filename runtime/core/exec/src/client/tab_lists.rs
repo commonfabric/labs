@@ -184,10 +184,9 @@ impl TabValues {
             for (id, list) in lists {
                 let known = self.called.entry(instance).or_default();
                 let before = known.entry(*id).or_insert_with(|| Some(vec![]));
+                // A row also keeps no older value than one that the result withholds.
                 *before = match before.take() {
-                    Some(rows) if list.withheld.is_none() => {
-                        changed_list(plan, *id, rows, &left, labels)?
-                    }
+                    Some(rows) if list.stated() => changed_list(plan, *id, rows, &left, labels)?,
                     _ => None,
                 };
             }

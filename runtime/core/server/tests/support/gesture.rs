@@ -445,14 +445,25 @@ impl Viewer {
         let [receipt] = frame.outcomes.as_slice() else {
             panic!("Expected one settlement, got {:?}", frame.outcomes)
         };
-        assert_eq!(receipt.client_event_id, event.client_event_id);
+        assert_eq!(
+            receipt.client_event_id, event.client_event_id,
+            "{receipt:?}"
+        );
         receipt.kind.clone()
     }
 
     async fn frame(&mut self) -> FrameMessage {
-        let message = timeout(LIMIT, receive(&mut self.socket))
+        let message = self.message().await;
+        self.paint_frame(message)
+    }
+
+    async fn message(&mut self) -> ServerMessage {
+        timeout(LIMIT, receive(&mut self.socket))
             .await
-            .unwrap_or_else(|_| panic!("Missing server frame. The page: {:?}", self.view));
+            .unwrap_or_else(|_| panic!("Missing server frame. The page: {:?}", self.view))
+    }
+
+    fn paint_frame(&mut self, message: ServerMessage) -> FrameMessage {
         self.deliver(&message, 0);
         let ServerMessage::Frame(frame) = message else {
             panic!("Expected a frame, got {message:?}")
@@ -469,9 +480,7 @@ impl Viewer {
         }
     }
 
-    /// A peer may have no visible delta. A correlated window reply bounds its
-    /// stream without a sleep. Count only unsolicited frames as broadcasts.
-    async fn sync(&mut self) -> usize {
+    async fn ask_for_window(&mut self) {
         self.request += 1;
         self.send(ClientMessage::Window(WindowMessage {
             sub_id: self.subscription,
@@ -482,6 +491,31 @@ impl Viewer {
             },
         }))
         .await;
+    }
+
+    /// Returns what the server answered before the reply to a later request. That
+    /// reply can also be a refusal, because the view reads other spaces.
+    async fn answers_so_far(&mut self) -> Vec<EventOutcome> {
+        self.ask_for_window().await;
+        let mut answers = vec![];
+        loop {
+            let message = self.message().await;
+            if matches!(&message, ServerMessage::Refusal(m) if m.request_id == self.request) {
+                return answers;
+            }
+            let frame = self.paint_frame(message);
+            answers.extend(frame.outcomes);
+            let mut replies = frame.deltas.iter().map(|delta| delta.request_id);
+            if replies.any(|id| id == Some(self.request)) {
+                return answers;
+            }
+        }
+    }
+
+    /// A peer may have no visible delta. A correlated window reply bounds its
+    /// stream without a sleep. Count only unsolicited frames as broadcasts.
+    async fn sync(&mut self) -> usize {
+        self.ask_for_window().await;
         let mut broadcasts = 0;
         loop {
             let before = self.view.elements.clone();
@@ -1346,6 +1380,25 @@ impl Harness {
             outcome,
             broadcasts,
             restated,
+        }
+    }
+
+    /// Sends an event that waits for a closed space, until it waits there. The
+    /// server asks for it again if it comes while the server tries to open the
+    /// space (SERVER-65).
+    #[allow(dead_code)]
+    pub async fn send_to_closed_space(&mut self, submission: &Submission) {
+        loop {
+            self.send(submission).await;
+            let answers = self.viewers[submission.actor].answers_so_far().await;
+            let [answer] = answers.as_slice() else {
+                assert!(answers.is_empty(), "{answers:?}");
+                return;
+            };
+            let Outcome::Busy { retry_after_ms } = answer.kind else {
+                panic!("{answer:?}")
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
         }
     }
 
