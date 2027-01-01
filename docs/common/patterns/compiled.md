@@ -1675,10 +1675,11 @@ can read it.
 draft in the same event, declare it with readers, as in
 `PerSession<Confidential<Default<string, "">, Private>>`, where `Private` is
 `readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]`.
-If the handler also calls an instance in another space, that call carries the
-limits of the value, and a verb there cannot change a public field with it. In a
-space that not everybody can read, the call is also limited to the members of
-the space if the handler, or a verb that it calls there, reads stored data.
+If one of these handlers also calls an instance in another space, that call
+carries the limits of everything that decided any of them, including a value
+that only another handler read. A verb there cannot change a public field with
+it. In a space that not everybody can read, the call is also limited to the
+members of the space if any of these handlers reads stored data.
 If `once` sends the event, its answer and its error are for those who can read
 everything that decided one of the handlers. An output that uses them shows
 nothing to everybody else.
