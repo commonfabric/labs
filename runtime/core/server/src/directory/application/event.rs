@@ -2924,8 +2924,8 @@ fn handler_site(instance: [u8; 32], effect: EffectId) -> SiteId {
 }
 
 impl Execution<'_> {
-    /// The service with this name, if it takes requests from this space. The
-    /// commit checks the space too, also for a replayed event, which has no `core`.
+    /// The service with this name, if it takes requests from this space.
+    /// The commit checks the recipient again.
     fn service<'a>(&self, registry: &'a Registry, name: &Text) -> Result<Service<'a>, ReasonClass> {
         let serves = |service: &Service<'_>| {
             self.core.is_none_or(|core| {
@@ -3443,7 +3443,10 @@ impl Execution<'_> {
             && installed.branch.is_none()
             && plan.interface.listing_reads.is_empty()
             && !plan.relations.values().any(|r| r.allow_skip);
-        let direct = super::cursor::direct(self.live, peer, installed.branch.is_some());
+        // A direct read uses the peer's identity and tab. Both can differ
+        // from those of the person whose event the merge replays.
+        let direct = super::cursor::direct(self.live, peer, installed.branch.is_some())
+            .filter(|_| !self.replaying);
         // Reviewing the action evaluates the mounted template, which
         // reads relations the handler's effects do not name.
         // Admission checks the existence of every reference, even
@@ -4826,8 +4829,8 @@ impl Execution<'_> {
                     &observation,
                 );
             }
-            // The core merge callback admits only current writers. Senders
-            // can enter through the ordinary space writer alone. A page's request
+            // A merge admits only current writers. Senders can enter through
+            // the ordinary space writer alone. A page's request
             // writes nothing here, so whoever may read the page can make it.
             if let Some(core) = self.core
                 && !matches!(input, Input::Demand(..))
@@ -4944,7 +4947,6 @@ impl Execution<'_> {
                         let sink = service.spec;
                         // `Requests::reserve` counts the requests of a page.
                         if !matches!(input, Input::Demand(..)) {
-                            // A replay has the store and the space, but no live core.
                             let roles = SpaceRoles::new(self.store.members());
                             let space = self.application.space_id;
                             let payer = Charge {
@@ -5855,12 +5857,15 @@ impl Execution<'_> {
                                         .push(((relation, id), policy.partition));
                                     effects.flag(destination, holder, &k, &column, value)
                                 }
-                                // The merge of a branch has no live space.
+                                // A replay has no tab of the original writer.
                                 Scope::PerSession
                                     if installed.branch.is_none()
                                         && self.core.is_some()
                                         && lender.is_none()
-                                        && matches!(input, Input::Verb(..))
+                                        && matches!(
+                                            input,
+                                            Input::Verb(_, _, _, Origin::Live(_))
+                                        )
                                         && peer.is_some() =>
                                 {
                                     effects.session_columns.insert(
@@ -7969,18 +7974,22 @@ impl super::Worker {
             .map(|p| crate::exec_core::delegate_labels(actor, p.delegate).to_vec())
             .unwrap_or_default()
     }
+}
 
+impl Live {
     /// Re-admits a branch gesture under a separate retry scope so an
     /// interrupted merge can resume without repeating a committed prefix.
     pub(in crate::directory) fn replay(
         &mut self,
-        notes: &super::ReadNotes,
-        store: &mut Store,
         peer: &Peer,
-        event: &BranchEvent,
-        (branch, generation): (u64, u64),
+        step: &commonfabric_core_exec::space_instance::MergeStep<'_>,
+        branch: u64,
         settings: &CreationPolicy,
     ) -> Result<EventOutcome, AdminError> {
+        let event = step.event();
+        let generation = self.generation;
+        let store = step.store(&mut self.core);
+        let worker = &mut self.application;
         use commonfabric_core_exec::space_instance::role;
         let invalid = binding::Error::Format("Invalid branch application input");
         let unlabeled = || binding::Error::Format("Cannot register the audiences of a page");
@@ -8005,17 +8014,16 @@ impl super::Worker {
         let actor = PrincipalId(event.principal);
         let hash = PlanHash(event.plan_hash);
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
-        let claims = Self::delegate_labels(actor, event.provenance.as_ref());
+        let claims = super::Worker::delegate_labels(actor, event.provenance.as_ref());
         if !claims.is_empty() {
             LabelStore::open(store)
                 .and_then(|mut labels| labels.intern_labels(store, &claims))
                 .map_err(|_| binding::Error::Format("Cannot record a delegate's label"))?;
         }
-        let mut reader = std::cell::RefCell::new(store.reader()?);
         let mut installed = match delayed(
-            &mut reader.borrow_mut(),
+            self.reader.get_mut(),
             store,
-            &self.plans,
+            &worker.plans,
             id,
             actor,
             hash,
@@ -8070,11 +8078,11 @@ impl super::Worker {
         if !installed.plan.policies.is_empty() {
             let mut labels = LabelStore::open(store).map_err(|_| unlabeled())?;
             let roles = store.read(|s| {
-                super::stored_roles(s, &self.plans, &installed, id, &mut labels, |_| {})
+                super::stored_roles(s, &worker.plans, &installed, id, &mut labels, |_| {})
             })?;
             let roles = super::inputs::people(roles);
             let missing = super::unregistered_audiences(
-                self.space_id,
+                worker.space_id,
                 &installed.plan,
                 &roles,
                 actor,
@@ -8085,19 +8093,19 @@ impl super::Worker {
                 labels
                     .intern_labels(store, &missing)
                     .map_err(|_| unlabeled())?;
-                reader = std::cell::RefCell::new(store.reader()?);
             }
         }
-        let time = self.sequencing.event_time(store)?;
+        let time = worker.sequencing.event_time(store)?;
         let key = crate::directory::branch::merge_key(branch, event);
         let target = EventTarget {
             instance,
             handler: verb,
             owning_row,
         };
-        self.replenish(store)
+        worker
+            .replenish(store)
             .map_err(|_| binding::Error::Format("Cannot reserve replay ingress"))?;
-        let entry = match self
+        let entry = match worker
             .admission
             .as_mut()
             .ok_or(binding::Error::Format("Missing replay admission"))?
@@ -8134,28 +8142,10 @@ impl super::Worker {
             time,
             event.random_seed,
         );
-        let execution = Execution {
-            event_labels: None,
-            applied: None,
-            render_slice: Default::default(),
-            used: Default::default(),
-            began: None,
-            unattended: false,
-            over_rate: Default::default(),
-            over_day: Default::default(),
-            render_positions: None,
-            creation: None,
-            member_asset: None,
-            windows: None,
-            capture: None,
-            live: None,
-            core: None,
-            store,
-            reader: &reader,
-            application: self,
-            notes,
-            generation,
-        };
+        // run opens the read snapshot after the writes above so the caller
+        // and all its receivers see the newly registered audiences.
+        let mut execution = self.execution();
+        execution.replaying = true;
         // A branch accepts no evidence of a review, so a merge has none either.
         let needs_review = settings.requires_review(installed.hash, &installed.plan, handler);
         let mut prepared = (!needs_review)
@@ -8176,7 +8166,7 @@ impl super::Worker {
                     instance,
                     handler,
                     &queued,
-                    &self.effects,
+                    &self.application.effects,
                 )
             })
             .unwrap_or_else(|reason| {
@@ -8193,6 +8183,8 @@ impl super::Worker {
                     Effects::default(),
                 )
             });
+        let store = step.store(&mut self.core);
+        let worker = &mut self.application;
         let caller = Caller {
             peer,
             message: Some(&message),
@@ -8204,25 +8196,38 @@ impl super::Worker {
             && causes_rules(&prepared.0, &prepared.1, &prepared.2)
         {
             issues::stage_replay(
-                self,
+                worker,
                 store,
                 caller.writer(),
                 &queued,
-                instance,
+                (instance, installed.hash),
                 &mut prepared.0,
             )?;
+            for (target, plan) in prepared.2.others() {
+                if *target != instance {
+                    issues::stage_replay(
+                        worker,
+                        store,
+                        caller.writer(),
+                        &queued,
+                        (*target, plan.hash),
+                        &mut prepared.0,
+                    )?;
+                }
+            }
         }
         let report = commit(
             store,
-            &mut self.sequencing,
-            &self.effects,
+            &mut worker.sequencing,
+            &worker.effects,
             Some(&installed.plan),
             queued,
             prepared,
             Some(caller),
         )?;
-        self.pending |= !report.outbox.is_empty();
-        self.replenish(store)
+        worker.pending |= !report.outbox.is_empty();
+        worker
+            .replenish(store)
             .map_err(|_| binding::Error::Format("Cannot reserve ingress after replay"))?;
         Ok(report
             .outcomes

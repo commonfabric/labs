@@ -278,6 +278,9 @@ impl Subscription {
         peer: &Peer,
         parameters: &[u8],
     ) -> Option<Vec<Activation>> {
+        if self.window.plan.rules.is_empty() {
+            return None;
+        }
         Self::activation_for(
             live,
             self.instance(),
