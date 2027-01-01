@@ -685,6 +685,176 @@ async fn a_call_carries_a_structured_argument() {
     spaces.stop().await;
 }
 
+/// A board can keep an instance without reading it, or read it in the call.
+const SHELF: &str = r#"
+import {handler,pattern,type PatternState,type InstanceRef,type Vector,type Default,principalOf}
+    from "@commonfabric/pattern-language";
+type Page = InstanceRef<{n:number}>;
+type State = {saved?:Page;point?:Vector<"numbers">;n:Default<number,7>};
+type Item = {page:Page;point:Vector<"numbers">};
+const keep = handler<{items:Item[]},State>(({items},s)=>{
+    for (const item of items) {
+        s.saved=item.page;
+        s.point=item.point;
+    }
+});
+const see = handler<{page?:Page},State>(({page},s)=>{s.n=page===undefined ? -1 : page.n;});
+export const Shelf = pattern((s:PatternState<State>)=>({
+    keep:keep(s),see:see(s),saved:s.saved,point:s.point,n:s.n,seen:s.saved?.n,
+    signed:principalOf(s.point,"authored-by")!==undefined
+}));
+"#;
+
+const SHARING: &str = r#"
+import {handler,pattern,type PatternState,type InstanceRef,type Verb,type Vector,toVector,type Default}
+    from "@commonfabric/pattern-language";
+type Page = InstanceRef<{n:number}>;
+type Item = {page:Page;point:Vector<"numbers">};
+type Board = InstanceRef<{n:number;keep:Verb<{items:Item[]}>;see:Verb<{page?:Page}>}>;
+type State = {board?:Board;previous?:Page;stored:Default<number,9>};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const share = handler<{page:Page},State>(({page},s)=>{
+    if (s.board!==undefined) s.board.keep({items:[{page,point:toVector([-2,0.125,3])}]});
+});
+const shareStored = handler<{page:Page},State>(({page},s)=>{
+    if (s.board!==undefined) s.board.keep({items:[{page,point:toVector([s.stored,1])}]});
+});
+const see = handler<{page:Page},State>(({page},s)=>{
+    if (s.board!==undefined) s.board.see({page:s.previous});
+    s.previous=page;
+});
+export const View = pattern((s:PatternState<State>)=>({
+    connect:connect(s),share:share(s),shareStored:shareStored(s),see:see(s),n:42
+}));
+"#;
+
+#[tokio::test]
+async fn a_call_returns_a_reference_to_its_space_with_a_vector() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let called = spaces.verb("share", [spaces.receiver()]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces
+        .board_shows("saved", Value::Ref(spaces.board.1))
+        .await;
+    let bits = [-2.0f32, 0.125, 3.0].map(f32::to_bits);
+    spaces
+        .board_shows("point", Value::Vector(bits.into()))
+        .await;
+    spaces.board_shows("signed", Value::Bool(false)).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_vector_in_a_call_keeps_the_label_of_its_components() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let called = spaces.verb("shareStored", [spaces.receiver()]).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    spaces.restart(Spaces::open_view).await;
+    find(
+        spaces.server.as_ref().unwrap(),
+        &mut spaces.tab,
+        spaces.board,
+    )
+    .await;
+    let called = spaces.verb("shareStored", [spaces.receiver()]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let bits = [9.0f32, 1.0].map(f32::to_bits);
+    spaces
+        .board_shows("point", Value::Vector(bits.into()))
+        .await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_carries_a_local_reference_without_giving_access_to_its_space() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let (space, row) = spaces.view;
+    let page = Argument::Handle(row);
+    let called = spaces.verb("share", [page]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let target = ExternalInstance {
+        space,
+        instance: Id::from_bytes(row),
+    };
+    let saved = Value::Ref(*target.handle().as_bytes());
+    spaces.restart(|_| {}).await;
+    spaces.board_shows("saved", saved).await;
+    spaces
+        .board_shows("seen", Value::Number(42f64.to_bits()))
+        .await;
+    let nonce = spaces.next();
+    commit(
+        &mut spaces.owner,
+        spaces.home,
+        nonce,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let mut reader = spaces.server.as_ref().unwrap().connect(3).await;
+    let field = |name| export(&spaces.board_shape, name).id;
+    let shown = read_rows(&mut reader, spaces.board, field("n")).await;
+    assert_value(&shown, Value::Number(7f64.to_bits()));
+    assert_hidden(&mut reader, spaces.board, field("seen")).await;
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        spaces.server.as_ref().unwrap().addr,
+        did(&space),
+        hex::encode(row)
+    );
+    assert_eq!(
+        lookup_address(&mut reader, address).await,
+        Resolved::NotFound
+    );
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_keeps_the_address_of_a_third_space_and_checks_access_at_read_time() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let server = spaces.server.as_ref().unwrap();
+    let (home, other, _) = installed(server, 12, BOARD, &[]).await;
+    find(server, &mut spaces.tab, other).await;
+    let (space, instance) = other;
+    let page = Argument::ExternalInstance { space, instance };
+    let called = spaces.verb("share", [page]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let target = ExternalInstance {
+        space,
+        instance: Id::from_bytes(instance),
+    };
+    spaces
+        .board_shows("saved", Value::Ref(*target.handle().as_bytes()))
+        .await;
+    let seen = export(&spaces.board_shape, "seen").id;
+    let shown = read_rows(&mut spaces.tab, spaces.board, seen).await;
+    assert_value(&shown, Value::Number(0f64.to_bits()));
+    spaces.role_in(home, None).await;
+    assert_hidden(&mut spaces.tab, spaces.board, seen).await;
+    spaces
+        .board_shows("seen", Value::Number(0f64.to_bits()))
+        .await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_called_verb_reads_an_optional_instance_when_present() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    spaces.restart(Spaces::open_view).await;
+    find(
+        spaces.server.as_ref().unwrap(),
+        &mut spaces.tab,
+        spaces.view,
+    )
+    .await;
+    for expected in [-1., 42.] {
+        let page = Argument::Handle(spaces.view.1);
+        let called = spaces.verb("see", [page]).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(expected).await;
+    }
+    spaces.stop().await;
+}
+
 /// The view with a draft, and a button that sends it.
 fn drafting() -> String {
     VIEW.replace("type Default,", "type Default,type PerSession,")

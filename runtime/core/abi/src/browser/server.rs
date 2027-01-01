@@ -190,15 +190,22 @@ fn policy(
             write.u32(place.slot)?;
         }
     }
-    if !p.computed.is_empty() {
+    if !p.removed.is_empty() {
         write.u32(u32::MAX - 4)?;
+        count(write, p.removed.len())?;
+        for row in &p.removed {
+            write.bytes(row.as_bytes())?;
+        }
+    }
+    if !p.computed.is_empty() {
+        write.u32(u32::MAX - 5)?;
         count(write, p.computed.len())?;
         for view in &p.computed {
             write.u32(view.0)?;
         }
     }
     if !shown.is_empty() {
-        write.u32(u32::MAX - 5)?;
+        write.u32(u32::MAX - 6)?;
         links(write, shown)?;
     }
     if let Some(mounts) = &p.mounts {
@@ -787,6 +794,34 @@ mod tests {
 
     #[cfg(feature = "tooling")]
     #[test]
+    fn removed_rows_must_be_distinct_and_in_order() {
+        use super::super::{Reader, id_from_bytes, read_policy};
+        for ids in [[7, 7], [7, 6]] {
+            let given = BrowserPolicy {
+                removed: ids.map(|id| id_from_bytes(&[id; 32])).into(),
+                ..Default::default()
+            };
+            let mut write = Writer::payload();
+            let links = Default::default();
+            policy(
+                &mut write,
+                &given,
+                &links,
+                &Clone::clone,
+                ViewEncoding::Base,
+            )
+            .unwrap();
+            let bytes = write.finish();
+            let mut read = Reader::payload(&bytes);
+            assert!(matches!(
+                read_policy(&mut read, None, &mut |_| {}),
+                Err(Error::Encoding)
+            ));
+        }
+    }
+
+    #[cfg(feature = "tooling")]
+    #[test]
     fn retained_windows_use_the_confirmed_subscription_and_preserve_changed_slots() {
         use super::super::{MOVED_WINDOW, Reader, id_from_bytes, mount_delivery, read_policy};
         use commonfabric_core_exec::client::views::{Mount, Undrawn};
@@ -815,6 +850,7 @@ mod tests {
                 row: id_from_bytes(&[5; 32]),
                 slot: 6,
             }],
+            removed: vec![id_from_bytes(&[6; 32]), id_from_bytes(&[7; 32])],
             computed: [ViewId(7), ViewId(8)].into(),
             links: [
                 (1, "cf://host/space/cfrow1:".to_owned() + &"01".repeat(32)),
@@ -1046,12 +1082,13 @@ mod tests {
     #[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
     #[test]
     fn the_native_decoder_reads_the_first_window_and_its_delta_in_both_encodings() {
-        use super::super::{Reader, blob, id_from_bytes};
+        use super::super::{Reader, blob, frame_policies, id_from_bytes};
         use commonfabric_core_exec::client::views::{Edit, Field};
         use commonfabric_core_ir::plan::ViewId;
         use commonfabric_core_protocol::{payload::decode_projection_as, protocol::ServerMessage};
 
         let id = id_from_bytes(&[7; 32]);
+        let removed = id_from_bytes(&[8; 32]);
         let changes = Changes::from([(
             (ViewId(1), 0),
             vec![
@@ -1070,7 +1107,10 @@ mod tests {
             deltas: vec![ConfirmedDelta {
                 session: vec![],
                 window: None,
-                policy: None,
+                policy: Some(BrowserPolicy {
+                    removed: vec![removed],
+                    ..Default::default()
+                }),
                 request_id: None,
                 subscription: 7,
                 space_position: 2,
@@ -1097,6 +1137,9 @@ mod tests {
             let ServerMessage::Frame(decoded) = ServerMessage::decode(&bytes).unwrap() else {
                 panic!("Expected a frame")
             };
+            let policies = frame_policies(&decoded.dictionaries.identifiers, None).unwrap();
+            let policy = policies.get(&7).unwrap().as_ref().unwrap();
+            assert_eq!(policy.removed, [removed]);
             let delta = &decoded.deltas[0].delta;
             assert_eq!(decode_projection_as::<Field>(body, false).unwrap(), changes);
             assert_eq!(decode_projection_as::<Field>(delta, true).unwrap(), changes);

@@ -75,7 +75,9 @@ dedicated worker.
   as its label. When the session ends, the client forgets such a value. For
   a field that only the browser reads, the tab keeps the draft and sends
   typed text only if both the field and the value are public. This lets a
-  new version move the view to the server. The tab keeps, but does not send,
+  new version move the view to the server. When the session ends, the tab
+  also forgets a reference that reads as absent because its row is missing
+  (DATA-15), even in a field that no view reads. The tab keeps, but does not send,
   values that are too large for the message, and a value that an event of the
   same instance may have replaced, if the event has no outcome yet or ended
   without the client knowing which value it left. If it leaves out a value, or
@@ -1272,7 +1274,10 @@ server's durable store (DATA-24).
   everybody may read each part of it that the message would state. The server
   refuses an event as `invalid` if its handler read a session-scope field or
   list that the message does not carry, or if it would store a reference to a
-  session-scope row. The values are bounded in bytes. An event over the bound is
+  session-scope row. The values can name a stored row that this session was
+  never sent, because the tab kept them from an earlier session. The handler
+  finds such a row only if the acting principal may read it. The values are
+  bounded in bytes. An event over the bound is
   refused as `budget` with the bound `event-bytes` (CALL-29).
 
   The same holds for a verb of another instance that the handler calls: a call

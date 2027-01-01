@@ -378,6 +378,15 @@ transport carries unchanged.
   count, then the policy record. A nonempty frame identifiers blob is a list of
   u32 subscription and policy record pairs. A split frame carries the full
   dictionary. Each fragment installs only its subscriptions' policy records.
+  Behind the floors, a policy record can carry a list of 32-byte row identities
+  in ascending order, marked by the reserved u32 0xFFFFFFFB. Optional references
+  in the values of the page name these rows, and this reader does not find them
+  (DATA-15). Only a session that understands `removed-rows` gets the list
+  (CONN-5). A list of u32 view numbers marked by 0xFFFFFFFA names the views that
+  the page computes, for a session that understands `computed-views`. A list
+  marked by 0xFFFFFFF9 has the addresses of the links in these views, for a
+  session that understands `computed-links`. Each address is a blob with a list
+  of the rows that links name, and one that lacks its row ends with `cfrow1:`.
   Every first message of one session names the same session identifier,
   whichever space and instance it is for. When a policy carries child slots or
   member bindings, their tables follow the policy records in subscription order.

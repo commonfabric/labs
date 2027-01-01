@@ -459,6 +459,7 @@ impl PartialEq for Basis {
             undrawn: _,
             // A part comes finished, so its links have their addresses.
             links: _,
+            removed,
             instance,
             targets,
             inputs,
@@ -484,6 +485,7 @@ impl PartialEq for Basis {
             && *bindings == new.bindings
             && *floors == new.floors
             && *targets == new.targets
+            && *removed == new.removed
             && *inputs == new.inputs
             && *computed == new.computed
             && *children == new.children
