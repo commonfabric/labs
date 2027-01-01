@@ -117,8 +117,7 @@ rule only to the matching policy alternative. Two forms compile.
   exact executable and operation. A server supplies the measurements for a plan
   that it compiled from source, and `cf test` for the plans of a test. Neither
   supplies one for the function of a handler. Endorsing a UI control does not
-  endorse a
-  transformation.
+  endorse a transformation.
 
 Other rule forms give a compile error. A signed action cannot serve as a module
 exchange guard. A separate `UserRole` clause still applies after exchange. See
