@@ -149,7 +149,10 @@ nothing more.
 - **VIEW-11.** A query whose work grows with a relation's size, and that no
   index or derived relation bounds, is named in the plan's interface with
   the relation it scans. The compiler reports it to the author
-  ([Compiler and plan](03-compiler-and-plan.md)). Nothing falls back to a
+  ([Compiler and plan](03-compiler-and-plan.md)). A search with an index
+  can still have to read the rows when the index cannot reflect what this
+  reader sees through an optional reference
+  ([Search](15-search.md), SEARCH-39). No other query falls back to a
   scan without that entry.
 
 Before a query runs, its plan is reordered where the result is provably the

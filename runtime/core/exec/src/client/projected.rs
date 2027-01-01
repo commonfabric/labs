@@ -457,6 +457,7 @@ impl PartialEq for Basis {
             policy_space,
             mounts: _,
             undrawn: _,
+            removed,
             instance,
             targets,
             inputs,
@@ -482,6 +483,7 @@ impl PartialEq for Basis {
             && *bindings == new.bindings
             && *floors == new.floors
             && *targets == new.targets
+            && *removed == new.removed
             && *inputs == new.inputs
             && *computed == new.computed
             && *children == new.children
@@ -538,6 +540,15 @@ impl Windows {
                         old.renderer.root(b.id),
                     )
             })
+    }
+
+    /// Forgets what only the next paint would need.
+    pub(super) fn painted(&mut self) {
+        self.painted = None;
+        for entry in &mut self.entries {
+            entry.changes = Default::default();
+            entry.delivered = Default::default();
+        }
     }
 
     /// The children that are drawn, each with the slot that shows it.

@@ -824,7 +824,17 @@ fn read_policy(
     } else {
         vec![]
     };
-    let computed = if read.remaining().starts_with(&(u32::MAX - 4).to_le_bytes()) {
+    let removed = if read.remaining().starts_with(&(u32::MAX - 4).to_le_bytes()) {
+        read.u32()?;
+        let rows = list(read, |r| Ok(id_from_bytes(&r.fixed()?)))?;
+        if !rows.is_sorted_by(|a, b| a < b) {
+            return Err(Error::Encoding);
+        }
+        rows
+    } else {
+        vec![]
+    };
+    let computed = if read.remaining().starts_with(&(u32::MAX - 5).to_le_bytes()) {
         read.u32()?;
         list(read, |r| Ok(ViewId(r.u32()?)))?.into_iter().collect()
     } else {
@@ -870,6 +880,7 @@ fn read_policy(
     Ok(BrowserPolicy {
         mounts,
         undrawn,
+        removed,
         computed,
         space_members,
         viewer_role,
