@@ -1021,11 +1021,33 @@ fn a_reader_reuses_only_the_durable_dictionary_at_its_sqlite_version() {
     assert!(!again.is_public(class));
     assert!(again.class_shape(staged).is_none());
     assert_ne!(first.label(class), again.label(class));
-    let warm = reader.take_work().rows_read;
-    assert!(warm < cold && warm <= 2, "{warm} of {cold}");
+    let warm = reader.take_work();
+    assert!(cold > 0);
+    assert_eq!(warm.rows_read, 0);
+    assert!(warm.read_steps < 30, "{warm:?}");
+    store.write(|_| Ok(())).unwrap();
+    reader
+        .read(|s| {
+            assert!(labels.current_at(s));
+            Ok(())
+        })
+        .unwrap();
+    reader.take_work();
+    assert_eq!(
+        load(&mut reader).unwrap().class_shape(class),
+        labels.class_shape(class)
+    );
+    assert_eq!(reader.take_work().rows_read, 0);
     let other = Connection::open(path).unwrap();
     other
         .execute("UPDATE label_dict SET class=x'ff' WHERE id=?", [class])
+        .unwrap();
+    // The heads still agree. This change has no corresponding local write.
+    reader
+        .read(|s| {
+            assert!(labels.current_at(s));
+            Ok(())
+        })
         .unwrap();
     assert!(matches!(load(&mut reader), Err(Error::Decode(_))));
 }

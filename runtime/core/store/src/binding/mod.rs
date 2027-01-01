@@ -621,6 +621,17 @@ struct DeclarationCache {
     retained: Arc<RetainedDeclarations>,
 }
 
+/// The last committed counters read together on this connection.
+#[derive(Clone, Copy)]
+struct WriterPosition {
+    generation: u64,
+    batch: u64,
+    fence: Option<(u64, u64)>,
+    data: i64,
+    changes: u64,
+    epoch: u64,
+}
+
 /// Decodes a scalar subquery on a little-endian metadata counter. An
 /// absent key starts at zero. A present value must contain all eight bytes.
 pub(crate) fn counter(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
@@ -1144,21 +1155,68 @@ impl Store {
             .pop())
     }
 
-    /// Reads the durable head and SQLite's connection-local change counter
-    /// in one statement, including commits from other processes.
+    /// Reads the durable head and SQLite's connection-local change counter,
+    /// including commits from other processes.
     pub fn plan_cache_position(&self) -> Result<(u64, u64, i64)> {
-        // Resolve the pragma outside the durable schema. A virtual table
-        // in that schema can have the same name as the pragma.
-        let sql = "SELECT (SELECT v FROM meta WHERE k='generation'),
-                          (SELECT v FROM meta WHERE k='batch'), data_version
-                   FROM temp.pragma_data_version()";
-        let position = self.db.query(sql, [], |row| {
-            Ok((counter(row, 0)?, counter(row, 1)?, row.get(2)?))
+        let head = self.writer_position(false)?;
+        Ok((head.generation, head.batch, head.data))
+    }
+
+    /// Returns the fence and positions for resuming a sequencer. The write
+    /// transaction verifies them again before it can apply a batch.
+    pub(crate) fn sequencer_head(&self) -> Result<[u64; 4]> {
+        let head = self.writer_position(true)?;
+        let (writer, space) = head.fence.expect("requested the writer fence");
+        Ok([writer, head.batch, head.generation, space])
+    }
+
+    fn writer_position(&self, fence: bool) -> Result<WriterPosition> {
+        let changes = self.db.db.total_changes();
+        let epoch = self.readers.combined.epoch();
+        let committed = self.db.db.is_autocommit() && epoch.is_multiple_of(2);
+        if committed
+            && let Some(last) = self.db.writer_position.get()
+            && (!fence || last.fence.is_some())
+            && last.changes == changes
+            && last.epoch == epoch
+            && self.db.unchanged_since(last.data)?
+        {
+            return Ok(last);
+        }
+        // Only a sequencer needs the extra two counters. The plan lookup
+        // that follows can use the generation and batch from that same read.
+        let sql = if fence {
+            "SELECT (SELECT v FROM meta WHERE k='generation'),
+                    (SELECT v FROM meta WHERE k='batch'), data_version,
+                    (SELECT v FROM meta WHERE k='writer_epoch'),
+                    (SELECT v FROM meta WHERE k='space_position')
+               FROM temp.pragma_data_version()"
+        } else {
+            "SELECT (SELECT v FROM meta WHERE k='generation'),
+                    (SELECT v FROM meta WHERE k='batch'), data_version
+               FROM temp.pragma_data_version()"
+        };
+        let mut positions = self.db.query(sql, [], |row| {
+            Ok(WriterPosition {
+                generation: counter(row, 0)?,
+                batch: counter(row, 1)?,
+                data: row.get(2)?,
+                fence: if fence {
+                    Some((counter(row, 3)?, counter(row, 4)?))
+                } else {
+                    None
+                },
+                changes,
+                epoch,
+            })
         })?;
-        position
-            .into_iter()
-            .next()
-            .ok_or(Error::Format("Missing plan position"))
+        let position = positions
+            .pop()
+            .ok_or(Error::Format("Missing writer position"))?;
+        if committed {
+            self.db.writer_position.set(Some(position));
+        }
+        Ok(position)
     }
 
     /// Distinguishes connections and local transactions, including metadata
@@ -2783,6 +2841,15 @@ impl Reader {
         catalog: &mut Option<(i64, Catalog)>,
         epoch: u64,
     ) -> Result<()> {
+        // A shared memory pager can share its counters with the writer.
+        // Only a file reader at the same even epoch can keep its catalog.
+        if catalog.is_some()
+            && let Some((data, previous)) = db.snapshot_version()
+            && previous == epoch
+            && db.unchanged_since(data)?
+        {
+            return Ok(());
+        }
         // The read mark and the schema belong to the same snapshot. Resolve
         // both pragmas outside the durable schema, which can shadow their names.
         let sql = "SELECT data_version, schema_version
@@ -2791,15 +2858,13 @@ impl Reader {
         let &[(data, schema)] = versions.as_slice() else {
             return Err(Error::Format("Missing SQLite snapshot versions"));
         };
-        if catalog.is_none() || !db.same_snapshot(data, epoch) {
-            if catalog
-                .as_ref()
-                .is_none_or(|(previous, _)| *previous != schema)
-            {
-                *catalog = Some((schema, Catalog::load(db)?));
-            }
-            db.start_snapshot(data, epoch);
+        if catalog
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != schema)
+        {
+            *catalog = Some((schema, Catalog::load(db)?));
         }
+        db.start_snapshot(data, epoch);
         Ok(())
     }
 

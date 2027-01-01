@@ -4368,7 +4368,7 @@ impl Effects {
         ingress: u64,
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
-    ) -> binding::Result<()> {
+    ) -> binding::Result<Option<super::event::calls::Sent>> {
         if self.dispatch.is_none()
             && self.space_changes.is_empty()
             && self.external.is_empty()
@@ -4380,14 +4380,16 @@ impl Effects {
             && self.patterns.is_empty()
             && self.agent_scan.is_none()
         {
-            return Ok(());
+            return Ok(None);
         }
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
-            return Ok(());
+            return Ok(None);
         };
-        if let Some(dispatch) = &self.dispatch {
-            dispatch.commit(writer)?;
-        }
+        let sent = self
+            .dispatch
+            .as_ref()
+            .map(|calls| calls.commit(writer))
+            .transpose()?;
         if let Some((ingress, scan)) = &self.agent_scan {
             writer.keep_scan(*ingress, scan)?;
         }
@@ -4430,7 +4432,7 @@ impl Effects {
             }
             child.install(writer, batch, actor, delegate)?;
         }
-        Ok(())
+        Ok(sent)
     }
 }
 

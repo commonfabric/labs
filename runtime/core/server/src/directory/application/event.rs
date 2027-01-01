@@ -1339,7 +1339,7 @@ impl Live {
         let mut others = Vec::new();
         let previous_members = self.core.membership_position();
         let mut journal_guard = None;
-        let mut waiting = false;
+        let mut waiting = None;
         let mut removed = Default::default();
         let mut outcome = match decision {
             Admission::Redelivery { outcome, .. } => {
@@ -1610,9 +1610,6 @@ impl Live {
                         prepared,
                     )?;
                 }
-                let sends = prepared
-                    .as_ref()
-                    .is_ok_and(|(_, _, effects)| effects.dispatch.is_some());
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
                 let mut session_columns = prepared
@@ -1794,7 +1791,7 @@ impl Live {
                             None
                         };
                         let ingress = queued.ingress;
-                        let mut report = match commit_batch(
+                        let (mut report, sent) = match commit_batch(
                             engine.as_deref_mut(),
                             paired.clone(),
                             &mut store,
@@ -1835,8 +1832,8 @@ impl Live {
                             let press = press_id(self.application.space_id, ingress);
                             self.application.pressed(&report.durable, &[press]);
                         }
-                        waiting = sends && report.outcomes.last().is_some_and(|(_, o)| o.applied());
-                        if waiting {
+                        waiting = sent;
+                        if waiting.is_some() {
                             removed = report.removed.clone();
                         }
                         let mut outcomes = std::mem::take(&mut report.outcomes);
@@ -1854,7 +1851,7 @@ impl Live {
                             && others.iter().all(|&id| id == instance)
                             && !consumes_claim
                             && changes_one_person(&report, &installed.plan);
-                        if applied && !waiting {
+                        if applied && waiting.is_none() {
                             // The answer to a paired edit is read from the log,
                             // which does not keep this notice (CALL-31).
                             for (_, outcome) in &outcomes {
@@ -1940,8 +1937,8 @@ impl Live {
                     self.core = SpaceInstance::open(store, settings.sender_role)?;
                     settings.configure(&mut self.core);
                 }
-                if waiting {
-                    let sequence = self.sent(actor, target, &message.client_event_id)?;
+                if let Some(sent) = &waiting {
+                    let sequence = self.sent(sent);
                     let mut columns = session_columns.unwrap_or_default();
                     columns.retain(|key, _| !removed.contains(&key.3));
                     let edits = (ui.is_some() || !columns.is_empty()).then(|| {
@@ -1990,6 +1987,7 @@ impl Live {
         if let Some((controls, kept)) = left {
             self.give_back(peer, &kept, Some(&controls));
         }
+        let waiting = waiting.is_some();
         if !waiting {
             self.application
                 .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -7488,6 +7486,7 @@ fn commit(
         (overlay, requests, effects),
         caller,
     )
+    .map(|(report, _)| report)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7501,7 +7500,7 @@ fn commit_batch(
     queued: QueuedEvent,
     (overlay, requests, effects): Prepared,
     caller: Option<Caller<'_>>,
-) -> binding::Result<BatchReport> {
+) -> binding::Result<(BatchReport, Option<calls::Sent>)> {
     if let Some(caller) = &caller
         && !requests.is_empty()
     {
@@ -7650,6 +7649,7 @@ fn commit_batch(
         }
     }
     let mut pair_expired = false;
+    let mut sent = None;
     let report = check.submit_using(
         &mut sequencer,
         events,
@@ -7700,7 +7700,7 @@ fn commit_batch(
                 for (scan, limits) in &scans {
                     writer.record_scan_limits(*scan, &limits.name, &limits.bytes)?;
                 }
-                effects.commit(writer, ingress, actor, creator_delegate)?;
+                sent = effects.commit(writer, ingress, actor, creator_delegate)?;
                 if let Some(settled) = &effects.settles {
                     commonfabric_core_store::calls::answer(
                         writer,
@@ -7857,7 +7857,16 @@ fn commit_batch(
     if matches!(report, Err(binding::Error::WalBudgetExceeded)) {
         store.write(|w| w.retire_text_sites(0))?;
     }
-    report
+    // The WAL guard can roll back the writer hook and commit a refusal.
+    // Only the final outcome can publish the hook's sequence and routes.
+    let report = report?;
+    let sent = sent.filter(|_| {
+        report
+            .outcomes
+            .last()
+            .is_some_and(|(id, outcome)| *id == ingress && outcome.applied())
+    });
+    Ok((report, sent))
 }
 
 /// Why a branch did not take an event. Nothing of the event remains, and the
@@ -8427,7 +8436,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             assert!(!peer.registered());
             assert!(!peer.active());
         }
-        let report = commit_batch(
+        let (report, _) = commit_batch(
             None,
             Some((queued(n * 2 - 1), edit)),
             &mut store,

@@ -27,7 +27,7 @@ impl super::Snapshot<'_> {
     /// external commits and local transactions across read marks.
     pub fn reader_version(&self) -> Option<(u64, i64)> {
         let (_, _, reader) = self.combined?;
-        let (data, _) = self.db.label_version()?;
+        let (data, _) = self.db.snapshot_version()?;
         Some((reader, data))
     }
 }
@@ -90,7 +90,9 @@ pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Database {
     reader_version: Cell<Option<(i64, u64)>>,
+    pub(crate) positions: std::cell::RefCell<Option<crate::image::Positions>>,
     pub(crate) instances: std::cell::RefCell<crate::instances::StoredInstances>,
+    pub(super) writer_position: Cell<Option<super::WriterPosition>>,
     pub(super) saved_lock: std::cell::RefCell<Option<super::source::SavedLock>>,
     pub(super) declarations: std::cell::RefCell<Option<super::DeclarationCache>>,
     pub(crate) labels: std::cell::RefCell<crate::labels::LabelCache>,
@@ -192,7 +194,9 @@ impl Database {
         Ok(Self {
             changed_groups: Default::default(),
             reader_version: Default::default(),
+            positions: Default::default(),
             instances: Default::default(),
+            writer_position: Default::default(),
             saved_lock: Default::default(),
             declarations: Default::default(),
             labels: Default::default(),
@@ -215,20 +219,22 @@ impl Database {
         self.authorizing_read.clone()
     }
 
-    /// Keeps only metadata from the same read-only connection at the
-    /// same SQLite version. A shared memory pager can share its counters
-    /// with the writer, so reuse there ends at the transaction boundary.
-    pub(super) fn same_snapshot(&self, data: i64, epoch: u64) -> bool {
-        !self.memory && epoch.is_multiple_of(2) && self.reader_version.get() == Some((data, epoch))
+    /// Pins the read mark, returning a row only for an external change.
+    /// The caller checks writes by this connection separately. Resolve the
+    /// pragma outside the durable schema, which can shadow its name.
+    pub(super) fn unchanged_since(&self, data: i64) -> Result<bool> {
+        let sql = "SELECT 1 FROM temp.pragma_data_version() WHERE data_version IS NOT ?";
+        Ok(self.query(sql, [data], |_| Ok(()))?.is_empty())
     }
 
     pub(super) fn start_snapshot(&self, data: i64, epoch: u64) {
         self.reader_version.set(Some((data, epoch)));
+        self.positions.take();
         self.instances.take();
     }
 
-    /// A connection-local version that a label load can use again.
-    pub(crate) fn label_version(&self) -> Option<(i64, u64)> {
+    /// The data version and even writer epoch of a file reader.
+    pub(crate) fn snapshot_version(&self) -> Option<(i64, u64)> {
         self.reader_version
             .get()
             .filter(|&(_, epoch)| !self.memory && epoch.is_multiple_of(2))
@@ -345,6 +351,11 @@ impl Database {
 
     pub(crate) fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
         self.run(|db| Ok(db.prepare_cached(sql)?.execute(params)?))
+    }
+
+    /// Runs a single-row insert and returns the row ID assigned by SQLite.
+    pub(crate) fn insert(&self, sql: &str, params: impl Params) -> Result<i64> {
+        self.run(|db| Ok(db.prepare_cached(sql)?.insert(params)?))
     }
 
     pub(crate) fn batch(&self, sql: &str) -> Result<()> {

@@ -335,12 +335,19 @@ pub(in crate::directory::application) struct Dispatch {
     limits: Option<Arc<SessionLimits>>,
 }
 
+/// The routes and first sequence assigned to one event by the writer.
+pub(in crate::directory::application) struct Sent {
+    first: u64,
+    principal: PrincipalId,
+    destinations: Vec<SpaceId>,
+}
+
 impl Dispatch {
     /// A caller commits the records in handler order with its own writes.
     pub(in crate::directory::application) fn commit(
         &self,
         writer: &binding::Writer<'_>,
-    ) -> binding::Result<()> {
+    ) -> binding::Result<Sent> {
         let cause = Cause {
             principal: self.principal,
             target: &self.target,
@@ -366,7 +373,11 @@ impl Dispatch {
                 return Err(binding::Error::Format("Nonconsecutive calls"));
             }
         }
-        Ok(())
+        Ok(Sent {
+            first: first.ok_or(binding::Error::Format("Empty call dispatch"))?,
+            principal: self.principal,
+            destinations: self.records.iter().map(|(space, _)| *space).collect(),
+        })
     }
 }
 
@@ -1334,31 +1345,19 @@ impl Live {
         Ok(())
     }
 
-    /// Restores the routes after a commit and attaches the live session to
-    /// the first sequence, even if a different call answers last.
-    pub(super) fn sent(
-        &mut self,
-        principal: PrincipalId,
-        target: EventTarget,
-        event: &[u8],
-    ) -> HostResult<u64> {
-        let target = content_hash(&target.encode());
-        let cause = Cause {
-            principal,
-            target: &target,
-            event,
-        };
-        let (routes, sequence) = self
-            .reader
-            .borrow_mut()
-            .read(|s| Ok((table::routes(s)?, table::waiting(s, cause)?)))?;
-        let sequence = sequence.ok_or("Missing outgoing call")?;
-        self.application.calls.routes = routes.into_iter().collect();
-        self.application
-            .calls
+    /// Adds the committed routes to the ones still waiting. The first
+    /// sequence identifies the session even when a later call answers last.
+    pub(super) fn sent(&mut self, sent: &Sent) -> u64 {
+        let calls = &mut self.application.calls;
+        calls.routes.extend(
+            sent.destinations
+                .iter()
+                .map(|&space| (space, sent.principal)),
+        );
+        calls
             .makers
-            .insert(sequence, self.application.writer.clone());
-        Ok(sequence)
+            .insert(sent.first, self.application.writer.clone());
+        sent.first
     }
 
     pub(super) fn wait_for_answers(
@@ -1798,14 +1797,10 @@ impl Live {
             Some(call),
             &mut prepared,
         )?;
-        let forwards = prepared.2.dispatch.is_some();
         let previous_members = self.core.membership_position();
         let report;
         (self, report, _) =
             self.commit_alone(Some(&installed.plan), queued, prepared, settings, None)?;
-        if forwards && report.outcomes.last().is_some_and(|(_, o)| o.applied()) {
-            self.sent(actor, target, &delivery.key)?;
-        }
         if self.core.membership_position() > previous_members || self.core.deleted() {
             let mut frames = BTreeMap::new();
             let mut ended = Vec::new();
@@ -2169,7 +2164,9 @@ impl Live {
             .then(|| Journal::begin(&mut self.application.journal, &store))
             .transpose()?;
         let sequencing = &mut self.application.sequencing;
-        let report = match commit(
+        let (report, sent) = match super::commit_batch(
+            None,
+            None,
             &mut store,
             sequencing,
             &registry,
@@ -2183,9 +2180,12 @@ impl Live {
                 let mut effects = Effects::default();
                 effects.received = received;
                 let refused = (EventOverlay::new(decision), vec![], effects);
-                commit(
-                    &mut store, sequencing, &registry, plan, queued, refused, None,
-                )?
+                (
+                    commit(
+                        &mut store, sequencing, &registry, plan, queued, refused, None,
+                    )?,
+                    None,
+                )
             }
             report => report?,
         };
@@ -2247,6 +2247,9 @@ impl Live {
         }
         if let Some(previous) = guard {
             Journal::complete(&mut self.application.journal, previous);
+        }
+        if let Some(sent) = sent {
+            self.sent(&sent);
         }
         Ok((self, report, frames))
     }
