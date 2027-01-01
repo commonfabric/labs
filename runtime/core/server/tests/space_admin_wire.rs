@@ -10,9 +10,6 @@ mod first_view;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
-#[allow(dead_code)]
-#[path = "support/installed.rs"]
-mod installed;
 #[path = "support/release_cli.rs"]
 mod release_cli;
 #[allow(dead_code)]
