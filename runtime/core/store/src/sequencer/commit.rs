@@ -28,6 +28,7 @@ pub(super) struct PreparedBatch {
     pub(super) rows: BatchRows,
     pub(super) classes: Vec<(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)>,
     pub(super) externals: Vec<crate::instances::ExternalInstance>,
+    pub(super) part_text: Vec<super::PartEdit>,
     pub(super) owned: Vec<([u8; 32], super::OwnedWrite)>,
     pub(super) remove_owned: Vec<commonfabric_core_ir::identity::Id>,
     pub(super) handler_row_writes: usize,
@@ -50,6 +51,35 @@ pub(super) enum PlaneApplication<'a, 'slot> {
 }
 
 impl PreparedBatch {
+    const LARGE: usize = 16 * 1024 * 1024;
+
+    fn changed_fields(&self) -> impl Iterator<Item = &crate::schema::Value> {
+        self.rows
+            .changes
+            .values()
+            .flat_map(|row| row.before.iter().chain(&row.after))
+            .flat_map(|row| row.fields.values())
+    }
+
+    fn large(&self) -> bool {
+        self.changed_fields()
+            .map(crate::schema::Value::decoded_bytes)
+            .fold(0usize, usize::saturating_add)
+            >= Self::LARGE
+    }
+
+    pub(super) fn prepare_counts(
+        &self,
+        store: &mut Store,
+        epoch: u64,
+        head: &SpacePositions,
+    ) -> Result<()> {
+        if self.large() {
+            store.widen_counts(self.changed_fields(), |db| verify_head(db, epoch, head))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn text_records(&self) -> Result<Vec<PlaneRecord>> {
         self.text
             .iter()
@@ -118,9 +148,22 @@ impl PreparedBatch {
         self.write_partitions(writer)?;
         let mut partition_positions = self.positions.partition_positions.clone();
         partition_positions.insert(0, self.positions.space_position);
+        // Only row writes change search postings. Personal columns follow
+        // them in the publication list.
+        let row_count = self.rows.changes.len();
         let mut report = BatchReport {
             events_processed: self.events.len(),
-            changed: self.rows.changes.keys().copied().collect(),
+            parts: self.rows.parts.clone(),
+            changed: self
+                .rows
+                .changes
+                .keys()
+                .chain(self.rows.personal_columns.iter().filter(|key| {
+                    !self.rows.changes.contains_key(*key)
+                        && !self.rows.transient_deletes.contains(*key)
+                }))
+                .copied()
+                .collect(),
             removed: self
                 .rows
                 .changes
@@ -147,18 +190,21 @@ impl PreparedBatch {
             writer.text_appends.replace(Some(BTreeMap::new()));
         }
         let mut inserts = BTreeMap::new();
+        let read = change_index::NamedIndexes::load(writer.db())?;
+        let large = derive.is_some() && self.large();
         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
         for ((relation, id), RowChange { before, after }) in std::mem::take(&mut self.rows.changes)
         {
-            if before.is_some() && writer.get(relation, &id)? != before {
-                return Err(Error::Format("Durable row changed outside the sequencer"));
-            }
+            let checked = before
+                .as_ref()
+                .map(|row| writer.check_row(relation, &id, row))
+                .transpose()?;
             let schema = match self.rows.schemas.entry(relation) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(load_schema(writer.db(), relation)?),
             };
-            let old_keys = change_index::keys(relation, schema, before.as_ref())?;
-            let new_keys = change_index::keys(relation, schema, after.as_ref())?;
+            let old_keys = change_index::keys(relation, schema, before.as_ref(), &read)?;
+            let new_keys = change_index::keys(relation, schema, after.as_ref(), &read)?;
             let new = before.is_none();
             let mut prior = capture(writer, relation, id, before, after.as_ref())?;
             prior.sender = crate::binding::sender::transition(
@@ -170,14 +216,12 @@ impl PreparedBatch {
                 &self.rows.sender_origins,
             )?;
             prior_rows.push(prior);
-            match after {
-                Some(row) if new => {
-                    writer.insert_new(relation, &row, inserts.entry(relation).or_default())?
-                }
-                Some(row) => writer.upsert(relation, &row)?,
-                None => {
-                    writer.delete(relation, &id)?;
-                }
+            if let Some(checked) = checked {
+                checked.apply(after.as_ref())?;
+            } else if let Some(row) = after {
+                writer.insert_new(relation, &row, inserts.entry(relation).or_default())?;
+            } else {
+                writer.delete(relation, &id)?;
             }
             report.change_index_writes +=
                 change_index::write(writer, relation, &id, &old_keys, &new_keys, &self.positions)?;
@@ -190,6 +234,30 @@ impl PreparedBatch {
             } else {
                 report.refused += 1;
             }
+        }
+        for super::PartEdit {
+            field,
+            instance,
+            principal,
+            write,
+        } in &self.part_text
+        {
+            let key = crate::instances::StateKey {
+                lineage: write.lineage,
+                site: write.site,
+                partition: principal.as_ref().map_or(&[0][..], |id| &id[..]),
+            };
+            writer.handle_state(key, write.owner, &write.value, |_, _| {
+                Ok(write.value.clone())
+            })?;
+            writer.record_part(
+                write.owner,
+                write.site,
+                write.lineage,
+                *instance,
+                field.relation.lineage,
+            )?;
+            writer.own_text(write.owner, *field)?;
         }
         for (principal, write) in &self.owned {
             let key = crate::instances::StateKey {
@@ -213,10 +281,22 @@ impl PreparedBatch {
             return Err(Error::WalBudgetExceeded);
         }
         if let Some(derive) = derive {
+            // The WAL guard runs after a one-shot plane hook. Leave room
+            // for it even when many search sites index the same text.
+            // Distinct short words have both a posting and a statistics
+            // record each, so their projection gets a smaller budget.
+            const PROJECTED: usize = 4 * 1024 * 1024;
+            writer
+                .posting_budget
+                .set(Some(if large { 0 } else { PROJECTED }));
             derive.write_indexes(writer)?;
+            writer.posting_budget.set(None);
         } else {
             // No hook wrote the postings of the changed rows.
-            unpublish_searches(writer, report.changed.iter().map(|&(key, _)| key))?;
+            unpublish_searches(
+                writer,
+                report.changed[..row_count].iter().map(|&(key, _)| key),
+            )?;
         }
         writer.space_changes.replace(settlement);
         write_without_postings(writer, || match plane {
@@ -246,16 +326,7 @@ impl PreparedBatch {
         }
         self.plane_records.extend(external_records);
         self.plane_records.extend(text_records);
-        let (mut events, retry_keys): (Vec<_>, Vec<_>) = self.events.drain(..).unzip();
-        // The report keeps the class that the sender is told.
-        let told: Vec<_> = events
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(index, event)| {
-                let recorded = event.outcome.recorded()?;
-                Some((index, std::mem::replace(&mut event.outcome, recorded)))
-            })
-            .collect();
+        let (events, retry_keys): (Vec<_>, Vec<_>) = self.events.drain(..).unzip();
         let mut record = BatchRecord {
             header: Header {
                 batch: self.positions.batch,
@@ -287,9 +358,6 @@ impl PreparedBatch {
         })?;
 
         report.log_record_bytes = bytes.len();
-        for (index, outcome) in told {
-            record.events[index].outcome = outcome;
-        }
         // SQLite checks the frame count at COMMIT. Keep the admitted inputs
         // available until that check has succeeded.
         self.events
@@ -385,15 +453,38 @@ pub(super) fn claim_epoch(store: &mut Store) -> Result<(u64, SpacePositions, i64
     })
 }
 
+/// Reads the fence and all three positions at the same SQLite head.
+const HEAD: &str = "SELECT (SELECT v FROM meta WHERE k='writer_epoch'),
+                          (SELECT v FROM meta WHERE k='batch'),
+                          (SELECT v FROM meta WHERE k='generation'),
+                          (SELECT v FROM meta WHERE k='space_position')";
+
+fn head(row: &rusqlite::Row<'_>) -> rusqlite::Result<[u64; 4]> {
+    use crate::binding::counter;
+    Ok([
+        counter(row, 0)?,
+        counter(row, 1)?,
+        counter(row, 2)?,
+        counter(row, 3)?,
+    ])
+}
+
+fn expected(epoch: u64, positions: &SpacePositions) -> [u64; 4] {
+    [
+        epoch,
+        positions.batch,
+        positions.generation,
+        positions.space_position,
+    ]
+}
+
 /// Fences a stale writer before it can persist any effects.
 pub(super) fn verify_head(db: &Database, epoch: u64, positions: &SpacePositions) -> Result<()> {
-    if meta(db, "writer_epoch")? != epoch {
+    let current = db.query(HEAD, [], head)?[0];
+    if current[0] != epoch {
         return Err(Error::Format("Stale writer epoch"));
     }
-    if meta(db, "batch")? != positions.batch
-        || meta(db, "generation")? != positions.generation
-        || meta(db, "space_position")? != positions.space_position
-    {
+    if current != expected(epoch, positions) {
         return Err(Error::Format(
             "Durable positions changed outside the sequencer",
         ));
@@ -401,22 +492,17 @@ pub(super) fn verify_head(db: &Database, epoch: u64, positions: &SpacePositions)
     Ok(())
 }
 
+/// The generation of a store and the number of its last batch.
+pub(super) fn last_batch(db: &crate::binding::ReadOnlyDb<'_>) -> Result<(u64, u64)> {
+    use crate::binding::counter;
+    let sql = "SELECT (SELECT v FROM meta WHERE k='generation'),
+                      (SELECT v FROM meta WHERE k='batch')";
+    Ok(db.query(sql, [], |row| Ok((counter(row, 0)?, counter(row, 1)?)))?[0])
+}
+
 /// The comparisons of [`verify_head`], as an answer instead of a refusal.
-pub(super) fn holds_head(
-    db: crate::binding::ReadOnlyDb<'_>,
-    epoch: u64,
-    positions: &SpacePositions,
-) -> Result<bool> {
-    let read = |key: &str| -> Result<u64> {
-        let mut values = db.query("SELECT v FROM meta WHERE k = ?", [key], |row| {
-            row.get::<_, [u8; 8]>(0)
-        })?;
-        Ok(values.pop().map_or(0, u64::from_le_bytes))
-    };
-    Ok(read("writer_epoch")? == epoch
-        && read("batch")? == positions.batch
-        && read("generation")? == positions.generation
-        && read("space_position")? == positions.space_position)
+pub(super) fn holds_head(store: &Store, epoch: u64, positions: &SpacePositions) -> Result<bool> {
+    Ok(store.sequencer_head()? == expected(epoch, positions))
 }
 
 /// Runs an administrative write and unpublishes the text indexes over the
@@ -691,4 +777,53 @@ fn write_outbox(writer: &Writer<'_>, batch: i64, entries: &[OutboxEntry]) -> Res
         }
         Ok(())
     })
+}
+
+#[test]
+fn one_head_read_checks_the_epoch_and_each_position() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fence");
+    let mut store = Store::open(&path)?;
+    let (epoch, positions, _) = claim_epoch(&mut store)?;
+    store.take_work();
+    assert!(holds_head(&store, epoch, &positions)?);
+    assert_eq!(store.take_work().rows_read, 1);
+    assert!(holds_head(&store, epoch, &positions)?);
+    let (generation, batch, _) = store.plan_cache_position()?;
+    assert_eq!((generation, batch), (positions.generation, positions.batch));
+    assert_eq!(store.take_work().rows_read, 0);
+    assert_eq!(
+        last_batch(&store.db())?,
+        (positions.generation, positions.batch)
+    );
+    assert_eq!(store.take_work().rows_read, 1);
+    let other = rusqlite::Connection::open(&path)?;
+    for (key, value) in [
+        ("writer_epoch", epoch),
+        ("generation", positions.generation),
+        ("space_position", positions.space_position),
+        ("batch", positions.batch),
+    ] {
+        let change = |value: u64| {
+            other.execute(
+                "INSERT OR REPLACE INTO meta VALUES (?,?)",
+                params![key, value.to_le_bytes()],
+            )
+        };
+        change(value + 1)?;
+        assert!(!holds_head(&store, epoch, &positions)?);
+        let result = store.write(|w| verify_head(w.db(), epoch, &positions));
+        match key {
+            "writer_epoch" => assert!(matches!(result, Err(Error::Format("Stale writer epoch")))),
+            _ => assert!(matches!(
+                result,
+                Err(Error::Format(
+                    "Durable positions changed outside the sequencer"
+                ))
+            )),
+        }
+        change(value)?;
+        assert!(holds_head(&store, epoch, &positions)?);
+    }
+    Ok(())
 }

@@ -1,5 +1,6 @@
 /** Owner controls for retained space history and private rehearsal branches. */
 
+import { refusalMessage } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
   decodeRows,
@@ -10,14 +11,28 @@ import {
 } from "@commonfabric/client/protocol";
 
 import {
+  ActionRefused,
   type ConfirmRecovery,
+  DirectoryBusy,
   type HistoryTick,
   type MergeOutcome,
   type RowDriver,
   RowUnavailable,
   type SpaceBranch,
 } from "../../../client/src/driver/mod.ts";
+import { mergeReason } from "../../../client/src/protocol/outcome.ts";
 import { confirmRecovery } from "../../../client/src/trusted/confirmation.ts";
+
+function historyError(error: unknown) {
+  if (error instanceof ActionRefused) return refusalMessage(error.reason);
+  if (error instanceof DirectoryBusy) {
+    return refusalMessage({ class: "unavailable" });
+  }
+  if (error instanceof RowUnavailable) {
+    return error.code ? error.message : refusalMessage({ class: "not-found" });
+  }
+  return error instanceof Error ? error.message : "History request failed";
+}
 
 /** Operations used by the toolbar on the same session as the app. */
 type Client = Pick<
@@ -310,9 +325,7 @@ export class HistoryScrubberController extends EventTarget {
     try {
       return await action();
     } catch (error) {
-      this.#error = error instanceof Error
-        ? error.message
-        : "History request failed";
+      this.#error = historyError(error);
       throw error;
     } finally {
       this.#busy = undefined;
@@ -340,6 +353,7 @@ export class HistoryScrubberController extends EventTarget {
       this.#owner = true;
     } catch (error) {
       if (!(error instanceof RowUnavailable)) throw error;
+      this.#error = historyError(error);
       this.#owner = false;
       this.#ticks = [];
       this.#branches = [];
@@ -521,11 +535,11 @@ export async function mountHistoryScrubber(
         controller.state;
       host.hidden = false;
       panel.toggleAttribute("data-unavailable", !owner);
-      alert.textContent = error;
+      alert.textContent = owner ? error : "";
       panel.disabled = busy;
       panel.setAttribute("aria-busy", String(busy));
       if (!owner) {
-        badge.textContent = busy ? "Loading…" : "History unavailable";
+        badge.textContent = busy ? "Loading…" : error;
         return;
       }
       const last = ticks.length - 1;
@@ -576,7 +590,9 @@ export async function mountHistoryScrubber(
           counts[status]++;
           const row = document.createElement("li");
           row.textContent = `Event #${ingress} · ${status}` +
-            (reason === undefined ? "" : ` (reason ${reason})`);
+            (reason === undefined
+              ? ""
+              : ` · ${refusalMessage(mergeReason(reason))}`);
           list.append(row);
         }
         summary.textContent =
@@ -589,9 +605,7 @@ export async function mountHistoryScrubber(
   }
   const run = (action: Promise<void>) =>
     action.catch((error) => {
-      alert.textContent = error instanceof Error
-        ? error.message
-        : String(error);
+      alert.textContent = historyError(error);
       syncSize();
     });
   const seek = (index: number) => {

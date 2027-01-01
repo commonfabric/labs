@@ -189,12 +189,13 @@ const SAFE_PROPERTIES = new Set([
 const componentProperties = new Map<string, readonly string[]>([
   ["cf-avatar", "alt name size".split(" ")],
   ["cf-badge", "color removable size variant".split(" ")],
+  ["cf-author", ["value"]],
   ["cf-button", "color disabled name outline size type variant".split(" ")],
   ["cf-card", "clickable".split(" ")],
   ["cf-cell-link", "cell label link spaceName static".split(" ")],
   [
     "cf-cfc-authorship",
-    "allowLiteralText author authorName avatar badgePlacement requiredTextIntegrity value verifyTextIntegrity"
+    "allowLiteralText author authorName badgePlacement requiredTextIntegrity value verifyTextIntegrity"
       .split(" "),
   ],
   ["cf-cfc-label", "atom kind text value variant".split(" ")],
@@ -222,6 +223,7 @@ const componentProperties = new Map<string, readonly string[]>([
       .split(" "),
   ],
   ["cf-heading", "level noMargin".split(" ")],
+  ["cf-hover-reveal", ["revealed"]],
   [
     "cf-hstack",
     "align gap justify padding pb pl pr pt px py reverse wrap".split(" "),
@@ -241,10 +243,14 @@ const componentProperties = new Map<string, readonly string[]>([
     "allowRepeat alt code ctrl ignoreEditable meta name preventDefault shift stopPropagation"
       .split(" "),
   ],
-  ["cf-link-preview", "url".split(" ")],
   [
     "cf-list-item",
     "description disabled expandable expanded label".split(" "),
+  ],
+  [
+    "cf-access",
+    "accessAct accessSubject accessSpace accessRole accessLimit accessUntil accessMembers"
+      .split(" "),
   ],
   ["cf-principal", []],
   ["cf-principal-input", []],
@@ -273,6 +279,8 @@ const componentProperties = new Map<string, readonly string[]>([
   ],
   ["cf-people", "addresses max principals".split(" ")],
   ["cf-render", "cell variant".split(" ")],
+  ["cf-progress", "indeterminate max value".split(" ")],
+  ["cf-tones", ["notes"]],
   ["cf-resizable-handle", ["withHandle"]],
   [
     "cf-resizable-panel",

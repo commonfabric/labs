@@ -67,7 +67,6 @@ impl Default for Bounds {
 /// The provider for one tool endpoint of a profile.
 pub struct ExternalTools {
     client: Client,
-    spaces: Vec<String>,
     caller: Option<serde_json::Map<String, Value>>,
     bounds: Bounds,
 }
@@ -129,7 +128,6 @@ impl ExternalTools {
             .map_err(refused)?;
         Ok(Self {
             client,
-            spaces: endpoint.spaces.clone(),
             caller: endpoint.caller.clone(),
             bounds,
         })
@@ -196,26 +194,6 @@ impl ExternalTools {
         Ok(listed.tools)
     }
 
-    /// The refusal of a call whose reference positions name something the
-    /// endpoint's entry does not admit (TOOL-43). The loop has matched each
-    /// handle's kind to its position before. No entry admits a referent whose
-    /// space is not known. A value passed by its handle is sent as the value
-    /// and names no address (AGENT-38).
-    fn inadmissible(&self, call: Call<'_>) -> Option<ToolOutcome> {
-        let outside = call.references.iter().any(|reference| {
-            let space = &reference.referent.space;
-            reference.held.is_none()
-                && space
-                    .as_ref()
-                    .is_none_or(|space| !self.spaces.contains(space))
-        });
-        outside.then(|| {
-            ToolOutcome::of(Disposition::Refused {
-                class: Class::new("space").expect("the class has the form of one"),
-            })
-        })
-    }
-
     /// The values the call passes by handle, each with its label, which
     /// travels with it (AGENT-38).
     fn values(&self, call: Call<'_>) -> Result<Vec<PassedValue>, Fault> {
@@ -244,8 +222,7 @@ impl ExternalTools {
             let referents: Vec<Referent> =
                 serde_json::from_value(content.get("referents").cloned().unwrap_or_default())
                     .map_err(unreadable)?;
-            // The entry may not admit the space of what the value names, so
-            // the value is sent with no address (TOOL-43).
+            // A held value conveys the content alone (AGENT-38).
             let (text, fields) =
                 harness_loop::without_addresses(&view, &referents).map_err(|what| {
                     fault(
@@ -266,9 +243,6 @@ impl ExternalTools {
     }
 
     async fn call(&self, call: Call<'_>) -> Result<ToolOutcome, Fault> {
-        if let Some(refused) = self.inadmissible(call) {
-            return Ok(refused);
-        }
         let request = CallRequest {
             ifc: call.ifc.cloned(),
             context: call.context.clone(),
@@ -432,9 +406,6 @@ impl Provider for ExternalTools {
 
     fn outcome<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<Option<ToolOutcome>, Fault>> {
         Box::pin(async move {
-            if let Some(refused) = self.inadmissible(call) {
-                return Ok(Some(refused));
-            }
             match self.ask(call).await {
                 Ok(outcome) => outcome,
                 // The endpoint holds the call and is waiting on it.

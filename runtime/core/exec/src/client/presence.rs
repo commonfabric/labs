@@ -116,18 +116,19 @@ pub fn fields(plan: &ExecutablePlan, policy: &BrowserPolicy, root: ViewId) -> Pl
             }
         }
         result.extend(plan.queries[&def.query].presence_fields(plan));
-        if let Some(editors) = plan.interface.text_editors.get(&view) {
+        let mut add = |editors: Option<&PlanMap<HoleId, InputId>>| {
             result.extend(
-                editors
-                    .values()
-                    .filter_map(|i| policy.inputs.get(i).cloned()),
+                (editors.into_iter().flat_map(|holes| holes.values()))
+                    .filter_map(|input| policy.inputs.get(input).cloned()),
             );
-        }
+        };
+        add(plan.interface.text_editors.get(&view));
         templates.extend(def.template);
         while let Some(template) = templates.pop() {
             if !visited.insert(template) {
                 continue;
             }
+            add(plan.interface.region_editors.get(&template));
             let mut nodes = vec![&plan.templates[&template].root];
             while let Some(node) = nodes.pop() {
                 match node {
@@ -147,41 +148,6 @@ pub fn fields(plan: &ExecutablePlan, policy: &BrowserPolicy, root: ViewId) -> Pl
         }
     }
     result
-}
-
-pub(super) fn preview(
-    world: &World,
-    plan: &ExecutablePlan,
-    request: &BrowserSubscription,
-    pending: &[Pending],
-    local: &[SessionOverlay],
-    partition: &[u8],
-) -> Option<World> {
-    let mut preview = None;
-    for event in pending.iter().filter(|event| same_target(request, event)) {
-        for edit in &event.edits {
-            let RowChange::Set(key, field, _) = &edit.change else {
-                continue;
-            };
-            if plan.relations[&key.relation].fields[field].storage != StorageClass::Presence
-                || local.iter().any(|state| {
-                    state.ordinal > event.ordinal
-                        && state.space == event.space
-                        && state.plan == event.plan
-                        && state.instance == event.instance
-                        && state.replaces(edit)
-                })
-            {
-                continue;
-            }
-            crate::runtime::apply_rows(
-                preview.get_or_insert_with(|| world.clone()),
-                std::slice::from_ref(edit),
-                partition,
-            );
-        }
-    }
-    preview
 }
 
 /// Only committed overlays can produce transmissions. Pending edits remain
@@ -279,8 +245,7 @@ impl BrowserCore {
                         == StorageClass::Presence
             })
             .ok_or(Refusal::Missing)?;
-        let policy = self.delivery_policy(sub)?;
-        let world = self.world(&request, &policy)?;
+        let world = self.page_world(sub)?;
         let declared = declared(&world, &field)?;
         let ty = &plan.relations[&field.relation].fields[&field.field].ty;
         let refs = world

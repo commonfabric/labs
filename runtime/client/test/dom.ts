@@ -59,7 +59,12 @@ class TestNode implements DomNode {
 
   set textContent(text: string | null) {
     this.dom.operations.writes.push(this);
-    this.#text = text ?? "";
+    if (this.kind === "text" || this.kind === "comment") {
+      this.#text = text ?? "";
+      return;
+    }
+    for (const child of this.childNodes.slice()) this.#detach(child);
+    if (text) this.#insert(this.dom.createTextNode(text), null);
   }
 
   cloneNode(deep: boolean): TestNode {
@@ -115,6 +120,48 @@ class TestNode implements DomNode {
       if (cursor === this) return true;
     }
     return false;
+  }
+
+  /** Whether the node is in the document's tree. */
+  get isConnected(): boolean {
+    return this.dom.root?.contains(this) ?? false;
+  }
+
+  append(...nodes: (TestNode | string)[]): void {
+    for (const node of nodes) {
+      this.insertBefore(
+        typeof node === "string" ? this.dom.createTextNode(node) : node,
+        null,
+      );
+    }
+  }
+
+  prepend(...nodes: TestNode[]): void {
+    const [first = null] = this.childNodes;
+    for (const node of nodes) this.insertBefore(node, first);
+  }
+
+  replaceChildren(...nodes: TestNode[]): void {
+    for (const node of this.childNodes.slice()) this.removeChild(node);
+    this.append(...nodes);
+  }
+
+  before(...nodes: TestNode[]): void {
+    for (const node of nodes) this.parentNode?.insertBefore(node, this);
+  }
+
+  after(...nodes: TestNode[]): void {
+    const next = this.nextSibling;
+    for (const node of nodes) this.parentNode?.insertBefore(node, next);
+  }
+
+  replaceWith(...nodes: TestNode[]): void {
+    this.before(...nodes);
+    this.remove();
+  }
+
+  remove(): void {
+    this.parentNode?.removeChild(this);
   }
 
   /** Reports the standard position flags for nodes in the test tree. */
@@ -173,6 +220,29 @@ class TestNode implements DomNode {
   }
 }
 
+/** The class names of an element. They are not in its `class` attribute. */
+class TestClasses {
+  readonly #names = new Set<string>();
+
+  add(name: string): void {
+    this.#names.add(name);
+  }
+
+  remove(name: string): void {
+    this.#names.delete(name);
+  }
+
+  contains(name: string): boolean {
+    return this.#names.has(name);
+  }
+
+  toggle(name: string, force = !this.#names.has(name)): boolean {
+    if (force) this.add(name);
+    else this.remove(name);
+    return force;
+  }
+}
+
 class TestElement extends TestNode implements DomElement {
   readonly attributes = new Map<string, string>();
   readonly properties = new Map<string, string>();
@@ -182,6 +252,8 @@ class TestElement extends TestNode implements DomElement {
   readonly captures = new Map<string, Set<EventListener>>();
   readonly content?: TestNode | string;
   readonly lifecycle: string[] = [];
+  readonly dataset: Record<string, string> = {};
+  readonly classList = new TestClasses();
   #value = "";
   checked = false;
   selectionStart = 0;
@@ -291,6 +363,10 @@ class TestElement extends TestNode implements DomElement {
     (capture ? this.captures : this.listeners).get(type)?.delete(listener);
   }
 
+  attachShadow(_options: ShadowRootInit): TestNode {
+    return this.dom.createDocumentFragment();
+  }
+
   focus(): void {
     this.dom.activeElement = this;
   }
@@ -327,6 +403,20 @@ class TestElement extends TestNode implements DomElement {
         ? [child, ...child.descendants(tag)]
         : child.descendants(tag)
     );
+  }
+
+  get children(): TestElement[] {
+    return this.elements();
+  }
+
+  /** Supports a selector that is one tag name. Any other finds nothing. */
+  querySelector(tag: string): TestElement | null {
+    return this.descendants(tag)[0] ?? null;
+  }
+
+  /** Supports a selector that is one tag name. */
+  querySelectorAll(tag: string): TestElement[] {
+    return this.descendants(tag);
   }
 
   elements(tag?: string): TestElement[] {
@@ -551,4 +641,17 @@ export function testDom(atomicMoves = true, templateContent = true) {
   const document = new TestDocument(atomicMoves, templateContent);
   const root = document.root = document.createElement("main");
   return { document, root };
+}
+
+/** An event as the browser marks one that a person made. */
+export function trusted(event: Event, target: DomElement | EventTarget): Event {
+  return new Proxy(event, {
+    get(source, name) {
+      if (name === "isTrusted") return true;
+      if (name === "eventPhase") return Event.AT_TARGET;
+      if (name === "composedPath") return () => [target];
+      const value = Reflect.get(source, name, source);
+      return typeof value === "function" ? value.bind(source) : value;
+    },
+  });
 }

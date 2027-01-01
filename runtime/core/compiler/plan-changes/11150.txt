@@ -1,0 +1,1 @@
+A field can declare with `CommandByAction` that a press gives a command.

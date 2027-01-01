@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonfabric-core-fetch = { path = "../../fetch" }
 commonfabric-core-kernel = { path = "../../kernel", features = ["serde"] }
 harness-loop = { path = "../loop" }
 harness-records = { path = "../records" }
@@ -12,8 +13,10 @@ rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
+sha1 = "0.10"
 tempfile = "3"
+time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { version = "1", features = ["net"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread"] }

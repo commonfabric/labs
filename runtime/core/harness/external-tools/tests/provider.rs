@@ -88,9 +88,9 @@ fn script() -> EndpointScript {
 fn entry(connect: Value, secret: &str) -> ProviderEntry {
     decode(json!({
         "name": "bakery",
-        "source": { "tool_endpoint": {
+        "source": { "tool_endpoint": { "recipient":"deployment",
             "connect": connect, "secret": { "value": secret },
-            "spaces": ["did:key:z6MkBakery"], "caller": { "shop": "north" },
+            "caller": { "shop": "north" },
         } },
         "trust": "mediator", "required": true, "tools": ["list_flavors", "confirm_order"],
     }))
@@ -135,6 +135,7 @@ async fn open(provider: &ExternalTools) -> Result<Vec<String>, Fault> {
         entry: &held,
         workspace: "/workspace",
         parent: None,
+        hops: 0,
     };
     let described = provider.open(opening).await?;
     Ok(described
@@ -341,20 +342,13 @@ fn tool_41_an_endpoint_on_another_machine_is_refused_before_anything_is_sent() {
 }
 
 #[tokio::test]
-async fn tool_43_an_address_is_sent_to_an_endpoint_whose_entry_admits_its_space() {
-    let endpoint = Endpoint::start(script(), Bind::Loopback).unwrap();
-    let provider = provider(connect(&endpoint), SECRET).unwrap();
-
-    // A referent whose space is not known is admitted by no entry.
-    for space in [Some("did:key:z6MkOther"), None] {
-        let outside = Made::new("call-1", "list_flavors").refers_to(space, None);
-        let refused = provider.invoke(outside.call()).await.unwrap();
-        assert!(matches!(refused.disposition, Disposition::Refused { .. }));
-        assert!(endpoint.received().is_empty());
+async fn tool_43_addresses_reach_a_service_independently_of_their_space() {
+    for space in [Some("did:key:z6MkOther"), None, Some("did:key:z6MkBakery")] {
+        let endpoint = Endpoint::start(script(), Bind::Loopback).unwrap();
+        let provider = provider(connect(&endpoint), SECRET).unwrap();
+        let request = Made::new("call-1", "list_flavors").refers_to(space, None);
+        assert_eq!(provider.invoke(request.call()).await.unwrap(), ok("rye"));
     }
-
-    let inside = Made::new("call-2", "list_flavors").refers_to(Some("did:key:z6MkBakery"), None);
-    assert_eq!(provider.invoke(inside.call()).await.unwrap(), ok("rye"));
 }
 
 #[tokio::test]

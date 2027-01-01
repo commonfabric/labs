@@ -10,7 +10,10 @@ use std::{
     thread,
 };
 
-use commonfabric_core_identity::{Delegation, DelegationId, Kind, MlDsa65Did, Scope, Target};
+use commonfabric_core_identity::{
+    Covered, Delegation, DelegationId, Kind, MlDsa65Did, ReadDelegation, ReadsFor, Role, Scope,
+    Target,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
@@ -52,7 +55,7 @@ fn delegation(host: &Deployment) -> Delegation {
 
 /// Opens a session of key 3, which represents key 2.
 fn open(host: &Deployment) -> Option<(Lease, Nonce)> {
-    let (lease, welcome) = answer(host).ok()?;
+    let (lease, welcome) = answer(host, None).ok()?;
     let Control::Welcome { renewal_nonce, .. } = welcome else {
         panic!("expected a welcome")
     };
@@ -60,22 +63,36 @@ fn open(host: &Deployment) -> Option<(Lease, Nonce)> {
 }
 
 /// As [`open`], with the server's whole answer.
-fn answer(host: &Deployment) -> Result<(Lease, Control), Box<Control>> {
+fn answer(
+    host: &Deployment,
+    read: Option<&ReadDelegation>,
+) -> Result<(Lease, Control), Box<Control>> {
     let link = delegation(host);
     let challenge = open_bytes(&NONCE, host.key.did().as_str(), AUTHORITY);
+    let mut keys = vec![link.issuer_key.to_vec()];
+    let reads_for = read.map(|grant| {
+        keys.push(grant.issuer_key.to_vec());
+        grant.encode_detached().unwrap()
+    });
     let message = Open {
         kind: ClientKind::Row,
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [4; 16],
-        keys: vec![link.issuer_key.to_vec()],
+        keys,
         signing_key: key(3).public_key().to_vec(),
         signature: key(3).try_sign1(&challenge).unwrap(),
         chain: vec![link.encode_detached().unwrap()],
         scope: None,
         client: None,
     };
-    host.open(&NONCE, AUTHORITY, message, None, &mut Default::default())
+    host.open(
+        &NONCE,
+        AUTHORITY,
+        message,
+        reads_for.as_deref(),
+        &mut Default::default(),
+    )
 }
 
 /// Admits the same session through a router.
@@ -294,14 +311,15 @@ async fn a_session_keeps_the_first_reason_it_ended_for() {
     assert_eq!(lease.live(), Err(Closing::Authority));
 }
 
-/// Cannot tell what a Home holds, which is on this server or on none.
+/// The first checks can succeed before the issuer's records become unreadable.
 struct Closed {
     home: bool,
+    first: AtomicBool,
 }
 
 impl chain::Revocations for Closed {
     fn revoked(&self, _: &MlDsa65Did, _: DelegationId, _: &MlDsa65Did) -> Option<bool> {
-        None
+        self.first.swap(false, Ordering::SeqCst).then_some(false)
     }
 
     fn has_home(&self, _: &MlDsa65Did) -> bool {
@@ -313,16 +331,39 @@ impl chain::Revocations for Closed {
     }
 }
 
-/// The client offers to make a Home when the person has none. It waits when
-/// the Home is only closed.
-#[test]
-fn a_closed_home_refuses_a_session_in_another_way_than_a_missing_one() {
-    for (home, expected) in [
-        (true, Refused::Unavailable),
-        (false, Refused::Authentication),
+/// A missing Home needs enrollment. A client waits for a registered Home
+/// even when only the read grant or the last check before welcome needs it.
+#[tokio::test]
+async fn a_closed_home_refuses_a_session_in_another_way_than_a_missing_one() {
+    for (home, first, read, expected) in [
+        (false, false, false, Refused::Authentication),
+        (true, false, false, Refused::Unavailable),
+        (true, true, false, Refused::Unavailable),
+        (true, true, true, Refused::Unavailable),
     ] {
-        let host = deployment(Arc::new(Closed { home }));
-        let Err(refusal) = answer(&host) else {
+        let host = deployment(Arc::new(Closed {
+            home,
+            first: AtomicBool::new(first),
+        }));
+        let start = now() - 1000;
+        let grant = read.then(|| {
+            ReadDelegation::issue(
+                &key(4),
+                key(2).did().clone(),
+                Some(host.key.did().clone()),
+                ReadsFor,
+                Scope {
+                    role: Role::Reader,
+                    verbs: Covered::Only(vec![]),
+                    further: false,
+                    ..Scope::ALL
+                },
+                start,
+                Some(start + 600_000),
+            )
+            .unwrap()
+        });
+        let Err(refusal) = answer(&host, grant.as_ref()) else {
             panic!("expected a refusal")
         };
         let Control::Refused {
@@ -334,7 +375,7 @@ fn a_closed_home_refuses_a_session_in_another_way_than_a_missing_one() {
             panic!("expected a refusal")
         };
         assert_eq!(reason, expected);
-        assert_eq!(retry_after_ms.is_some(), home);
+        assert_eq!(retry_after_ms, home.then_some(1000));
     }
 }
 

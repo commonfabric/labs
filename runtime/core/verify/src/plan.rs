@@ -52,18 +52,23 @@ mod flows;
 mod imports;
 pub(crate) use imports::StoredTypes;
 mod member_query;
-pub use member_query::{MemberColumn, MemberQuery, MemberResult, Translation};
+pub use member_query::{MemberColumn, MemberQuery, MemberResult, StoredRow, Translation};
 mod lookup;
 mod profile;
 mod query;
-pub use lookup::{Equality, Lookup, ReferenceLookup, member_lookup, reference_lookup, row_lookup};
-pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
+#[cfg(not(target_arch = "wasm32"))]
+mod repeatable;
+pub use lookup::{
+    Equality, Filter, Lookup, Operand, ReferenceLookup, Test, declared_lookup, member_lookup,
+    plain_columns, plain_type, reference_lookup, row_lookup,
+};
+pub use query::{numeric_window_sort, reads_only_length, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
 pub(crate) use sections::is_svg_number;
 pub use sections::{
-    computed_drawing_attribute, drawing_attribute, drawing_element, safe_preview_url,
-    safe_property, safe_url, url_parameter,
+    computed_drawing_attribute, drawing_attribute, drawing_element, safe_property, safe_url,
+    url_parameter,
 };
 mod viewer;
 pub use viewer::{drawn_properties, emptied_property, viewer_property};
@@ -302,6 +307,9 @@ struct Artifacts {
     labels: VerifiedLabels,
     editors: editors::Editors,
     listed_attributes: bool,
+    /// Computed when it is first asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    repeatable: std::sync::OnceLock<Vec<bool>>,
 }
 
 enum Checks<'a> {
@@ -344,9 +352,10 @@ impl std::ops::Deref for PlanSchema<'_> {
 }
 
 impl<'a> PlanSchema<'a> {
-    /// Checks a retained predecessor against its durable identity. Prediction
-    /// eligibility has no role in row carry. All schema, binding and flow
-    /// checks still run, and no execution artifacts escape this path.
+    /// Checks a retained predecessor against its durable identity. All schema,
+    /// binding and flow checks run. The checks of its pages are left out, so
+    /// that a stricter one does not keep a space from replacing the plan
+    /// (LIFE-98). No execution artifacts escape this path.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn stored(plan: &'a ExecutablePlan, expected: PlanHash) -> Admission<Self> {
         with_imports(plan, |imports| {
@@ -394,8 +403,7 @@ impl<'a> PlanSchema<'a> {
             return Err(PlanRejection::SizeLimit);
         }
         let budget = schema::Budget::default();
-        check_sections(plan, imports, &budget, true)
-            .map_err(|failure| budget.rejection(failure))?;
+        check_stored(plan, imports, &budget).map_err(|failure| budget.rejection(failure))?;
         Ok(Self { plan, hash })
     }
 
@@ -410,17 +418,23 @@ impl<'a> PlanSchema<'a> {
 }
 
 impl<'a> VerifiedPlan<'a> {
-    /// Applies the rules that only a plan entering a space must meet: the
-    /// attribute list, and a stored file for every `src`. A space verifies its
-    /// stored plans whenever it opens, so a plan that an earlier compiler
-    /// produced must still verify there. The renderer refuses what such a plan
-    /// sets against these rules.
+    /// Checks a new plan for listed elements and attributes, a stored file
+    /// for every `src`, and response handlers without state or effects
+    /// (EFFECT-88). Stored plans must still verify when a space opens.
+    /// The renderer checks elements, attributes and file sources even then.
     pub fn admit_new(&self) -> Admission<()> {
-        if self.checks.get().listed_attributes {
-            Ok(())
-        } else {
-            Err(PlanRejection::InvalidTemplate)
+        if !self.checks.get().listed_attributes {
+            return Err(PlanRejection::InvalidTemplate);
         }
+        // The server runs these handlers without the session that made the request,
+        // so they would have more access than it.
+        for effect in self.plan.effects.values() {
+            let receiver = &self.plan.handlers[&effect.receiver];
+            if !receiver.state.is_empty() || receiver.effects != EffectSummary::default() {
+                return Err(PlanRejection::InvalidBinding);
+            }
+        }
+        Ok(())
     }
 
     /// Whether the function uses the entry slot, including passing it to another block.
@@ -478,12 +492,11 @@ impl<'a> VerifiedPlan<'a> {
     }
 
     /// Returns whether every binding supplies this field from a text control.
-    /// Exported and indirect calls cannot establish that origin.
+    /// Indirect calls cannot establish that origin. The host knows whether an
+    /// event came from a binding or from a call by the verb's export.
     pub fn person_input(&self, id: HandlerId, field: FieldId) -> bool {
         self.session_handler(id).is_some_and(|h| {
-            h.bound
-                && h.exported_verb.is_none()
-                && self.checks.get().person_inputs.get(&(id, field)) == Some(&true)
+            h.bound && self.checks.get().person_inputs.get(&(id, field)) == Some(&true)
         })
     }
 
@@ -760,7 +773,7 @@ fn check_plan(
         return Err(PlanRejection::SizeLimit);
     }
     let budget = schema::Budget::default();
-    check_sections(plan, installed_schemas(imports), &budget, false)
+    check_sections(plan, installed_schemas(imports), &budget)
         .map_err(|failure| budget.rejection(failure))
 }
 
@@ -772,20 +785,48 @@ fn installed_schemas<'a>(imports: &[&'a InstalledPlan]) -> Vec<(PlanHash, &'a Ex
 #[cfg(feature = "measure")]
 pub static CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Checks the schema and its dependent sections against one shared work budget.
-fn check_sections(
-    plan: &ExecutablePlan,
-    imports: Vec<(PlanHash, &ExecutablePlan)>,
-    budget: &schema::Budget,
+fn open_schema<'a>(
+    plan: &'a ExecutablePlan,
+    imports: Vec<(PlanHash, &'a ExecutablePlan)>,
+    budget: &'a schema::Budget,
     predecessor: bool,
-) -> Check<Artifacts> {
+) -> Check<Schema<'a>> {
     #[cfg(feature = "measure")]
     CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     require(
         plan.header.execution_profile.is_supported(),
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
     )?;
-    let mut schema = Schema::new(plan, imports, budget, predecessor)?;
+    Schema::new(plan, imports, budget, predecessor)
+}
+
+/// Checks what a stored plan supplies to an upgrade.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_stored(
+    plan: &ExecutablePlan,
+    imports: Vec<(PlanHash, &ExecutablePlan)>,
+    budget: &schema::Budget,
+) -> Check {
+    let mut schema = open_schema(plan, imports, budget, true)?;
+    let regexes = schema.constants()?;
+    schema.relations_and_inputs()?;
+    schema.declarations()?;
+    schema.function_bodies(&regexes)?;
+    schema.viewer_reads()?;
+    schema.queries_and_views()?;
+    schema.bindings()?;
+    schema.policies_and_labels()?;
+    // The comparison of labels relies on the flows of the stored plan.
+    schema.static_flows().map(drop)
+}
+
+/// Checks the schema and its dependent sections against one shared work budget.
+fn check_sections(
+    plan: &ExecutablePlan,
+    imports: Vec<(PlanHash, &ExecutablePlan)>,
+    budget: &schema::Budget,
+) -> Check<Artifacts> {
+    let mut schema = open_schema(plan, imports, budget, false)?;
     let regexes = schema.constants()?;
     schema.relations_and_inputs()?;
     schema.declarations()?;
@@ -793,7 +834,8 @@ fn check_sections(
     schema.viewer_reads()?;
     schema.queries_and_views()?;
     let person_inputs = schema.display_columns()?;
-    let editors = schema.bindings_and_templates()?;
+    let bound = schema.bindings()?;
+    let editors = schema.templates(bound)?;
     schema.policies_and_labels()?;
     let labels = schema.static_flows()?;
     Ok(Artifacts {
@@ -808,6 +850,8 @@ fn check_sections(
         editors,
         person_inputs,
         listed_attributes: schema.listed_attributes.get(),
+        #[cfg(not(target_arch = "wasm32"))]
+        repeatable: Default::default(),
     })
 }
 

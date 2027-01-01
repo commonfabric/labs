@@ -21,6 +21,17 @@ use rusqlite::{
 
 use super::{Result, probe};
 
+impl super::Snapshot<'_> {
+    /// Identifies a file-backed reader and its SQLite data version within
+    /// one open store. Pair this with the stable epoch to detect both
+    /// external commits and local transactions across read marks.
+    pub fn reader_version(&self) -> Option<(u64, i64)> {
+        let (_, _, reader) = self.combined?;
+        let (data, _) = self.db.snapshot_version()?;
+        Some((reader, data))
+    }
+}
+
 /// Work independently observed on a binding connection since it was opened
 /// or its counters were taken.
 #[derive(Clone, Copy, Debug, Default)]
@@ -74,16 +85,28 @@ impl std::ops::AddAssign for Work {
     }
 }
 
+/// How long a statement waits for a lock of another connection.
+pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) struct Database {
+    reader_version: Cell<Option<(i64, u64)>>,
+    pub(super) writer_data: std::cell::RefCell<Option<Arc<i64>>>,
+    pub(crate) positions: std::cell::RefCell<Option<crate::image::Positions>>,
+    pub(crate) instances: std::cell::RefCell<crate::instances::StoredInstances>,
+    pub(super) writer_position: Cell<Option<super::WriterPosition>>,
+    pub(super) saved_lock: std::cell::RefCell<Option<super::source::SavedLock>>,
     pub(super) declarations: std::cell::RefCell<Option<super::DeclarationCache>>,
-    pub(crate) grants: std::cell::RefCell<Option<crate::labels::GrantCache>>,
+    pub(crate) labels: std::cell::RefCell<crate::labels::LabelCache>,
     pub(super) changed_groups: std::cell::RefCell<super::aggregate::Changes>,
     pub(super) db: Connection,
     pub(super) memory: bool,
+    pub(super) partial_projections: bool,
     work: Cell<Work>,
     // File-backed images can outlive the scan connection that installed them.
     pub(crate) blob_work: Arc<std::sync::Mutex<Work>>,
     authorizing_read: Arc<AtomicBool>,
+    /// Whether the statements belong to reads that can end early.
+    can_end: Cell<bool>,
 }
 
 /// Query access to the store connection, with writes denied by SQLite.
@@ -153,7 +176,7 @@ impl Database {
         // A bulk transition alternates row, history, blob and FTS statements.
         // Keep their prepared forms together for the next row.
         db.set_prepared_statement_cache_capacity(64);
-        db.busy_timeout(Duration::from_secs(30))?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
         let pages_read = probe::take_page_reads(&db)?;
         let bytes_read = probe::io_counts()[0].wrapping_sub(before);
         let authorizing_read = Arc::new(AtomicBool::new(false));
@@ -171,10 +194,18 @@ impl Database {
         }));
         Ok(Self {
             changed_groups: Default::default(),
+            reader_version: Default::default(),
+            writer_data: Default::default(),
+            positions: Default::default(),
+            instances: Default::default(),
+            writer_position: Default::default(),
+            saved_lock: Default::default(),
             declarations: Default::default(),
-            grants: Default::default(),
+            labels: Default::default(),
             db,
+            partial_projections: false,
             memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
+            can_end: Cell::new(false),
             blob_work: Default::default(),
             work: Cell::new(Work {
                 pages_read,
@@ -183,6 +214,51 @@ impl Database {
             }),
             authorizing_read,
         })
+    }
+
+    /// Whether the statement that is being prepared belongs to a [`ReadOnlyDb`].
+    pub(super) fn authorizing_read(&self) -> Arc<AtomicBool> {
+        self.authorizing_read.clone()
+    }
+
+    /// The same allocation identifies the connection and its last observed
+    /// external commit. A lease can change connections without changing gates.
+    pub(super) fn writer_mark(&self) -> Result<Arc<i64>> {
+        let mut mark = self.writer_data.borrow_mut();
+        if let Some(data) = mark.as_ref() {
+            return Ok(data.clone());
+        }
+        let data = if self.memory {
+            0
+        } else {
+            self.query("PRAGMA data_version", [], |r| r.get(0))?[0]
+        };
+        Ok(mark.insert(Arc::new(data)).clone())
+    }
+
+    /// Pins the read mark, returning a row only for an external change.
+    /// The caller checks writes by this connection separately. Resolve the
+    /// pragma outside the durable schema, which can shadow its name.
+    pub(super) fn unchanged_since(&self, data: i64) -> Result<bool> {
+        let sql = "SELECT 1 FROM temp.pragma_data_version() WHERE data_version IS NOT ?";
+        Ok(self.query(sql, [data], |_| Ok(()))?.is_empty())
+    }
+
+    pub(super) fn start_snapshot(&self, data: i64, epoch: u64) {
+        self.reader_version.set(Some((data, epoch)));
+        self.positions.take();
+        self.instances.take();
+    }
+
+    /// The data version and even writer epoch of a file reader.
+    pub(crate) fn snapshot_version(&self) -> Option<(i64, u64)> {
+        self.reader_version
+            .get()
+            .filter(|&(_, epoch)| !self.memory && epoch.is_multiple_of(2))
+    }
+
+    pub(crate) fn reader_snapshot(&self) -> bool {
+        self.reader_version.get().is_some()
     }
 
     pub(super) fn configure(&self) -> Result<()> {
@@ -199,6 +275,13 @@ impl Database {
             }
             Ok(())
         })
+    }
+
+    /// Makes the statements ask whether the read of their thread has to end,
+    /// before they start and while they run.
+    pub(super) fn let_reads_end(&self) {
+        self.can_end.set(true);
+        super::unwanted::watch(&self.db);
     }
 
     pub(super) fn keep_wal_on_close(&self) -> Result<()> {
@@ -287,6 +370,11 @@ impl Database {
         self.run(|db| Ok(db.prepare_cached(sql)?.execute(params)?))
     }
 
+    /// Runs a single-row insert and returns the row ID assigned by SQLite.
+    pub(crate) fn insert(&self, sql: &str, params: impl Params) -> Result<i64> {
+        self.run(|db| Ok(db.prepare_cached(sql)?.insert(params)?))
+    }
+
     pub(crate) fn batch(&self, sql: &str) -> Result<()> {
         self.run(|db| Ok(db.execute_batch(sql)?))
     }
@@ -345,6 +433,9 @@ impl Database {
         params: impl Params,
         mut visit: impl FnMut(&Row<'_>) -> Result<bool>,
     ) -> Result<()> {
+        if self.can_end.get() {
+            super::unwanted::check()?;
+        }
         statement.reset_status(StatementStatus::VmStep);
         statement.reset_status(StatementStatus::Sort);
         let result = (|| {

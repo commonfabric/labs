@@ -21,6 +21,7 @@ use commonfabric_core_ir::{collaborative::Change, plan::decode_hashed_executable
 use commonfabric_core_server::protocol::{ClientMessage, EventMessage, Outcome, ServerMessage};
 use futures_util::{SinkExt, StreamExt};
 use socket::Socket;
+use std::collections::BTreeSet;
 use tokio_tungstenite::tungstenite::Message;
 
 async fn send(s: &mut Socket, bytes: Vec<u8>) {
@@ -35,14 +36,32 @@ async fn next(s: &mut Socket) -> Update {
             .unwrap()
             .unwrap()
             .into_data();
-        if let Some(d) = Delivery::decode(&bytes) {
-            return d.update;
+        if let Some(mut deliveries) = Delivery::decode(&bytes) {
+            assert_eq!(deliveries.len(), 1);
+            return std::sync::Arc::unwrap_or_clone(deliveries.remove(0).update);
         }
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
             panic!("Unexpected message")
         };
         assert!(frame.outcomes.is_empty(), "{:?}", frame.outcomes);
     }
+}
+
+/// The outcome of the edit that the person on `s` sent.
+async fn outcome(s: &mut Socket) -> Outcome {
+    let reply = async {
+        loop {
+            let ServerMessage::Frame(mut frame) = socket::receive(s).await else {
+                panic!("Unexpected message")
+            };
+            if let Some(reply) = frame.outcomes.pop() {
+                return reply.kind;
+            }
+        }
+    };
+    tokio::time::timeout(socket::LIMIT, reply)
+        .await
+        .expect("waiting for the outcome of an edit")
 }
 
 fn selection() -> Selection {
@@ -79,6 +98,12 @@ async fn generation_keeps_the_editor_stream_attached_to_the_session() {
 }
 
 async fn exercise_editors(source: &str) {
+    for directory in [false, true] {
+        exercise_writer(source, directory).await;
+    }
+}
+
+async fn exercise_writer(source: &str, directory: bool) {
     let dir = tempfile::tempdir().unwrap();
     let CompileResponse::Analyzed {
         executable: Some(executable),
@@ -100,8 +125,12 @@ async fn exercise_editors(source: &str) {
         sub_id: 1,
         view: view.0,
         hole: holes.keys().next().unwrap().0,
+        at: None,
     };
-    let request = |action| Request { editor, action }.encode().unwrap();
+    let request = |action| {
+        let editor = editor.clone();
+        Request { editor, action }.encode().unwrap()
+    };
     let path = dir.path().join("note.plan");
     std::fs::write(&path, &executable.plan_bytes).unwrap();
     let assets = commonfabric_core_server::http::PlanAssets::load(&[path]).unwrap();
@@ -122,7 +151,12 @@ async fn exercise_editors(source: &str) {
         batch
     };
     let before = durable_batch();
-    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let forced = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        force_directory: directory.then(|| forced.clone()),
+        ..Default::default()
+    };
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
     let connect = |n| socket::connect_view(addr, 1, hash, n, false, view.0);
     let (mut alice, _) = connect(2).await;
     let (mut bob, _) = connect(3).await;
@@ -144,7 +178,7 @@ async fn exercise_editors(source: &str) {
             }
         );
     }
-    assert!(matches!(next(&mut alice).await,Update::Presence{records,..} if records.is_empty()));
+    // A person who joins has no caret yet, so nobody else is told.
     send(&mut bob, request(Action::Publish(selection()))).await;
     let Update::Presence { records, .. } = next(&mut alice).await else {
         panic!("Missing publisher")
@@ -177,15 +211,13 @@ async fn exercise_editors(source: &str) {
         }
     );
     send(&mut bob, request(Action::Join)).await;
-    for socket in [&mut bob, &mut alice] {
-        assert_eq!(
-            next(socket).await,
-            Update::Presence {
-                admitted: true,
-                records: vec![]
-            }
-        );
-    }
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Presence {
+            admitted: true,
+            records: vec![]
+        }
+    );
     send(&mut bob, request(Action::Publish(selection()))).await;
     assert!(
         matches!(next(&mut alice).await, Update::Presence { records, .. } if records.len() == 1)
@@ -209,7 +241,7 @@ async fn exercise_editors(source: &str) {
         Update::Snapshot { version: 0, .. }
     ));
     let instance = alice.instance;
-    let edit = |id: u8| {
+    let edit = |id: u8, base| {
         ClientMessage::Event(EventMessage {
             client_event_id: vec![id; 32],
             space: installed::id(1).to_vec(),
@@ -222,8 +254,8 @@ async fn exercise_editors(source: &str) {
                 .as_millis() as f64,
             owning_row: None,
             arguments: Submission {
-                editor,
-                base: 0,
+                editor: editor.clone(),
+                base,
                 changes: vec![Change {
                     from: 1,
                     to: 1,
@@ -235,13 +267,14 @@ async fn exercise_editors(source: &str) {
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         })
         .encode()
         .unwrap()
     };
     {
         let (author, other) = (&mut alice, &mut bob);
-        send(author, edit(65)).await;
+        send(author, edit(65, 0)).await;
         assert_eq!(
             next(author).await,
             Update::Edit {
@@ -262,12 +295,9 @@ async fn exercise_editors(source: &str) {
                 ..
             }
         ));
-        let ServerMessage::Frame(f) = socket::receive(author).await else {
-            panic!("Missing outcome")
-        };
-        assert!(matches!(f.outcomes[0].kind, Outcome::Committed { .. }));
+        assert!(matches!(outcome(author).await, Outcome::Committed { .. }));
     }
-    send(&mut bob, edit(66)).await;
+    send(&mut bob, edit(66, 0)).await;
     assert_eq!(
         next(&mut bob).await,
         Update::Edit {
@@ -288,10 +318,7 @@ async fn exercise_editors(source: &str) {
             ..
         }
     ));
-    assert!(matches!(
-        socket::receive(&mut bob).await,
-        ServerMessage::Frame(_)
-    ));
+    assert!(matches!(outcome(&mut bob).await, Outcome::Committed { .. }));
     send(&mut bob, request(Action::Snapshot)).await;
     assert_eq!(
         next(&mut bob).await,
@@ -335,10 +362,120 @@ async fn exercise_editors(source: &str) {
             value: "aABbc".encode_utf16().collect()
         }
     );
-    drop((alice, bob));
+    // A submission against a future version must also restore the
+    // author's cursor. Its text never reaches the field.
+    send(&mut bob, edit(67, 3)).await;
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Snapshot {
+            version: 2,
+            value: "aABbc".encode_utf16().collect()
+        }
+    );
+    assert!(matches!(
+        outcome(&mut bob).await,
+        Outcome::Refused { .. } | Outcome::Rejected { .. }
+    ));
+    // A page opens all of its editors at once.
+    let (page, _) = connect(2).await;
+    let (template, ..) = plan.shared_editors().next().unwrap();
+    let (mut requests, mut answers) = page.inner.split();
+    let open = async {
+        for mount in 0..MAX_STREAMS as u32 {
+            for action in [Action::Snapshot, Action::Join] {
+                let editor = Editor {
+                    at: Some(Occurrence {
+                        space: installed::id(1),
+                        instance,
+                        path: vec![],
+                        plan: hash.0,
+                        template: template.0,
+                        row: None,
+                        mount,
+                    }),
+                    ..editor.clone()
+                };
+                let request = Request { editor, action }.encode().unwrap();
+                requests
+                    .feed(Message::Binary(request.into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        requests.flush().await.unwrap();
+    };
+    let opened = async {
+        let (mut texts, mut rooms) = (BTreeSet::new(), BTreeSet::new());
+        while texts.len() < MAX_STREAMS || rooms.len() < MAX_STREAMS {
+            let bytes = answers.next().await.unwrap().unwrap().into_data();
+            let Some(deliveries) = Delivery::decode(&bytes) else {
+                ServerMessage::decode(&bytes).expect("the session goes on");
+                continue;
+            };
+            for Delivery { editor, update } in deliveries {
+                let mount = editor.at.unwrap().mount;
+                assert!(match update.as_ref() {
+                    Update::Snapshot { version: 2, .. } => texts.insert(mount),
+                    Update::Presence { admitted: true, .. } => rooms.insert(mount),
+                    other => panic!("{other:?}"),
+                });
+            }
+        }
+    };
+    let both = async { tokio::join!(open, opened) };
+    tokio::time::timeout(socket::LIMIT, both)
+        .await
+        .expect("waiting for the editors of a page");
+    // Another session of the same person commits the edit only now.
+    send(
+        &mut bob,
+        request(Action::Resume {
+            base: 2,
+            event: Some(vec![68; 32]),
+        }),
+    )
+    .await;
+    send(&mut bob, request(Action::Join)).await;
+    assert!(matches!(
+        next(&mut bob).await,
+        Update::Presence { admitted: true, .. }
+    ));
+    // A snapshot for an unavailable base leaves the same edit outstanding.
+    let (mut restarted, _) = connect(3).await;
+    send(
+        &mut restarted,
+        request(Action::Resume {
+            base: 3,
+            event: Some(vec![68; 32]),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        next(&mut restarted).await,
+        Update::Snapshot { version: 2, .. }
+    ));
+    let (mut earlier, _) = connect(3).await;
+    send(&mut earlier, edit(68, 2)).await;
+    for session in [&mut bob, &mut restarted] {
+        assert!(
+            matches!(next(session).await, Update::Edit { version: 3, event: Some(id), .. } if id == vec![68; 32])
+        );
+    }
+    assert!(matches!(
+        outcome(&mut earlier).await,
+        Outcome::Committed { .. }
+    ));
+    drop((alice, bob, restarted, earlier));
     stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-    // Only the two edits advance the durable queue.
+    let ended = tokio::time::timeout(socket::LIMIT, task).await;
+    ended
+        .expect("waiting for the server to stop")
+        .unwrap()
+        .unwrap();
+    // The three edits and the refused submission each settle once.
     installed::wait_for_park(installed::path(dir.path(), 1));
-    assert_eq!(durable_batch(), before + 2);
+    assert_eq!(durable_batch(), before + 4);
+    if directory {
+        assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 4);
+    }
 }

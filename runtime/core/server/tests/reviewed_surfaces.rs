@@ -23,7 +23,10 @@ use commonfabric_core_exec::space_instance::{
 };
 use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_ir::plan::{decode_executable, template_hash};
+use commonfabric_core_ir::plan::{
+    Constant, EventArgument, EventBindingTarget, ExecutablePlan, Literal, decode_executable,
+    template_hash,
+};
 use commonfabric_core_kernel::trusted::SignedGesture;
 use commonfabric_core_server::{
     HostResult,
@@ -156,20 +159,16 @@ struct MountedAction {
     verb: u32,
     saved: u32,
     lock: PlanLock,
+    plan: ExecutablePlan,
 }
 
-async fn mount(
-    dir: &Path,
-    root: bool,
-    policy: impl FnOnce(serde_json::Value) -> serde_json::Value,
-) -> (Server, Socket, Socket, MountedAction) {
-    mount_source(dir, root, policy, SOURCE).await
+async fn mount(dir: &Path, root: bool) -> (Server, Socket, Socket, MountedAction) {
+    mount_source(dir, root, SOURCE).await
 }
 
 async fn mount_source(
     dir: &Path,
     root: bool,
-    policy: impl FnOnce(serde_json::Value) -> serde_json::Value,
     source: &str,
 ) -> (Server, Socket, Socket, MountedAction) {
     let entry = "main.tsx".to_owned();
@@ -189,7 +188,7 @@ async fn mount_source(
         panic!("Expected an executable")
     };
     let hash = compiled.plan_hash;
-    // Pin the lineage before startup so the saved plan has the configured hash.
+    // Pin the lineage so the saved plan matches the mounted template.
     let bundle = SourceBundle {
         entry,
         modules,
@@ -199,12 +198,7 @@ async fn mount_source(
     let (&verb, export) = plan.interface.verbs.first_key_value().unwrap();
     let template = plan.templates.values().next().unwrap();
     let template_hash = template_hash(template).unwrap();
-    let mut settings = policy(json!({
-        "plan": hex::encode(hash), "kind": "template", "verb": export.handler.0,
-        "template": hex::encode(template_hash), "action": "0",
-        "purpose": "save", "inputs": {"0": "detail"}
-    }));
-    settings["creators"] = json!({did(&id(1)): 2});
+    let settings = json!({"creators":{did(&id(1)):2}});
     fs::write(dir.join("creation.json"), settings.to_string()).unwrap();
     let server = Server::start(dir, 99).await;
     let (mut owner, target) = if root {
@@ -264,12 +258,9 @@ async fn mount_source(
             verb: verb.0,
             saved: saved.0,
             lock: compiled.updated_lock,
+            plan,
         },
     )
-}
-
-fn endorse_plan(surface: serde_json::Value) -> serde_json::Value {
-    json!({"require_plan_endorsement":true, "endorsed_plans": [surface["plan"]]})
 }
 
 impl MountedAction {
@@ -336,16 +327,8 @@ impl MountedAction {
             session_values: vec![0; 4],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }
-    }
-
-    async fn assert_refused(&self, browser: &mut Socket) {
-        let reply = self.request(browser, self.binding).await;
-        assert!(matches!(
-            ServerMessage::decode(&reply).unwrap(),
-            ServerMessage::Refusal(_)
-        ));
-        refused(&invoke(browser, self.message(4, None)).await);
     }
 
     async fn assert_commit(&self, browser: &mut Socket, server: &Server) {
@@ -361,6 +344,10 @@ impl MountedAction {
     }
 
     async fn assert_saved(&self, server: &Server, expected: &str) {
+        assert!(self.has_saved(server, expected).await, "{expected}");
+    }
+
+    async fn has_saved(&self, server: &Server, expected: &str) -> bool {
         let mut reader = server.connect(2).await;
         let current = subscribe(
             &mut reader,
@@ -369,12 +356,8 @@ impl MountedAction {
         )
         .await;
         let encoded = arguments(&[(1, Value::text(&expected.into()))].into()).unwrap();
-        assert!(
-            current
-                .rows
-                .windows(encoded.len() - 8)
-                .any(|v| v == &encoded[8..])
-        );
+        let mut stored = current.rows.windows(encoded.len() - 8);
+        stored.any(|v| v == &encoded[8..])
     }
 }
 
@@ -387,14 +370,115 @@ fn refused(frame: &FrameMessage) {
 
 #[tokio::test]
 async fn t_client_12_self_declared_actions_still_require_a_fresh_signed_gesture() {
-    for settings in [
-        json!({}),
-        json!({"require_plan_endorsement":false,"endorsed_plans":[hex::encode([7; 32])]}),
-    ] {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, mut browser, action) = mount(dir.path(), false).await;
+    refused(&invoke(&mut browser, action.message(4, None)).await);
+    action.assert_commit(&mut browser, &server).await;
+    server.stop().await;
+}
+
+/// Shows one of two buttons in one place. They call the same handler with another
+/// answer, and disclose the same.
+const DECISION: &str = r#"
+import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
+type State = {
+  title: Default<string, "Room">;
+  late: Default<boolean, false>;
+  saved: TrustedActionWrite<Default<string, "">, typeof decide, "Decide", "Room">;
+};
+const decide = handler<{ answer: string }, State>(({ answer }, s) => { s.saved = answer; });
+const turn = handler<void, State>((_, s) => { s.late = !s.late; });
+export default pattern((s: PatternState<State>) => {
+  const choose = decide(s);
+  return {
+    decide: choose, turn: turn(s), saved: s.saved,
+    [UI]: <div>{s.late
+      ? <p>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Decide"
+          discloses={[s.title]} onClick={() => choose({ answer: "Reject" })}>Reject</button></p>
+      : <p>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Decide"
+          discloses={[s.title]} onClick={() => choose({ answer: "Approve" })}>Approve</button></p>}</div>,
+  };
+});
+"#;
+
+/// The dialog is open for "Approve", and the page replaces the button by "Reject"
+/// before the person confirms. The browser then sends the arguments of the new
+/// button with the evidence of the old one.
+#[tokio::test]
+async fn a_confirmation_never_stores_the_answer_of_another_button() {
+    for late in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let (server, _owner, mut browser, action) = mount(dir.path(), false, |_| settings).await;
-        refused(&invoke(&mut browser, action.message(4, None)).await);
-        action.assert_commit(&mut browser, &server).await;
+        let (server, _owner, mut browser, mut action) =
+            mount_source(dir.path(), false, DECISION).await;
+        // Each button with its answer, the argument for it, and what it discloses.
+        let buttons = action.plan.templates.values().filter_map(|template| {
+            let binding = template.reviewed(0)?;
+            let (&field, argument) = binding.arguments.first_key_value()?;
+            let (EventArgument::Constant { value }, EventBindingTarget::Reviewed { .. }) =
+                (argument, &binding.target)
+            else {
+                panic!("{binding:?}")
+            };
+            let Constant::Value {
+                value: Literal::String { value },
+                ..
+            } = &action.plan.constants[value.0 as usize]
+            else {
+                panic!("an answer is a text")
+            };
+            let answer = [(field.0, Value::text(value))].into();
+            let answer = arguments(&answer).unwrap();
+            Some((
+                String::from_utf16(&value.to_utf16()).unwrap(),
+                (template, binding, answer),
+            ))
+        });
+        let buttons: std::collections::BTreeMap<_, _> = buttons.collect();
+        let [approve, reject] = ["Approve", "Reject"].map(|name| buttons[name].clone());
+        let (template, binding, _) = approve;
+        let EventBindingTarget::Reviewed {
+            handler, discloses, ..
+        } = &binding.target
+        else {
+            unreachable!()
+        };
+        let hole = discloses.first().unwrap().0;
+        let digest = content_hash(format!(r#"[["{hole}","Room"]]"#).as_bytes());
+        let answer = if late { reject.2 } else { approve.2 };
+        let (hash, handler) = (template_hash(template).unwrap(), handler.0);
+        let verbs = &action.plan.interface.verbs;
+        let turn = verbs.iter().find(|(_, verb)| verb.handler.0 != handler);
+        let turn = turn.unwrap().0.0;
+        action.binding.template_hash = hash;
+        action.review.verb_id = handler;
+
+        let mut payload = action.payload(&mut browser).await;
+        payload["disclosed_digest"] = json!(hex::encode(digest));
+        payload["user_inputs"] = json!({});
+        if late {
+            let turned = EventMessage {
+                handler: turn,
+                plan: None,
+                arguments: vec![0; 4],
+                ..action.message(20, None)
+            };
+            let turned = invoke(&mut browser, turned).await;
+            let outcome = &turned.outcomes[0].kind;
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+        let confirmed = EventMessage {
+            arguments: answer,
+            ..action.message(10, Some(sign(&payload, 1)))
+        };
+        let confirmed = invoke(&mut browser, confirmed).await;
+        if late {
+            refused(&confirmed);
+        } else {
+            let outcome = &confirmed.outcomes[0].kind;
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+        assert_eq!(action.has_saved(&server, "Approve").await, !late);
+        assert!(!action.has_saved(&server, "Reject").await);
         server.stop().await;
     }
 }
@@ -405,8 +489,7 @@ async fn a_mounted_control_can_satisfy_a_named_field_contract() {
         .replace("TrustedActionWrite", "TrustedActionUiContract")
         .replace("typeof save,", "");
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) =
-        mount_source(dir.path(), false, endorse_plan, &source).await;
+    let (server, _owner, mut browser, action) = mount_source(dir.path(), false, &source).await;
     refused(&invoke(&mut browser, action.message(4, None)).await);
     action.assert_commit(&mut browser, &server).await;
     server.stop().await;
@@ -442,8 +525,7 @@ type State = {
         )
         .replace("READER", &did(&id(9)));
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) =
-        mount_source(dir.path(), false, endorse_plan, &source).await;
+    let (server, _owner, mut browser, action) = mount_source(dir.path(), false, &source).await;
     action.assert_commit(&mut browser, &server).await;
     server.stop().await;
 }
@@ -485,8 +567,7 @@ export default pattern((s: PatternState<State>) => ({
 }));
 "#;
     let dir = tempfile::tempdir().unwrap();
-    let (server, owner, mut browser, mut action) =
-        mount_source(dir.path(), false, endorse_plan, source).await;
+    let (server, owner, mut browser, mut action) = mount_source(dir.path(), false, source).await;
     let proof = sign(&action.payload(&mut browser).await, 1);
     let draft = invoke(&mut browser, action.message(10, Some(proof))).await;
     assert!(
@@ -519,45 +600,58 @@ export default pattern((s: PatternState<State>) => ({
     server.stop().await;
 }
 
+// The mounted control stays the same while the plan gains an output.
 #[tokio::test]
-async fn t_client_12_strict_mode_refuses_unlisted_plans() {
-    for settings in [
-        json!({"require_plan_endorsement":true}),
-        json!({"require_plan_endorsement":true,"endorsed_plans":[hex::encode([7; 32])]}),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let (server, _owner, mut browser, action) = mount(dir.path(), false, |_| settings).await;
-        action.assert_refused(&mut browser).await;
-        server.stop().await;
-    }
-}
-
-#[tokio::test]
-async fn explicit_binding_endorses_only_its_configured_inputs_even_on_an_endorsed_plan() {
+async fn t_label_32_a_gesture_covers_only_its_plan_after_a_save_and_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) = mount(
-        dir.path(),
-        false,
-        |surface| json!({"require_plan_endorsement":true,"reviewed_actions":[surface]}),
-    )
-    .await;
-    action.assert_commit(&mut browser, &server).await;
+    let (server, mut owner, mut browser, mut action) = mount(dir.path(), false).await;
+    let previous = sign(&action.payload(&mut browser).await, 1);
+    drop(browser);
+    let source = SOURCE.replace("saved: s.saved,", "saved: s.saved, version: 2,");
+    let save = SourceMessage::SavePattern {
+        request_id: 6,
+        space: action.review.space_id.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source)].into(),
+            lock: Some(action.lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let options = Options {
+        condition: Some(Condition::ExpectedRevision(1)),
+        client_event_id: Some(vec![6; 32]),
+        ..Default::default()
+    };
+    let reply = exchange(&mut owner, save.encode_with(&options).unwrap()).await;
+    let (response, _) = SourceMessage::decode_with(&reply).unwrap();
+    let SourceMessage::SavePatternResult {
+        result: SaveResult::Accepted { plan_hash, .. },
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    assert_ne!(plan_hash, action.hash);
+    action.hash = plan_hash;
+    drop(owner);
     server.stop().await;
 
-    for strict in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let (server, _owner, mut browser, action) = mount(dir.path(), false, |mut surface| {
-            surface["inputs"]["0"] = json!("different");
-            json!({
-                "require_plan_endorsement":strict,
-                "endorsed_plans":[surface["plan"]],
-                "reviewed_actions":[surface]
-            })
-        })
-        .await;
-        action.assert_refused(&mut browser).await;
-        server.stop().await;
-    }
+    let server = Server::start(dir.path(), 99).await;
+    let browser = socket::authenticate(server.addr, 10, 1).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        action.review.space_id.to_vec(),
+        action.binding.owning_row.to_vec(),
+        true,
+        action.view,
+    )
+    .await;
+    action.binding.positions = first.positions;
+    refused(&invoke(&mut browser, action.message(4, Some(previous))).await);
+    action.assert_commit(&mut browser, &server).await;
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -578,8 +672,7 @@ async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_positi
             "s.saved = detail.value + s.draft;",
         )
         .replace("{s.saved}</div>", r#"{s.saved}{s.draft}{s.alias??"Guest"}</div>"#);
-    let (server, _owner, browser, action) =
-        mount_source(dir.path(), true, endorse_plan, &source).await;
+    let (server, _owner, browser, action) = mount_source(dir.path(), true, &source).await;
     let mut event = socket::browser_event(&browser, 10, PlanHash(action.hash), &[10; 32]);
     drop(browser);
     let (mut reconnect, reply) = action.resume(server.addr).await;
@@ -636,7 +729,7 @@ async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_positi
 #[tokio::test]
 async fn reconnect_after_review_receives_the_committed_value() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) = mount(dir.path(), false, endorse_plan).await;
+    let (server, _owner, mut browser, action) = mount(dir.path(), false).await;
     let proof = sign(&action.payload(&mut browser).await, 1);
     let frame = invoke(&mut browser, action.message(10, Some(proof))).await;
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
@@ -688,7 +781,7 @@ async fn first_reviewed_write_reuses_the_browser_writer_reservation() {
         assert_eq!(events[0]["writer"]["syncs"], 1, "{events:?}");
         return;
     }
-    let (server, _owner, mut browser, action) = mount(dir.path(), true, endorse_plan).await;
+    let (server, _owner, mut browser, action) = mount(dir.path(), true).await;
     let proof = sign(&action.payload(&mut browser).await, 1);
     fs::write(std::env::var_os("CF_WORK_LOG").unwrap(), []).unwrap();
     let committed = invoke(&mut browser, action.message(10, Some(proof))).await;
@@ -702,7 +795,7 @@ async fn first_reviewed_write_reuses_the_browser_writer_reservation() {
 #[tokio::test]
 async fn designated_root_commits_a_reviewed_write_from_its_mounted_template() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) = mount(dir.path(), true, endorse_plan).await;
+    let (server, _owner, mut browser, action) = mount(dir.path(), true).await;
     refused(&invoke(&mut browser, action.message(4, None)).await);
     action.assert_commit(&mut browser, &server).await;
     server.stop().await;
@@ -711,7 +804,7 @@ async fn designated_root_commits_a_reviewed_write_from_its_mounted_template() {
 #[tokio::test]
 async fn a_review_nonce_is_single_use_across_binary_and_json_evidence() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) = mount(dir.path(), false, endorse_plan).await;
+    let (server, _owner, mut browser, action) = mount(dir.path(), false).await;
     let mut payload = action.payload(&mut browser).await;
     let mut gesture = signed_gesture(&payload, 1);
     let binary = gesture.encode_evidence();
@@ -754,7 +847,7 @@ async fn a_review_nonce_is_single_use_across_binary_and_json_evidence() {
 #[tokio::test]
 async fn newly_saved_template_requires_one_matching_signed_gesture_per_write() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, mut owner, mut browser, action) = mount(dir.path(), false, endorse_plan).await;
+    let (server, mut owner, mut browser, action) = mount(dir.path(), false).await;
     let binding = action.binding;
     for invalid in [
         TemplateReview {
@@ -819,7 +912,6 @@ async fn newly_saved_template_requires_one_matching_signed_gesture_per_write() {
 
 #[tokio::test]
 async fn confidential_owner_review_is_bound_to_the_signers_partition() {
-    use commonfabric_core_exec::{cfc::ReviewTarget, client::session_key};
     let source = r#"
 import {pattern, handler, type Default, type PatternState, type PerUser, type TrustedActionUiContract, UI, type Confidential, type CurrentPrincipal, type RequiresOwner} from "@commonfabric/pattern-language";
 type Private<T> = Confidential<T, readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}]>;
@@ -854,27 +946,15 @@ export default pattern((s: PatternState<State>) => ({
         panic!("{}", serde_json::to_string(&response).unwrap())
     };
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    let (&verb, export) = plan.interface.verbs.first_key_value().unwrap();
-    let (relation, contract) = plan
-        .relations
-        .iter()
-        .find_map(|(&id, relation)| {
-            relation.fields.values().find_map(|field| {
-                Some((
-                    id,
-                    plan.policies[&field.write_ceiling?]
-                        .condition(commonfabric_core_ir::plan::atom_kind::UI_ACTION)?
-                        .ui_contract()?,
-                ))
-            })
-        })
-        .unwrap();
-    let template = ReviewTarget::template_hash(export.handler, &contract);
+    let export = plan.interface.verbs.values().next().unwrap();
+    let template = plan.templates.values().next().unwrap();
     let hash = compiled.plan_hash;
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("creation.json"),json!({"creators":{did(&id(1)):2},"reviewed_actions":[{
-      "plan":hex::encode(hash),"verb":verb.0,"template":template,"action":"RenameEvent","purpose":"calendar edit","inputs":{}
-    }]}).to_string()).unwrap();
+    fs::write(
+        dir.path().join("creation.json"),
+        json!({"creators":{did(&id(1)):2}}).to_string(),
+    )
+    .unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
     let instance = install(
@@ -889,25 +969,38 @@ export default pattern((s: PatternState<State>) => ({
         false,
     )
     .await;
+    let browser = socket::authenticate(server.addr, 10, 1).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        target.0.to_vec(),
+        instance.to_vec(),
+        true,
+        template.view.0,
+    )
+    .await;
+    let binding = TemplateReview {
+        owning_row: instance,
+        template_hash: template_hash(template).unwrap(),
+        action_node: 0,
+        positions: first.positions,
+    };
     let review = Review {
         space_id: target.0,
         request_id: 5,
-        verb_id: verb.0,
+        verb_id: export.handler.0,
     }
-    .encode_pattern(instance)
+    .encode_template(instance, binding)
     .unwrap();
-    let nonce = Nonce::decode(&exchange(&mut owner, review).await).unwrap();
-    let row = |n| {
-        session_key(
-            instance,
-            relation,
-            u32::from_le_bytes(id(n)[..4].try_into().unwrap()).max(1),
-        )
-    };
-    for (n, signer, partition) in [(2, 1, 1), (3, 2, 1), (4, 1, 2), (5, 1, 1), (6, 1, 1)] {
-        let payload = json!({"plan_hash":hex::encode(hash),"template_hash":template,"action_node":"RenameEvent",
-        "instance":hex::encode(instance),"owning_row":hex::encode(row(partition).id.as_bytes()),
-        "positions":{"space":if n==2 {2} else {1}},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(nonce.nonce),"gesture_time":now()});
+    let nonce = Nonce::decode(&exchange(&mut browser, review).await).unwrap();
+    for (n, signer) in [(2, 1), (3, 2), (4, 1), (5, 1), (6, 1)] {
+        let mut positions = json!({"space":binding.positions.space + u64::from(n == 2)});
+        if let Some(user) = binding.positions.user {
+            positions["user"] = json!(user);
+        }
+        let row = if n == 4 { id(2) } else { instance };
+        let payload = json!({"plan_hash":hex::encode(hash),"template_hash":hex::encode(binding.template_hash),"action_node":"0",
+        "instance":hex::encode(instance),"owning_row":hex::encode(row),
+        "positions":positions,"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(nonce.nonce),"gesture_time":now()});
         let mut m = event(
             (target.0, instance),
             n,
@@ -915,9 +1008,10 @@ export default pattern((s: PatternState<State>) => ({
             vec![0; 4],
             Some(sign(&payload, signer)),
         );
-        m.handler = verb.0;
+        m.handler = export.handler.0;
+        m.session_values = vec![0; 4];
         m.plan = Some(hash);
-        let reply = invoke(&mut owner, m).await;
+        let reply = invoke(&mut browser, m).await;
         if n == 5 {
             assert!(
                 matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
@@ -943,10 +1037,25 @@ export default pattern((s: PatternState<State>) => ({
             .1
     };
     let app = (target.0, instance);
+    commit(
+        &mut owner,
+        target,
+        14,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let mut reader = server.connect(2).await;
+    let other = subscribe(&mut reader, app, view(".request")).await;
     let request = subscribe(&mut owner, app, view(".request")).await;
     let encoded = arguments(&[(1, Value::text(&"renamed".into()))].into()).unwrap();
     assert!(
         request
+            .rows
+            .windows(encoded.len() - 8)
+            .any(|v| v == &encoded[8..])
+    );
+    assert!(
+        !other
             .rows
             .windows(encoded.len() - 8)
             .any(|v| v == &encoded[8..])
@@ -957,5 +1066,54 @@ export default pattern((s: PatternState<State>) => ({
         commonfabric_core_exec::client::views::Edit::Update { fields, .. }
         if fields.values().flatten().any(|field| matches!(&field.value,
             Some(commonfabric_core_store::schema::Value::Array(entries)) if matches!(entries.as_slice(),[Some(commonfabric_core_store::schema::Value::Ref(_))]))))));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn deleting_a_row_needs_the_press_declared_by_its_field() {
+    let source = r#"
+import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
+interface Note { text: TrustedActionWrite<string, typeof save, "Save", "Room"> }
+type State = { title: Default<string, "Room">; notes: Default<Note[], []> };
+const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  const note = s.notes.at(0);
+  if (note !== undefined) s.notes.remove(note);
+  else s.notes.push({ text: detail.value });
+});
+export default pattern((s: PatternState<State>) => ({
+  save: save(s), saved: s.notes.at(0)?.text ?? "empty",
+  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} /></div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, mut browser, mut action) = mount_source(dir.path(), false, source).await;
+    let proof = sign(&action.payload(&mut browser).await, 1);
+    let add = invoke(&mut browser, action.message(10, Some(proof))).await;
+    assert!(
+        matches!(add.outcomes[0].kind, Outcome::Committed { .. }),
+        "{add:?}"
+    );
+    action.assert_saved(&server, "committed").await;
+
+    refused(&invoke(&mut browser, action.message(11, None)).await);
+    action.assert_saved(&server, "committed").await;
+    drop(browser);
+    let socket = socket::authenticate(server.addr, 10, 1).await;
+    let (mut browser, first) = socket::subscription(
+        socket,
+        action.review.space_id.to_vec(),
+        action.binding.owning_row.to_vec(),
+        true,
+        action.view,
+    )
+    .await;
+    action.binding.positions = first.positions;
+    let proof = sign(&action.payload(&mut browser).await, 1);
+    let remove = invoke(&mut browser, action.message(12, Some(proof))).await;
+    assert!(
+        matches!(remove.outcomes[0].kind, Outcome::Committed { .. }),
+        "{remove:?}"
+    );
+    action.assert_saved(&server, "empty").await;
     server.stop().await;
 }

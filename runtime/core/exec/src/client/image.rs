@@ -25,6 +25,12 @@ impl ConfirmedRow {
     pub fn expired(&self, time: u64) -> bool {
         self.row.expiry.is_some_and(|end| expired(end, time))
     }
+
+    /// Whether [`update_rows`] states a place for the row in its collection.
+    /// Without one, a caller takes the row's earlier place away.
+    pub fn placed(&self, time: u64) -> bool {
+        self.row.occurrence.is_some() && !self.expired(time)
+    }
 }
 
 fn expired(end: i64, time: u64) -> bool {
@@ -410,6 +416,10 @@ pub(super) struct Refresh<'a> {
 }
 
 impl Decoded {
+    pub(super) fn row(&self, key: &RowKey) -> Option<&Row> {
+        self.rows.get(key)
+    }
+
     pub fn refresh(
         &self,
         confirmed: &Confirmed,
@@ -572,7 +582,7 @@ impl Refresh<'_> {
                     relation: row.relation,
                     id: parse_id(&row.row.id),
                 };
-                if world.row_order.contains_key(&key) {
+                if !row.placed(policy.time) {
                     world.row_order.remove(&key);
                 }
             }
@@ -664,9 +674,11 @@ pub fn update_rows(
                 .as_slice()
                 .try_into()
                 .map_err(|_| Refusal::InvalidInput)?;
-            world
-                .row_order
-                .insert(key.clone(), (u64::from_be_bytes(bytes), existence.clone()));
+            // A new place makes every filter over the collection start again.
+            let order = (u64::from_be_bytes(bytes), existence.clone());
+            if world.row_order.get(&key) != Some(&order) {
+                world.row_order.insert(key.clone(), order);
+            }
         }
         let mut fields = Vec::with_capacity(row.fields.len());
         for (id, value) in row.fields {
@@ -860,6 +872,8 @@ fn bind_inputs(
     plan: &ExecutablePlan,
     public: &TimedLabel,
 ) -> Result<(), Refusal> {
+    // The state of a call is found under this instance (LANG-136).
+    world.issue_instance = Some(Id::from_bytes(policy.instance));
     for (&input, field) in &policy.inputs {
         let relation = plan
             .relations
@@ -931,6 +945,28 @@ pub fn decode_field(
     decode(plan, ty, value, label, &PlanTable::new(), 0)
 }
 
+/// Whether a field holds a pattern reference that `decode` could not resolve. A
+/// field of another type has other rules for a reason in place of its value. The
+/// type of a `Writable<T | undefined>` is optional itself. Each other optional field
+/// has a flag for that. A pattern inside any other value is never stored.
+pub fn unresolved(plan: &ExecutablePlan, column: &FieldUse, value: &Datum) -> bool {
+    let mut ty = plan.relations[&column.relation].fields[&column.field].ty.ty;
+    let mut value = value;
+    while let TypeDef::Optional { value: inner } = plan.types[ty.0 as usize] {
+        ty = inner;
+        if let Value::Some(present) = &*value.value {
+            value = present;
+        }
+    }
+    let pattern = matches!(
+        plan.types[ty.0 as usize],
+        TypeDef::Reference {
+            kind: RefKind::PatternRef { .. }
+        }
+    );
+    pattern && value.failed()
+}
+
 pub(super) fn decode(
     plan: &ExecutablePlan,
     ty: TypeId,
@@ -995,6 +1031,14 @@ pub(super) fn decode(
             },
             S::Ref(id),
         ) => Value::Reference(Reference::Handle(parse_id(&id))),
+        // Only the directory resolves a pattern reference (DATA-72). For
+        // everything else the value is `unresolved`, and the row is not.
+        (
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { .. },
+            },
+            S::Ref(_),
+        ) => Value::Reason(UnavailableReason::Error),
         (TypeDef::Reference { kind }, S::Ref(id)) => {
             let (RefKind::Writable { field, row_type } | RefKind::FieldRef { field, row_type }) =
                 kind
@@ -1121,6 +1165,41 @@ fn confirmed_rows_merge_last_edits_in_relation_and_id_order() {
         [(0, 2, 1), (1, 2, 1), (1, 3, 1), (1, 6, 3), (2, 2, 1)]
     );
     assert_eq!(keys(&[]), [(1, 2, 1), (1, 4, 1), (1, 6, 1)]);
+}
+
+#[test]
+fn refreshing_a_value_shares_the_order_until_its_place_changes() {
+    use crate::browser_fixture as fixture;
+
+    let plan = fixture::fixture();
+    let policy = super::BrowserPolicy::default();
+    let mut labels = LabelDictionary::new();
+    let classes = PlanTable::new();
+    let placed = |version, place: Option<u64>| {
+        let mut row = fixture::confirmed(1, version);
+        row.row.occurrence = place.map(|p| p.to_be_bytes().to_vec());
+        row
+    };
+    let rows = vec![placed(1, Some(4))];
+    let initial = Refresh::first(&rows)
+        .unwrap()
+        .decode(&policy, &plan, &mut labels, &classes)
+        .unwrap();
+    let confirmed = Confirmed::new(&plan, rows).unwrap();
+    for place in [Some(4), Some(9), None] {
+        let edits = [RowEdit::Put(Box::new(placed(2, place)))];
+        let next = initial
+            .refresh(&confirmed, &edits)
+            .unwrap()
+            .decode(&policy, &plan, &mut labels, &classes)
+            .unwrap();
+        assert_eq!(next.order.values().next().map(|p| p.0), place);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(
+            std::ptr::eq(&*initial.order, &*next.order),
+            place == Some(4)
+        );
+    }
 }
 
 #[test]

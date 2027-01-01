@@ -138,7 +138,7 @@ impl Module {
             source,
         }
     }
-    pub fn recompile(&mut self, from: &str, to: &str) {
+    fn variant(&self, from: &str, to: &str) -> Vec<u8> {
         let source = fs::read_to_string(&self.source).unwrap();
         assert!(source.contains(from));
         let base = self.source.parent().unwrap();
@@ -174,8 +174,12 @@ impl Module {
         else {
             panic!("failed to recompile {}", self.source.display());
         };
-        fs::write(self.dir.path().join("instance.plan"), &output.plan_bytes).unwrap();
-        let plan = decode_executable(&output.plan_bytes).unwrap();
+        output.plan_bytes
+    }
+    pub fn recompile(&mut self, from: &str, to: &str) {
+        let bytes = self.variant(from, to);
+        fs::write(self.dir.path().join("instance.plan"), &bytes).unwrap();
+        let plan = decode_executable(&bytes).unwrap();
         assert_eq!(plan.header.lineage, self.plan.header.lineage);
         self.plan = plan;
         let hash = executable_hash(&self.plan).unwrap();
@@ -413,11 +417,13 @@ impl Module {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
+            spare_values: Default::default(),
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as f64,
             owning_row: None,
+            provenance: Default::default(),
             arguments: fields(args),
             dependencies: vec![],
         }
@@ -602,14 +608,17 @@ impl Module {
         seed.inputs.pop().unwrap();
         let assets = Arc::new(PlanAssets::load(&[self.dir.path().join("instance.plan")]).unwrap());
         self.expect_refusal(assets, seed);
-        let mut incompatible = self.plan.clone();
-        let relation = &mut incompatible
-            .relations
-            .get_mut(&RelationId(self.relation("options")))
-            .unwrap();
-        relation.scope = Scope::PerUser;
+        // A scan of per-user options needs server confirmation. Compile the
+        // bindings for that scope so the plan reaches the storage check.
+        let bytes = self.variant("options: PerSpace<", "options: PerUser<");
+        let incompatible = decode_executable(&bytes).unwrap();
+        assert_eq!(incompatible.header.lineage, self.plan.header.lineage);
+        assert_eq!(
+            incompatible.relations[&RelationId(self.relation("options"))].scope,
+            Scope::PerUser
+        );
         let path = self.dir.path().join("incompatible.plan");
-        fs::write(&path, encode_executable(&incompatible).unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
         let assets = Arc::new(PlanAssets::load(&[path]).unwrap());
         self.expect_refusal(assets, self.bootstrap());
     }

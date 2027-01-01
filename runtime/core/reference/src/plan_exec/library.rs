@@ -69,7 +69,7 @@ impl LibraryOp {
         }
         match self {
             Self::Numeric(op) => numeric(op, arguments, fuel),
-            Self::String(op) => string(op, arguments, fuel),
+            Self::String(op) => string(op, arguments, label, fuel),
             Self::Collection(Family::Json, "parse") => {
                 let [argument] = arguments else {
                     return Err(RunFault::InvalidValue);
@@ -400,7 +400,12 @@ fn numeric(op: &str, args: &[Datum], fuel: &mut Fuel) -> Result<Value, RunFault>
     .map_err(fault)
 }
 
-fn string(op: &str, args: &[Datum], fuel: &mut Fuel) -> Result<Value, RunFault> {
+fn string(
+    op: &str,
+    args: &[Datum],
+    label: &TimedLabel,
+    fuel: &mut Fuel,
+) -> Result<Value, RunFault> {
     let first = args.first().ok_or(RunFault::InvalidValue)?;
     let source = text(&first.value)?;
     let txt = |index: usize| {
@@ -483,7 +488,7 @@ fn string(op: &str, args: &[Datum], fuel: &mut Fuel) -> Result<Value, RunFault> 
                 Value::Array(
                     texts
                         .into_iter()
-                        .map(|text| Datum::new(Value::Text(text), first.label.clone()))
+                        .map(|text| Datum::new(Value::Text(text), label.clone()))
                         .collect(),
                 )
             }),
@@ -491,7 +496,7 @@ fn string(op: &str, args: &[Datum], fuel: &mut Fuel) -> Result<Value, RunFault> 
             Value::Array(
                 texts
                     .into_iter()
-                    .map(|text| Datum::new(Value::Text(text), first.label.clone()))
+                    .map(|text| Datum::new(Value::Text(text), label.clone()))
                     .collect(),
             )
         }),
@@ -510,7 +515,7 @@ fn string(op: &str, args: &[Datum], fuel: &mut Fuel) -> Result<Value, RunFault> 
                     fuel,
                 )
                 .map_err(library_fault)?,
-                &first.label,
+                label,
             );
         }
         _ => return Err(RunFault::UnknownLibraryOperation),

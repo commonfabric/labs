@@ -10,10 +10,10 @@ use commonfabric_core_abi::describe::{
 use commonfabric_core_exec::roles::Role;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::events::PrincipalId;
-use commonfabric_core_verify::upgrade::Arguments;
+use commonfabric_core_verify::{Operand, upgrade::Arguments};
 pub(crate) use delivery::Delivery;
 pub use space::{ROW, ReferencedRow};
-pub(crate) use space::{clearance, clearance_at, visible, visible_in};
+pub(crate) use space::{clearance, clearance_at, visible_in};
 
 fn name(text: &Text) -> Option<String> {
     String::from_utf16(&text.to_utf16()).ok()
@@ -286,7 +286,42 @@ fn work(plan: &ExecutablePlan, q: QueryId) -> Option<WorkCounts> {
     })
 }
 
-fn effects(summary: &EffectSummary) -> Vec<String> {
+/// The handlers that can reach an outside effect, including through a
+/// cycle. A target chosen at run time can call a verb with such an effect.
+fn outside(plan: &ExecutablePlan) -> std::collections::BTreeSet<HandlerId> {
+    let mut callers = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let mut pending = Vec::new();
+    for (&id, handler) in &plan.handlers {
+        if !handler.effects.effects.is_empty() {
+            pending.push(id);
+        }
+        for target in &handler.effects.sends {
+            match *target {
+                EventTarget::Handler { handler } => callers.entry(handler).or_default().push(id),
+                EventTarget::Space {
+                    action: SpaceAction::Leave | SpaceAction::Take | SpaceAction::Delete,
+                } => {}
+                EventTarget::Space {
+                    action:
+                        SpaceAction::GiveReader | SpaceAction::GiveWriter | SpaceAction::GiveOwner,
+                }
+                | EventTarget::Member { .. }
+                | EventTarget::VerbParameter { .. } => pending.push(id),
+            }
+        }
+    }
+    let mut reached = std::collections::BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if reached.insert(id)
+            && let Some(next) = callers.remove(&id)
+        {
+            pending.extend(next);
+        }
+    }
+    reached
+}
+
+fn effects(summary: &EffectSummary, outside: bool) -> Vec<String> {
     let mut result = Vec::new();
     if summary.reads != ReadSummary::default() {
         result.push("read".into());
@@ -301,7 +336,10 @@ fn effects(summary: &EffectSummary) -> Vec<String> {
             !summary.creates.is_empty() || !summary.creates_instances.is_empty(),
         ),
         ("remove", !summary.removes.is_empty()),
-        ("send", !summary.sends.is_empty()),
+        (
+            if outside { "send" } else { "send-internal" },
+            !summary.sends.is_empty(),
+        ),
     ] {
         if present {
             result.push(effect.into());
@@ -497,12 +535,13 @@ pub(crate) fn describe_plan(
         }
     }
 
+    let outside = outside(plan);
     for (&id, v) in &interface.verbs {
         let handler = plan.handlers.get(&v.handler)?;
         if handler.exported_verb != Some(id) {
             continue;
         }
-        let required = verb_role(plan, v.handler);
+        let required = verb_role(plan, v.handler).unwrap_or(Role::Reader);
         let mut requirements = vec![required.name().into()];
         if let Some(policy) = v.caller_requirements {
             requirements.push(format!("policy({})", policy.0));
@@ -514,7 +553,6 @@ pub(crate) fn describe_plan(
                 }
             }
         }
-        // SHARE-14 defaults every verb without an explicit role to writer.
         let callable = if access < required {
             Callable::DoesNotMeet
         } else if requirements.len() > 1 {
@@ -540,7 +578,7 @@ pub(crate) fn describe_plan(
             }),
             needs_person: plan.needs_gesture(v),
             callable: Some(callable),
-            effects: effects(&v.effects),
+            effects: effects(&v.effects, outside.contains(&v.handler)),
             requirements,
             work: v.work.clone(),
         });
@@ -619,18 +657,21 @@ pub(crate) fn describe_plan(
                 )
             })
             .collect();
-        let expr = commonfabric_core_verify::row_lookup(plan, query)?;
+        let expr = commonfabric_core_verify::declared_lookup(plan, query)?;
         let mut expression = export.name.clone();
-        if let Some(eq) = expr.equality {
-            let source = match eq.argument {
+        if let Some(test) = expr.filter.tests.first() {
+            let Operand::Argument { argument, member } = &test.value else {
+                return None;
+            };
+            let source = match argument {
                 QueryArgument::Constant { id } => format!("constant({})", id.0),
                 QueryArgument::Parameter { id } => format!("parameter({})", id.0),
                 _ => return None,
             };
-            let member = eq.member.map_or_else(String::new, |n| format!(".{n}"));
+            let member = member.map_or_else(String::new, |n| format!(".{n}"));
             expression.push_str(&format!(
                 " filter(field({}) === {source}{member})",
-                eq.field.0
+                test.field.0
             ));
         }
         if let Some((field, direction)) = expr.sort {
@@ -665,16 +706,7 @@ pub(crate) fn describe_plan(
     })
 }
 
-/// The checked interface declares the minimum role for each handler.
-pub(crate) fn verb_role(plan: &ExecutablePlan, handler: HandlerId) -> Role {
-    if plan.interface.owner_handlers.contains(&handler) {
-        Role::Owner
-    } else if plan.interface.sender_handlers.contains(&handler) {
-        Role::Sender
-    } else {
-        Role::Writer
-    }
-}
+pub(crate) use commonfabric_core_exec::space_instance::declared_role as verb_role;
 
 /// CALL-8. Returns the arguments of an event for the verb `id` of `previous`
 /// under the numbers of `current`, if `current` takes them.
@@ -971,6 +1003,51 @@ export const Page = pattern((s:PatternState<State>)=>({move:move(s)}));
         };
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         (plan, compiled.updated_lock)
+    }
+
+    #[test]
+    fn a_verb_describes_an_effect_reached_through_a_cycle_of_calls() {
+        let (mut plan, _) = version("void", None);
+        let (&first, def) = plan.handlers.first_key_value().unwrap();
+        let second = HandlerId(first.0 + 1);
+        let mut other = def.clone();
+        other
+            .effects
+            .sends
+            .insert(EventTarget::Handler { handler: first });
+        plan.handlers.insert(second, other);
+        plan.handlers
+            .get_mut(&first)
+            .unwrap()
+            .effects
+            .sends
+            .insert(EventTarget::Handler { handler: second });
+        assert!(outside(&plan).is_empty());
+        let describe = |plan: &ExecutablePlan| {
+            effects(
+                &plan.handlers[&first].effects,
+                outside(plan).contains(&first),
+            )
+        };
+        assert!(describe(&plan).contains(&"send-internal".into()));
+        let mut invite = plan.clone();
+        invite
+            .handlers
+            .get_mut(&second)
+            .unwrap()
+            .effects
+            .sends
+            .insert(EventTarget::Space {
+                action: SpaceAction::GiveReader,
+            });
+        assert!(describe(&invite).contains(&"send".into()));
+        plan.handlers
+            .get_mut(&second)
+            .unwrap()
+            .effects
+            .effects
+            .insert(EffectId(1));
+        assert!(describe(&plan).contains(&"send".into()));
     }
 
     /// The numbers that an event with the texts "a", "b", … has under `next`.

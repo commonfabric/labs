@@ -1,5 +1,7 @@
 //! What a space still serves after one of its instances is removed.
 
+use super::instance_bindings::{fork_now, instance, pattern, upgrade};
+use super::stricter_labels::{holds, page};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::plan::LineageId;
@@ -322,6 +324,201 @@ async fn a_space_accepts_its_root_after_another_pattern_stored_rows() {
         let lock = desk.save(COUNTER, ROOT).await;
         let root = desk.instantiate(&lock, true).await;
         desk.shows(&root, 0).await;
+        desk.server.stop().await;
+    }
+}
+
+const CARD: &str = r#"
+import {pattern,UI,type PatternState} from '@commonfabric/pattern-language';
+export const Page = pattern((s:PatternState<{title:string;note:string}>)=>({
+  title:s.title,note:s.note,[UI]:<p>{s.title}</p>
+}));
+"#;
+
+/// Shows a card of another pattern, which is its input.
+const FRAME: &str = r#"
+import {pattern,UI,type InstanceRef,type PatternState} from '@commonfabric/pattern-language';
+interface Card {title:string;note:string}
+export const Page = pattern((s:PatternState<{label:string;card:InstanceRef<Card>}>)=>({
+  label:s.label,[UI]:<p>{`${s.label} ${s.card.title} ${s.card.note}`}</p>
+}));
+"#;
+
+/// Gives its list to an instance that it creates.
+const LENDER: &str = r#"
+import {pattern,handler,UI,type Default,type InstanceRef,type PatternState} from '@commonfabric/pattern-language';
+interface Bare {}
+interface Line {rank:number;text:string}
+export const Lent = pattern((s:PatternState<{lines:Line[]}>)=>({
+  [UI]:<p>{s.lines.map(line=>`${line.rank} ${line.text}`).join()}</p>
+}));
+type State = {lines:Line[];lent:Default<{piece:InstanceRef<Bare>}[],[]>};
+const lend = handler<void,State>((_,s)=>{
+  s.lines.push({rank:1,text:`line ${s.lines.length}`});
+  const piece:InstanceRef<Bare> = Lent({lines:s.lines});
+  s.lent.push({piece});
+});
+export const Page = pattern((s:PatternState<State>)=>({lend:lend(s),[UI]:<p>{s.lent.length}</p>}));
+"#;
+
+/// Returns `source` with other text in these places.
+fn next(source: &str, edits: &[(&str, &str)]) -> String {
+    edits.iter().fold(source.to_owned(), |source, (from, to)| {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source.replace(from, to)
+    })
+}
+
+impl Desk {
+    /// Whether a save of the next version of a pattern is accepted.
+    async fn accepts(&mut self, source: &str, lock: &PlanLock) -> bool {
+        let n = self.next();
+        match upgrade(&mut self.owner, self.space, source, lock, n, 1).await {
+            SaveResult::Accepted { .. } => true,
+            SaveResult::Rejected { .. } => false,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn drop_instance(&mut self, app: Space) {
+        let removed = self.administer(SpaceVerbId::Remove, one(app.1)).await;
+        assert_eq!(removed, Value::Unit);
+    }
+
+    /// Whether the owner's page of an instance holds `text`, if it opens.
+    async fn page(
+        &self,
+        app: Space,
+        lock: &PlanLock,
+        view: &str,
+        branch: Option<u64>,
+        text: &str,
+    ) -> Option<bool> {
+        let view = lock.views.active[view];
+        let bytes = page(&self.server, 1, branch, app, view).await?;
+        Some(holds(&bytes, text))
+    }
+}
+
+/// The store keeps the bindings of a removed instance, because a branch from before the
+/// removal shows the instance. On the main line nothing reads through them (XSPACE-37).
+#[tokio::test]
+async fn a_save_can_drop_what_only_a_removed_instance_used() {
+    let bare_card = next(CARD, &[("note:s.note,", "")]);
+    let title_only = next(FRAME, &[(" ${s.card.note}", "")]);
+    let bare_frame = next(
+        FRAME,
+        &[
+            (";card:InstanceRef<Card>", ""),
+            (" ${s.card.title} ${s.card.note}", ""),
+        ],
+    );
+    for (remove_frame, restart, drop_input) in [
+        (false, true, false),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let mut desk = Desk::open().await;
+        let (owner, space) = (&mut desk.owner, desk.space);
+        let card_lock = pattern(owner, space, CARD, 21).await;
+        let frame_lock = pattern(owner, space, FRAME, 22).await;
+        let bindings = [("title", "Title"), ("note", "Note")];
+        let bindings = bindings.map(|(name, value)| (name, Value::text(&value.into())));
+        let card = instance(owner, space, &card_lock, 23, &bindings).await;
+        let bindings = [
+            ("label", Value::text(&"Label".into())),
+            ("card", Value::Ref(card.1)),
+        ];
+        let frame = instance(owner, space, &frame_lock, 24, &bindings).await;
+        // The fork reads the history. Its later changes must not arrive on
+        // the socket on which the test awaits a save.
+        let branch = Some(fork_now(&mut desk.server.connect(1).await, space, 25).await);
+        let (view, label) = ("entry#Page.label", "Label");
+        let before = desk.page(frame, &frame_lock, view, None, label).await;
+        assert_eq!(before, Some(true));
+        assert!(!desk.accepts(&bare_card, &card_lock).await);
+        assert!(!desk.accepts(&bare_frame, &frame_lock).await);
+
+        desk.drop_instance(if remove_frame { frame } else { card })
+            .await;
+        if restart {
+            desk = desk.restart().await;
+        }
+        assert!(desk.accepts(&bare_card, &card_lock).await);
+        if drop_input {
+            assert!(desk.accepts(&bare_frame, &frame_lock).await);
+        } else {
+            // The slot still declares the note, which the provider no
+            // longer exports. The removed provider supplies no value.
+            assert!(desk.accepts(&title_only, &frame_lock).await);
+        }
+        for _ in 0..2 {
+            // The fork reads the old export even after the save dropped it.
+            let prior = desk
+                .page(card, &card_lock, "entry#Page.note", branch, "Note")
+                .await;
+            assert_eq!(prior, Some(true), "{remove_frame} {restart}");
+            let on_branch = desk.page(frame, &frame_lock, view, branch, label).await;
+            assert_eq!(on_branch, Some(true), "{remove_frame} {restart}");
+            let on_main = desk.page(frame, &frame_lock, view, None, label).await;
+            assert_eq!(on_main, (!remove_frame).then_some(true), "{restart}");
+            desk = desk.restart().await;
+        }
+        desk.server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_save_can_delete_a_field_that_only_a_removed_instance_was_given() {
+    let shorter = next(
+        LENDER,
+        &[
+            ("export const Lent =", "export const NextLent ="),
+            ("= Lent({", "= NextLent({"),
+            ("rank:number;text:string", "rank:number"),
+            ("${line.rank} ${line.text}", "rank ${line.rank}"),
+            (",text:`line ${s.lines.length}`", ""),
+        ],
+    );
+    for (remove_piece, restart) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut desk = Desk::open().await;
+        let (owner, space) = (&mut desk.owner, desk.space);
+        let lock = pattern(owner, space, LENDER, 21).await;
+        let lender = instance(owner, space, &lock, 22, &[]).await;
+        let before = ids(&rows(owner, space, 9, None).await);
+        invoke_unit(owner, lender, "lend", 23).await;
+        let after = ids(&rows(owner, space, 9, None).await);
+        let piece = after.into_iter().find(|id| !before.contains(id)).unwrap();
+        let piece = (space.0, piece);
+        let branch = Some(fork_now(&mut desk.server.connect(1).await, space, 24).await);
+        // Keep the lent piece on its earlier version so it still needs the field.
+        let saved =
+            super::instance_bindings::retiring(&mut desk.owner, space, &shorter, &lock, 25).await;
+        assert!(matches!(saved, SaveResult::Rejected { .. }), "{saved:?}");
+
+        desk.drop_instance(if remove_piece { piece } else { lender })
+            .await;
+        if restart {
+            desk = desk.restart().await;
+        }
+        let saved =
+            super::instance_bindings::retiring(&mut desk.owner, space, &shorter, &lock, 26).await;
+        assert!(
+            matches!(saved, SaveResult::Accepted { .. }),
+            "{remove_piece} {restart}"
+        );
+        desk = desk.restart().await;
+        let of_piece = desk
+            .page(piece, &lock, "entry#Lent.[UI]", None, "rank 1")
+            .await;
+        assert_ne!(of_piece, Some(true), "{remove_piece} {restart}");
+        for (branch, opens) in [(None, remove_piece), (branch, true)] {
+            let of_lender = desk
+                .page(lender, &lock, "entry#Page.[UI]", branch, "none")
+                .await;
+            assert_eq!(of_lender.is_some(), opens, "{branch:?} {restart}");
+        }
         desk.server.stop().await;
     }
 }

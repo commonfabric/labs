@@ -18,8 +18,8 @@ use commonfabric_core_ir::plan::{
     AtomParameter, CodecError, IntegrityExpr, LineageId, PolicyDef, PolicyId, atom_kind,
 };
 use commonfabric_core_kernel::{
-    Atom, FactoredLabel, KernelFault, Label, LabelDictionary, LabelId, MemoPosition, TimedLabel,
-    decisions::can_update_store_label,
+    Atom, Clearance, FactoredLabel, KernelFault, Label, LabelDictionary, LabelId, MemoPosition,
+    Recipient, TimedLabel, decisions::can_update_store_label,
 };
 use rusqlite::{params, types::ValueRef};
 
@@ -167,6 +167,10 @@ fn policy_label(policy: &PolicyDef) -> Result<Label> {
                 return Err(Error::Write("Unresolved policy constraints"));
             }
             atoms.push(match (atom.kind, atom.parameters.as_slice()) {
+                (atom_kind::CAVEAT, _) if clause.alternatives.len() == 1 => atom
+                    .caveat()
+                    .and_then(|(kind, source)| Atom::caveat(kind, source))
+                    .ok_or(Error::Write("Invalid caveat"))?,
                 (atom_kind::EXPIRES, [AtomParameter::Time { ticks }])
                     if clause.alternatives.len() == 1 =>
                 {
@@ -283,12 +287,65 @@ impl LabelPosition {
     }
 }
 
-// Only committed reader snapshots publish this immutable prefix. Writer
-// transactions can still roll back and must never advance a reader's cursor.
-pub(crate) struct GrantCache {
-    identity: DatabaseIdentity,
-    position: u64,
-    state: Arc<GrantState>,
+/// The decoded records of the label tables, which only grow. A connection keeps
+/// them, so the next load reads just the records that follow.
+///
+/// Only committed reader snapshots publish this immutable prefix. Writer
+/// transactions can still roll back and must never advance a reader's cursor.
+/// Provisional classes stay in the [`LabelStore`] that staged them.
+#[derive(Default)]
+pub(crate) struct LabelCache {
+    version: Option<(i64, u64)>,
+    identity: Option<DatabaseIdentity>,
+    atoms: Vec<StoredAtom>,
+    atom_ids: Arc<BTreeMap<StoredAtom, u32>>,
+    classes: Vec<Arc<Class>>,
+    shapes: Shapes,
+    policies: Arc<PolicySet>,
+    grants: Arc<GrantState>,
+    position: MemoPosition,
+}
+
+impl LabelCache {
+    /// Whether the tables still hold every record of this prefix.
+    fn precedes(
+        &self,
+        db: &binding::ReadOnlyDb<'_>,
+        identity: DatabaseIdentity,
+        version: Option<(i64, u64)>,
+    ) -> Result<bool> {
+        if self.identity != Some(identity) {
+            return Ok(false);
+        }
+        // Within one writer epoch a different SQLite version means another
+        // connection wrote the file. It may have replaced a record in place.
+        if let (Some((old, before)), Some((data, epoch))) = (self.version, version)
+            && before == epoch
+        {
+            return Ok(old == data);
+        }
+        let heads: Vec<[u64; 4]> = db.query(
+            "SELECT (SELECT coalesce(max(id)+1,0) FROM label_atoms),
+                    (SELECT coalesce(max(id)+1,0) FROM label_dict),
+                    (SELECT coalesce(max(id),0) FROM policies),
+                    (SELECT coalesce(max(id),0) FROM grants)",
+            [],
+            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+        )?;
+        let kept = [
+            self.atoms.len() as u64,
+            self.classes.len() as u64,
+            self.position.policy,
+            self.position.grants,
+        ];
+        // Equal lengths alone cannot validate a replacement in place.
+        if kept == heads[0]
+            && let (Some((old, _)), Some((data, _))) = (self.version, version)
+        {
+            return Ok(old == data);
+        }
+        Ok(kept.iter().zip(&heads[0]).all(|(kept, head)| kept <= head))
+    }
 }
 
 /// The class of each committed label. A projection shares this table while the
@@ -299,25 +356,27 @@ pub type Shapes = Arc<HashMap<FactoredLabel, LabelClassId>>;
 #[derive(Default)]
 pub struct LabelStore {
     path: Option<PathBuf>,
+    writer: Option<binding::WriterMark>,
     identity: Option<DatabaseIdentity>,
     dictionary: LabelDictionary,
     classes: Vec<ClassEntry>,
     class_ids: HashMap<LabelId, LabelClassId>,
     shapes: Shapes,
-    atoms: BTreeMap<StoredAtom, u32>,
-    policies: PolicySet,
+    atoms: Arc<BTreeMap<StoredAtom, u32>>,
+    policies: Arc<PolicySet>,
     grant_state: Arc<GrantState>,
     position: MemoPosition,
 }
 
 struct ClassEntry {
     handle: TimedLabel,
-    class: Class,
+    class: Arc<Class>,
 }
 
 impl LabelStore {
     /// Rebuilds the label state from a stable snapshot of the sequencer's store.
     pub fn open(store: &Store) -> Result<Self> {
+        let writer = store.writer_mark()?;
         let mut rejected = None;
         let mut labels = store
             .read(|snapshot| binding_result(Self::load(snapshot), &mut rejected))
@@ -328,12 +387,50 @@ impl LabelStore {
             ));
         }
         labels.path = Some(store.path().to_owned());
+        labels.writer = writer;
         Ok(labels)
+    }
+
+    /// Checks the database identity and lengths of the four label tables.
+    /// Only [`Self::current_for_event`] checks for replacements in place.
+    /// A restore changes the database generation even when every table has
+    /// the same length. A read-only dictionary can have provisional classes.
+    pub fn current_at(&self, snapshot: &Snapshot<'_>) -> bool {
+        self.path.is_some() && self.check_head(snapshot.db()).is_ok()
+    }
+
+    /// Checks the same heads for an event that holds the writer. Only the
+    /// writer can distinguish its own commit from a later external change.
+    pub fn current_for_event(&self, snapshot: &Snapshot<'_>, store: &Store) -> bool {
+        if !self.current_at(snapshot) {
+            return false;
+        }
+        let db = snapshot.db();
+        if !self
+            .writer
+            .as_ref()
+            .is_some_and(|mark| snapshot.writer_unchanged(store, mark).unwrap_or(false))
+        {
+            db.labels.take();
+            return false;
+        }
+        let mut kept = db.labels.borrow_mut();
+        if let Some(version) = db.snapshot_version()
+            && let Some((_, before)) = kept.version
+            && before != version.1
+            && kept.identity == self.identity
+            && kept.atoms.len() == self.atoms.len()
+            && kept.classes.len() == self.classes.len()
+            && kept.position == self.position
+        {
+            kept.version = Some(version);
+        }
+        true
     }
 
     /// Rebuilds a read-only label state from the same snapshot as its rows.
     pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
-        Self::load_cached(&snapshot.db().read_only(), Some(&snapshot.db().grants))
+        Self::load_cached(&snapshot.db().read_only(), Some(snapshot.db()))
     }
 
     pub(crate) fn load_for_writer(store: &Store) -> Result<Self> {
@@ -346,86 +443,118 @@ impl LabelStore {
         Self::load_cached(db, None)
     }
 
-    fn load_cached(
-        db: &binding::ReadOnlyDb<'_>,
-        cache: Option<&std::cell::RefCell<Option<GrantCache>>>,
-    ) -> Result<Self> {
+    fn load_cached(db: &binding::ReadOnlyDb<'_>, reader: Option<&Database>) -> Result<Self> {
         let identity = db.identity()?;
+        let version = reader.and_then(Database::snapshot_version);
+        let cache = reader.map(|db| &db.labels);
+        // A load that fails leaves nothing behind.
+        let mut kept = cache.map(|cache| cache.take()).unwrap_or_default();
+        if !kept.precedes(db, identity, version)? {
+            kept = LabelCache::default();
+        }
         let mut labels = Self {
             identity: Some(identity),
+            shapes: kept.shapes,
+            atoms: kept.atom_ids,
+            policies: kept.policies,
+            grant_state: kept.grants,
+            position: kept.position,
             ..Self::default()
         };
-        let mut atoms = Vec::new();
-        scan(db, "label_atoms", "atom", |record| {
+        // Handles belong to one dictionary, and a caller can add labels to its own.
+        for (id, class) in kept.classes.iter().enumerate() {
+            let handle = labels.dictionary.intern(class.label.clone())?;
+            labels
+                .class_ids
+                .insert(handle.class_id(), id as LabelClassId);
+            labels.classes.push(ClassEntry {
+                handle,
+                class: class.clone(),
+            });
+        }
+        // At the same committed read mark each table ends at its saved
+        // prefix. The dictionary above still gives this load its own handles.
+        if version.is_none() || version != kept.version {
+            labels.read_suffix(db, &mut kept.atoms, &mut kept.classes)?;
+        }
+        if let Some(cache) = cache {
+            cache.replace(LabelCache {
+                version,
+                identity: Some(identity),
+                shapes: labels.shapes.clone(),
+                atom_ids: labels.atoms.clone(),
+                policies: labels.policies.clone(),
+                grants: labels.grant_state.clone(),
+                position: labels.position,
+                ..kept
+            });
+        }
+        labels.dictionary.advance_positions(labels.position)?;
+        Ok(labels)
+    }
+
+    fn read_suffix(
+        &mut self,
+        db: &binding::ReadOnlyDb<'_>,
+        atoms: &mut Vec<StoredAtom>,
+        classes: &mut Vec<Arc<Class>>,
+    ) -> Result<()> {
+        let last = atoms.len().checked_sub(1);
+        scan_after(db, "label_atoms", "atom", last, |record| {
             let id = check_id(record, atoms.len())?;
             let atom = codec::decode_atom(record)?;
-            if labels.atoms.insert(atom.clone(), id).is_some() {
+            let ids = Arc::make_mut(&mut self.atoms);
+            if ids.insert(atom.clone(), id).is_some() {
                 return Err(record.error(0, "duplicate canonical atom"));
             }
             atoms.push(atom);
             Ok(())
         })?;
-        scan(db, "label_dict", "class", |record| {
-            let id = check_id(record, labels.classes.len())?;
-            let class = codec::decode_class(record, &atoms, &labels.atoms)?;
-            let handle = labels
+        let last = classes.len().checked_sub(1);
+        scan_after(db, "label_dict", "class", last, |record| {
+            let id = check_id(record, self.classes.len())?;
+            let class = codec::decode_class(record, atoms, &self.atoms)?;
+            let handle = self
                 .dictionary
                 .intern(class.label.clone())
                 .map_err(|_| record.error(1, "kernel class interning failed"))?;
-            if (id == 0) != (handle.class_id() == labels.dictionary.public().class_id()) {
+            if (id == 0) != (handle.class_id() == self.dictionary.public().class_id()) {
                 return Err(record.error(1, "public class must have ID zero"));
             }
-            if labels.class_ids.contains_key(&handle.class_id()) {
+            if self.class_ids.contains_key(&handle.class_id()) {
                 return Err(record.error(1, "duplicate canonical class"));
             }
-            labels.add_class(id, class, handle);
+            let class = Arc::new(class);
+            classes.push(class.clone());
+            self.add_class(id, class, handle);
             Ok(())
         })?;
 
-        scan(db, "policies", "policy", |record| {
-            let position = check_position(record, labels.position.policy)?;
+        let after = |position: u64| (position != 0).then_some(position as usize);
+        let last = after(self.position.policy);
+        scan_after(db, "policies", "policy", last, |record| {
+            let position = check_position(record, self.position.policy)?;
             let (id, policy) = codec::decode_policy(record)?;
-            labels.policies.insert(id, policy);
-            labels.position.policy = position;
+            Arc::make_mut(&mut self.policies).insert(id, policy);
+            self.position.policy = position;
             Ok(())
         })?;
 
         let mut grants = GrantDelta::default();
-        if let Some(cache) = cache
-            && let Some(prefix) = cache.take()
-            && prefix.identity == identity
-            && db.query("SELECT coalesce(max(id),0) FROM grants", [], |r| {
-                r.get::<_, u64>(0)
-            })?[0]
-                >= prefix.position
-        {
-            labels.position.grants = prefix.position;
-            labels.grant_state = prefix.state;
-        }
-        let start = labels.position.grants;
-        scan_after(db, "grants", "record", start, |record| {
-            let position = check_position(record, labels.position.grants)?;
+        let start = self.position.grants;
+        scan_after(db, "grants", "record", after(start), |record| {
+            let position = check_position(record, self.position.grants)?;
             let grant = codec::decode_grant(record)?;
             grants
-                .stage(&labels.grant_state, grant, |class| {
-                    labels.class_shape(class)
-                })
+                .stage(&self.grant_state, grant, |class| self.class_shape(class))
                 .map_err(|failure| codec::grant_replay_error(record, failure))?;
-            labels.position.grants = position;
+            self.position.grants = position;
             Ok(())
         })?;
-        if start != labels.position.grants {
-            grants.apply(Arc::make_mut(&mut labels.grant_state));
+        if start != self.position.grants {
+            grants.apply(Arc::make_mut(&mut self.grant_state));
         }
-        if let Some(cache) = cache {
-            cache.replace(Some(GrantCache {
-                identity,
-                position: labels.position.grants,
-                state: labels.grant_state.clone(),
-            }));
-        }
-        labels.dictionary.advance_positions(labels.position)?;
-        Ok(labels)
+        Ok(())
     }
 
     /// Returns the kernel dictionary that owns the resolved IDs.
@@ -471,7 +600,7 @@ impl LabelStore {
         let id = self.next_class(0)?;
         let class = Class::from_label(label);
         let handle = self.dictionary.intern(class.label.clone())?;
-        self.add_class(id, class, handle);
+        self.add_class(id, Arc::new(class), handle);
         Ok(id)
     }
 
@@ -612,9 +741,27 @@ impl LabelStore {
         Ok(self.dictionary.join_ids(left, right)?)
     }
 
+    /// The label of a stored value reached through a link or row.
+    pub fn passed_on(&mut self, value: &TimedLabel, through: &TimedLabel) -> Result<TimedLabel> {
+        let by = self.dictionary.observed(through)?;
+        Ok(self
+            .dictionary
+            .passed_on(&[value], commonfabric_core_kernel::LedBy::Data(&by))?)
+    }
+
     /// Checks writer-fit with the store's kernel dictionary and memo position.
     pub fn can_write(&mut self, source: &TimedLabel, destination: &TimedLabel) -> Result<bool> {
         Ok(self.dictionary.can_write_ids(source, destination)?)
+    }
+
+    /// Checks whether a request of this person may carry the value to a service.
+    pub fn may_send(
+        &mut self,
+        asking: &Clearance,
+        value: &TimedLabel,
+        to: Recipient,
+    ) -> commonfabric_core_kernel::Checked {
+        self.dictionary.may_send(asking, value, to)
     }
 
     /// Returns the currently declared policies.
@@ -735,7 +882,7 @@ impl LabelStore {
         Ok(())
     }
 
-    fn add_class(&mut self, id: LabelClassId, class: Class, handle: TimedLabel) {
+    fn add_class(&mut self, id: LabelClassId, class: Arc<Class>, handle: TimedLabel) {
         self.class_ids.insert(handle.class_id(), id);
         Arc::make_mut(&mut self.shapes).insert(class.label.clone(), id);
         self.classes.push(ClassEntry { handle, class });
@@ -748,10 +895,14 @@ impl LabelStore {
                 .dictionary
                 .intern(class.label.clone())
                 .expect("validated class and ID");
-            self.add_class(id, class, handle);
+            self.add_class(id, Arc::new(class), handle);
         }
-        self.atoms.extend(delta.atoms);
-        self.policies.extend(delta.policies);
+        if !delta.atoms.is_empty() {
+            Arc::make_mut(&mut self.atoms).extend(delta.atoms);
+        }
+        if !delta.policies.is_empty() {
+            Arc::make_mut(&mut self.policies).extend(delta.policies);
+        }
         if delta.position.grants != self.position.grants {
             delta.grants.apply(Arc::make_mut(&mut self.grant_state));
         }
@@ -1114,32 +1265,21 @@ fn check_position(record: Record<'_>, previous: u64) -> Result<u64> {
     Ok(previous + 1)
 }
 
-/// Decodes directly from the row buffer under the caller's stable snapshot.
-fn scan(
-    db: &binding::ReadOnlyDb<'_>,
-    table: &'static str,
-    column: &'static str,
-    visit: impl FnMut(Record<'_>) -> Result<()>,
-) -> Result<()> {
-    scan_after(db, table, column, 0, visit)
-}
-
+/// Decodes the records after ID `last` directly from the row buffer under the
+/// caller's stable snapshot. Without one it reads every record, so that the
+/// caller also finds an ID that is too small.
 fn scan_after(
     db: &binding::ReadOnlyDb<'_>,
     table: &'static str,
     column: &'static str,
-    start: u64,
+    last: Option<usize>,
     mut visit: impl FnMut(Record<'_>) -> Result<()>,
 ) -> Result<()> {
+    let first = last.map_or(i64::MIN, |last| last as i64 + 1);
     let mut rejected = None;
-    let filter = if start == 0 {
-        String::new()
-    } else {
-        format!("WHERE id > {start}")
-    };
     db.scan(
-        &format!("SELECT id, {column} FROM {table} {filter} ORDER BY id"),
-        [],
+        &format!("SELECT id, {column} FROM {table} WHERE id >= ? ORDER BY id"),
+        [first],
         |row| {
             let id = row.get(0)?;
             let result = match row.get_ref(1)? {

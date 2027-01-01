@@ -127,8 +127,8 @@ fn t_agent_1_the_source_holds_no_tool_name() {
     // tools of the loop are named in the records crate (AGENT-16), so the
     // source holds none of their names either.
     //
-    // The member of a `submit_result` input that holds the result.
-    const INPUT_MEMBERS: &[&str] = &["result"];
+    // The result of `submit_result` and the loop's optional release.
+    const INPUT_MEMBERS: &[&str] = &["result", "cf_release", "command", "reason"];
     // The words of JSON Schema the check of an input reads.
     const SCHEMA_WORDS: &[&str] = &[
         "type",
@@ -230,6 +230,8 @@ fn t_agent_2_no_function_joins_labels_or_tests_a_flow_outside_the_kernel() {
         "join_integrity",
         "can_write",
         "within_ceiling",
+        "within_observation",
+        "has_caveat",
         "can_access",
         "is_more_restrictive_cnf",
         "atom_le",

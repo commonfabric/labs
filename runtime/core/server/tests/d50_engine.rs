@@ -125,7 +125,7 @@ fn t_label_43_point_facts_keep_the_stored_class_constant() -> HostResult<()> {
                 roles.role(viewer),
             ));
         }
-        let clearance = Clearance::new(&make_principal(0, &facts), &[], Default::default());
+        let clearance = Clearance::new(&make_principal(0, &facts), &[], Default::default(), None);
         dictionary.can_access_id(&clearance, &stored).unwrap()
     };
     let mut a = PublishedRoles::default();
@@ -155,6 +155,7 @@ fn t_label_43_point_facts_keep_the_stored_class_constant() -> HostResult<()> {
                     after: Some(Role::Reader),
                     cause: Cause::Projection,
                     evidence: None,
+                    pattern: None,
                 })?;
                 records.push(serde_json::from_value(entry.clone())?);
             }
@@ -366,6 +367,7 @@ fn t_view_28_row_turn_advances_all_active_windows_without_reset() -> HostResult<
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         let mut updated = row(1);
         updated.fields.insert(KEY.0, Value::Int(-(turn as i64)));
@@ -418,7 +420,10 @@ fn t_view_28_row_turn_advances_all_active_windows_without_reset() -> HostResult<
         };
         assert_eq!(value(&old.root), Value::Int(1));
         assert_eq!(value(&current.root), Value::Int(-(turn as i64)));
-        assert!(seq.store().take_work().rows_decoded <= 50 * actors.len() as u64);
+        // Checked loads also evaluate a fresh window for every subscriber.
+        let windows = 1 + u64::from(std::env::var_os("CF_CHECK_LOADS").is_some());
+        let decoded = seq.store().take_work().rows_decoded;
+        assert!(decoded <= windows * 50 * actors.len() as u64, "{decoded}");
     }
     Ok(())
 }
@@ -661,7 +666,7 @@ fn read_count(
     let viewer = Session::authenticated(
         did(&principal.0).as_str().into(),
         dictionary.public(),
-        Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+        Clearance::new(&make_principal(0, &[]), &[], Default::default(), None),
         vec![],
         vec![],
         0,
@@ -740,6 +745,7 @@ fn check_producer(designated: bool) -> HostResult<()> {
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         let report = seq.submit(
             vec![event],
@@ -1166,7 +1172,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
     let mut worlds = Worlds::default();
     use commonfabric_core_server::protocol::{FrameMessage, ServerMessage};
     let mut browser = commonfabric_core_abi::Core::default();
-    let tick = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let tick = [b"CRAB\x01".as_slice(), &[0; 12]].concat();
     let paint = |browser: &mut commonfabric_core_abi::Core,
                  message: ServerMessage|
      -> HostResult<Vec<u8>> {
@@ -1217,6 +1223,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut prior = None;
     if dropped {
@@ -1419,23 +1426,21 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert!(messages.next().is_none());
         (render, 5 + offset)
     };
-    // The page counts the paints that start a view anew.
-    let baseline = |read: &mut commonfabric_core_protocol::wire::Reader| {
+    // The page counts the paints that give a button other values.
+    let replaced = |read: &mut commonfabric_core_protocol::wire::Reader| {
         assert_eq!(read.byte().unwrap(), 13); // Baseline
     };
-    let hole_update = |render: &[u8], anew: bool| {
+    let hole_update = |render: &[u8]| {
         let mut read = commonfabric_core_protocol::wire::Reader::new(render).unwrap();
         assert_eq!(read.byte().unwrap(), 0);
         assert_eq!(read.u32().unwrap(), 0);
-        assert_eq!(read.u32().unwrap(), 1 + u32::from(anew));
+        assert_eq!(read.u32().unwrap(), 2);
         assert_eq!(read.byte().unwrap(), 2); // SetHole
         assert_eq!(read.byte().unwrap(), 0); // Explicit instance
         let instance = read.u32().unwrap();
         assert_eq!(read.u32().unwrap(), 0);
         let value = read.scalar().unwrap();
-        if anew {
-            baseline(&mut read);
-        }
+        replaced(&mut read);
         (instance, value)
     };
     use commonfabric_core_ir::function::Value as Scalar;
@@ -1454,14 +1459,14 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
             assert_eq!(read.u32().unwrap(), 0);
             keys.push(read.fixed::<32>().unwrap());
         }
-        baseline(&mut read);
+        replaced(&mut read);
         keys.sort();
         let mut expected = [row.id, removed.id];
         expected.sort();
         assert_eq!(keys, expected);
         1
     } else {
-        let (cleared, value) = hole_update(&render, resync);
+        let (cleared, value) = hole_update(&render);
         assert_eq!(value, Scalar::Unit);
         cleared
     };
@@ -1480,7 +1485,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert_eq!(frame.deltas.len(), 1);
         assert_eq!(frame.deltas[0].sub_id, 1);
         let render = advance(&mut browser, next_seq, frame)?;
-        assert_eq!(hole_update(&render, false), (cleared, Scalar::Int(42)));
+        assert_eq!(hole_update(&render), (cleared, Scalar::Int(42)));
         return Ok(());
     }
 
@@ -1510,7 +1515,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         next_seq,
         delivery.frames.remove(&actor.id).unwrap(),
     )?;
-    let (updated, value) = hole_update(&render, false);
+    let (updated, value) = hole_update(&render);
     assert_ne!(updated, cleared);
     assert_eq!(value, Scalar::Int(43));
     Ok(())
@@ -1625,6 +1630,7 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
                 evidence: None,
                 admitted_at_ms: 0,
                 random_seed: [0; 32],
+                provenance: None,
             };
             let (report, _) = client.row_batch(
                 SpaceResources {
@@ -1757,6 +1763,7 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         )),
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut labels = LabelStore::open(&db)?;
     let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
@@ -2022,6 +2029,7 @@ fn a_home_wish_follows_a_producer_whose_count_is_below_the_loaded_batch() -> Hos
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         seq.submit(
             vec![event],
@@ -2192,6 +2200,7 @@ fn t_view_28_loaded_handle_leases_follow_committed_rows() -> HostResult<()> {
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         };
         let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
             let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
@@ -2233,7 +2242,8 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     use commonfabric_core_server::protocol::{FrameMessage, ServerMessage, WindowMessage};
     let dir = tempfile::tempdir()?;
     let mut plan = fixture();
-    scan_template(&mut plan, REL, ROW);
+    // The click creates a row whose declared floor the server enforces.
+    scan_template(&mut plan, REL, ROW).prediction = Prediction::ConfirmedOnly;
     let module = [6; 32];
     let policy = ModulePolicy {
         module,
@@ -2359,7 +2369,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
     assert!(
         browser
-            .tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat())
+            .tick(&[b"CRAB\x01".as_slice(), &[0; 12]].concat())
             .starts_with(b"CRAB\x01\x00")
     );
     assert_eq!(ServerMessage::decode(&message.encode()?)?, message);
@@ -2379,6 +2389,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let (report, delivery) = engine.row_batch(
         SpaceResources {
@@ -2412,7 +2423,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     assert!(resumed.deltas[0].positions.space > positions.space);
     let bytes = ServerMessage::Frame(resumed).encode()?;
     assert!(browser.deliver(&bytes).starts_with(b"CRAB\x01\x00"));
-    let render = browser.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
+    let render = browser.tick(&[b"CRAB\x01".as_slice(), &[0; 12]].concat());
     assert!(render.starts_with(b"CRAB\x01\x00"));
     assert_eq!(&render[6..10], &[0; 4]);
     assert!(u32::from_le_bytes(render[10..14].try_into()?) > 0);
@@ -2646,7 +2657,7 @@ fn a_refused_export_empties_only_the_part_that_looks_it_up() -> HostResult<()> {
     let mut paint = |message: ServerMessage| -> HostResult<Vec<u8>> {
         let reply = browser.deliver(&message.encode()?);
         assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
-        let render = browser.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
+        let render = browser.tick(&[b"CRAB\x01".as_slice(), &[0; 12]].concat());
         assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
         Ok(render)
     };

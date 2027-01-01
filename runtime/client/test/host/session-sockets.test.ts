@@ -27,6 +27,7 @@ import {
   encodePresence,
   FrameReader,
   FrameWriter,
+  MAX_FRAME_BYTES,
   type Welcome,
 } from "../../src/protocol/mod.ts";
 import { encodeMicro } from "../../src/trusted/interaction.ts";
@@ -71,6 +72,7 @@ function peer(url: string) {
   const sent: Bytes[] = [];
   const socket = Object.assign(new EventTarget(), {
     url,
+    protocol: "cf-row-v1",
     readyState: Number(WebSocket.OPEN),
     send(bytes: Bytes) {
       sent.push(bytes);
@@ -206,7 +208,50 @@ describe("rememberServerKey()", () => {
   });
 });
 
+const largeFrame = {
+  kind: "frame",
+  seq: 1n,
+  plans: new Uint8Array(),
+  identifiers: new Uint8Array(65536),
+  labels: new Uint8Array(),
+  deltas: [],
+  outcomes: [],
+} as const;
+
+/** Compresses a routed delivery, with its decoded length before the stream. */
+async function compress(bytes: Bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(
+    new CompressionStream("deflate"),
+  );
+  const data = new Uint8Array(await new Response(stream).arrayBuffer());
+  const packet = new Uint8Array(5 + data.length);
+  new DataView(packet.buffer).setUint32(1, bytes.length, true);
+  packet.set(data, 5);
+  return packet;
+}
+
 describe("SessionSockets", () => {
+  it("is in use while a session opens or is open", () => {
+    const { open, peers, pool } = fixture();
+    expect(pool.inUse).toBe(false);
+    const first = open();
+    expect(pool.inUse).toBe(true);
+    peers[0].authenticate(0);
+    const second = open();
+    const third = open();
+    first.channel.close();
+    expect(pool.inUse).toBe(true);
+    peers[0].deliver(encodeControl({
+      kind: "refused",
+      reason: "unavailable",
+      features: [],
+    }));
+    expect(second.channel.readyState).toBe(WebSocket.CLOSED);
+    expect(pool.inUse).toBe(true);
+    third.channel.close();
+    expect(pool.inUse).toBe(false);
+  });
+
   describe("instance members", () => {
     describe("prepare()", () => {
       it("holds the challenge until a device session listens", async () => {
@@ -370,6 +415,142 @@ describe("SessionSockets", () => {
         expect(decodeControl(device.received[0]).session).toBe(1);
         open(true);
         expect(peers.length).toBe(2);
+      });
+
+      it("delivers compressed and plain frames in order before closing", async () => {
+        const { open, peers } = fixture();
+        const a = open(), b = open();
+        const [remote] = peers;
+        remote.socket.protocol = "cf-row-v1.deflate";
+        remote.authenticate(0);
+        remote.authenticate(1);
+        const plain = encodeMessage(largeFrame);
+        const packed = await compress(
+          encodeMessage({ ...largeFrame, session: 1 }),
+        );
+        expect(packed.length).toBeLessThan(plain.length / 10);
+        const closed = Promise.withResolvers<void>();
+        b.channel.onclose = () => closed.resolve();
+        const arrivals: number[] = [];
+        b.channel.addEventListener(
+          "message",
+          () => arrivals.push(arrivedAt(b.channel)),
+        );
+        const before = performance.now();
+        remote.deliver(packed);
+        remote.deliver(encodeMessage({ ...largeFrame, seq: 2n, session: 1 }));
+        const after = performance.now();
+        remote.socket.close();
+        await closed.promise;
+        expect(arrivals[0]).toBeGreaterThanOrEqual(before);
+        expect(arrivals[1]).toBeLessThanOrEqual(after);
+        expect(a.received).toHaveLength(1);
+        expect(b.received.slice(1)).toEqual([
+          plain,
+          encodeMessage({ ...largeFrame, seq: 2n }),
+        ]);
+      });
+
+      it("closes on unnegotiated, oversized or damaged compressed data", async () => {
+        const frame = encodeMessage(largeFrame);
+        const packet = await compress(frame);
+        for (
+          const size of [
+            undefined,
+            0,
+            MAX_FRAME_BYTES + 1,
+            frame.length - 1,
+            frame.length + 1,
+            frame.length,
+          ]
+        ) {
+          const { open, peers } = fixture();
+          const { channel, received } = open();
+          const [remote] = peers;
+          remote.authenticate(0);
+          const closed = Promise.withResolvers<void>();
+          channel.onclose = () => closed.resolve();
+          const bytes = packet.slice();
+          if (size !== undefined) {
+            remote.socket.protocol = "cf-row-v1.deflate";
+            new DataView(bytes.buffer).setUint32(1, size, true);
+            if (size === frame.length) bytes[bytes.length - 1] ^= 1;
+          }
+          remote.deliver(bytes);
+          await closed.promise;
+          expect(received).toHaveLength(1);
+        }
+      });
+
+      it("keeps both sessions open through a burst of editor updates behind a compressed frame", async () => {
+        const { open, peers } = fixture();
+        const a = open(), b = open();
+        const [remote] = peers;
+        remote.socket.protocol = "cf-row-v1.deflate";
+        remote.authenticate(0);
+        remote.authenticate(1);
+        const done = Promise.withResolvers<void>();
+        a.channel.addEventListener("message", () => {
+          if (a.received.length === 3) done.resolve();
+        });
+        a.channel.onclose = () => done.reject(new Error("Lost the session"));
+        remote.deliver(await compress(encodeMessage(largeFrame)));
+        for (let seq = 1; seq <= 257; seq++) {
+          remote.deliver(encodeMessage({
+            kind: "snapshot",
+            session: 1,
+            seq: BigInt(seq),
+            subId: 1,
+            view: 2,
+            hole: seq,
+            version: 1n,
+            text: "Milk",
+          }));
+        }
+        remote.deliver(encodeMessage({ ...largeFrame, seq: 2n }));
+        await done.promise;
+        expect(b.received).toHaveLength(258);
+        expect(a.channel.readyState).toBe(WebSocket.OPEN);
+        expect(b.channel.readyState).toBe(WebSocket.OPEN);
+      });
+
+      it("counts editor updates against the byte limit during expansion", async () => {
+        const { open, peers } = fixture();
+        const { channel } = open();
+        const [remote] = peers;
+        remote.socket.protocol = "cf-row-v1.deflate";
+        remote.authenticate(0);
+        const frame = await compress(encodeMessage(largeFrame));
+        remote.deliver(frame);
+        const editor = encodeMessage({
+          kind: "snapshot",
+          seq: 1n,
+          subId: 1,
+          view: 2,
+          hole: 3,
+          version: 1n,
+          text: "x".repeat(32000),
+        });
+        const capacity = Math.floor(
+          (2 * MAX_FRAME_BYTES - frame.length) / editor.length,
+        );
+        for (let i = 0; i < capacity; i++) remote.deliver(editor);
+        expect(channel.readyState).toBe(WebSocket.OPEN);
+        remote.deliver(editor);
+        expect(channel.readyState).toBe(WebSocket.CLOSED);
+      });
+
+      it("bounds the messages waiting for an expansion", async () => {
+        const { open, peers } = fixture();
+        const { channel, received } = open();
+        const [remote] = peers;
+        remote.socket.protocol = "cf-row-v1.deflate";
+        remote.authenticate(0);
+        const frame = encodeMessage(largeFrame);
+        const packet = await compress(frame);
+        for (let i = 0; i <= 256; i++) remote.deliver(packet);
+        expect(channel.readyState).toBe(WebSocket.CLOSED);
+        expect(received).toHaveLength(1);
       });
 
       it("serializes concurrent opens and isolates sequences, renewals and releases", () => {
@@ -536,6 +717,23 @@ describe("SessionSockets", () => {
         expect(c.channel.readyState).toBe(WebSocket.OPEN);
       });
 
+      it("ends only the session that a `closing` for a protocol error names", () => {
+        const { open, peers } = fixture();
+        const first = open();
+        peers[0].authenticate(0, {
+          maxSessions: 2,
+          offers: ["release-session"],
+        });
+        const second = open();
+        peers[0].authenticate(1);
+        const bytes = encodeControl({ kind: "closing", reason: "protocol" });
+        peers[0].deliver(bytes);
+        expect(first.received.at(-1)).toEqual(bytes);
+        expect(first.channel.readyState).toBe(WebSocket.CLOSED);
+        expect(second.channel.readyState).toBe(WebSocket.OPEN);
+        expect(peers[0].socket.readyState).toBe(WebSocket.OPEN);
+      });
+
       it("ignores late refusals for a retired slot even during another proof", () => {
         for (const duringProof of [false, true]) {
           const { open, peers } = fixture();
@@ -584,6 +782,43 @@ describe("SessionSockets", () => {
         expect(a.received.length).toBe(1);
         expect(b.received).toHaveLength(2);
         expect(b.received[1]).toEqual(reply(0));
+      });
+
+      it("routes the updates of editors to the session that they are for", () => {
+        const { open, peers } = fixture();
+        const sessions = [open(), open()];
+        const [remote] = peers;
+        remote.authenticate(0);
+        remote.authenticate(1);
+        const address = {
+          subId: 1,
+          view: 2,
+          hole: 3,
+          at: {
+            space: "a1".repeat(32),
+            instance: "a2".repeat(32),
+            path: [],
+            planHash: "a3".repeat(32),
+            template: 4,
+            mount: 5,
+          },
+        };
+        for (const [session, { received }] of sessions.entries()) {
+          const message = {
+            kind: "editors",
+            seq: 1n,
+            updates: [{
+              update: {
+                kind: "snapshot",
+                version: 1n,
+                text: `text ${session}`,
+              },
+              editors: [address],
+            }],
+          } as const;
+          remote.deliver(encodeMessage({ ...message, session }));
+          expect(received.slice(1)).toEqual([encodeMessage(message)]);
+        }
       });
 
       it("drains a cancelled proof before granting the next session slot", () => {
