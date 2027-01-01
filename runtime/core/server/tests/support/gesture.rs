@@ -110,6 +110,11 @@ pub fn carries(message: &ServerMessage, text: &str) -> bool {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct View {
     elements: Vec<Element>,
+
+    /// The title that the page gives to the shell.
+    #[serde(default)]
+    pub title: Option<String>,
+
     pub refused: bool,
     wait: Option<Wait>,
     /// The page does not know what a saved event changed in it (CLIENT-144).

@@ -19,9 +19,11 @@ const receipt = Promise.withResolvers<{ kind: "committed" | "fault" }>();
 let outcome: ReturnType<typeof bumpSecond> | undefined;
 const events: RenderEvent[] = [];
 let review: unknown;
+let title: string | undefined;
 const renderer = new Renderer(document, root, {
   components: componentBindings,
   onEvent: (event) => events.push(event),
+  onTitleChange: (shown) => title = shown,
   onReview: ({ templateHash, node, disclosed }) => (event) => {
     review = { templateHash, node, disclosed, inputs: event.payload ?? {} };
     events.push(event);
@@ -108,6 +110,7 @@ function paint(batch: SubmitResult) {
     refused: batch.changes.some((change) => change.kind === "Refused"),
     wait: "wait" in batch ? batch.wait : undefined,
     unreturned: batch.changes.some((change) => change.kind === "Unreturned"),
+    title,
     elements: elements(root).map((element) => ({
       number: numberOf(element),
       tag: element.localName,
