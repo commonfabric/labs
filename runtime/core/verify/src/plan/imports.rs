@@ -339,10 +339,14 @@ fn shape(
                 .extend(l.values().copied().zip(r.values().copied()));
         }
         (TypeDef::Record { fields: l }, TypeDef::Record { fields: r }) => {
-            return Ok(fields(l, r, pairs));
+            return Ok(fields(l, r, pairs, |_, field| field.clone()));
         }
         (TypeDef::Row { fields: l }, TypeDef::Row { fields: r }) => {
-            return Ok(fields(l, r, pairs));
+            // The rows can have either form (LANG-96).
+            let held = |ours: bool, field: &FieldType| {
+                field.held(if ours { &plan.types } else { &imported.types })
+            };
+            return Ok(fields(l, r, pairs, held));
         }
         (
             TypeDef::Reference {
@@ -383,15 +387,19 @@ fn shape(
     Ok(true)
 }
 
+/// Compares fields in the form that `form` gives them. It is told whether a field
+/// is a local one.
 fn fields<K: Ord>(
     local: &PlanTable<K, FieldType>,
     remote: &PlanTable<K, FieldType>,
     pairs: &mut Pairs<'_>,
+    form: impl Fn(bool, &FieldType) -> FieldType,
 ) -> bool {
     if !local.keys().eq(remote.keys()) {
         return false;
     }
     for (l, r) in local.values().zip(remote.values()) {
+        let (l, r) = (form(true, l), form(false, r));
         if l.optional != r.optional {
             return false;
         }

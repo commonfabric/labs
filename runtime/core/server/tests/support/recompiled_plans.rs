@@ -53,7 +53,7 @@ async fn save_with_older_compiler(desk: &mut Desk, app: App, source: &str) -> Ap
 
 /// Saves `source` as the second version of `app`, and ends the use of another
 /// compiler.
-async fn saved(desk: &mut Desk, app: App, source: &str) -> App {
+pub(super) async fn saved(desk: &mut Desk, app: App, source: &str) -> App {
     let saved = replace(desk, &app, source).await;
     other_compiler::clear(&app.lock.lineage);
     let SaveResult::Accepted { plan_hash, .. } = saved.0 else {
@@ -84,7 +84,7 @@ impl Desk {
     }
 }
 
-fn lineage(app: &App) -> LineageId {
+pub(super) fn lineage(app: &App) -> LineageId {
     LineageId(hex_bytes(&app.lock.lineage))
 }
 
@@ -178,7 +178,7 @@ fn save_with_other_files(
 }
 
 /// Reads a copy of the files of the space. The server goes on meanwhile.
-fn read_copy<T>(desk: &Desk, read: impl FnOnce(&SpaceInstance) -> T) -> T {
+pub(super) fn read_copy<T>(desk: &Desk, read: impl FnOnce(&SpaceInstance) -> T) -> T {
     let dir = tempfile::tempdir().unwrap();
     let copy = dir.path().join("space.sqlite");
     let path = sharded_path(&desk.dir.path().join("directory/data"), desk.space.0);
@@ -190,7 +190,7 @@ fn read_copy<T>(desk: &Desk, read: impl FnOnce(&SpaceInstance) -> T) -> T {
 }
 
 /// Reads copies until `read` finds something.
-async fn found<T>(desk: &Desk, read: impl Fn(&SpaceInstance) -> Option<T>) -> T {
+pub(super) async fn found<T>(desk: &Desk, read: impl Fn(&SpaceInstance) -> Option<T>) -> T {
     let search = async {
         loop {
             if let Some(result) = read_copy(desk, &read) {
@@ -204,7 +204,7 @@ async fn found<T>(desk: &Desk, read: impl Fn(&SpaceInstance) -> Option<T>) -> T 
 }
 
 /// Waits until the last try to compile the plan of `app` again has ended.
-async fn ended(desk: &Desk, app: &App) -> Recompile {
+pub(super) async fn ended(desk: &Desk, app: &App) -> Recompile {
     let last = |space: &SpaceInstance| space.recompile(lineage(app)).unwrap();
     found(desk, |space| {
         last(space).filter(|last| last.refused.is_some())

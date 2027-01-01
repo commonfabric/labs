@@ -83,7 +83,7 @@ pub(super) use subscription::Subscription;
 pub(crate) use subscription::delivered_file;
 pub(super) use subscription::{Fanout, Preview, Released};
 
-pub(crate) use crate::exec_core::columns::SessionColumns;
+pub(crate) use crate::exec_core::columns::SessionValues;
 
 /// A rule of an instance, the principal it runs as, and whether that
 /// principal's own session ran it. Work without that session can load less.
@@ -174,6 +174,27 @@ impl ReadNotes {
 /// Why an instance cannot use a place of a list.
 type Unmet = (super::SpaceId, RelationId, Option<FieldId>, event::Lack);
 
+/// A dependency keeps watching its source until the last demand leaves.
+/// A handle also identifies an immutable instance address. The lease grants
+/// no right to follow that address or read anything there.
+#[derive(Clone, Copy)]
+pub(super) struct Lease {
+    pub space: super::SpaceId,
+    pub address: Option<(Id, (u64, i64))>,
+}
+
+impl Lease {
+    /// This writer only adds addresses. A new writer, an unlogged row change
+    /// or a commit by another connection calls for a fresh lookup.
+    pub fn version(store: &Store) -> Option<(u64, i64)> {
+        let (writer, epoch) = store.plan_cache_epoch();
+        if !epoch.is_multiple_of(2) {
+            return None;
+        }
+        Some((writer, store.plan_cache_position().ok()?.2))
+    }
+}
+
 pub(super) struct Worker {
     /// The revision of each lineage whose source was last looked at.
     pub compared: BTreeMap<LineageId, u64>,
@@ -185,6 +206,7 @@ pub(super) struct Worker {
 
     pub space: RefCell<Option<ExecSpaceCore>>,
     pub(super) pages: RefCell<Arc<cursor::Pages>>,
+    event_rows: RefCell<crate::exec_core::EventRows>,
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
@@ -244,7 +266,7 @@ pub(super) struct Worker {
     mounts: RefCell<bindings::Mounts>,
     pub home: bool,
     pub directory: Reach,
-    pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
+    pub leases: BTreeMap<crate::exec_core::Target, Lease>,
     pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     /// The refused writes and the unavailable lists that the log already names.
@@ -476,7 +498,14 @@ impl Sequencing {
     /// The time of an event that is admitted now. It counts whole seconds, and
     /// is never earlier than that of the last commit (SERVER-16).
     fn event_time(&self, store: &Store) -> commonfabric_core_store::binding::Result<i64> {
-        let last = match &self.state {
+        Self::time_at(store, self.state.as_ref())
+    }
+
+    fn time_at(
+        store: &Store,
+        state: Option<&commonfabric_core_store::sequencer::SequencerState>,
+    ) -> commonfabric_core_store::binding::Result<i64> {
+        let last = match state {
             Some(state) if state.holds(store)? => state.coarse_time_ms(),
             _ => store.read(commonfabric_core_store::log::last_time)?,
         };
@@ -509,6 +538,7 @@ impl Worker {
 
     pub(super) fn clear_page(&mut self) {
         self.plans.forget_roots();
+        self.event_rows.take();
         self.pages.get_mut().page.lock().expect("index page").take();
         self.changed = None;
     }
@@ -793,6 +823,7 @@ impl Worker {
             next_sweep: None,
             compared: Default::default(),
             space_id: Default::default(),
+            event_rows: Default::default(),
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
@@ -864,6 +895,7 @@ impl Worker {
             next_sweep: None,
             compared: Default::default(),
             space_id: self.space_id,
+            event_rows: Default::default(),
             pages: RefCell::new(core.pages()),
             receipts: Receipts::detached(store, &core)?,
             space: RefCell::new(Some(core)),
@@ -1093,9 +1125,14 @@ thread_local! {
     pub(crate) static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// During merge the sequencer owns the main writer. Only branch reads
-/// need the space journal in addition to the current committed snapshot.
+type EventLabels = std::cell::Cell<Option<Box<LabelStore>>>;
+
+/// Reads the space for one evaluation, including the instances it calls.
 struct Execution<'a> {
+    /// A merge has the live space but no tab of the original writer.
+    replaying: bool,
+    /// The main writer lends its dictionary to the event's first projection.
+    event_labels: Option<&'a EventLabels>,
     // The projection of the pressed application, for this invocation only.
     applied: Option<Box<std::cell::Cell<Option<windows::Application>>>>,
     // Gesture evidence belongs to the admission even when the handler refuses.
@@ -1261,12 +1298,17 @@ impl Live {
         if plan.policies.is_empty() {
             return Ok(vec![]);
         }
-        let id = Id::from_bytes(instance);
-        let roles = self
-            .reader
-            .borrow_mut()
-            .read(|s| stored_roles(s, &self.application.plans, installed, id, labels, |_| {}))?;
-        let roles = inputs::people(roles);
+        // Only a policy that names an input needs the stored bindings.
+        // Principal and space audiences still need their classes registered.
+        let roles = if inputs::uses_roles(plan) {
+            let id = Id::from_bytes(instance);
+            let roles = self.reader.borrow_mut().read(|s| {
+                stored_roles(s, &self.application.plans, installed, id, labels, |_| {})
+            })?;
+            inputs::people(roles)
+        } else {
+            BTreeMap::new()
+        };
         unregistered_audiences(self.core.space_id(), plan, &roles, actor, labels)
     }
 
@@ -1362,17 +1404,24 @@ impl Live {
 
     /// Reserves application ingress under the exclusive space turn when the
     /// next admission needs it.
-    fn with_ingress(mut self) -> HostResult<Self> {
+    fn with_ingress(self) -> HostResult<Self> {
         if self.application.needs_ingress(self.core.store())? {
-            let (mut store, resume) = self.core.pause_rows()?;
-            self.application.admission = Some(admission(&mut store)?);
-            self.core = resume(store)?;
+            return self.reserve_ingress();
         }
+        Ok(self)
+    }
+
+    fn reserve_ingress(mut self) -> HostResult<Self> {
+        let (mut store, resume) = self.core.pause_rows()?;
+        self.application.admission = Some(admission(&mut store)?);
+        self.core = resume(store)?;
         Ok(self)
     }
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            replaying: false,
+            event_labels: None,
             applied: None,
             render_slice: Default::default(),
             used: Default::default(),
@@ -1411,8 +1460,10 @@ impl Live {
         limit: Option<&ReadLimit>,
         wishes: bool,
         began: Option<commonfabric_core_store::events::PrincipalId>,
+        event_labels: Option<&EventLabels>,
     ) -> Option<Projection> {
         let mut execution = self.execution();
+        execution.event_labels = event_labels;
         execution.began = began;
         execution.capture = capture;
         execution.windows = Some(windows);
@@ -1577,7 +1628,16 @@ impl Execution<'_> {
             _ => None,
         };
         let (mut store, head, mut publication) = reader
-            .read(|s| Ok(subscription::PublicationRead::load(s, publication)))
+            .read(|s| {
+                if self.capture.is_none()
+                    && self.creation.is_none()
+                    && let Some(labels) = self.event_labels.and_then(|slot| slot.take())
+                    && labels.current_at(s)
+                {
+                    return Ok(Some((*labels, s.image_positions()?, None)));
+                }
+                Ok(subscription::PublicationRead::load(s, publication))
+            })
             .ok()??;
         let mut rows = vec![];
         let creation = self
@@ -1605,11 +1665,8 @@ impl Execution<'_> {
         let configured = ui.is_some_and(Ui::configured);
         let other_owners = if configured {
             reader
-                .read(|s| s.instance_owners(plan.header.lineage))
+                .read(|s| s.other_instance_owners(plan.header.lineage, instance))
                 .ok()?
-                .into_iter()
-                .filter(|&id| id != instance)
-                .collect::<std::collections::BTreeSet<_>>()
         } else {
             Default::default()
         };
@@ -1762,13 +1819,34 @@ impl Execution<'_> {
             }
             let unreadable =
                 || commonfabric_core_store::binding::Error::Format("Unreadable directory row");
+            let mut kept = self.event_labels.map(|_| {
+                let mut kept = self.application.event_rows.borrow_mut();
+                kept.begin(
+                    instance,
+                    installed.hash,
+                    live.core.store().unlogged_row_writes(),
+                    &head,
+                );
+                kept
+            });
             let mut rows = Vec::new();
             for slot in source.slots() {
                 let header = source.row_header(slot).ok_or_else(unreadable)?;
                 if selected::try_wanted(wanted, &header, |id| source.try_field(slot, id))? {
-                    #[cfg(test)]
-                    DECODED.set(DECODED.get() + 1);
-                    rows.push(source.unindexed_row(slot).ok_or_else(unreadable)?);
+                    let load = || {
+                        #[cfg(test)]
+                        DECODED.set(DECODED.get() + 1);
+                        source.unindexed_row(slot)
+                    };
+                    let row = match &mut kept {
+                        Some(kept) => kept.read(key, &header, load),
+                        None => load(),
+                    }
+                    .ok_or_else(unreadable)?;
+                    if cursor::check_loads() {
+                        assert_eq!(source.unindexed_row(slot).as_ref(), Some(&row));
+                    }
+                    rows.push(row);
                 }
             }
             Ok(rows)
@@ -2649,15 +2727,16 @@ impl Execution<'_> {
             reader
                 .read(|s| crate::exec_core::columns::flags(s, plan, &principal, &mut rows))
                 .ok()?;
-            // The merge of a branch has no live space. It reads the defaults of
-            // the fields that belong to a session.
-            if let (Some(peer), Some(core)) = (peer, self.core) {
+            // The tab that merges the branch cannot supply the writer's fields.
+            if !self.replaying
+                && let (Some(peer), Some(core)) = (peer, self.core)
+            {
                 let flags = peer.columns.lock().ok()?;
                 for row in &mut rows {
                     for (field, scope) in &plan.interface.field_scopes {
                         if *scope == Scope::PerSession
                             && row.relation == field.relation
-                            && let Some(value) = flags.get(&(
+                            && let Some(value) = flags.columns.get(&(
                                 core.space_id(),
                                 instance,
                                 installed.hash,
@@ -2908,7 +2987,6 @@ impl Execution<'_> {
             for (&relation, readers) in &restricted {
                 readers.restrict(relation, &mut world, labels)?;
             }
-            world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
                     .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)

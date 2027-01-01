@@ -24,6 +24,7 @@ import {
   type Verb,
   type Wish,
   type WriteAuthorizedBy,
+  type WritePolicyAnyOf,
 } from "@commonfabric/pattern-language";
 
 type Color = "green" | "yellow" | "red";
@@ -55,12 +56,19 @@ interface Option {
   imageUrl?: string;
 }
 
+/** Clearing a vote, removing its option and resetting the poll each write the whole vote. */
+type VoteField<T> = WritePolicyAnyOf<T, [
+  WriteAuthorizedBy<unknown, typeof cast>,
+  WriteAuthorizedBy<unknown, typeof clear>,
+  WriteAuthorizedBy<unknown, typeof removeOption>,
+  WriteAuthorizedBy<unknown, typeof reset>,
+]>;
+
 interface Vote {
-  voter: WriteAuthorizedBy<Participant, typeof cast>;
-  option: WriteAuthorizedBy<Option, typeof cast>;
-  mark: WriteAuthorizedBy<
-    AuthoredByCurrentUser<{ color: Color; at: number; day: number }>,
-    typeof cast
+  voter: VoteField<Participant>;
+  option: VoteField<Option>;
+  mark: VoteField<
+    AuthoredByCurrentUser<{ color: Color; at: number; day: number }>
   >;
 }
 
@@ -163,7 +171,12 @@ const cast: (state: Ballot) => Verb<{ option: Option; color: Color }> = handler<
   },
 );
 
-const clear = handler<{ option: Option }, Pick<Poll, "votes">>(
+type Votes = Pick<Poll, "votes">;
+
+const clear: (state: Votes) => Verb<{ option: Option }> = handler<
+  { option: Option },
+  Votes
+>(
   ({ option }, { votes }, { issuer }) => {
     const vote = votes.find((row) =>
       row.option === option && row.voter.principal === issuer
@@ -259,9 +272,11 @@ const storeImage = handler<
   },
 );
 
-const removeOption = handler<
+type Removal = Administration & Pick<Poll, "options" | "votes" | "editing">;
+
+const removeOption: (state: Removal) => Verb<{ option: Option }> = handler<
   { option: Option },
-  Administration & Pick<Poll, "options" | "votes" | "editing">
+  Removal
 >(({ option }, state, { issuer }) => {
   requireHost(state, issuer);
   if (!state.options.includes(option)) return;
@@ -273,14 +288,13 @@ const removeOption = handler<
 });
 
 /** Clears the full collection in a single host event. */
-function resetBallot(state: PatternState<Pick<Poll, "votes">>): void {
+function resetBallot(state: PatternState<Votes>): void {
   for (const vote of state.votes.slice()) state.votes.remove(vote);
 }
 
-const reset = handler<
-  void,
-  Administration & Pick<Poll, "votes" | "confirmReset">
->(
+type Reset = Administration & Pick<Poll, "votes" | "confirmReset">;
+
+const reset: (state: Reset) => Verb<void> = handler<void, Reset>(
   (_, state, { issuer }) => {
     requireHost(state, issuer);
     resetBallot(state);
@@ -401,9 +415,12 @@ export {
   addOption,
   cast,
   claimHost,
+  clear,
   join,
   logOption,
+  removeOption,
   renameOption,
+  reset,
   selectOption,
 };
 

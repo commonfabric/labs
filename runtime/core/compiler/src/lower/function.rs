@@ -782,7 +782,7 @@ impl<'a> Lower<'a, '_> {
                     .or_default()
                     .insert(FieldId(i as u32), floor);
             }
-            if field.attributes.iter().any(|(n, _)| {
+            if let Some((policy, _)) = field.attributes.iter().find(|(n, _)| {
                 !matches!(
                     n.as_str(),
                     "Default"
@@ -798,7 +798,7 @@ impl<'a> Lower<'a, '_> {
                     file,
                     body.params.span,
                     "PLAN-50",
-                    "unsupported event policy",
+                    crate::advice::unsupported(policy, name),
                 ));
             }
             let ty = self.scalar(&field.ty)?;
@@ -1434,6 +1434,30 @@ impl<'a> Lower<'a, '_> {
         LabelExpr::Join { terms }
     }
 
+    pub(super) fn notice_total(&mut self, f: &Frame, rows: &Expression, at: Span) {
+        if !f.pure {
+            return;
+        }
+        let mut source = rows;
+        while let Expression::CallExpression(call) = source.get_inner_expression()
+            && let Some(member) = call.callee.as_member_expression()
+            && matches!(
+                member.static_property_name(),
+                Some("filter" | "toSorted" | "toReversed" | "slice")
+            )
+        {
+            source = member.object();
+        }
+        if let Some(Binding::Field(name)) = self.binding(f, source)
+            && let Some(slot) = self.state.get(&name)
+            && slot.field.is_none()
+            && let Some(id) = self.plan.relations[&slot.relation].policies.existence
+            && flow::restricts_readers(&self.plan.policies[&id])
+        {
+            self.notice(&f.file, at, "D18", &crate::advice::total(&name));
+        }
+    }
+
     pub(super) fn write_flow(
         &self,
         f: &Frame,
@@ -1456,6 +1480,7 @@ impl<'a> Lower<'a, '_> {
         .collect();
         Sink {
             write: true,
+            membership: false,
             observes_replaced: false,
             direct: None,
             destination: Trace::new(),
@@ -1927,6 +1952,7 @@ impl<'a> Lower<'a, '_> {
             Expression::StaticMemberExpression(m)
                 if m.property.name == "length" && self.is_measured(f, &m.object)? =>
             {
+                self.notice_total(f, &m.object, s);
                 let v = self.method_operand(f, &m.object)?;
                 if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
                     && let Ty::Tuple(items) = self
@@ -3240,14 +3266,15 @@ impl<'a> Lower<'a, '_> {
             value.trace.append(&mut inner.return_trace);
         }
         inner.restore_call_heap(f, self.graph.budget)?;
-        // A capture supplies every slot of the state, or every value of the
-        // context. Keep only what the helper uses, so that a caller depends on
-        // its actual inputs.
-        if inner.pure && !(inner.slots.is_empty() && inner.context.is_empty()) {
-            view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
-        } else if !inner.pure
-            && let Some(ids) = self.compact_state(&mut inner)?
-        {
+        if inner.pure {
+            if inner.slots.is_empty() && inner.context.is_empty() {
+                view::compact_frames(&mut inner.block)?;
+            } else {
+                // A capture supplies every slot of the state or context. Keep only
+                // the inputs the helper uses so the caller depends on those alone.
+                view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
+            }
+        } else if let Some(ids) = self.compact_state(&mut inner)? {
             view::prune(&mut arguments, &ids);
         }
         // The result exists only where the jumps in the helper let it return.
@@ -4258,14 +4285,17 @@ impl<'a> Lower<'a, '_> {
                         rows.push(row.id)
                     }
                     let op = match rows.as_slice() {
-                        [row] if !move_after => Operation::RowRemove { row: *row },
+                        [row] if !move_after => {
+                            self.notice_removal(f, c.span, &name)?;
+                            Operation::RowRemove { row: *row }
+                        }
                         [row, previous] if move_after => Operation::RowMoveAfter {
                             row: *row,
                             previous: *previous,
                         },
                         _ => return Err(f.fail("invalid collection mutation")),
                     };
-                    self.sink(
+                    let mutation = self.sink(
                         f,
                         c.span,
                         &name,
@@ -4274,8 +4304,9 @@ impl<'a> Lower<'a, '_> {
                             .policies
                             .clone(),
                         None,
-                    )?
-                    .destination = destination;
+                    )?;
+                    mutation.membership = !move_after;
+                    mutation.destination = destination;
                     f.effect(op);
                     if !move_after && let Some(row) = c.arguments[0].as_expression() {
                         self.remove_row(f, row, self.state[&name].relation);
@@ -4590,8 +4621,9 @@ impl<'a> Lower<'a, '_> {
             .lock
             .site_id(path)
             .map_err(|_| f.fail("missing allocation site"))?;
-        self.sink(f, span, name, trace, &rel.policies.clone(), None)?
-            .dynamic |= field_checks;
+        let creation = self.sink(f, span, name, trace, &rel.policies.clone(), None)?;
+        creation.membership = true;
+        creation.dynamic |= field_checks;
         let ty = self.ty(TypeDef::Reference {
             kind: RefKind::RowRef { row_type },
         });

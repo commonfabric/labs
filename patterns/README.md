@@ -57,6 +57,9 @@ originals remains open.
 - [Lunch Poll](apps/lunch-poll/main.tsx) uses the context's UTC day. The
   original uses a local calendar day. See the
   [survey findings](../base/pattern-language/survey/lunch-poll/NEEDS.md).
+- The [pattern index](apps/pattern-index/README.md) lists published patterns by
+  their coordinates and signed release statements, for a reader that verifies
+  them.
 - Topics has independent [logic and search](apps/topics/main.ts) and
   [interactive board](apps/topics/ui.tsx) entries. The
   [Topics client](../tasks/topics/README.md) uses the interactive board.

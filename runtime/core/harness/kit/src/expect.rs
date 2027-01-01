@@ -1288,6 +1288,45 @@ mod tests {
     }
 
     #[test]
+    fn a_child_gate_must_match_one_decision_in_the_childs_own_log() {
+        let expected: Expectation = serde_json::from_value(json!({"export":{"records":[{
+            "file":"children/*/events.jsonl",
+            "where":[
+                {"pointer":"/kind","equals":"decision"},
+                {"pointer":"/body/check","equals":"gate"},
+                {"pointer":"/body/verdict","equals":"allowed"}
+            ]
+        }]}}))
+        .unwrap();
+        let decision = |check: &str, verdict: &str| {
+            json!({"kind":"decision","body":{"check":check,"verdict":verdict}}).to_string()
+        };
+        let allowed = decision("gate", "allowed");
+        let mut run = observed();
+        let check_log = |run: &Observed| check(std::slice::from_ref(&expected), run);
+        run.export = Some(Export::from([
+            ("events.jsonl".into(), allowed.as_bytes().to_vec()),
+            (
+                "children/one/events.jsonl".into(),
+                format!(
+                    "{}\n{}\n",
+                    decision("gate", "refused"),
+                    decision("ceiling", "allowed")
+                )
+                .into_bytes(),
+            ),
+        ]));
+        assert_eq!(check_log(&run).len(), 1);
+        run.export
+            .as_mut()
+            .unwrap()
+            .get_mut("children/one/events.jsonl")
+            .unwrap()
+            .extend_from_slice(allowed.as_bytes());
+        assert!(check_log(&run).is_empty());
+    }
+
+    #[test]
     fn an_export_the_run_did_not_produce_is_reported() {
         assert_eq!(
             failures(json!({ "export": { "files": ["events.jsonl"] } })).len(),

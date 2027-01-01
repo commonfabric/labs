@@ -57,9 +57,17 @@ export const closing =
     return [
       mika.sends(shop.keepShop, { empty: false }),
       irma.sends(shop.comeIn, { message: "Irma" }),
+      mika.sees(
+        button("The shop is open. Close it.").all["data-pending-text"],
+        ["→ 🔒"],
+      ),
       mika.presses(button("The shop is open. Close it.")),
       irma.sees(shop.things, []),
       mika.sees(shop.things, (rows) => rows.length === 9),
+      mika.sees(
+        button("The shop is closed. Open it.").all["data-pending-text"],
+        ["→ 🔓"],
+      ),
       mika.presses(button("The shop is closed. Open it.")),
       irma.sees(shop.things, (rows) => rows.length === 9),
     ];

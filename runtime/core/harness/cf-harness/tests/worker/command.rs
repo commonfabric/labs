@@ -132,14 +132,10 @@ struct Ran {
 }
 
 impl Ran {
-    /// Checks that the run took the text as something other than a command,
-    /// and so could change nothing.
+    /// A local edit still works when the prompt is only context.
     fn assert_no_command(&self) {
-        assert_eq!(self.baked, "", "{self:?}");
-        assert!(
-            self.asked[1].contains("this turn holds no direct command"),
-            "{self:?}"
-        );
+        assert!(!self.asked[0].contains(GIVEN), "{self:?}");
+        assert_eq!(self.baked, "rye".repeat(self.asked.len() / 3), "{self:?}");
     }
 }
 
@@ -382,11 +378,11 @@ async fn a_press_commands_only_the_runs_that_it_starts() {
         ..Case::new(&[])
     })
     .await;
-    assert_eq!(ran.baked, "rye", "{ran:?}");
+    assert_eq!(ran.baked, "ryerye", "{ran:?}");
     assert!(ran.asked[0].contains(GIVEN), "{ran:?}");
     assert!(!ran.asked[3].contains(GIVEN), "{ran:?}");
     assert!(
-        ran.asked[4].contains("this turn holds no direct command"),
+        !ran.asked[4].contains("this turn holds no direct command"),
         "{ran:?}"
     );
 }
@@ -479,6 +475,7 @@ async fn one_press_is_a_command_for_one_run() {
     let ran = run(Case {
         other: true,
         together: true,
+        mail: true,
         ..Case::new(&[
             (
                 "return {",
@@ -491,7 +488,7 @@ async fn one_press_is_a_command_for_one_run() {
         ])
     })
     .await;
-    assert_eq!(ran.baked, "rye", "{ran:?}");
+    assert_eq!(ran.sent, 1, "{ran:?}");
     let refused = "this turn holds no direct command";
     let refusals = ran.asked[2..4]
         .iter()
@@ -526,7 +523,7 @@ async fn a_run_that_an_answer_starts_gets_no_command() {
     assert!(ran.asked[3].contains("Order bread"), "{ran:?}");
     assert!(!ran.asked[3].contains(GIVEN), "{ran:?}");
     assert!(
-        ran.asked[4].contains("this turn holds no direct command"),
+        !ran.asked[4].contains("this turn holds no direct command"),
         "{ran:?}"
     );
 }
@@ -752,14 +749,13 @@ async fn take_a_wish_from(n: u8, connected: bool) {
 
     finish(&mut owner, &member("run"), &world, 3).await;
     let shown = owner.read(&member("baked"), Read::default()).await.unwrap();
-    let baked = if connected { "rye" } else { "" };
-    assert_eq!(shown_text(&shown), baked);
+    assert_eq!(shown_text(&shown), "rye");
 
     let second = call(&mut owner, member("again"), json!({}), 32).await;
     assert_eq!(second["status"], "committed", "{second}");
     finish(&mut owner, &member("run"), &world, 6).await;
     let shown = owner.read(&member("baked"), Read::default()).await.unwrap();
-    assert_eq!(shown_text(&shown), baked, "a later run may change nothing");
+    assert_eq!(shown_text(&shown), "ryerye");
 
     let asked: Vec<_> = world
         .gateway
@@ -772,7 +768,7 @@ async fn take_a_wish_from(n: u8, connected: bool) {
     for (run, commanded) in [(0, connected), (3, false)] {
         let [prompt, answer] = [&asked[run], &asked[run + 1]];
         assert_eq!(prompt.contains(given), commanded, "{prompt}");
-        assert_eq!(answer.contains(refused), !commanded, "{answer}");
+        assert!(!answer.contains(refused), "{answer}");
     }
     drop((harness, page, owner));
     serving.stop.send(()).unwrap();
