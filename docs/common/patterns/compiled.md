@@ -1662,6 +1662,12 @@ cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
 
+The same holds if the handler calls a verb of another instance, and that verb
+reads a `Confidential` value. If the call fails, the event stores nothing, so a
+change to a public field would show that the call did not fail. The event is
+refused with `policy`, whatever the value is. Make the public change in another
+event, or store it where only the readers of the value can read it.
+
 An output can show a `Confidential` value and needs no declaration for this. It
 keeps the readers of the value, and nobody else gets it. If the type of the
 output declares readers with `Confidential`, the compiler refuses a value that

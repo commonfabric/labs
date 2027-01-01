@@ -12,11 +12,11 @@ use commonfabric_core_exec::{
     client::{BrowserPolicy, BrowserSession},
     eval::EventAllocations,
     runtime::{
-        Staged,
+        Staged, admit_calls, caused_by,
         collaborative::{Address, TextWrite},
     },
 };
-use commonfabric_core_kernel::{Clearance, Label, TimedLabel};
+use commonfabric_core_kernel::{Clearance, TimedLabel};
 use commonfabric_core_store::schema::outcome::ObservationLabel;
 use std::{collections::BTreeSet, ops::Deref};
 
@@ -541,7 +541,7 @@ impl Execution<'_> {
             )?;
         }
         self.show_argument(calls, (live, peer), part, handler, &mut argument, labels)?;
-        self.admit_calls(plan, handler, &mut part.world, labels)?;
+        admit_calls(plan, handler, &mut part.world, labels).map_err(unlabeled)?;
         part.lenders.extend(self.lend(
             actor,
             (plan, handler),
@@ -551,14 +551,7 @@ impl Execution<'_> {
             labels,
         ));
 
-        // What the callers read decided that there is a call. That the handler
-        // ran shows it, even if it reads no argument.
-        let shape = labels.resolve(&argument.label).map_err(unlabeled)?;
-        let caused = Label {
-            confidentiality: shape.confidentiality().to_vec(),
-            ..Default::default()
-        };
-        let trigger = labels.intern(caused).map_err(unlabeled)?;
+        let trigger = caused_by(&argument.label, labels).map_err(unlabeled)?;
         let (bindings, authority) = Default::default();
         let verified = destination.plan;
         let world = &part.world;
@@ -572,9 +565,7 @@ impl Execution<'_> {
         );
         evaluator.origin = EventOrigin::Engine;
         evaluator.allocations = Some(calls.allocations);
-        if !labels.is_public(&trigger) {
-            evaluator.trigger = Some(&trigger);
-        }
+        evaluator.trigger = Some(&trigger);
         let edits = self.edits_since(plan);
         evaluator.text_edits = Some(&edits);
         if !part.tab.may_name(&evaluator, labels) {

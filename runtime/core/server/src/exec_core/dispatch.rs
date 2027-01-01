@@ -8,7 +8,7 @@ use commonfabric_core_exec::{
     eval::{EventAllocations, EventOrigin},
     members::Member,
     runtime::{
-        Run, Staged,
+        Run, Staged, Together, admit_calls, caused_by,
         collaborative::{TextWrite, durable},
     },
 };
@@ -126,6 +126,19 @@ impl std::fmt::Display for NewClasses {
 }
 
 impl std::error::Error for NewClasses {}
+
+/// What decided an event whose handlers were not all checked against it. The space runs
+/// the event again with this label ([`Together`]).
+#[derive(Debug)]
+pub(super) struct Decided(pub FactoredLabel);
+
+impl std::fmt::Display for Decided {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A called handler read more than its caller")
+    }
+}
+
+impl std::error::Error for Decided {}
 
 impl Edits {
     /// Stages a defaulted singleton on its first edit. The history writer
@@ -622,7 +635,7 @@ fn sends(
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
     /// tab's values that they left, or the disposition of an event that it
-    /// refuses.
+    /// refuses. `together` has the run of the event's own handler.
     ///
     /// A called verb runs in the tab of its caller. It reads the session fields
     /// that the server holds for the member, under those in `carried`, which the
@@ -632,7 +645,7 @@ impl Transaction<'_, '_> {
         &self,
         worlds: &mut Worlds,
         (root, parent): (PlanHash, Participant),
-        run: Run,
+        (run, mut together): (Run, Together),
         carried: Option<&columns::Carried>,
         budget: u64,
         result: &mut EventOverlay,
@@ -759,6 +772,7 @@ impl Transaction<'_, '_> {
                 session.bind_session_key(auth.signer().as_str().into());
             }
             let world = &mut projection.world;
+            admit_calls(definition, handler, world, dictionary)?;
             let bindings = Default::default();
             let authority = Default::default();
             let mut evaluator = Evaluator::new(
@@ -771,6 +785,8 @@ impl Transaction<'_, '_> {
             );
             evaluator.origin = EventOrigin::Engine;
             evaluator.allocations = Some(self.allocations);
+            let trigger = caused_by(&argument.label, dictionary)?;
+            evaluator.trigger = Some(&trigger);
             if !target.tab.may_name(&evaluator, dictionary) {
                 return Ok(Err(refused(ReasonClass::NotFound)));
             }
@@ -807,12 +823,17 @@ impl Transaction<'_, '_> {
             {
                 return Ok(Err(disposition));
             }
+            together.ran(&next, dictionary)?;
             let left = target.tab.record(definition, handler, &mut next, |_| false);
             let partition = policy.partition.to_le_bytes();
             commonfabric_core_exec::runtime::apply_rows(world, left, &partition);
             target.edits.apply(world, policy.partition, &next, None)?;
             participants.insert(destination, target);
             pending.extend(sends(destination, next));
+        }
+        let root = participants.get_mut(&root).unwrap();
+        if let Some(decided) = together.missing(&mut root.projection.dictionary)? {
+            return Err(Decided(decided).into());
         }
         let mut left = Vec::new();
         for (&(instance, hash), participant) in &mut participants {

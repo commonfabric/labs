@@ -188,6 +188,10 @@ pub use commonfabric_core_ir::plan::EventOrigin;
 pub struct Evaluator<'a> {
     /// A firing inherits the entire trigger even if the verb ignores its argument.
     pub trigger: Option<&'a TimedLabel>,
+    /// What the other handlers of the event read, for the check of every change. It
+    /// does not limit what the handler computes ([`crate::runtime::Together`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub together: Option<&'a TimedLabel>,
     /// Receives the label of what a rule's handler used.
     #[cfg(not(target_arch = "wasm32"))]
     pub used: Option<&'a crate::firing::Used>,
@@ -300,6 +304,8 @@ impl<'a> Evaluator<'a> {
         Self {
             plan,
             trigger: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            together: None,
             #[cfg(not(target_arch = "wasm32"))]
             used: None,
             origin: EventOrigin::default(),

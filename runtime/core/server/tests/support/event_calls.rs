@@ -254,8 +254,8 @@ export const Page = pattern((s: PatternState<State>) => {
 });
 "#;
 
-const OWNER: u8 = 1;
-const OTHER: u8 = 2;
+pub(super) const OWNER: u8 = 1;
+pub(super) const OTHER: u8 = 2;
 
 /// A board that refers to two shelves, in a space where another person can write.
 struct Shelves {

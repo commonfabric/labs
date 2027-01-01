@@ -714,3 +714,96 @@ async fn called_members_leave_rows_and_fields_in_the_tab() {
     }
     assert_eq!(queue, directory);
 }
+
+/// A card whose verb fails if the person's own number is large, and a button that
+/// calls it and stores a count.
+fn guarded(number: u32, count: &str, send: &str) -> String {
+    let source = CARDS
+        .replace(
+            "type PerSession,",
+            "type PerSession, type PerUser, type Confidential, type CurrentPrincipal,",
+        )
+        .replace(
+            "interface Pin {",
+            &format!(
+                r#"type Own = readonly [{{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}}];
+interface Pin {{ limit: PerUser<Confidential<Default<number, {number}>, Own>>;"#
+            ),
+        )
+        .replace(
+            "s.pinned = !s.pinned;",
+            r#"if (s.limit > 10) throw new Error("The limit is too large.");"#,
+        )
+        .replace(
+            "interface Reader {",
+            &format!("interface Reader {{ count: {count};"),
+        )
+        .replace(
+            "const send = handler<{item: InstanceRef<Card>}, {}>(({item}) => { item.toggle(); });",
+            &format!(
+                r#"const send = handler<{{item: InstanceRef<Card>}}, Pick<Reader, "count">>(({{item}}, s) => {{ {send} }});"#
+            ),
+        );
+    assert_ne!(source, CARDS);
+    source
+}
+
+/// Everybody would learn from the count whether the limit is large.
+#[tokio::test]
+async fn a_shared_write_does_not_show_whether_a_private_value_fails_a_call() {
+    for send in [
+        "item.toggle(); s.count = s.count + 1;",
+        "s.count = s.count + 1; item.toggle();",
+    ] {
+        for number in [1, 100] {
+            let source = guarded(number, "Default<number, 0>", send);
+            for result in compare(&source, 1, Press::Member, true).await {
+                assert!(
+                    matches!(result.outcome(), Outcome::Refused { .. }),
+                    "{number}: {send}: {:?}",
+                    result.outcome()
+                );
+                if number == 1 {
+                    result.refuses(ReasonClass::Policy);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_personal_write_commits_with_a_call_that_reads_a_private_value() {
+    let count = "PerUser<Confidential<Default<number, 0>, Own>>";
+    let send = "s.count = s.count + 1; item.toggle();";
+    let [queue, directory] = compare(&guarded(1, count, send), 1, Press::Member, true).await;
+    queue.commits();
+    directory.commits();
+    assert_eq!(queue.rows, directory.rows);
+    for result in compare(&guarded(100, count, send), 1, Press::Member, true).await {
+        assert!(matches!(result.outcome(), Outcome::Refused { .. }));
+    }
+}
+
+/// What the caller read decides that there is a call, also if the called verb
+/// ignores its argument.
+#[tokio::test]
+async fn a_called_verb_does_not_show_what_its_caller_read() {
+    for number in [1, 100] {
+        let source = guarded(
+            number,
+            &format!("PerUser<Confidential<Default<number, {number}>, Own>>"),
+            "if (s.count > 10) item.toggle();",
+        )
+        .replace(
+            r#"if (s.limit > 10) throw new Error("The limit is too large.");"#,
+            "s.pinned = true;",
+        );
+        for result in compare(&source, 1, Press::Member, true).await {
+            if number == 1 {
+                result.commits();
+            } else {
+                result.refuses(ReasonClass::Policy);
+            }
+        }
+    }
+}

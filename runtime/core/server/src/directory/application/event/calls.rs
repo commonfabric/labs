@@ -496,43 +496,6 @@ impl Execution<'_> {
             .filter(|to| self.core.is_none_or(|core| core.space_id() != to.space)))
     }
 
-    /// Lets a handler's calls take along the labels of what it read. The
-    /// field that receives a value decides whether it admits the label.
-    pub(super) fn admit_calls(
-        &self,
-        plan: &ExecutablePlan,
-        handler: HandlerId,
-        world: &mut World,
-        labels: &mut LabelDictionary,
-    ) -> Result<(), ReasonClass> {
-        let definition = plan.handlers.get(&handler).ok_or(ReasonClass::Invalid)?;
-        let sends = &definition.effects.sends;
-        let calls = sends.iter().filter_map(|target| match target {
-            commonfabric_core_ir::plan::EventTarget::Member { interface, verb } => {
-                Some(Destination::Member(*interface, *verb))
-            }
-            _ => None,
-        });
-        let mut calls = calls.peekable();
-        if calls.peek().is_none() {
-            return Ok(());
-        }
-        // Every label is within a clause that nobody satisfies.
-        let ceiling = labels.intern(Label {
-            confidentiality: vec![vec![]],
-            integrity: vec![],
-        });
-        let ceiling = ceiling.map_err(|_| ReasonClass::Policy)?;
-        for call in calls {
-            let policy = WritePolicy {
-                ceiling: ceiling.clone(),
-                integrity: None,
-            };
-            world.destinations.insert(call, policy);
-        }
-        Ok(())
-    }
-
     /// Checks a handler's only change as a call into another space. Returns
     /// `None` if it is not one. The browser has `stated` which of the session's
     /// fields a called verb wrote. `paired` is true for an event that also

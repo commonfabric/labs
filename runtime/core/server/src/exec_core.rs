@@ -154,7 +154,7 @@ use commonfabric_core_exec::{
     },
     eval::{Evaluator, EventOrigin},
     roles::{Role, SpaceRoles, role},
-    runtime::{Change, apply_rows},
+    runtime::{Change, Together, admit_calls, apply_rows},
     subs::ViewWindow,
 };
 use commonfabric_core_ir::{
@@ -1317,11 +1317,12 @@ impl BrowserBindings {
 
     fn evaluate(
         &mut self,
-        verified: commonfabric_core_exec::VerifiedPlan,
+        verified: &commonfabric_core_exec::VerifiedPlan,
         request: &AdmittedRequest,
         overlay: &mut OverlayView,
         labels: &mut LabelStore,
         worlds: &mut Worlds,
+        decided: Option<&commonfabric_core_kernel::FactoredLabel>,
     ) -> HostResult<EventOverlay> {
         let actor = request.session;
         let plan = verified.executable();
@@ -1448,7 +1449,7 @@ impl BrowserBindings {
         let upload = worlds.uploads.remove(&request.ingress());
         let mut scratch = self.event_row.as_ref().map(|_| Worlds::default());
         let mut guard = scratch.as_mut().unwrap_or(worlds).project(
-            &verified,
+            verified,
             self.viewer(actor, policy.instance, columns::Source::Overlay(overlay)),
             &policy,
             labels,
@@ -1535,7 +1536,7 @@ impl BrowserBindings {
                 .is_some_and(|at| !at.path.is_empty())
             {
                 let page =
-                    Evaluator::new(&verified, world, &session, identity, &bindings, &authority);
+                    Evaluator::new(verified, world, &session, identity, &bindings, &authority);
                 let Some(found) = self.part_editor(
                     actor,
                     &submission.editor,
@@ -1590,7 +1591,7 @@ impl BrowserBindings {
                     input,
                     &mut result,
                 )?;
-                (&verified, &projection.world, &session)
+                (verified, &projection.world, &session)
             };
             // An edit can run without telling its sender the version of
             // the text or whether the supplied base was current.
@@ -1656,7 +1657,7 @@ impl BrowserBindings {
             return Ok(result);
         }
         let mut home_inputs = homes.bind(
-            &verified,
+            verified,
             world,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
@@ -1664,7 +1665,7 @@ impl BrowserBindings {
         )?;
         home_inputs.extend(direct);
         let externals = provider::resolve_external_handles(
-            &verified,
+            verified,
             &home_inputs,
             world,
             &session,
@@ -1681,7 +1682,7 @@ impl BrowserBindings {
         if composition::lists_absent(plan) {
             let clearance = session.clearance();
             home_inputs.extend(composition::named_lists(
-                &verified, clearance, dictionary, world,
+                verified, clearance, dictionary, world,
             )?);
         }
         // The sender has to look again before it acts on a row that the run of
@@ -1735,6 +1736,7 @@ impl BrowserBindings {
         if !crate::resolve::valid_tab_values(plan, definition, &policy, world, &values) {
             return decline(ReasonClass::Invalid);
         }
+        admit_calls(plan, handler, world, dictionary)?;
         // Later events of the batch find a projection without these rows.
         let mut stated = std::borrow::Cow::Borrowed(&*world);
         if !values.lists.is_empty() {
@@ -1762,8 +1764,10 @@ impl BrowserBindings {
         // A program can send the number of a control that no page showed it.
         let shown = request.message.plan.map_or(verified.hash(), PlanHash);
         let from_view = self.mounted(actor.id, request.target.instance, shown);
+        let decided = decided.map(|label| dictionary.intern(label.clone()));
+        let decided = decided.transpose()?;
         let mut evaluator = Evaluator::new(
-            &verified,
+            verified,
             &stated,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
@@ -1782,6 +1786,7 @@ impl BrowserBindings {
             evaluator.from_view = from_view;
         }
         evaluator.allocations = Some(&allocations);
+        evaluator.together = decided.as_ref();
         evaluator.session_inputs = Some(&values.fields);
         let mut fuel = request.fuel();
         let event = if let Some(rule) = rule {
@@ -1858,6 +1863,10 @@ impl BrowserBindings {
         }
         let mut tab = columns::Tab::of_event(&values);
         let sends = (run.changes.iter()).any(|e| matches!(e.change, Change::SendMember(..)));
+        let mut together = Together::default();
+        if sends {
+            together.ran(&run, dictionary)?;
+        }
         let own_changes = tab.record(plan, handler, &mut run, |_| false).to_vec();
         // Upload evidence is specific to a receipt. Stage the exact shapes
         // that survived execution, including any destination confidentiality.
@@ -1929,7 +1938,7 @@ impl BrowserBindings {
                             tab,
                         },
                     ),
-                    run,
+                    (run, together),
                     // A page can send its event again after it has moved on.
                     (from_tab || carried != Default::default()).then_some(&carried),
                     fuel,
@@ -1941,7 +1950,7 @@ impl BrowserBindings {
                 let world::Projection {
                     world, dictionary, ..
                 } = &mut *projection;
-                let left = self.left_in_tab(actor, instance, &verified, &tab, world, dictionary)?;
+                let left = self.left_in_tab(actor, instance, verified, &tab, world, dictionary)?;
                 let persisted = edits.persist(&tx, plan, projection, &mut result);
                 drop(guard);
                 persisted.map(|()| left.map(|left| vec![left]).map_err(refused))
@@ -1957,7 +1966,7 @@ impl BrowserBindings {
             }
             Ok(Err(refusal)) => Some(refusal),
             Err(error) if error.is::<binding::Error>() => return Err(error),
-            Err(error) if error.is::<dispatch::NewClasses>() => {
+            Err(error) if error.is::<dispatch::NewClasses>() || error.is::<dispatch::Decided>() => {
                 worlds.batch.decide(false);
                 worlds.invalidate_instance(request.target.instance);
                 if let Some(upload) = upload {
@@ -4042,26 +4051,40 @@ impl Bindings for BrowserBindings {
         let hash = verified.hash();
         let scoped = !verified.interface.field_scopes.is_empty();
         *self.unread.lock().unwrap() = None;
-        let result = self
-            .evaluate(verified, request, overlay, labels, worlds)
-            .map_err(|error| {
-                let error = match error.downcast::<dispatch::NewClasses>() {
-                    Ok(new) => {
-                        // The next attempt can write different controls or
-                        // return no session values at all.
-                        self.session_edits.remove(&request.ingress());
-                        self.session_results.remove(&request.ingress());
-                        worlds.new_classes = new.0;
-                        return binding::Error::Format("Missing label classes");
-                    }
-                    Err(error) => error,
-                };
-                self.report_event(hash, request, &*error);
-                error
-                    .downcast::<binding::Error>()
-                    .map(|e| *e)
-                    .unwrap_or(binding::Error::Format("Event preparation failed"))
-            })?;
+        let mut decided = None;
+        let result = loop {
+            let result = self.evaluate(
+                &verified,
+                request,
+                overlay,
+                labels,
+                worlds,
+                decided.as_ref(),
+            );
+            match result.map_err(|error| error.downcast::<dispatch::Decided>()) {
+                Err(Ok(more)) => decided = Some(more.0),
+                Err(Err(error)) => break Err(error),
+                Ok(result) => break Ok(result),
+            }
+        };
+        let result = result.map_err(|error| {
+            let error = match error.downcast::<dispatch::NewClasses>() {
+                Ok(new) => {
+                    // The next attempt can write different controls or
+                    // return no session values at all.
+                    self.session_edits.remove(&request.ingress());
+                    self.session_results.remove(&request.ingress());
+                    worlds.new_classes = new.0;
+                    return binding::Error::Format("Missing label classes");
+                }
+                Err(error) => error,
+            };
+            self.report_event(hash, request, &*error);
+            error
+                .downcast::<binding::Error>()
+                .map(|e| *e)
+                .unwrap_or(binding::Error::Format("Event preparation failed"))
+        })?;
         // An error ends the batch before it writes anything.
         if self.unread.lock().unwrap().is_some() {
             return Err(binding::Error::Format("An event reads a closed space"));

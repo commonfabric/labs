@@ -111,6 +111,8 @@ a restart and through a restore that the restore journal covers
   Calls within one space commit with the event. A verb called on an instance
   that the event creates reads its initial inputs and the changes of earlier
   calls. A failure leaves the instance and the event's other writes uncommitted.
+  So each change of the event is checked against what all of its handlers read
+  (LABEL-132).
   An outcome never changes after it is recorded. A verb's _argument
   contract_ is its event type and the requirements a caller has to meet
   (PLAN-51). Where the plan an event states (CALL-2) is not the plan its

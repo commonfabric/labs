@@ -36,7 +36,7 @@ use commonfabric_core_exec::{
         page_request,
     },
     roles::{self, SpaceRoles},
-    runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
+    runtime::{Change, Destination, Run, apply_rows, setter_field},
     space_instance::{
         AdminError, PrincipalId, Role, SpaceInstance, following, needed_role, response_role,
         write_scope,
@@ -468,6 +468,7 @@ impl Live {
                 preview,
                 now() as i64,
                 Some(prefix),
+                None,
             )
         })
         .map_err(|_| ReasonClass::Unavailable)?;
@@ -738,6 +739,7 @@ impl Live {
                         true,
                         now() as i64,
                         Some(&prefix),
+                        None,
                     )
                 })?;
             let Ok((overlay, requests, effects)) = prepared else {
@@ -1498,6 +1500,7 @@ impl Live {
                             false,
                             now() as i64,
                             Some(&prefix),
+                            None,
                         )
                     })?
                 } else {
@@ -2956,6 +2959,7 @@ impl Execution<'_> {
                     full,
                     request_time,
                     None,
+                    None,
                 )
             };
             if !super::cursor::check_loads() {
@@ -3284,7 +3288,8 @@ impl Execution<'_> {
         Ok((overlay, vec![], effects))
     }
 
-    /// Runs an event and prepares what it stores.
+    /// Runs an event and prepares what it stores. `decided` is what an earlier run of
+    /// the event found that its handlers read.
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
@@ -3297,6 +3302,7 @@ impl Execution<'_> {
         full: bool,
         request_time: i64,
         prefix: Option<&Prefix>,
+        decided: Option<&commonfabric_core_kernel::FactoredLabel>,
     ) -> Result<Prepared, ReasonClass> {
         let seen = Default::default();
         let prepared = self.prepare_event(
@@ -3309,6 +3315,7 @@ impl Execution<'_> {
             full,
             request_time,
             prefix,
+            decided,
             &seen,
         );
         let class = match prepared {
@@ -3354,6 +3361,7 @@ impl Execution<'_> {
         full: bool,
         request_time: i64,
         prefix: Option<&Prefix>,
+        decided: Option<&commonfabric_core_kernel::FactoredLabel>,
         seen: &std::cell::RefCell<Option<Option<ObservationLabel>>>,
     ) -> Result<Prepared, ReasonClass> {
         let plan = &installed.plan;
@@ -3565,6 +3573,7 @@ impl Execution<'_> {
                     true,
                     request_time,
                     prefix,
+                    decided,
                 );
             }
             if !projection.borrowed.is_empty() || !projection.external_fields.is_empty() {
@@ -4090,7 +4099,8 @@ impl Execution<'_> {
                 }
             }
         }
-        self.admit_calls(plan, handler, &mut world, &mut labels)?;
+        commonfabric_core_exec::runtime::admit_calls(plan, handler, &mut world, &mut labels)
+            .map_err(|_| ReasonClass::Policy)?;
         // Only these events write to a list of another instance so far.
         let lends = installed.branch.is_none()
             && matches!(input, Input::Verb(..) | Input::Call(_) | Input::Response(_));
@@ -4246,6 +4256,10 @@ impl Execution<'_> {
         };
         let text_edits = self.edits_since(plan);
         let trigger;
+        let together = decided
+            .map(|label| labels.intern(label.clone()))
+            .transpose()
+            .map_err(|_| ReasonClass::Policy)?;
         let mut evaluator = Evaluator::new(
             &verified,
             &world,
@@ -4280,6 +4294,7 @@ impl Execution<'_> {
             evaluator.seek = Some(&seek);
         }
         evaluator.text_edits = Some(&text_edits);
+        evaluator.together = together.as_ref();
         let mut drawn_by_server = false;
         let allocations = Default::default();
         if installed.ui.is_some()
@@ -4409,22 +4424,9 @@ impl Execution<'_> {
                 )?;
                 client::event_relations(plan, definition.argument_row_type, &argument)
                     .ok_or(ReasonClass::Invalid)?;
-                // What the caller read decided that there is a call. That
-                // the handler ran shows it, even if it reads no argument.
-                let caused = labels
-                    .resolve(&argument.label)
-                    .map_err(|_| ReasonClass::Policy)?
-                    .confidentiality()
-                    .to_vec();
-                if !caused.is_empty() {
-                    trigger = labels
-                        .intern(commonfabric_core_kernel::Label {
-                            confidentiality: caused,
-                            ..Default::default()
-                        })
-                        .map_err(|_| ReasonClass::Policy)?;
-                    evaluator.trigger = Some(&trigger);
-                }
+                trigger = commonfabric_core_exec::runtime::caused_by(&argument.label, &mut labels)
+                    .map_err(|_| ReasonClass::Policy)?;
+                evaluator.trigger = Some(&trigger);
                 argument
             }
             Input::Response(response) => {
@@ -4572,6 +4574,7 @@ impl Execution<'_> {
                 true,
                 request_time,
                 prefix,
+                decided,
             );
         }
         let refuse_foreign_files = |run: &Run,
@@ -4609,7 +4612,14 @@ impl Execution<'_> {
         let from_tab = installed.ui.is_some() && matches!(input, Input::Verb(..));
         let mut tab = columns::Tab::of_event(&values);
         let mut sends = run.changes.iter();
-        if from_tab && sends.any(|entry| matches!(entry.change, Change::SendMember(..))) {
+        let sends = sends.any(|entry| matches!(entry.change, Change::SendMember(..)));
+        let mut together = commonfabric_core_exec::runtime::Together::default();
+        if sends {
+            together
+                .ran(&run, &labels)
+                .map_err(|_| ReasonClass::Policy)?;
+        }
+        if from_tab && sends {
             // A called verb can call back into this instance, in the same tab.
             for ((key, field), value) in &values.fields {
                 if let Some(row) = world.rows.get_mut(key) {
@@ -4718,7 +4728,7 @@ impl Execution<'_> {
                 .record_invocation(observation.clone());
             Ok(prepared)
         };
-        let reload = || {
+        let again = |full, decided: Option<&_>| {
             self.prepare(
                 input,
                 installed,
@@ -4726,9 +4736,10 @@ impl Execution<'_> {
                 handler,
                 event,
                 registry,
-                true,
+                full,
                 request_time,
                 prefix,
+                decided,
             )
         };
         // The event's own handler has run. Each call that a run makes runs its
@@ -5275,7 +5286,7 @@ impl Execution<'_> {
             };
             let called = match self.deliver(&calls, &mut participants, &sent, &mut labels, fuel)? {
                 Delivered::Ran(called) => *called,
-                Delivered::Reload => return reload(),
+                Delivered::Reload => return again(true, decided),
                 Delivered::Refused(refusal, seen) => {
                     let observation = joined(observation, seen);
                     return failed(
@@ -5294,6 +5305,9 @@ impl Execution<'_> {
                 observation = None;
             }
             seen.replace(Some(observation.clone()));
+            together
+                .ran(&called.run, &labels)
+                .map_err(|_| ReasonClass::Policy)?;
             fuel = fuel.saturating_sub(called.run.fuel_used.max(1));
             required = required.max(called.role);
             run = called.run;
@@ -5305,6 +5319,12 @@ impl Execution<'_> {
                 .tab
                 .record(plan, handler, &mut run, |key| state.contains_key(key));
             apply_rows(&mut part.world, left, &part.policy.partition.to_le_bytes());
+        }
+        if let Some(decided) = together
+            .missing(&mut labels)
+            .map_err(|_| ReasonClass::Policy)?
+        {
+            return again(full, Some(&decided));
         }
         if let Some(ui) = &installed.ui {
             // The page keeps the rows of its lists itself. Only the fields that a

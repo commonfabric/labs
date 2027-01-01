@@ -2551,6 +2551,46 @@ export const Board = pattern((s:PatternState<State>)=>({
     spaces
 }
 
+/// The board's space runs the call from the view as an event of its own. Everybody who
+/// reads the board's count would learn from it whether the person's limit is large. The
+/// view's space has stored only the call before this is known.
+#[tokio::test]
+async fn a_called_space_does_not_show_whether_a_private_value_fails_a_nested_call() {
+    for (limit, reason) in [(1, ReasonClass::Policy), (100, ReasonClass::Handler)] {
+        let board = BOARD
+            .replace(
+                "{pattern,",
+                "{pattern,type InstanceRef,type Verb,type PerUser,type Confidential,type CurrentPrincipal,",
+            )
+            .replace(
+                "type State = {",
+                &format!(
+                    r#"type Own = readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}];
+interface Checking {{check:Verb<void>}}
+type Limits = {{limit:PerUser<Confidential<Default<number,{limit}>,Own>>}};
+const check = handler<void,Limits>((_,s)=>{{
+    if (s.limit>10) throw new Error("The limit is too large.");
+}});
+const Limited = pattern<Limits,Checking>((s:PatternState<Limits>)=>({{check:check(s)}}));
+const start = handler<void,State>((_,s)=>{{
+    const guard: InstanceRef<Checking> = Limited({{}});
+    s.guard=guard;
+}});
+type State = {{guard?:InstanceRef<Checking>;"#
+                ),
+            )
+            .replace("s.last=issuer;", "s.last=issuer;\n    const guard = s.guard;\n    if (guard!==undefined) guard.check();")
+            .replace("add:add(s)", "add:add(s),start:start(s)");
+        let mut spaces = Spaces::with(&board, VIEW).await;
+        let started = spaces.direct("start", vec![]).await;
+        assert_eq!(refused(&started), None, "{started:?}");
+        let called = spaces.verb("addOne", []).await;
+        assert_eq!(refused(&called), Some(reason), "{limit}: {called:?}");
+        spaces.count(0.0).await;
+        spaces.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn a_called_verb_can_call_another_instance() {
     let mut spaces = with_counter().await;
