@@ -503,9 +503,13 @@ communicate.
   access adds no limit to a call. The call then depends on the person's access
   when it runs, and not on that session or its key.
 
-  The runtime does not support these calls yet, and refuses them with a class
-  the person is shown: one from a rule, a response, a branch or a replayed
-  event, or from an event with a paired edit. Other exclusions are an
+  A rule calls as the person it runs for (VIEW-90). A rule, a response and
+  a merge record their own outcomes with the calls they make. A branch sends
+  nothing until its events replay at merge. The limits for the replay are
+  those of VIEW-90. Opening either space continues a waiting call, including
+  when the called space opens as a Home.
+
+  The runtime does not support a call from an event with a paired edit, an
   argument that holds a reference, a file, an opaque value, a vector or
   reviewed text, a verb that needs a reviewed gesture, and a space that
   this server does not hold. As after a

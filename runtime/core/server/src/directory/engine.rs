@@ -2807,7 +2807,7 @@ impl Engine {
                                     peer.log_refusals(&self.id, &frame);
                                     let mut ids = peer.ids.lock().unwrap();
                                     let frame = ServerMessage::Frame(frame);
-                                    ids.batch(self.id, &frame, &[]);
+                                    ids.batch(self.id, &frame, &[], peer.verified.mount_moves);
                                     for end in ended {
                                         ids.end(self.id, end.sub_id);
                                     }
@@ -2831,7 +2831,8 @@ impl Engine {
                                 ids.resume(self.id, *head);
                                 Some(sub)
                             } else {
-                                if let Some(compact) = ids.batch(self.id, message, &[])
+                                if let Some(compact) =
+                                    ids.batch(self.id, message, &[], peer.verified.mount_moves)
                                     && peer.verified.mount_reuse
                                     && let ServerMessage::Frame(frame) = message
                                 {

@@ -719,7 +719,11 @@ impl Execution<'_> {
         *labels = std::mem::take(&mut projection.labels);
         let (mut caller, _) = projection.policy.session(&projection.session, 0, labels)?;
         if let Input::Call(call) = calls.input {
-            caller.bind_session_key(call.session_key.into());
+            if let Some(key) = call.session_key {
+                caller.bind_session_key(key.into());
+            } else {
+                caller.clear_session_key();
+            }
         } else if let Input::Verb(_, _, _, Origin::Replay { signer, .. }) = calls.input {
             if let Some(key) = signer {
                 caller.bind_session_key(did(&key).as_str().into());

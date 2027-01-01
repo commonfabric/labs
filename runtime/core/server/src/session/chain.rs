@@ -302,6 +302,8 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    /// Whether the client takes a window whose parent has another ordinal.
+    pub(crate) mount_moves: bool,
     pub(crate) views: commonfabric_core_abi::ViewEncoding,
     /// Whether the browser can show that a sub-pattern is not drawn.
     pub(crate) failed_parts: bool,
@@ -430,6 +432,7 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        mount_moves: false,
         views: Default::default(),
         failed_parts: false,
         called_values: false,
@@ -653,6 +656,7 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        mount_moves: false,
         views: Default::default(),
         failed_parts: false,
         called_values: false,

@@ -3015,9 +3015,14 @@ A refusal by a called space leaves the local writes in place. The tab waits
 for all direct answers. It applies changes to `PerSession` state, such as
 clearing a draft, only if every direct call succeeds.
 
+A rule can call a board while nobody has a page open. A space-wide rule
+uses the current access of the person who created its instance. A branch
+sends calls only when it merges, within the limits of the merging session.
+A pending call keeps its recorded limits across a server restart. A grant to
+read for another person lasts only while the original session is open.
 [XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
 say how labels cross and which calls the runtime does not support yet, such as
-calls from a rule and calls to a space on another server.
+calls to a space on another server.
 
 ## Act on a row that was just created
 
