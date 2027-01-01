@@ -41,7 +41,8 @@ Items below involve real trade-offs, spec gaps, or policy calls. Pure wins are m
 | ~~**Q15**~~ | ~~63 older open PRs (`< #10898`)~~ | **Decided (Approved, Dec 31)** — closing 52 obsolete PRs (`<= #10531`), keeping 11 + `#11165` & `#11472` untouched for Claude | — | Clean PR queue |
 | ~~**Q16**~~ | ~~`#11539` — Deleting a row with a `TrustedActionWrite` field~~ | **Decided (Option A + spec update, Dec 31)** — require declared press & make "deletes are writes" explicit in spec | Unblocks `13.2` + spec clarification | Plan 13 (`13.2`) |
 | ~~**Q17**~~ | ~~`#11539` — `runtime/agent-browsing/` custom label/consent rules~~ | **Decided (Option B if end state comes soon & doesn't limit functionality, Dec 31)** | Drop in `8.7`/`8.8` once standing instructions cover functionality | Plan 8 (`8.7`, `8.8`) |
-| ~~**Q18**~~ | ~~`#11649` — Per-delivery WebSocket DEFLATE (`-52%` wire bytes) vs Option C structural dedup~~ | **Decided (A fine + C also a major perf win, Dec 31)** — `#11692` (C) already merged; sync & verify `#11649` (A) on top! | Combined structural dedup + DEFLATE | Wire bandwidth & CPU |
+| ~~**Q18**~~ | ~~`#11649` — Per-delivery WebSocket DEFLATE (`-52%` wire bytes) vs Option C structural dedup~~ | **Decided (A fine + C also a major perf win, Dec 31)** — `#11692` (C) already merged; `#11649` (A) synced & green (`105e9a73c0`)! | Combined structural dedup + DEFLATE | Wire bandwidth & CPU |
+| **Q19** | **Q13 Follow-Up (`plan-upgrades.md` Q10 & Q15): Heavy tracking machinery vs lightweight warnings** | **OPEN — Needs Berni's call (Dec 31)** | **Option A (Recommended — Lightweight warnings for both)** | Upgrade UX without ~2k–3.5k lines of tracking machinery |
 
 ---
 
@@ -383,6 +384,23 @@ const clearOld = handler<{}, State>((_, s) => {
 - **Option C (Recommended if we want zero BREACH surface) — Hold `#11649` and eliminate the 240 repeated placement/update structures structurally (ID interning / template delta encoding) without general DEFLATE:**
   - *User impact:* Shrinks Battleship Ready (`91 KB` of 240 placements + 240 updates), Bar 42, and Line 4 directly at the protocol level with zero compression side channel and lower server CPU (no zlib work on loopback, where `#11649` added ~10–15 ms on Battleship Ready).
 - **Why the spec does not already answer it:** `docs/development/runtime-layers.md` classifies browser/network length and timing side channels as open problems (CFC §14.3) rather than hard kernel rules, so accepting vs avoiding single-frame TLS compression is a product/security trade-off.
+
+</details>
+
+<details>
+<summary><strong>Q19 (OPEN) — Q13 Follow-Up: <code>plan-upgrades.md</code> Q10 (1-day deleted-field recovery) &amp; Q15 (breaking-call warnings) exceed the lightweight-machinery guardrail</strong></summary>
+
+**Context (W123 assessment against `a5a44ae7dc`):** You asked us to come back if Q10 or Q15 required a lot of extra tracking machinery. Both full versions do:
+1. **Q10 (1-day deleted-field recovery):** Today the compiler permanently retires removed field numbers (`runtime/core/compiler/src/lock.rs`), and the store trims retired history/blobs by existing pins. Supporting 24-hour automatic value restoration without leaking across membership changes requires **~700–1,500 lines** of durable removal records, expiry/retention pins for values/references/child partitions, unchanged-declaration matching, atomic restore to fresh field numbers, and historical reader-membership evidence (identical labels alone miss membership changes).
+2. **Q15 (Complete warnings for breaking connected patterns):** `XSPACE-37` already allows some mismatched argument names, warns at preview/save, and returns `plan-changed` at call time, while `store/src/instances/upgrade.rs::visit` only walks local retained bindings (it cannot enumerate callers holding references in arbitrary rows, other spaces, or other servers, and pending calls in `store/src/calls.rs` vanish on settlement). Full warnings require **~1,000–2,000+ lines** plus a new cross-server incoming-reference registration/expiry/visibility protocol.
+
+- **Option A (Recommended — Lightweight version for both):**
+  - *Q10:* Warn at preview and save that removing a field drops its values and re-adding starts from defaults (no automatic 24-hour recovery machinery).
+  - *Q15:* Limit save-time breaking-call warnings to known same-space verb bindings, report other mismatches visibly at call time (`plan-changed`), and retain all evidence/role/stored-data checks.
+  - *User impact:* Clear save-time warnings with zero hidden cross-server tracking or retention state; accidental field removal relies on space history/undo rather than automatic 24-hour re-hydration.
+- **Option B (Build the full machinery for Q10 and/or Q15):**
+  - *User impact:* Automatic 24-hour field restoration and/or cross-space/server caller impact warnings, at the cost of ~2,000–3,500 lines of new retention and reference-registration state.
+- **Why the spec does not already answer it:** Safety invariants (no silent leak on restore, visible `plan-changed` failure on broken calls) are settled; this is purely a complexity-vs-ergonomics trade-off on upgrade tooling.
 
 </details>
 
