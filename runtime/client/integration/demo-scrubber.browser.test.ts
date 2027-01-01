@@ -10,6 +10,7 @@ import { commitGesture } from "../scripts/browser-transfers.ts";
 import {
   decodeClientMessage,
   decodeServerMessage,
+  type Reason,
 } from "../src/protocol/mod.ts";
 import { chrome, unitOnly, withShell } from "./browser.ts";
 
@@ -17,7 +18,8 @@ import { chrome, unitOnly, withShell } from "./browser.ts";
 function observe(page: Page, errors: string[]) {
   const subscriptions: (bigint | undefined)[] = [];
   const positions: bigint[] = [];
-  const events: (bigint | undefined)[] = [];
+  const events: { branch: bigint | undefined; id: string }[] = [];
+  const refused: { id: string; reason: Reason }[] = [];
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
   });
@@ -28,7 +30,9 @@ function observe(page: Page, errors: string[]) {
       if (typeof payload === "string") return;
       const message = decodeClientMessage(new Uint8Array(payload));
       if (message.kind === "subscribe") subscriptions.push(message.branch);
-      if (message.kind === "event") events.push(message.branch);
+      if (message.kind === "event") {
+        events.push({ branch: message.branch, id: message.clientEventId });
+      }
     });
     socket.on("framereceived", ({ payload }) => {
       if (typeof payload === "string") {
@@ -42,12 +46,16 @@ function observe(page: Page, errors: string[]) {
       if (message.kind === "frame") {
         for (const denial of message.refusals ?? []) errors.push(denial.code);
         for (const outcome of message.outcomes) {
-          if (outcome.kind !== "committed") errors.push(Deno.inspect(outcome));
+          if (outcome.kind === "refused") {
+            refused.push({ id: outcome.clientEventId, reason: outcome.reason });
+          } else if (outcome.kind !== "committed") {
+            errors.push(Deno.inspect(outcome));
+          }
         }
       }
     });
   });
-  return { subscriptions, events, positions };
+  return { subscriptions, events, positions, refused };
 }
 
 const button = (page: Page, name: string) =>
@@ -81,10 +89,29 @@ async function exercise(owner: Page, origin: string) {
   const peer = await owner.context().browser()!.newPage();
   const errors: string[] = [];
   const wire = observe(owner, errors);
-  observe(peer, errors);
+  const peerWire = observe(peer, errors);
   const pages = [owner, peer];
   const resume = owner.getByLabel("Resume branch");
   const click = (name: string) => button(owner, name).click();
+
+  // A branch records an attempt to write an authored row but leaves it
+  // unchanged (LABEL-112). A merge runs the event on the main line (LIFE-23).
+  async function authored(
+    name: string,
+    branch: bigint | undefined,
+    count: number,
+  ) {
+    const previous = wire.events.at(-1)?.id;
+    await click(name);
+    const changes = count === 1 ? "1 local change" : count + " local changes";
+    await owner.getByText(new RegExp(changes + "$")).waitFor();
+    expect(wire.events.at(-1)?.branch).toBe(branch);
+    expect(wire.events.at(-1)?.id).not.toBe(previous);
+    expect(wire.refused.splice(0)).toEqual([{
+      id: wire.events.at(-1)?.id,
+      reason: { class: "unsupported", case: "branch" },
+    }]);
+  }
 
   /** Captures a fresh baseline at the preceding retained position. */
   async function rewind() {
@@ -138,8 +165,8 @@ async function exercise(owner: Page, origin: string) {
       await text(page, comment).waitFor();
     }
 
-    // Reloads and branch closure can add history positions after a post.
-    const beforePost = async (body: string) => {
+    // Reloads and branch closure can add history positions after a change.
+    const beforeText = async (body: string) => {
       let branch = await rewind();
       while (await text(owner, body).count()) {
         expect(Number(await slider(owner).inputValue())).toBeGreaterThan(0);
@@ -147,7 +174,7 @@ async function exercise(owner: Page, origin: string) {
       }
       return branch;
     };
-    await beforePost(comment);
+    await beforeText(comment);
     await text(peer, comment).waitFor();
     await rewind();
     await commitGesture(first, () => click("Preview"));
@@ -162,16 +189,14 @@ async function exercise(owner: Page, origin: string) {
     await button(owner, "Preview").waitFor();
     expect(await resume.locator("option").count()).toBe(1);
 
-    const branch = await beforePost(comment);
+    const branch = await beforeText(comment);
     const drafts = ["Try the raised bed.", "Leave space for chives."];
-    for (const draft of drafts) {
+    for (const [index, draft] of drafts.entries()) {
       await area(owner, "Comment").fill(draft);
-      await commitGesture(first, () => click("Post comment"));
-      await text(owner, draft).waitFor();
-      expect(wire.events.at(-1)).toBe(branch);
-      expect(await text(peer, draft).count()).toBe(0);
+      await authored("Post comment", branch, index + 1);
+      expect(await area(owner, "Comment").inputValue()).toBe(draft);
+      for (const page of pages) expect(await text(page, draft).count()).toBe(0);
     }
-    await owner.getByText(/2 local changes/).waitFor();
     await click("Merge onto main");
     await ready(owner);
     expect(
@@ -180,7 +205,7 @@ async function exercise(owner: Page, origin: string) {
     for (const page of pages) {
       for (const body of [comment, ...drafts]) await text(page, body).waitFor();
     }
-    await beforePost(drafts[1]);
+    await beforeText(drafts[1]);
     await text(owner, drafts[0]).waitFor();
     const recover = "Recover space to this point";
     for (const approve of [false, true]) {
@@ -210,30 +235,39 @@ async function exercise(owner: Page, origin: string) {
     const green = "Noodles: 1 green, 0 yellow, 0 red";
     const red = "Noodles: 0 green, 0 yellow, 1 red";
     await text(peer, green).waitFor();
-    const vote = await rewind();
-    await text(owner, "Noodles: 0 green, 0 yellow, 0 red").waitFor();
-    await commitGesture(poll, () => click("red"));
-    await text(owner, red).waitFor();
+    const options = await beforeText(green);
+    const empty = "Noodles: 0 green, 0 yellow, 0 red";
+    await text(owner, empty).waitFor();
+    await input.fill("Rice");
+    await commitGesture(poll, () => input.press("Enter"));
+    await text(owner, "Rice").waitFor();
     await text(peer, green).waitFor();
-    expect(wire.events.at(-1)).toBe(vote);
+    expect(wire.events.at(-1)?.branch).toBe(options);
+    expect(await text(peer, "Rice").count()).toBe(0);
     await click("Return to live");
     await text(owner, green).waitFor();
+    expect(await text(owner, "Rice").count()).toBe(0);
     const restored = await open(owner);
-    await resume.selectOption(String(vote));
-    await text(owner, red).waitFor();
-    expect(wire.subscriptions.at(-1)).toBe(vote);
+    await resume.selectOption(String(options));
+    await text(owner, "Rice").waitFor();
+    expect(wire.subscriptions.at(-1)).toBe(options);
     expect(wire.positions.at(-1)).toBe(1n);
-    await commitGesture(restored, () => click("red"));
-    await text(owner, "Noodles: 0 green, 0 yellow, 0 red").waitFor();
-    await text(peer, green).waitFor();
+    await input.fill("Soup");
+    await commitGesture(restored, () => input.press("Enter"));
+    await text(owner, "Soup").waitFor();
+    expect(await text(peer, "Soup").count()).toBe(0);
     await click("Discard");
     await ready(owner);
-    for (const page of pages) await text(page, green).waitFor();
+    for (const page of pages) {
+      await text(page, green).waitFor();
+      expect(await text(page, "Rice").count()).toBe(0);
+      expect(await text(page, "Soup").count()).toBe(0);
+    }
     expect(await resume.locator("option").count()).toBe(1);
-    // Replay an authorized vote against the current ballot on main.
-    await rewind();
-    await commitGesture(restored, () => click("red"));
-    await text(owner, red).waitFor();
+    const vote = await beforeText(green);
+    await text(owner, empty).waitFor();
+    await authored("red", vote, 1);
+    await text(owner, empty).waitFor();
     await text(peer, green).waitFor();
     await click("Merge onto main");
     await ready(owner);
@@ -247,6 +281,8 @@ async function exercise(owner: Page, origin: string) {
     );
     await Promise.all(pages.map((page) => page.close()));
     expect(errors).toEqual([]);
+    expect(wire.refused).toEqual([]);
+    expect(peerWire.refused).toEqual([]);
   } catch (error) {
     console.error(errors, wire);
     for (const page of pages) {

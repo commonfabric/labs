@@ -73,6 +73,9 @@ export const displayControls = (state: Picked) => {
       <cf-progress value="60" />
       {/* @ts-expect-error A progress bar takes no minimum. */}
       <cf-progress min={1} />
+      <cf-tones notes="440" />
+      {/* @ts-expect-error Only a listener chooses whether tones are muted. */}
+      <cf-tones notes="440" muted />
       {/* @ts-expect-error The actions are revealed or not. */}
       <cf-hover-reveal revealed="always" />
       {/* @ts-expect-error A list item's click carries no value. */}

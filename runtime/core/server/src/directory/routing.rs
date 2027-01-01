@@ -158,7 +158,7 @@ pub(crate) struct Peer {
     pub session: Session,
     /// Whether the server holds this session itself ([`Self::detached`]).
     pub(super) detached: bool,
-    pub(super) columns: Arc<Mutex<super::application::SessionColumns>>,
+    pub(super) columns: Arc<Mutex<super::application::SessionValues>>,
     pub(super) reviews: Mutex<BTreeMap<String, super::gesture::ReviewNonce>>,
     pub(super) sent_calls: Mutex<super::application::SentCalls>,
     resolved: Mutex<crate::resolve::SessionIds>,
@@ -247,6 +247,15 @@ fn remember_refused(
 }
 
 impl Peer {
+    /// Whether this session received every identifier that `event` names.
+    pub(super) fn permits_event(&self, event: &crate::protocol::EventMessage) -> bool {
+        let partition = crate::exec_core::partition(self.session.principal);
+        self.ids
+            .lock()
+            .expect("session identifiers")
+            .permits(event, partition)
+    }
+
     /// The space `request` acts on, finding a subscription's in this
     /// session's own subscriptions, or `None` if it names none.
     pub(crate) fn space_of(&self, request: &Request) -> Option<Vec<u8>> {
@@ -1211,7 +1220,7 @@ impl Provisional {
                 && writer.direct()
                 && writer.access(live) == edit.role
                 && edit.role.is_some_and(Role::can_write)
-                && writer.ids.lock().unwrap().permits(&edit.message)
+                && writer.permits_event(&edit.message)
             {
                 setters.push(setter);
             }
@@ -6616,7 +6625,7 @@ impl Shared {
                 if branch.is_none()
                     && m.plan.is_some()
                     && !mounted_input
-                    && !peer.ids.lock().unwrap().permits(m)
+                    && !peer.permits_event(m)
                     && (!hidden()
                         && live
                             .reader
@@ -6782,7 +6791,10 @@ impl Shared {
                 };
                 // The frame settles the event together with its values, and the
                 // page then passes over the plain answer (CLIENT-54).
-                let kept = committed.and_then(|r| Some((r, self.answers.find(&asked)?)));
+                let kept = committed.and_then(|r| {
+                    let kept = self.answers.find(&asked)?;
+                    Some((r, kept.for_session(&peer.verified)))
+                });
                 if let Some((receipt, kept)) = kept {
                     slot.update(|live| live.answer_again(peer, kept, receipt))?;
                     if let Some(bytes) = settled {
@@ -11414,9 +11426,12 @@ export const Work = pattern((s: PatternState<State>) => {
             shared.rules_rest(consumer).await;
             spin_probe_zero_admits(&gate, &name(5), "case 5 sealed mid-window mark").await;
             assert!(hook_ran.load(Ordering::SeqCst));
-            assert_eq!(shared.catalog.pending_rules(None)?.len(), 2);
+            // The rules of each space run on their own, so the sealed space
+            // does not hold back those of `live`.
+            shared.rules_rest(live).await;
+            assert_eq!(shared.catalog.pending_rules(None)?.len(), 1);
             assert_eq!(shared.completed_rule_count(cut, consumer), 0);
-            assert_eq!(shared.completed_rule_count(cut, live), 0);
+            assert_eq!(shared.completed_rule_count(cut, live), 1);
 
             gate.table.forget(&name(5));
             wait_tasks_idle(shared, "case 5 settle after forget").await;
@@ -13343,7 +13358,7 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
                 plan: Some(opening.plan_hash),
                 ..setter_message(1, "item")
             })?;
-            assert_eq!(peer.columns.lock().unwrap().len(), 1);
+            assert_eq!(peer.columns.lock().unwrap().columns.len(), 1);
             invoke(crate::protocol::EventMessage {
                 space: id.to_vec(),
                 instance: space.to_vec(),
@@ -13354,7 +13369,7 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
                 .unwrap(),
                 ..setter_message(2, "")
             })?;
-            assert!(peer.columns.lock().unwrap().is_empty());
+            assert!(peer.columns.lock().unwrap().columns.is_empty());
             Ok(())
         })
     }
@@ -16990,6 +17005,7 @@ export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
                 },
                 target: look.then_some(Target::Refresh),
                 causes: Default::default(),
+                spare_values: Default::default(),
                 session_values: TabValues {
                     fields: look
                         .then(|| ((session.clone(), open), value))
@@ -29376,6 +29392,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     target: None,
                     causes: Default::default(),
                     session_values: Default::default(),
+                    spare_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
                     provenance: Default::default(),

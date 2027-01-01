@@ -44,6 +44,11 @@ pub(super) struct Waiting {
     pub values: Vec<Kept>,
     pub lists: Lists,
 
+    /// Whether the handler can call another instance. `tab` then has the values
+    /// of all instances of the space in this tab at the time of the press.
+    pub calls: bool,
+    pub tab: Vec<SessionOverlay>,
+
     /// The fields of the tab that its handler reads, and those that it can
     /// change.
     pub read: Vec<FieldUse>,
@@ -81,7 +86,7 @@ impl Waiting {
     /// Takes over what an answer says about other presses and about rows.
     pub fn settle(&mut self, rejected: &PlanMap<Vec<u8>, Reason>, rekeys: &PlanMap<Id, Id>) {
         self.over |= (self.repeats.as_ref()).is_some_and(|id| rejected.contains_key(id));
-        for overlay in &mut self.lists.edits {
+        for overlay in self.lists.edits.iter_mut().chain(&mut self.tab) {
             rekey_edits(&mut overlay.edits, rekeys);
         }
         let shown = self.shown.iter_mut().map(|(_, value)| value);
@@ -102,11 +107,18 @@ impl Waiting {
         lost: &PlanSet<Id>,
         public: &TimedLabel,
     ) {
-        if lost.is_empty()
-            || event.ordinal >= u64::from(self.number)
-            || (&event.space, &event.instance, event.plan)
-                != (&self.space, &self.instance, self.plan)
-        {
+        if lost.is_empty() || event.ordinal >= u64::from(self.number) {
+            return;
+        }
+        let mut in_tab = lost.clone();
+        for overlay in &mut self.tab {
+            if overlay.ordinal > event.ordinal
+                && overlay.belongs(&event.space, &event.instance, event.lineage)
+            {
+                matching::forget_rows(plan, &mut overlay.edits, &mut in_tab, public);
+            }
+        }
+        if (&event.space, &event.instance, event.plan) != (&self.space, &self.instance, self.plan) {
             return;
         }
         let mut removed = lost.clone();
@@ -136,9 +148,14 @@ impl Waiting {
 
     /// Follows what an answer did to the values that the press uses.
     pub fn follow(&mut self, answered: &SessionOverlay) {
-        if answered.ordinal >= u64::from(self.number)
-            || (&answered.space, &answered.instance, answered.plan)
-                != (&self.space, &self.instance, self.plan)
+        if answered.ordinal >= u64::from(self.number) {
+            return;
+        }
+        if self.calls && answered.space == self.space {
+            BrowserCore::apply_answer(&mut self.tab, answered.clone());
+        }
+        if (&answered.space, &answered.instance, answered.plan)
+            != (&self.space, &self.instance, self.plan)
         {
             return;
         }
@@ -373,6 +390,63 @@ pub(super) fn shows<'a>(
 }
 
 impl BrowserCore {
+    /// Keeps a press until the `earlier` ones have their answers. A preview only
+    /// says so.
+    pub(super) fn hold<R>(
+        &mut self,
+        mut press: Waiting,
+        earlier: Vec<Vec<u8>>,
+        preview: bool,
+        publish: impl FnOnce(Submission) -> Result<R, Refusal>,
+    ) -> Result<R, Refusal> {
+        if press.repeats.is_none() {
+            let events =
+                (self.pending.iter()).map(|event| (&event.id, &event.control, event.args.first()));
+            let others = (self.waiting.iter())
+                .map(|other| (&other.id, &other.control, Some(&other.argument)));
+            press.repeats = (events.chain(others))
+                .find(|(id, place, sent)| {
+                    earlier.contains(id)
+                        && **place == press.control
+                        && sent.is_some_and(|sent| *sent.value == *press.argument.value)
+                })
+                .map(|(id, ..)| id.clone());
+        }
+        press.earlier.clone_from(&earlier);
+        let reply = publish(Submission {
+            wait: Some(Wait {
+                subscription: press.subscription,
+                number: press.number,
+                id: press.id.clone(),
+                repeats: press.repeats.is_some(),
+                earlier,
+            }),
+            ..Default::default()
+        })?;
+        if !preview {
+            self.last_event = self.last_event.max(press.number);
+            let at = (self.waiting.iter()).position(|other| other.number > press.number);
+            self.waiting.insert(at.unwrap_or(self.waiting.len()), press);
+        }
+        Ok(reply)
+    }
+
+    /// The waiting presses of the space that `press` must not overtake because
+    /// one of the two calls another instance. What a called verb uses is not
+    /// known here.
+    pub(super) fn behind_calls(&self, press: &Waiting) -> Vec<Vec<u8>> {
+        let others = self.waiting.iter().filter(|other| {
+            other.number < press.number
+                && other.space == press.space
+                && (other.calls || press.calls)
+                && match (&other.footprint, &press.footprint) {
+                    (Some(a), Some(b)) => !a.independent(b),
+                    _ => true,
+                }
+        });
+        others.map(|other| other.id.clone()).collect()
+    }
+
     /// The earlier presses that can still change what `press` uses, and the
     /// values in [`Waiting::sent`] that they can change.
     #[cfg_attr(target_arch = "wasm32", inline(never))]

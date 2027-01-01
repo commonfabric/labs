@@ -1709,10 +1709,15 @@ impl Lower<'_, '_> {
                 } else {
                     StorageClass::Column
                 };
-                let ty = self.scalar(match &f.ty {
+                let held = match &f.ty {
                     Ty::Optional(t) if row.collection.is_some() => t,
                     Ty::Optional(t) => writable_input(&f.ty).unwrap_or(t),
                     Ty::Writable(t) => t,
+                    other => other,
+                };
+                let optional = optional || matches!(held, Ty::Optional(_));
+                let ty = self.scalar(match held {
+                    Ty::Optional(t) => t,
                     other => other,
                 })?;
                 if optional && !attribute_present(f) && attribute(f, "Default").is_some() {
