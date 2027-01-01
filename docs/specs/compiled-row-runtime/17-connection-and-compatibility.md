@@ -135,7 +135,8 @@ named features.
   new name, and this specification lists it. No message carries a number
   that the two sides compare to decide compatibility. The fixed header of a
   frame and the name of the transport's subprotocol identify the encoding of
-  CONN-2. They are the same for every feature and are not such a number.
+  CONN-2. Socket compression (SERVER-8) wraps that same encoding and is
+  independent of the features each session negotiates.
   Signed sessions list `d52` and require `d52-compact`. For a reviewed
   template action, the review path carries the subscription and view IDs
   followed by the UTF-8 JSON confirmation payload. The server confirms

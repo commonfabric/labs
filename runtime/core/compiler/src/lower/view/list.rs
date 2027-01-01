@@ -1631,6 +1631,9 @@ impl<'a> Lower<'a, '_> {
             }
         }
         self.pipeline_labels(query, &mut pipe);
+        if count {
+            self.notice_total(f, window, e.span());
+        }
         *f = Frame::empty(&f.file, f.id, true);
         let ty = if mapped {
             edge.row_type
@@ -2827,6 +2830,7 @@ impl<'a> Lower<'a, '_> {
         }
         self.sinks.push(Sink {
             write: false,
+            membership: false,
             observes_replaced: false,
             direct: None,
             destination: Trace::new(),

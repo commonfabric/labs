@@ -200,6 +200,9 @@ impl<'a> Lower<'a, '_> {
         if self.output_captures(frame, expression)? {
             return Ok(false);
         }
+        if terminal == "count" {
+            self.notice_total(frame, source, expression.span());
+        }
         let mut frame = frame.clone_with_budget(self.graph.budget)?;
         let rel = &self.plan.relations[&relation];
         let row_type = rel.row_type;
@@ -433,6 +436,7 @@ impl<'a> Lower<'a, '_> {
         });
         self.sinks.push(Sink {
             write: false,
+            membership: false,
             observes_replaced: false,
             direct: None,
             destination: Trace::new(),

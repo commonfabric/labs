@@ -23,6 +23,7 @@ import {
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { browserFrame } from "../../client/scripts/browser-transfers.ts";
 import {
   chrome,
   type Page,
@@ -382,7 +383,7 @@ async function routeSessions(page: Page, server: string, network: Network) {
         return;
       }
       if (session.chain && session.chain === network.withheld) {
-        const bytes = new Uint8Array(message as Buffer);
+        const bytes = browserFrame(message as Buffer);
         if (network.answered && bytes[5] === 25) {
           answer = decodeSettled(bytes);
           return;
@@ -1676,7 +1677,7 @@ async function exerciseLinks(
   page.on("websocket", (socket) => {
     socket.on("framereceived", ({ payload }) => {
       if (typeof payload !== "string") {
-        deliveries.push(new TextDecoder().decode(payload));
+        deliveries.push(new TextDecoder().decode(browserFrame(payload)));
       }
     });
   });
@@ -1921,7 +1922,7 @@ async function exerciseNewRow(page: Page, address: string, server: string) {
     const upstream = route.connectToServer();
     upstream.onMessage((message) => {
       if (silent) return;
-      const bytes = new Uint8Array(message as Buffer);
+      const bytes = browserFrame(message as Buffer);
       const reply = refuses && hasRoute(bytes[5])
         ? decodeServerMessage(bytes)
         : undefined;

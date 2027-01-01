@@ -348,18 +348,18 @@ pub(crate) fn build(
     let file = &req.entry;
     let error = |rule: &str, msg: String| Error::error(file, rule, msg);
     let reachable = lock::reachable(graph.analysis, file);
-    if let Some((module, start)) = graph
+    if let Some(((module, start), policy)) = graph
         .facts
         .decorated_records
         .iter()
-        .find(|(module, _)| reachable.contains(module.as_str()))
+        .find(|((module, _), _)| reachable.contains(module.as_str()))
     {
         return Err(Error::at(
             module,
             &req.modules[module],
             *start as usize,
             "PLAN-50",
-            "apply policies and scope to individual fields",
+            crate::advice::unsupported(policy, "the whole record"),
         ));
     }
     let mut decl = Declarations::default();
@@ -629,7 +629,7 @@ pub(crate) fn build(
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
         let declared = Span::new(origin.1, origin.1);
-        l.schema(&root, rows)
+        l.schema(&root, rows, &origin.0, declared)
             .map_err(|error| l.locate(&origin.0, declared, error))?;
         if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
             if !handlers.is_empty() {
@@ -854,7 +854,7 @@ pub(crate) fn build(
         l.notices.sort();
         l.notices.dedup();
         let controls = (l.private_texts, l.undisclosed);
-        lowered.push((root, l.plan, l.pending, flows, l.notices, controls));
+        lowered.push((root, l.plan, l.pending, flows, l.notices, controls, origin));
     }
     // The plan of a parent holds its child's hash. Settle the indexes of every
     // plan before the first one is hashed.
@@ -869,7 +869,9 @@ pub(crate) fn build(
     let mut links = vec![];
     let mut installed = Map::<String, InstalledPlan>::new();
     let mut primary = None;
-    for (root, mut plan, pending, flows, mut diagnostics, controls) in lowered.into_iter().rev() {
+    for (root, mut plan, pending, flows, mut diagnostics, controls, origin) in
+        lowered.into_iter().rev()
+    {
         let (private_texts, mut undisclosed) = controls;
         let mut targets = Set::new();
         for (id, child) in pending {
@@ -957,7 +959,16 @@ pub(crate) fn build(
                 Some(control) => Error { message, ..control },
                 None => error("LANG-122", message),
             },
-            (e, _) => error("PLAN-7", format!("invalid executable: {e:?}")),
+            (emit::EmitError::Encoding(e), _) => error(
+                "PLAN-7",
+                format!("Cannot encode the plan for {root} ({e:?})"),
+            ),
+            (emit::EmitError::Invalid(e), _) => graph.error(
+                &origin.0,
+                Span::new(origin.1, origin.1),
+                "PLAN-7",
+                crate::advice::invalid(&root, e),
+            ),
         })?;
         if let Some(blank) = blank {
             return Err(blank);
