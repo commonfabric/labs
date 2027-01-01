@@ -23,6 +23,10 @@ T-VIEW-32
 # eligible reads with copies under CF_CHECK_LOADS.
 T-VIEW-33
 
+# Queries, views, and rules: a lookup gives the result of the full pass. Run by
+# exec/tests/execution/filters.rs.
+T-VIEW-34
+
 # Client and rendering: native host, web views that only draw, and widgets.
 T-CLIENT-33
 T-CLIENT-34
@@ -164,6 +168,10 @@ T-TOOL-18
 
 # Who has a value that somebody stored in a private place.
 T-LABEL-46
+
+# What a failed call shows (LABEL-132). Run by
+# server/tests/support/failed_calls.rs.
+T-LABEL-47
 
 # Connection and compatibility: connecting again, and answers the client does
 # not know (CONN-27, CONN-28).

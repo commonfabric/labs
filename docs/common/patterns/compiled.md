@@ -1926,7 +1926,12 @@ unambiguously, so use distinct interfaces for separate collections.
   `interface Note { lesson: Lesson; body: string }`, append
   `s.notes.push({ lesson, body })` and read
   `s.notes.filter((n) => n.lesson === lesson)`. The same comparison works for
-  `PerUser` and `Confidential` collections.
+  `PerUser` and `Confidential` collections. On readable `PerSpace` lists, the server
+  can use a lookup for comparisons with `===` on text, principals, references
+  and flags, including conditions joined with `&&` or `||`. It tests every
+  row if it cannot prove that skipping rows preserves the result, labels and
+  fuel. A filter followed by `.length`, and calls to `.find` or `.some` on the
+  list itself, still test the whole list.
   [Budget Tracker](../../../patterns/apps/budget-tracker/confidential.tsx) links
   each user's notes to shared expenses and marks the description confidential.
 
@@ -2497,6 +2502,14 @@ If the creator loses membership or access to the instance, the next person
 who can read the instance and makes a change can see a due call fail with
 `creator-lost-access`. That key keeps the error. Other keys can run once
 the creator has access again.
+
+The events that calls send can make other calls due, and an agent can change
+data that starts the next agent. A chain of calls ends after 32 steps. The next
+call is not sent, and its `error` says that the count starts again when a person
+acts. Show `error` where the person sees the call, so that they learn why the
+work stopped. An agent that adds many rows is one step in the chain of each row.
+A run and its children keep the count when they act and when the run returns
+its result. A model or service response starts a new count.
 
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:
