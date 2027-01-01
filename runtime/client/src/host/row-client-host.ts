@@ -531,6 +531,8 @@ export class RowClientHost {
   #drainingDeferredFrame = false;
   #running = false;
   #inFlight: Promise<void> | undefined;
+  /** The core's reply about called values, for which the queue does not wait. */
+  #calledValuesReply: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
   #connected = false;
   /** Whether the core sends the values of called instances (CLIENT-53). */
@@ -1821,12 +1823,13 @@ export class RowClientHost {
       this.#options.transport.close();
       this.#renderer.dispose();
 
-      if (this.#inFlight) {
+      const inFlight = this.#inFlight ?? this.#calledValuesReply;
+      if (inFlight) {
         // An owned worker can terminate now. A caller-owned core needs its
         // current entry to settle before it can release the session.
         if (!releaseCore) {
           const unsubscribe = () => this.#unsubscribeSession();
-          this.#inFlight.then(unsubscribe, unsubscribe).catch((error) => {
+          inFlight.then(unsubscribe, unsubscribe).catch((error) => {
             onError?.(error);
           });
         }
@@ -2113,7 +2116,13 @@ export class RowClientHost {
           () => core.deliver(control.finishMessage()),
           () => {},
         );
-        if (reply) reply.catch((error) => this.#fail(error));
+        if (!reply) return;
+        const settled = reply.catch((error) => this.#fail(error)).then(() => {
+          if (this.#calledValuesReply === settled) {
+            this.#calledValuesReply = undefined;
+          }
+        });
+        this.#calledValuesReply = settled;
       });
     }
     // The initial subscription belongs to the journal's boot sequence.

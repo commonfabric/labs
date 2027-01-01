@@ -2882,6 +2882,24 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("releases a caller's core after its answer about called values", async () => {
+      const reply = Promise.withResolvers<Bytes>();
+      const f = fixture(undefined, {
+        callerOwnedCore: true,
+        calledValuesReply: reply.promise,
+      });
+      f.show();
+      f.transport.setConnected(false);
+      f.transport.welcome = welcome(["base", "called-values"]);
+      f.transport.setConnected(true);
+      await f.host.close();
+      expect(f.targets).toEqual([]);
+      reply.resolve(success());
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.targets.map(({ kind }) => kind)).toEqual(["session"]);
+      expect(f.errors).toEqual([]);
+    });
+
     it("ends the session if the core fails on the message about called values", async () => {
       const reply = Promise.withResolvers<Bytes>();
       const f = fixture(undefined, { calledValuesReply: reply.promise });
