@@ -512,11 +512,11 @@ async fn ordinary_session_handler_sends_zero_peer_frames() {
 import {pattern, handler, UI, type Default, type PerSpace, type PerSession, type PatternState} from "@commonfabric/pattern-language";
 type State = {
     count: PerSpace<Default<number,0>>;
-    hidden: PerSpace<Default<number,0>>;
+    hidden: PerSpace<Default<{rank:number}[],[]>>;
     draft: PerSession<Default<string,"draft">>;
 };
 const draft = handler<void,State>((_,s)=>{s.draft="private";});
-const hide = handler<void,State>((_,s)=>{s.hidden=1;});
+const hide = handler<void,State>((_,s)=>{s.hidden.push({rank:1});});
 const bump = handler<void,State>((_,s)=>{s.count=s.count+1;});
 export const Board=pattern((s:PatternState<State>)=>({
     [UI]:<div>
