@@ -13,7 +13,7 @@ import {
   parseDid,
   proveOpen,
   proveRenewal,
-  type SigningKey,
+  type SessionKey,
   verifyWelcome,
 } from "../identity/mod.ts";
 import {
@@ -27,6 +27,12 @@ import {
   signSave,
 } from "../trusted/interaction.ts";
 import { rememberServerKey, welcomeServerKey } from "./session-sockets.ts";
+import {
+  bindSigningQueue,
+  closeInOrder,
+  SigningQueue,
+  signingQueue,
+} from "./signing-queue.ts";
 import { baselineMode } from "../protocol/binary.ts";
 import {
   type Bytes,
@@ -44,6 +50,8 @@ import {
   encodeResolution,
   type EndSession,
   type EventMessage,
+  eventProvenance,
+  invitesBack,
   openKeys,
   outcomeQuery,
   type Positions,
@@ -59,7 +67,10 @@ import {
 export function decodeRowDelivery(bytes: Bytes) {
   if (bytes[5] === 43) {
     const failure = decodeFailure(bytes);
-    if (failure.reason !== "stale-render") throw new Error(failure.reason);
+    const { reason } = failure;
+    if (reason !== "stale-render" && reason !== "unknown") {
+      throw new Error(reason);
+    }
     return {
       kind: "frame" as const,
       seq: failure.seq,
@@ -70,7 +81,7 @@ export function decodeRowDelivery(bytes: Bytes) {
       outcomes: [{
         clientEventId: failure.clientEventId.toHex(),
         kind: "rejected" as const,
-        reason: { class: "stale-render" as const },
+        reason: { class: reason },
       }],
     };
   }
@@ -84,7 +95,7 @@ export function decodeRowDelivery(bytes: Bytes) {
 
 /** Credentials and capabilities fixed for the lifetime of a socket. */
 export interface SessionOptions {
-  key: SigningKey;
+  key: SessionKey;
   /** SPACE-1 public keys retained by the trusted host for shared spaces. */
   spaceKeys?: readonly Bytes[];
   /** Pinned deployment identity DID. */
@@ -101,7 +112,8 @@ export interface SessionOptions {
   onEnd?: (message: EndSession) => void;
 }
 
-type Invocation = EventMessage | SavePattern;
+/** A write that the session signs for its space. */
+export type Invocation = EventMessage | SavePattern;
 
 interface Write {
   invocation: Invocation;
@@ -111,6 +123,13 @@ interface Write {
 interface Lookup {
   space: string;
   ready: PromiseWithResolvers<void>;
+}
+
+/** The server cannot open the space of a write now, so its key is not known. */
+class SpaceClosed extends Error {
+  constructor(readonly retryAfterMs: number) {
+    super("The space cannot be opened now");
+  }
 }
 
 /** Checks a SPACE-1 key against the digest used for routing. */
@@ -130,13 +149,16 @@ class SocketSigner {
   readonly #pending = new Map<number, Lookup>();
   readonly #authority: string;
   #request = 0xffff_ffff;
-  #seq = 0n;
+  readonly queue = new SigningQueue();
   skipped?: (seq: bigint) => void;
+
+  /** The number of events and saves that wait for signing coordinates. */
+  held = 0;
 
   constructor(
     readonly socket: WebSocket,
     readonly binding: Session,
-    readonly key: SigningKey,
+    readonly key: SessionKey,
     keys: readonly Bytes[],
     readonly deployment?: string,
     authority?: string,
@@ -146,10 +168,6 @@ class SocketSigner {
     for (const publicKey of [key.publicKey, ...keys]) {
       this.spaces.set(didFromPublicKey(publicKey), publicKey.slice());
     }
-  }
-
-  nextSequence() {
-    return ++this.#seq;
   }
 
   /** Consumes only private lookups. Public replies continue to the requester. */
@@ -175,12 +193,15 @@ class SocketSigner {
         if (reply.reservedPlan) this.#plans.set(space, reply.reservedPlan);
       }
       if (!pending) return;
-      if (!reply.spaceKey) {
+      const { result } = reply;
+      if (!reply.spaceKey && result.kind !== "unavailable") {
         throw new Error("Space signing coordinates unavailable");
       }
       this.#pending.delete(reply.requestId);
       this.skipped?.(reply.seq);
-      pending.ready.resolve();
+      if (!reply.spaceKey && result.kind === "unavailable") {
+        pending.ready.reject(new SpaceClosed(result.retryAfterMs));
+      } else pending.ready.resolve();
       return true;
     } else if (bytes[5] === 6) {
       const reply = decodeServerMessage(bytes);
@@ -288,8 +309,10 @@ class SocketSigner {
     }
   }
 
-  sign(
+  /** Signs a request in the session's order and passes its bytes to `send`. */
+  sign<T>(
     request: Invocation,
+    send: (bytes: Bytes) => T,
     reviewed: boolean | "terminal" = false,
     createdAtMs?: bigint,
   ) {
@@ -297,26 +320,40 @@ class SocketSigner {
       didFromDigest(Uint8Array.fromHex(request.space)),
     );
     if (!space) throw new Error("Space signing coordinates unavailable");
-    return request.kind === "event"
-      ? signInvocation(
-        request.planHash
-          ? request
-          : { ...request, planHash: this.#plans.get(request.space) },
-        space,
-        this.binding,
-        this.key,
-        this.nextSequence(),
-        0,
-        reviewed,
-      )
-      : signSave(
-        request,
-        space,
-        this.binding,
-        this.key,
-        this.nextSequence(),
-        request.createdAtMs ?? createdAtMs,
+    if (request.kind === "save") {
+      return this.queue.next(
+        (sequence) =>
+          signSave(
+            request,
+            space,
+            this.binding,
+            this.key,
+            sequence,
+            request.createdAtMs ?? createdAtMs,
+          ),
+        send,
       );
+    }
+    // A server without the feature computes another signature.
+    const states = welcomes.get(this.socket)?.offers?.includes(eventProvenance);
+    const event = {
+      ...request,
+      planHash: request.planHash ?? this.#plans.get(request.space),
+      statement: states ? request.statement : undefined,
+    };
+    return this.queue.next(
+      (sequence) =>
+        signInvocation(
+          event,
+          space,
+          this.binding,
+          this.key,
+          sequence,
+          0,
+          reviewed,
+        ),
+      send,
+    );
   }
 
   /** Releases every write sharing the expired lookup. A late resolution
@@ -345,11 +382,23 @@ export function socketAuthority(socket: WebSocket) {
   return authorities.get(socket);
 }
 
-/** Reserves the next event number on the session that signs gestures. */
-export function nextSigningSequence(socket: WebSocket) {
-  const signer = signers.get(socket);
-  if (!signer) throw new Error("Missing signing session");
-  return signer.nextSequence();
+/**
+ * Whether an event or a save that a transport of `socket` has accepted waits for
+ * signing coordinates, or a message for its signature. The server does not have
+ * it yet.
+ */
+export function holdsWrites(socket: WebSocket): boolean {
+  return !!signers.get(socket)?.held || !!signingQueue(socket)?.pending;
+}
+
+/** Sends `bytes` on an open socket after the messages it is still signing. */
+export function sendInOrder(socket: WebSocket, bytes: Bytes) {
+  const send = () => {
+    if (socket.readyState === WebSocket.OPEN) socket.send(bytes);
+  };
+  const queue = signingQueue(socket);
+  if (queue) queue.run(send);
+  else send();
 }
 
 /** Installs a verified welcome for a principal or a linked device. */
@@ -357,7 +406,7 @@ export function bindSigningSocket(
   socket: WebSocket,
   welcome: Welcome,
   binding: Session,
-  key: SigningKey,
+  key: SessionKey,
   keys: readonly Bytes[] = [],
   deployment?: string,
   authority?: string,
@@ -372,6 +421,7 @@ export function bindSigningSocket(
     authority,
   );
   signers.set(socket, signer);
+  bindSigningQueue(socket, signer.queue);
   bindings.set(socket, binding);
   welcomes.set(socket, welcome);
   const receive = (event: MessageEvent) => {
@@ -450,7 +500,7 @@ export async function signSocketInvocation(
     }
     signal?.throwIfAborted();
   }
-  return signer.sign(request, reviewed);
+  return await signer.sign(request, (bytes) => bytes, reviewed);
 }
 
 /** Checks a restored event while leaving the reply on the host's sequence.
@@ -490,6 +540,9 @@ export async function querySocketOutcome(
               reason: { class: "not-found" },
             });
           }
+          if (message.reason === "refused" && message.code === "unknown") {
+            return reply.resolve({ kind: "unknown" });
+          }
           throw new Error("Outcome query refused");
         }
         if (
@@ -527,6 +580,10 @@ export function socketWelcome(socket: WebSocket) {
   return welcomes.get(socket);
 }
 
+/** Publication to follow for a named root. The server binds its inputs. */
+export type RootSource = { space: string; publisher: string };
+export type DefaultRoots = { home: RootSource; profile: RootSource };
+
 /** Resolves the signed endpoint and system lineages for one deployment. */
 export async function directoryEndpoint(
   origin: URL,
@@ -559,25 +616,38 @@ export async function directoryEndpoint(
   }
   if (socket.protocol === "https:") socket.protocol = "wss:";
   else if (socket.protocol === "http:") socket.protocol = "ws:";
-  const homeRoot: unknown = description.system_patterns?.home_root;
-  if (
-    homeRoot !== undefined &&
-    (typeof homeRoot !== "string" || !/^[0-9a-f]{64}$/.test(homeRoot))
-  ) {
-    throw new Error("Invalid Home lineage");
-  }
-  const profileRoot: unknown = description.system_patterns?.profile_root;
-  if (
-    profileRoot !== undefined &&
-    (typeof profileRoot !== "string" || !/^[0-9a-f]{64}$/.test(profileRoot))
-  ) {
-    throw new Error("Invalid Profile lineage");
-  }
+  const listing = description.system_patterns;
+  const roots = listing?.default_roots;
+  const root = (declaration: typeof roots, fallback: unknown) => {
+    const { source, inputs, lineage } = declaration ?? {};
+    if (
+      roots !== undefined && (
+        typeof source?.space !== "string" || !parseDid(source.space) ||
+        source.publisher !== description.identity ||
+        !inputs || typeof inputs !== "object" || Array.isArray(inputs)
+      )
+    ) throw new Error("Invalid default root");
+    const id: unknown = roots === undefined ? fallback : lineage;
+    if (id === undefined && roots === undefined) return;
+    if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) {
+      throw new Error("Invalid root lineage");
+    }
+    return id;
+  };
+  const homeRoot = root(roots?.home, listing?.home_root);
+  const profileRoot = root(roots?.profile, listing?.profile_root);
+  const defaultRoots: DefaultRoots | undefined = roots === undefined
+    ? undefined
+    : {
+      home: roots.home.source,
+      profile: roots.profile.source,
+    };
   return {
     socket,
     identity: description.identity as string,
     homeRoot,
     profileRoot,
+    defaultRoots,
     received,
     date,
   };
@@ -586,13 +656,14 @@ export async function directoryEndpoint(
 /** Opens a standalone directory socket after checking the pinned deployment. */
 export async function directorySocket(base: string, identity: string) {
   const origin = new URL(base);
-  const { socket, homeRoot, profileRoot } = await directoryEndpoint(
-    origin,
-    identity,
-  );
+  const { socket, homeRoot, profileRoot, defaultRoots } =
+    await directoryEndpoint(
+      origin,
+      identity,
+    );
   const ws = new WebSocket(socket, "cf-row-v1");
   authorities.set(ws, origin.host);
-  return { socket: ws, homeRoot, profileRoot };
+  return { socket: ws, homeRoot, profileRoot, defaultRoots };
 }
 
 /** Opens the session endpoint from a verified deployment description. */
@@ -620,6 +691,26 @@ export function authenticateSocket(
   let renewing = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
+  function fail(error: unknown) {
+    clearTimeout(timer);
+    socket.close();
+    ready.reject(error);
+  }
+
+  /** Sends the control message that `signature` completes. */
+  function sendSigned(
+    signature: Bytes | Promise<Bytes>,
+    message: (signature: Bytes) => Parameters<typeof encodeControl>[0],
+  ) {
+    const send = (made: Bytes) => {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(encodeControl(message(made)));
+      }
+    };
+    if (signature instanceof Promise) signature.then(send).catch(fail);
+    else send(signature);
+  }
+
   function schedule(expires: bigint, renewalNonce: Bytes) {
     const remaining = Number(expires - serverTime) -
       (performance.now() - started);
@@ -630,11 +721,9 @@ export function authenticateSocket(
     timer = setTimeout(() => {
       if (socket.readyState !== WebSocket.OPEN) return;
       renewing = true;
-      socket.send(
-        encodeControl({
-          kind: "renew",
-          signature: proveRenewal(key, renewalNonce),
-        }),
+      sendSigned(
+        proveRenewal(key, renewalNonce),
+        (signature) => ({ kind: "renew", signature }),
       );
     }, Math.floor(remaining / 2));
   }
@@ -665,18 +754,19 @@ export function authenticateSocket(
         started = performance.now();
         serverTime = message.time;
         nonce = crypto.getRandomValues(new Uint8Array(16));
-        const proof = proveOpen(key, message, authority);
+        const clientNonce = nonce;
         const signingKey = key.publicKey;
         anchor = sessionAnchor(identity, message.nonce, nonce, signingKey);
         const links = (options.chain ?? []).map(detachDelegation);
-        socket.send(encodeControl({
+        sendSigned(proveOpen(key, message, authority), (signature) => ({
           kind: "open",
-          clientNonce: nonce,
+          clientNonce,
           signingKey,
-          signature: proof,
+          signature,
           ...interactionFeatures(
-            options.core ? [...understands, "mount-reuse"] : understands,
+            understands,
             options.requires,
+            options.core,
           ),
           scope: options.scope,
           chain: links.map((link) => link.statement),
@@ -726,9 +816,7 @@ export function authenticateSocket(
       throw new Error("Unexpected session control");
     } catch (error) {
       event.stopImmediatePropagation();
-      clearTimeout(timer);
-      socket.close();
-      ready.reject(error);
+      fail(error);
     }
   }
   socket.binaryType = "arraybuffer";
@@ -763,10 +851,19 @@ export interface RowTransportListener {
 
   receive(bytes: Bytes): void;
   fail(error: Error): void;
+
+  /**
+   * Reports a write that was not sent, because its space cannot be opened now.
+   * The host sends it again after `retryAfterMs`, as after a `busy` answer.
+   */
+  busy?(request: Invocation, retryAfterMs: number): void;
 }
 
 /** A reconnectable, binary, ordered connection owned by one host. */
 export interface RowTransport {
+  /** The transport needs the server's row ID to address a press on an item. */
+  readonly requiresStoredOwner?: boolean;
+
   /** Authenticated limits for this connection. */
   readonly welcome?: Welcome;
 
@@ -776,8 +873,16 @@ export interface RowTransport {
   /** Registers the listener and reports the initial connection state inline. */
   listen(listener: RowTransportListener): () => void;
 
-  /** Sends one message if connected and returns whether it was accepted. */
-  send(bytes: Bytes, createdAtMs?: bigint): boolean;
+  /**
+   * Sends one message if connected and returns whether it was accepted. For
+   * an event, `independentOf` names the earlier ones that it can run before.
+   * A transport that keeps the events itself needs it to order them.
+   */
+  send(
+    bytes: Bytes,
+    createdAtMs?: bigint,
+    independentOf?: readonly string[],
+  ): boolean;
 
   /** Releases the connection permanently. */
   close(): void;
@@ -809,6 +914,11 @@ export class WebSocketRowTransport implements RowTransport {
   #deployment?: string;
   #retry?: ReturnType<typeof setTimeout>;
   #attempt = 0;
+
+  /** @inheritDoc */
+  get requiresStoredOwner() {
+    return true;
+  }
 
   /** @inheritDoc */
   get welcome() {
@@ -847,7 +957,7 @@ export class WebSocketRowTransport implements RowTransport {
           options.onEnd?.(message);
           if (
             message.reason === "unavailable" || message.reason === "restart" ||
-            message.reason === "expired"
+            message.reason === "expired" || invitesBack(message)
           ) {
             retry(message.retryAfterMs ?? 0);
           } else if (message.kind === "closing") {
@@ -859,7 +969,8 @@ export class WebSocketRowTransport implements RowTransport {
       });
     } catch (error) {
       if (
-        terminal?.reason !== "unavailable" && !this.#closed &&
+        terminal?.reason !== "unavailable" &&
+        !(terminal && invitesBack(terminal)) && !this.#closed &&
         attempt === this.#attempt
       ) throw error;
       return;
@@ -996,6 +1107,7 @@ export class WebSocketRowTransport implements RowTransport {
           });
         }
       } else if (request.kind === "unsubscribe") {
+        this.#view?.forget(request.subId);
         this.#subscriptions.delete(request.subId);
         this.#lastRequest.delete(request.subId);
         this.#positions.delete(request.subId);
@@ -1039,21 +1151,34 @@ export class WebSocketRowTransport implements RowTransport {
         const queued = this.#writes.get(space);
         if (queued) {
           queued.push({ invocation, createdAtMs });
+          signer.held++;
           return true;
         }
         const pending = signer.prepare(invocation);
         if (pending) {
           const writes = [{ invocation, createdAtMs }];
           this.#writes.set(space, writes);
+          signer.held++;
           this.#drain(signer, writes, pending).catch((error) => {
             if (socket === this.#socket) this.#listener?.fail(error);
           });
           return true;
         }
-        bytes = signer.sign(invocation, false, createdAtMs);
+        const sent = signer.sign(
+          invocation,
+          (signed) => this.#sendSigned(socket, signed),
+          false,
+          createdAtMs,
+        );
+        if (sent instanceof Promise) {
+          sent.catch((error) => {
+            if (socket === this.#socket) this.#listener?.fail(error);
+          });
+        }
+        return true;
       }
     }
-    socket.send(bytes);
+    sendInOrder(socket, bytes);
     return true;
   }
 
@@ -1072,18 +1197,55 @@ export class WebSocketRowTransport implements RowTransport {
   async #drain(signer: SocketSigner, writes: Write[], first: Promise<void>) {
     const { socket } = signer;
     const { space } = writes[0].invocation;
+    const view = this.#view;
+    let sent = 0;
     try {
       for (const [index, { invocation, createdAtMs }] of writes.entries()) {
         const ready = index === 0 ? first : signer.prepare(invocation);
         if (ready) await ready;
-        if (socket !== this.#socket || socket.readyState !== WebSocket.OPEN) {
-          return;
+        // A closed view can leave its connection open for the session.
+        if (socket.readyState !== WebSocket.OPEN) return;
+        const signed = signer.sign(
+          invocation,
+          (bytes) => this.#sendSigned(socket, bytes),
+          false,
+          createdAtMs,
+        );
+        if (signed instanceof Promise) await signed;
+        sent = index + 1;
+      }
+    } catch (error) {
+      if (!(error instanceof SpaceClosed)) throw error;
+      if (this.#closed && socket.readyState === WebSocket.OPEN) {
+        // The view is gone, and its journal sends the events again.
+        for (const { invocation } of writes.slice(sent)) {
+          if (invocation.kind !== "event") continue;
+          const { clientEventId } = invocation;
+          const { retryAfterMs } = error;
+          view?.settleDetached({ kind: "busy", clientEventId, retryAfterMs });
         }
-        socket.send(signer.sign(invocation, false, createdAtMs));
+        return;
+      }
+      const listener = this.#listener;
+      if (!listener?.busy) throw error;
+      if (socket !== this.#socket) return;
+      // The host can send a write again while it handles the report.
+      this.#writes.delete(space);
+      for (const { invocation } of writes.slice(sent)) {
+        listener.busy(invocation, error.retryAfterMs);
       }
     } finally {
       if (this.#writes.get(space) === writes) this.#writes.delete(space);
+      signer.held -= writes.length;
     }
+  }
+
+  /**
+   * Sends a signed message where its socket is still open. The host retains
+   * the event, and sends it again on the next connection.
+   */
+  #sendSigned(socket: WebSocket, bytes: Bytes) {
+    if (socket.readyState === WebSocket.OPEN) socket.send(bytes);
   }
 
   #receive(bytes: Bytes) {
@@ -1168,7 +1330,7 @@ export class WebSocketRowTransport implements RowTransport {
     this.#removeSocketListeners?.();
     this.#removeSocketListeners = undefined;
     if (this.#view) this.#view.close();
-    else socket?.close();
+    else if (socket) closeInOrder(socket);
     this.#view = undefined;
     this.#setConnected(false);
   }

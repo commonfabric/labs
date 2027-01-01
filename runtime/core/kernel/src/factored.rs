@@ -42,9 +42,9 @@ impl ExchangeUnit {
         lower_ceiling: Confidentiality,
         release_condition: Confidentiality,
     ) -> Result<Self, KernelFault> {
-        validate_expiry_clauses(&default_ceiling)?;
-        validate_expiry_clauses(&lower_ceiling)?;
-        validate_expiry_clauses(&release_condition)?;
+        validate_clauses(&default_ceiling)?;
+        validate_clauses(&lower_ceiling)?;
+        validate_clauses(&release_condition)?;
         Ok(Self::canonicalize(
             default_ceiling,
             lower_ceiling,
@@ -79,10 +79,9 @@ impl ExchangeUnit {
         }
     }
 
-    fn allows(&self, principal: &Principal<'_>) -> bool {
-        can_access(principal, &self.parts.default_ceiling)
-            || (can_access(principal, &self.parts.lower_ceiling)
-                && can_access(principal, &self.parts.release_condition))
+    fn allows(&self, admits: &impl Fn(&Label) -> bool) -> bool {
+        admits(&self.parts.default_ceiling)
+            || (admits(&self.parts.lower_ceiling) && admits(&self.parts.release_condition))
     }
 
     fn class_shape(&self) -> Self {
@@ -136,7 +135,7 @@ pub struct FactoredLabel {
 impl FactoredLabel {
     /// Validates and canonicalizes the plain part and keeps exchange units intact.
     pub fn new(plain: Label, exchange_units: Vec<ExchangeUnit>) -> Result<Self, KernelFault> {
-        validate_expiry_clauses(&plain.confidentiality)?;
+        validate_clauses(&plain.confidentiality)?;
         Ok(Self::canonicalize(plain, exchange_units))
     }
 
@@ -163,6 +162,32 @@ impl FactoredLabel {
     /// Whether the label restricts no reader. Its integrity does not matter.
     pub fn is_public(&self) -> bool {
         self.confidentiality().is_empty() && self.exchange_units().is_empty()
+    }
+
+    /// The label's clauses and exchange units, each as a label with the same
+    /// integrity. Whoever may read all of them may read the label.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = Self> + '_ {
+        let part = |confidentiality, exchange_units| Self {
+            plain: Label {
+                confidentiality,
+                integrity: self.plain.integrity.clone(),
+            },
+            exchange_units,
+        };
+        let clauses = self.plain.confidentiality.iter();
+        let units = self.exchange_units.iter();
+        clauses
+            .map(move |clause| part(vec![clause.clone()], vec![]))
+            .chain(units.map(move |unit| part(vec![], vec![unit.clone()])))
+    }
+
+    /// Returns the label without the marks that a person entered the text, or
+    /// `None` if it has none.
+    pub fn without_direct_event(&self) -> Option<Self> {
+        let mut label = self.clone();
+        let integrity = &mut label.plain.integrity;
+        integrity.retain(|atom| !crate::links::is_direct_event(atom));
+        (label != *self).then_some(label)
     }
 
     /// Returns the label with the same readers and no integrity witnesses.
@@ -214,6 +239,15 @@ impl FactoredLabel {
         }
     }
 
+    /// Whether access depends only on the reader, and on no time and no policy
+    /// that is evaluated for each read.
+    pub fn is_static(&self) -> bool {
+        self.static_label().is_some_and(|label| {
+            let mut atoms = label.confidentiality.iter().flatten();
+            !atoms.any(|a| matches!(a, Atom::ModulePolicy(_) | Atom::SpaceReader { .. }))
+        })
+    }
+
     pub(crate) fn static_label(&self) -> Option<&Label> {
         (self.exchange_units.is_empty() && !needs_time(self.confidentiality()))
             .then_some(&self.plain)
@@ -227,12 +261,15 @@ impl FactoredLabel {
         )
     }
 
-    pub(crate) fn allows(&self, principal: &Principal<'_>) -> bool {
-        can_access(principal, &self.plain)
-            && self
-                .exchange_units
-                .iter()
-                .all(|unit| unit.allows(principal))
+    pub(crate) fn allows(&self, principal: &Principal<'_>, labeled_delivery: bool) -> bool {
+        let admits = |label: &Label| {
+            if labeled_delivery {
+                label.allows_delivery(principal)
+            } else {
+                can_access(principal, label)
+            }
+        };
+        admits(&self.plain) && self.exchange_units.iter().all(|unit| unit.allows(&admits))
     }
 
     pub(crate) fn has_module_policy(&self) -> bool {
@@ -323,8 +360,17 @@ impl TryFrom<Label> for FactoredLabel {
     }
 }
 
-/// Requires expiry to be a separate conjunct as specified by §3.1.8.
-fn validate_expiry_clauses(clauses: &[Clause]) -> Result<(), KernelFault> {
+/// Expiry and caveats are separate conjuncts (§3.1.8).
+pub fn validate_clauses(clauses: &[Clause]) -> Result<(), KernelFault> {
+    for clause in clauses {
+        for atom in clause {
+            if let Atom::Caveat { kind, .. } = atom
+                && (clause.len() != 1 || !crate::caveat::canonical(kind))
+            {
+                return Err(KernelFault::InvalidCaveatClause);
+            }
+        }
+    }
     if clauses.iter().any(|clause| {
         clause.len() > 1 && clause.iter().any(|atom| matches!(atom, Atom::Expires(_)))
     }) {
@@ -410,6 +456,34 @@ mod tests {
     }
 
     #[test]
+    fn a_label_is_static_without_a_time_or_a_policy() {
+        let person = Atom::User("alice".into());
+        let reader = Atom::SpaceReader {
+            space: [3; 32],
+            principal: "alice".into(),
+        };
+        let policy = Atom::ModulePolicy(Box::new(crate::PolicyRef {
+            module: [1; 32],
+            symbol: "rules".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        }));
+        for (atom, expected) in [
+            (person, true),
+            (Atom::Expires(5), false),
+            (reader, false),
+            (policy, false),
+        ] {
+            let label = Label {
+                confidentiality: vec![vec![atom]],
+                ..Default::default()
+            };
+            let label = FactoredLabel::try_from(label).unwrap();
+            assert_eq!(label.is_static(), expected, "{label:?}");
+        }
+    }
+
+    #[test]
     fn labels_with_other_authors_or_deadlines_have_the_same_readers() {
         let mut dictionary = LabelDictionary::new();
         let mut readers = |reader: &str, author: &str, deadline, units| {
@@ -434,6 +508,29 @@ mod tests {
         let bob = vec![vec![Atom::User("bob".into())]];
         let unit = ExchangeUnit::new(bob, vec![], vec![]).unwrap();
         assert_ne!(first, readers("alice", "bob", 10, vec![unit]));
+    }
+
+    #[test]
+    fn a_label_without_the_mark_of_a_person_keeps_its_readers_and_author() {
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "did:alice".into(),
+            message_id: None,
+        };
+        let label = |integrity| {
+            let confidentiality = vec![vec![Atom::User("did:alice".into())]];
+            FactoredLabel::try_from(Label {
+                confidentiality,
+                integrity,
+            })
+            .unwrap()
+        };
+        let mark = crate::links::direct_event("did:alice".into());
+        let plain = label(vec![author.clone()]);
+        assert_eq!(
+            label(vec![author, mark]).without_direct_event(),
+            Some(plain.clone())
+        );
+        assert_eq!(plain.without_direct_event(), None);
     }
 
     #[test]

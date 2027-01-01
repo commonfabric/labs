@@ -9,6 +9,14 @@
       }
     ]
   },
+  "sources": [
+    {
+      "kind": "page",
+      "url": "https://mill.example/opening-hours",
+      "digest": "87aff6e1d422fcb3044ce0abafbf30e08f5382931e883ed7887d18a926046287",
+      "whole": true
+    }
+  ],
   "origin": {
     "origin": {
       "kind": "url-fetch",

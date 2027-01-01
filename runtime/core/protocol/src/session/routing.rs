@@ -7,7 +7,7 @@ use crate::{Error, MAX_FRAME_BYTES, Result, source::SourceMessage, wire::Reader}
 const SESSION: u8 = 13;
 const READS_FOR: u8 = 11;
 const MAX_SESSIONS: u8 = 8;
-const HOPS: u8 = 17;
+const HOPS: u8 = 18;
 
 /// CONN-24 metadata on a single envelope. Zero denotes the first session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -248,6 +248,9 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
                     }
                 }
                 2 => {}
+                3 => {
+                    r.byte()?;
+                }
                 _ => return Err(Error::Encoding),
             }
         }
@@ -257,6 +260,10 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
                 r.take(56)?;
                 r.text_bytes()?;
             }
+        }
+        crate::collaborative::PLACED => {
+            r.u64()?;
+            blob(r)?;
         }
         43 => {
             r.take(12)?;

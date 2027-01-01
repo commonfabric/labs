@@ -72,7 +72,7 @@ impl<'p> Machine<'p, '_, '_> {
     ) -> Step<Datum> {
         let (mut rows, label) = self.query_rows(id, arguments, calls)?;
         for row in &mut rows {
-            row.label = self.labels.join_ids(&label, &row.label)?;
+            row.label = self.labels.observe(&row.label, &label)?;
         }
         let value = match cardinality {
             Cardinality::Many => return self.query_array(rows, label),
@@ -226,7 +226,7 @@ impl<'p> Machine<'p, '_, '_> {
         self.share(&mut whole)?;
         self.use_read_label(&whole)?;
         for row in &mut rows {
-            row.record.label = self.labels.join_ids(&shared, &row.record.label)?;
+            row.record.label = self.labels.observe(&row.record.label, &shared)?;
             if let Operator::Window { spec, .. } = &output.operator {
                 row.record.query_cursor = Some(self.capture_window_cursor(row, spec)?);
             }
@@ -1105,6 +1105,10 @@ impl<'p> Machine<'p, '_, '_> {
         self.use_read_label(&membership)?;
         for arg in args {
             self.use_read_label(&arg.label)?;
+            // A value beside `null` lies inside a union.
+            for part in arg.children() {
+                self.use_read_label(&part.label)?;
+            }
         }
         let world = self.environment.world;
         let mut order = world.ordered_keys(relation);

@@ -15,19 +15,18 @@ use std::{
 
 use commonfabric_core_kernel as kernel;
 use harness_loop::{
-    BoxFuture, Call, Capture, Clock, ContextItem, Destinations, Fault, Gateway, GatewayFailure,
-    Gateways, Harness, ModelRequest, ModelResponse, ModelSupport, Notices, OpenRequest, Opening,
-    Options, Parts, Profiles, Provider, Providers, Purpose, Reference, RequestedCall, Setup,
-    Surfaces, TurnStart,
+    BoxFuture, Call, Capture, Clock, ContextItem, Fault, Gateway, GatewayFailure, Gateways,
+    Harness, ModelRequest, ModelResponse, ModelSupport, Notices, OpenRequest, Opening, Options,
+    Parts, Profiles, Provider, Providers, Purpose, Reference, RequestedCall, Setup, Surfaces,
+    TurnStart,
 };
 use harness_records::{
     Attribution, Boundary, CallContext, CallId, CapturedCommand, Class, ContextReplacement,
-    CredentialBinding, DescribedTool, Destination, Disposition, EffectClass, EnforcementMode,
-    Event, EventBody, Health, Label, Limits, LoopTool, ModelChoice, ModelView, NetworkPosture,
-    Notice, Profile, ProfileChoice, ProfileName, PromptEvidence, PromptPart, PromptRole,
-    ProviderEntry, ProviderName, RunStatus, RunsIn, SessionId, Span, TerminalReport, Timestamp,
-    ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind, WireFormat,
-    profile::ProviderSource,
+    CredentialBinding, DescribedTool, Disposition, EffectClass, EnforcementMode, Event, EventBody,
+    Health, Label, Limits, LoopTool, ModelChoice, ModelView, NetworkPosture, Notice, Profile,
+    ProfileChoice, ProfileName, PromptEvidence, PromptPart, PromptRole, ProviderEntry,
+    ProviderName, RunStatus, RunsIn, SessionId, Span, TerminalReport, Timestamp, ToolDescriptor,
+    ToolEffect, ToolName, ToolOutcome, TrustKind, WireFormat, profile::ProviderSource,
 };
 use harness_store::{Faults, Store, StoreOptions};
 use serde_json::{Map, Value, json};
@@ -93,6 +92,18 @@ pub fn fails(class: Class, retry: bool) -> Reply {
     })
 }
 
+/// A failure of the gateway after which the request may be sent again once
+/// `wait` milliseconds have passed.
+pub fn fails_for(wait: u64) -> Reply {
+    let Reply::Fail(failure) = fails(Class::gateway(), true) else {
+        unreachable!()
+    };
+    Reply::Fail(GatewayFailure {
+        retry_after_ms: Some(wait),
+        ..failure
+    })
+}
+
 /// One attempt the scripted gateway received.
 #[derive(Clone, Debug)]
 pub struct Seen {
@@ -135,7 +146,6 @@ impl Script {
                 native_tools: Vec::new(),
                 controls: Vec::new(),
                 compacts: false,
-                service: Label::default(),
                 credential: CredentialBinding {
                     owner: "owner".into(),
                     source: "configuration".into(),
@@ -284,6 +294,8 @@ pub fn descriptor(name: &str, effect: ToolEffect) -> ToolDescriptor {
 pub fn outcome(text: &str, label: Option<Label>) -> ToolOutcome {
     ToolOutcome {
         label_assumed: false,
+        labels: Vec::new(),
+        parts: Vec::new(),
         disposition: Disposition::Ok,
         view: Some(ModelView {
             text: vec![Span::Text(text.into())],
@@ -297,6 +309,7 @@ pub fn outcome(text: &str, label: Option<Label>) -> ToolOutcome {
         referents: Vec::new(),
         usage: None,
         resources: Vec::new(),
+        sources: Vec::new(),
         origin: None,
         receipts: Vec::new(),
         described: Vec::new(),
@@ -367,7 +380,10 @@ pub struct Kit {
     pub broken: Mutex<bool>,
     /// Whether the provider, once open, says it is not reachable.
     pub unreachable: Mutex<bool>,
+    /// What happens each time a session opens the provider.
+    pub on_open: Mutex<Option<Box<dyn Fn() + Send>>>,
     pub instances: AtomicUsize,
+    pub closed: AtomicUsize,
     in_flight: AtomicUsize,
     order: AtomicUsize,
     changed: Notify,
@@ -419,6 +435,9 @@ impl Provider for KitInstance {
                     message: "The kit's provider does not open.".into(),
                     detail: Some("the operator's detail of the provider".into()),
                 });
+            }
+            if let Some(happens) = &*self.0.on_open.lock().unwrap() {
+                happens();
             }
             self.0.openings.lock().unwrap().push((
                 opening.session.clone(),
@@ -596,7 +615,9 @@ impl Provider for KitInstance {
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
+        Box::pin(async {
+            self.0.closed.fetch_add(1, Ordering::SeqCst);
+        })
     }
 }
 
@@ -607,7 +628,6 @@ pub struct Config {
     pub gateways: HashMap<String, Arc<Script>>,
     /// The surfaces the configuration names.
     pub surfaces: Vec<String>,
-    pub destinations: HashMap<String, Label>,
     pub options: Options,
 }
 
@@ -679,17 +699,6 @@ impl Surfaces for Config {
                 bound,
                 floor: Vec::new(),
             })
-    }
-}
-
-impl Destinations for Config {
-    fn label(&self, destination: &Destination) -> Option<Label> {
-        let name = match destination {
-            Destination::OpenInternet {} => "open-internet",
-            Destination::ToolEndpoint {} => "tool-endpoint",
-            Destination::Site { site } => site,
-        };
-        self.destinations.get(name).cloned()
     }
 }
 
@@ -800,6 +809,7 @@ pub fn profile() -> Profile {
         attachments: None,
         idle_ms: None,
         pending_ms: None,
+        child_runs_at_once: None,
     }
 }
 
@@ -945,6 +955,32 @@ pub async fn until<S: std::fmt::Debug>(state: impl Fn() -> S, done: impl Fn(&S) 
 }
 
 impl World {
+    /// Waits for the first failed attempt of the session that `session`
+    /// returns, and lets the time of a whole run pass if the request is to be
+    /// sent again. A run that waits then reaches its limit, and the test ends.
+    pub async fn time_passes_in_a_wait(&self, session: impl Fn() -> Option<SessionId>) {
+        let retried = until(
+            || {
+                let events = session().map(|session| self.events(&session));
+                events
+                    .into_iter()
+                    .flatten()
+                    .find_map(|event| match event.body {
+                        EventBody::ModelAttempt(attempt) => match attempt.result {
+                            harness_records::AttemptResult::Failed { retried, .. } => Some(retried),
+                            harness_records::AttemptResult::Responded { .. } => None,
+                        },
+                        _ => None,
+                    })
+            },
+            Option::is_some,
+        )
+        .await;
+        if retried == Some(true) {
+            self.clock.advance(profile().limits.elapsed_ms);
+        }
+    }
+
     /// Waits until the run in flight of `session` awaits a call.
     pub async fn awaiting(&self, session: &SessionId) {
         until(
@@ -1018,7 +1054,6 @@ impl World {
             kits: HashMap::from([("kit".to_owned(), kit.clone())]),
             gateways: HashMap::from([("gateway".to_owned(), script.clone())]),
             surfaces: vec!["console".into()],
-            destinations: HashMap::new(),
             options: Options::default(),
         };
         change(&mut config);
@@ -1083,7 +1118,6 @@ impl World {
             kits: self.config.kits.clone(),
             gateways: self.config.gateways.clone(),
             surfaces: self.config.surfaces.clone(),
-            destinations: self.config.destinations.clone(),
             options: self.config.options.clone(),
         };
         change(&mut config);
@@ -1189,7 +1223,6 @@ fn assemble(
         gateways: config.clone(),
         profiles: config.clone(),
         surfaces: config.clone(),
-        destinations: config.clone(),
         notices: notices.clone(),
         clock: clock.clone(),
         options: config.options.clone(),

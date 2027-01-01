@@ -137,7 +137,7 @@ impl Read<'_, '_> {
         }
         let mut results = fts::Results {
             hits: vec![],
-            label: self.observation.clone(),
+            label: self.computed(),
             work: Default::default(),
             audit_required: false,
         };

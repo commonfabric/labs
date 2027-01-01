@@ -168,6 +168,17 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Additional inputs the provider can reach, such as files mounted
+    /// in a process that has a network.
+    fn call_inputs<'a>(
+        &'a self,
+        _tool: &'a ToolName,
+        _input: &'a Value,
+        _context: &'a CallContext,
+    ) -> BoxFuture<'a, Result<Option<harness_records::Label>, Fault>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Opens the provider for a session and returns the tools it describes.
     /// It is called once when the session is accepted, and again when the
     /// session's providers are opened for a later turn or for a resume
@@ -181,6 +192,11 @@ pub trait Provider: Send + Sync {
     /// The authority the provider's tools that run outside the sandbox use,
     /// in words for the snapshot (TOOL-11, AH-TOOL-7).
     fn authority(&self) -> Option<String>;
+
+    /// The person whose delegation the provider authenticated at opening.
+    fn delegation_issuer(&self) -> Option<&str> {
+        None
+    }
 
     /// Inputs the host sent to a stateful origin. The loop includes them
     /// in the ingest stamp independently of anything the origin states.

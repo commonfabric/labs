@@ -1,0 +1,1 @@
+{"date": "2026-12-29", "from": {"k": "unit", "s": "core", "n": "runtime/core/server/tests/space_admin_wire.rs::older_fields::only_an_open_page_learns_which_field_an_older_instance_does_not_keep"}, "to": {"k": "unit", "s": "core", "n": "runtime/core/server/tests/space_admin_wire.rs::older_fields::only_a_source_reader_learns_which_field_an_older_instance_does_not_keep"}}

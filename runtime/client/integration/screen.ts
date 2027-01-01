@@ -81,7 +81,11 @@ export async function checkBundle(survey: "home" | "fabrichat") {
   }
 }
 
-/** Builds in a fresh directory with a new space, browser process and profile. */
+/**
+ * Builds in a fresh directory with a new space, browser process and profile. If
+ * `before` is given, a separate browser opens the page for it first, and closes
+ * before the browser for `visit` starts.
+ */
 export async function openScreen(
   workload: keyof typeof workloads,
   visit: (
@@ -89,7 +93,10 @@ export async function openScreen(
     origin: string,
     committed: Promise<void>,
   ) => Promise<void>,
-  redaction = false,
+  { redaction = false, before }: {
+    redaction?: boolean;
+    before?: (page: Page) => Promise<void>;
+  } = {},
 ) {
   const dir = await Deno.makeTempDir();
   const [path, bootstrap, text] = workloads[workload];
@@ -121,6 +128,14 @@ export async function openScreen(
     );
     try {
       const origin = await ready.promise;
+      if (before) {
+        await chrome(async (page) => {
+          const response = await page.goto(origin + "/?viewer=0");
+          expect(response?.ok()).toBe(true);
+          await page.locator("body[data-ready]").waitFor({ state: "attached" });
+          await before(page);
+        });
+      }
       const secret = crypto.randomUUID();
       for (const viewer of redaction ? [0, 1] : [0]) {
         await chrome(async (page) => {
@@ -267,19 +282,33 @@ export async function openScreen(
   }
 }
 
-/** Checks the actual single-response launch through worker takeover. */
+/**
+ * Reads the sizes and times of the page's launch, and prints them on one line
+ * after `name`.
+ */
+async function launchSample(page: Page, name: string) {
+  const entry = await page.workers()[0].evaluate(() => {
+    const marks = performance.getEntriesByName("row-first-entry", "mark");
+    if (marks.length !== 1) throw new Error("Expected one first core entry");
+    return performance.timeOrigin + marks[0].startTime;
+  });
+  const sample = await page.evaluate(networkSample, entry);
+  console.log(name, JSON.stringify(sample));
+  return sample;
+}
+
+/**
+ * Checks the actual single-response launch through worker takeover. The first
+ * page that Chrome opens on a machine can start several times slower than the
+ * next ones. So this launches the page twice, prints the times of both, and
+ * holds the second to the budget.
+ */
 export async function measure(
   workload: "Lunch Poll" | "Topics",
   strictWasm: boolean,
 ) {
   await openScreen(workload, async (page) => {
-    const entry = await page.workers()[0].evaluate(() => {
-      const marks = performance.getEntriesByName("row-first-entry", "mark");
-      if (marks.length !== 1) throw new Error("Expected one first core entry");
-      return performance.timeOrigin + marks[0].startTime;
-    });
-    const sample = await page.evaluate(networkSample, entry);
-    console.log(workload, JSON.stringify(sample));
+    const sample = await launchSample(page, workload);
     expect(sample.subresources).toBe(0);
     expect(sample.transfer).toBeGreaterThanOrEqual(sample.navigation);
     expect(sample.workerTransfer).toBeGreaterThan(sample.decodedWasm);
@@ -295,6 +324,10 @@ export async function measure(
       ? "ci"
       : "local";
     checkBudget(sample, strictWasm, environment);
+  }, {
+    before: async (page) => {
+      await launchSample(page, workload + ", first launch");
+    },
   });
 }
 

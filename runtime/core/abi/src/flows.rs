@@ -107,6 +107,7 @@ fn lower_policy(policy: ir::PolicyDef) -> Result<(Option<FactoredLabel>, usize)>
                 Atom::User(name) | Atom::Service(name) | Atom::DisplayableToUser(name) => {
                     name.len()
                 }
+                Atom::Caveat { kind, .. } => 32 + kind.len(),
                 _ => 8,
             };
             if cost > MAX_POLICY_BYTES {

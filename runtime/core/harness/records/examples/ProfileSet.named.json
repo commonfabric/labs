@@ -67,13 +67,11 @@
               "secret": {
                 "value": "example-secret-not-a-real-one"
               },
-              "spaces": [
-                "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV"
-              ],
               "caller": {
                 "shop": "north",
                 "ticket": 4412
-              }
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "unvouched",
@@ -170,7 +168,8 @@
         "max_bytes": 5242880
       },
       "idle_ms": 600000,
-      "pending_ms": 86400000
+      "pending_ms": 86400000,
+      "child_runs_at_once": 4
     },
     "research": {
       "model": {
@@ -223,7 +222,8 @@
               },
               "secret": {
                 "value": "example-browser-secret-not-a-real-one"
-              }
+              },
+              "recipient": "everyone"
             }
           },
           "trust": "unvouched",

@@ -12,7 +12,7 @@ import {
 } from "@commonfabric/client/protocol";
 
 import { addArguments, committed } from "../../client/conformance/matrix.ts";
-import { run, withServer } from "../../client/integration/browser.ts";
+import { browserWasm, withServer } from "../../client/integration/browser.ts";
 import {
   createSpace,
   instantiate,
@@ -69,18 +69,23 @@ export async function publishFiles(
 
 type Installed = Deployment & { space: string; instance: string };
 
+/** The build of the core that `installBuild()` started, if it did. */
+let core: ReturnType<typeof browserWasm> | undefined;
+
 /**
  * Returns an installer that builds `entry` as the page module, with the
  * dedicated worker and the core from the same checkout, and publishes them
- * as the deployment's signed build.
+ * as the deployment's signed build. The core is the same for every deployment
+ * and takes many seconds to optimize, so all tests of a file share one build.
+ * Each deployment gets its own copy of the files.
  */
 export function installBuild(entry: string) {
   return async (dir: string, identity: string) => {
     await Deno.mkdir(dir);
     const wasm = "commonfabric_core_wasm.wasm";
-    const [{ js, worker, map }] = await Promise.all([
+    const [{ js, worker, map }, binary] = await Promise.all([
       buildShell(entry),
-      run("bash", ["runtime/core/wasm/build-browser.sh", dir + "/" + wasm]),
+      core ??= browserWasm(),
     ]);
     const files = {
       "index.html": new TextEncoder().encode(
@@ -93,13 +98,24 @@ export function installBuild(entry: string) {
       "main.js": js,
       "map.js": map,
       "worker.js": worker,
-      [wasm]: await Deno.readFile(dir + "/" + wasm),
+      [wasm]: binary,
     };
     for (const [name, bytes] of Object.entries(files)) {
-      if (name !== wasm) await Deno.writeFile(dir + "/" + name, bytes);
+      await Deno.writeFile(dir + "/" + name, bytes);
     }
     return publishFiles(dir, files);
   };
+}
+
+/** What a test does with the directory after its first run. */
+interface NextRun {
+  space: string;
+
+  /** Changes the files while no server uses them. */
+  stopped?: () => Promise<void>;
+
+  /** Uses the directory, which has the same address again. */
+  visit: () => Promise<void>;
 }
 
 /** Installs the conformance root on a stopped directory and instantiates it as owner. */
@@ -110,7 +126,7 @@ export async function withDirectory(
     deployment: Installed,
     manifest: ReturnType<typeof buildManifest>,
     assets: string,
-  ) => Promise<void | { space: string; visit: () => Promise<void> }>,
+  ) => Promise<void | NextRun>,
   install: (
     dir: string,
     identity: string,
@@ -119,6 +135,7 @@ export async function withDirectory(
   settings: Record<string, unknown> = {},
   binary: "commonfabric-row-server" | "cf" = "commonfabric-row-server",
   ownerQuota = guest === owner.did ? 2 : 1,
+  otherQuota?: number,
 ) {
   const dir = await Deno.makeTempDir();
   try {
@@ -137,6 +154,7 @@ export async function withDirectory(
     await Deno.writeTextFile(
       dir + "/creation.json",
       JSON.stringify({
+        default: otherQuota,
         creators: { [guest]: 1, [owner.did]: ownerQuota },
         invitation_lifetime_ms: 120000,
         invitation_by_secret: true,
@@ -176,7 +194,7 @@ export async function withDirectory(
       stderr: "inherit",
     }).output();
     expect(installed.success).toBe(true);
-    let next: { listen: string; visit: () => Promise<void> } | undefined;
+    let next: NextRun & { listen: string } | undefined;
     const { space, instance } = target;
     await start(async (url) => {
       const driver = await RowDriver.connectDirectory(
@@ -197,7 +215,10 @@ export async function withDirectory(
       );
       if (result) next = { ...result, listen: new URL(url).host };
     });
-    if (next) await start(next.visit, next.listen);
+    if (next) {
+      await next.stopped?.();
+      await start(next.visit, next.listen);
+    }
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -300,3 +321,27 @@ export async function seedCounter(
   committed(event, (await receipt(socket)).outcomes[0]);
   return root;
 }
+
+/**
+ * Runs in the page. While the page's global `worker.held` is a list, each call
+ * to a worker waits in it.
+ */
+export function installWorkerHold() {
+  const post = Worker.prototype.postMessage;
+  const worker: { held?: (() => void)[] } = {};
+  Object.assign(globalThis, { worker });
+  Worker.prototype.postMessage = function (
+    this: Worker,
+    message: unknown,
+    transfer?: Transferable[] | StructuredSerializeOptions,
+  ) {
+    const options = Array.isArray(transfer) ? { transfer } : transfer;
+    const send = () => post.call(this, message, options);
+    if (worker.held) worker.held.push(send);
+    else send();
+  };
+}
+
+/** Runs in the page. Passes on each call that waits, and holds no other. */
+export const releaseWorker =
+  "{ const { held } = worker; worker.held = undefined; held.forEach((send) => send()); }";

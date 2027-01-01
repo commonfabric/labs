@@ -155,7 +155,7 @@ impl Live {
                 let p = head.root.positions();
                 (p.generation, p.space_position)
             };
-            let read = self.application.observed.borrow().get(&source).cloned();
+            let read = self.notes.observed.borrow().get(&source).cloned();
             // A space without a head can have changed, so its rules run once more.
             let changed = read.as_ref().is_some_and(|read| {
                 let same = head.as_ref().map(|head| read.cut.is_head(head));
@@ -205,8 +205,8 @@ impl Live {
                 generation,
                 position,
             };
-            let id = directory.catalog.queue_later(space, cut, chain)?;
-            directory.watch_run(space, (id, cut), self.application.writer.upgrade());
+            directory.catalog.queue_later(space, cut, chain)?;
+            directory.watch_run(space, cut, self.application.writer.upgrade());
         }
         Ok(())
     }

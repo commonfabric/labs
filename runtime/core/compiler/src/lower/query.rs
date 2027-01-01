@@ -88,7 +88,7 @@ impl<'a> Lower<'a, '_> {
                 break;
             }
             if let Ok((module, body)) = self.graph.resolved_callback(&f.file, c) {
-                let symbols = self.graph.callback_symbols(&module, body.body.span)?;
+                let symbols = self.graph.callback_symbols(&module, body.span())?;
                 if symbols.iter().any(|key| {
                     f.env.contains_key(key)
                         && !self.graph.initializer(key).is_some_and(|init| {
@@ -176,9 +176,6 @@ impl<'a> Lower<'a, '_> {
         let Some(slot) = self.state.get(&collection).filter(|s| s.field.is_none()) else {
             return Ok(false);
         };
-        if self.plan.inputs[&slot.input].wish.is_some() {
-            return Err(frame.fail("handle refusal before reading a wished collection"));
-        }
         for (kind, c) in &stages {
             if matches!(*kind, "map" | "filter" | "every" | "some")
                 && self
@@ -329,12 +326,23 @@ impl<'a> Lower<'a, '_> {
                     "use a row expression with one parameter, or two for a comparator",
                 ));
             }
+            // The parameters come before what the defaults of their fields compute.
+            let mut rows = vec![];
             for p in &body.params.items {
                 if p.initializer.is_some() || p.optional {
-                    return Err(stage.fail("use a fixed row parameter"));
+                    return Err(self.graph.error(
+                        &module,
+                        p.span,
+                        "PLAN-61",
+                        "A function over stored rows gets a row for each parameter. Leave out \
+                         the default or the `?`. A field can have a default, as in \
+                         `({ size = 1 }) => …`.",
+                    ));
                 }
-                let row = stage.param(row_type);
-                stage.bind(&p.pattern, Binding::Row(relation, row.id))?;
+                rows.push(stage.param(row_type));
+            }
+            for (p, row) in body.params.items.iter().zip(rows) {
+                self.bind_fields(&mut stage, &p.pattern, Binding::Row(relation, row.id))?;
             }
             let result = body
                 .returned()
@@ -425,6 +433,7 @@ impl<'a> Lower<'a, '_> {
         });
         self.sinks.push(Sink {
             write: false,
+            observes_replaced: false,
             direct: None,
             destination: Trace::new(),
             site: frame.site(),
@@ -434,6 +443,7 @@ impl<'a> Lower<'a, '_> {
             branch: membership,
             earlier: Rc::default(),
             ceiling: vec![],
+            writers: None,
             dynamic: false,
         });
         let row = frame.push(

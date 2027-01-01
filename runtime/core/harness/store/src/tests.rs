@@ -54,6 +54,7 @@ fn run_ended(session: &str, turn: &str, run: &str) -> NewEvent {
             },
             children: Vec::new(),
             resources: Vec::new(),
+            sources: Default::default(),
         },
     })))
 }
@@ -748,6 +749,7 @@ fn entry(handle: &str) -> HandleEntry {
             shape: "a row".into(),
         },
         source: HandleSource::Outcome("call".into()),
+        initial: None,
         held: None,
     }
 }

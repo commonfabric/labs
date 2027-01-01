@@ -172,16 +172,8 @@ fn independently_installed_roots_and_imports_survive_reopen() {
     );
 }
 
-/// Keep profile output together so each count and identity has one run.
 #[test]
 fn chat_extension_profiles() {
-    for enabled in [false, true] {
-        println!(
-            "{}",
-            json!({"stage":"profile","release_by_gesture":enabled,"skip_for_integrity":enabled,"gesture_release_exercised":false})
-        );
-        independently_installed_roots_and_imports_survive_reopen();
-        scenarios::run(enabled);
-        println!("{}", json!({"stage":"end_profile","enabled":enabled}));
-    }
+    independently_installed_roots_and_imports_survive_reopen();
+    scenarios::run();
 }

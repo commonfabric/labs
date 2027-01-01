@@ -61,7 +61,7 @@ export const form =
       reader.sees(item.time, "12:00"),
       writer.fills(field("Notes"), "Garden"),
       reader.sees(item.summary, "Lunch on 2025-04-02 at 12:00: Garden"),
-      reader.sends(item.setNotes, { notes: "" }).refused("policy"),
+      reader.sends(item.setNotes, { notes: "" }).refused("role"),
       owner.sees(item.notes, "Garden"),
       owner.fills(field("Notes"), ""),
       owner.fills(field("Time"), ""),

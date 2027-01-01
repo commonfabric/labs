@@ -9,7 +9,7 @@
 //! holds no lock while it goes on.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
@@ -25,9 +25,10 @@ use harness_model::{CredentialFile, ModelGateways, ProcessEnvironment};
 use harness_records::{
     Attribution, AttributionField, AttributionSource, AttributionValue, Boundary, Class, Digest,
     Event, EventBody, EventsReadResult, ExportResult, Failure, Label, LoopClass, Profile,
-    ProfileChoice, ProfileName, PromptPart, ProtocolError, RunId, RunOutcome, RunState, RunStatus,
-    SentEvent, SentPart, SessionId, SessionOpenParams, SessionState, SessionStatus, SessionSummary,
-    ShownEvent, Snapshot, TurnId, TurnMessageParams, TurnResult, TurnStartParams, WithheldEvent,
+    ProfileChoice, ProfileName, PromptPart, PromptRole, ProtocolError, RunId, RunOutcome, RunState,
+    RunStatus, SentEvent, SentPart, SessionId, SessionOpenParams, SessionState, SessionStatus,
+    SessionSummary, ShownEvent, Snapshot, TurnId, TurnMessageParams, TurnResult, TurnStartParams,
+    WithheldEvent,
 };
 use harness_store::{Store, StoreError, StoreOptions, StoredSession};
 use tokio::{
@@ -36,15 +37,13 @@ use tokio::{
 };
 
 use crate::{
-    configuration::{Commands, Configuration, InterruptedRuns, SocketEntry},
+    configuration::{Configuration, InterruptedRuns, SocketEntry},
     home::Home,
     hub::{Hub, Listening},
     inline::{Sent, SentProfiles},
     private,
-    surfaces::HeldCaptures,
-    wiring::{
-        ConfiguredProviders, LabeledDestinations, NamedProfiles, SystemClock, order_providers,
-    },
+    surfaces::{self, HeldCaptures},
+    wiring::{ConfiguredProviders, NamedProfiles, SystemClock, order_providers},
     worker::Lease,
 };
 
@@ -66,8 +65,8 @@ const LAST_POSITION: u64 = u32::MAX as u64;
 /// What a caller may do, which the configuration gives its connection.
 #[derive(Clone, Debug, Default)]
 pub struct Grant {
-    /// The commands the caller may give (RUN-26).
-    pub commands: Commands,
+    /// The caller supplies captures from the process or a verified request.
+    pub captures: bool,
     /// Whether its sessions may use the stored model credential of any
     /// owner (RUN-26).
     pub any_owner: bool,
@@ -86,13 +85,11 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// What the process that started the harness may do on its standard
-    /// input and output: give every command the configuration names, and
-    /// what the entry says (RUN-26).
+    /// A process that started the harness reports its own captures (RUN-26).
     pub fn standard_io(configuration: &Configuration) -> Self {
         let entry = &configuration.connections.standard_io;
         Self {
-            commands: configuration.surfaces.clone(),
+            captures: true,
             any_owner: true,
             credential_owners: Vec::new(),
             inline_profiles: entry.inline_profiles,
@@ -105,7 +102,7 @@ impl Grant {
     /// What a connection of the socket with the entry `entry` may do.
     pub fn socket(entry: &SocketEntry) -> Self {
         Self {
-            commands: entry.commands.clone(),
+            captures: false,
             any_owner: false,
             credential_owners: entry.credential_owners.clone(),
             inline_profiles: entry.inline_profiles,
@@ -219,13 +216,19 @@ fn cleared(label: &Label, ceiling: &Label) -> bool {
 /// states a ceiling, such an event is tested by the conversation's label as
 /// it stood at the event, which T-RUN-6 needs: what the caller is sent does
 /// not depend on content above its ceiling.
+///
+/// The outcome of a tool call holds both. The label of the view says nothing
+/// about the tool and the input, which the model chose from the conversation.
+/// So such an event is tested by the conversation's label too.
 pub(crate) fn sent(event: &Event, ceiling: Option<&Label>) -> SentEvent {
     let shown = match (ceiling, &event.labels) {
         (None, _) => true,
-        (Some(ceiling), Some(labels)) => cleared(
-            labels.event.as_ref().unwrap_or(&labels.conversation),
-            ceiling,
-        ),
+        (Some(ceiling), Some(labels)) => {
+            let chosen = matches!(event.body, EventBody::ToolCallOutcome(_));
+            let conversation = &labels.conversation;
+            let own = labels.event.as_ref().unwrap_or(conversation);
+            cleared(own, ceiling) && (!chosen || cleared(conversation, ceiling))
+        }
         (Some(_), None) => false,
     };
     if shown {
@@ -270,6 +273,9 @@ impl Slot {
 pub struct Service {
     harness: Harness,
     store: Store,
+    /// The home that keeps acquired skills, and the work root whose sessions
+    /// acquired them.
+    skills: (PathBuf, PathBuf),
     retention: Option<crate::configuration::Retention>,
     surfaces: Arc<HeldCaptures>,
     profiles: Arc<NamedProfiles>,
@@ -343,19 +349,19 @@ impl Service {
         let work_root = home.work_root(configuration);
         let store = Store::open(&work_root, store_options)
             .map_err(|error| format!("The store cannot be opened: {error}."))?;
+        let work = work_root.canonicalize().map_err(|e| e.to_string())?;
+        let kept = home.path().canonicalize().map_err(|e| e.to_string())?;
         let hub = Arc::new(Hub::default());
         let harness = Harness::new(Setup {
             store: store.clone(),
             providers: Arc::new(ConfiguredProviders {
-                work: work_root.canonicalize().map_err(|e| e.to_string())?,
-                home: home.path().canonicalize().map_err(|e| e.to_string())?,
+                work: work.clone(),
+                home: kept.clone(),
                 scripts: home.skill_scripts()?,
-                destinations: configuration.destinations.clone(),
             }),
             gateways: gateways.clone(),
             profiles: profiles.clone(),
             surfaces: surfaces.clone(),
-            destinations: Arc::new(LabeledDestinations(configuration.destinations.clone())),
             notices: hub.clone(),
             clock: Arc::new(SystemClock),
             options,
@@ -363,6 +369,7 @@ impl Service {
         Ok(Arc::new(Self {
             harness,
             store,
+            skills: (kept, work),
             retention: configuration.retention.clone(),
             surfaces,
             profiles,
@@ -777,9 +784,11 @@ impl Service {
     //
 
     /// The session that started `session` as a child, where one did.
-    pub(crate) fn parent(&self, session: &SessionId) -> Option<SessionId> {
-        let stored = self.store.session(session).ok().flatten()?;
-        stored.snapshot.parent.map(|parent| parent.session)
+    pub(crate) fn parent(&self, session: &SessionId) -> Refused<Option<SessionId>> {
+        self.store.parent(session).map_err(|error| match error {
+            StoreError::UnknownSession(_) | StoreError::InvalidSessionId(_) => no_session(),
+            error => store_failed(error),
+        })
     }
 
     /// Only the worker may drive a request session, after checking the
@@ -1175,15 +1184,28 @@ impl Service {
         }))
     }
 
-    /// Every session of the store that `sees` admits.
-    pub(crate) fn list(&self, sees: impl Fn(&SessionId) -> bool) -> Refused<Vec<SessionSummary>> {
+    /// The sessions in `own` with their children, at any depth, or every
+    /// session where `own` is absent.
+    pub(crate) fn list(&self, own: Option<HashSet<SessionId>>) -> Refused<Vec<SessionSummary>> {
         let mut summaries = Vec::new();
+        let mut seen = own;
         for listed in self.store.sessions().map_err(store_failed)? {
-            if !sees(&listed.id) {
-                continue;
+            // A child is stored after its parent.
+            if let Some(seen) = &mut seen {
+                if listed.parent.is_some_and(|parent| seen.contains(&parent)) {
+                    seen.insert(listed.id.clone());
+                } else if !seen.contains(&listed.id) {
+                    continue;
+                }
             }
+            let profile = match self.store.profile_name(&listed.id) {
+                Ok(profile) => profile,
+                // It was removed in the meantime.
+                Err(StoreError::UnknownSession(_)) => continue,
+                Err(error) => return Err(store_failed(error)),
+            };
             summaries.push(SessionSummary {
-                profile: self.stored(&listed.id)?.snapshot.profile_name,
+                profile,
                 session: listed.id,
                 status: listed.status,
                 opened: listed.opened,
@@ -1293,12 +1315,46 @@ impl Service {
         {
             return Ok(());
         }
-        // SPEC-PENDING https://github.com/commonfabric/specs/pull/132
         if !harness_loop::same_prompt(&stored.snapshot.profile.prompt_confidentiality, declared) {
             return Err(configuration_at(
                 "prompt_confidentiality",
                 "prompt_label_mismatch: the declaration differs from the session's.",
             ));
+        }
+        Ok(())
+    }
+
+    /// A process reports what was typed. The delegation of the session
+    /// supplies the subject, including on a resumed turn.
+    fn bind_commands(
+        &self,
+        grant: &Grant,
+        session: &SessionId,
+        parts: &mut [PromptPart],
+    ) -> Refused<()> {
+        if !grant.captures {
+            return Ok(());
+        }
+        let mut commands = parts
+            .iter_mut()
+            .filter(|part| part.role == PromptRole::DirectCommand && part.evidence.is_some())
+            .peekable();
+        if commands.peek().is_none() {
+            return Ok(());
+        }
+        let issuers = self.harness.delegation_issuers(session).map_err(refusal)?;
+        for part in commands {
+            if let Some(evidence) = &mut part.evidence {
+                #[cfg(feature = "faults")]
+                if self.surfaces.invents_capture && evidence.capture().is_none() {
+                    evidence.influence.0.event_id = Some("invented".into());
+                }
+                match issuers.as_slice() {
+                    [] => evidence.influence.0.subject = surfaces::LOCAL.into(),
+                    [issuer] => evidence.influence.0.subject.clone_from(issuer),
+                    _ => part.evidence = None,
+                }
+            }
         }
         Ok(())
     }
@@ -1331,7 +1387,7 @@ impl Service {
         let TurnStartParams {
             prompt_confidentiality: _,
             session,
-            parts,
+            mut parts,
             idempotency_key,
         } = params;
         let slot = self.slot(&session);
@@ -1375,8 +1431,12 @@ impl Service {
                 self.opened(&session).await?;
             }
         }
+        // A worker has verified the press against its own delegation.
+        if lease.is_none() {
+            self.bind_commands(grant, &session, &mut parts)?;
+        }
         self.store_images(&session, &parts).await?;
-        let _held = self.surfaces.hold(&grant.commands, &session, &parts);
+        let _held = grant.captures.then(|| self.surfaces.hold(&session, &parts));
         let started = self
             .harness
             .start_with(
@@ -1415,15 +1475,18 @@ impl Service {
         params: TurnMessageParams,
     ) -> Refused<TurnResult> {
         self.check_prompt(&params.session, &params.prompt_confidentiality)?;
-        let TurnMessageParams { session, parts, .. } = params;
+        let TurnMessageParams {
+            session, mut parts, ..
+        } = params;
         let slot = self.slot(&session);
         let _lifecycle = slot.lifecycle.lock().await;
         self.used(&session, &slot);
         self.opened(&session).await?;
         self.go_on(&session, &slot).await?;
         let (turn, run) = self.in_flight(&session)?;
+        self.bind_commands(grant, &session, &mut parts)?;
         self.store_images(&session, &parts).await?;
-        let _held = self.surfaces.hold(&grant.commands, &session, &parts);
+        let _held = grant.captures.then(|| self.surfaces.hold(&session, &parts));
         self.harness
             .message(&session, parts, &grant.default_label)
             .await
@@ -1621,6 +1684,21 @@ mod tests {
             target: target.into(),
             writable: false,
             label: None,
+        }
+    }
+
+    #[test]
+    fn a_service_failure_keeps_the_private_detail_out_of_the_reply() {
+        for failure in [
+            store_failed(StoreError::Failed("private detail".into())),
+            host_failed("private detail".into()),
+        ] {
+            assert_eq!(failure.boundary, Some(Boundary::Store));
+            assert!(
+                !serde_json::to_string(&failure)
+                    .unwrap()
+                    .contains("private detail")
+            );
         }
     }
 
