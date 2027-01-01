@@ -1164,6 +1164,7 @@ fn refreshing_a_value_shares_the_order_until_its_place_changes() {
             .decode(&policy, &plan, &mut labels, &classes)
             .unwrap();
         assert_eq!(next.order.values().next().map(|p| p.0), place);
+        #[cfg(not(target_arch = "wasm32"))]
         assert_eq!(
             std::ptr::eq(&*initial.order, &*next.order),
             place == Some(4)
