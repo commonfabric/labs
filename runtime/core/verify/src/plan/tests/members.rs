@@ -152,6 +152,47 @@ fn wants(export: &str, ty: FieldType) -> ContractField {
 }
 
 #[test]
+fn a_wish_checks_an_instance_at_use_and_a_pattern_by_its_exports() {
+    let mut reader = fixture();
+    let mut home = fixture();
+    let contract_ref = |plan: &mut ExecutablePlan, id, outputs: &[&str]| {
+        let mut minimum = contract(wants(outputs[0], field(STRING)));
+        for (n, output) in outputs.iter().enumerate().skip(1) {
+            minimum
+                .outputs
+                .insert(ExportFieldId(n as u32), wants(output, field(STRING)));
+        }
+        plan.interface.requires.insert(id, minimum);
+        let instance = add(
+            plan,
+            TypeDef::Reference {
+                kind: RefKind::Instance { interface: id },
+            },
+        );
+        let pattern = add(
+            plan,
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { interface: id },
+            },
+        );
+        (optional(plan, instance), pattern)
+    };
+    let (offer, pattern) = contract_ref(&mut home, PAGE, &["suggestionsStatus", "suggestions"]);
+    let (_, suggestions) = contract_ref(&mut reader, InterfaceId(3), &["suggestionsStatus"]);
+    let (calendar, other) = contract_ref(&mut reader, InterfaceId(4), &["calendarStatus"]);
+    let reader = verify_plan(&reader).unwrap();
+    let home = verify_plan(&home).unwrap();
+
+    assert!(reader.accepts_export(suggestions, &home, pattern));
+    assert!(!reader.accepts_export(other, &home, pattern));
+    assert!(!reader.accepts_export(calendar, &home, offer));
+    assert!(reader.accepts_wished_export(calendar, &home, offer));
+    assert!(!reader.accepts_wished_export(other, &home, pattern));
+    assert!(!reader.accepts_wished_export(calendar, &home, pattern));
+    assert!(!reader.accepts_wished_export(calendar, &home, STRING));
+}
+
+#[test]
 fn a_pattern_reference_counts_the_search_for_each_required_input() {
     let mut plan = fixture();
     let mut page = contract(wants("title", field(STRING)));

@@ -3707,6 +3707,20 @@ export const Page = pattern((s:PatternState<State>)=>({status:status(s)}));
 "#;
     let lock = pattern(&mut owner, space, consumer, 11).await;
     let app = instance(&mut owner, space, &lock, 12, &[]).await;
+    // Home names only the suggestion fields of the provider. Each reader asks
+    // the instance itself for the fields it uses (DATA-95).
+    let panes = r#"
+import {pattern,isUnavailable,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type Resources = {calendarStatus:string;inboxStatus:string;count:number};
+type ResourceInput = {resources?:Wish<InstanceRef<Resources>,"home","resources">};
+export const Page = pattern((s:PatternState<ResourceInput>)=>({
+    summary:s.resources===undefined ? "unregistered"
+        : `${s.resources.calendarStatus} ${s.resources.inboxStatus} ${isUnavailable(s.resources.count) ? "wrong type" : "readable"}`
+}));
+"#;
+    let panes = pattern(&mut owner, space, panes, 20).await;
+    let reader = instance(&mut owner, space, &panes, 21, &[]).await;
+    let summary = panes.views.active["entry#Page.summary"];
     let check = async |viewer, nonce, expected: &str| {
         let mut socket = server.connect(viewer).await;
         let event = unit_event(&mut socket, app, "status", nonce).await;
@@ -3739,7 +3753,10 @@ export const Page = pattern((s:PatternState<State>)=>({status:status(s)}));
 import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
 type State={status:Default<"missing"|"unavailable"|"stale"|"fresh","STATUS">;
     cards?:{id:string;card_revision:string;title:string;body:string}[]};
-export const Page=pattern((s:PatternState<State>)=>({suggestionsStatus:s.status,suggestions:s.cards}));
+export const Page=pattern((s:PatternState<State>)=>({
+    suggestionsStatus:s.status,suggestions:s.cards,
+    calendarStatus:"calendar STATUS",inboxStatus:"inbox STATUS",count:"private text"
+}));
 "#
         .replace("STATUS", status);
         let resources = pattern(&mut caller, home, &provider, 13).await;
@@ -3753,6 +3770,11 @@ export const Page=pattern((s:PatternState<State>)=>({suggestionsStatus:s.status,
         )
         .await;
         check(viewer, 17, expected).await;
+        let request = subscription(reader.0, reader.1, summary);
+        let read = open_view(&mut caller, request).await;
+        let expected = format!("calendar {status} inbox {status} wrong type");
+        assert!(carries(&read, &expected), "{read:?}");
+        assert!(!carries(&read, "private text"));
         if viewer == 2 {
             super::part_lookups::call(&mut caller, target, "setResources", 18, vec![]).await;
             check(viewer, 19, "unregistered").await;
