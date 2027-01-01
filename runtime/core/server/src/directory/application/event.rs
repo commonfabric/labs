@@ -8002,6 +8002,7 @@ fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
     };
     let history = match error {
         AdminError::Refused(class) => return Some(*class),
+        AdminError::Unfit(unfit) => return Some(unfit.class()),
         AdminError::Save(refusal) => return Some(refusal.class()),
         AdminError::Store(error) => return exceeded(error),
         AdminError::History(error) => error,

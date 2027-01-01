@@ -27,13 +27,13 @@ use commonfabric_core_store::{
     },
     events::{Admission, AdmittedEvent, EventTarget},
     history::{self, Branch, BranchEvent, HOST, MergeReport, RecoveryReport, UndoReport},
-    instances::{Binding, Instance, Labeled, Source, mint_instance},
+    instances::{Binding, ExternalInstance, Instance, Labeled, Source, mint_instance},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         RelationKey, Value,
         outcome::{Disposition, Limit, ReasonClass, Unsupported},
     },
-    sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
+    sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer, Unfit},
     signers::{self, SignedBy},
     space::Provenance,
 };
@@ -68,6 +68,8 @@ const REHEARSAL: &[u8] = b"CF/branch/save/1";
 #[derive(Debug)]
 pub enum AdminError {
     Refused(ReasonClass),
+    /// A table cannot hold one of the rows that the operation writes.
+    Unfit(Unfit),
     Save(SaveRefusal),
     Store(Error),
     History(history::Error),
@@ -77,6 +79,7 @@ impl std::fmt::Display for AdminError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(class) => f.write_str(class.name()),
+            Self::Unfit(unfit) => unfit.fmt(f),
             Self::Save(refusal) => {
                 let reason = match refusal {
                     SaveRefusal::TooLarge => Limit::CommitPages.name(),
@@ -2558,9 +2561,16 @@ pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Bindi
     }
 }
 
+/// What a new binding writes together with itself.
+#[derive(Default)]
+pub struct BindingWrites {
+    pub external: Vec<ExternalInstance>,
+    pub rows: Vec<(RelationKey, Row)>,
+}
+
 /// Initial browser state checked against the installed plan by the host.
 pub struct InitialState {
-    pub external: Vec<commonfabric_core_store::instances::ExternalInstance>,
+    pub external: Vec<ExternalInstance>,
     pub descriptor: Option<Vec<u8>>,
     pub members: Vec<InputId>,
     pub rows: Vec<(RelationKey, Row)>,
@@ -2773,6 +2783,7 @@ impl SpaceInstance {
             },
         )?;
         rows.extend(defaults);
+        self.fit(&mut rows)?;
         let founder = self.founder;
         // A represented device signs as the person. Retain its identity
         // only on the creation record, never in ordinary event provenance.
@@ -2885,7 +2896,14 @@ impl SpaceInstance {
         binding: &Binding,
         now_ms: i64,
     ) -> Result<()> {
-        self.bind_with(session, id, input, binding, now_ms, |_| Ok(()))
+        self.bind_with(
+            session,
+            id,
+            input,
+            binding,
+            now_ms,
+            BindingWrites::default(),
+        )
     }
 
     /// Explicit rebinding updates a materialized scalar in the same writer turn.
@@ -2896,7 +2914,7 @@ impl SpaceInstance {
         input: InputId,
         binding: &Binding,
         now_ms: i64,
-        update: impl FnOnce(&Writer<'_>) -> binding::Result<()>,
+        mut writes: BindingWrites,
     ) -> Result<()> {
         let actor = session.principal;
         self.editable(actor, id)?;
@@ -2919,19 +2937,32 @@ impl SpaceInstance {
             return Err(ReasonClass::Invalid.into());
         }
         let call = self.invocation(actor, SpaceVerbId::Bind, None, [0; 32], now_ms)?;
+        self.fit(&mut writes.rows)?;
         let batch = self.next_batch()?;
-        let mut rows = projection::load(&self.store, projection::BINDINGS)?;
+        let mut prior_bindings = projection::load(&self.store, projection::BINDINGS)?;
         let key = content_hash(&batch.to_le_bytes());
         if let Some(Source::Value(value)) = prior.map(|b| b.source) {
             let mut row = projection::row(key, batch, value.value);
             row.existence = value.label;
-            rows.insert(key, row);
+            prior_bindings.insert(key, row);
         }
         self.write_admin(call, Change::Bind(id, input), |writer| {
-            update(writer)?;
+            for address in writes.external {
+                writer.bind_external_instance(address)?;
+            }
+            for (key, row) in writes.rows {
+                writer.upsert(key, &row)?;
+            }
             writer.rebind(id, input, binding)?;
-            projection::publish(writer, projection::BINDINGS, rows)
+            projection::publish(writer, projection::BINDINGS, prior_bindings)
         })
+    }
+
+    /// An admin operation writes its rows without the sequencer, which refuses an
+    /// event whose row a table cannot hold (STORE-23).
+    fn fit(&self, rows: &mut [(RelationKey, Row)]) -> Result<()> {
+        let fits = self.store.read(|s| s.fit(rows))?;
+        fits.map_err(AdminError::Unfit)
     }
 
     /// Identifies the last write visible at the fork for an input subsequently
@@ -3820,6 +3851,9 @@ impl<'a, H> ReplayGuard<'a, H> {
         *outcome = match replay {
             Ok(outcome) => outcome,
             Err(AdminError::Refused(class)) => EventOutcome::Refused(RefusalReason::class(class)),
+            Err(AdminError::Unfit(unfit)) => {
+                EventOutcome::Refused(RefusalReason::class(unfit.class()))
+            }
             Err(AdminError::Save(reason)) => {
                 EventOutcome::Refused(RefusalReason::class(reason.class()))
             }

@@ -394,6 +394,11 @@ bounded (CORE-111), so the time one batch can take is bounded.
   later save gives the field no such source, the row keeps the label until a
   handler writes a value. If the save gives the required field a default, that
   is its value.
+  The creation of an instance and a new binding of an input write rows too. A row
+  that its table cannot hold refuses them with `unsupported`. No instance, binding
+  or row is stored, and the server's log names the field. A first row that a later
+  version of a root adds is left out in the same case, and the page of that root is
+  refused.
 - **STORE-24.** A batch is an optimization. Its rows, labels, refusals,
   outcomes, and the firings of rules that fire for each occurrence are those
   of the same events committed one at a time in the same order. A rule that

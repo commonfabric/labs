@@ -1,9 +1,12 @@
 //! Resolves the authenticated inputs and row ownership of each installation.
 
 use super::*;
-use crate::directory::application::inputs;
+use crate::directory::application::{inputs, layout::field_name};
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_store::instances::{Binding, Instance, Source};
+use commonfabric_core_store::{
+    instances::{Binding, Instance, Source},
+    sequencer::Unfit,
+};
 use serde::Serialize;
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -1644,6 +1647,18 @@ pub(crate) fn space_state(
             partition: Partition::Space,
         },
     )
+}
+
+/// Says for the log which field its table cannot hold. An author chooses the name,
+/// which is in `lock`.
+pub(crate) fn unfit_place(unfit: &Unfit, lock: Option<&[u8]>) -> String {
+    const NAME: usize = 200;
+    let Some(field) = unfit.field else {
+        return unfit.to_string();
+    };
+    let name = field_name(lock, unfit.relation.relation, FieldId(field));
+    let name: String = name.chars().take(NAME).collect();
+    format!("{name:?}: {unfit}")
 }
 
 /// Prepares a root from its saved lock and any authorized initial text rows.

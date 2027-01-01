@@ -791,6 +791,7 @@ impl Live {
                         ReasonClass::Budget
                     }
                     AdminError::Refused(c) => c,
+                    AdminError::Unfit(unfit) => unfit.class(),
                     AdminError::Save(r) => r.class(),
                     AdminError::History(
                         history::Error::Undecoded(_) | history::Error::AmbiguousPlan(_),

@@ -8,7 +8,9 @@ use crate::{
 };
 use commonfabric_core_abi::space::read_arguments;
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay, Role};
+use commonfabric_core_exec::space_instance::{
+    AdminError, BindingWrites, MergeVerdict, PrincipalId, Replay, Role,
+};
 use commonfabric_core_ir::{
     identity::Id,
     plan::{ExecutablePlan, InputId, LineageId},
@@ -34,6 +36,19 @@ fn unread(error: Box<dyn std::error::Error + Send + Sync>) -> AdminError {
         Ok(error) => *error,
         Err(_) => Error::Format("Cannot read a plan"),
     })
+}
+
+/// Logs which row of an operation its table cannot hold, and refuses the
+/// operation.
+fn refuse_unfit(error: AdminError, lock: Option<&[u8]>) -> AdminError {
+    let AdminError::Unfit(unfit) = error else {
+        return error;
+    };
+    crate::auth::log_error(
+        "Refused an instance with a row that its table cannot hold",
+        crate::exec_core::install::unfit_place(&unfit, lock),
+    );
+    unfit.class().into()
 }
 
 fn bytes(v: &Value) -> Result<&[u8]> {
@@ -541,7 +556,8 @@ impl Live {
                         resolved.add_root_collections(store, instance, &plan, actor, &mut state)?;
                         Ok(Some(state))
                     },
-                )?;
+                );
+                let instance = instance.map_err(|e| refuse_unfit(e, lock.as_deref()))?;
                 return Ok(Value::Bytes(instance.instance_id.as_bytes().to_vec()));
             }
             (10, 3) => {
@@ -587,22 +603,18 @@ impl Live {
                     return Err(invalid());
                 }
                 let updates = arguments::rebind(self, peer, instance, input, &binding)?;
-                self.core.bind_with(
+                let bound = self.core.bind_with(
                     session,
                     Id::from_bytes(instance),
                     input,
                     &binding,
                     time,
-                    |writer| {
-                        for target in resolved.external {
-                            writer.bind_external_instance(target)?;
-                        }
-                        for (key, row) in updates {
-                            writer.upsert(key, &row)?;
-                        }
-                        Ok(())
+                    BindingWrites {
+                        external: resolved.external,
+                        rows: updates,
                     },
-                )?;
+                );
+                bound.map_err(|e| refuse_unfit(e, installed.lock.as_deref()))?;
             }
             (11, 1) => self
                 .core
@@ -747,4 +759,53 @@ pub(super) fn merge_result() -> commonfabric_core_abi::describe::Type {
     })
     .collect();
     Type::Array(Box::new(Type::Record(fields)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_ir::plan::RelationId;
+    use commonfabric_core_store::{schema::RelationKey, sequencer::Unfit};
+
+    #[test]
+    fn the_log_names_the_field_that_its_table_cannot_hold() {
+        let source = r#"
+import {pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = {tasks: Default<{title: string}[], []>};
+export const Page = pattern((s: PatternState<State>) => ({[UI]: <p>{s.tasks.length}</p>}));
+"#;
+        let (_, compiled) = crate::directory::remote::tests::compile(source);
+        let lock = compiled.updated_lock;
+        let (path, &relation) = lock.relations.active.iter().next().unwrap();
+        assert!(path.contains("tasks"), "{path}");
+        let field = lock.fields[&relation].active["title"];
+        let unfit = |field| {
+            AdminError::Unfit(Unfit {
+                relation: RelationKey {
+                    lineage: LineageId([7; 32]),
+                    relation: RelationId(relation),
+                },
+                field,
+                reason: "why",
+            })
+        };
+        let bytes = lock.to_json().unwrap().into_bytes();
+        let named = format!("{:?}: ", format!("{path}.title"));
+        let unnamed = format!("\"field {field} of relation {relation}\": ");
+        for (field, lock, named) in [
+            (Some(field), Some(&*bytes), named),
+            (None, Some(&*bytes), "table cannot hold: lineage=".into()),
+            (Some(field), Some(&b"{}"[..]), unnamed.clone()),
+            (Some(field), None, unnamed),
+        ] {
+            let refused = refuse_unfit(unfit(field), lock);
+            let class = ReasonClass::Unsupported(Unsupported::Tables);
+            assert!(matches!(refused, AdminError::Refused(found) if found == class));
+            let lines = crate::auth::LOGGED.take();
+            assert!(lines.len() == 1 && lines[0].contains(&named), "{lines:?}");
+        }
+        let other = refuse_unfit(invalid(), Some(&bytes));
+        assert!(matches!(other, AdminError::Refused(ReasonClass::Invalid)));
+        assert!(crate::auth::LOGGED.take().is_empty());
+    }
 }

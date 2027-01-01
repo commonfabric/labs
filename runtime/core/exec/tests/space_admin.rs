@@ -1743,6 +1743,101 @@ fn check_and_save_refuse_dropped_or_retyped_row_links() {
     ));
 }
 
+/// A creation and a new binding write rows without the sequencer. A refusal leaves
+/// no instance, binding or row, and the next operation is accepted.
+#[test]
+fn a_row_that_its_table_cannot_hold_refuses_the_creation_and_the_binding() {
+    use commonfabric_core_store::schema::outcome::Unsupported;
+    let f = Fixture::new("unfit-rows");
+    let mut s = f.create();
+    let mut p = plan();
+    stored(&mut p, &[(F, field(INT))]);
+    p.inputs.insert(
+        INPUT,
+        InputDef {
+            ty: INT,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        },
+    );
+    install(&mut s, 1, &p, "base");
+    let owner = session(OWNER);
+    let good: BTreeMap<u32, Value> = [(F.0, Value::Int(1))].into();
+    let more = [(F.0, Value::Int(1)), (7, Value::Int(1))].into();
+    let refusals = [
+        (BTreeMap::new(), F.0),
+        ([(F.0, Value::Bool(true))].into(), F.0),
+        (more, 7),
+    ];
+    let bindings: BTreeMap<_, _> = [(INPUT, binding(10))].into();
+    let make = |s: &mut SpaceInstance, is_root, fields: &BTreeMap<u32, Value>, visible| {
+        let creation = Creation {
+            session: owner,
+            lineage: LINEAGE,
+            bindings: &bindings,
+            is_root,
+            now_ms: 100,
+            operation: None,
+        };
+        s.instantiate_with(creation, |store, instance| {
+            let indexes = store.indexes(REL)?;
+            let identity = store.space_identity()?;
+            let mut row =
+                initial_occurrence(&identity, instance, R, 0, fields.clone(), &indexes, 0);
+            row.visibility.extend(visible);
+            Ok(Some(InitialState {
+                external: vec![],
+                descriptor: None,
+                members: vec![],
+                rows: vec![(REL, row)],
+            }))
+        })
+    };
+    let made = make(&mut s, false, &good, None).unwrap().instance_id;
+    let before = s.instances(OWNER).unwrap();
+    let count = |s: &SpaceInstance| s.store().read(|s| s.scan_relation(REL)).unwrap().len();
+    assert_eq!(count(&s), 1);
+    for (fields, field) in &refusals {
+        for is_root in [false, true] {
+            let refused = make(&mut s, is_root, fields, None);
+            let Err(AdminError::Unfit(unfit)) = refused else {
+                panic!("{refused:?}")
+            };
+            assert_eq!((unfit.relation, unfit.field), (REL, Some(*field)));
+            assert_eq!(unfit.class(), ReasonClass::Unsupported(Unsupported::Tables));
+        }
+        let mut row = s.store().read(|s| s.scan_relation(REL)).unwrap().remove(0);
+        row.fields = fields.clone();
+        let writes = BindingWrites {
+            external: vec![],
+            rows: vec![(REL, row)],
+        };
+        let refused = s.bind_with(owner, made, INPUT, &binding(11), 101, writes);
+        assert!(
+            matches!(&refused, Err(AdminError::Unfit(unfit)) if unfit.field == Some(*field)),
+            "{refused:?}"
+        );
+    }
+    // The table does not have this index.
+    let refused = make(&mut s, false, &good, Some((Index::Declared(5), 0)));
+    assert!(
+        matches!(&refused, Err(AdminError::Unfit(unfit)) if unfit.field.is_none()),
+        "{refused:?}"
+    );
+    assert_eq!(s.instances(OWNER).unwrap(), before);
+    assert_eq!(count(&s), 1);
+    let unchanged = s.store().read(|s| s.bindings(made)).unwrap();
+    assert_eq!(unchanged, bindings);
+    drop(s);
+    let mut s = f.open();
+    s.bind(owner, made, INPUT, &binding(12), 102).unwrap();
+    assert!(make(&mut s, true, &good, None).unwrap().is_root);
+    assert_eq!(count(&s), 2);
+}
+
 #[test]
 fn creators_and_owners_control_instances_and_only_the_genesis_lineage_gets_one_root() {
     let f = Fixture::new("instances");

@@ -78,7 +78,7 @@ pub(super) async fn save_with(
 }
 
 #[track_caller]
-fn accepted(saved: SaveResult) -> PlanLock {
+pub(super) fn accepted(saved: SaveResult) -> PlanLock {
     let SaveResult::Accepted { lock, .. } = saved else {
         panic!("{saved:?}")
     };
@@ -9909,7 +9909,7 @@ export const Page=pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
-fn refusal_reason(frame: &FrameMessage) -> &call::Reason {
+pub(super) fn refusal_reason(frame: &FrameMessage) -> &call::Reason {
     match &frame.replies[0].kind {
         Outcome::Rejected { reason } => reason,
         Outcome::Receipt(receipt) => match &receipt.disposition {

@@ -687,7 +687,7 @@ impl BrowserBindings {
         self.identity = Some(store.space_identity()?);
         self.install_roots(store)?;
         let mut labels = self.prepare_labels(store)?;
-        for (_, asset) in self.assets.installed_plans() {
+        for (&hash, asset) in self.assets.installed_plans() {
             let verified = asset.installed.verified();
             let plan = verified.executable();
 
@@ -701,9 +701,24 @@ impl BrowserBindings {
             let mut seeds = self.initial_rows(plan, state, &labels)?;
             store.record_installation(plan.header.lineage, &state.descriptor)?;
             store.read(|s| {
-                for &(relation, id) in &seeds.keys().copied().collect::<Vec<_>>() {
+                for (relation, id) in seeds.keys().copied().collect::<Vec<_>>() {
+                    let key = (relation, id);
                     if s.get(relation, &id)?.is_some() {
-                        seeds.remove(&(relation, id));
+                        seeds.remove(&key);
+                        continue;
+                    }
+                    // A row that its table cannot hold is left out. Only the
+                    // page of this root reads it.
+                    let row = seeds.remove(&key).expect("a first row");
+                    let mut rows = [(relation, row)];
+                    let fits = s.fit(&mut rows)?;
+                    let [(_, row)] = rows;
+                    match fits {
+                        Ok(()) => drop(seeds.insert(key, row)),
+                        Err(unfit) => crate::auth::log_error(
+                            "A root has no first row, because its table cannot hold it",
+                            install::unfit_place(&unfit, s.source_lock(hash)?.as_deref()),
+                        ),
                     }
                 }
                 Ok(())

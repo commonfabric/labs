@@ -15,7 +15,7 @@ mod context;
 mod demand;
 pub(crate) use demand::{Askers, Missing, Requests};
 pub(crate) mod inputs;
-mod layout;
+pub(crate) mod layout;
 mod pattern;
 pub(super) use context::Edit;
 mod event;

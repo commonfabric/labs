@@ -37,7 +37,7 @@ pub use change_index::{
     ChangeWindow, IndexedChange, change_floor, index_change_floor, read_change_range, read_changes,
 };
 pub(crate) use change_index::{advance_floors, forget_redefined_indexes, trim_changes};
-pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
+pub use overlay::{BatchView, OverlayView, RowChange, RowKey, Unfit};
 
 /// The runtime's fixed-width row identifier.
 pub type RowId = [u8; 32];
@@ -1284,8 +1284,9 @@ impl<'a> Sequencer<'a> {
                 if logged.insert((unfit.relation, unfit.field)) {
                     eprintln!("Refused event with a row that its table cannot hold: {unfit}");
                 }
-                let class = ReasonClass::Unsupported(Unsupported::Tables);
-                overlay.commit_decision.refuse(RefusalReason::class(class));
+                overlay
+                    .commit_decision
+                    .refuse(RefusalReason::class(unfit.class()));
             }
             // The last event is always discarded on overflow. A singleton
             // bulk event therefore never copies its rows for recovery.

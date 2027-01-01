@@ -141,13 +141,6 @@ impl BrowserBindings {
                             checked(client::encode_field(plan, column.ty.ty, &datum))?,
                         );
                     }
-                    if def
-                        .fields
-                        .iter()
-                        .any(|(id, f)| required(plan, &f.ty) && !row.fields.contains_key(&id.0))
-                    {
-                        return Err("Missing required seed column".into());
-                    }
                     for &field in &spec.attest {
                         if !spec.fields.contains_key(&field) {
                             return Err("Missing attested field".into());
@@ -232,7 +225,7 @@ fn bind(relation: RelationId, def: &RelationDef, bound: &Bound, row: &mut Row) {
 impl BrowserBindings {
     /// Makes the user state of a configured root that its reader has not
     /// written yet. A directory instance binds its own defaults. Opening the
-    /// space has stored the root's shared rows.
+    /// space has stored the root's shared rows that fit their tables.
     ///
     /// `held` returns whether the row must not be made: the reader has it, or
     /// the caller cannot tell.
