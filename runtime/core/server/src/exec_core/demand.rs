@@ -1,6 +1,7 @@
 //! Determines which stored relations a mounted view and its gestures use.
 
 use super::*;
+use commonfabric_core_exec::{Datum, Reference};
 
 pub(super) struct Demand {
     pub subscription: BrowserSubscription,
@@ -10,6 +11,14 @@ pub(super) struct Demand {
     pub parameters: Vec<u8>,
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
+    /// A tab can name a row whose absence it needs to know without receiving
+    /// the row as support for a stored reference.
+    pub tab_targets: BTreeSet<RelationId>,
+    /// The relations whose rows an optional reference in a row of another one
+    /// can name. Removing such a row changes what the reference reads.
+    pub optional_targets: BTreeMap<RelationId, BTreeSet<RelationId>>,
+    /// The same for the optional references in single values that a view reads.
+    pub optional_values: BTreeMap<FieldUse, BTreeSet<RelationId>>,
     pub mounted: BTreeSet<ViewId>,
     // Only a selected arm in the renderer's checked walk needs these collections.
     pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
@@ -40,6 +49,18 @@ pub(super) struct Demand {
     /// The relations with the states of the calls that each view reads.
     pub calls: BTreeMap<ViewId, BTreeSet<RelationId>>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
+    /// The rows that the tab's values named when `removed` last ran.
+    pub chosen: BTreeSet<[u8; 32]>,
+    /// The rows that the values of the tab named which its last events carried
+    /// or wrote.
+    /// The tab can copy a reference without an event (CLIENT-52).
+    pub carried: BTreeMap<FieldUse, BTreeSet<[u8; 32]>>,
+    /// What the person could read when `removed` last held for the page.
+    pub rights: Option<Box<Rights>>,
+    /// Earliest expiry among the targets of the page and its tab.
+    pub reference_expiry: ProviderExpiry,
+    /// The batch of the image that `removed` last looked at.
+    pub loaded: u64,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     /// The labels of the policies in the last projection. They change with the
@@ -74,6 +95,14 @@ pub(super) struct ProjectedEditor {
 }
 
 impl Demand {
+    /// Browser-only pages read their support rows without starting a view
+    /// evaluation. Each walk replaces only the deadlines it observed.
+    pub(super) fn next_expiry(&self) -> ProviderExpiry {
+        let mut expiry = self.expiry;
+        expiry.include(self.reference_expiry);
+        expiry
+    }
+
     /// Forgets what the previous projection read. Its cached results do not
     /// outlive its expiry, because a row expires with no change of position.
     pub(super) fn begin(&mut self, time: u64) {
@@ -988,6 +1017,33 @@ impl Demand {
         })
         .collect();
         slots.retain(|(id, _)| remote.contains(id));
+        let read = remote
+            .iter()
+            .flat_map(|id| plan.views[id].inputs.iter().cloned());
+        let values = dependencies(plan, read.clone())
+            .into_iter()
+            .filter_map(|input| match input {
+                ViewInput::Binding { input } => policy.inputs.get(&input).cloned(),
+                _ => None,
+            });
+        let optional_values = values
+            .map(|field| {
+                let ty = &plan.relations[&field.relation].fields[&field.field].ty;
+                let targets = client::optional_field_targets(plan, ty).collect();
+                (field, targets)
+            })
+            .filter(|(_, targets): &(_, BTreeSet<_>)| !targets.is_empty())
+            .collect();
+        let optional_targets = collections(plan, read)
+            .into_iter()
+            .map(|relation| (relation, client::optional_targets(plan, relation)))
+            .filter(|(_, targets)| !targets.is_empty())
+            .collect();
+        let tab_targets = relations
+            .iter()
+            .filter(|id| !projected_only && plan.relations[id].scope == Scope::PerSession)
+            .flat_map(|&id| client::optional_targets(plan, id))
+            .collect();
         let mut demand = Self {
             holds: Default::default(),
             join_responses,
@@ -1005,6 +1061,9 @@ impl Demand {
             deferred: BTreeMap::new(),
             optional: BTreeSet::new(),
             targets,
+            tab_targets,
+            optional_targets,
+            optional_values,
             projected_editors,
             display_views,
             session_inputs: policy
@@ -1032,6 +1091,11 @@ impl Demand {
             },
             withdrawn: None,
             controls: Default::default(),
+            chosen: Default::default(),
+            carried: Default::default(),
+            rights: None,
+            reference_expiry: Default::default(),
+            loaded: 0,
             waiting: Default::default(),
             position: policy.position,
             policies: policy.bindings.clone(),
@@ -1264,12 +1328,14 @@ impl Demand {
     /// Follow only references reachable from the local handler image.
     /// Merely declaring a reference does not subscribe to every target.
     pub fn support(
-        &self,
+        &mut self,
         root: &image::Root,
         plan: &ExecutablePlan,
         reader: Reader,
+        knows: impl Fn(&image::Row) -> bool,
         rows: &[ConfirmedRow],
     ) -> HostResult<Vec<ConfirmedRow>> {
+        self.reference_expiry = ProviderExpiry::default();
         if self.targets.is_empty() {
             return Ok(vec![]);
         }
@@ -1295,10 +1361,12 @@ impl Demand {
                     .ok_or("Missing support relation")?;
                 if let Some(row) = source.slot(&id).and_then(|slot| source.row(slot))
                     && reader.visible(plan, relation, &row)
+                    && knows(&row)
                 {
                     for value in row.fields.values() {
                         collect(value, &mut pending)
                     }
+                    self.reference_expiry.include(ProviderExpiry(row.expiry));
                     result.push(confirmed_row(relation, row));
                     break;
                 }
@@ -1306,6 +1374,152 @@ impl Demand {
         }
         Ok(result)
     }
+
+    /// The rows that optional references in the values of the tab name.
+    pub fn chosen(&self, plan: &ExecutablePlan) -> BTreeSet<[u8; 32]> {
+        let controls = self.controls.iter();
+        let optional = controls.filter(|(field, _)| can_be_absent(plan, field));
+        let named = optional.flat_map(|(_, (_, value))| value.references.keys());
+        let carried = self.carried.values().flatten();
+        named.chain(carried).copied().collect()
+    }
+
+    /// Whether this reader finds the row `id` through a reference.
+    fn finds(
+        &mut self,
+        root: &image::Root,
+        plan: &ExecutablePlan,
+        reader: &Reader,
+        knows: &impl Fn(&image::Row) -> bool,
+        id: &[u8; 32],
+    ) -> HostResult<bool> {
+        for &relation in self
+            .targets
+            .iter()
+            .chain(&self.tab_targets)
+            .chain(&self.relations)
+        {
+            // The tab supplies its own lists. They have no committed table.
+            if plan.relations[&relation].scope == Scope::PerSession {
+                continue;
+            }
+            let source = root
+                .relation(key(plan, relation))
+                .ok_or("Missing support relation")?;
+            let row = source.slot(id).and_then(|slot| source.row_header(slot));
+            if let Some(row) = row
+                && reader.visible(plan, relation, &row)
+                && knows(&row)
+            {
+                self.reference_expiry.include(ProviderExpiry(row.expiry));
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The rows that optional references in `rows` and in the values of the
+    /// tab name and that this reader does not find. Only the browser evaluates
+    /// some views, and it lacks a row for other reasons too.
+    ///
+    /// A tab can name any row. So a row that the reader may not know of is among
+    /// them, like one that is not there (DATA-15). `knows` decides that from the
+    /// label class of a row's existence.
+    pub fn removed<'a>(
+        &mut self,
+        root: &image::Root,
+        plan: &ExecutablePlan,
+        reader: &Reader,
+        knows: impl Fn(&image::Row) -> bool,
+        rows: impl IntoIterator<Item = &'a ConfirmedRow>,
+    ) -> HostResult<Vec<Id>> {
+        if self.targets.is_empty() && self.tab_targets.is_empty() {
+            return Ok(vec![]);
+        }
+        self.chosen = self.chosen(plan);
+        let mut named = self.chosen.clone();
+        for row in rows {
+            for (&field, value) in &row.row.fields {
+                let (relation, field) = (row.relation, FieldId(field));
+                if can_be_absent(plan, &FieldUse { relation, field }) {
+                    collect(value, &mut named);
+                }
+            }
+        }
+        let mut removed = vec![];
+        for id in named {
+            if !self.finds(root, plan, reader, &knows, &id)? {
+                removed.push(Id::from_bytes(id));
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// What decides, beside the row itself, whether a reader may know of a row. The
+/// time is not part of it, because no reader gets a row whose label has a deadline
+/// at present. If such rows become readable, the first deadline belongs in here.
+#[derive(PartialEq)]
+pub struct Rights {
+    /// With the time 0 and no removed rows.
+    pub policy: BrowserPolicy,
+    pub grants: (usize, usize),
+    pub roles: u64,
+}
+
+/// The rows that optional references in the values of a tab name, for each
+/// field that has a value here. A field of a list has a value in each row.
+pub(crate) fn named_rows<'a>(
+    plan: &ExecutablePlan,
+    values: impl IntoIterator<Item = (FieldUse, &'a Datum)>,
+) -> BTreeMap<FieldUse, BTreeSet<[u8; 32]>> {
+    fn collect(value: &Datum, ids: &mut BTreeSet<[u8; 32]>) {
+        if let Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) = &*value.value
+        {
+            ids.insert(*row.id.as_bytes());
+        }
+        value.children().for_each(|child| collect(child, ids));
+    }
+    let mut named = BTreeMap::new();
+    for (field, value) in values {
+        if can_be_absent(plan, &field) {
+            collect(value, named.entry(field).or_default());
+        }
+    }
+    named
+}
+
+/// As `named_rows`, for the values that an event states. A list without rows
+/// names none, so that `carry` replaces what an earlier event named there.
+pub(crate) fn stated_rows(
+    plan: &ExecutablePlan,
+    values: &client::TabValues,
+) -> BTreeMap<FieldUse, BTreeSet<[u8; 32]>> {
+    let mut named = named_rows(plan, values.iter());
+    for (&relation, rows) in &values.lists {
+        // A nonempty list states only the fields the handler read.
+        if !rows.is_empty() {
+            continue;
+        }
+        for &field in plan.relations[&relation].fields.keys() {
+            let field = FieldUse { relation, field };
+            if can_be_absent(plan, &field) {
+                named.entry(field).or_default();
+            }
+        }
+    }
+    named
+}
+
+/// Whether an optional reference to a row can be in the field.
+fn can_be_absent(plan: &ExecutablePlan, field: &FieldUse) -> bool {
+    // A row can carry fields declared by another version of the plan.
+    let Some(def) = plan.relations[&field.relation].fields.get(&field.field) else {
+        return false;
+    };
+    client::optional_field_targets(plan, &def.ty)
+        .next()
+        .is_some()
 }
 
 /// Resolves transitive query dependencies from verified input summaries.

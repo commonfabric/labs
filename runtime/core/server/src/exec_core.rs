@@ -321,6 +321,9 @@ pub struct BrowserBindings {
     previous: Option<image::Root>,
     retry: Option<Arc<RetrySubscriptions>>,
     revisions: revisions::Revisions,
+    /// The batch that last made or removed a row of a relation, or gave one
+    /// other readers or another expiry.
+    reshaped: BTreeMap<RelationKey, u64>,
     /// The batch at which the image was last loaded from the store.
     loaded: u64,
     sites: text::Sites,
@@ -334,6 +337,12 @@ pub struct BrowserBindings {
     session_change: Option<(SessionId, BTreeSet<[u8; 32]>)>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
+    /// The rows that the values of the tab name which each event carries or
+    /// writes.
+    session_named: BTreeMap<
+        commonfabric_core_store::events::IngressId,
+        BTreeMap<FieldUse, BTreeSet<[u8; 32]>>,
+    >,
     session_results:
         BTreeMap<commonfabric_core_store::events::IngressId, Vec<client::SessionResult>>,
     /// Session fields that an event wrote and that the server keeps.
@@ -663,6 +672,7 @@ impl BrowserBindings {
             previous: None,
             retry: None,
             revisions: Default::default(),
+            reshaped: BTreeMap::new(),
             loaded: 0,
             sites: Default::default(),
             columns: Default::default(),
@@ -671,6 +681,7 @@ impl BrowserBindings {
             session_change: None,
             unread: Default::default(),
             session_edits: Default::default(),
+            session_named: Default::default(),
             session_results: Default::default(),
             session_fields: Default::default(),
             identity: None,
@@ -1756,6 +1767,22 @@ impl BrowserBindings {
                 values.fields.entry((key, slot.field)).or_insert(held);
             }
         }
+        let named = demand::stated_rows(plan, &values);
+        if !named.is_empty() {
+            self.session_named.insert(request.ingress(), named);
+        }
+        let (loaded, activated) = (&projection.loaded, &projection.activated);
+        let gone = checked(client::settle_tab_values(
+            &stated,
+            plan,
+            &mut values,
+            session.clearance(),
+            &|relation| loaded.contains(&relation) || activated.contains(&relation),
+            dictionary,
+        ))?;
+        if !gone.is_empty() && !values.lists.is_empty() {
+            client::tab_lists::restate_lists(stated.to_mut(), &values.lists);
+        }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let allocations = Default::default();
@@ -1770,6 +1797,7 @@ impl BrowserBindings {
             &bindings,
             &authority,
         );
+        evaluator.gone = Some(&gone);
         if owner.is_some_and(|id| {
             client::tab_lists::has_row(&values.lists, &id)
                 || !evaluator.may_name_owner(&id, dictionary)
@@ -1855,6 +1883,31 @@ impl BrowserBindings {
             run.refuse_foreign_files(&self.roots.space, plan, &viewer, dictionary)
         {
             return finish(disposition);
+        }
+        if from_tab {
+            // A page that the browser evaluates keeps no values here. The rows
+            // that they name are still needed.
+            let written = run.changes.iter().filter_map(|entry| match &entry.change {
+                Change::Set(key, field, value)
+                    if plan.relations[&key.relation].scope == Scope::PerSession
+                        && *key
+                            == client::session_key(
+                                policy.instance,
+                                key.relation,
+                                policy.partition,
+                            ) =>
+                {
+                    let relation = key.relation;
+                    let field = *field;
+                    Some((FieldUse { relation, field }, value))
+                }
+                _ => None,
+            });
+            let named = demand::named_rows(plan, written);
+            if !named.is_empty() {
+                let all = self.session_named.entry(request.ingress()).or_default();
+                all.extend(named);
+            }
         }
         let mut tab = columns::Tab::of_event(&values);
         let sends = (run.changes.iter()).any(|e| matches!(e.change, Change::SendMember(..)));
@@ -2208,6 +2261,7 @@ impl BrowserBindings {
         demand.request_id = request.request_id;
         demand.parameters.clone_from(&request.parameters);
         demand.role_revision = self.publication.role_revision;
+        demand.loaded = self.loaded;
         let batch = read.sequencer.durable().batch;
         let resumed = crate::directory::application::resumed_controls(
             plan,
@@ -2222,15 +2276,15 @@ impl BrowserBindings {
         if let Some(peer) = self.peers.get(&actor.id) {
             for (&sub, other) in &peer.demand {
                 if other.subscription.instance != subscription.instance
+                    || other.subscription.plan != subscription.plan
                     || (fetch.is_some() && sub != request.sub_id)
                 {
                     continue;
                 }
                 // A sibling subscription can hold a newer value.
                 demand.controls.extend(other.controls.clone());
-                if other.subscription.plan == demand.subscription.plan {
-                    demand.waiting.clone_from(&other.waiting);
-                }
+                demand.carried.extend(other.carried.clone());
+                demand.waiting.clone_from(&other.waiting);
             }
         }
         let session = self.browser(actor);
@@ -2316,6 +2370,7 @@ impl BrowserBindings {
             policy: &policy,
             identity: self.identity.as_ref().ok_or("Missing identity")?,
             revisions: &self.revisions,
+            reshaped: &self.reshaped,
             store: read.sequencer.store(),
         };
         demand::include_targets(plan, &mut required);
@@ -2379,12 +2434,21 @@ impl BrowserBindings {
         }
         mounts::Places::deliver(mounts, &mut policy);
         self.bind_slots(&mut policy, &demand, &applied, &rows)?;
-        let support = demand.support(
-            image.sequenced(),
-            plan,
-            self.reader(actor.principal, policy.instance),
-            &rows,
-        )?;
+        let support = {
+            let reader = self.reader(actor.principal, policy.instance);
+            let knows = self.knows(actor, &session, &policy, read.labels)?;
+            let support = demand.support(image.sequenced(), plan, reader.clone(), &knows, &rows)?;
+            if self.names_removed(actor) {
+                policy.removed = demand.removed(
+                    image.sequenced(),
+                    plan,
+                    &reader,
+                    knows,
+                    rows.iter().chain(&support),
+                )?;
+            }
+            support
+        };
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         self.roots
@@ -2521,6 +2585,39 @@ impl BrowserBindings {
             &mut ends,
         );
         self.finish_peer(peer, seq, labels, worlds, deliveries, ends, result)
+    }
+
+    /// Whether a frame can name removed rows to this session. A page of an
+    /// earlier build cannot read such a frame.
+    fn names_removed(&self, actor: ActingSession) -> bool {
+        let session = self.roots.sessions.get(&actor.id);
+        session.is_some_and(|session| session.removed_rows)
+    }
+
+    /// Whether a row still exists at the time of the projection and the
+    /// session may know of it.
+    fn knows<'a>(
+        &'a self,
+        actor: ActingSession,
+        session: &BrowserSession,
+        policy: &BrowserPolicy,
+        labels: &'a LabelStore,
+    ) -> HostResult<impl Fn(&image::Row) -> bool + use<'a>> {
+        let (reader, _) = checked(policy.session(session, 0, labels.dictionary()))?;
+        let clearance = reader.clearance().clone();
+        let time = policy.time;
+        Ok(move |row: &image::Row| {
+            if row.expiry.is_some_and(|end| end < 0 || (end as u64) < time) {
+                return false;
+            }
+            let class = row.labels.existence;
+            class == 0
+                || cursor::resolved_class(labels, class).is_some_and(|l| clearance.allows(l))
+                    && self
+                        .roots
+                        .check_local(actor, labels, std::iter::once(class))
+                        .is_ok()
+        })
     }
 
     /// Work on a detached recipient. The sequencer cannot advance while a
@@ -2691,18 +2788,64 @@ impl BrowserBindings {
                     {
                         states.update(root, &viewer, &peer.recipient, sub, &mut edits)?;
                     }
-                    if !demand.targets.is_empty()
-                        && changed.iter().any(|(k, _)| {
-                            k.lineage == plan.header.lineage
-                                && (demand.relations.contains(&k.relation)
-                                    || demand.targets.contains(&k.relation))
-                        })
-                    {
-                        // The state of a call that a page holds has no reference.
+                    let moved = changed.iter().any(|(k, _)| {
+                        k.lineage == plan.header.lineage
+                            && (demand.relations.contains(&k.relation)
+                                || demand.targets.contains(&k.relation)
+                                || demand.tab_targets.contains(&k.relation))
+                    });
+                    // An event can bring a value of the tab and change no row.
+                    let named = self.names_removed(peer.actor);
+                    let loaded = std::mem::replace(&mut demand.loaded, self.loaded) != self.loaded;
+                    let mut moved =
+                        moved || named && (loaded || demand.chosen != demand.chosen(plan));
+                    // What the person may read can change without a change of a
+                    // row. While it stays the same, so do the answers.
+                    let tracks =
+                        !demand.targets.is_empty() || named && !demand.tab_targets.is_empty();
+                    let rights = tracks.then(|| demand::Rights {
+                        policy: client::BrowserPolicy {
+                            time: 0,
+                            ..policy.clone()
+                        },
+                        grants: labels.grant_revision(),
+                        roles: self.publication.role_revision,
+                    });
+                    let same = rights.as_ref() == demand.rights.as_deref()
+                        && !self.roots.has_read_grant(peer.actor);
+                    demand.rights = rights.map(Box::new);
+                    // A change of rights can hide a target named only in a
+                    // stored row. Recheck all sources of references together.
+                    moved |= !same || demand.reference_expiry.passed(policy.time as i64);
+                    // A call state contains no references and has its own delivery path.
+                    let reference_rows = || {
                         let relations = demand.relations.iter().copied();
                         let relations = relations.filter(|&r| calls::caller(plan, r).is_none());
-                        let rows = world::rows(root, plan, viewer.clone(), relations)?;
-                        let support = demand.support(root, plan, viewer, &rows)?;
+                        world::rows(root, plan, viewer.clone(), relations)
+                    };
+                    if tracks && !moved {
+                        let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
+                        policy.removed.clone_from(&shown.removed);
+                        if named && cursor::check_loads() {
+                            let rows = reference_rows()?;
+                            let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
+                            let support =
+                                demand.support(root, plan, viewer.clone(), &knows, &rows)?;
+                            let rows = rows.iter().chain(&support);
+                            assert_eq!(
+                                demand.removed(root, plan, &viewer, knows, rows)?,
+                                policy.removed,
+                                "The list of removed rows changed with no change of a row"
+                            );
+                        }
+                    } else if tracks {
+                        let rows = reference_rows()?;
+                        let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
+                        let support = demand.support(root, plan, viewer.clone(), &knows, &rows)?;
+                        if named {
+                            let rows = rows.iter().chain(&support);
+                            policy.removed = demand.removed(root, plan, &viewer, knows, rows)?;
+                        }
                         let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
                         for old in peer
                             .recipient
@@ -2752,6 +2895,7 @@ impl BrowserBindings {
                     policy: &policy,
                     identity: self.identity.as_ref().ok_or("Missing identity")?,
                     revisions: &self.revisions,
+                    reshaped: &self.reshaped,
                     store,
                 };
                 let settles = demand.projected_only
@@ -2916,7 +3060,9 @@ impl BrowserBindings {
                 let policy_changed = role_changed
                     || bindings_changed
                     || peer.recipient.policy(sub).is_none_or(|prior| {
-                        prior.mounts != policy.mounts || prior.undrawn != policy.undrawn
+                        prior.mounts != policy.mounts
+                            || prior.undrawn != policy.undrawn
+                            || prior.removed != policy.removed
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
@@ -3315,7 +3461,7 @@ impl Bindings for BrowserBindings {
                     || !d.children.is_empty()
                     || !d.applied.is_empty()
                     || !d.missing_requests.is_empty()
-                    || d.expiry.passed(delivery_time.div_euclid(1000))
+                    || d.next_expiry().passed(delivery_time.div_euclid(1000))
             })
         });
         if !returns && !depends {
@@ -3794,6 +3940,9 @@ impl Bindings for BrowserBindings {
         self.publication.reconcile_instances(store)?;
         self.publication.position = resources.labels.position();
         self.revisions.commit(report.durable.batch, &report.changed);
+        for &key in &report.reshaped {
+            self.reshaped.insert(key, report.durable.batch);
+        }
         self.publish_roots(store, resources.labels, image, Some(&report.changed))?;
         self.publish(image.sequenced());
         Ok(())
@@ -4081,6 +4230,7 @@ impl Bindings for BrowserBindings {
                         // The next attempt can write different controls or
                         // return no session values at all.
                         self.session_edits.remove(&request.ingress());
+                        self.session_named.remove(&request.ingress());
                         self.session_results.remove(&request.ingress());
                         worlds.new_classes = new.0;
                         return binding::Error::Format("Missing label classes");
@@ -4190,6 +4340,7 @@ impl BrowserBindings {
             id
         });
         let mut session_edits = std::mem::take(&mut self.session_edits);
+        let mut session_named = std::mem::take(&mut self.session_named);
         let mut session_results = std::mem::take(&mut self.session_results);
         let mut session_fields = std::mem::take(&mut self.session_fields);
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
@@ -4252,13 +4403,17 @@ impl BrowserBindings {
                             confirmed: row.id,
                         })
                         .collect();
-                    if let Some(edits) = session_edits.remove(&ingress) {
-                        for demand in peer
-                            .demand
-                            .values_mut()
-                            .filter(|d| d.subscription.instance == request.target.instance)
-                        {
-                            demand.commit_controls(report.durable.batch, &edits, None);
+                    let edits = session_edits.remove(&ingress);
+                    let named = session_named.remove(&ingress);
+                    for demand in peer.demand.values_mut().filter(|d| {
+                        d.subscription.instance == request.target.instance
+                            && d.subscription.plan == version
+                    }) {
+                        if let Some(edits) = &edits {
+                            demand.commit_controls(report.durable.batch, edits, None);
+                        }
+                        if let Some(named) = &named {
+                            demand.carried.extend(named.clone());
                         }
                     }
                     let plan = self.assets.entries[&version].installed.verified();
@@ -4874,6 +5029,23 @@ impl ExecSpaceCore {
             for demand in peer.demand.values_mut() {
                 demand.commit_fields((instance, hash), batch, edits, call);
             }
+        }
+    }
+
+    /// Notes the rows that the values of the tab name which a committed event
+    /// carried.
+    pub(crate) fn carry(
+        &mut self,
+        id: SessionId,
+        (instance, hash): ([u8; 32], PlanHash),
+        named: &BTreeMap<FieldUse, BTreeSet<[u8; 32]>>,
+    ) {
+        let peer = self.bindings.peers.get_mut(&id);
+        let demands = peer.into_iter().flat_map(|peer| peer.demand.values_mut());
+        for demand in demands.filter(|demand| {
+            demand.subscription.instance == instance && demand.subscription.plan == hash
+        }) {
+            demand.carried.extend(named.clone());
         }
     }
 
