@@ -1453,6 +1453,78 @@ export default pattern((s: PatternState<State>) => ({
     }
 }
 
+/// A shared field that only its owner may read is empty at first. It gets a value,
+/// another one, and loses it, while another person's page is open. That page stays
+/// open, and nothing on it tells whether there is a value. The same goes for a page
+/// that does not show the field.
+#[tokio::test]
+async fn a_page_stays_open_while_a_private_optional_field_gets_a_value() {
+    let owner = socket::key(1).did().to_string();
+    let source = r#"
+import {
+  type Confidential, type Default, handler, pattern, type PatternState, UI,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+interface State { note?: Confidential<string, Owner>; visits: Default<number, 0> }
+const write = handler<void, State>((_, s) => { s.note = "ninety"; });
+const change = handler<void, State>((_, s) => { s.note = "twelve"; });
+const clear = handler<void, State>((_, s) => { s.note = undefined; });
+const visit = handler<void, State>((_, s) => { s.visits += 1; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={write(s)}>Write</button>
+    <button onClick={change(s)}>Change</button>
+    <button onClick={clear(s)}>Clear</button>
+    <button onClick={visit(s)}>Visit</button>
+    <h2>{s.visits} visits</h2>
+    SHOWN
+  </main>,
+}));"#
+        .replace("OWNER", &owner);
+    let shown = r#"<p title={s.note}>{s.note}</p>
+    <b>{s.note === undefined ? "empty" : "written"}</b>"#;
+    for shown in [shown, ""] {
+        let source = source.replace("SHOWN", shown);
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let withheld = "Not shown to you";
+        let steps = [
+            (None, "", "empty"),
+            (Some("Write"), "ninety", "written"),
+            (Some("Change"), "twelve", "written"),
+            (Some("Clear"), "", "empty"),
+        ];
+        for (visits, (button, note, state)) in steps.into_iter().enumerate() {
+            // The public count shows when the other page has what came before it.
+            for button in button.into_iter().chain(["Visit"]) {
+                let result = app.fire(0, click(button)).await;
+                assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+            }
+            let count = format!("{} visits", visits + 1);
+            for viewer in [0, 1] {
+                app.shows(viewer, &count).await;
+            }
+            for note in ["ninety", "twelve"] {
+                assert!(!app.received(1, note), "{button:?}");
+                assert!(!app.receives(2, note).await, "{button:?}");
+            }
+            if shown.is_empty() {
+                continue;
+            }
+            for (viewer, note, state) in [(0, note, state), (1, withheld, withheld)] {
+                let view = app.view(viewer);
+                assert_eq!(view.one("p").text, note, "{button:?}");
+                assert_eq!(view.one("b").text, state, "{button:?}");
+            }
+            let title = app.view(1).one("p").attributes.get("title");
+            assert_eq!(title, None, "{button:?}");
+            if !note.is_empty() {
+                assert!(app.receives(1, note).await);
+            }
+        }
+        app.shutdown().await;
+    }
+}
+
 /// Each control shows one text, which only its author may see. The other person's
 /// controls are closed (VIEW-83), so that nobody replaces a text unseen. They open
 /// and close with the text's author, on a page that stays open.

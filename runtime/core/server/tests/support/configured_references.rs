@@ -1825,10 +1825,9 @@ async fn a_page_keeps_the_label_of_a_pattern_that_it_cannot_show() {
         assert_eq!(room.page(&["one: 1"]).await, [1]);
         let url = format!("ws://{}/ws", room.server.addr);
         let other = socket::authenticate_url(url, 2).await;
-        match Tab::attempt(other, app, &lock).await {
-            Ok((_, page)) => assert_eq!((drawn, times(&page, "one: 1")), ("", 1)),
-            Err(reason) => assert_eq!((drawn, reason), ("<e.kind/>", Refusal::Refused)),
-        }
+        let page = Tab::attempt(other, app, &lock).await.map(|(_, page)| page);
+        let page = page.expect("the page without the private pattern");
+        assert_eq!(times(&page, "one: 1"), 1, "{drawn}");
         let (room, after) = kept(room).await;
         assert_eq!(after, before);
         room.server.stop().await;

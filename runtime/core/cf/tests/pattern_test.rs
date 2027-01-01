@@ -1493,7 +1493,10 @@ fn a_principal_binding_cannot_replace_a_transformation_clause() {
     let tests = report["tests"].as_array().unwrap();
     assert_eq!(tests.len(), 2);
     for test in tests {
-        assert_eq!(test["failure"]["detail"], "Refused");
+        assert_eq!(
+            test["failure"]["detail"],
+            "a value is unavailable (refused)"
+        );
     }
 }
 
@@ -2162,7 +2165,10 @@ export const team = test("only the roster reads the announcement", t => {
         r#"cam.sees(inbox.announcement, "news")"#,
     ]) {
         assert_eq!(test["failure"]["step"], denied, "{report}");
-        assert_eq!(test["failure"]["detail"], "Refused");
+        assert_eq!(
+            test["failure"]["detail"],
+            "a value is unavailable (refused)"
+        );
     }
 }
 
@@ -2238,7 +2244,7 @@ export const access = test("transfer the note", t => {
         failure["step"], r#"ben.sees(inbox.note, "hello")"#,
         "{report}"
     );
-    assert_eq!(failure["detail"], "Refused");
+    assert_eq!(failure["detail"], "a value is unavailable (refused)");
 }
 
 #[test]
@@ -2473,7 +2479,10 @@ export const pick = test("private title", t => {
         "{report}"
     );
     assert!(
-        failure["detail"].as_str().unwrap().contains("Refused"),
+        failure["detail"]
+            .as_str()
+            .unwrap()
+            .contains("a value is unavailable (refused)"),
         "{report}"
     );
 }
@@ -2776,7 +2785,7 @@ export const access = test("field access", t => {
     let report: Value =
         serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
     let failure = &report["tests"][0]["failure"];
-    assert_eq!(failure["detail"], "Refused");
+    assert_eq!(failure["detail"], "a value is unavailable (refused)");
     assert_eq!(failure["step"], "ben.sees(app.items, [])");
 }
 
@@ -2807,7 +2816,10 @@ export const access = test("optional field access", t => {
         let report: Value =
             serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
         let failure = &report["tests"][0]["failure"];
-        assert_eq!(failure["detail"], "Refused", "{report}");
+        assert_eq!(
+            failure["detail"], "a value is unavailable (refused)",
+            "{report}"
+        );
         assert_eq!(failure["step"], "ben.sees(app.items, [])");
     }
 }
@@ -3127,7 +3139,10 @@ export const access = test("copied row access", t => {
     let report: Value =
         serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
     let failure = &report["tests"][0]["failure"];
-    assert_eq!(failure["detail"], "Refused", "{report}");
+    assert_eq!(
+        failure["detail"], "a value is unavailable (refused)",
+        "{report}"
+    );
     assert_eq!(
         failure["step"],
         "ben.sees(app.copies, [{ note: undefined }])"
