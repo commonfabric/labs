@@ -111,6 +111,7 @@ pub fn carries(message: &ServerMessage, text: &str) -> bool {
 pub struct View {
     elements: Vec<Element>,
     pub refused: bool,
+    replaced: bool,
     wait: Option<Wait>,
     /// The page does not know what a saved event changed in it (CLIENT-144).
     pub unreturned: bool,
@@ -185,6 +186,13 @@ impl<'a> Gesture<'a> {
         );
         serde_json::to_vec(&json!({"index":index,"event":self.event,"detail":self.detail})).unwrap()
     }
+}
+
+/// A gesture of a viewer that the core does not have yet.
+pub struct Made {
+    actor: usize,
+    request: Vec<u8>,
+    page: u32,
 }
 
 /// Immediate DOM and outbound message before any network round trip.
@@ -266,6 +274,10 @@ pub struct Viewer {
     core: Core,
     renderer: Renderer,
     view: View,
+    // Counts the changes of what the page's elements stand for.
+    paint_count: u32,
+    // The host keeps each paint until its last queued gesture reaches the core.
+    queued: Vec<u32>,
     request: u32,
     subscription: u32,
     positions: Positions,
@@ -324,6 +336,8 @@ impl Viewer {
             core: Core::default(),
             renderer: Renderer::new(),
             view: View::default(),
+            paint_count: 0,
+            queued: vec![],
             request: first.request_id,
             subscription: first.sub_id,
             positions: first.positions,
@@ -349,6 +363,7 @@ impl Viewer {
     fn paint(&mut self, op: u8, reply: Vec<u8>) -> Option<EventMessage> {
         self.commands.extend(&reply);
         self.view = serde_json::from_slice(&self.renderer.request(op, success(&reply))).unwrap();
+        self.paint_count += u32::from(self.view.replaced);
         let bytes = self.renderer.read();
         if bytes.is_empty() {
             return None;
@@ -385,7 +400,15 @@ impl Viewer {
             let count = u32::from_le_bytes(*count) as usize;
             self.held = hashes.as_chunks::<32>().0[..count].to_vec();
         }
-        let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
+        let oldest = self
+            .queued
+            .iter()
+            .min()
+            .copied()
+            .unwrap_or(self.paint_count);
+        let mut request = timed(b"CRAB\x01".to_vec());
+        request.extend((self.paint_count - oldest).to_le_bytes());
+        let batch = self.core.tick(&request);
         assert!(self.paint(b'T', batch).is_none());
     }
 
@@ -1222,10 +1245,39 @@ impl Harness {
 
     /// Stage a gesture separately to model two users acting on the same baseline.
     pub fn submit(&mut self, actor: usize, gesture: Gesture<'_>) -> Submission {
+        let made = self.make(actor, gesture);
+        self.submit_made(made)
+    }
+
+    /// Makes a gesture on the present page. The core gets it later.
+    pub fn make(&mut self, actor: usize, gesture: Gesture<'_>) -> Made {
         let viewer = &mut self.viewers[actor];
-        let encoded = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
-        assert!(!encoded.is_empty(), "Expected one bound gesture");
-        self.predict(actor, encoded)
+        let request = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        assert!(!request.is_empty(), "Expected one bound gesture");
+        let page = viewer.paint_count;
+        viewer.queued.push(page);
+        Made {
+            actor,
+            request,
+            page,
+        }
+    }
+
+    /// Hands the core a gesture that a person can have made on an earlier page.
+    pub fn submit_made(&mut self, made: Made) -> Submission {
+        let Made {
+            actor,
+            mut request,
+            page,
+        } = made;
+        // The number of pages precedes the number of a waiting press.
+        let viewer = &mut self.viewers[actor];
+        let index = viewer.queued.iter().position(|&p| p == page).unwrap();
+        viewer.queued.swap_remove(index);
+        let behind = viewer.paint_count - page;
+        let end = request.len() - 4;
+        request[end - 4..end].copy_from_slice(&behind.to_le_bytes());
+        self.predict(actor, request)
     }
 
     /// Runs an SDK call on the rendered guest port and returns its final receipt.

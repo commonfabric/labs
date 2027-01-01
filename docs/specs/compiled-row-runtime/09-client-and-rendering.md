@@ -103,17 +103,21 @@ dedicated worker.
 - **CLIENT-10.** Changes that follow from a person's own gesture are applied
   when the core returns them, and are not held for the next frame. Changes
   that come from the server are collected and applied once per frame, or
-  before a gesture where CLIENT-11 requires it. If a view gets a new
-  baseline after a person made a gesture on it, or before the page has
-  painted that baseline, the gesture takes effect as long as its element
-  still stands for the same row and view. It uses the values that the page
-  showed. New baselines of other views do not matter. Otherwise, for example
-  because the conditional part around the element closed, the client refuses
-  the gesture for lack of evidence and tells the person that the page
-  changed. It also refuses a gesture that two new baselines of its
-  view overtook, because it keeps only one earlier page, and a gesture that
-  carries evidence, because the evidence names a delivery that the page no
-  longer shows (CLIENT-65).
+  before a gesture where CLIENT-11 requires it. The page can change after a
+  person made a gesture and before the core takes it, because of an update, a
+  new baseline or an earlier gesture. The gesture then uses the values that
+  the page showed when the person made it, as long as its element still stands
+  for the same row and view. If the element has gone, for example because the
+  conditional part around it closed, or stands for another row or view, the
+  client refuses the gesture for lack of evidence and tells the person that
+  the page changed. The client keeps the earlier values of an element for as
+  long as a gesture that was made on them can wait. It forgets them as soon as
+  the element stands for another row or view, or the person may no longer read
+  a value of the row (CLIENT-21), and then refuses a gesture that needs them.
+  This holds for a gesture with evidence too. CLIENT-65 says which delivery
+  its evidence names. A gesture that a separate confirmation follows counts as
+  made at the confirmation, and the server refuses it if the control then
+  stands for another action or row than the one that the person reviewed.
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
   carries the field's value in and out under the component's debounce. A value
   that arrives from the core does not replace text a person is composing. It
@@ -1069,6 +1073,40 @@ prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
   When the part of
   the page with an editor closes, the client still sends what the person
   typed there. It shows a report with the text if the server refuses it.
+
+  The same holds when the whole page goes:
+  - A page that an application shows in an element of its own document
+    leaves the element at once, and keeps its session until the server has
+    the text, for at most ten seconds and for at most four such pages of a
+    document.
+  - The shell holds a link, also to another site, an address that a pattern
+    opens and a reload that the page starts, until the server has the text.
+    It holds them for at most five seconds, and not without a connection.
+    After 300 milliseconds it says that it saves the text. When the person
+    asks for a page again, it goes at once. When a text was not saved, the
+    shell stays on the page, which shows that text, and says so. A browser
+    does not let a page hold Back, Forward, its reload button or its address
+    bar.
+  - What is still unsaved stays in the browser tab (CONN-22). The next page
+    of the same person that shows an instance of the space sends it to the
+    field where it was typed, under the identifiers of its events, so it is
+    stored once. An edit in a nested pattern waits for the instance that
+    contains the path to its editor. The shell's own pages, such as Members,
+    do not send it. The server checks it as an ordinary edit. When the
+    server refuses it, the page shows the person the text. The page shows the
+    text and does not send it when the space was restored from a backup, or
+    when the text is older than a day, for which a server recognizes a
+    repeated event.
+  - The browser asks the person whether to leave when the shell cannot tell
+    that the next page sends the text: when the tab closes, goes to another
+    site or has no room for the text, for the browser's own reload button and
+    address bar, and in a browser that does not tell a page about
+    navigations. The shell asks also on a later page, as long as the tab has
+    a text whose space was not opened again.
+  - When the person may not see the page any more, or the tab has no room for
+    the text of a view that closes, it shows the text that was not saved. A
+    document shows such a text only while the person who typed it is the last
+    who opened a view in it.
 - **CLIENT-82.** A client that has an editor on a text field is sent that
   field's changes as edits with their versions and committed `span_token`
   slice coordinates, and not as the whole text
@@ -1774,6 +1812,9 @@ collaboration were compared against the real-time targets:
   returns. Unrelated deliveries leave the press valid. On reconnect,
   the browser refuses direct activations until the subscription has
   a confirmed view on the new connection.
+  A held press or an open confirmation stays valid if the new delivery
+  discloses the same slice for the same control and owning row. Its evidence
+  names the delivery on the new connection.
   A disclosed text field, text area or native `select` shows what the person
   entered, so that is part of the slice, also while the server has yet to
   confirm it. The text of the activated control itself is an input of the
@@ -2805,7 +2846,9 @@ run in a native application in place of a browser.
   two parts of one condition, of a list item, and of one instance that the
   page shows in two places reaches its own field, and both places show it.
   Letters typed just before a part closes are in the field when it opens
-  again.
+  again. So are letters typed just before the person follows a link, before
+  an application closes the page, and without a connection before a reload,
+  and each is there once.
 - **T-CLIENT-20. Bindings, evidence, and the first screen.** Two approval
   cards in one list show the same amount. Evidence signed for a gesture on
   the first is sent with an event that names the second, and is refused.
