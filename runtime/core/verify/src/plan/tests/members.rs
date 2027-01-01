@@ -193,6 +193,39 @@ fn a_wish_checks_an_instance_at_use_and_a_pattern_by_its_exports() {
 }
 
 #[test]
+fn a_wish_for_a_record_requires_the_same_fields_and_union_cases() {
+    fn record(plan: &mut ExecutablePlan, member: FieldType) -> TypeId {
+        add(
+            plan,
+            TypeDef::Record {
+                fields: [(0, member)].into(),
+            },
+        )
+    }
+
+    let mut reader = fixture();
+    let mut home = fixture();
+    let status = |plan: &mut ExecutablePlan| {
+        let cases = [(0, STRING), (1, NUMBER)].into();
+        add(plan, TypeDef::Union { cases })
+    };
+    let requested = status(&mut reader);
+    let offered = status(&mut home);
+    let cases = [(0, STRING), (1, NUMBER), (2, BOOL)].into();
+    let wider = add(&mut home, TypeDef::Union { cases });
+    let wanted = record(&mut reader, field(requested));
+    let matching = record(&mut home, field(offered));
+    let optional = record(&mut home, missing(offered));
+    let extra_case = record(&mut home, field(wider));
+    let reader = verify_plan(&reader).unwrap();
+    let home = verify_plan(&home).unwrap();
+
+    assert!(reader.accepts_wished_export(wanted, &home, matching));
+    assert!(!reader.accepts_wished_export(wanted, &home, optional));
+    assert!(!reader.accepts_wished_export(wanted, &home, extra_case));
+}
+
+#[test]
 fn a_pattern_reference_counts_the_search_for_each_required_input() {
     let mut plan = fixture();
     let mut page = contract(wants("title", field(STRING)));
