@@ -3539,7 +3539,7 @@ async fn press_behind_a_call(leaves_a_value: bool, role: Role) {
     let mut tab = Harness::visit(addr, &[(spaces.view, view, 2)]).await;
 
     let [call, take] = ["Handler", "Take"].map(|name| tab.submit(0, click(name)));
-    tab.send(&call).await;
+    tab.send_to_closed_space(&call).await;
     let lacking = tab.settle(take).await;
     let answer = lacking.outcome.unwrap();
     assert_eq!(
