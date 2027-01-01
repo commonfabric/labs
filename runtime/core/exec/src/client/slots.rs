@@ -1093,11 +1093,14 @@ impl render::Snapshot for Library<'_> {
         // a following gesture that needs to track its dependencies.
         let mut visible = None;
         let mut failed = PlanSet::new();
+        // The server computes the views of a part that the page draws inside it.
+        let computed = PlanKeys::new();
         let replay = Replay {
             through: u64::MAX,
             request: self.subscription,
             local: self.state,
             plan: &verified,
+            computed: &computed,
             identity: self.identity,
             session: &self.request.session,
         };

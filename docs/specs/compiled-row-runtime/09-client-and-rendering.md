@@ -904,14 +904,13 @@ the only source of confirmed state.
     an input in it is a link or a reference, because the server checks those
     again at each read. If one row or field becomes unreadable, that same
     frame removes the rows and supplies the finished windows of the views
-    that read them. The page keeps using these windows for the rest of the
-    subscription.
+    that read them.
   - To a session that names the feature `computed-views`, the server states which
     views the page computes. The page keeps sending the session-scope fields that
     these views read, as it does for a finished view, so that the server draws a
-    view from the present choice of the tab if the rows go. To a session
-    without the feature the server sends a view finished if the page would not
-    send a field that the view reads.
+    view from the present choice of the tab if the rows go. To a session without
+    the feature the server sends a view finished if the page would not send a
+    field that the view reads.
   - To a session that also names the feature `computed-links`, a view with links
     can go as rows. The page then decides with the kernel of the server whether
     a link opens (CLIENT-110). Only the server knows the address of a row or an
@@ -919,6 +918,23 @@ the only source of confirmed state.
     open. A later frame has only the addresses that changed. Until the page has
     the address, for example of a row that it just added, it draws the link as
     its children.
+  - To a session that also names the feature `looked-up-values`, a view that
+    reads a wish or the fields of another instance can go as rows. The server
+    sends the result of the lookup with its label as one more input
+    ([REPLICA-60](30-client-replica.md#holds)). It sends the field of an instance
+    only if one of the rows of the view, or another looked-up value, refers to
+    that instance, and only if the person and the display may read it. The value
+    says whether the person may read the field at all, as the view can ask. A
+    later frame has only the values that changed. The items of a list among the
+    values count as rows of the page. The view comes finished if one of these
+    values cannot go to the page. Every such view comes finished if a lookup of
+    the page depends on the instance that the page shows, because a press can
+    change that instance before the server looks up again. A press waits for the
+    server if it puts an instance into a row whose fields the page lacks.
+  - To a session with the feature `looked-up-values`, a view that came finished
+    can go back to the page with its inputs, once the page may have all of them
+    again. Both sides then drop the finished window. On another page, a view that
+    once came finished stays so for the rest of the subscription.
   - Such a page also gets the stored inputs of the handlers of its controls if no
     view that it computes reads them. The server checks these rows in the same
     way. If the person may not read a field of such a row, the page does not get

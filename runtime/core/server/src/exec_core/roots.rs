@@ -632,6 +632,7 @@ impl Roots {
             parts: session.parts,
             computed_views: session.computed_views,
             computed_links: session.computed_links,
+            looked_up_values: session.looked_up_values,
         })
     }
 }
@@ -1038,6 +1039,10 @@ impl Snapshot {
             rows: SnapshotRows::Dynamic { rows, lock },
         };
         Ok(Some(Arc::new(snapshot)))
+    }
+
+    pub(super) fn instance(&self) -> [u8; 32] {
+        self.policy.instance
     }
 
     pub(super) fn lineage(&self) -> LineageId {

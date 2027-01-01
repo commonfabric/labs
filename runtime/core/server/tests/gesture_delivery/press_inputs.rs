@@ -123,6 +123,39 @@ async fn a_page_that_does_not_learn_what_it_computes_gets_no_row_for_a_handler()
     }
 }
 
+/// The handler reads a row that the state refers to, and the second person may
+/// not read all of that row.
+#[tokio::test]
+async fn a_press_waits_while_its_values_refer_to_a_row_that_the_person_may_not_read() {
+    const PAGE: &str = r#"
+import {
+  type Confidential, type Default, handler, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: OWNER }];
+interface Size { value: number; note: Confidential<string, Owner> }
+interface State {
+  sizes: Default<Size[], []>; size?: Size; count: PerSession<Default<number, 0>>;
+}
+const add = handler<void, State>((_, s) => { s.sizes.push({ value: 7, note: "a secret" }); });
+const keep = handler<void, State>((_, s) => { s.size = s.sizes.at(0); });
+const count = handler<void, State>((_, s) => { s.count = s.count + (s.size?.value ?? 1); });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button><button onClick={keep(s)}>Keep</button>
+  <button onClick={count(s)}>Count</button><b>{s.count}</b>
+</main> }));"#;
+    let owner = format!("{:?}", socket::key(1).did().to_string());
+    let mut made = Made::of(&PAGE.replace("OWNER", &owner), &[]).await;
+    assert_eq!(made.press(1, "Count").await, ["1", "1"]);
+    made.press(0, "Add").await;
+    made.press(0, "Keep").await;
+    assert_eq!(made.press(0, "Count").await, ["7", "7"]);
+    for (before, after) in [("1", "8"), ("8", "15")] {
+        assert_eq!(made.press(1, "Count").await, [before, after]);
+    }
+    assert!(!made.app.received(1, "a secret"));
+    made.app.shutdown().await;
+}
+
 /// The cover makes the server draw the view, which also shows the draft. The
 /// handler reads a stored value before it keeps the draft.
 #[tokio::test]

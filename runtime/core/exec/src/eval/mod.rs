@@ -1041,6 +1041,9 @@ impl<'a> Evaluator<'a> {
         let def = self.plan.inputs.get(&id).ok_or(Refusal::Missing)?;
         self.world.withheld.read_input(&id);
         let Some((row, field)) = self.world.inputs.get(&id) else {
+            if let Some(found) = self.world.looked_up.get(&id) {
+                return Ok(found.clone());
+            }
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             if def.wish.is_some() {
                 return self.wish(id, labels).map_err(|error| {

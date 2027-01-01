@@ -1252,6 +1252,8 @@ impl BrowserBindings {
         let mut world = source.world.clone();
         let homes = self.roots.attach(actor, plan, &mut world);
         if let Some(demand) = demand.as_deref_mut() {
+            // An instance can pass its members on to this one.
+            demand.targets_read.insert(Target::Handle(instance));
             demand
                 .expiry
                 .include(ProviderExpiry::plan(plan, policy.time));

@@ -1,20 +1,22 @@
 //! CRAB v1 session messages and the browser export payloads.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use commonfabric_core_exec::{
     Datum, Refusal, Value,
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
         ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, Provenance,
-        RowEdit, SessionFields, Settlement, TabLists, TabValues, Unanswered, tab_lists::TabRow,
+        RowEdit, SessionFields, Settlement, TabLists, TabValues, Unanswered,
+        lookups::{Found, LookedUp, Lookup},
+        tab_lists::TabRow,
         views::Links,
     },
     render::{Change, InstanceRef},
     subs::ViewWindow,
 };
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_protocol::{MAX_SESSION_VALUES, place, statement};
+use commonfabric_core_protocol::{MAX_SESSION_VALUES, payload, place, statement};
 use commonfabric_core_store::{
     image,
     schema::projection::{AllocationCause, Place},
@@ -785,6 +787,54 @@ fn read_links(read: &mut Reader) -> Result<Links> {
     unique(links.collect())
 }
 
+/// Reads the looked-up values, those of the wishes first.
+fn read_looked_up(read: &mut Reader) -> Result<LookedUp> {
+    use commonfabric_core_exec::client::views::Field;
+    let mut input = Reader::payload(blob(read)?);
+    let mut labels = payload::Labels::default();
+    let mut fields = |r: &mut Reader| {
+        list(r, |r| {
+            let id = r.u32()?;
+            let form = r.byte()?;
+            if form == 0 {
+                return Ok((id, None));
+            }
+            let (wrapped, reason, value) = payload::field_value(r)?;
+            let mut labels = list(r, |r| labels.read(r))?;
+            let readable = match form {
+                1 => None,
+                2 => Some(labels.pop().ok_or(Error::Encoding)?),
+                _ => return Err(Error::Encoding),
+            };
+            let value = Field {
+                wrapped,
+                reason,
+                value,
+                labels,
+                references: Default::default(),
+            };
+            Ok((id, Some(Arc::new(Found { value, readable }))))
+        })
+    };
+    let wishes = fields(&mut input)?.into_iter();
+    let wishes = wishes.map(|(id, found)| (Lookup::Wish(InputId(id)), found));
+    let mut values: Vec<_> = wishes.collect();
+    let instances = list(&mut input, |r| {
+        let (id, interface) = (id_from_bytes(&r.fixed()?), InterfaceId(r.u32()?));
+        Ok((id, interface, fields(r)?))
+    })?;
+    input.finish()?;
+    for (id, interface, fields) in instances {
+        let member = |field| Lookup::Member(id, interface, ExportFieldId(field));
+        values.extend(
+            fields
+                .into_iter()
+                .map(|(field, found)| (member(field), found)),
+        );
+    }
+    unique(values)
+}
+
 fn read_policy(
     read: &mut Reader,
     prior: Option<&[commonfabric_core_exec::client::views::Mount]>,
@@ -858,6 +908,12 @@ fn read_policy(
     } else {
         Default::default()
     };
+    let looked_up = if read.remaining().starts_with(&(u32::MAX - 6).to_le_bytes()) {
+        read.u32()?;
+        read_looked_up(read)?
+    } else {
+        Default::default()
+    };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
         record(read.remaining().len());
@@ -900,6 +956,7 @@ fn read_policy(
         undrawn,
         computed,
         links,
+        looked_up,
         space_members,
         viewer_role,
         inputs,

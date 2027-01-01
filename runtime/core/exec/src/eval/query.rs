@@ -3640,6 +3640,10 @@ impl Evaluator<'_> {
         self.world.withheld.read_parameter(&(id, parameter.id));
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
+            ParameterSource::Input { input } if self.world.looked_up.contains_key(&input) => {
+                let value = self.input(input, labels)?;
+                Some(super::with_presence(self.plan, parameter.ty, value))
+            }
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             ParameterSource::Input { input } if self.goes_without(input).is_some() => self
                 .goes_without(input)

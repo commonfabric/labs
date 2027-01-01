@@ -208,6 +208,12 @@ named features.
   ([CLIENT-49](09-client-and-rendering.md)). A page that does not list it gets
   the views with such links finished. A server that does not offer it does the
   same for every page.
+  With `looked-up-values`, these views can read wishes and the fields of other
+  instances. The policy then has the results of these lookups
+  ([CLIENT-49](09-client-and-rendering.md)). A page that does not list it gets
+  such views finished. A server that does not offer it does the same for every
+  page. A page that lists it also drops a finished window once the policy names
+  its view.
   With `compact-views`, a browser reads an update that names the row just
   placed by its position in the edit sequence. A field with one label and
   no references can carry that label directly and its text as UTF-8.

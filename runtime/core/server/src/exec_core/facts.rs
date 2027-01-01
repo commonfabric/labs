@@ -8,7 +8,7 @@
 //! A pattern that the page embeds has a plan of its own. Its views and controls
 //! are not among the facts about the page.
 
-use super::holds::Written;
+use super::holds::{Written, embeds};
 use super::{
     demand::{Abilities, Demand, dependencies, finished},
     *,
@@ -24,10 +24,15 @@ pub use super::demand::Finished;
 pub enum Need {
     /// The view, or one that it reads, looks something up in another space.
     Wish,
-    /// It shows or reads other instances.
+    /// It reads other instances.
     Instances,
-    /// It embeds a pattern, and the page has [`Finished::Parts`].
+    /// It shows another pattern, which the browser draws with the values that
+    /// this view gives it.
     Parts,
+    /// It shows a view of another instance, or a pattern that the server draws.
+    Mounts,
+    /// It reads a list that each person has for themselves.
+    Own,
     /// It searches a text or by similarity.
     Search,
     /// It reads the answer to a request.
@@ -191,6 +196,7 @@ pub fn page(
     let abilities = Abilities {
         computed_views: true,
         computed_links: true,
+        looked_up_values: true,
         ..Default::default()
     };
     let demand = Demand::new(assets, plan, subscription, &policy, false, abilities)?;
@@ -334,7 +340,11 @@ impl Facts<'_> {
                 | ViewInput::ThroughField {
                     target: relation, ..
                 } => {
-                    reads_rows |= !self.is_own(relation);
+                    let list = !self.is_own(relation);
+                    reads_rows |= list;
+                    if list && plan.relations[&relation].scope == Scope::PerUser {
+                        needs.insert(Need::Own);
+                    }
                     if self.is_private(relation) {
                         needs.insert(Need::Private);
                     }
@@ -362,14 +372,14 @@ impl Facts<'_> {
                 | ViewInput::TimeBucket { .. } => {}
             }
         }
+        if embeds(plan, id) {
+            needs.insert(if self.demand.project_children {
+                Need::Mounts
+            } else {
+                Need::Parts
+            });
+        }
         for template in plan.templates.values().filter(|t| t.view == id) {
-            for site in client::projected::sites(&template.root) {
-                if matches!(site, TemplateNode::MemberView { .. }) {
-                    needs.insert(Need::Instances);
-                } else if self.demand.project_children {
-                    needs.insert(Need::Parts);
-                }
-            }
             let mut holes = template.holes.values();
             if holes.any(|hole| hole.sink == SinkClass::BlobSource) {
                 needs.insert(Need::File);
@@ -410,7 +420,8 @@ impl Facts<'_> {
         });
         let mut needs: BTreeSet<_> = needs.collect();
         let functions = query.dependencies(self.plan).functions;
-        if functions_need(self.plan, functions).elsewhere {
+        let functions = functions_need(self.plan, functions);
+        if functions.elsewhere || functions.members {
             needs.insert(Need::Instances);
         }
         needs
@@ -568,7 +579,7 @@ impl Facts<'_> {
             || read
                 .chain(written.relations())
                 .any(|relation| !self.is_own(relation));
-        if server || needs.server || needs.elsewhere {
+        if server || needs.server || needs.elsewhere || needs.members {
             Step::Server
         } else if needs.whole_list {
             Step::WholeList

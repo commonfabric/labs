@@ -33,6 +33,8 @@ mod gesture;
 mod given_inputs;
 #[path = "gesture_delivery/hidden_fields.rs"]
 mod hidden_fields;
+#[path = "gesture_delivery/looked_up_values.rs"]
+mod looked_up_values;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
@@ -51,6 +53,8 @@ mod private_conditions;
 mod private_presses;
 #[path = "gesture_delivery/private_writes.rs"]
 mod private_writes;
+#[path = "gesture_delivery/returned_views.rs"]
+mod returned_views;
 #[path = "gesture_delivery/revealed_parts.rs"]
 mod revealed_parts;
 #[path = "support/review.rs"]
@@ -4081,11 +4085,15 @@ async fn serve_demand(
 
 /// Installs a pattern together with the source that it was compiled from.
 fn install_source(root: &std::path::Path, source: &str, compiled: &CompiledPlan) {
+    install_source_in(root, 7, source, compiled);
+}
+
+fn install_source_in(root: &std::path::Path, n: u8, source: &str, compiled: &CompiledPlan) {
     use commonfabric_core_store::binding::{SourceFiles, SourcePlan, Store};
 
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    installed::synthetic(root, 7, &plan);
-    let mut store = Store::open(installed::path(root, 7)).unwrap();
+    installed::synthetic(root, n, &plan);
+    let mut store = Store::open(installed::path(root, n)).unwrap();
     let files = SourceFiles {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),

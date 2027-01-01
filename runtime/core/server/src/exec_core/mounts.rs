@@ -1522,6 +1522,7 @@ pub(crate) fn captured_world(
         services: Default::default(),
         inputs: Default::default(),
         left_out: Default::default(),
+        looked_up: Default::default(),
         embeddings: parent.embeddings.clone(),
         partitions: parent.partitions.clone(),
         policies: Default::default(),

@@ -554,10 +554,19 @@ pub(super) fn dependencies(
     (dependencies, causes)
 }
 
-/// A tombstone records a known removal. A window can otherwise show
-/// the handle of a row without supplying the row to this recipient.
-pub(super) fn missing(run: &crate::runtime::Run, world: &World) -> bool {
-    run.observations.missing_list
+/// Whether the page lacks something that the run reads, or that the views in
+/// `computed` read in its changes. A tombstone records a known removal. A window
+/// can otherwise show the handle of a row without supplying the row to this
+/// recipient.
+pub(super) fn missing(
+    run: &crate::runtime::Run,
+    plan: &ExecutablePlan,
+    computed: &PlanKeys<ViewId>,
+    world: &World,
+) -> bool {
+    let changes = run.changes.iter().map(|edit| &edit.change);
+    lookups::lacks_field(changes, plan, computed, world)
+        || run.observations.missing_list
         || run.observations.rows.iter().any(|key| {
             !world.rows.contains_key(key)
                 && !world.tombstones.contains_key(key)
@@ -613,7 +622,7 @@ impl Pending {
             failed.insert(self.id.clone());
             return None;
         };
-        if missing(&run, &stated) {
+        if missing(&run, replay.plan.executable(), replay.computed, &stated) {
             failed.insert(self.id.clone());
             return None;
         }

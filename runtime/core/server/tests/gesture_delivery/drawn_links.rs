@@ -1,6 +1,6 @@
 //! Presses on a page that has links and a title.
 
-use super::*;
+use super::{given_inputs::Made, *};
 
 /// `VIEW` shows the state. Everyone may read all of it.
 const PAGE: &str = r#"
@@ -31,14 +31,16 @@ const ENTRIES: &str = r#"{s.entries.map((entry) => <p>
 
 const ADDRESS: &str = "<p><a href={s.address}>{s.address}</a></p>";
 
-/// The page with this view, served by the engine and by the directory.
+/// The page with this view, evaluated by the engine and, as the page of another
+/// instance with a list of instances, by the directory.
 async fn pages(view: &str) -> [Harness; 2] {
     let instances = "<ul>{s.cards.map((c) => <li>{c.card}</li>)}</ul>";
-    let [engine, directory] = ["", instances].map(|instances| {
-        let page = PAGE.replace("VIEW", view).replace("INSTANCES", instances);
-        Harness::install(compile(&page), &[1, 2])
-    });
-    [engine.await, directory.await]
+    let [engine, directory] =
+        ["", instances].map(|instances| PAGE.replace("VIEW", view).replace("INSTANCES", instances));
+    [
+        Harness::install(compile(&engine), &[1, 2]).await,
+        Made::of(&directory, &[]).await.app,
+    ]
 }
 
 /// The addresses of the links that a page shows.

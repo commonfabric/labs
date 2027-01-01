@@ -483,6 +483,30 @@ through 3 are policy certification, authorship, external ingest, and runtime
 image. Pattern tag 4 is a concept URI. External ingest tags 0 and 1 denote a
 channel and a pinned fetch. All tags are bytes.
 
+After the floors come the parts that not every policy has, in this order. Each
+starts with a u32 that no count can have:
+
+| First u32    | Part                                                                                                                                                                                      |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0xfffffffe` | The role of the viewer as a byte: 0 sender, 1 reader, 2 writer, 3 owner                                                                                                                   |
+| `0xfffffffd` | The members of the space: a list of 32-byte identifier, role byte, and subject byte. Subject 0 is everybody, 1 has a 32-byte principal, and 2 has the name of a group as text             |
+| `0xfffffffc` | The places whose embedded pattern is not drawn: a list of u32 parent, u32 template, 32-byte row and u32 slot                                                                              |
+| `0xfffffffb` | The views that the page computes: a list of u32                                                                                                                                           |
+| `0xfffffffa` | The addresses of links: a list of UTF-8 blob and list of 32-byte rows or instances. An address that ends in `cfrow1:` lacks the identifier of its row, which the reader adds for each one |
+| `0xfffffff9` | The looked-up values, in a blob                                                                                                                                                           |
+| `0xffffffff` | The embedded patterns                                                                                                                                                                     |
+
+A list of u32 input, u32 relation and u32 field ends the record.
+
+The blob of looked-up values is a list for the wishes, then a list of instances.
+An instance is a 32-byte identifier, a u32 interface and a list. Each entry of
+these lists is a u32 input or export field, and a byte. 0 says that the page no
+longer has the value. After 1 and 2 come the field state and value of a view
+field and a list of labels. With 2, the last label is that of the fact that the
+person may read the field. A label is its u32 number, with its definition on
+first use. In a frame, this part and the addresses have only what changed, and
+an address without text is gone.
+
 ## Render batch
 
 A render batch is a list of template registrations then a list of commands. Each

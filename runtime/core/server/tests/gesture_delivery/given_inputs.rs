@@ -70,8 +70,17 @@ impl Made {
 
     /// Makes an instance whose page only the given people open.
     pub(super) async fn shown_to(people: &[u8], source: &str, given: &[(&str, Stored)]) -> Self {
+        Self::beside(tempfile::tempdir().unwrap(), people, source, given).await
+    }
+
+    /// Makes an instance in a deployment whose other spaces are in `dir`.
+    pub(super) async fn beside(
+        dir: tempfile::TempDir,
+        people: &[u8],
+        source: &str,
+        given: &[(&str, Stored)],
+    ) -> Self {
         let plan = compile(source);
-        let dir = tempfile::tempdir().unwrap();
         install_source(dir.path(), source, &plan);
         installed::writer(dir.path(), gesture::SPACE, 2);
         let store = Store::open(installed::path(dir.path(), gesture::SPACE)).unwrap();

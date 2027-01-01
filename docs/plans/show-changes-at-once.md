@@ -167,9 +167,10 @@ server has to do these things:
     stays a finished view, because a count over the other rows would be wrong.
   - The list is short. The bound follows from the measurement of the drawing,
     and not from the number of bytes alone.
-  - The view reads no other space, wish or search. A view that reads an
-    ordered index keeps its window even if a later installation removes
-    the index.
+  - The view reads no search and no list of another space. What a wish found
+    and the fields of other instances go as looked-up values (REPLICA-60). A
+    view that reads an ordered index keeps its window even if a later
+    installation removes the index.
 - **Leave out the finished views** that read only such rows. This includes
   text fields such as `value={item.title}`. If a component may not have the
   text, the page leaves the control blank, by the same rule as the server.

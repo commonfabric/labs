@@ -15,7 +15,7 @@ use crate::{
 use commonfabric_core_exec::{
     cfc::integrity_floor,
     client::{
-        BrowserSubscription, RowEdit,
+        BrowserSubscription, RowEdit, lookups,
         release::{CheckedFrame, Recipient, Release},
         views,
     },
@@ -1514,6 +1514,8 @@ impl Subscription {
         };
         windows.draws_parts = slots == Slots::Drawn;
         let mut parts = views::PartAddresses::default();
+        // The worker of a long list takes the labels of this world with it.
+        let has_world = projection.page.is_none();
         let mut image = if let Some(inputs) = projection.page.take() {
             let installed = installed.checked()?;
             let identity = live.application.identity.clone();
@@ -1806,8 +1808,32 @@ impl Subscription {
             }
             if let Some(holds) = &mut holds {
                 let whole = std::mem::take(&mut projection.whole);
-                let held = holds.deliver_read(plan, &policy, &mut image, whole, &mut admits);
-                let held = held.ok()?;
+                // A press can change this instance before the server knows of it.
+                // A value that depends on the instance would then be out of date.
+                let apart = has_world && !dependencies.contains(&policy.instance);
+                let known = match holds.lookups().filter(|_| apart) {
+                    Some((wishes, members)) => {
+                        let (caller, display) = policy.session(session, 0, labels).ok()?;
+                        let (bindings, authority) = Default::default();
+                        let identity = &live.application.identity;
+                        let evaluator = Evaluator::new(
+                            verified, world, &caller, identity, &bindings, &authority,
+                        );
+                        lookups::Known::new(
+                            &evaluator,
+                            labels,
+                            [caller.clearance(), &display],
+                            &projection.home_inputs,
+                            wishes.into_iter(),
+                            &members,
+                        )
+                    }
+                    None => Default::default(),
+                };
+                let held =
+                    holds.deliver_read(plan, &policy, &mut image, whole, &known, &mut admits);
+                let (held, looked_up) = held.ok()?;
+                policy.looked_up = looked_up;
                 confirmed.retain(|entry| !holds.complete().contains(&entry.relation));
                 confirmed.extend(held);
                 policy.computed = holds.computed();
@@ -2007,7 +2033,7 @@ impl Browser {
                     edits,
                 }],
             };
-            let changes = views::diff(recipient.views(sub)?, image);
+            let changes = views::diff_finished(recipient.views(sub)?, image, &policy.computed);
             self.unchanged = !changed
                 && frame.plans.is_empty()
                 && frame.deltas[0].edits.is_empty()

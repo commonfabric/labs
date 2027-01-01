@@ -20,6 +20,7 @@ mod arms;
 mod image;
 #[cfg(test)]
 mod local_model;
+pub mod lookups;
 mod matching;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod member;
@@ -79,6 +80,9 @@ pub struct BrowserPolicy {
     /// Where the links of the page lead, if a view that the page computes has a
     /// link to a row or an instance. A frame has only what changes in them.
     pub links: views::Links,
+    /// The values that the server looked up for the views that the page computes.
+    /// A frame has only what changes in them.
+    pub looked_up: lookups::LookedUp,
     /// Verified library hashes and their instance state columns.
     pub children: PlanTable<PlanHash, PlanTable<InputId, FieldUse>>,
     /// The installed provider for each member handle.
@@ -1341,9 +1345,19 @@ impl BrowserCore {
                 return Err(Refusal::InvalidInput);
             }
             let plan = plans[&snapshot.request.plan].verified();
-            let views = if let Some(edits) = changes.remove(&delta.subscription) {
+            let computed = delta.policy.as_ref().map(|policy| &policy.computed);
+            let dropped = computed.filter(|computed| {
+                let mut finished = snapshot.views.keys();
+                finished.any(|(view, _)| computed.contains(view))
+            });
+            let edits = changes.remove(&delta.subscription);
+            let edits = edits.or_else(|| dropped.map(|_| Default::default()));
+            let views = if let Some(edits) = edits {
                 let mut next = snapshot.views.clone();
                 views::apply(&mut next, &edits)?;
+                if let Some(computed) = dropped {
+                    views::drop_computed(&mut next, computed);
+                }
                 let delivered = views::restore_delta(
                     plan.executable(),
                     &next,
@@ -1359,6 +1373,7 @@ impl BrowserCore {
                 .refresh(&snapshot.confirmed, &delta.edits)?;
             if let Some(policy) = &mut delta.policy {
                 policy.instance = snapshot.policy.instance;
+                lookups::complete(&mut policy.looked_up, &snapshot.policy.looked_up);
                 if !plan.interface.module_policies.is_empty() {
                     policy.bind_space(
                         &snapshot.request.space,
@@ -2361,6 +2376,7 @@ impl BrowserCore {
             local: &self.session_local,
             request: &request,
             plan: &verified,
+            computed: &policy.computed,
             identity: &identity,
             session: &session,
         }
@@ -2777,7 +2793,15 @@ impl BrowserCore {
                 );
                 let decides = binding.prediction != Prediction::ConfirmedOnly;
                 match run {
-                    Ok(run) if !session_local && prediction::missing(&run, &world) => {
+                    Ok(run)
+                        if !session_local
+                            && prediction::missing(
+                                &run,
+                                verified.executable(),
+                                &policy.computed,
+                                &world,
+                            ) =>
+                    {
                         // A window can show a reference without its stored
                         // row. Absence here does not decide membership.
                         capture_declared = true;
@@ -3735,6 +3759,8 @@ impl BrowserCore {
             &mut self.labels,
             &snapshot.classes,
         )?;
+        let looked_up = &policy.looked_up;
+        lookups::bind(looked_up, plan.executable(), &mut world, &mut self.labels)?;
         world.prediction_lists = Some(snapshot.held_lists.clone());
         apply_session(
             &mut world,
@@ -4022,14 +4048,15 @@ impl BrowserCore {
                 policy.time = policy.time.max(now as u64);
                 let (session, _) = policy.session(&browser, now, &self.labels)?;
                 let world = self.world(&request, &policy)?;
-                Ok((session, world))
+                Ok((session, world, policy.computed))
             });
-            if let Ok((session, mut world)) = state {
+            if let Ok((session, mut world, computed)) = state {
                 Replay {
                     through: u64::MAX,
                     local: &self.session_local,
                     request: &request,
                     plan: &installed.verified(),
+                    computed: &computed,
                     identity: &identity,
                     session: &session,
                 }
@@ -4330,6 +4357,8 @@ struct Replay<'a> {
     local: &'a [SessionOverlay],
     request: &'a BrowserSubscription,
     plan: &'a crate::VerifiedPlan<'a>,
+    /// The views that the page computes.
+    computed: &'a PlanKeys<ViewId>,
     identity: &'a SpaceIdentity,
     session: &'a Session,
 }
@@ -4486,6 +4515,9 @@ impl BrowserCore {
                 let shape = self.labels.resolve(label).map_err(|_| Refusal::Refused)?;
                 result.include(shape.confidentiality());
             }
+        }
+        for label in policy.looked_up.values().flatten().flat_map(|v| v.labels()) {
+            result.include(&label.confidentiality);
         }
         for view in views.values() {
             result.include(&view.existence.confidentiality);

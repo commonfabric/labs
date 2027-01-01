@@ -418,7 +418,8 @@ impl Window {
         classes: &[(u32, commonfabric_core_kernel::Label)],
         image: &views::Image,
     ) -> Option<(Vec<u8>, Recipient, bool)> {
-        let edits = views::diff(self.recipient.views(sub)?, image);
+        let computed = &release.policy.computed;
+        let edits = views::diff_finished(self.recipient.views(sub)?, image, computed);
         let unchanged = edits.values().all(|changes| changes.is_empty());
         let frame = client::Frame {
             sequence: 1,

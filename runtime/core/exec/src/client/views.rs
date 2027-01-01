@@ -1755,6 +1755,19 @@ pub fn walk(
     Ok(())
 }
 
+/// Drops the finished views that the page computes from now on.
+pub fn drop_computed(image: &mut Image, computed: &PlanKeys<ViewId>) {
+    image.retain(|(view, _), _| !computed.contains(view));
+}
+
+/// Returns the changes of the finished views of a page. They say nothing of the
+/// `computed` views, which both sides drop.
+pub fn diff_finished(old: &Image, next: &Image, computed: &PlanKeys<ViewId>) -> Changes {
+    let mut changes = diff(old, next);
+    changes.retain(|(view, _), _| !computed.contains(view));
+    changes
+}
+
 /// Emits positions only for rows that enter or move. An insertion at the
 /// front leaves the whole common suffix implicit.
 pub fn diff(old: &Image, next: &Image) -> Changes {

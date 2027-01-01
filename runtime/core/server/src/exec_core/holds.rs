@@ -2,7 +2,8 @@
 //! The server keeps its own projection for the next change of the page.
 
 use super::*;
-use commonfabric_core_compiler::needs::needs;
+use commonfabric_core_compiler::needs::{member_fields, needs};
+use commonfabric_core_exec::client::lookups::{self, Lookup};
 
 /// Bound on the combined input rows that the browser draws for one page.
 pub(crate) const MAX_ROWS: usize = 50;
@@ -14,13 +15,15 @@ const MAX_INPUT_BYTES: usize = 512 * 1024;
 /// The complete relations that the page gets beside its finished views.
 #[derive(Clone, Default)]
 pub(crate) struct Holds {
-    /// For each view that the browser computes, the relations that it reads. A
-    /// view can leave this set during a subscription, but cannot enter it again.
-    /// A finished window on the wire has no edit that turns it back into a query.
-    views: BTreeMap<ViewId, BTreeSet<RelationId>>,
+    /// For each view that the browser can compute, what it reads.
+    views: BTreeMap<ViewId, Inputs>,
 
-    /// The relations with the inputs of the handlers on the page.
-    handlers: BTreeSet<RelationId>,
+    /// Those of them that the browser computes since the last delivery.
+    computed: BTreeSet<ViewId>,
+
+    /// The relations with the inputs of the handlers on the page. Each comes with
+    /// those that its rows refer to.
+    handlers: BTreeSet<BTreeSet<RelationId>>,
 
     /// The relations of the last delivery.
     complete: BTreeSet<RelationId>,
@@ -28,8 +31,28 @@ pub(crate) struct Holds {
     /// Whether the page learns which views it computes.
     told: bool,
 
+    /// Whether the browser can compute a view again that came finished. It then
+    /// drops the finished window. Another browser keeps the window for the rest
+    /// of the subscription.
+    returns: bool,
+
     // Last complete list sent to this recipient, by generation, batch and owner.
     lists: BTreeMap<RelationId, (u64, u64, [u8; 32])>,
+}
+
+/// What views look up: the inputs with a wish, and the fields of other instances.
+type Lookups = (BTreeSet<InputId>, PlanKeys<(InterfaceId, ExportFieldId)>);
+
+/// What the page needs to compute a view.
+#[derive(Clone, Default)]
+struct Inputs {
+    relations: BTreeSet<RelationId>,
+
+    /// The inputs whose values a wish finds.
+    wishes: BTreeSet<InputId>,
+
+    /// The fields that the view reads of other instances.
+    members: PlanKeys<(InterfaceId, ExportFieldId)>,
 }
 
 impl Holds {
@@ -52,6 +75,7 @@ impl Holds {
         let mut holds = BTreeMap::new();
         let affected = affected_views(plan, policy, demand, &browser.handlers);
         let links = told && abilities.computed_links;
+        let lookups = told && abilities.looked_up_values;
         let checked = checked_views(plan, demand, links);
         for &id in demand.remote.difference(&checked) {
             // Keep unrelated lists as windows. A control can change several
@@ -61,12 +85,12 @@ impl Holds {
             if !predicts && !demand.text_properties.contains_key(&id) {
                 continue;
             }
-            if let Some(inputs) = inputs(plan, policy, demand, id) {
+            if let Some(inputs) = inputs(plan, policy, demand, id, lookups) {
                 holds.insert(id, inputs);
             }
         }
         let handlers = if told && demand.projected_only {
-            handler_inputs(plan, policy, demand, &browser.handlers)
+            handler_inputs(plan, policy, demand, &browser.handlers, lookups)
         } else {
             BTreeSet::new()
         };
@@ -74,9 +98,11 @@ impl Holds {
             keep_controls(plan, policy, demand, &mut holds);
         }
         Self {
+            computed: holds.keys().copied().collect(),
             views: holds,
             handlers,
             told,
+            returns: lookups,
             ..Default::default()
         }
     }
@@ -86,13 +112,13 @@ impl Holds {
     }
 
     pub fn contains(&self, view: ViewId) -> bool {
-        self.views.contains_key(&view)
+        self.computed.contains(&view)
     }
 
-    /// The relations that the page needs, those of its views first.
+    /// The relations that the page can need, those of its views first.
     pub fn relations(&self) -> impl Iterator<Item = RelationId> + '_ {
-        let views = self.views.values().flatten();
-        views.chain(&self.handlers).copied()
+        let views = self.views.values().map(|inputs| &inputs.relations);
+        views.chain(&self.handlers).flatten().copied()
     }
 
     /// The relations of which the last delivery had every row.
@@ -100,22 +126,24 @@ impl Holds {
         &self.complete
     }
 
-    /// The views that the browser computes.
+    /// The views that the browser can compute.
     pub fn views(&self) -> impl Iterator<Item = ViewId> + '_ {
         self.views.keys().copied()
     }
 
     /// The views of the last delivery that the page computes, if it is told.
     pub fn computed(&self) -> PlanKeys<ViewId> {
-        self.views().filter(|_| self.told).collect()
+        let computed = self.computed.iter().filter(|_| self.told);
+        computed.copied().collect()
     }
 
     pub fn omit(&self, image: &mut views::Image) {
-        image.retain(|(view, _), _| !self.views.contains_key(view));
+        image.retain(|(view, _), _| !self.contains(*view));
     }
 
     /// Rechecks the complete input set at the same cut as the finished views.
-    /// A missing input withdraws the views that read it.
+    /// Without an input, the views that read it come finished.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn deliver(
         &mut self,
         read: &projection::Read,
@@ -124,14 +152,16 @@ impl Holds {
         withdrawn: bool,
         previous: Option<(&Recipient, u32)>,
         worlds: &Worlds,
-    ) -> HostResult<Vec<ConfirmedRow>> {
+        known: &lookups::Known,
+    ) -> HostResult<(Vec<ConfirmedRow>, lookups::LookedUp)> {
         if withdrawn {
-            self.views.clear();
+            self.computed.clear();
             self.lists.clear();
+            self.keep_computed();
         }
         if withdrawn || self.is_empty() {
             self.complete.clear();
-            return Ok(vec![]);
+            return Ok(Default::default());
         }
         let policy = read.policy;
         let plan = verified.executable();
@@ -148,10 +178,11 @@ impl Holds {
         let mut admits = |entry: &ConfirmedRow| admission.admits(entry);
         let prior = std::mem::take(&mut self.lists);
         let mut lists = BTreeMap::new();
-        let rows = self.fill(
+        let delivered = self.fill(
             plan,
             policy,
             image,
+            known,
             &mut admits,
             |relation, remaining, admits| {
                 let singleton = policy.inputs.values().any(|f| f.relation == relation);
@@ -223,33 +254,38 @@ impl Holds {
                 Ok(Some(rows))
             },
         )?;
+        // The recipient has no copy of a list that did not go to the page.
+        lists.retain(|relation, _| self.complete.contains(relation));
         self.lists = lists;
-        Ok(rows)
+        Ok(delivered)
     }
 
-    /// Chooses the relations that the page gets, each with all of its rows.
-    /// `find` returns nothing for a relation that the page cannot have whole.
-    /// It gets the number of rows that still fit, and `admits` says whether the
-    /// person and the display may read each field of a row.
+    /// Chooses the relations that the page gets, each with all of its rows, and
+    /// the `known` values that its views read. `find` returns nothing for a
+    /// relation that the page cannot have whole. It gets the number of rows that
+    /// still fit, and `admits` says whether the person and the display may read
+    /// each field of a row.
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/143
     fn fill(
         &mut self,
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
         image: &mut views::Image,
+        known: &lookups::Known,
         admits: &mut dyn FnMut(&ConfirmedRow) -> bool,
         mut find: impl FnMut(
             RelationId,
             usize,
             &mut dyn FnMut(&ConfirmedRow) -> bool,
         ) -> HostResult<Option<Vec<ConfirmedRow>>>,
-    ) -> HostResult<Vec<ConfirmedRow>> {
+    ) -> HostResult<(Vec<ConfirmedRow>, lookups::LookedUp)> {
         self.complete.clear();
         // Without an output, a page that is not told which views it computes
         // takes the view for one in a closed region.
-        let told = self.told;
-        self.views
-            .retain(|view, _| told || image.keys().any(|(id, _)| id == view));
+        if !self.told {
+            self.views
+                .retain(|view, _| image.keys().any(|(id, _)| id == view));
+        }
         let mut available = BTreeMap::new();
         let mut remaining = MAX_ROWS;
         let mut bytes = MAX_INPUT_BYTES;
@@ -301,17 +337,100 @@ impl Holds {
             }
             available.insert(relation, rows);
         }
-        self.views.retain(|view, inputs| {
-            inputs.iter().all(|id| available.contains_key(id))
+        let whole = self.views.iter().filter(|(view, inputs)| {
+            let mut relations = inputs.relations.iter();
+            relations.all(|id| available.contains_key(id))
                 && image
                     .iter()
-                    .all(|((id, _), output)| id != view || output.reason.is_none())
+                    .all(|((id, _), output)| id != *view || output.reason.is_none())
         });
+        self.computed = whole.map(|(view, _)| *view).collect();
+        let looked_up = self.look_up(plan, known, &available, (bytes, remaining));
+        self.keep_computed();
         self.omit(image);
-        let needed: BTreeSet<_> = self.relations().collect();
+        let found = |ids: &&BTreeSet<_>| ids.iter().all(|id| available.contains_key(id));
+        let handlers = self.handlers.iter().filter(found);
+        let views = self.computed.iter().map(|view| &self.views[view].relations);
+        let needed = views.chain(handlers).flatten().copied();
+        let needed: BTreeSet<_> = needed.collect();
         available.retain(|id, _| needed.contains(id));
         self.complete.extend(available.keys());
-        Ok(available.into_values().flatten().collect())
+        Ok((available.into_values().flatten().collect(), looked_up))
+    }
+
+    /// Lets a view that comes finished stay so, if the browser cannot drop the
+    /// window later.
+    fn keep_computed(&mut self) {
+        if !self.returns {
+            let computed = &self.computed;
+            self.views.retain(|view, _| computed.contains(view));
+        }
+    }
+
+    /// Chooses the `known` values that the views read besides their `rows`. The
+    /// page computes only the views for which it gets them all. `left` is the size
+    /// that is left for them, and the number of items in their lists.
+    fn look_up(
+        &mut self,
+        plan: &ExecutablePlan,
+        known: &lookups::Known,
+        rows: &BTreeMap<RelationId, Vec<ConfirmedRow>>,
+        mut left: (usize, usize),
+    ) -> lookups::LookedUp {
+        let mut looked_up = lookups::LookedUp::new();
+        let views = &self.views;
+        self.computed.retain(|view| {
+            let Inputs {
+                relations,
+                wishes,
+                members,
+            } = &views[view];
+            let read = |(id, interface): (Id, InterfaceId)| {
+                let fields = members.iter().filter(move |field| field.0 == interface);
+                fields.map(move |&(_, field)| Lookup::Member(id, interface, field))
+            };
+            let mut pending: Vec<_> = wishes.iter().copied().map(Lookup::Wish).collect();
+            if !members.is_empty() {
+                let named = relations.iter();
+                let named = named.flat_map(|id| lookups::instances(plan, *id, &rows[id]));
+                pending.extend(named.flat_map(read));
+            }
+            let mut own = BTreeMap::new();
+            let (mut bytes, mut items) = left;
+            while let Some(lookup) = pending.pop() {
+                if own.contains_key(&lookup) {
+                    continue;
+                }
+                let Some((found, instances)) = known.get(lookup) else {
+                    return false;
+                };
+                if !looked_up.contains_key(&lookup) {
+                    let (size, length) = found.size();
+                    let rest = bytes.checked_sub(size).zip(items.checked_sub(length));
+                    let Some(rest) = rest else {
+                        return false;
+                    };
+                    (bytes, items) = rest;
+                }
+                // The value can name other instances, whose fields the view reads
+                // too.
+                pending.extend(instances.iter().copied().flat_map(read));
+                own.insert(lookup, Some(found.clone()));
+            }
+            left = (bytes, items);
+            looked_up.extend(own);
+            true
+        });
+        looked_up
+    }
+
+    /// What the views look up, or nothing if no view looks up a value.
+    pub fn lookups(&self) -> Option<Lookups> {
+        let wishes = self.views.values().flat_map(|inputs| &inputs.wishes);
+        let members = self.views.values().flat_map(|inputs| &inputs.members);
+        let (wishes, members): (BTreeSet<_>, PlanKeys<_>) =
+            (wishes.copied().collect(), members.copied().collect());
+        (!wishes.is_empty() || !members.is_empty()).then_some((wishes, members))
     }
 
     /// Chooses the views that the browser computes on a page that the directory
@@ -331,16 +450,18 @@ impl Holds {
         Ok(Self::new(&verified, policy, &demand, abilities))
     }
 
-    /// Delivers the relations that a page of the directory has read whole.
+    /// Delivers the relations that a page of the directory has read whole, and
+    /// the looked-up values.
     pub(crate) fn deliver_read(
         &mut self,
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
         image: &mut views::Image,
         mut read: WholeRows,
+        known: &lookups::Known,
         admits: &mut dyn FnMut(&ConfirmedRow) -> bool,
-    ) -> HostResult<Vec<ConfirmedRow>> {
-        self.fill(plan, policy, image, admits, |relation, _, admits| {
+    ) -> HostResult<(Vec<ConfirmedRow>, lookups::LookedUp)> {
+        self.fill(plan, policy, image, known, admits, |relation, _, admits| {
             let mut stored = read.stored.iter().filter(|r| r.relation == relation);
             Ok(stored
                 .all(admits)
@@ -513,7 +634,7 @@ fn keep_controls(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     demand: &Demand,
-    holds: &mut BTreeMap<ViewId, BTreeSet<RelationId>>,
+    holds: &mut BTreeMap<ViewId, Inputs>,
 ) {
     let root = demand.subscription.view;
     let controllers = views::controllers(plan, root, demand.remote.iter().copied());
@@ -542,34 +663,54 @@ fn keep_controls(
 }
 
 /// The relations with the inputs of `handlers`, other than those of the tab.
-/// An input is a field of a row of the instance, so each relation has one row.
+/// An input is a field of a row of the instance, so each relation has one row,
+/// which comes with the relations that it refers to.
 fn handler_inputs(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     demand: &Demand,
     handlers: &BTreeSet<HandlerId>,
-) -> BTreeSet<RelationId> {
+    lookups: bool,
+) -> BTreeSet<BTreeSet<RelationId>> {
     handlers
         .iter()
         .flat_map(|id| plan.handlers[id].state.values())
         .filter_map(|input| Some(policy.inputs.get(input)?.relation))
-        .filter(|id| {
-            plan.relations[id].scope != Scope::PerSession && whole(plan, policy, demand, *id)
-        })
+        .filter(|id| plan.relations[id].scope != Scope::PerSession)
+        .filter_map(|id| with_targets(plan, policy, demand, id, lookups))
         .collect()
 }
 
-/// Whether the page can get whole rows of a relation. No row refers to another
-/// one or to an instance, which the browser would not have.
+/// The relation with those that its rows refer to, or nothing if the page cannot
+/// get the whole rows of one of them. The browser reads no row with a reference
+/// to one that it lacks.
+fn with_targets(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    demand: &Demand,
+    relation: RelationId,
+    lookups: bool,
+) -> Option<BTreeSet<RelationId>> {
+    let mut relations = BTreeSet::from([relation]);
+    let fields = plan.relations[&relation].fields.values();
+    let types = fields.map(|field| field.ty.ty).collect();
+    demand::include_type_targets(plan, types, &mut relations)?;
+    let mut all = relations.iter();
+    all.all(|&id| whole(plan, policy, demand, id, lookups))
+        .then_some(relations)
+}
+
+/// Whether the page can get whole rows of a relation, apart from what they refer
+/// to. A row can refer to an instance only if the page gets looked-up values.
 fn whole(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     demand: &Demand,
     relation: RelationId,
+    lookups: bool,
 ) -> bool {
-    // The page gets some rows of these relations by another way, and its
-    // copy of a row can lack fields.
-    if demand.targets.contains(&relation) || demand.edits(relation) {
+    // The page's copy of such a row can lack fields.
+    if demand.edits(relation) {
         return false;
     }
     let def = &plan.relations[&relation];
@@ -579,24 +720,18 @@ fn whole(
             .values()
             .any(|field| field.relation == relation)
         && !columns::limits_a_person(plan, def);
-    if !(def.scope == Scope::PerSpace || personal)
-        || def.source != RelationSource::Stored
-        || plan
+    (def.scope == Scope::PerSpace || personal)
+        && def.source == RelationSource::Stored
+        && plan
             .interface
             .field_scopes
             .keys()
-            .any(|field| field.relation == relation)
-        || demand::carries_instances(plan, def) != Some(false)
-        || def
+            .all(|field| field.relation != relation)
+        && demand::carries_instances(plan, def).is_some_and(|instances| !instances || lookups)
+        && def
             .fields
             .values()
-            .any(|field| field.storage == StorageClass::CollaborativeText)
-    {
-        return false;
-    }
-    let mut targets = BTreeSet::new();
-    let types = def.fields.values().map(|field| field.ty.ty).collect();
-    demand::include_type_targets(plan, types, &mut targets).is_some() && targets.is_empty()
+            .all(|field| field.storage != StorageClass::CollaborativeText)
 }
 
 /// A mounted list can use a different hold from its parent. A top-level
@@ -606,9 +741,13 @@ fn inputs(
     policy: &BrowserPolicy,
     demand: &Demand,
     id: ViewId,
-) -> Option<BTreeSet<RelationId>> {
-    let mut relations = BTreeSet::new();
+    lookups: bool,
+) -> Option<Inputs> {
+    let mut found = Inputs::default();
+    let relations = &mut found.relations;
     let mut tab = false;
+    let mut tab_instance = false;
+    let mut own_instance = false;
     for input in demand::dependencies(plan, [ViewInput::View { view: id }]) {
         let relation = match input {
             ViewInput::View { view } => {
@@ -641,19 +780,31 @@ fn inputs(
                 }) {
                     return None;
                 }
-                let functions = needs(plan, query.dependencies(plan).functions);
-                if functions.elsewhere || functions.server {
+                let functions = query.dependencies(plan).functions;
+                let needs = needs(plan, functions.iter().copied());
+                if needs.elsewhere || needs.server || needs.members && !lookups {
                     return None;
+                }
+                if needs.members {
+                    found.members.extend(member_fields(plan, functions));
                 }
                 continue;
             }
             ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } => relation,
-            ViewInput::Binding { input } if plan.inputs[&input].wish.is_none() => {
+            ViewInput::Binding { input } if plan.inputs[&input].wish.is_some() => {
+                if !lookups {
+                    return None;
+                }
+                found.wishes.insert(input);
+                continue;
+            }
+            ViewInput::Binding { input } => {
                 let relation = policy.inputs.get(&input)?.relation;
                 // A tab already has its own drafts and selections. They
                 // require neither a stored singleton nor its support rows.
                 if plan.relations[&relation].scope == Scope::PerSession {
                     tab = true;
+                    tab_instance |= plan.holds_instance(plan.inputs[&input].ty, None);
                     continue;
                 }
                 relation
@@ -665,16 +816,23 @@ fn inputs(
             | ViewInput::TimeBucket { .. } => continue,
             _ => return None,
         };
-        if !whole(plan, policy, demand, relation) {
-            return None;
-        }
-        if !demand.relations.contains(&relation) {
-            relations.insert(relation);
-        }
+        let needed = with_targets(plan, policy, demand, relation, lookups)?;
+        // The page has these rows already.
+        let (own, needed): (Vec<_>, Vec<_>) =
+            (needed.into_iter()).partition(|id| demand.relations.contains(id));
+        own_instance |= own
+            .iter()
+            .any(|id| demand::carries_instances(plan, &plan.relations[id]) != Some(false));
+        relations.extend(needed);
     }
-    // The browser has all that a view needs which reads only values of the tab.
-    let of_tab = demand.projected_only && tab;
-    if relations.is_empty() && !of_tab && !demand.text_properties.contains_key(&id) {
+    // Only the rows that come with the views say which instances the page needs.
+    // A tab can also keep an instance that no row names any longer.
+    if (tab_instance || own_instance) && !found.members.is_empty() {
+        return None;
+    }
+    // A view that reads only values of the tab or of a wish needs no rows.
+    let no_rows = demand.projected_only && tab || !found.wishes.is_empty();
+    if relations.is_empty() && !no_rows && !demand.text_properties.contains_key(&id) {
         return None;
     }
     if id == demand.subscription.view {
@@ -685,36 +843,36 @@ fn inputs(
             return None;
         }
     }
-    if plan
-        .templates
-        .values()
-        .filter(|t| t.view == id)
-        .flat_map(|t| client::projected::sites(&t.root))
-        .any(|site| {
-            // A button bound to the page's own handler adds no source of
-            // rows or checked text. Other captures stay with the server.
-            let TemplateNode::Application { sub_plan, bindings } = site else {
-                return true;
-            };
-            let part = &plan.sub_plans[sub_plan];
-            let SubPlanTarget::Plan { hash } = part.target else {
-                return true;
-            };
-            if bindings.is_empty() && part.bindings.is_empty() {
-                return true;
-            }
-            part.bindings
-                .iter()
-                .chain(bindings)
-                .any(|(&input, binding)| {
-                    !matches!(binding, Binding::Verb { .. })
-                        || client::projected::parent_verbs(plan, hash, input).is_none()
-                })
-        })
-    {
+    if embeds(plan, id) {
         return None;
     }
-    Some(relations)
+    Some(found)
+}
+
+/// Whether a view shows a view of another instance, or a pattern that gets more
+/// from it than handlers.
+pub(super) fn embeds(plan: &ExecutablePlan, id: ViewId) -> bool {
+    let templates = plan.templates.values().filter(|t| t.view == id);
+    let mut sites = templates.flat_map(|t| client::projected::sites(&t.root));
+    sites.any(|site| {
+        // A button bound to the page's own handler adds no source of
+        // rows or checked text. Other captures stay with the server.
+        let TemplateNode::Application { sub_plan, bindings } = site else {
+            return true;
+        };
+        let part = &plan.sub_plans[sub_plan];
+        let SubPlanTarget::Plan { hash } = part.target else {
+            return true;
+        };
+        if bindings.is_empty() && part.bindings.is_empty() {
+            return true;
+        }
+        let mut given = part.bindings.iter().chain(bindings);
+        given.any(|(&input, binding)| {
+            !matches!(binding, Binding::Verb { .. })
+                || client::projected::parent_verbs(plan, hash, input).is_none()
+        })
+    })
 }
 
 /// Reads just the instance's rows. A directory can serve a window without

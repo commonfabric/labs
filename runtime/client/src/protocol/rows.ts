@@ -515,8 +515,8 @@ function mountedWindows(r: FrameReader): DeliveredMount[] {
     r.blob();
   });
   // Reserved input counts introduce the viewer role, space members, undrawn
-  // slots, the views that the page computes, the addresses of their links and
-  // mounted views, in that order.
+  // slots, the views that the page computes, the addresses of their links, the
+  // values looked up for them and mounted views, in that order.
   let count = r.u32();
   if (count === 0xffff_fffe) {
     r.u8();
@@ -542,6 +542,10 @@ function mountedWindows(r: FrameReader): DeliveredMount[] {
   }
   if (count === 0xffff_fffa) {
     r.list(() => [r.blob(), r.list(() => r.bytes(32))]);
+    count = r.u32();
+  }
+  if (count === 0xffff_fff9) {
+    r.blob();
     count = r.u32();
   }
   const mounts = count === 0xffff_ffff

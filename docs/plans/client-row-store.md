@@ -31,8 +31,8 @@ change of the [runtime layers plans](runtime-layers/README.md).
 
 A press waits for the server mostly because a view that it changes comes finished.
 146 entries of `patterns/` draw a page, and the pages have 1,051 controls. 1,000
-of the controls change something that a view of their page reads. For 187 of these
-the browser can compute every view that changes, and for 299 it can compute some.
+of the controls change something that a view of their page reads. For 209 of these
+the browser can compute every view that changes, and for 409 it can compute some.
 `server/examples/count_pages.rs` counts this.
 
 The table says for how many of the 1,000 controls the browser could show
@@ -44,36 +44,40 @@ because the page shows the author's text and not the result.
 
 | The browser can also compute | Controls, of 849 | With a preview, of 151 |
 | --- | ---: | ---: |
-| What it computes now | 179 | 8 |
-| Every view that needs nothing but rows | 228 | 15 |
-| Views with files | 238 | 15 |
-| Views that read looked-up values or other instances | 513 | 94 |
-| Pages with embedded patterns | 686 | 137 |
+| What it computes now | 196 | 13 |
+| Every view that needs only rows and looked-up values | 210 | 14 |
+| Views with a pattern that the browser draws (R2.12) | 295 | 47 |
+| Views with files (R2.10) | 330 | 88 |
+| Views of lists that each person has (R2.13) | 513 | 94 |
+| Views with other instances (R5) | 686 | 137 |
 
 The [paired run](#the-paired-run) repeats the tests of the patterns in browser
 pages on a server. It reaches 932 presses:
 
 | What the page shows before the answer | Presses |
 | --- | ---: |
-| Everything that the answer changes | 427 |
-| A part of it | 71 |
-| Nothing | 365 |
-| The answer changes nothing on the page either | 69 |
+| Everything that the answer changes | 448 |
+| A part of it | 88 |
+| Nothing | 328 |
+| The answer changes nothing on the page either | 68 |
 | Something that the answer then changes | 0 |
 
-For the 436 presses with a missing part it names what the browser lacked:
+For the 416 presses with a missing part it names what the browser lacked:
 
 | Missing | Presses |
 | --- | ---: |
-| A view that comes finished | 131 |
-| Inputs of the handler | 137 |
-| Work that only the server does | 131 |
-| Rows or labels | 37 |
+| A view that comes finished | 205 |
+| Inputs of the handler | 41 |
+| Work that only the server does | 132 |
+| Rows or labels | 38 |
 
-Most pages without an input of the handler lack it because its row refers to
-another row or to an instance, which the browser would not have (`whole` in
-`holds.rs`). R2.3 and R5.1 change that. In the other cases the person or the
-display may not read the whole row, or several people edit a text in it.
+36 of the 41 presses without an input of the handler come from tests that give the
+pattern a profile as an input. The server then keeps the state row of each person,
+because it checks a given reference at each read (`gives_values` in `inputs.rs`).
+In use, these patterns take the profile from Home, so this does not happen. In the
+other cases the input refers to a row of a long list, which R2.4 and R3.2 change,
+the person or the display may not read the whole row, or several people edit a text
+in it.
 
 What exists and what this plan replaces:
 
@@ -345,13 +349,16 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | --- | --- | --- | --- |
 | R2.1 | Decide for each view, not for the page. Built | `server/src/exec_core/holds.rs`, `demand.rs` | A list beside a link, a reviewed control or an embedded frame changes before the answer |
 | R2.2 | Links, titles and text fields in the browser. Built | `holds.rs`, `links.rs`, `exec/src/client/{views,projected}.rs`, `abi/src/browser/` | A press on a page with links shows its result at once |
-| R2.3 | Looked-up values as inputs | `holds.rs` (`inputs`), `demand.rs`, `exec/src/client/views.rs`, `abi/src/browser/` | A list that mixes own rows with names from Home shows a press at once |
+| R2.3 | Looked-up values as inputs of views. Built | `server/src/exec_core/{holds,projection}.rs`, `server/src/directory/application/`, `exec/src/client/lookups.rs`, `abi/src/browser/` | A list that mixes own rows with names from Home shows a press at once |
 | R2.4 | Relative places, then longer lists | `holds.rs`, `exec_core.rs`, `abi/src/browser/`, `exec/src/client/` | Removing one row sends one row. 1,000 rows and 512 KiB for a page. The first message stays below that of the finished page, or the list is not held |
 | R2.5 | Keep the last pages open | `shell/src/row/{navigation,pattern-history,entry}.ts`, `client/src/host/row-client-host.ts` | Going back shows the page within one frame of the screen, with its scroll position |
 | R2.6 | Presses of an instance that got its inputs when it was made. Built | `server/src/exec_core/{install,holds}.rs` | A counter that was made with a value shows a press at once |
 | R2.7 | Send the inputs of a handler that no view needs. Built | `server/src/exec_core/holds.rs`, `exec/src/client/{views,mod}.rs` | A button that saves a draft shows the result at once, also if no view reads the saved row |
 | R2.8 | Rows for pages that the directory evaluates. Built | `server/src/directory/application/`, `server/src/exec_core/holds.rs` | A list on a page with embedded instances changes before the answer |
 | R2.9 | Writes to fields that limit their readers. Built | `verify/src/prediction.rs` | A note that only its owner may read shows at once when the owner writes it |
+| R2.12 | Views that show a pattern with values of their own | `server/src/exec_core/holds.rs`, `exec/src/render/composition.rs` | A list whose items are drawn by another pattern shows a press at once |
+| R2.13 | Lists that each person has for themselves | `holds.rs`, `server/src/directory/application/` | A person's own list of favorites shows a press at once |
+| R2.11 | Looked-up values as inputs of handlers | `verify/src/prediction.rs`, `server/src/exec_core/holds.rs`, `exec/src/client/{mod,lookups}.rs` | A comment that the press adds under the person's own profile shows at once |
 | R2.10 | Files in the browser | `holds.rs`, `server/src/directory/files.rs`, `server/src/directory/application/subscription.rs`, `exec/src/client/views.rs` | A list with pictures of people shows a press at once |
 
 **R2.1.** A page starts from finished views if `finished` in `demand.rs` finds a
@@ -363,15 +370,14 @@ it, or if this view needs something that the browser does not have:
 | --- | --- |
 | A file | The view that has it, until R2.10 |
 | A reviewed control or a trusted surface | The view that has it |
+| Embedded patterns | The view that shows the pattern, until R2.12 |
 | Embedded instances and member interfaces | The view that shows the instance. 12.5 removes most of this |
 | Answers to requests | The view that reads the answer |
 | Shared text and its editors | The view with the editor |
-| Rows that refer to other rows or to instances | The views that read these rows, until R2.3 and R3.2 |
+| Rows that refer to other rows | The views that read these rows, until R3.2 |
 
-On pages with a reason to start finished, 141 views need nothing but rows. The
-browser computes 58 of them. The others stay windows, because no press that the
-browser can predict changes them, because their rows refer to other rows or to
-instances, or because the view shows an embedded pattern.
+A view that needs nothing but rows can also stay a window, because no press that
+the browser can predict changes it, or because its rows refer to other rows.
 
 One rule still reaches further than its reason. If a template has a reviewed
 control, the browser draws the whole template from what the server confirmed
@@ -391,8 +397,9 @@ plan, the stored labels and the number and size of rows that the person may read
 ([What may reach the page](show-changes-at-once.md#what-may-reach-the-page)).
 
 **R2.2.** The kernel runs in the browser already and checks values that the last
-stage of a view computes (CLIENT-55). A title needs only the kernel, and so does an outside link: its labels say whether a person
-entered the address (CLIENT-110). For an inside link one answer is missing in the
+stage of a view computes (CLIENT-55). A title needs only the kernel, and so does
+an outside link: its labels say whether a person entered the address
+(CLIENT-110). For an inside link one answer is missing in the
 browser, the address of the row or instance (`LinkResolver::inside`). The server
 sends these addresses beside the rows of the views that the browser computes. A
 link to a row that the page just added opens after the answer. Until then the page
@@ -404,18 +411,40 @@ A view with a text control or a guest frame can also go as rows. The core leaves
 a text control blank if the component may not have the text (CLIENT-62). The
 server has the same rule for finished views.
 
-**R2.3.** `inputs` in `holds.rs` returns nothing for a view that reads a wish,
-another space, a search, or a function that only the server runs. After the
-change it returns the result of that operator as an input. The server evaluates
-the operator for this person, joins the labels that ruling 4 names, checks the
-whole result for the person and the display, and sends it. It sends the result
-again when it changes.
+**R2.3.** A view can read a wish, or a field of an instance that one of its rows
+refers to. The server has looked up these values for the person to draw the
+finished view. It sends them with the rows of the view, each with the labels that
+ruling 4 names, if the person and the display may read them, and again when they
+change (REPLICA-60). A view goes as rows only if the page gets every value that
+the view reads.
 
-The browser uses the result unless a waiting press changed something that the
-lookup reads. Then the view waits, because only the server can look up again. The
-plan names these inputs. For example, a page that shows the names of the members
-from Home can add a member's message at once. A page whose search text just
-changed waits for the search.
+The browser uses a value unless a waiting press could change it. If a lookup
+depends on the instance of the page, every view that looks up a value comes
+finished. A press waits if it puts an instance into a row whose fields the page
+lacks. So a page that shows the names of the members from Home adds a member's
+message at once. The items of a looked-up list count toward the 50 rows that a page
+can get.
+
+A search, a list from another space, and a value that only the server computes
+still keep their view finished.
+
+A view that came finished can now go back to the page during the subscription, for
+example when its list is short again.
+
+**R2.12.** A view can show another pattern and give it values of its own, as in
+`<Avatar name={p.name} />`. On most pages the browser already evaluates such a
+pattern from the values in the finished view around it
+(`exec/src/render/composition.rs`). `embeds` in `holds.rs` keeps this view finished
+unless the pattern gets only handlers. The browser can compute the view and take
+the values from its own result, each with its label. The pattern stays with the
+server on a page whose embedded patterns the server draws (`project_children`).
+
+**R2.13.** A list with the scope `PerUser` has rows of every person in one table.
+`whole` in `holds.rs` refuses it, because a count over that table would let the rows
+of others decide how the page is sent. The server reads only the rows of the person
+for the finished view, and the index of
+[labs#11722](https://github.com/commonfabric/labs/pull/11722) finds them. The page
+gets these rows with the same limits as those of a list of the space.
 
 **R2.4.** `Holds::deliver` numbers the rows of a list from zero, so removing the
 first row changes every other one, and each is sent again. With 1,000 rows that is
@@ -472,6 +501,12 @@ value needs evidence that only the server has, and such a write waits. In the
 paired run this shows 15 more presses at once. 72 other presses no longer wait for
 the work of the server but for a row that refers to another row or to an instance,
 which R2.3 and R3.2 change.
+
+**R2.11.** A handler that reads a wish or a field of another instance is not
+predicted, even if the page has the value. After the change the browser runs such
+a handler if the page has all the values that this run reads. Otherwise the press
+waits as it does today. The server also sends the values that only the handlers of
+the page read.
 
 **R2.10.** The page asks for the bytes of a file by the place where it shows the
 file, and never by the file's hash (EFFECT-59). The server answers only for a
@@ -534,6 +569,15 @@ second page over the same list and a page without a connection work.
 CI for some days. The seeks of the evaluator select rows from a `World` that the
 host fills. The code that fills it from tables is in the server today and moves to
 the shared part.
+
+**Presses that wait for an earlier answer.** A press can wait in the browser until
+an earlier press has its answer (CLIENT-141). It does so because the browser does
+not know everything that the earlier press did to the values of the tab. R3.5 and
+R5.3 each remove a part of that reason: a later press then runs on the rows that
+the earlier one left, and the browser runs the verbs that a press calls in other
+instances itself. Each of the two changes also deletes the waits of CLIENT-141
+that it makes unnecessary, with their code. What is left afterwards is a press
+after one that the browser cannot run, for example because it reads the clock.
 
 ### R4. The same store on disk
 
@@ -620,7 +664,7 @@ event.
 
 | Change | Content | Done when |
 | --- | --- | --- |
-| R5.1 | Lists that contain references to instances are sent as rows (`carries_instances` and `targets` in `holds.rs`) | A list of cards, each an instance, shows a removed card at once |
+| R5.1 | Lists that show the instances that they refer to are sent as rows, each instance with its own subscription (`demand.rs`, `holds.rs`) | A list of cards, each an instance, shows a removed card at once |
 | R5.2 | A view that reads an export of another instance is computed from that instance's rows, if the store has its plan and its ranges. Otherwise the export is a looked-up value (R2.3) | A press in a card changes the count on the board at once |
 | R5.3 | A press that calls a verb of another instance is predicted in both, if the store has what both handlers read | "Done" in a card closes the topic on the board at once |
 
@@ -802,11 +846,14 @@ not keep a space awake (REPLICA-28).
 ## Order
 
 ```text
-R1.4 ─ R2.1 ─ R2.6 ─ R2.7 ─ R2.8 ─ R2.9 ─ R2.2 ─ R2.3 ─ R2.10 ─ R2.4 ─┐
-R1.3 ─ R3.1 ──────────────────────────────────────────────────────────┴─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─┬─ R4 ─ R9
-R1.1, R1.2 ─ before R4                                                                              ├─ R6 (after R6.0)
-R2.5 ─ at any time                                                                                  ├─ R7
-12.5, 9.2 ─ before R5                                                                               └─ R5 ─ R8
+R1.4 ─ R2.1 ─ R2.6 ─ R2.7 ─ R2.8 ─ R2.9 ─ R2.2 ─ R2.3 ─ R2.12 ─ R2.10 ─ R2.13 ─ R2.11 ─ R2.4
+R1.3 ─ R3.1
+R2.4, R3.1 ─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5
+R1.1, R1.2, R3.5 ─ R4 ─ R9
+R3.5 ─ R6 (after R6.0)
+R3.5 ─ R7
+R3.5, 12.5, 9.2 ─ R5 ─ R8
+R2.5 ─ at any time
 ```
 
 R1 to R4 come first and in this order. R2 and R3.1 can run at the same time. R3.2
@@ -849,7 +896,7 @@ needs another one names it in its pull request.
 | Wait | A link to a row that the press adds, or to an address that was just typed, shows as its text until the answer. Before, its whole view waited | R2.2 |
 | Wait | A file that a press adds or moves appears with the answer. Before, its whole view waited | R2.10 |
 | Wait | An event is sent after it is saved on disk (REPLICA-33). The result is on the page before that | R4.6 |
-| Wait | A view waits if a press changed the input of a lookup. Today such a view always waits | R2.3 |
+| Wait | A press waits if it puts an instance into a row and the page lacks a field of it that a view reads. Before, such a view waited at every press | R2.3 |
 | Wait | An event waits for one round trip if the server dropped its copy of the tab's rows | R7.2 |
 | Limit | 1,000 rows and 512 KiB of rows for a page beside its windows. Above it, views come finished | R2.4 |
 | Limit | Five pages and ten minutes in the background | R2.5 |
@@ -858,7 +905,7 @@ needs another one names it in its pull request.
 | Limit | 1,000 queued events, 10 MB and 30 days. At the limit a press that would send an event is refused with the reason. A change of the tab alone still works | R9.3 |
 | Refusal | None beside the last line. A file that cannot be used turns saving off and refuses nothing | R4, R9 |
 | Label | None. `Expires` is set where an author wrote a lifetime | R1.2 |
-| State | A page learns which views it computes (`computed-views`), and the addresses of the links in them (`computed-links`) | R2.7, R2.2 |
+| State | A page learns which views it computes (`computed-views`), the addresses of the links in them (`computed-links`), and the values that the server looked up for them (`looked-up-values`) | R2.7, R2.2, R2.3 |
 | State | A view is `stored` or `current` (REPLICA-14). The shell reads it, a pattern cannot | R4.3 |
 | State | A subscription is `held` (REPLICA-24) | R2.5 |
 

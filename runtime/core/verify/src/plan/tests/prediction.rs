@@ -384,6 +384,37 @@ fn another_space_and_a_server_operation_cannot_run_as_local_helpers() {
 }
 
 #[test]
+fn a_field_of_another_instance_is_no_view_or_query_of_it() {
+    let mut plan = fixture();
+    plan.types[1] = TypeDef::Reference {
+        kind: RefKind::Instance {
+            interface: InterfaceId(7),
+        },
+    };
+    let field = ExportFieldId(3);
+    for (kind, members) in [
+        (LibraryOpId::MEMBER_VALUE, true),
+        (LibraryOpId::MEMBER_UNAVAILABLE, true),
+        (LibraryOpId::MEMBER_SYNCING, true),
+        (LibraryOpId::MEMBER_VIEW, false),
+    ] {
+        let op = LibraryOpId::member(kind, TypeId(1), field).unwrap();
+        let mut needs = Needs::default();
+        needs.add(
+            &plan,
+            &Operation::Library {
+                op,
+                arguments: vec![ValueId(0)],
+                regex: None,
+            },
+        );
+        assert_eq!((needs.members, needs.elsewhere), (members, !members));
+        let found = members.then_some((InterfaceId(7), field));
+        assert_eq!(crate::prediction::member_field(&plan, op), found);
+    }
+}
+
+#[test]
 fn only_the_principal_and_event_time_are_available_for_prediction() {
     let mut plan = fixture();
     for (value, allowed) in [

@@ -4265,6 +4265,20 @@ async fn press_note(server: &Server, app: Space, lock: &PlanLock, nonce: u8) {
     );
 }
 
+/// Opens the page of the first person and expects its browser to draw `text`. The
+/// browser can receive the parts of the text and join them itself.
+async fn draws(server: &Server, app: Space, lock: &PlanLock, text: &str) {
+    let socket = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let (_, render) = part_lookups::Tab::show(socket, text, app, lock).await;
+    let mut word = commonfabric_core_protocol::wire::Writer::payload();
+    word.text(&text.encode_utf16().collect::<Vec<_>>()).unwrap();
+    let word = word.finish();
+    assert!(
+        render.windows(word.len()).any(|part| part == word),
+        "{text}"
+    );
+}
+
 /// Writes the state beside an input whose value comes from somewhere else, in
 /// each way that stores a row, and expects the page to show `given` each time.
 async fn write_beside(
@@ -4277,23 +4291,23 @@ async fn write_beside(
     let (source, lock) = page;
     let mut owner = server.connect(1).await;
     let seen = |seen: &str| format!("{given} {seen}");
-    shows(open(&server, 1, app, lock).await, &seen("nothing"));
+    draws(&server, app, lock, &seen("nothing")).await;
     let undo = |n: u8, undone: u8| event(target, n, SpaceVerbId::Undo, one([undone; 32]), None);
 
     // The undo of the first event removes the row, and the undo of a later one
     // writes the row that was there before.
     press_note(&server, app, lock, 100).await;
-    shows(open(&server, 1, app, lock).await, &seen("nothing!"));
+    draws(&server, app, lock, &seen("nothing!")).await;
     result(&invoke_when_free(&mut owner, undo(101, 100)).await);
-    shows(open(&server, 1, app, lock).await, &seen("nothing"));
+    draws(&server, app, lock, &seen("nothing")).await;
     invoke_unit(&mut owner, app, "note", 102).await;
     press_note(&server, app, lock, 103).await;
-    shows(open(&server, 1, app, lock).await, &seen("nothing!!"));
+    draws(&server, app, lock, &seen("nothing!!")).await;
     result(&invoke_when_free(&mut owner, undo(104, 103)).await);
-    shows(open(&server, 1, app, lock).await, &seen("nothing!"));
+    draws(&server, app, lock, &seen("nothing!")).await;
 
     invoke_unit(&mut owner, app, "note", 106).await;
-    shows(open(&server, 1, app, lock).await, &seen("nothing!!"));
+    draws(&server, app, lock, &seen("nothing!!")).await;
 
     // The save gives the row a new field.
     let next = source.replace(
@@ -4305,14 +4319,14 @@ async fn write_beside(
         panic!("{saved:?}")
     };
     let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
-    shows(open(&server, 1, app, &lock).await, &seen("nothing!!"));
+    draws(&server, app, &lock, &seen("nothing!!")).await;
     drop(owner);
     server.stop().await;
     server = Server::start(dir, 99).await;
     let mut owner = server.connect(1).await;
-    shows(open(&server, 1, app, &lock).await, &seen("nothing!!"));
+    draws(&server, app, &lock, &seen("nothing!!")).await;
     invoke_unit(&mut owner, app, "note", 109).await;
-    shows(open(&server, 1, app, &lock).await, &seen("nothing!!!"));
+    draws(&server, app, &lock, &seen("nothing!!!")).await;
     server
 }
 
@@ -4369,7 +4383,7 @@ async fn a_default_that_replaces_a_required_wish_is_used() {
     let app = instance(&mut owner, target, &page, 4, &[]).await;
     let unwritten = instance(&mut owner, target, &page, 5, &[]).await;
     invoke_unit(&mut owner, app, "note", 100).await;
-    shows(open(&server, 1, app, &page).await, "Root nothing!");
+    draws(&server, app, &page, "Root nothing!").await;
 
     let plain = source(r#"title:Default<string,"untitled">"#);
     let saved = upgrade(&mut owner, target, &plain, &page, 110, 1).await;
@@ -4379,24 +4393,11 @@ async fn a_default_that_replaces_a_required_wish_is_used() {
     let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
     for (n, app, written) in [(0, app, "!"), (10, unwritten, "")] {
         let seen = |more: &str| format!("untitled nothing{written}{more}");
-        // The browser can receive the two fields and join them itself.
-        let check = async |more: &str| {
-            let expected = seen(more);
-            let (_, render) = part_lookups::Tab::open(&server, &expected, app, &lock).await;
-            let mut word = commonfabric_core_protocol::wire::Writer::payload();
-            word.text(&expected.encode_utf16().collect::<Vec<_>>())
-                .unwrap();
-            let word = word.finish();
-            assert!(
-                render.windows(word.len()).any(|part| part == word),
-                "{expected}"
-            );
-        };
-        check("").await;
+        draws(&server, app, &lock, &seen("")).await;
         press_note(&server, app, &lock, 120 + n).await;
-        check("!").await;
+        draws(&server, app, &lock, &seen("!")).await;
         invoke_unit(&mut owner, app, "note", 121 + n).await;
-        check("!!").await;
+        draws(&server, app, &lock, &seen("!!")).await;
     }
     server.stop().await;
 }

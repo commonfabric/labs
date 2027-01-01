@@ -481,6 +481,7 @@ impl Read<'_> {
             controls: _,
             prediction: _,
             holds: _,
+            known: _,
             projected_editors: _,
             expiry,
             // `unchanged` or its caller compares these.
@@ -592,6 +593,30 @@ impl Read<'_> {
             roles: self.host.publication.role_revision,
             expiry,
         })))
+    }
+
+    /// Whether a value that the page looks up depends on the instance of the page.
+    /// A press can change that instance before the server knows of it.
+    fn looks_up_itself(&self, plan: &ExecutablePlan, demand: &Demand) -> bool {
+        let own = self.policy.instance;
+        let reads_own = |id: &[u8; 32]| {
+            let installation = self.host.installations.get(id);
+            let directory = installation.and_then(|i| i.selection.directory.as_ref());
+            *id == own
+                || directory.is_some_and(|d| d.borrowed.values().any(|lender| *lender == own))
+        };
+        // The targets lack the wishes of the page itself that the space supplies.
+        let mut wishes = demand
+            .wishes
+            .iter()
+            .filter_map(|id| plan.inputs[id].wish.as_ref());
+        let space = wishes.any(|wish| wish.source == WishSource::Space);
+        let root = self.roots.local_root(self.actor).filter(|_| space);
+        root.is_some_and(|root| reads_own(&root.instance()))
+            || demand.targets_read.iter().any(|target| match target {
+                Target::Handle(id) => reads_own(id),
+                Target::Wish { instance, .. } => instance.as_ref().is_some_and(reads_own),
+            })
     }
 
     /// Whether another projection would give the page that the browser has.
@@ -819,6 +844,7 @@ impl Read<'_> {
     ) -> HostResult<world::Output> {
         let historical = mode == ProjectionMode::Historical;
         demand.read = None;
+        demand.known = Default::default();
         if demand.position != self.policy.position || demand.policies != self.policy.bindings {
             demand.cache.park();
             demand.links = Default::default();
@@ -1412,6 +1438,18 @@ impl Read<'_> {
                 &authority,
             );
             evaluator.repeated_calls = Some(&calls);
+            if let Some((wishes, members)) = demand.holds.lookups()
+                && !self.looks_up_itself(plan, demand)
+            {
+                demand.known = client::lookups::Known::new(
+                    &evaluator,
+                    dictionary,
+                    [session.clearance(), &display],
+                    &supplied,
+                    wishes.into_iter(),
+                    &members,
+                );
+            }
             let mut parts = Default::default();
             let mounts = if demand.project_children || demand.opens_parts {
                 // A mounted reader shares one authorized snapshot per projection.

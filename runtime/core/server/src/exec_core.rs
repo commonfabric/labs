@@ -2356,14 +2356,16 @@ impl BrowserBindings {
             read.labels,
             &demand.relations,
         )?;
-        rows.extend(demand.holds.deliver(
+        let (held, looked_up) = demand.holds.deliver(
             &query,
             &verified,
             &mut projected,
             false,
             None,
             read.worlds,
-        )?);
+            &demand.known,
+        )?;
+        rows.extend(held);
         rows.extend(demand.prediction_rows(
             Release {
                 plan: &verified,
@@ -2379,6 +2381,7 @@ impl BrowserBindings {
             demand.mask_editor(plan, &policy.inputs, row);
         }
         mounts::Places::deliver(mounts, &mut policy);
+        policy.looked_up = looked_up;
         self.bind_slots(&mut policy, &demand, &applied, &rows)?;
         let support = demand.support(
             image.sequenced(),
@@ -2624,7 +2627,37 @@ impl BrowserBindings {
                     }
                     None => return Err("Instance input unavailable".into()),
                 };
-                let mut edits = Vec::new();
+                // The rows that the page gets because its own rows refer to them.
+                let referred = |demand: &Demand| -> HostResult<Vec<ConfirmedRow>> {
+                    let viewer = self.reader(peer.actor.principal, instance);
+                    // The state of a call that a page holds has no reference.
+                    let relations = demand.relations.iter().copied();
+                    let relations = relations.filter(|&r| calls::caller(plan, r).is_none());
+                    let rows = world::rows(root, plan, viewer.clone(), relations)?;
+                    demand.support(root, plan, viewer, &rows)
+                };
+                // A list that the page has whole has its own edits.
+                let refer = |demand: &Demand| -> HostResult<Vec<client::RowEdit>> {
+                    let rows = referred(demand)?;
+                    let ids: BTreeSet<_> = rows.iter().map(|entry| entry.row.id).collect();
+                    let mut had = BTreeSet::new();
+                    let mut edits = vec![];
+                    for old in peer.recipient.support(sub) {
+                        let (relation, id) = (old.relation, old.row.id);
+                        had.insert(id);
+                        if !ids.contains(&id) && !demand.holds.complete().contains(&relation) {
+                            edits.push(client::RowEdit::Remove { relation, id });
+                        }
+                    }
+                    for row in rows {
+                        let old = peer.recipient.confirmed(sub, &row.row.id);
+                        if !had.contains(&row.row.id) || old.is_none_or(|old| old.row != row.row) {
+                            edits.push(client::RowEdit::PutSupport(Box::new(row)));
+                        }
+                    }
+                    Ok(edits)
+                };
+                let (mut edits, mut referring) = (Vec::new(), Vec::new());
                 if !demand.projected_only {
                     let viewer = self.reader(peer.actor.principal, instance);
                     let release = Release {
@@ -2699,31 +2732,7 @@ impl BrowserBindings {
                                     || demand.targets.contains(&k.relation))
                         })
                     {
-                        // The state of a call that a page holds has no reference.
-                        let relations = demand.relations.iter().copied();
-                        let relations = relations.filter(|&r| calls::caller(plan, r).is_none());
-                        let rows = world::rows(root, plan, viewer.clone(), relations)?;
-                        let support = demand.support(root, plan, viewer, &rows)?;
-                        let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
-                        for old in peer
-                            .recipient
-                            .support(sub)
-                            .filter(|r| !ids.contains(&r.row.id))
-                        {
-                            edits.push(client::RowEdit::Remove {
-                                relation: old.relation,
-                                id: old.row.id,
-                            });
-                        }
-                        for row in support {
-                            if peer
-                                .recipient
-                                .confirmed(sub, &row.row.id)
-                                .is_none_or(|old| old.row != row.row)
-                            {
-                                edits.push(client::RowEdit::PutSupport(Box::new(row)));
-                            }
-                        }
+                        referring = refer(demand)?;
                     }
                 }
                 let role_changed = demand.viewer_role != policy.viewer_role
@@ -2760,7 +2769,10 @@ impl BrowserBindings {
                         .settlements
                         .iter()
                         .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
-                let silent = edits.is_empty() && !settles && !returned.contains_key(&sub);
+                let silent = edits.is_empty()
+                    && referring.is_empty()
+                    && !settles
+                    && !returned.contains_key(&sub);
                 // The rows beside the views come with a projection, and a
                 // delta of the page has to name them.
                 let kept = request.is_none()
@@ -2822,23 +2834,27 @@ impl BrowserBindings {
                         Err(error) if request.is_none() && error.is::<roots::WishRefused>() => {
                             reset = Some(Reset::Retire);
                             edits.clear();
+                            referring.clear();
                             Default::default()
                         }
                         result => result?,
                     };
+                    let complete = demand.holds.complete().clone();
                     let held = !demand.holds.is_empty();
                     if held {
                         previous_holds.push((sub, demand.holds.clone()));
                     }
-                    let inputs = demand.holds.deliver(
+                    let (inputs, looked_up) = demand.holds.deliver(
                         &read,
                         &verified,
                         &mut current,
                         reset.is_some() || unavailable,
                         Some((&peer.recipient, sub)),
                         worlds,
+                        &demand.known,
                     )?;
                     mounts::Places::deliver(mounts, &mut policy);
+                    policy.looked_up = looked_up;
                     let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();
                     new_children.extend(
                         applied
@@ -2864,6 +2880,11 @@ impl BrowserBindings {
                         )?
                     };
                     rows.extend(inputs);
+                    let now = demand.holds.complete();
+                    let moves = |id: &_| complete.contains(id) != now.contains(id);
+                    if demand.targets.iter().any(moves) {
+                        referring = refer(demand)?;
+                    }
                     if !unavailable {
                         self.bind_slots(&mut policy, demand, &applied, &rows)?;
                     }
@@ -2876,16 +2897,22 @@ impl BrowserBindings {
                             .filter(|entry| !demand.relations.contains(&entry.relation))
                             .map(|entry| (entry.row.id, entry.relation))
                             .collect::<BTreeMap<_, _>>();
-                        // The state refers to these rows. They have their own edits.
-                        for row in peer.recipient.support(sub) {
-                            removed.remove(&row.row.id);
+                        // Other rows of the page refer to these. They have their
+                        // own edits, unless the page now has the whole list.
+                        let support = peer.recipient.support(sub);
+                        let support: BTreeSet<_> = support.map(|entry| entry.row.id).collect();
+                        for edit in &referring {
+                            if let client::RowEdit::PutSupport(row) = edit {
+                                removed.remove(&row.row.id);
+                            }
                         }
+                        removed
+                            .retain(|id, relation| now.contains(relation) || !support.contains(id));
                         for row in rows {
                             removed.remove(&row.row.id);
-                            if peer
-                                .recipient
-                                .confirmed(sub, &row.row.id)
-                                .is_none_or(|old| old.row != row.row)
+                            let old = peer.recipient.confirmed(sub, &row.row.id);
+                            if support.contains(&row.row.id)
+                                || old.is_none_or(|old| old.row != row.row)
                             {
                                 edits.push(client::RowEdit::Put(Box::new(row)));
                             }
@@ -2896,10 +2923,12 @@ impl BrowserBindings {
                                 .map(|(id, relation)| client::RowEdit::Remove { relation, id }),
                         );
                     }
+                    edits.append(&mut referring);
                     presence_dirty |= !demand.projected_editors.is_empty() && !edits.is_empty();
-                    let changes = views::diff(
+                    let changes = views::diff_finished(
                         peer.recipient.views(sub).ok_or("Missing previous output")?,
                         &current,
+                        &policy.computed,
                     );
                     if !changes.is_empty() {
                         presence_dirty |= changes.values().flatten().any(|edit| {
@@ -2908,8 +2937,12 @@ impl BrowserBindings {
                         projections.insert(sub, changes);
                     }
                 } else if !unavailable {
+                    if let Some(prior) = peer.recipient.policy(sub) {
+                        policy.looked_up.clone_from(&prior.looked_up);
+                    }
                     self.bind_slots(&mut policy, demand, &demand.applied, &[])?;
                 }
+                edits.append(&mut referring);
                 let bindings_changed = peer
                     .recipient
                     .policy(sub)
@@ -2921,6 +2954,7 @@ impl BrowserBindings {
                             || prior.undrawn != policy.undrawn
                             || prior.computed != policy.computed
                             || prior.links != policy.links
+                            || prior.looked_up != policy.looked_up
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;

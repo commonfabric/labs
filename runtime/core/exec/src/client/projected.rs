@@ -459,6 +459,8 @@ impl PartialEq for Basis {
             undrawn: _,
             // A part comes finished, so its links have their addresses.
             links: _,
+            // It has read its values where the server evaluated it.
+            looked_up: _,
             instance,
             targets,
             inputs,

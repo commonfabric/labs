@@ -150,19 +150,76 @@ pub fn predictable(
                         | Operation::MyRole { .. }
                 );
         });
-        if !available || needs.server || needs.elsewhere || needs.lookup || needs.whole_list {
+        if !available
+            || needs.server
+            || needs.elsewhere
+            || needs.members
+            || needs.lookup
+            || needs.whole_list
+        {
             return false;
         }
     }
     true
 }
 
+/// The field of another instance that `op` reads, if it reads its value or
+/// whether the person may read it.
+pub fn member_field(
+    plan: &ExecutablePlan,
+    op: LibraryOpId,
+) -> Option<(InterfaceId, ExportFieldId)> {
+    let (kind, receiver, field) = op.member_parts()?;
+    let TypeDef::Reference {
+        kind: RefKind::Instance { interface },
+    } = *plan.types.get(receiver.0 as usize)?
+    else {
+        return None;
+    };
+    matches!(
+        kind,
+        LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::MEMBER_SYNCING
+    )
+    .then_some((interface, field))
+}
+
+/// The fields of other instances that `functions`, and the functions that they
+/// call, read.
+pub fn member_fields(
+    plan: &ExecutablePlan,
+    functions: impl IntoIterator<Item = FunctionId>,
+) -> PlanKeys<(InterfaceId, ExportFieldId)> {
+    let mut found = PlanKeys::new();
+    let mut pending: Vec<_> = functions.into_iter().collect();
+    let mut seen = PlanKeys::new();
+    while let Some(id) = pending.pop() {
+        let Some(function) = plan.functions.get(id.0 as usize) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        pending.extend(&function.calls);
+        function.body.operations(&mut |operation| {
+            if let Operation::Library { op, .. } = operation
+                && let Some(field) = member_field(plan, *op)
+            {
+                found.insert(field);
+            }
+        });
+    }
+    found
+}
+
 /// What at least one of some functions does.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Needs {
-    /// It reads a value, a role or the members of an instance or a space that a
-    /// reference names.
+    /// It reads a role, the members, a view, a query or an editable text of an
+    /// instance or a space that a reference names.
     pub elsewhere: bool,
+    /// It reads a field of an instance that a reference names, or whether the
+    /// person may read that field.
+    pub members: bool,
     /// It calls an operation that only the server has.
     pub server: bool,
     /// It finds rows by the value of a field.
@@ -180,11 +237,13 @@ impl Needs {
             Operation::MyRole { reference, .. } => self.elsewhere |= reference.is_some(),
             Operation::Library { op, arguments, .. } => {
                 self.server |= BootstrapLibraryOp::server_only(op.0);
+                let member = member_field(plan, *op).is_some();
+                self.members |= member;
                 self.elsewhere |= match *op {
                     LibraryOpId::SPACE_MEMBERS => !arguments.is_empty(),
                     // The first argument is the viewer.
                     LibraryOpId::VIEWER_MEMBERS => arguments.len() > 1,
-                    op => op.member_parts().is_some(),
+                    op => !member && op.member_parts().is_some(),
                 };
             }
             Operation::OutputRead { .. } => self.server = true,

@@ -33,6 +33,8 @@ pub(super) struct Demand {
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub projected_only: bool,
     pub holds: holds::Holds,
+    /// What the last projection looked up for the views that the page computes.
+    pub known: commonfabric_core_exec::client::lookups::Known,
     pub prediction: BTreeSet<RelationId>,
     // A slow writer can lose the removal while this projection is unavailable.
     pub withdrawn: Option<Box<FirstMessage>>,
@@ -415,6 +417,9 @@ pub struct Abilities {
 
     /// It decides where the links of these views lead.
     pub computed_links: bool,
+
+    /// It computes views from values that the server looked up.
+    pub looked_up_values: bool,
 }
 
 impl Demand {
@@ -1003,6 +1008,7 @@ impl Demand {
         slots.retain(|(id, _)| remote.contains(id));
         let mut demand = Self {
             holds: Default::default(),
+            known: Default::default(),
             join_responses,
             missing_requests: vec![],
             wishes,
@@ -1276,6 +1282,7 @@ pub(super) const SUPPORT_LOOKUPS: usize = 1024;
 impl Demand {
     /// Follow only references reachable from the local handler image.
     /// Merely declaring a reference does not subscribe to every target.
+    /// The page has every row of a complete input already.
     pub fn support(
         &self,
         root: &image::Root,
@@ -1283,7 +1290,8 @@ impl Demand {
         reader: Reader,
         rows: &[ConfirmedRow],
     ) -> HostResult<Vec<ConfirmedRow>> {
-        if self.targets.is_empty() {
+        let targets: Vec<_> = self.targets.difference(self.holds.complete()).collect();
+        if targets.is_empty() {
             return Ok(vec![]);
         }
         let mut pending = BTreeSet::new();
@@ -1299,7 +1307,7 @@ impl Demand {
             if !seen.insert(id) {
                 continue;
             }
-            for &relation in &self.targets {
+            for &&relation in &targets {
                 remaining = remaining
                     .checked_sub(1)
                     .ok_or("Support lookup limit exceeded")?;

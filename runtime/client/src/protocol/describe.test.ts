@@ -300,6 +300,8 @@ describe("row deliveries from the signed socket", () => {
     policies.blob(new TextEncoder().encode("cf://host/space/cfrow1:"));
     policies.u32(2);
     policies.bytes(new Uint8Array(2 * 32));
+    policies.u32(0xffff_fff9); // No looked-up value of a wish or an instance.
+    policies.blob(new Uint8Array(2 * 4));
     policies.u32(0xffff_ffff); // One mount, which stays as it was.
     policies.u32(1);
     policies.u32(0xffff_ffff);

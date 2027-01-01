@@ -63,7 +63,8 @@ pub(crate) struct Subscription {
     initial: Option<Box<InstancePlan>>,
     pub(super) browser: Option<super::bindings::Browser>,
     instance: [u8; 32],
-    /// The views that the browser computes, from the first delivery on.
+    /// The rows that go to the page beside its finished views, from the first
+    /// delivery on.
     holds: Option<Holds>,
     pub(in crate::directory) hash: commonfabric_core_ir::plan::PlanHash,
     pub(in crate::directory) presence: Option<crate::presence::dispatch::Rooms>,
@@ -322,7 +323,7 @@ impl Subscription {
         })
     }
 
-    /// Chooses the views that the browser computes. A page without them gets
+    /// Chooses the views that the browser can compute. A page without them gets
     /// every view finished.
     fn choose_holds(
         &self,
@@ -593,6 +594,16 @@ impl Subscription {
                 let whole = holds.get_or_insert_with(choose).relations();
                 whole.filter(|id| !partial.contains(id)).collect()
             };
+            // A lookup in a Home names the person, whose number is also that of the
+            // space. The root of the space answers it.
+            let answer = |dependencies: &mut BTreeSet<[u8; 32]>| {
+                if dependencies.contains(&live.core.space_id()) {
+                    match live.reader.borrow_mut().read(|s| s.root_instance()) {
+                        Ok(root) => dependencies.extend(root.map(|root| *root.id.as_bytes())),
+                        Err(error) => crate::auth::log_error("Cannot read a Home's root", error),
+                    }
+                }
+            };
             let mut scan = None;
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
                 #[cfg(feature = "measure")]
@@ -622,6 +633,7 @@ impl Subscription {
                     *current.borrow_mut() = Some(projection.policy.clone());
                 }
                 dependencies = std::mem::take(&mut projection.dependencies);
+                answer(&mut dependencies);
                 if delta && !dependencies.is_disjoint(&live.notes.busy_sources.borrow()) {
                     return None;
                 }
@@ -647,14 +659,7 @@ impl Subscription {
                 rendered = evaluate(None, &mut scan);
             }
             dependencies.extend(failed.replace(outer).into_iter().flatten());
-            // A lookup in a Home names the person, whose number is also that of
-            // the space. The root of the space answers it.
-            if dependencies.contains(&live.core.space_id()) {
-                match live.reader.borrow_mut().read(|s| s.root_instance()) {
-                    Ok(root) => dependencies.extend(root.map(|root| *root.id.as_bytes())),
-                    Err(error) => crate::auth::log_error("Cannot read a Home's root", error),
-                }
-            }
+            answer(&mut dependencies);
             (rendered, failure, dependencies)
         };
         // All deltas at one publication observe expiry at the same instant.
@@ -1475,7 +1480,7 @@ struct Group {
     /// Whether the page can show the reason in the place of a list.
     list_reason: bool,
     abilities: Abilities,
-    /// The views that the browser computes, after the first delivery.
+    /// The views that the browser can compute, after the first delivery.
     computed: Option<Vec<ViewId>>,
     view: ViewId,
     parameters: Vec<u8>,
@@ -1489,6 +1494,7 @@ fn abilities(peer: &Peer) -> Abilities {
         parts: peer.verified.parts,
         computed_views: peer.verified.computed_views,
         computed_links: peer.verified.computed_links,
+        looked_up_values: peer.verified.looked_up_values,
     }
 }
 
