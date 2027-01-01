@@ -2737,7 +2737,9 @@ the decision unchanged.
 
 Pair the write policy with its control. A field declared as
 `TrustedActionWrite<T, typeof commit, "Reserve", "Bakery">` requires
-`commit` and the named gesture. Declare `data-ui-pattern="Bakery"`
+`commit` and the named gesture. Deleting a row writes all its fields.
+If the row has this field, deleting it also needs `commit` and the
+Reserve press. Declare `data-ui-pattern="Bakery"`
 and `data-ui-event-integrity="Bakery"` on the control or a parent in the
 same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.savedDate, state.savedItems]}` when

@@ -1986,6 +1986,9 @@ impl<'a> Lower<'a, '_> {
         let from =
             matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name == "from";
         let source = if from { args[0] } else { m.object() };
+        if matches!(name.as_str(), "reduce" | "reduceRight") {
+            self.notice_total(f, source, c.span);
+        }
         // Identity tests need only the handles.
         let handles = matches!(name.as_str(), "includes" | "indexOf" | "lastIndexOf");
         let mut array = self.read_list(f, source, handles, c.span)?;

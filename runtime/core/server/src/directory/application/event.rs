@@ -1095,7 +1095,13 @@ impl Live {
                 .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
             return Ok((self, Some(outcome), None));
         }
-        let time = self.application.sequencing.event_time(self.core.store())?;
+        // The queue takes the latest writer claim when it publishes a
+        // browser frame. Check that claim before reading the log header.
+        let time = if native && let Some(queue) = &mut self.engine {
+            super::Sequencing::time_at(self.core.store(), Some(queue.paused().sequencing()))?
+        } else {
+            self.application.sequencing.event_time(self.core.store())?
+        };
         if peer.verified.live(now()).is_err() || !peer.active() {
             let ended = ReasonClass::ENDED;
             return Ok((self, Some(rejected(ended)), None));
@@ -1208,22 +1214,24 @@ impl Live {
         {
             self.application.admission = None;
         }
-        if native
-            && let Some(queue) = &self.engine
-            && self.application.needs_ingress(self.core.store())?
-            && let Some(block) = queue.take_ingress(
-                commonfabric_core_store::events::reserved_bound(self.core.store())?,
-                if edit.is_some() { 2 } else { 1 },
-            )
-        {
-            self.application.admission =
-                Some(commonfabric_core_store::events::ReadAdmission::open(
-                    self.core.store(),
-                    super::admission_config(),
-                    block,
-                )?);
+        if self.application.needs_ingress(self.core.store())? {
+            if native
+                && let Some(queue) = &self.engine
+                && let Some(block) = queue.take_ingress(
+                    commonfabric_core_store::events::reserved_bound(self.core.store())?,
+                    if edit.is_some() { 2 } else { 1 },
+                )
+            {
+                self.application.admission =
+                    Some(commonfabric_core_store::events::ReadAdmission::open(
+                        self.core.store(),
+                        super::admission_config(),
+                        block,
+                    )?);
+            } else {
+                self = self.reserve_ingress()?;
+            }
         }
-        self = self.with_ingress()?;
         let mut prefix = Prefix::new();
         let mut paired = None;
         let mut burst_entry = None;
@@ -2682,13 +2690,13 @@ impl ExecSpaceCore {
         live: Live,
         peer: &Peer,
         message: &EventMessage,
-        invocation: crate::directory::engine::Invocation,
+        (invocation, plan): (crate::directory::engine::Invocation, Option<InstancePlan>),
         policy: &CreationPolicy,
         registry: &Registry,
     ) -> HostResult<(Live, Option<Outcome>, Option<Publication>)> {
         use crate::directory::engine::Invocation;
         let instance = message.instance.as_slice().try_into()?;
-        let Some(installed) = live.instance_plan(peer, instance, None) else {
+        let Some(installed) = plan.or_else(|| live.instance_plan(peer, instance, None)) else {
             if live.withheld(peer, instance, None).is_none() {
                 return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
             }
