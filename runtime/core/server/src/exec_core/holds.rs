@@ -132,8 +132,6 @@ impl Holds {
             self.complete.clear();
             return Ok(vec![]);
         }
-        self.views
-            .retain(|view, _| image.keys().any(|(id, _)| id == view));
         let policy = read.policy;
         let plan = verified.executable();
         let reader = read.host.reader(read.actor.principal, policy.instance);
@@ -246,6 +244,8 @@ impl Holds {
         ) -> HostResult<Option<Vec<ConfirmedRow>>>,
     ) -> HostResult<Vec<ConfirmedRow>> {
         self.complete.clear();
+        self.views
+            .retain(|view, _| image.keys().any(|(id, _)| id == view));
         let mut available = BTreeMap::new();
         let mut remaining = MAX_ROWS;
         let mut bytes = MAX_INPUT_BYTES;

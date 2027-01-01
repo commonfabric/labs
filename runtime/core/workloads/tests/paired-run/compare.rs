@@ -93,6 +93,10 @@ pub fn compare(
     }
     let mut wrong = vec![];
     let mut missing = vec![];
+    // The elements that the page gets only with the answer.
+    let with_answer = last.elements.iter();
+    let with_answer = with_answer.filter(|(number, _)| !early.elements.contains_key(number));
+    let mut with_answer: Vec<&Parts> = with_answer.map(|(_, shown)| shown).collect();
     let numbers: BTreeSet<u32> = [&first, &early, &last]
         .iter()
         .flat_map(|page| page.order.iter().copied())
@@ -107,10 +111,12 @@ pub fn compare(
             }
             continue;
         };
-        // The answer can put another element in the place of this one.
+        // The answer can put another element in the place of this one, and each
+        // element takes one place.
         if a.is_none() && c.is_none() {
-            if !last.elements.values().any(|other| other == shown) {
-                wrong.push(format!("{number} only before the answer: {shown:?}"));
+            match with_answer.iter().position(|other| *other == shown) {
+                Some(index) => drop(with_answer.swap_remove(index)),
+                None => wrong.push(format!("{number} only before the answer: {shown:?}")),
             }
             continue;
         }
@@ -180,6 +186,7 @@ mod tests {
             (vec!["1"], vec!["3"], vec!["2"], Class::Different),
             (vec!["1"], vec!["1", "new"], vec!["2"], Class::Different),
             (vec!["1"], vec!["1", ""], vec!["1", "new"], Class::Different),
+            (vec!["1"], vec!["1", "1"], vec!["1"], Class::Different),
             (vec!["1", "a"], vec!["1"], vec!["1", "a"], Class::Different),
             (vec!["1", "a"], vec!["1"], vec!["1"], Class::Equal),
         ] {

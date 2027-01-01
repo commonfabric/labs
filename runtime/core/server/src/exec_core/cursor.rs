@@ -86,7 +86,8 @@ impl Named {
         let seeks = self.seeks.iter().map(|&(relation, _)| relation);
         let search = self.search.map(|(_, relation)| relation);
         let chosen = seeks.chain(search).chain(self.window_relations());
-        chosen.chain(self.references.iter().copied())
+        let references = self.references.difference(&self.relations);
+        chosen.chain(references.copied())
     }
 
     /// The inputs whose values choose the rows in a window.

@@ -134,8 +134,10 @@ pub struct Control {
     pub held_by: BTreeSet<Need>,
     /// Whether the handler changes only this tab.
     pub tab: bool,
-    /// Whether the page shows a text of the author until the answer. The control
-    /// names its group and the text, and an output of the page has the group.
+    /// Whether the page can show a text of the author until the answer. The
+    /// control names a group and the text, and some output of the page names a
+    /// group. The names are values of rows, so the plan does not say whether
+    /// they are the same.
     pub preview: bool,
 }
 
