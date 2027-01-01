@@ -1118,9 +1118,10 @@ thread_local! {
 
 type EventLabels = std::cell::Cell<Option<Box<LabelStore>>>;
 
-/// During merge the sequencer owns the main writer. Only branch reads
-/// need the space journal in addition to the current committed snapshot.
+/// Reads the space for one evaluation, including the instances it calls.
 struct Execution<'a> {
+    /// A merge has the live space but no tab of the original writer.
+    replaying: bool,
     /// The main writer lends its dictionary to the event's first projection.
     event_labels: Option<&'a EventLabels>,
     // The projection of the pressed application, for this invocation only.
@@ -1405,6 +1406,7 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            replaying: false,
             event_labels: None,
             applied: None,
             render_slice: Default::default(),
@@ -2709,9 +2711,10 @@ impl Execution<'_> {
             reader
                 .read(|s| crate::exec_core::columns::flags(s, plan, &principal, &mut rows))
                 .ok()?;
-            // The merge of a branch has no live space. It reads the defaults of
-            // the fields that belong to a session.
-            if let (Some(peer), Some(core)) = (peer, self.core) {
+            // The tab that merges the branch cannot supply the writer's fields.
+            if !self.replaying
+                && let (Some(peer), Some(core)) = (peer, self.core)
+            {
                 let flags = peer.columns.lock().ok()?;
                 for row in &mut rows {
                     for (field, scope) in &plan.interface.field_scopes {

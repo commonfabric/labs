@@ -1,6 +1,8 @@
 //! A part of a page that looks up the viewer's name or profile by itself.
 
 use super::{
+    cross_space_verbs::described,
+    edited_roles::{answer, press},
     instance_bindings::{address, instance, open_view, pattern, root_instance},
     *,
 };
@@ -610,6 +612,23 @@ impl Tab {
                 reply => panic!("{reply:?}"),
             }
         }
+    }
+
+    /// Presses a button of the open page that runs a handler without arguments.
+    pub(super) async fn press(
+        &mut self,
+        describer: &mut Socket,
+        page: Space,
+        lock: &PlanLock,
+        handler: &str,
+        n: u8,
+    ) -> Outcome {
+        let none = encode_arguments(&Default::default()).unwrap();
+        let mut message = event(page, n, SpaceVerbId::Leave, none, None);
+        message.handler = lock.handlers.active[&format!("entry#{handler}")];
+        message.plan = Some(described(describer, page).await.plan_hash.0);
+        press(&mut self.socket, &message).await;
+        answer(&mut self.socket, &message).await
     }
 
     /// Whether a message had the text, painted or not.

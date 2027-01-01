@@ -38,7 +38,7 @@ pub mod release;
 mod session;
 pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
-    storage_columns, update_rows, valid_input,
+    storage_columns, unresolved, update_rows, valid_input,
 };
 pub use session::{
     ListChange, ListChanges, ListDelivery, ListPlace, ListStep, ListValue, SessionResult,
