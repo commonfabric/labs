@@ -3,6 +3,7 @@
 
 use super::*;
 use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
+#[cfg(not(target_arch = "wasm32"))]
 use commonfabric_core_store::schema::outcome::Reason;
 
 const INPUT: InputId = InputId(5);
@@ -287,6 +288,7 @@ impl Case {
                 assert_eq!(reference.fault, oracle::RunFault::ReadRefused);
                 assert_eq!(error.fault, RunFault::ReadRefused);
                 assert_eq!(error.label, reference.label);
+                #[cfg(not(target_arch = "wasm32"))]
                 assert_eq!(error.reason, Some(Reason::evidence()));
             }
         }

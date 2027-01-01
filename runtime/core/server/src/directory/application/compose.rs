@@ -4208,8 +4208,10 @@ pub(super) struct Effects {
         ),
         u32,
     >,
-    /// A call into another space, which is the event's only change.
-    pub call: Option<super::event::calls::Outgoing>,
+    /// Calls in handler order, before the host supplies the event and signer.
+    pub calls: Vec<super::event::calls::Outgoing>,
+    pub dispatch: Option<super::event::calls::Dispatch>,
+    pub received: bool,
     /// The call whose outcome this event's batch records.
     pub settles: Option<super::event::calls::Settled>,
     /// The first free position of each relation the event appended to and
@@ -4319,7 +4321,7 @@ impl Effects {
             && self.flags == other.flags
             && self.parts == other.parts
             && self.shared_state == other.shared_state
-            && self.call == other.call
+            && self.calls == other.calls
             && plans(&self.destinations).eq(plans(&other.destinations))
             && plans(&self.lenders).eq(plans(&other.lenders))
             && owners(self).eq(owners(other))
@@ -4358,6 +4360,10 @@ impl Effects {
             .chain(arguments)
     }
 
+    pub(super) fn changes_personal_state(&self) -> bool {
+        !self.flags.is_empty() || !self.shared_state.is_empty()
+    }
+
     pub(super) fn commit(
         &self,
         writer: &Writer<'_>,
@@ -4365,10 +4371,10 @@ impl Effects {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
-        if self.space_changes.is_empty()
+        if self.dispatch.is_none()
+            && self.space_changes.is_empty()
             && self.external.is_empty()
-            && self.flags.is_empty()
-            && self.shared_state.is_empty()
+            && !self.changes_personal_state()
             && self.part_text.is_empty()
             && self.parts.is_empty()
             && self.removed_owners.is_empty()
@@ -4381,6 +4387,9 @@ impl Effects {
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
             return Ok(());
         };
+        if let Some(dispatch) = &self.dispatch {
+            dispatch.commit(writer)?;
+        }
         if let Some((ingress, scan)) = &self.agent_scan {
             writer.keep_scan(*ingress, scan)?;
         }

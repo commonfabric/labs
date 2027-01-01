@@ -3240,14 +3240,15 @@ impl<'a> Lower<'a, '_> {
             value.trace.append(&mut inner.return_trace);
         }
         inner.restore_call_heap(f, self.graph.budget)?;
-        // A capture supplies every slot of the state, or every value of the
-        // context. Keep only what the helper uses, so that a caller depends on
-        // its actual inputs.
-        if inner.pure && !(inner.slots.is_empty() && inner.context.is_empty()) {
-            view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
-        } else if !inner.pure
-            && let Some(ids) = self.compact_state(&mut inner)?
-        {
+        if inner.pure {
+            if inner.slots.is_empty() && inner.context.is_empty() {
+                view::compact_frames(&mut inner.block)?;
+            } else {
+                // A capture supplies every slot of the state or context. Keep only
+                // the inputs the helper uses so the caller depends on those alone.
+                view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
+            }
+        } else if let Some(ids) = self.compact_state(&mut inner)? {
             view::prune(&mut arguments, &ids);
         }
         // The result exists only where the jumps in the helper let it return.

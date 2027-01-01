@@ -1995,7 +1995,10 @@ impl BrowserBindings {
                 return finish(Disposition::Fault);
             }
         }
-        if !self.columns.fits(actor.id, overlay, &self.directory_links) {
+        if !self
+            .columns
+            .fits(&self.sessions, actor.id, overlay, &self.directory_links)
+        {
             return decline(ReasonClass::Budget);
         }
         if let Disposition::Committed { positions, .. } = &mut disposition {

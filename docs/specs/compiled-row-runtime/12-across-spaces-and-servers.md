@@ -383,26 +383,35 @@ communicate.
 - **XSPACE-67.** A handler or a control calls a verb of an instance in
   another space as it calls one in its own space. The view holds a
   reference to the instance and an interface that names the verb. The same
-  event can change the person's own session state. The runtime does not
-  support a write, an effect, or a second call in it yet.
+  event can make several calls, change the person's session state, write
+  rows and request effects.
   1. The event passes the checks of the calling space. A reader can use
      a control unless it requires the owner. Each write needs the role for
-     its scope or the role declared by its handler (SHARE-22). The event's record
-     holds the call and no outcome, so the client sees the event as admitted
-     (CALL-18).
+     its scope or the role declared by its handler (SHARE-22). One commit
+     records the writes and a row per call, numbered in handler order. A
+     refusal here leaves no calls. A refusal in a called space leaves that
+     commit intact. The client sees the press as admitted (CALL-18).
   2. The called space finds the verb through the caller's interface, as a
      reference in one space does, and checks the acting person's current role
      and access. The person who made the pattern gives the call no authority.
      The call counts against the rate of SERVER-24 there. One over it waits for
      the next second, and is refused as `budget` if that has no room either. A
      call whose verb reads a third space waits while that space is in use.
-  3. The calling space records the outcome in the batch that removes the
-     call, and answers the sessions that wait for it.
-  4. The evidence of a reviewed press covers the calling verb and does not go
-     with the call. While the call waits, no other event can use that evidence.
-     The batch of step 3 consumes it if the call committed, as LABEL-77 says.
-     After a refusal or a fault the person can use it again, and after an
-     outcome that does not say whether the verb ran, nobody can.
+  3. Each answer and the removal of its call commit together. The calling
+     space answers the waiting sessions with the last such commit. A refusal
+     leaves the draft in the tab. When all direct calls commit, the tab applies
+     the edits that the person has not since replaced. A field of a row that
+     belongs to the connection survives closing the view. Pending values count
+     toward the connection's limit. An undisclosed answer
+     withholds the outcome. Otherwise the first refusal in handler order
+     decides it. Receipts stay for two days to allow for clock differences.
+  4. Evidence of a reviewed press belongs only to its own verb. A commit of
+     local writes or several calls consumes it. When one call is the sole
+     change, the caller reserves the evidence until that call settles. A
+     commit consumes it (LABEL-77). A refusal or fault releases it unless
+     the outcome leaves open whether the called verb ran.
+  5. A called verb can make further calls. Its own commit answers its caller
+     and records those calls together. Each step counts toward VIEW-70.
 
   One person's calls from one space to another run in the order they were
   made. They do not wait for the calls of another person or to another space,
@@ -456,10 +465,11 @@ communicate.
   caller learns the disposition that the person may see. A result or refusal
   detail, including the text of a handler error, goes to the calling space
   with its label only if the called space shows it to the person. The
-  called space keeps its retry record for the retry window (STORE-17). It
+  called space keeps its retry record for two days. It
   looks for that record before it looks for the verb, so a call that committed
   is reported as committed after its instance was upgraded or removed. A call
-  that arrives after the window, or after the called space was deleted, is
+  without a receipt that arrives past the retry window (STORE-17), or after
+  the called space was deleted, is
   refused as `expired`. The class then says that the outcome is not known,
   because an earlier delivery can have run.
 - **XSPACE-70.** The called space checks a delegated or narrowed session as it
@@ -485,10 +495,10 @@ communicate.
 
   The runtime does not support these calls yet, and refuses them with a class
   the person is shown: one from a rule, a response, a branch or a replayed
-  event, or from an event with a paired edit; one that is not its handler's
-  only change; an argument that holds a reference, a file, an opaque value, a
-  vector, or reviewed text; a verb that needs a reviewed gesture, or that calls
-  into a further space; and a space that this server does not hold. As after a
+  event, or from an event with a paired edit. Other exclusions are an
+  argument that holds a reference, a file, an opaque value, a vector or
+  reviewed text, a verb that needs a reviewed gesture, and a space that
+  this server does not hold. As after a
   direct call, a called verb can call other instances of its space, read the
   exports of other instances, create instances, and store a pattern with
   arguments. A call to another instance of its space keeps the label of the
