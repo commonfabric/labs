@@ -241,10 +241,7 @@ fn t_data_10_18_two_providers_seek_two_matches_at_the_source() {
             .unwrap();
         let work = reader.take_work();
         assert_eq!(work.rows_decoded, 2, "{work:?}");
-        assert_eq!(
-            work.rows_read, 3,
-            "two matches and the snapshot schema version: {work:?}"
-        );
+        assert_eq!(work.rows_read, 2, "{work:?}");
         assert_eq!(work.read_sorts, 0);
         assert!(work.read_steps < 500, "{work:?}");
         assert_eq!(output.rows.len(), 2);
@@ -277,7 +274,7 @@ fn t_data_7_8_15_window_work_and_state_survive_filter_move_and_restart() {
         reader.take_work();
         let defaults = reader.read(|s| state.window(s, user, &owners)).unwrap();
         assert_eq!(defaults, vec![labeled(0); 50]);
-        assert_eq!(reader.take_work().rows_read, 1);
+        assert_eq!(reader.take_work().rows_read, 0);
         drop(reader);
         store
             .write(|w| {
@@ -318,7 +315,7 @@ fn t_data_7_8_15_window_work_and_state_survive_filter_move_and_restart() {
             .unwrap();
         let measured = reader.take_work();
         assert_eq!(measured.rows_decoded, 50);
-        assert_eq!(measured.rows_read, 101);
+        assert_eq!(measured.rows_read, 100);
         work.push(measured.rows_read);
         assert_eq!(values[3], labeled(4));
         reader
@@ -812,7 +809,7 @@ fn t_data_9_11_14_direct_columns_skip_redirects_and_first_override_rebuilds_once
         .unwrap()
         .unwrap();
     assert_eq!(*result[0].value, Value::Int(0));
-    assert_eq!(reader.take_work().rows_read, 1);
+    assert_eq!(reader.take_work().rows_read, 0);
     let mut rebuilds = 0;
     for n in [1, 1, 2] {
         sources::redirect(

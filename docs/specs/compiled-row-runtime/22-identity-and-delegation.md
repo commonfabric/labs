@@ -515,10 +515,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-18.** A _revocation_ names a delegation's identifier, or a
   delegate's key to end every delegation to it. It is recorded by the verb
   `revoke-delegation` of the space instance of the issuer's home space,
-  from a session whose principal is the issuer and whose chain has no
-  `acts-for` link. Where the issuer has a home space on the server that the
-  delegation names, it is recorded there. Revocations are part of the
-  monotone plane of that space
+  from a session whose principal is the issuer. The issuer may sign it
+  for a device or agent to deliver (IDENT-15). A device may sign it with a
+  representing chain that has no `acts-for` link. Where the issuer has a
+  home space on the server that the delegation names, it is recorded there.
+  Revocations are part of the monotone plane of that space
   ([LABEL-51](08-labels-and-policy.md#grants-and-revocation)). A revoked
   delegation never holds again. A revocation that names a key ends every
   delegation from the issuer to that key, those issued after the revocation
@@ -558,6 +559,18 @@ to enter on a device, and IDENT-10 alone would let them link none.
   then every 10 minutes. When the space of a person who delegated comes to the
   server, it looks at once and starts again with the short pauses. A lookup
   opens no space that waits and evaluates no rule.
+
+  A home space that is fenced ([SERVER-36](11-server-host.md#faults))
+  stores nothing, so the server that holds all its revocations goes on
+  checking against them, and a session under the person's delegation keeps
+  its other spaces.
+  If a revocation failed and its outcome is not known, or the server has
+  not yet read the revocations of that home since it started, it reads them
+  from the home's files. Until it can read them, every chain from that
+  issuer counts as not holding. A revocation that is sent to a fenced home
+  holds on this host at once, also after a restart. The client gets `busy`
+  and repeats it until the home has stored it. Another host learns of it
+  only from the home's files.
 - **IDENT-21.** A server that does not hold the issuer's home space reads
   its revocations through a mirror under a lease
   ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes
@@ -698,6 +711,13 @@ social space, and a profile exists so that it does not.
   answered while the server evaluates a view of another space for the session,
   both when the view opens and when it scrolls. The session gets a refusal and no
   row, also not after a later change, and it opens no view again.
+
+  The person's home is then fenced. A session of a device opens, and one of
+  a revoked device is refused. A revocation whose commit ended in a fault,
+  and one that was sent while the home was fenced, each hold at once.
+  Both a device and an agent can deliver a revocation the person signed.
+  A server that has not read the home's revocations and cannot read its files
+  refuses every session under a delegation of that person.
 - **T-IDENT-7. A profile.** A person opens a session as a profile through
   a device. The profile's rows are written and read, and the person's
   user-scope rows and home space are not readable from that session. In

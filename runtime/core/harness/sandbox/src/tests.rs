@@ -137,6 +137,7 @@ async fn opened() -> (TempDir, Sandbox) {
             entry: &profile.providers[0],
             workspace: &profile.mounts[0].source,
             parent: None,
+            hops: 0,
         })
         .await
         .unwrap();

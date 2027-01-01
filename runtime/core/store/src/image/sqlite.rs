@@ -51,6 +51,13 @@ impl Snapshot<'_> {
     /// Reads the full durable position visible to this read transaction.
     pub fn image_positions(&self) -> binding::Result<Positions> {
         let db = self.db();
+        // The reader clears its metadata when either SQLite's data version
+        // or the local writer epoch changes, including writes without a batch.
+        let reusable = self.reader_version().is_some() && self.stable_epoch().is_some();
+        if reusable && let Some(head) = db.positions.borrow().as_ref() {
+            binding::check_wanted()?;
+            return Ok(head.clone());
+        }
         let sql = "SELECT (SELECT v FROM meta WHERE k='generation'),
                           (SELECT v FROM meta WHERE k='batch'),
                           (SELECT v FROM meta WHERE k='space_position')";
@@ -69,12 +76,16 @@ impl Snapshot<'_> {
                 "Space partition position belongs in metadata",
             ));
         }
-        Ok(Positions {
+        let head = Positions {
             generation,
             batch,
             space_position,
             partitions: partitions.into_iter().collect(),
-        })
+        };
+        if reusable {
+            db.positions.replace(Some(head.clone()));
+        }
+        Ok(head)
     }
 }
 

@@ -36,6 +36,7 @@ function leave() {
 /** Runs `test` with the page of a signed-in person on the screen. */
 async function withPage(
   test: (page: ServedPage, session: RowSession) => Promise<void>,
+  prepare = (_page: ServedPage) => {},
 ) {
   const person = new SigningKey();
   using page = new ServedPage(person);
@@ -59,6 +60,7 @@ async function withPage(
       disconnect() {}
     },
     WebSocket: page.WebSocket,
+    navigation: new EventTarget(),
   });
   try {
     await DeviceIdentity.link(
@@ -68,6 +70,7 @@ async function withPage(
       BigInt(Date.now() + 86_400_000),
       () => Promise.resolve(),
     );
+    prepare(page);
     const session = await startRowShell(
       url,
       page.assets,
@@ -83,6 +86,77 @@ async function withPage(
     restore();
   }
 }
+
+/** Follows a link to another page. Returns whether the browser goes there. */
+function follow() {
+  return navigation.dispatchEvent(
+    Object.assign(new Event("navigate", { cancelable: true }), {
+      destination: { url: "https://server.invalid/next", sameDocument: false },
+      navigationType: "push",
+      downloadRequest: null,
+    }),
+  );
+}
+
+/** Closes the page. Returns whether the browser asks the person before. */
+function close() {
+  return !globalThis.dispatchEvent(
+    new Event("beforeunload", { cancelable: true }),
+  );
+}
+
+describe("A page with typed text", () => {
+  /** Leaves text in the tab, which the page then sends. */
+  const typed = (page: ServedPage) => page.keepText("Water the basil");
+
+  it("says that it waits for the server, and why it stays after a refusal", async () => {
+    await withPage(async (page) => {
+      await page.received.promise;
+      expect(follow()).toBe(false);
+      expect(page.text).not.toContain("Saving what you typed…");
+      // The page says that it waits after 300 ms.
+      await new Promise((next) => setTimeout(next, 350));
+      expect(page.text).toContain("Saving what you typed…");
+
+      page.refuse();
+      await turns();
+      expect(page.text).toContain("Water the basil");
+      expect(page.text).toContain("Some of what you typed was not saved.");
+      expect(page.text).not.toContain("Saving what you typed…");
+    }, typed);
+  });
+
+  it("goes at the second request and leaves the text in the tab", async () => {
+    await withPage(async (page) => {
+      await page.received.promise;
+      expect(follow()).toBe(false);
+      expect(follow()).toBe(true);
+      expect(close()).toBe(false);
+      expect(sessionStorage.getItem("cf.row.unsaved.1"))
+        .toContain("Water the basil");
+    }, typed);
+  });
+
+  it("asks before the tab closes, which would end the text", async () => {
+    await withPage(async (page) => {
+      await page.received.promise;
+      expect(close()).toBe(true);
+    }, typed);
+  });
+
+  it("goes at once when the server has the text", async () => {
+    await withPage(async (page) => {
+      await page.received.promise;
+      await turns();
+      expect(follow()).toBe(true);
+      expect(close()).toBe(false);
+      expect(sessionStorage.getItem("cf.row.unsaved.1")).toBe(null);
+    }, (page) => {
+      page.confirms = true;
+      typed(page);
+    });
+  });
+});
 
 describe("The end of a page's session", () => {
   it("keeps a press that the worker still had (CONN-21)", async () => {
