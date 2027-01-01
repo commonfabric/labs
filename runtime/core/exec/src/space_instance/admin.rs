@@ -3851,6 +3851,8 @@ impl<'a, H> ReplayGuard<'a, H> {
         *outcome = match replay {
             Ok(outcome) => outcome,
             Err(AdminError::Refused(class)) => EventOutcome::Refused(RefusalReason::class(class)),
+            // Only `instantiate_resolved` and `bind_with` return this, and no step of
+            // a replay calls them. So there is no field to log here.
             Err(AdminError::Unfit(unfit)) => {
                 EventOutcome::Refused(RefusalReason::class(unfit.class()))
             }
