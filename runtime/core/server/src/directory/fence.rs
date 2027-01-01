@@ -161,7 +161,7 @@ pub(super) mod tests {
 
     use super::super::{
         CreationPolicy, DeliveryQueue, Directory, Peer, layout,
-        routing::tests::{connect, create_seeded},
+        routing::tests::{AuthorityCase, connect, connect_writer, create_seeded},
     };
     use crate::{
         HostResult,
@@ -191,15 +191,15 @@ pub(super) mod tests {
 
     impl Fixture {
         pub(in crate::directory) fn new() -> HostResult<Self> {
-            Self::with_key(3)
+            Self::with_key(3, AuthorityCase::Direct)
         }
 
         /// The space is the home of the person whose session is open.
         fn home() -> HostResult<Self> {
-            Self::with_key(PERSON)
+            Self::with_key(PERSON, AuthorityCase::Direct)
         }
 
-        fn with_key(seed: u8) -> HostResult<Self> {
+        fn with_key(seed: u8, case: AuthorityCase) -> HostResult<Self> {
             let mut host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (lease, peer, output) = connect(&host);
             let root = tempfile::tempdir()?;
@@ -212,8 +212,13 @@ pub(super) mod tests {
                 },
             )?;
             let (id, instance) = create_seeded(&directory, &peer, seed)?;
-            let mut policy = host.config.delegations.take().ok_or("No policy")?;
-            directory.install_revocations(&mut policy, &host.sessions)?;
+            let policy = host.config.delegations.as_mut().ok_or("No policy")?;
+            directory.install_revocations(policy, &host.sessions)?;
+            let revocations = policy.revocations.clone();
+            let (lease, peer, output) = match case {
+                AuthorityCase::Direct => (lease, peer, output),
+                _ => connect_writer(&host, case),
+            };
             Ok(Self {
                 directory,
                 id,
@@ -222,7 +227,7 @@ pub(super) mod tests {
                 output,
                 _lease: lease,
                 root,
-                revocations: policy.revocations,
+                revocations,
             })
         }
 
@@ -836,6 +841,45 @@ pub(super) mod tests {
         assert!(space.directory.shared.fenced(space.id));
         assert_eq!(space.revoked(revoked), Some(true));
         assert_eq!(space.revoked(held), Some(false));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fenced_home_ignores_a_signed_revocation_in_an_invalid_event() -> HostResult<()> {
+        let mut space = Fixture::home()?;
+        space.fail(&damage()).await?;
+        let link = [8; 16];
+        let event = space.revocation(link)?;
+        let mut malformed = event.clone();
+        malformed.client_event_id.truncate(15);
+        assert!(matches!(
+            space.send(&malformed).await?,
+            Outcome::Busy { .. }
+        ));
+        assert_eq!(space.revoked(link), Some(false));
+        assert!(matches!(space.send(&event).await?, Outcome::Busy { .. }));
+        assert_eq!(space.revoked(link), Some(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fenced_home_accepts_what_the_issuer_signed_for_a_device_or_agent_to_deliver()
+    -> HostResult<()> {
+        for case in [AuthorityCase::Device, AuthorityCase::UnboundedDelegate] {
+            let mut space = Fixture::with_key(PERSON, case)?;
+            space.fail(&damage()).await?;
+            let link = [7; 16];
+            let mut event = space.revocation(link)?;
+            if space.peer.session.acts_for {
+                // An agent cannot present evidence of a person's gesture.
+                event.evidence = Some(vec![1]);
+                assert!(matches!(space.send(&event).await?, Outcome::Busy { .. }));
+                assert_eq!(space.revoked(link), Some(false));
+                event.evidence = None;
+            }
+            assert!(matches!(space.send(&event).await?, Outcome::Busy { .. }));
+            assert_eq!(space.revoked(link), Some(true), "{case:?}");
+        }
         Ok(())
     }
 

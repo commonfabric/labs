@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, sync::Mutex};
 
 use commonfabric_core_abi::space::read_arguments;
 use commonfabric_core_exec::space_instance::SpaceVerbId;
-use commonfabric_core_identity::Revocation;
+use commonfabric_core_identity::{Delegation, Revocation, did_from_public_key};
 
 use super::{Peer, Shared, SpaceId, views};
 use crate::{
@@ -90,6 +90,18 @@ impl Drop for Recording<'_> {
     }
 }
 
+impl Peer {
+    /// The issuer can sign a revocation for a device or agent to deliver.
+    /// Only a device signature needs the session's representing chain.
+    pub(super) fn revocation_chain(&self, proof: &Revocation) -> &[Delegation] {
+        if did_from_public_key(&proof.key) == proof.issuer {
+            &[]
+        } else {
+            self.verified.chain()
+        }
+    }
+}
+
 impl Shared {
     /// Orders a withdrawal with every use of the authority it can end.
     pub(super) fn begin_withdrawal(&self) -> std::sync::RwLockWriteGuard<'_, u64> {
@@ -110,8 +122,9 @@ impl Shared {
         event: &EventMessage,
     ) -> HostResult<()> {
         if event.handler != SpaceVerbId::RevokeDelegation as u32
+            || !super::receipts::valid_space_event(event)
             || peer.session.principal.0 != id
-            || peer.session.acts_for
+            || (peer.session.acts_for && event.evidence.is_some())
             || peer.verified.write_bound().is_some()
             || !peer.verified.covers(&id)
             || peer.verified.cap() < views::required_role(SpaceVerbId::RevokeDelegation)
@@ -129,7 +142,7 @@ impl Shared {
         let Ok(statement) = Revocation::decode(bytes) else {
             return Ok(());
         };
-        let chain = peer.verified.chain();
+        let chain = peer.revocation_chain(&statement);
         let now = crate::lifecycle::now();
         if statement.issuer.digest() != id
             || statement

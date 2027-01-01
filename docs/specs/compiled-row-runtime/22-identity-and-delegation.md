@@ -515,10 +515,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-18.** A _revocation_ names a delegation's identifier, or a
   delegate's key to end every delegation to it. It is recorded by the verb
   `revoke-delegation` of the space instance of the issuer's home space,
-  from a session whose principal is the issuer and whose chain has no
-  `acts-for` link. Where the issuer has a home space on the server that the
-  delegation names, it is recorded there. Revocations are part of the
-  monotone plane of that space
+  from a session whose principal is the issuer. The issuer may sign it
+  for a device or agent to deliver (IDENT-15). A device may sign it with a
+  representing chain that has no `acts-for` link. Where the issuer has a
+  home space on the server that the delegation names, it is recorded there.
+  Revocations are part of the monotone plane of that space
   ([LABEL-51](08-labels-and-policy.md#grants-and-revocation)). A revoked
   delegation never holds again. A revocation that names a key ends every
   delegation from the issuer to that key, those issued after the revocation
@@ -713,8 +714,9 @@ social space, and a profile exists so that it does not.
 
   The person's home is then fenced. A session of a device opens, and one of
   a revoked device is refused. A revocation whose commit ended in a fault,
-  and one that was sent while the home was fenced, each hold at once. A
-  server that has not read the home's revocations and cannot read its files
+  and one that was sent while the home was fenced, each hold at once.
+  Both a device and an agent can deliver a revocation the person signed.
+  A server that has not read the home's revocations and cannot read its files
   refuses every session under a delegation of that person.
 - **T-IDENT-7. A profile.** A person opens a session as a profile through
   a device. The profile's rows are written and read, and the person's
