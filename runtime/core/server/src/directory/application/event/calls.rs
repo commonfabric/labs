@@ -56,13 +56,19 @@ use std::{
 pub(in crate::directory) struct Calls {
     /// The spaces that a recorded call waits for, and who made it.
     pub routes: BTreeSet<(SpaceId, PrincipalId)>,
-    /// The sessions to answer, by the sequence of the call. They are not
-    /// durable. A client that reconnects sends its event or a query again.
-    callers: BTreeMap<u64, Vec<Caller>>,
+    /// Connection state indexed by the first sequence of each event.
+    waiting: BTreeMap<u64, Waiting>,
+}
+
+#[derive(Default)]
+struct Waiting {
+    /// Retries wait for answers without replacing the original session.
+    origin: Weak<Peer>,
+
     /// Only the original sender can recover the answer after a disconnect.
-    recovery: BTreeMap<u64, Pending>,
-    /// The sessions that made the calls, by the sequence of the call.
-    makers: BTreeMap<u64, Weak<Peer>>,
+    recovery: Option<Pending>,
+
+    callers: Vec<Caller>,
 }
 
 /// Only the connection needs the event and live edits. A stalled destination
@@ -271,6 +277,29 @@ struct Argument {
     labels: Vec<Label>,
 }
 
+/// A missing description of the session grants no access. A deployment
+/// drains calls before changing the stored form (XSPACE-70).
+#[derive(Default, Serialize, Deserialize)]
+enum CallScope {
+    #[default]
+    Unknown,
+    Person,
+    Session(SpaceId),
+}
+
+impl CallScope {
+    fn name(&self) -> Option<SpaceId> {
+        match self {
+            Self::Session(name) => Some(*name),
+            _ => None,
+        }
+    }
+
+    fn needs_session(&self) -> bool {
+        !matches!(self, Self::Person)
+    }
+}
+
 /// Everything that delivering a call and recording its outcome need once the
 /// session that made it can be gone.
 #[derive(Serialize, Deserialize)]
@@ -280,9 +309,13 @@ pub(super) struct Call {
     #[serde(with = "serde_bytes")]
     principal: [u8; 32],
     /// The identifier of the session's key, which the called handler can read.
-    session_key: String,
-    /// Whether the session had limits, which are stored beside the call.
-    limited: bool,
+    session_key: Option<String>,
+    /// The name of the limits stored beside this call (XSPACE-70).
+    #[serde(default)]
+    scope: CallScope,
+    /// Only a direct invocation leaves its own outcome to the last answer.
+    #[serde(default)]
+    committed: bool,
     /// Who signed for the person, as the commits of the call record it.
     provenance: Option<Provenance>,
     /// Who the called space records as the creator of an instance, if that is
@@ -337,6 +370,7 @@ pub(in crate::directory::application) struct Dispatch {
     target: [u8; 32],
     event: Vec<u8>,
     records: Vec<(SpaceId, Vec<u8>)>,
+    pub(super) waits: bool,
     review: Option<[u8; 32]>,
     limits: Option<Arc<SessionLimits>>,
 }
@@ -344,8 +378,7 @@ pub(in crate::directory::application) struct Dispatch {
 /// The routes and first sequence assigned to one event by the writer.
 pub(in crate::directory::application) struct Sent {
     first: u64,
-    principal: PrincipalId,
-    destinations: Vec<SpaceId>,
+    routes: BTreeSet<(SpaceId, PrincipalId)>,
 }
 
 impl Dispatch {
@@ -381,8 +414,11 @@ impl Dispatch {
         }
         Ok(Sent {
             first: first.ok_or(binding::Error::Format("Empty call dispatch"))?,
-            principal: self.principal,
-            destinations: self.records.iter().map(|(space, _)| *space).collect(),
+            routes: self
+                .records
+                .iter()
+                .map(|(space, _)| (*space, self.principal))
+                .collect(),
         })
     }
 }
@@ -397,7 +433,8 @@ pub(in crate::directory) struct Delivery {
     /// The plan that made the call, whose contract the argument follows, or how
     /// the call ends without it.
     program: Result<super::super::compose::Program, Disposition>,
-    maker: Option<Weak<Peer>>,
+    /// The original connection can supply a live read grant and load rule inputs.
+    origin: Weak<Peer>,
     /// The server's own session with the limits of the one that made the call.
     kept: Option<Arc<Peer>>,
 }
@@ -411,16 +448,16 @@ impl Delivery {
     /// session with the same limits, because the server has accepted the call
     /// (IDENT-20). None if the call has only its person.
     pub(in crate::directory) fn maker(&self) -> Option<Arc<Peer>> {
-        let maker = self.maker.as_ref().and_then(Weak::upgrade);
+        let maker = self.origin.upgrade();
         let open = maker.filter(|peer| peer.active() && peer.verified.live(now()).is_ok());
         open.or_else(|| self.kept.clone())
     }
 
-    /// The session whose access the call has, if that is not all access of its
-    /// person: `maker`, if it has limits or can also read as somebody else.
+    /// The called verb needs a session only for its limits or a live read grant.
     fn session<'a>(&self, maker: Option<&'a Arc<Peer>>) -> Option<&'a Peer> {
-        let maker = maker.map(|peer| &**peer);
-        maker.filter(|peer| self.call.limited || peer.verified.has_read_grant())
+        maker
+            .map(Arc::as_ref)
+            .filter(|peer| self.call.scope.needs_session() || peer.verified.has_read_grant())
     }
 
     /// Whose authority a rule in a third space has if it reads what the call
@@ -497,7 +534,7 @@ pub(in crate::directory::application) struct Received<'a> {
     /// session stays the same when the event is prepared again.
     pub session: &'a Peer,
     pub key: &'a [u8],
-    pub session_key: &'a str,
+    pub session_key: Option<&'a str>,
     pub argument: &'a Datum,
     pub labels: &'a LabelDictionary,
 }
@@ -673,7 +710,7 @@ impl Execution<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn outgoing(
         &self,
-        input: Input<'_>,
+        peer: Option<&Peer>,
         installed: &InstancePlan,
         page: Option<&Page>,
         run: &Run,
@@ -721,12 +758,7 @@ impl Execution<'_> {
         let live = self
             .live
             .ok_or(ReasonClass::Unsupported(Unsupported::Call))?;
-        let peer = match input {
-            Input::Verb(peer, _, _, Origin::Live(_)) => peer,
-            Input::Call(received) => received.session,
-            _ => return Err(ReasonClass::Unsupported(Unsupported::Call)),
-        };
-        if paired || installed.branch.is_some() {
+        if paired {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         }
         live.application
@@ -755,7 +787,7 @@ impl Execution<'_> {
         if returns_to
             && world.references.is_empty()
             && !reads_home(plan)
-            && peer.verified.write_bound().is_none()
+            && peer.is_none_or(|peer| peer.verified.write_bound().is_none())
         {
             let audience = live.audience(to.space).ok_or(ReasonClass::Unavailable)?;
             let audience = labels.intern(audience).map_err(|_| ReasonClass::Policy)?;
@@ -1017,8 +1049,10 @@ impl super::super::Worker {
 
     /// Whether a connected session waits for the outcome of a call.
     pub(in crate::directory) fn awaited(&self) -> bool {
-        let mut callers = self.calls.callers.values().flatten();
-        callers.any(Caller::connected)
+        self.calls
+            .waiting
+            .values()
+            .any(|event| event.callers.iter().any(Caller::connected))
     }
 
     /// Takes up the calls that waited when the space was last closed.
@@ -1273,7 +1307,8 @@ impl Live {
         let Some(sequence) = self.waiting_call(peer, message)? else {
             return Ok(false);
         };
-        let callers = self.application.calls.callers.entry(sequence).or_default();
+        let waiting = self.application.calls.waiting.entry(sequence).or_default();
+        let callers = &mut waiting.callers;
         callers.retain(Caller::connected);
         if !callers
             .iter()
@@ -1285,25 +1320,113 @@ impl Live {
         }
         Ok(true)
     }
+}
 
-    /// Stores the original event with each call so any destination can be
-    /// the last to answer. An onward call starts at the receiving verb. It
-    /// carries the person's limits but no evidence of a press in another space.
+/// The access of the event that made the call. Its session key, if any, is
+/// data for the called handler and grants no access.
+pub(super) struct Sender {
+    pub writer: RuleWriter,
+    pub key: Option<String>,
+    pub delegate: Option<PrincipalId>,
+    pub depth: u32,
+}
+
+impl Sender {
+    pub(super) fn acting(writer: RuleWriter, depth: u32) -> Self {
+        let delegate = writer.proof.as_ref().map(|p| p.delegate);
+        Self {
+            writer,
+            key: None,
+            delegate,
+            depth,
+        }
+    }
+}
+
+impl super::super::Worker {
+    /// Commits the event and its calls together. The delivery task takes the
+    /// caller's turn after the writes are durable, even when no page is open.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn dispatch(
-        &self,
-        peer: &Peer,
+    pub(super) fn commit_background(
+        &mut self,
+        store: &mut Store,
+        generation: u64,
+        plan: Option<&ExecutablePlan>,
+        target: EventTarget,
+        queued: QueuedEvent,
+        mut prepared: Prepared,
+        caller: Option<super::Caller<'_>>,
+        sender: Sender,
+        session: Option<&Peer>,
+    ) -> binding::Result<BatchReport> {
+        let time = queued.admitted_at_ms;
+        // Only the session that ran the event can lend its read grant.
+        let live = !prepared.2.calls.is_empty()
+            && session.is_some_and(|peer| {
+                !peer.detached
+                    && std::ptr::eq(self.writer.as_ptr(), peer)
+                    && sender.writer == RuleWriter::new(peer.session.principal, Some(peer))
+            });
+        Dispatch::prepare(
+            generation,
+            sender,
+            target,
+            &queued,
+            (time, time),
+            None,
+            false,
+            &mut prepared,
+        )
+        .map_err(|_| binding::Error::Format("Cannot record outgoing calls"))?;
+        let (report, sent) = super::commit_batch(
+            None,
+            None,
+            store,
+            &mut self.sequencing,
+            &self.effects,
+            plan,
+            queued,
+            prepared,
+            caller,
+        )?;
+        if let Some(sent) = sent {
+            self.record_sent(&sent, live);
+            if let Some(shared) = self.directory.upgrade() {
+                shared.deliver_calls(self.space_id, &sent.routes);
+            }
+        }
+        Ok(report)
+    }
+
+    /// A rule or an onward call can use the originating session even when
+    /// no page waits for its answer.
+    fn record_sent(&mut self, sent: &Sent, live: bool) {
+        if live {
+            self.calls.waiting.entry(sent.first).or_default().origin = self.writer.clone();
+        }
+        self.calls.routes.extend(&sent.routes);
+    }
+}
+
+impl Dispatch {
+    /// Each destination can be the last to answer a press, so each record
+    /// carries the original event. Onward calls carry no evidence of a press.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare(
+        generation: u64,
+        sender: Sender,
         target: EventTarget,
         queued: &QueuedEvent,
         (created_at_ms, admitted_at_ms): (i64, i64),
         signed: Option<&SignedBy>,
-        previous: Option<&Call>,
+        waits: bool,
         (overlay, requests, effects): &mut Prepared,
     ) -> HostResult<()> {
         if effects.calls.is_empty() || !overlay.commit_decision.applied() {
             return Ok(());
         }
-        let review = if effects.calls.len() == 1
+        let review = if waits
+            && effects.calls.len() == 1
             && !causes_rules(overlay, requests, effects)
             && effects.space_changes.is_empty()
             && effects.removed_owners.is_empty()
@@ -1319,20 +1442,29 @@ impl Live {
         } else {
             None
         };
-        let event = queued.retry_key.clone().ok_or("Call without retry key")?;
+        let writer = sender.writer;
+        let event = match &queued.retry_key {
+            Some(key) => key.clone(),
+            None if waits => return Err("Call without retry key".into()),
+            // Internal events have no client retry key. Their ingress is
+            // unique in this generation of the space.
+            None => [
+                b"internal-call/".as_slice(),
+                &generation.to_be_bytes(),
+                &queued.ingress.to_be_bytes(),
+            ]
+            .concat(),
+        };
         let mut records = Vec::with_capacity(effects.calls.len());
         for call in std::mem::take(&mut effects.calls) {
             let record = Call {
-                generation: self.generation,
-                principal: queued.principal,
-                session_key: previous.map_or_else(
-                    || did(&peer.session.session_signing_key),
-                    |call| call.session_key.clone(),
-                ),
-                limited: peer.verified.limits().is_some(),
-                provenance: previous
-                    .map_or_else(|| peer.provenance(), |call| call.provenance.clone()),
-                delegate: previous.map_or_else(|| peer.creator_delegate(), |call| call.delegate),
+                generation,
+                principal: writer.actor.0,
+                session_key: sender.key.clone(),
+                scope: writer.session.map_or(CallScope::Person, CallScope::Session),
+                committed: !waits,
+                provenance: writer.proof.clone(),
+                delegate: sender.delegate,
                 caller: target.instance,
                 handler: target.handler,
                 owning_row: target.owning_row,
@@ -1354,33 +1486,27 @@ impl Live {
                 fields: call.fields,
                 label: call.label,
                 source_plan: Some(call.plan.0),
-                depth: previous.map_or(0, |call| call.depth + 1),
+                depth: sender.depth,
             };
             records.push((call.to.space, persistence::encode(&record)?));
         }
         effects.dispatch = Some(Dispatch {
-            principal: PrincipalId(queued.principal),
-            target: content_hash(&queued.target),
+            principal: writer.actor,
+            waits,
+            target: content_hash(&target.encode()),
             event,
             records,
             review,
-            limits: peer.verified.limits().cloned(),
+            limits: writer.limits,
         });
         Ok(())
     }
+}
 
-    /// Adds the committed routes to the ones still waiting. The first
-    /// sequence identifies the session even when a later call answers last.
+impl Live {
+    /// The first sequence identifies the session even when a later call answers last.
     pub(super) fn sent(&mut self, sent: &Sent) -> u64 {
-        let calls = &mut self.application.calls;
-        calls.routes.extend(
-            sent.destinations
-                .iter()
-                .map(|&space| (space, sent.principal)),
-        );
-        calls
-            .makers
-            .insert(sent.first, self.application.writer.clone());
+        self.application.record_sent(sent, true);
         sent.first
     }
 
@@ -1417,18 +1543,18 @@ impl Live {
             Retry::from_message(peer.session.principal, message)
                 .ok_or("Invalid invocation site")?,
         );
-        let calls = &mut self.application.calls;
+        let waiting = self.application.calls.waiting.entry(sequence).or_default();
         if let Some(kept) = edits.as_ref().and_then(|edits| edits.returned.as_ref())
             && let Some(asked) = Asked::by(&peer.verified, peer.session.principal, message)
             && let Some(directory) = self.application.directory.upgrade()
             && let Some(pending) = directory.answers.pending(asked, kept.clone())
         {
-            calls.recovery.insert(sequence, pending);
+            waiting.recovery = Some(pending);
         }
         if let Some(writer) = self.application.writer.upgrade()
             && let Some(sender) = Caller::new(&writer, message, edits, opened, not_kept)
         {
-            calls.callers.insert(sequence, vec![sender]);
+            waiting.callers.push(sender);
         }
         Ok(())
     }
@@ -1556,20 +1682,29 @@ impl Live {
             let reason = call::Reason::new(ReasonClass::Unavailable);
             Disposition::Refused { reason }
         });
-        let kept = match pending.limits {
-            Some((name, bytes)) => SessionLimits::read(name, bytes),
-            None => None,
-        };
         let host = self.application.directory.upgrade();
-        let kept = kept.map(|limits| Peer::limited(&limits, host.as_deref()));
-        let kept = kept.transpose()?;
+        let limits = pending
+            .limits
+            .filter(|(name, _)| Some(*name) == call.scope.name())
+            .and_then(|(name, bytes)| SessionLimits::read(name, bytes));
+        let kept = limits
+            .map(|limits| Peer::limited(&limits, host.as_deref()))
+            .transpose()?
+            .filter(|peer| peer.session.principal == person);
+        let origin = self
+            .application
+            .calls
+            .waiting
+            .get(&first)
+            .map(|event| event.origin.clone())
+            .unwrap_or_default();
         Ok(Some(Delivery {
             first,
             sequence: pending.sequence,
             kept,
             key,
             program,
-            maker: self.application.calls.makers.get(&first).cloned(),
+            origin,
             call,
         }))
     }
@@ -1603,7 +1738,7 @@ impl Live {
         if let Some(peer) = delivery.session(maker.as_ref()) {
             return Ok(self.readable_instance(peer, id, None).is_some());
         }
-        if delivery.call.limited {
+        if delivery.call.scope.needs_session() {
             return Ok(false);
         }
         let actor = delivery.principal();
@@ -1623,7 +1758,7 @@ impl Live {
             receipts.recorded(store, delivery.principal(), delivery.key)?
         {
             let maker = delivery.maker();
-            if delivery.call.limited && maker.is_none() {
+            if delivery.call.scope.needs_session() && maker.is_none() {
                 return Ok(Some(Answer {
                     unknown: true,
                     ..Answer::unchanged(Disposition::Undisclosed)
@@ -1702,8 +1837,8 @@ impl Live {
         let required = verb_role(provider.plan.executable(), handler).unwrap_or(Role::Reader);
         let maker = delivery.maker();
         let session = delivery.session(maker.as_ref());
-        // An earlier server did not store the limits.
-        if call.limited && session.is_none() {
+        // Missing limits cannot authorize a call as the person.
+        if call.scope.needs_session() && session.is_none() {
             return Ok((self, Delivered::refused(ReasonClass::Unavailable)));
         }
         if let Some(peer) = session {
@@ -1783,7 +1918,7 @@ impl Live {
                 .delegate
                 .and_then(|field| fields.get(&field))
                 .is_some_and(|key| {
-                    matches!(&*key.value, Value::Text(key) if *key == call.session_key.as_str().into())
+                    matches!(&*key.value, Value::Text(key) if call.session_key.as_deref().is_some_and(|name| *key == name.into()))
                 })
         {
             let refused = ReasonClass::Unsupported(Unsupported::Proposal);
@@ -1840,7 +1975,7 @@ impl Live {
             Input::Call(&Received {
                 session: caller,
                 key: &delivery.key,
-                session_key: &call.session_key,
+                session_key: call.session_key.as_deref(),
                 argument: &argument,
                 labels: &labels,
             }),
@@ -1904,13 +2039,32 @@ impl Live {
         }
         effects.received = true;
         let mut prepared = (overlay, requests, effects);
-        self.dispatch(
-            caller,
+        let mut writer = RuleWriter::new(actor, session);
+        writer.proof = call.provenance.clone();
+        if issues {
+            let bytes = issues::continuation(&writer, None, call.depth + 1)?;
+            for firing in &prepared.0.rule_firings {
+                if ISSUE_SCANS.contains(&firing.rule) {
+                    prepared
+                        .2
+                        .continuations
+                        .push((firing.ingress, bytes.clone()));
+                }
+            }
+        }
+        Dispatch::prepare(
+            self.generation,
+            Sender {
+                writer,
+                key: call.session_key.clone(),
+                delegate: call.delegate,
+                depth: call.depth + 1,
+            },
             target,
             &queued,
             (time, now() as i64),
             None,
-            Some(call),
+            false,
             &mut prepared,
         )?;
         let previous_members = self.core.membership_position();
@@ -1936,6 +2090,14 @@ impl Live {
         }
         self.application.pending |= !report.outbox.is_empty();
         if !report.changed.is_empty() {
+            // A rule watching this space counts the crossing too (VIEW-70).
+            if let Some(directory) = self.application.directory.upgrade() {
+                let mut chains = directory.chains.lock().unwrap();
+                chains
+                    .entry(self.application.space_id)
+                    .or_default()
+                    .fired(call.depth + 1);
+            }
             self.publish_response(call.instance)?;
             for other in others {
                 self.publish_response(other)?;
@@ -2021,9 +2183,9 @@ impl Live {
             .borrow_mut()
             .read(|s| table::previous(s, cause, first))?;
         let bytes = persistence::encode(&answer)?;
-        if previous.is_none() || call.depth > 0 {
-            // A receiving verb has already committed its own outcome. Its
-            // onward calls have receipts but no tab waiting for them.
+        if previous.is_none() || call.committed || call.depth > 0 {
+            // A rule, a response, a merge and a receiving verb commit their
+            // own outcomes. Only the receipts of their calls are left.
             let (mut store, resume) = self.core.pause_rows()?;
             store.write(|w| {
                 table::answer(w, first, sequence, &bytes, now() as i64)?;
@@ -2037,7 +2199,7 @@ impl Live {
                 .into_iter()
                 .collect();
             if previous.is_some() {
-                self.application.calls.makers.remove(&first);
+                self.application.calls.waiting.remove(&first);
                 self.application.receipts.settled(&retry);
             }
             return Ok(self);
@@ -2074,14 +2236,14 @@ impl Live {
             .ok_or("Missing ingress reservation")?;
         let mut callers = Vec::new();
         let mut author = None;
-        let recovery = self.application.calls.recovery.remove(&first);
-        for mut caller in self
+        let waiting = self
             .application
             .calls
-            .callers
+            .waiting
             .remove(&first)
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        let recovery = waiting.recovery;
+        for mut caller in waiting.callers {
             let Some((peer, message, edits)) = caller.take() else {
                 continue;
             };
@@ -2203,7 +2365,6 @@ impl Live {
             return Err("Missing call receipt".into());
         };
         self.application.receipts.settled(&retry);
-        self.application.calls.makers.remove(&first);
         let routes = self.reader.borrow_mut().read(table::routes)?;
         self.application.calls.routes = routes.into_iter().collect();
         let mut replies = Vec::new();
