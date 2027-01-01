@@ -108,3 +108,17 @@ async fn a_page_that_does_not_learn_what_it_computes_waits_for_a_choice() {
     assert_eq!(made.press(0, "Pick").await, ["0", "1"]);
     made.app.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_page_that_does_not_learn_what_it_computes_gets_no_row_for_a_handler() {
+    for (older, shown) in [(false, "1"), (true, "0")] {
+        let mut made = open(COUNT, PUBLIC).await;
+        if older {
+            made.app.reopen_older().await;
+        }
+        made.press(1, "Write").await;
+        assert_eq!(made.app.received(0, "a secret"), !older);
+        assert_eq!(made.press(0, "Count").await, [shown, "1"]);
+        made.app.shutdown().await;
+    }
+}

@@ -63,7 +63,7 @@ impl Holds {
                 holds.insert(id, inputs);
             }
         }
-        let handlers = if demand.projected_only {
+        let handlers = if told && demand.projected_only {
             handler_inputs(plan, policy, demand, &browser.handlers)
         } else {
             BTreeSet::new()
