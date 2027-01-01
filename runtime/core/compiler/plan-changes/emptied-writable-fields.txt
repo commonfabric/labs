@@ -1,0 +1,1 @@
+A handler can empty a `Writable` field whose type contains `undefined`, a row can be stored without a value there, and a new row can take over such a value or `null`.

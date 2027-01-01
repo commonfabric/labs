@@ -200,6 +200,7 @@ impl<'a> Fixture<'a> {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
+            spare_values: Default::default(),
             created_at: now_ms,
             owning_row: None,
             provenance: Default::default(),

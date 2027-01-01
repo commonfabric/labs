@@ -675,19 +675,16 @@ impl UpgradePlan {
                     self.rename(locks, target, LockScope::Fields(id), field.0)?;
                 }
                 self.labels(input, recompiled, target);
+                let (before, after) = (base.ty.held(&old.types), slot.ty.held(&new.types));
                 if !mapped
-                    && (base.ty.optional && !slot.ty.optional
+                    && (before.optional && !after.optional
                         || base.nested_path != slot.nested_path
-                        || !stored.accepts(base.ty.ty, slot.ty.ty))
+                        || !stored.accepts(before.ty, after.ty))
                 {
                     return Err(IncompatibleTypeWithoutMigration(target));
                 }
             } else if receives_rows {
-                if !mapped
-                    && slot.default.is_none()
-                    && !slot.ty.optional
-                    && !matches!(new.types[slot.ty.ty.0 as usize], TypeDef::Optional { .. })
-                {
+                if !mapped && slot.default.is_none() && !slot.ty.held(&new.types).optional {
                     return Err(MissingDefault(target));
                 }
                 if !mapped {

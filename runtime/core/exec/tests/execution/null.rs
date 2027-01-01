@@ -83,6 +83,44 @@ fn a_constant_has_the_declared_type_that_includes_null() {
     }
 }
 
+/// A new row can take over what a `Writable` field holds, and a handler can read
+/// that field of a row, also where the field holds `null` or nothing.
+#[test]
+fn a_row_takes_over_and_gives_what_a_writable_field_holds() {
+    let null = ("null", "held === null ? 'null' : held");
+    let absent = ("undefined", "held ?? 'undefined'");
+    for ((other, shown), given, later, expected) in [
+        (null, "text", "", "a"),
+        (null, "text", "row.mark.set(null);", "null"),
+        (null, "null", "", "null"),
+        (absent, "text", "", "a"),
+        (absent, "undefined", "", "undefined"),
+        (absent, "text", "row.mark.set(undefined);", "undefined"),
+    ] {
+        let mut app = App::new(&format!(
+            r#"
+            import {{handler, pattern, type Default, type PatternState, type Writable}} from '@commonfabric/pattern-language';
+            type Mark = Writable<string | {other}>;
+            type State = {{ out: Default<string, "">; from: Mark; rows: Default<{{mark: Mark}}[], []> }};
+            const load = handler<{{text: string}}, State>(({{text}}, s) => {{
+                s.from.set({given});
+                s.rows.push({{mark: s.from}});
+                const row = s.rows.at(0);
+                if (row === undefined) return;
+                {later}
+                const held = row.mark.get();
+                s.out = {shown};
+            }});
+            export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
+            "#
+        ));
+        let run = app.load("a");
+        assert!(run.result.is_ok(), "{given} {later}: {:?}", run.result);
+        let expected = Value::Text(expected.into());
+        assert_eq!(app.written(&run, "out"), expected, "{given} {later}");
+    }
+}
+
 #[test]
 fn a_choice_between_null_and_a_value_carries_the_label_of_its_reason() {
     for body in CHOICES {

@@ -290,6 +290,7 @@ fn authenticate(
             (lease.mount_reuse, "mount-reuse"),
             (lease.compact_views, session::COMPACT_VIEWS),
             (lease.failed_parts, "failed-parts"),
+            (lease.called_values, "called-values"),
             (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
             (lease.tab_list_changes, session::TAB_LIST_CHANGES),
@@ -1136,6 +1137,7 @@ pub(crate) fn register(
         commonfabric_core_abi::ViewEncoding::Base
     };
     verified.failed_parts = lease.failed_parts;
+    verified.called_values = lease.called_values;
     verified.list_reason = lease.list_reason;
     verified.parts = lease.parts;
     verified.tab_list_changes = lease.tab_list_changes;

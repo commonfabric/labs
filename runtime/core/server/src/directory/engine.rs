@@ -7,7 +7,7 @@ use super::{
     routing::Publication,
     views::InstancePlan,
 };
-use crate::session::DeliveryOrigin;
+use crate::session::{DeliveryOrigin, SessionId};
 use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, answers::Kept, embedded, install},
@@ -441,7 +441,7 @@ impl Engine {
         edits: Option<&super::application::Controls>,
         call: Option<u64>,
         returned: Option<Kept>,
-        columns_changed: bool,
+        columns: &std::collections::BTreeSet<SpaceId>,
     ) {
         if let Some(client) = self.clients.get(&peer.id) {
             self.core.get_mut().commit_controls(
@@ -452,7 +452,7 @@ impl Engine {
                 edits,
                 call,
                 returned,
-                columns_changed,
+                columns,
             );
         }
     }
@@ -556,6 +556,19 @@ impl Engine {
             self.core
                 .borrow()
                 .mounted(client.session.acting.id, instance, hash)
+        })
+    }
+
+    pub(super) fn has_page(
+        &self,
+        peer: &Peer,
+        instance: SpaceId,
+        hash: commonfabric_core_ir::plan::PlanHash,
+    ) -> bool {
+        self.clients.get(&peer.id).is_some_and(|client| {
+            self.core
+                .borrow()
+                .has_page(client.session.acting.id, instance, hash)
         })
     }
 
@@ -822,7 +835,7 @@ struct Destinations {
     session: SpaceId,
     // The socket can disappear during recovery. Accepted occurrence values
     // remain available to every retry of the admitted batch.
-    columns: Arc<std::sync::Mutex<super::application::SessionColumns>>,
+    columns: Arc<std::sync::Mutex<super::application::SessionValues>>,
     reads: Arc<std::sync::Mutex<LinkReads>>,
     space: SpaceId,
     directory: Weak<Shared>,
@@ -877,7 +890,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         self.departed.load(Ordering::Relaxed)
     }
 
-    fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionColumns>>> {
+    fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionValues>>> {
         Some(self.columns.clone())
     }
     fn busy(&self) -> bool {
@@ -1359,6 +1372,24 @@ fn classify_invocation(
         || live.calls_elsewhere(peer, event, instance, installed)
         || live.writes_elsewhere(peer, event, instance, installed))
     .then_some(Invocation::Action)
+}
+
+/// Notes the session rows of the members that a frame changed for `session`.
+fn note_members(
+    space: &SpaceId,
+    core: &mut ExecSpaceCore,
+    session: SessionId,
+    message: &ServerMessage,
+    ids: &mut crate::resolve::SessionIds,
+) {
+    let ServerMessage::Frame(frame) = message else {
+        return;
+    };
+    for delta in &frame.deltas {
+        if let Some(inputs) = core.changed_session_inputs(session, delta.sub_id) {
+            ids.session_inputs(*space, delta.sub_id, inputs);
+        }
+    }
 }
 
 /// Whether a handler calls an instance through an interface that none of the
@@ -1976,7 +2007,7 @@ impl Live {
         receipt: call::Outcome,
     ) -> HostResult<Self> {
         let outcome = EventOutcome {
-            client_event_id: kept.result.event.clone(),
+            client_event_id: kept.event.clone(),
             kind: Outcome::Receipt(Box::new(receipt)),
         };
         if self.return_again(peer, &kept) {
@@ -2725,10 +2756,24 @@ impl Engine {
                             // A frame that also ends subscriptions decodes
                             // only as a batch.
                             Err(_) => {
-                                if let Ok((frame, _)) =
+                                if let Ok((frame, ended)) =
                                     crate::protocol::FrameMessage::decode_batch(&bytes)
                                 {
                                     peer.log_refusals(&self.id, &frame);
+                                    let mut ids = peer.ids.lock().unwrap();
+                                    let frame = ServerMessage::Frame(frame);
+                                    ids.batch(self.id, &frame, &[]);
+                                    for end in ended {
+                                        ids.end(self.id, end.sub_id);
+                                    }
+                                    let id = client.session.acting.id;
+                                    note_members(
+                                        &self.id,
+                                        self.core.get_mut(),
+                                        id,
+                                        &frame,
+                                        &mut ids,
+                                    );
                                 }
                             }
                         }
@@ -2761,6 +2806,8 @@ impl Engine {
                                     .session_inputs(client.session.acting.id, sub);
                                 ids.session_inputs(self.id, sub, inputs);
                             }
+                            let id = client.session.acting.id;
+                            note_members(&self.id, self.core.get_mut(), id, message, &mut ids);
                         }
                         if matches!(message, Ok(ServerMessage::Refusal(_)))
                             || matches!(
@@ -4748,6 +4795,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     target: None,
                     causes: Default::default(),
                     session_values: Default::default(),
+                    spare_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
                     provenance: Default::default(),
@@ -4885,7 +4933,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         }
         if matches!(case, Case::ColumnBudget) {
             let field = plan.interface.field_scopes.keys().next().unwrap().clone();
-            writer.columns.lock().unwrap().insert(
+            writer.columns.lock().unwrap().columns.insert(
                 (id, [7; 32], hash, [8; 32], field),
                 commonfabric_core_store::instances::Labeled {
                     value: commonfabric_core_store::schema::Value::Bytes(vec![
@@ -4901,7 +4949,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 matches!(&frame.outcomes[0].kind, crate::protocol::Outcome::Refused{reason} if reason.class() == crate::protocol::ReasonClass::Budget),
                 "{frame:?}"
             );
-            assert_eq!(writer.columns.lock().unwrap().len(), 1);
+            assert_eq!(writer.columns.lock().unwrap().columns.len(), 1);
             assert!(second.try_recv().is_err());
             return Ok(());
         }
@@ -4917,7 +4965,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     ),
                     "{frame:?}"
                 );
-                assert_eq!(writer.columns.lock().unwrap().len(), 1);
+                assert_eq!(writer.columns.lock().unwrap().columns.len(), 1);
                 Ok(())
             };
             if matches!(case, Case::Remove) {
@@ -4935,7 +4983,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                         "{frame:?}"
                     );
                     drop(first.try_recv()?);
-                    assert!(writer.columns.lock().unwrap().is_empty());
+                    assert!(writer.columns.lock().unwrap().columns.is_empty());
                 }
                 return Ok(());
             }
