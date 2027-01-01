@@ -249,6 +249,9 @@ and this section is built on its proposal.
      commits.
   2. It opens a session whose idempotency key is the request's key, and starts
      the turn the request holds. A request delivered twice opens one session.
+     The snapshot keeps the request's count of rule firings (VIEW-70). Each
+     Fabric session that the run, a resumed run or a child opens states that
+     count. A snapshot without it has zero.
      A part with a caveat is quoted, including when the requester wrote it
      or a delegate wrote it for the requester. The worker presents no command
      evidence for that part. A part without a caveat is a direct command

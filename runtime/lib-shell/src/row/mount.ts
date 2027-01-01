@@ -448,7 +448,7 @@ export async function mountPattern(
         get welcome() {
           return current.welcome;
         },
-        send(bytes, _createdAtMs, independentOf) {
+        send(bytes, _createdAtMs, independentOf, unanswered) {
           const message = decodeClientMessage(bytes);
           if (message.kind !== "event") return live.send(bytes);
           // The journal owns retransmission after a busy reply.
@@ -468,6 +468,7 @@ export async function mountPattern(
                 : { ...message, branch: sub.branch },
               names.get(message.clientEventId) ?? label(),
               independentOf,
+              unanswered,
             );
             names.delete(message.clientEventId);
           }
@@ -499,6 +500,9 @@ export async function mountPattern(
         names.set(id, label(controlName));
       },
       onUnreturned: () => notice.show(UNRETURNED),
+      onRestated(event) {
+        if (!closed) session.restate(event);
+      },
       onOutcome(outcome) {
         if (closed) return;
         names.delete(outcome.clientEventId);

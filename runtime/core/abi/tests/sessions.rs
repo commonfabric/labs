@@ -79,6 +79,35 @@ fn all_positional_and_tagged_payloads_keep_their_bytes_for_session_zero() {
     assert!(seen.into_iter().all(|v| v));
 }
 
+/// An `open` can state how far the request that its session works on is from an
+/// act of a person (VIEW-70). No other message can.
+#[test]
+fn only_an_open_states_the_count_of_a_request() {
+    let corpus: Value = serde_json::from_str(include_str!("../vectors/messages.json")).unwrap();
+    let route = Routing {
+        hops: 5,
+        ..Default::default()
+    };
+    let mut opens = 0;
+    for case in corpus["accepted"].as_array().unwrap() {
+        let base = bytes(&case["hex"]);
+        let tagged = route.attach(base.clone());
+        if base[5] != 14 {
+            assert!(tagged.is_none());
+            continue;
+        }
+        opens += 1;
+        assert_eq!(Routing::decode(&base).unwrap().hops, 0);
+        let mut tagged = tagged.unwrap();
+        assert_eq!(Routing::decode(&tagged), Some(route));
+        // The count is the last field. A session without one leaves it out.
+        let count = tagged.len() - 4;
+        tagged[count..].fill(0);
+        assert!(Routing::decode(&tagged).is_none());
+    }
+    assert!(opens > 0);
+}
+
 #[test]
 fn engine_accepts_not_found_only_for_the_matching_request_scope() {
     let mut bytes = b"CRAB\x01\x06".to_vec();
