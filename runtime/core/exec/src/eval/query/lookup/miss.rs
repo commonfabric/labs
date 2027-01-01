@@ -231,7 +231,7 @@ pub(super) struct Miss {
     /// known here. Such a row is always tested.
     pub kept: bool,
     /// The outcome is not known because of an operation outside every branch.
-    /// Every row meets that operation, so the filter gets no index, even if
+    /// Every row runs that operation, so the filter gets no index, even if
     /// only this row's value is out of its reach.
     pub hopeless: bool,
     /// What the predicate charges for the length of the row's texts.
@@ -643,6 +643,31 @@ pub(super) fn classify<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_one_row_can_reuse_its_class_without_displacing_another_row() {
+        let world = crate::World::default();
+        let mut index = Index::new(&world, super::super::tests::order(&world, 2));
+        let miss = Miss::default();
+        for i in 0..2 {
+            index.record(i, &miss, &mut Trace::default(), true).unwrap();
+        }
+        for n in 1..=2 * CLASSES {
+            index.retire(&[1]);
+            let mut trace = Trace {
+                branches: vec![true; n],
+                ..Default::default()
+            };
+            index.record(1, &miss, &mut trace, true).unwrap();
+            assert_ne!(index.class[1], TESTED);
+            assert_ne!(index.class[0], index.class[1]);
+            assert!(
+                index.classes[usize::from(index.class[0])]
+                    .branches
+                    .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn number_probes_cover_every_machine_equality_including_signed_zero() {

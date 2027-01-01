@@ -582,7 +582,7 @@ impl Refresh<'_> {
                     relation: row.relation,
                     id: parse_id(&row.row.id),
                 };
-                if world.row_order.contains_key(&key) {
+                if !row.placed(policy.time) {
                     world.row_order.remove(&key);
                 }
             }
@@ -1135,6 +1135,40 @@ fn confirmed_rows_merge_last_edits_in_relation_and_id_order() {
         [(0, 2, 1), (1, 2, 1), (1, 3, 1), (1, 6, 3), (2, 2, 1)]
     );
     assert_eq!(keys(&[]), [(1, 2, 1), (1, 4, 1), (1, 6, 1)]);
+}
+
+#[test]
+fn refreshing_a_value_shares_the_order_until_its_place_changes() {
+    use crate::browser_fixture as fixture;
+
+    let plan = fixture::fixture();
+    let policy = super::BrowserPolicy::default();
+    let mut labels = LabelDictionary::new();
+    let classes = PlanTable::new();
+    let placed = |version, place: Option<u64>| {
+        let mut row = fixture::confirmed(1, version);
+        row.row.occurrence = place.map(|p| p.to_be_bytes().to_vec());
+        row
+    };
+    let rows = vec![placed(1, Some(4))];
+    let initial = Refresh::first(&rows)
+        .unwrap()
+        .decode(&policy, &plan, &mut labels, &classes)
+        .unwrap();
+    let confirmed = Confirmed::new(&plan, rows).unwrap();
+    for place in [Some(4), Some(9), None] {
+        let edits = [RowEdit::Put(Box::new(placed(2, place)))];
+        let next = initial
+            .refresh(&confirmed, &edits)
+            .unwrap()
+            .decode(&policy, &plan, &mut labels, &classes)
+            .unwrap();
+        assert_eq!(next.order.values().next().map(|p| p.0), place);
+        assert_eq!(
+            std::ptr::eq(&*initial.order, &*next.order),
+            place == Some(4)
+        );
+    }
 }
 
 #[test]

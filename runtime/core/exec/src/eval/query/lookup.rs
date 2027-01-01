@@ -178,6 +178,8 @@ struct Index {
     order: Rc<Order>,
     // The rows of a class execute the same operations on a miss.
     classes: Vec<Trace>,
+    // A slot can be reused as soon as its last row leaves the class.
+    members: [u32; CLASSES],
     // The class of each row, or `TESTED`.
     class: Vec<u8>,
     // What each row's miss charges for the length of its texts.
@@ -194,6 +196,7 @@ impl Index {
         Self {
             metadata: versions(world),
             classes: vec![],
+            members: [0; CLASSES],
             class: vec![TESTED; order.ids.len()],
             widths: vec![0; order.ids.len()],
             order,
@@ -303,23 +306,33 @@ impl Index {
         references: bool,
     ) -> Option<()> {
         // Record scans require identical projection checks for every row.
-        if !references && (miss.kept || self.classes.first().is_some_and(|t| t != trace)) {
+        if !references && (miss.kept || (self.members[0] != 0 && self.classes[0] != *trace)) {
             return None;
         }
         // Keep label diversity and the number of probes bounded.
         let class = if miss.kept || miss.keys.len() > 16 {
             None
-        } else if let Some(class) = self.classes.iter().position(|t| t == trace) {
+        } else if let Some(class) = self
+            .classes
+            .iter()
+            .enumerate()
+            .position(|(i, t)| self.members[i] != 0 && t == trace)
+        {
             Some(class)
-        } else if self.classes.len() < CLASSES {
-            self.classes.push(std::mem::take(trace));
-            Some(self.classes.len() - 1)
+        } else if let Some(class) = self.members.iter().position(|&count| count == 0) {
+            if class == self.classes.len() {
+                self.classes.push(std::mem::take(trace));
+            } else {
+                self.classes[class] = std::mem::take(trace);
+            }
+            Some(class)
         } else {
             None
         };
         self.class[i] = class.map_or(TESTED, |class| class as u8);
         self.widths[i] = miss.width;
-        if class.is_some() {
+        if let Some(class) = class {
+            self.members[class] += 1;
             for (input, value) in &miss.keys {
                 if !self.postings.contains_key(input) {
                     self.postings.insert(input.clone(), Default::default());
@@ -361,11 +374,27 @@ impl Index {
             updates.extend(self.dependents.positions(&Target(&key)));
         }
         let updates: Vec<_> = updates.into_iter().collect();
-        for rows in self.postings.values_mut() {
-            rows.retire(&updates);
-        }
-        self.dependents.retire(&updates);
+        self.retire(&updates);
         self.classify(e, site, updates.into_iter(), counts)
+    }
+
+    /// Retires the full batch before any row takes a new class. A trace
+    /// with no rows has no labels to check on the next read.
+    fn retire(&mut self, updates: &[usize]) {
+        for &i in updates {
+            let class = std::mem::replace(&mut self.class[i], TESTED);
+            if class != TESTED {
+                let slot = usize::from(class);
+                self.members[slot] -= 1;
+                if self.members[slot] == 0 {
+                    self.classes[slot] = Trace::default();
+                }
+            }
+        }
+        for rows in self.postings.values_mut() {
+            rows.retire(updates);
+        }
+        self.dependents.retire(updates);
     }
 
     /// The rows that can hit, in scan order, beside those that are tested at
@@ -752,7 +781,7 @@ mod tests {
         }
     }
 
-    fn order(world: &crate::World, rows: usize) -> Rc<Order> {
+    pub(super) fn order(world: &crate::World, rows: usize) -> Rc<Order> {
         Rc::new(Order {
             version: world.row_order.order_version(RelationId(0)),
             sort_cost: 0,
@@ -765,10 +794,7 @@ mod tests {
 
     /// Files rows again, as an update does.
     fn replace(index: &mut Index, rows: &[usize], miss: &miss::Miss) {
-        for postings in index.postings.values_mut() {
-            postings.retire(rows);
-        }
-        index.dependents.retire(rows);
+        index.retire(rows);
         for &i in rows {
             index.record(i, miss, &mut Trace::default(), true).unwrap();
         }
