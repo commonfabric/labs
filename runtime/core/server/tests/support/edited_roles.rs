@@ -221,13 +221,13 @@ async fn words_event(
 }
 
 /// Sends an event from an open page, without waiting for the answer.
-async fn press(tab: &mut Socket, event: &EventMessage) {
+pub(super) async fn press(tab: &mut Socket, event: &EventMessage) {
     let event = ClientMessage::Event(event.clone()).encode().unwrap();
     tab.send(Message::Binary(event.into())).await.unwrap();
 }
 
 /// What became of an event that an open page sent.
-async fn answer(tab: &mut Socket, event: &EventMessage) -> Outcome {
+pub(super) async fn answer(tab: &mut Socket, event: &EventMessage) -> Outcome {
     while let Ok(Some(Ok(message))) = timeout(LIMIT, tab.next()).await {
         if let Message::Binary(bytes) = message
             && let Ok((frame, _)) = FrameMessage::decode_batch(&bytes)

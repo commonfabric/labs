@@ -667,7 +667,21 @@ impl<'a> Evaluator<'a> {
             .iter()
             .chain(definition.state.values().filter_map(|id| {
                 let (key, field) = self.world.inputs.get(id)?;
-                self.world.rows.get(key)?.fields.get(field)
+                let value = self.world.rows.get(key)?.fields.get(field)?;
+                // A handler can replace a pattern that is not resolved. It is
+                // refused where it reads the field.
+                let named = matches!(
+                    self.plan().types[self.plan().inputs[id].ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Writable { .. }
+                    }
+                );
+                let column = FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                };
+                let replaceable = named && crate::client::unresolved(self.plan(), &column, value);
+                (!replaceable).then_some(value)
             }))
         {
             require_available(input, labels)?;

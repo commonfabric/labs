@@ -130,6 +130,40 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         self.world.rows.insert(key(id), row);
     }
 
+    /// Adds a task whose `field` holds a pattern that was not resolved.
+    pub(super) fn insert_unresolved(&mut self, id: u16, field: &str) {
+        let relation = self.relation();
+        let names = &self.lock.fields[&relation.0].active;
+        let public = self.labels.public();
+        let datum = |value| Datum::new(value, public.clone());
+        // The type of a `Writable` field is optional itself.
+        let ty = self.plan.relations[&relation].fields[&FieldId(names[field])]
+            .ty
+            .ty;
+        let mut kind = Value::Reason(UnavailableReason::Error);
+        if matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. }) {
+            kind = Value::Some(datum(kind));
+        }
+        let fields = [
+            ("rank", Value::Number(Number::new(id.into()))),
+            (field, kind),
+        ];
+        let row = Row {
+            existence: public.clone(),
+            fields: fields
+                .into_iter()
+                .map(|(name, value)| (FieldId(names[name]), datum(value)))
+                .collect(),
+        };
+        let key = RowKey {
+            relation,
+            id: row_id(id),
+        };
+        let order = (id.into(), public.clone());
+        self.world.row_order.insert(key.clone(), order);
+        self.world.rows.insert(key, row);
+    }
+
     /// Sets the state of the task `id`. Returns whether the plan holds a state by
     /// its place in a set of fixed texts.
     pub fn set_state(&mut self, id: u16, state: &str) -> bool {
