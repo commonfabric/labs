@@ -2138,6 +2138,68 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
     }
 }
 
+/// CLIENT-53: an answer can say that a row has a new value and not which one. A
+/// later press must not state the value from before it.
+#[test]
+fn a_list_with_a_value_that_an_answer_withholds_is_named_without_its_rows() {
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let reads = &mut plan.handlers.get_mut(&HANDLER).unwrap().effects.reads;
+    reads.fields.insert(FieldUse {
+        relation: REL,
+        field: KEY,
+    });
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let (sender, own) = ([7; 32], [8; 32]);
+    let number = |value| Datum::new(Value::Int(value), public.clone());
+    let row = commonfabric_core_exec::client::tab_lists::TabRow {
+        id: Id::from_bytes([1; 32]),
+        fields: [(KEY, number(1))].into(),
+    };
+    let named = Unanswered {
+        event: b"first".to_vec(),
+        lists: [(sender, REL)].into(),
+        ..Default::default()
+    };
+    let ty = &plan.relations[&REL].fields[&KEY].ty;
+    let new = views::Field::pack(&plan, ty, &number(2), &labels).unwrap();
+    let hash = PlanHash([3; 32]);
+    for (value, left) in [
+        (ListValue::Stated(new), Some(number(2))),
+        (ListValue::Withheld(Label::default()), None),
+    ] {
+        let step = ListStep::Put {
+            id: [1; 32],
+            place: ListPlace::Kept,
+            fields: vec![(KEY, value)],
+        };
+        let list = ListChange {
+            steps: vec![step],
+            ..Default::default()
+        };
+        let result = SessionResult {
+            event: named.event.clone(),
+            called: None,
+            plan: hash,
+            changes: TabChanges {
+                lists: Some(vec![(REL, list)]),
+                ..Default::default()
+            },
+        };
+        let mut values = TabValues::default();
+        let before = [(REL, Some(vec![row.clone()]))].into();
+        values.called.insert(sender, before);
+        let plans = [(hash, &plan)].into();
+        values
+            .answer(&named, &[result], (sender, own), 0, &plans, &mut labels)
+            .unwrap();
+        let rows = values.called[&sender][&REL].as_ref();
+        let rows = rows.map(|rows| rows[0].fields[&KEY].clone());
+        assert_eq!(rows, left);
+    }
+}
+
 /// CLIENT-143: a value carries the label of what decided to set it, also if it
 /// is a constant. Two lists that one place in the handler fills count their rows
 /// together.

@@ -57,6 +57,20 @@ pub struct ListChange {
     pub withheld: Option<Label>,
 }
 
+impl ListChange {
+    /// Whether the tab learns the whole change.
+    pub(super) fn stated(&self) -> bool {
+        let states = |step: &ListStep| match step {
+            ListStep::Put { fields, .. } => {
+                let mut values = fields.iter();
+                values.all(|(_, value)| matches!(value, ListValue::Stated(_)))
+            }
+            ListStep::Remove { .. } => true,
+        };
+        self.withheld.is_none() && self.steps.iter().all(states)
+    }
+}
+
 /// One change of a list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ListStep {
@@ -317,13 +331,6 @@ pub fn hides_list(
     left: Option<&TabChanges>,
 ) -> bool {
     let lists = || left.iter().flat_map(|left| left.lists.iter().flatten());
-    let states = |step: &ListStep| match step {
-        ListStep::Put { fields, .. } => {
-            let mut values = fields.iter();
-            values.all(|(_, value)| matches!(value, ListValue::Stated(_)))
-        }
-        ListStep::Remove { .. } => true,
-    };
     changes.iter().any(|entry| {
         let key = match &entry.change {
             RowChange::Create(key, _)
@@ -336,8 +343,7 @@ pub fn hides_list(
         let list = lists().find(|(id, _)| *id == key.relation);
         relation.scope == Scope::PerSession
             && !relation.presence()
-            && list
-                .is_none_or(|(_, list)| list.withheld.is_some() || !list.steps.iter().all(states))
+            && list.is_none_or(|(_, list)| !list.stated())
             && *key != session_key(instance, key.relation, partition)
     })
 }
