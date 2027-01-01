@@ -10,8 +10,9 @@ below follow §§18.4.4 and 18.6.4 of
 ## Kernel correspondence
 
 The public decisions in
-[`decisions/mod.rs`](../../../runtime/core/kernel/src/decisions/mod.rs) and
-[`exchange.rs`](../../../runtime/core/kernel/src/decisions/exchange.rs) identify
+[`decisions/mod.rs`](../../../runtime/core/kernel/src/decisions/mod.rs),
+[`exchange.rs`](../../../runtime/core/kernel/src/decisions/exchange.rs) and
+[`release.rs`](../../../runtime/core/kernel/src/decisions/release.rs) identify
 their specification functions by section and digest.
 
 | Operation  | Implemented decision                                                                                                           |
@@ -20,6 +21,7 @@ their specification functions by section and digest.
 | Read       | Construct a principal from the clock and authenticated facts. Satisfy an alternative in every confidentiality clause (§4.4.5). |
 | Write      | Check the confidentiality ordering (§8.12.4), the target's integrity floor (§8.12.4.1) and writer identity (§8.15).            |
 | Exchange   | Check endorsed transformations. Release nonempty clauses only when all alternatives are released, then add alternatives (§4.4.5). |
+| Reviewed release | Widen each clause that the person holds by the audience of the receiving path (§8.12.7, route 3). Nothing calls it. |
 | Writer reauthorization | Preserve required gestures on each retained writer set (§8.15.12). |
 
 The integrity floor is matched by `integrity_satisfies_floor` in

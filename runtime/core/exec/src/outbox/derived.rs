@@ -314,14 +314,21 @@ pub struct DerivedRequests {
     errors: BTreeMap<DerivedRequestKey, (DerivedFailure, i64)>,
 }
 
-// A browser presents both user facts for its subject. Other conditions,
-// such as expiry, can restrict access without naming another reader.
-// A release rule can let others in, whoever the clauses name.
+// A browser presents both user facts for its subject. Other conditions, such as
+// expiry, can restrict access without naming another reader. A clause with a space
+// or an unknown atom may admit others, and so may a release rule, whoever the
+// clauses name.
 fn sole_reader(label: &FactoredLabel) -> Option<&str> {
     if !label.exchange_units().is_empty() {
         return None;
     }
     let mut audiences = label.confidentiality().iter().filter_map(|clause| {
+        if clause
+            .iter()
+            .any(|atom| matches!(atom, Atom::Space(_) | Atom::Unknown(_)))
+        {
+            return None;
+        }
         let users: BTreeSet<_> = clause
             .iter()
             .filter_map(|atom| match atom {
@@ -351,6 +358,10 @@ fn private_audience_counts_only_users_common_to_every_roster() {
         let label = FactoredLabel::try_from(label.clone()).unwrap();
         sole_reader(&label).map(str::to_owned)
     };
+    assert_eq!(sole(&label), None);
+    label
+        .confidentiality
+        .push(vec![alice.clone(), Atom::Space([1; 32])]);
     assert_eq!(sole(&label), None);
     label.confidentiality.push(vec![alice.clone(), bob.clone()]);
     assert_eq!(sole(&label), None);

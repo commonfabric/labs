@@ -220,6 +220,7 @@ kernel_form!(AtomForm, "Atom", |generator| {
             variant("expires", unsigned()),
             variant("ttl", unsigned()),
             variant("module_policy", json!(policy)),
+            variant("space", bytes32()),
             variant(
                 "space_reader",
                 object(
@@ -236,6 +237,21 @@ kernel_form!(AtomForm, "Atom", |generator| {
             variant(
                 "redacted",
                 object(json!({ "digest": bytes32() }), &["digest"], false),
+            ),
+            variant(
+                "unknown",
+                object(
+                    json!({
+                        "name": string(),
+                        "body": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+                            "maxItems": kernel::UNKNOWN_ATOM_BYTES,
+                        },
+                    }),
+                    &["name", "body"],
+                    false,
+                ),
             ),
         ],
     })

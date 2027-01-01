@@ -236,6 +236,7 @@ fn atoms() -> Vec<kernel::Atom> {
         Atom::Expires(1_800_000_000),
         Atom::Ttl(3_600),
         Atom::ModulePolicy(Box::new(policy)),
+        Atom::Space([4; 32]),
         Atom::SpaceReader {
             space: [4; 32],
             principal: "did:key:bea".into(),
@@ -269,6 +270,9 @@ fn atoms() -> Vec<kernel::Atom> {
             kind: kernel::PROMPT_RISK.into(),
             source: [42; 32],
         },
+        Atom::Unknown(Box::new(
+            kernel::UnknownAtom::new("later".into(), vec![1, 255]).unwrap(),
+        )),
     ]
 }
 
@@ -284,11 +288,13 @@ fn atom_variant(atom: &kernel::Atom) -> &'static str {
         Atom::Expires(_) => "expires",
         Atom::Ttl(_) => "ttl",
         Atom::ModulePolicy(_) => "module_policy",
+        Atom::Space(_) => "space",
         Atom::SpaceReader { .. } => "space_reader",
         Atom::CustodySeal => "custody_seal",
         Atom::Runtime { .. } => "runtime",
         Atom::Redacted { .. } => "redacted",
         Atom::Caveat { .. } => "caveat",
+        Atom::Unknown(_) => "unknown",
     }
 }
 
@@ -420,11 +426,13 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
             "expires",
             "ttl",
             "module_policy",
+            "space",
             "space_reader",
             "custody_seal",
             "runtime",
             "redacted",
             "caveat",
+            "unknown",
         ],
     );
     let mut sampled: Vec<&str> = integrity.iter().map(integrity_variant).collect();
@@ -761,9 +769,9 @@ fn t_run_8_a_record_that_names_another_schema_is_refused() {
     );
 
     // A later revision is kept as its writer stated it.
-    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 10 });
+    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 11 });
     let later: Snapshot = serde_json::from_str(&snapshot.to_string()).unwrap();
-    assert_eq!(later.schema.revision, 10);
+    assert_eq!(later.schema.revision, 11);
 }
 
 #[test]

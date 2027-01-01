@@ -64,7 +64,7 @@ Value::Outbound(Follow, Box<Datum>) // exec/src/runtime/value.rs, like `Trusted`
 | The first line that fits | Answer | The page |
 | --- | --- | --- |
 | Everyone may read the address | `Public` | An ordinary link, whoever put the address together |
-| This person may not lift one of its limits (`may_lift`, plan 3) | `Denied` | The text of the link and the reason |
+| This person may not lift one of its limits (`holds_clause`, plan 3) | `Denied` | The text of the link and the reason |
 | The address keeps the mark of text a person typed or pasted (`cf:direct-event`, plan 4). Only `trim`, `trimStart` and `trimEnd` may change the text and keep that mark (LABEL-120) | `Typed` | An ordinary link |
 | Anything else | `Shown` | The link, and its address |
 
@@ -117,7 +117,7 @@ before the click; "Show all"; `xn--`, `%E2%80%AE` and `user@host`; a literal
 chosen by a private value is shown; a private value in a Markdown link is
 visible; one test in the guide's five places. _A person notices:_ links with
 private data open. +500 −400. Depends on the first commit of change 3 of
-plan 1, on changes 1 and 2 of plan 2, and on changes 2 and 3 of plan 3.
+plan 1, and on change 2 of plan 2.
 
 **4. A private map draws no background.** The map site must not learn a private
 area. The core also makes a `Value::Outbound` of each hole of `cf-map`.
