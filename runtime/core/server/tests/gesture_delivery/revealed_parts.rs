@@ -42,10 +42,7 @@ async fn revealed(part: &str, tag: &str) -> [Vec<[String; 3]>; 2] {
 #[tokio::test]
 async fn a_revealed_part_has_its_constants() {
     for (part, title) in [
-        (
-            r#"{s.asked ? <p style={LOUD}>Press again.</p> : null}"#,
-            "",
-        ),
+        (r#"{s.asked ? <p style={LOUD}>Press again.</p> : null}"#, ""),
         (
             r#"{s.asked ? <p style={LOUD}>{s.closed ? "" : "Press again."}</p> : null}"#,
             "",
