@@ -130,6 +130,13 @@ impl Schema<'_> {
         for sub in self.plan.sub_plans.values() {
             let row = match sub.mode {
                 SubPlanMode::Once => None,
+                SubPlanMode::NewSpace => {
+                    require(
+                        matches!(sub.target, SubPlanTarget::Plan { .. }) && sub.bindings.is_empty(),
+                        InvalidBinding,
+                    )?;
+                    None
+                }
                 SubPlanMode::PerRow { query } => {
                     // Each row mounts a child of its own, also in a listing.
                     require(!self.reads_room(query)?, InvalidBinding)?;
@@ -2171,6 +2178,7 @@ impl Schema<'_> {
             }
             TemplateNode::Application { sub_plan, bindings } => {
                 let sub = self.sub_plan(*sub_plan)?;
+                require(sub.mode != SubPlanMode::NewSpace, InvalidBinding)?;
                 if let SubPlanTarget::Reference { interface } = sub.target {
                     if !self.plan.interface.ref_sites.contains_key(sub_plan) {
                         let SubPlanMode::PerRow { query } = sub.mode else {
@@ -2207,6 +2215,7 @@ impl Schema<'_> {
                                     query.nodes[query.output.node.0 as usize].operator,
                                     Operator::Project { .. }
                                 ),
+                                SubPlanMode::NewSpace => false,
                                 SubPlanMode::PerRow { query } => query == query_id,
                             },
                         InvalidReferenceOrigin,

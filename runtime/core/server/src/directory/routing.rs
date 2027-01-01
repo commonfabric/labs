@@ -21435,7 +21435,10 @@ export const Pages=pattern((s:PatternState<State>)=>{
         }
 
         /// The relation whose rows have `field`.
-        fn relation(&self, field: &str) -> commonfabric_core_store::schema::RelationKey {
+        pub(in crate::directory) fn relation(
+            &self,
+            field: &str,
+        ) -> commonfabric_core_store::schema::RelationKey {
             let mut fields = self.lock.fields.iter();
             let (&relation, _) = fields.find(|(_, f)| f.active.contains_key(field)).unwrap();
             self.key(relation)
@@ -21449,7 +21452,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
         }
 
         /// Calls the verb `name` without arguments as event `n`.
-        fn submit(
+        pub(in crate::directory) fn submit(
             &self,
             shared: &Shared,
             turn: &mut Turn,

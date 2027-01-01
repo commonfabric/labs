@@ -60,17 +60,29 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   to decide which product draws a space reads the root lineage from the
   `space` view (SPACE-16), and a lineage cannot be claimed by a space that
   does not run a plan of it.
-- **SPACE-4.** A space is created by the `create` message and by nothing
-  else. Opening, resolving, subscribing to, or sending an event to an
+- **SPACE-4.** A client can send `create`. A handler can call
+  `createSpace(root)` with a linked pattern that needs no arguments. The
+  runtime signs a genesis with a fresh key, discards the key and returns a
+  reference to the root. The event's principal is the only first owner.
+  Creation gives nobody else access and needs no reviewed press.
+
+  In the commit of the handler's writes the signed `create` is the first
+  outgoing call to that space. Delivery installs the root's executable
+  and its imports without the calling pattern's source files. It makes the
+  root at the returned address before delivering any later call there.
+  Retrying uses the recorded genesis and root address (SPACE-7).
+
+  Opening, resolving, subscribing to, or sending an event to an
   identifier that no space has creates nothing and returns the refusal of
   [DATA-61](05-data-model.md#references). A server's configuration lists no
   space into existence: the setup tool
   ([LIFE-49](13-lifecycle-and-migration.md#tools)) sends `create` like any
   client.
-- **SPACE-5.** `create` is sent on a session that is open with the server
+- **SPACE-5.** A client sends `create` on a session open with the server
   and names no space
   ([CONN-12](17-connection-and-compatibility.md#opening-a-session)). It
-  carries the genesis. The server admits it when all of these hold: the
+  carries the genesis. For a handler the recorded call carries the genesis
+  and the authority of the caller. In both cases the server checks that the
   signature verifies, the first owner is the session's principal, the
   deployment's configuration lets that principal create a space on this
   server and the principal is under its limit of spaces, and the directory
@@ -417,7 +429,9 @@ struct MembershipChange {
   after a restart no file remains and a `create` succeeds. The entries of two
   spaces with members are taken away, together with the index: the server
   does not start, both files remain, and with the entries back it serves both
-  spaces.
+  spaces. One “New room” press creates a room, calls its root to invite
+  Ben and lists the reference. Restarting between deliveries, including
+  before acknowledging creation, leaves one room and one invitation.
 - **T-SPACE-2. Nothing else creates.** A subscribe, a resolve, a describe,
   an event, and an `outcome` query, each naming an identifier with no
   space, return the refusal of DATA-61, and the directory and the data

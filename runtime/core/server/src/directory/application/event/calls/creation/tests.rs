@@ -1,0 +1,230 @@
+//! Genesis ordering and crash recovery for a handler that creates a space.
+
+use super::*;
+
+#[test]
+fn create_space_signs_once_per_allocation() {
+    let spaces = NewSpaces::default();
+    let owner = [4; 32];
+    let lineage = LineageId([2; 32]);
+    let root = Id::from_bytes([7; 32]);
+    let first = spaces.allocate(root, owner, lineage, 23).unwrap();
+    assert_eq!(
+        spaces.clone().allocate(root, owner, lineage, 23),
+        Some(first)
+    );
+    let second = spaces
+        .allocate(Id::from_bytes([8; 32]), owner, lineage, 23)
+        .unwrap();
+    assert_ne!(
+        spaces.address(first).unwrap().space,
+        spaces.address(second).unwrap().space
+    );
+    let allocations = spaces.allocations.borrow();
+    let (address, bytes) = &allocations.requests[&first];
+    let signed = Create::decode(bytes).unwrap().genesis;
+    signed.verify().unwrap();
+    assert_eq!(signed.space_id, address.space);
+    assert_eq!(signed.root, Some(lineage));
+    assert_eq!(signed.first_owner, owner);
+    assert_eq!(address.instance, root);
+}
+
+// SPACE-4, SPACE-7. Between restarts a single-thread runtime holds
+// scheduled deliveries until explicitly driven. Drop it with the directory.
+#[test]
+fn create_space_from_handler_survives_each_restart() -> HostResult<()> {
+    use crate::{
+        directory::{
+            CreationPolicy, Directory,
+            routing::tests::{RuleSpace, connect},
+        },
+        lifecycle::Deployment,
+    };
+    use commonfabric_core_store::{calls, schema::Value};
+    let code = r#"
+import { createSpace, handler, pattern, type Default, type InstanceRef, type PatternState, type Verb, UI } from "@commonfabric/pattern-language";
+type RoomState = { invitations: Default<{ guest: string }[], []> };
+const invite = handler<{ name: string }, RoomState>(({ name }, s) => {
+  s.invitations.push({ guest: name });
+});
+export const Room = pattern((s: PatternState<RoomState>) => ({
+  invite: invite(s), count: s.invitations.length, [UI]: <p>{s.invitations.length}</p>
+}));
+type RoomRef = InstanceRef<{ invite: Verb<{ name: string }>; count: number }>;
+type List = { rooms: Default<{ room: RoomRef }[], []> };
+const add = handler<void, List>((_, s) => {
+  const room: RoomRef = createSpace(Room);
+  room.invite({ name: "Ben" });
+  s.rooms.push({ room });
+});
+export default pattern((s: PatternState<List>) => ({
+  add: add(s), [UI]: <button onClick={add(s)}>New room</button>
+}));"#;
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_lease, peer, _output) = connect(&host);
+    let actor = peer.session.principal;
+    let dir = tempfile::tempdir()?;
+    let open = || {
+        Directory::open(
+            dir.path(),
+            CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+        )
+    };
+    let stopped = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+    let runtime = tokio::runtime::Runtime::new()?;
+    let list = runtime.block_on(async {
+        let directory = open()?;
+        RuleSpace::install(&directory, &peer, code, |_| {}).await
+    })?;
+    let room = {
+        let paused = stopped()?;
+        let _enter = paused.enter();
+        let directory = open()?;
+        let shared = &directory.shared;
+        let mut turn = shared.blocking_turn(list.id);
+        turn.slot.wake(shared, list.id)?;
+        list.submit(shared, &mut turn, 41, &peer, "add")?;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let routes = store.read(calls::routes)?;
+        assert_eq!(routes.len(), 1);
+        let rows = store.read(|s| s.scan_relation(list.relation("room")))?;
+        assert_eq!(rows.len(), 1);
+        let Value::Ref(handle) = rows[0].fields.values().next().unwrap() else {
+            panic!("Missing room reference: {:?}", rows[0].fields)
+        };
+        let room = store
+            .read(|s| s.external_instance(commonfabric_core_ir::identity::Id::from_bytes(*handle)))?
+            .unwrap();
+        assert_eq!(routes[0], (room.space, actor));
+        room
+    };
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stop {
+        Genesis,
+        Plan,
+        Root,
+        CreationAnswer,
+        Invitation,
+    }
+
+    for stop in [
+        Stop::Genesis,
+        Stop::Plan,
+        Stop::Root,
+        Stop::CreationAnswer,
+        Stop::Invitation,
+    ] {
+        let paused = stopped()?;
+        let _enter = paused.enter();
+        let directory = open()?;
+        let shared = &directory.shared;
+        let mut delivery = {
+            let mut turn = shared.blocking_turn(list.id);
+            turn.slot.wake(shared, list.id)?;
+            turn.slot
+                .live
+                .as_ref()
+                .unwrap()
+                .next_call(&room.space, actor)?
+                .unwrap()
+        };
+        let answer = {
+            let mut turn = shared.blocking_turn(room.space);
+            turn.slot.wake(shared, room.space)?;
+            if stop == Stop::Invitation {
+                assert!(delivery.call.creation.is_none());
+                let Delivered::Answered(result) =
+                    shared.receive_call(&mut turn, &delivery, &mut None)?
+                else {
+                    panic!("The root did not answer the invitation")
+                };
+                assert!(result.refusal.is_none());
+                // Leave the verb's answer unrecorded in the caller.
+                continue;
+            }
+            if matches!(stop, Stop::Genesis | Stop::Plan) {
+                let queued = delivery.call.creation.as_ref().unwrap();
+                let request = Create::decode(&queued.request).unwrap();
+                let result = shared.create_in_turn(actor, &request.genesis, &mut turn, vec![])?;
+                assert!(matches!(result, CreateResult::Created { .. }));
+                let live = turn.slot.live.as_mut().unwrap();
+                if stop == Stop::Plan {
+                    let root = delivery.root.as_ref().unwrap();
+                    live.core.install_root_plan(
+                        actor,
+                        &root.program.declaration().plan,
+                        &root.lock,
+                        &root.imports,
+                        now() as i64,
+                    )?;
+                }
+                assert!(live.core.made_root().is_none());
+                continue;
+            }
+            let Some(Delivered::Answered(answer)) = delivery.create(shared, &mut turn)? else {
+                panic!("The genesis must be first")
+            };
+            let live = turn.slot.live.as_ref().unwrap();
+            assert_eq!(live.core.made_root(), Some(room.instance));
+            assert_eq!(live.core.role(actor), Some(Role::Owner));
+            assert_eq!(live.core.role(PrincipalId([9; 32])), None);
+            let instances = live.core.instances(actor).unwrap();
+            assert_eq!(instances.len(), 1);
+            let saved = live.core.running(instances[0].lineage).unwrap();
+            assert!(live.core.installed_source(saved.plan_hash)?.is_none());
+            answer
+        };
+        if stop == Stop::CreationAnswer {
+            let mut turn = shared.blocking_turn(list.id);
+            turn.slot.wake(shared, list.id)?;
+            turn.slot
+                .update(|live| live.settle_call(delivery, answer, &shared.policy))?;
+        }
+    }
+    let _enter = runtime.enter();
+    let directory = open()?;
+    let shared = &directory.shared;
+    runtime.block_on(async {
+        let mut turn = shared.turn(list.id).await.unwrap();
+        turn.slot.wake(shared, list.id)?;
+        drop(turn);
+        shared.tasks.close();
+        shared.tasks.wait().await;
+        HostResult::Ok(())
+    })?;
+    drop(directory);
+    let directory = open()?;
+    let shared = &directory.shared;
+    let mut turn = shared.blocking_turn(list.id);
+    turn.slot.wake(shared, list.id)?;
+    list.submit(shared, &mut turn, 41, &peer, "add")?;
+    let store = turn.slot.live.as_ref().unwrap().core.store();
+    assert!(store.read(calls::routes)?.is_empty());
+    assert_eq!(
+        store
+            .read(|s| s.scan_relation(list.relation("room")))?
+            .len(),
+        1
+    );
+    drop(turn);
+    let mut turn = shared.blocking_turn(room.space);
+    turn.slot.wake(shared, room.space)?;
+    let live = turn.slot.live.as_ref().unwrap();
+    let mut guests = list.relation("guest");
+    guests.lineage = live.core.instances(actor).unwrap()[0].lineage;
+    let rows = live.core.store().read(|s| s.scan_relation(guests))?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].fields.values().next(),
+        Some(&Value::Text(b"Ben".to_vec()))
+    );
+    Ok(())
+}

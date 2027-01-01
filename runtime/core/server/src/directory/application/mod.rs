@@ -1130,6 +1130,7 @@ type EventLabels = std::cell::Cell<Option<Box<LabelStore>>>;
 
 /// Reads the space for one evaluation, including the instances it calls.
 struct Execution<'a> {
+    fresh: event::calls::NewSpaces,
     /// A merge has the live space but no tab of the original writer.
     replaying: bool,
     /// The main writer lends its dictionary to the event's first projection.
@@ -1421,6 +1422,7 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            fresh: Default::default(),
             replaying: false,
             event_labels: None,
             applied: None,

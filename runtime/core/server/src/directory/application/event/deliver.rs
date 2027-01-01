@@ -542,7 +542,7 @@ impl Execution<'_> {
             )?;
         }
         self.show_argument(calls, (live, peer), part, handler, &mut argument, labels)?;
-        self.admit_calls(plan, handler, &mut part.world, labels)?;
+        self.admit_calls(plan, handler, &mut part.world, labels, calls.event)?;
         part.lenders.extend(self.lend(
             actor,
             (plan, handler),

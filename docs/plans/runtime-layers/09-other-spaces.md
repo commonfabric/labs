@@ -189,7 +189,6 @@ Tests are in `server/tests/`. Sizes are estimates.
 | 7. Calls to another server | 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
 | 8. Complete reads | 6, plan 1, changes 7 and 8 of plan 5 | +650, −400 | The reading rows of the first table; a removed reader sees nothing after the renewal; a handler does not store a value older than `LEASE` | Totals and photos work with a list on another server |
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
-| 11. A handler creates a space | change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
 
 4. A translation replaces `portable`: a handle becomes `ExternalInstance`, and
    in its own space a handle again. A reference to a row stays "not supported
@@ -238,12 +237,6 @@ Tests are in `server/tests/`. Sizes are estimates.
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server
    needs no statement (`application/event/issues.rs:662`) and goes on.
-11. `createSpace(root)` replaces the steps in `lib-shell/src/row/space-run.ts`
-    and `shell/src/row/space-act.ts`. It signs the genesis with a new key, which
-    it discards, and returns the reference. The genesis is the first row for the
-    new space in `outgoing_calls`, so later calls wait for it, and a repeated
-    `create` changes nothing (SPACE-7). It needs no press, because nobody else
-    gets access.
 
 ## Stored data, clients and cost
 
@@ -272,7 +265,6 @@ Tests are in `server/tests/`. Sizes are estimates.
 - `10`: EFFECT-56: storing a file of another space copies its bytes, and is not
   refused. EFFECT-59 keeps the role in the space that holds the bytes. `20`,
   CALL-8: an event settles with its own commit, and each call has a receipt.
-  `21`, SPACE-4: a handler can create a space.
 - `22`, IDENT-30: "A session also counts at another server if every delegation
   names the server where the person signed in, and the session's key signed a
   statement that names the receiving server and who presents it."

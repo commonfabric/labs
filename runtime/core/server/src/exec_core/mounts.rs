@@ -1491,6 +1491,7 @@ pub(crate) fn captured_world(
     relations: &std::collections::BTreeSet<RelationId>,
 ) -> World {
     let mut world = World {
+        new_space: None,
         prediction_lists: None,
         issue_instance: parent.issue_instance,
         unread_states: parent.unread_states.clone(),

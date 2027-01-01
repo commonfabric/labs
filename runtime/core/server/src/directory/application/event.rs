@@ -2992,6 +2992,7 @@ impl Execution<'_> {
             // Only the selected read supplies the gesture evidence and the
             // label of a rule's refusal, even when we cannot compare the two.
             let reference = Self {
+                fresh: self.fresh.clone(),
                 event_labels: None,
                 over_rate: Default::default(),
                 over_day: Default::default(),
@@ -4109,7 +4110,7 @@ impl Execution<'_> {
                 }
             }
         }
-        self.admit_calls(plan, handler, &mut world, &mut labels)?;
+        self.admit_calls(plan, handler, &mut world, &mut labels, event)?;
         // Only these events write to a list of another instance so far.
         let lends = installed.branch.is_none()
             && matches!(input, Input::Verb(..) | Input::Call(_) | Input::Response(_));
@@ -4571,7 +4572,8 @@ impl Execution<'_> {
             for entry in &run.changes {
                 if let Change::SendMember(target, ..) = &entry.change
                     && let Some(id) = target.instance()
-                    && self.outgoing_target(&external, id)?.is_some()
+                    && (self.fresh.address(id).is_some()
+                        || self.outgoing_target(&external, id)?.is_some())
                 {
                     return Ok(true);
                 }
@@ -4870,6 +4872,17 @@ impl Execution<'_> {
                             Err(reason) => return refuse(reason, &disposition, &observation),
                         }
                     }
+                    Change::CreateInstance { instance: root, .. }
+                        if let Destination::Instance(site) = entry.destination
+                            && plan.sub_plans[&site].mode == SubPlanMode::NewSpace =>
+                    {
+                        let handle = root.instance().ok_or(ReasonClass::Invalid)?;
+                        let label = labels
+                            .resolve(&entry.label)
+                            .map_err(|_| ReasonClass::Policy)?;
+                        let label = super::bindings::portable(label).ok_or(ReasonClass::Policy)?;
+                        self.create_space(installed, site, handle, label, &mut effects)?;
+                    }
                     Change::CreateInstance { .. } if installed.branch.is_none() => {
                         let live = self.live.ok_or(ReasonClass::Policy)?;
                         if !matches!(input, Input::Verb(..) | Input::Call(_)) {
@@ -5151,6 +5164,7 @@ impl Execution<'_> {
                         }
                         let page = call_page.as_ref().filter(|(of, _)| *of == runs);
                         let (outgoing, stored) = self.outgoing(
+                            actor,
                             peer,
                             installed,
                             page.map(|(_, page)| page),
