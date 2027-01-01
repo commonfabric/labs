@@ -205,6 +205,13 @@ that it wrote is kept. The page shows the message to the person who acted, if
 that person may read the values that led to the `throw` and the page may show
 them.
 
+A press sends the values that the page showed to the person, also if an update
+or an earlier press has changed them since. A handler that counts adds to the
+stored value itself, as in `s.count += 1`, and does not take the sum from the
+button. Two quick presses then count twice. The browser cancels a reviewed
+press if the control, row or disclosure changes before activation. After
+activation the server checks the signed evidence against the delivery.
+
 To look up a row in a handler, compare its fields with `===` to values that you
 have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.
 An index then answers the call, so the call reads only the rows it returns.
@@ -3030,11 +3037,11 @@ A handler can create a row and select it, as in
 `s.lines.push({ text }); s.selected = s.lines.at(-1);`. A person can then press
 a second button that changes the selected row before the server has answered the
 first press. The server applies the second press to the row that the same `push`
-created on the same way through the handler. If the first press took another way,
-for example because another person changed what the handler checks, the second
-press changes nothing, and the person is asked to check the page and to try
-again. The same happens for a row that the handler created in a loop. Such a row
-can be used as soon as the server has answered.
+created on the same path through the handler. If the first press took another
+path, for example because another person changed what the handler checks, the
+second press changes nothing. The page asks the person to check it and try
+again. The same happens for a row that the handler created in a loop. Such a
+row can be used as soon as the server has answered.
 
 ## Two presses before the first answer
 

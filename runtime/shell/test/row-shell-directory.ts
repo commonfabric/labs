@@ -345,3 +345,39 @@ export function installWorkerHold() {
 /** Runs in the page. Passes on each call that waits, and holds no other. */
 export const releaseWorker =
   "{ const { held } = worker; worker.held = undefined; held.forEach((send) => send()); }";
+
+/**
+ * Saves the pattern at `source`, with the modules beside it that `imports`
+ * names, and returns the identifier of a new instance in the driver's space.
+ */
+export async function saveInstance(
+  driver: RowDriver,
+  source: URL,
+  imports: readonly string[] = [],
+): Promise<string> {
+  const entry = "main.tsx";
+  const { result } = await driver.save(
+    {
+      entry,
+      modules: new Map([
+        [entry, await Deno.readFile(source)],
+        ...await Promise.all(
+          imports.map(async (name) =>
+            [name, await Deno.readFile(new URL(name, source))] as const
+          ),
+        ),
+      ]),
+    },
+    "init",
+    undefined,
+    {
+      condition: { kind: "first" },
+      clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+    },
+  );
+  if (result.kind !== "accepted" || result.outcome.kind !== "committed") {
+    throw new Error("Save failed");
+  }
+  const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
+  return await instantiate(driver, lineage, false);
+}

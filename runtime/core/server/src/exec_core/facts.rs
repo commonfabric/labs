@@ -269,7 +269,14 @@ pub fn page(
         }
     }
     Ok(Page {
-        finished: finished(plan, demand.project_children, demand.reads_members, false).collect(),
+        finished: finished(
+            plan,
+            &policy,
+            demand.project_children,
+            demand.reads_members,
+            false,
+        )
+        .collect(),
         joined: demand.join_responses
             || demand
                 .mounted
@@ -299,6 +306,8 @@ impl Facts<'_> {
         let mut scoped = self.plan.interface.field_scopes.keys();
         scoped.any(|field| field.relation == relation)
             || columns::limits_a_person(self.plan, &self.plan.relations[&relation])
+            || self.is_own(relation)
+                && columns::requires_evidence(self.plan, &self.plan.relations[&relation])
     }
 
     fn inputs(&self, view: ViewId) -> BTreeSet<ViewInput> {

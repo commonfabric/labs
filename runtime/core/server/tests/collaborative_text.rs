@@ -426,17 +426,56 @@ async fn exercise_writer(source: &str, directory: bool) {
     tokio::time::timeout(socket::LIMIT, both)
         .await
         .expect("waiting for the editors of a page");
-    drop((alice, bob));
+    // Another session of the same person commits the edit only now.
+    send(
+        &mut bob,
+        request(Action::Resume {
+            base: 2,
+            event: Some(vec![68; 32]),
+        }),
+    )
+    .await;
+    send(&mut bob, request(Action::Join)).await;
+    assert!(matches!(
+        next(&mut bob).await,
+        Update::Presence { admitted: true, .. }
+    ));
+    // A snapshot for an unavailable base leaves the same edit outstanding.
+    let (mut restarted, _) = connect(3).await;
+    send(
+        &mut restarted,
+        request(Action::Resume {
+            base: 3,
+            event: Some(vec![68; 32]),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        next(&mut restarted).await,
+        Update::Snapshot { version: 2, .. }
+    ));
+    let (mut earlier, _) = connect(3).await;
+    send(&mut earlier, edit(68, 2)).await;
+    for session in [&mut bob, &mut restarted] {
+        assert!(
+            matches!(next(session).await, Update::Edit { version: 3, event: Some(id), .. } if id == vec![68; 32])
+        );
+    }
+    assert!(matches!(
+        outcome(&mut earlier).await,
+        Outcome::Committed { .. }
+    ));
+    drop((alice, bob, restarted, earlier));
     stop.send(()).unwrap();
     let ended = tokio::time::timeout(socket::LIMIT, task).await;
     ended
         .expect("waiting for the server to stop")
         .unwrap()
         .unwrap();
-    // The two edits and the refused submission each settle once.
+    // The three edits and the refused submission each settle once.
     installed::wait_for_park(installed::path(dir.path(), 1));
-    assert_eq!(durable_batch(), before + 3);
+    assert_eq!(durable_batch(), before + 4);
     if directory {
-        assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 4);
     }
 }
