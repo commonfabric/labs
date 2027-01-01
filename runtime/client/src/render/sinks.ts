@@ -280,6 +280,7 @@ const componentProperties = new Map<string, readonly string[]>([
   ["cf-people", "addresses max principals".split(" ")],
   ["cf-render", "cell variant".split(" ")],
   ["cf-progress", "indeterminate max value".split(" ")],
+  ["cf-tones", ["notes"]],
   ["cf-resizable-handle", ["withHandle"]],
   [
     "cf-resizable-panel",
