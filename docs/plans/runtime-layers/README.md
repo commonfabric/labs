@@ -23,6 +23,7 @@ has been measured or run unless a plan says so.
 | [14. What leaves the page](14-what-leaves-the-page.md) | Links open, and opening a page tells no other site anything |
 | [15. Specification and clean-up](15-specification-and-cleanup.md) | Pages take less work on the server |
 | [16. Groups](16-groups.md) | Ben joins Family and can open every space that is open to Family |
+| [17. Approved functions](17-approved-functions.md) | A poll shows the total to the group, and nobody sees who voted for what |
 
 ## How to use these plans
 
@@ -81,6 +82,7 @@ only a part of the change needs it.
 | --- | --- | --- | --- | --- |
 | 1.5 | A withheld field withholds itself |  | specs#161 (in part) | An argument of a click loses its limits until 3.5, as today |
 | 2.1 | The atom `Space` |  |  |  |
+| 17.1 | The server vouches for functions that it compiled |  |  | Rules that name a function begin to apply. Read those functions first |
 
 ### Step 2
 
@@ -94,6 +96,7 @@ only a part of the change needs it.
 | 13.2 | One text for each refusal |  |  | Its first text lands with 3.4, because it names `ReleasedByAction`. The check for a wished collection goes only after 1.6 |
 | 11.5b, 11.5c | `commonfabric/infra` removes both keys, then the fields go | 11.5a on every host | | 11.5a is the oldest build to go back to |
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
+| 17.2 | An approved function may read what it counts | 1.5, 17.1 |  | Somebody who watches a total sees it change when Ana votes. After 2.2, a released total may leave the space until 17.3. Until 17.4, review all code that calls such a function |
 
 Change 1.3 and the server part of 8.2 both edit `event.rs`. Land 1.3 first.
 
@@ -109,6 +112,8 @@ Change 1.3 and the server part of 8.2 both edit `event.rs`. Land 1.3 first.
 | 8.12 | An agent finds what its person has | 8.2 |  |  |
 | 10.5 | `sender` ends | 2.1, 2.2 | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
 | 8.9 | An agent states what it releases or whom it invites | 3.2, 8.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
+| 17.3 | A rule releases to the readers of the space | 3.2, 17.2 |  |  |
+| 17.4 | A function can ask for the whole list | 17.2 |  |  |
 | 14.3 | The address is shown | 2.1, 2.2, 3.2 | specs#172 | A private value in a Markdown link leaves unseen until this change. Open pages reload |
 
 One after the other, because they edit the same file: `event.rs`: 3.4,
@@ -207,6 +212,10 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 13.4 A total over the rows that each person can read | CFC §8.17.1 is ruled |
 | Plan 13: an atom for a role in an instance | A new baker has to read old reviews |
 | Plan 14: the map background as a service | A pattern in use shows a map that not everyone may read |
+| Plan 17: noise in a released total | A total must not show a single vote to somebody who watches it |
+| Plan 17: a kept total | A page takes too long to compute it |
+| Plan 17: a handler as an approved function | A total has to be stored as it was at a moment |
+| Plan 17: a text that is released if a check passes | Something has to be shared without a person who decides |
 
 If there is too little time, 4.4, 4.5, 8.8 and 15.6 can wait longest. No
 refusal and no leak depends on them.
