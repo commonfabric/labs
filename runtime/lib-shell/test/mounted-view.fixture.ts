@@ -154,8 +154,10 @@ class Worker {
       failed: false,
       close: () => closed.reject(new Error("Browser core worker shut down")),
       core: {
-        deliver: () =>
+        deliver: (bytes) =>
           Promise.resolve(reply((w) => {
+            // A new session asks what the views held for the tab: nothing.
+            if (bytes[5] === 0x47) return;
             w.u64(++this.#ordinal);
             w.u32(0);
           })),
@@ -247,6 +249,9 @@ export class ServedPage implements Disposable {
 
   /** Resolves when the server receives an event. */
   received = Promise.withResolvers<void>();
+
+  /** Resolves when a page asks for the outcome of an earlier event. */
+  readonly asked = Promise.withResolvers<void>();
 
   constructor(person: SigningKey) {
     this.#person = person;
@@ -558,6 +563,8 @@ export class ServedPage implements Disposable {
           rows: { kind: "record", fields: [] },
         }],
       }));
+    } else if (kind === 24) {
+      this.asked.resolve();
     } else if (kind === 41) {
       const event = decodeSigned(sent);
       if (event.kind !== "event") throw new Error("Expected an event");

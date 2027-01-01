@@ -79,6 +79,22 @@ describe("An embedded page that gets text of an earlier page", () => {
     }, typed);
   });
 
+  it("asks the server about the text in the session after a restart", async () => {
+    await withMount(async (page, _mount, errors) => {
+      await page.received.promise;
+      page.end({ kind: "closing", reason: "restart", retryAfterMs: 0 });
+      await page.asked.promise;
+      expect(sessionStorage.getItem(key)).toContain("Water the basil");
+
+      page.confirm();
+      await turns();
+      expect(sessionStorage.getItem(key)).toBe(null);
+      expect(page.events).toHaveLength(1);
+      expect(page.drawn).toBe(true);
+      expect(errors).toEqual([]);
+    }, typed);
+  });
+
   it("stays open off the page until the server has the text", async () => {
     await withMount(async (page, mount) => {
       await page.received.promise;
