@@ -6002,7 +6002,8 @@ async fn a_home_in_use_defers_an_event_that_requires_its_value() -> HostResult<(
     foreign_windows(page, Check::Home { verb: "sign" }).await
 }
 
-/// CLIENT-25. The browser asks for such a page again. A refusal would be final.
+/// CLIENT-25. A one-shot read retries. A live page shows the gap until the
+/// title arrives.
 #[test]
 fn a_root_and_a_page_with_an_editor_wait_for_a_space_in_use() {
     let marked = r#"
@@ -6334,28 +6335,39 @@ export const Page=pattern((s:PatternState<State>)=>({
                 positions: None,
                 include_changes: false,
                 session_values: vec![],
-            }
-            .encode_read(&ReadOptions::default())
-            .unwrap();
+            };
             let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
             let held = shared.turn(space(note)?).await?;
-            let reply = exchange(&mut tab, subscribe.clone()).await;
-            if tests {
-                assert!(
-                    matches!(&reply, ServerMessage::First(first) if shows(&first.rows, "gone")),
-                    "page {n}: {reply:?}"
-                );
-                drop(held);
-                follow(&mut tab, |delta| shows(delta, &current)).await;
-            } else {
+            let live = subscribe.encode_read(&ReadOptions::default()).unwrap();
+            let reply = exchange(&mut tab, live).await;
+            if wishes {
                 let ServerMessage::Refusal(refusal) = &reply else {
                     panic!("page {n}: {reply:?}")
                 };
                 assert_eq!((refusal.sub_id, refusal.request_id), (1, 41));
-                if wishes {
-                    assert_eq!(refusal.reason, Refusal::Refused);
-                    continue;
-                }
+                assert_eq!(refusal.reason, Refusal::Refused);
+                continue;
+            }
+            let ServerMessage::First(first) = reply else {
+                panic!("page {n}: {reply:?}")
+            };
+            if tests {
+                assert!(shows(&first.rows, "gone"));
+                drop(held);
+            } else {
+                assert_eq!(reasons(&first.rows, false), [UnavailableReason::Syncing]);
+                let mut reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+                let once = subscribe
+                    .encode_read(&ReadOptions {
+                        once: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let reply = exchange(&mut reader, once.clone()).await;
+                let ServerMessage::Refusal(refusal) = &reply else {
+                    panic!("page {n}: {reply:?}")
+                };
+                assert_eq!((refusal.sub_id, refusal.request_id), (1, 41));
                 assert!(
                     matches!(refusal.reason, Refusal::Busy { .. }),
                     "page {n}: {reply:?}"
@@ -6363,12 +6375,13 @@ export const Page=pattern((s:PatternState<State>)=>({
                 drop(held);
 
                 // The same request succeeds on the same connection.
-                let reply = exchange(&mut tab, subscribe).await;
+                let reply = exchange(&mut reader, once).await;
                 assert!(
                     matches!(&reply, ServerMessage::First(first) if shows(&first.rows, &current)),
                     "page {n}: {reply:?}"
                 );
             }
+            follow(&mut tab, |delta| shows(delta, &current)).await;
 
             // From then on, the page follows what its reader stores there.
             let mark = parse_lenient(&format!("{note}/mark"), None)?;

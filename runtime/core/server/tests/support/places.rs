@@ -503,33 +503,29 @@ impl Stage {
         let mut wrong = vec![];
         if let (Some(reason), TwoNodes | TwoServers) = (step.away, self.place) {
             self.cluster.hold(true);
-            // A server that cannot use this session (9.6) still refuses the
-            // read. A server that can use it shows the gap on the same page.
-            let waiting = Step {
-                answer: Missing(reason),
-                ..step.clone()
-            };
-            let seen = self.answers(&waiting).await;
+            // An authorized value stays visible until its lease expires.
+            // A server that cannot use the session still refuses the read.
+            let seen = self.answers(step, &Missing(reason)).await;
             self.cluster.hold(false);
             let error = seen.err();
             wrong.extend(error.map(|error| format!("while the other server is away: {error}")));
         }
-        wrong.extend(self.answers(step).await.err());
+        wrong.extend(self.answers(step, &step.answer).await.err());
         if wrong.is_empty() {
             return Ok(());
         }
         Err(wrong.join("; then: "))
     }
 
-    async fn answers(&mut self, step: &Step) -> Result<(), String> {
+    async fn answers(&mut self, step: &Step, wanted: &Answer) -> Result<(), String> {
         let gap = step.gaps.iter().find(|(place, ..)| *place == self.place);
         let instead = gap.map(|(_, answer, _)| answer);
-        let expected = instead.unwrap_or(&step.answer);
+        let expected = instead.unwrap_or(wanted);
         let answer = match &step.act {
             Act::Save(source) => self.save(source).await,
             Act::Call(event) => self.calls(step, event, true).await,
             Act::Read | Act::Look => {
-                let better = instead.map(|_| &step.answer);
+                let better = instead.map(|_| wanted);
                 self.reads(step, expected, better).await?
             }
             Act::Wake {
@@ -542,7 +538,7 @@ impl Stage {
             }
         };
         match gap {
-            Some((_, _, plan)) if answer == step.answer => {
+            Some((_, _, plan)) if answer == *wanted => {
                 return Err(format!("works now. Remove the exception for change {plan}"));
             }
             _ if answer != *expected => {
