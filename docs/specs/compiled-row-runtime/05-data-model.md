@@ -587,6 +587,11 @@ name.
   requested from the home. While the home cannot be reached and the space
   lacks the plan, the instance cannot be made and a per-row application
   is unavailable (XSPACE-1, VIEW-79).
+  Where a view cannot resolve a stored reference, its field has the reason
+  error (VIEW-79), and the other fields of the row keep their values. A
+  handler that reads the field is refused. Another one can write the other
+  fields, and the reference stays with its label, or it can replace the
+  reference.
 - **DATA-73.** Binding gives the row for the old bindings and the new ones
   together. An input that is bound is refused a second binding, and an
   input the plan does not have is refused. Each bound value or reference

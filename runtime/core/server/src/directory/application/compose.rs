@@ -1359,7 +1359,7 @@ impl Live {
             let instance = *edge.0.as_bytes();
             let Some(trail) = trail.enter(instance) else {
                 // The reason tells that the instance exists, as a value would.
-                if let Some(target) = self.instance_plan(peer, instance, None) {
+                if let Some(target) = self.instance_plan(peer, instance, trail.branch) {
                     *edge.2 = labels.intern(target.existence.clone()).ok()?;
                 }
                 return ended();
@@ -1537,7 +1537,11 @@ impl Live {
         trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let contract = reader.interface.requires.get(&site.interface)?;
-        let person = self.path_reader(peer, None);
+        let person = self.path_reader(peer, trail.branch);
+        let member = |name: &ExportName| {
+            self.member_owner_with(peer, &person, instance, name, None, trail.branch)
+                .ok()
+        };
         world.member_queries.remove(&(site.handle, site.interface));
         let mut owners = BTreeMap::new();
         for (&query, required) in &contract.queries {
@@ -1547,9 +1551,7 @@ impl Live {
             ) {
                 continue;
             }
-            let passed = self
-                .member_owner(peer, &person, instance, &required.name)
-                .ok()?;
+            let passed = member(&required.name)?;
             wrapper.2.extend(&passed.path);
             let Some((owner, installed)) = passed.owner else {
                 let known = passed_on(labels, &site.audience, passed.label).ok()?;
@@ -1573,9 +1575,7 @@ impl Live {
                 .insert(query);
         }
         for (&field, required) in &contract.outputs {
-            let passed = self
-                .member_owner(peer, &person, instance, &required.name)
-                .ok()?;
+            let passed = member(&required.name)?;
             wrapper.2.extend(&passed.path);
             let Some((owner, installed)) = passed.owner else {
                 let slot = (site.handle, site.interface, Some(field));
@@ -1665,7 +1665,7 @@ impl Live {
             current: "[UI]".into(),
             former: Default::default(),
         };
-        let passed = self.member_owner(peer, &person, instance, &name).ok()?;
+        let passed = member(&name)?;
         wrapper.2.extend(&passed.path);
         let view = passed
             .owner
@@ -1824,7 +1824,7 @@ impl Live {
         } else {
             labels.public()
         };
-        let target = live.instance_plan(peer, *id.as_bytes(), None)?;
+        let target = live.instance_plan(peer, *id.as_bytes(), trail.branch)?;
         // The handle may not tell of a protected instance. The label of its
         // existence is this space's, and another space does not take it over.
         if target.existence != Default::default() {
@@ -2246,6 +2246,8 @@ type Through = BTreeMap<(PlanHash, std::collections::BTreeSet<ViewId>), bool>;
 /// the same whether an instance is drawn or read, here or in another space.
 #[derive(Clone)]
 pub(crate) struct Trail {
+    /// A reference passed to a handler names the instance on the handler's branch.
+    branch: Option<u64>,
     /// The levels since the last start, for the instances that close a cycle.
     levels: Vec<[u8; 32]>,
     /// The levels of the windows and spaces around these.
@@ -2284,6 +2286,7 @@ impl Trail {
     /// own page.
     pub fn outside() -> Self {
         Self {
+            branch: None,
             levels: vec![],
             above: 0,
             crossed: false,
@@ -2295,10 +2298,18 @@ impl Trail {
         }
     }
 
+    pub(super) fn argument(installed: &InstancePlan) -> Self {
+        Self {
+            branch: installed.branch.as_ref().map(|(view, _)| view.branch_id),
+            ..Self::outside()
+        }
+    }
+
     /// Starts outside every instance, below this trail.
     pub fn detached(&self) -> Self {
         Self {
             above: self.total(),
+            branch: self.branch,
             root: self.root.clone(),
             used: self.used.clone(),
             kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
@@ -2327,6 +2338,7 @@ impl Trail {
         Self {
             levels: vec![instance],
             above: self.above + self.depth(),
+            branch: self.branch,
             root: self.root.clone(),
             used: self.used.clone(),
             kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
@@ -2477,6 +2489,7 @@ impl Trail {
         self.fits().then(|| Self {
             levels: vec![instance],
             crossed: true,
+            branch: None,
             root: Default::default(),
             ..self.detached()
         })
@@ -2527,7 +2540,7 @@ impl Trail {
 /// rows and reads as the person who sent the event (CALL-15).
 pub(super) enum ProjectionFor<'a> {
     View(Option<&'a ReadLimit>),
-    Handler(Option<[u8; 32]>, Option<&'a ReadLimit>),
+    Handler(PrincipalId, Option<[u8; 32]>, Option<&'a ReadLimit>),
 }
 
 impl Execution<'_> {
@@ -2616,14 +2629,14 @@ impl Execution<'_> {
         trail: &Trail,
         purpose: ProjectionFor<'_>,
     ) -> Option<Projection> {
-        let (skip, written, limit) = match purpose {
-            ProjectionFor::View(limit) => (true, None, limit),
-            ProjectionFor::Handler(written, limit) => (false, written, limit),
+        let (actor, skip, written, limit) = match purpose {
+            ProjectionFor::View(limit) => (peer.session.principal, true, None, limit),
+            ProjectionFor::Handler(actor, written, limit) => (actor, false, written, limit),
         };
         #[cfg(feature = "measure")]
         COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut current = self.project_with(
-            peer.session.principal,
+            actor,
             Some(peer),
             *trail.levels.last()?,
             installed,

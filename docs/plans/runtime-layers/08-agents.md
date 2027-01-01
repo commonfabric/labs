@@ -411,9 +411,11 @@ An agent with a page costs what a browser tab costs: measure server memory with
 
 ## Specification
 
-- §18.3.1.1 (specs#169) lets a stored text keep the claim. State that a
-  declaration in the pattern's own plan suffices. §13.13.19.7 has standing
-  instructions for browsing: extend them to every act outside.
+- Under §18.3.1.1 the text field that the handler writes must name the
+  matching handler, action and surface with `CommandByAction` to keep the
+  evidence of a press for one turn. Other fields keep the text as context.
+  Extend the standing instructions for browsing in §13.13.19.7 to every
+  act outside.
 - AGENT-30, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19: only for a call that
   leaves and changes something. AGENT-29: an event states the label of each
   argument (plan 3, change 1), so the Fabric provider attaches one. AGENT-39:

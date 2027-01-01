@@ -554,11 +554,11 @@ cf read "$app/count"
   ```
 - `source SPACE PLAN_HASH` fetches the entry, modules, lock, compiler
   version, lineage revision and debug section (`debug`, in hexadecimal when
-  present). Readers and writers in their own unrestricted sessions can fetch
-  a pattern with an instance they can see. An owner can also fetch an unused
-  pattern. No subscription is needed. An agent acting for a member or a
-  session with a read bound cannot read source. A readable plan without
-  source returns `no-source`.
+  present). A session that can read the space can fetch a pattern running on
+  an instance it can see. An owner can also fetch an unused pattern. The
+  same rules apply to agents within their delegated role, spaces and read
+  limit. No subscription is needed. A readable plan without source returns
+  `no-source`.
 - `lineages SPACE` and `instances SPACE` read the two catalogs.
   `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
   with optional input bindings keyed by decimal input ID or by input name.
