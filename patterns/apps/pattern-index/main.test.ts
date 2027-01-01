@@ -542,7 +542,7 @@ export const brimful =
     const ada = t.owner("Ada");
     const pat = t.sender("Pat");
     const rae = t.reader("Rae");
-    const index = PatternIndex({ signalled: 9999 });
+    const index = PatternIndex({ signaled: 9999 });
     return [
       pat.sends(index.share, {
         space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",

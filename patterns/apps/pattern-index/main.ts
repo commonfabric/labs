@@ -110,7 +110,7 @@ interface State {
   signals: PerSpace<Default<Signal[], []>>;
 
   /** How many signal rows there are. Counting the rows would read them all. */
-  signalled: PerSpace<Default<number, 0>>;
+  signaled: PerSpace<Default<number, 0>>;
 }
 
 interface Share {
@@ -315,10 +315,10 @@ const signal = handler<
   );
   if (known === undefined) {
     if (kind === "dropped") return;
-    if (state.signalled >= SIGNALS) {
+    if (state.signaled >= SIGNALS) {
       throw new Error("The index holds no more signals.");
     }
-    state.signalled += 1;
+    state.signaled += 1;
     state.signals.push({
       space,
       lineage,
