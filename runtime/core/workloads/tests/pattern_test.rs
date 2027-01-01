@@ -668,6 +668,44 @@ export const members = test("asks about a member", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// A person who may not read a field of a board gets one answer for the field,
+/// for what the board computes from it, and for a list. A handler may store the
+/// answer for everyone. A view goes on without the values.
+#[test]
+fn a_computed_member_and_a_list_are_refused_as_a_field_is() {
+    let board = r#"import {pattern, type Confidential, type Default, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
+type Staff = readonly [UserRole<"staff">];
+type State = { staff: Principal[]; note: Confidential<Default<string, "open">, Staff> };
+export const Board = pattern((s: PatternState<State>) => ({ loud: s.note + "!", names: s.note.split("e") }));"#;
+    let app = r#"import {handler, isUnavailable, pattern, type Default, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{ loud: string; names: string[] }>;
+type State = { board: Board; count: Default<number, 0> };
+const loud = handler<void, State>((_, s) => { if (isUnavailable(s.board.loud)) s.count = 1; });
+const names = handler<void, State>((_, s) => { if (isUnavailable(s.board.names)) s.count = 2; });
+export const App = pattern((s: PatternState<State>) => ({
+  loud: loud(s), names: names(s), count: s.count,
+  shown: isUnavailable(s.board.loud) ? "hidden" : s.board.loud,
+  listed: isUnavailable(s.board.names) ? "hidden" : s.board.names.join(),
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const members = test("asks about a computed member", t => {
+  const ada = t.owner("Ada");
+  const sam = t.writer("Sam");
+  const board = Board({ staff: [sam] });
+  const app = App({ board });
+  return [
+    ada.sends(app.loud, undefined), ada.sees(app.count, 1),
+    ada.sends(app.names, undefined), ada.sees(app.count, 2),
+    ada.sees(app.shown, "hidden"), ada.sees(app.listed, "hidden"),
+    sam.sees(app.shown, "open!"), sam.sees(app.listed, "op,n"),
+  ];
+});"#;
+    let report = app_report(app, board, test);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 #[test]
 fn an_optional_singleton_array_keeps_one_wrapper() {
     let app = r#"import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";

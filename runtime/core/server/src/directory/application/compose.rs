@@ -6963,7 +6963,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             };
 
             // This person may read the space of the page and not the note. They
-            // get no page, and nothing is sent.
+            // get the page without the title, and nothing is sent.
             let view = lock.views.active["entry#Page.title"];
             let subscribe = ClientMessage::Subscribe(SubscribeMessage {
                 sub_id: 1,
@@ -6983,10 +6983,10 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             });
             let mut other = socket::authenticate_url(format!("{endpoint}/ws"), 2).await;
             let first = exchange(&mut other, subscribe.encode()?).await;
-            let ServerMessage::Refusal(refusal) = first else {
+            let ServerMessage::First(first) = first else {
                 panic!("{first:?}")
             };
-            assert_eq!(refusal.reason, crate::protocol::Refusal::NotFound);
+            assert!(all_refused(&first.rows));
             shared.turn(space(&page)?).await?.slot.update(|live| {
                 let mut live = live.activate_missing(&shared.policy)?;
                 assert_eq!(requests(&mut live)?, 0);
@@ -7646,6 +7646,24 @@ export const Book = pattern((s:PatternState<State>)=>({
             })
             .flat_map(|fields| fields.values().flatten())
             .any(|field| field.value.as_ref() == Some(&expected))
+    }
+
+    /// Whether the page shows only that it may not show its values.
+    fn all_refused(rows: &[u8]) -> bool {
+        use commonfabric_core_ir::plan::UnavailableReason;
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        let changes = decode_projection(rows, false).unwrap();
+        let fields = changes.values().flatten().filter_map(|edit| match edit {
+            Edit::Update { fields, .. } => Some(fields),
+            _ => None,
+        });
+        let fields = fields.flat_map(|f| f.values().flatten());
+        let fields = fields.collect::<Vec<_>>();
+        let refused = Some(UnavailableReason::Refused);
+        !fields.is_empty()
+            && fields
+                .iter()
+                .all(|f| f.reason == refused && f.value.is_none())
     }
 
     fn titles(reply: ServerMessage) -> Vec<String> {

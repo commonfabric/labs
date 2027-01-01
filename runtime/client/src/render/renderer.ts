@@ -44,10 +44,15 @@ import type {
 import { bindPicker, type FileSession, fileWriter } from "./files.ts";
 import type { HoleId, TemplateDef, TemplateKey, ValueShape } from "./ir.ts";
 import { namedWriter, restoreNames } from "./names.ts";
-import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
+import {
+  type ComponentBindingRegistry,
+  makeWriter,
+  UnavailableValue,
+} from "./sinks.ts";
 import { svgNamespace } from "./svg.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
 import { type UrlParameters, urlParameterWriter } from "./url-parameter.ts";
+import { isClosed, withholding } from "./withheld.ts";
 
 type Blueprint = ReturnType<typeof compileTemplate>;
 type SinkIssue = Extract<RenderIssue, { kind: "sink-violation" }>;
@@ -1124,13 +1129,16 @@ export class Renderer {
                 styleChanged,
               );
           if (dispose) cleanups.push(dispose);
+          const named = shape ? namedWriter(shape, write) : write;
           return {
             node,
             editingValue: sink.kind === "ComponentProperty"
               ? sink.property === "value"
               : name?.toLowerCase() === "value",
             shape,
-            write: shape ? namedWriter(shape, write) : write,
+            write: sink.kind === "ComponentProperty"
+              ? withholding(node, sink.property, named)
+              : named,
             refused,
           };
         }),
@@ -1585,8 +1593,12 @@ export class Renderer {
     for (const writer of writers) {
       const { node, editingValue, refused } = writer;
       if (editingValue) writer.latest = value;
-      // Other destinations of this hole still show the value.
-      if (this.#isOlder(writer, gesture) || this.#isComposing(writer)) {
+      // Other destinations of this hole still show the value. A withheld value
+      // does not wait, because the control takes no more text.
+      if (
+        !(value instanceof UnavailableValue) &&
+        (this.#isOlder(writer, gesture) || this.#isComposing(writer))
+      ) {
         this.#deferredWrites.set(writer, {
           value,
           issue: deferredIssue,
@@ -1604,7 +1616,9 @@ export class Renderer {
     if (!accepted) report({ ...issue, ...naming(declaration) });
     // A review discloses the name that the component received.
     const shape = writers.find((writer) => writer.shape)?.shape;
-    const shown = accepted && shape ? restoreNames(shape, value) : value;
+    const shown = accepted && shape && !(value instanceof UnavailableValue)
+      ? restoreNames(shape, value)
+      : value;
     const next = accepted &&
         (typeof shown === "boolean" || typeof shown === "string" ||
           typeof shown === "number" || typeof shown === "bigint")
@@ -1843,9 +1857,10 @@ export class Renderer {
     reviewed: boolean,
     send: RendererOptions["onEvent"],
   ): void {
-    if (this.#disposed || this.#applying || !this.#root.contains(element)) {
-      return;
-    }
+    if (
+      this.#disposed || this.#applying || isClosed(element) ||
+      !this.#root.contains(element)
+    ) return;
     // A surrounding element can run its own click handler. It cannot
     // collect the part's key strokes or use a click inside as a press.
     const insidePart = this.#options.parts?.crosses(event, element);

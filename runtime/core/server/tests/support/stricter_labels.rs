@@ -1,7 +1,7 @@
 //! An update that makes a label stricter writes nothing into stored rows. Each
 //! way of reading adds the installed label, so it closes those rows as well.
 
-use super::instance_bindings::{SPACE_WISH, instance, pattern, removes};
+use super::instance_bindings::{SPACE_WISH, instance, pattern, removes, withholds};
 use super::*;
 
 /// Each alias stands for the rule of one part of the state, and of the output
@@ -30,6 +30,7 @@ type Output = {
 };
 const add = handler<void, State>((_, s) => {
     s.title = "alpha";
+    s.body = "stored";
     s.items.push({ rank: 1, text: "alpha" });
 });
 export const Shelf = pattern<State, Output>((s: PatternState<State>) => ({
@@ -75,11 +76,17 @@ export const Shelf = pattern<State, Output>((s: PatternState<State>) => ({
 "#;
 
 /// A part of the state, and a place that shows it: an output of `Shelf`, what
-/// the page holds, and the text that a reader receives. A withheld value can
-/// close its whole page, so each way of reading has a page of its own.
+/// the page holds, and the text that a reader receives. Each has a page of its own,
+/// so that no other place can give the value away.
 const PLACES: [(&str, &str, &str, &str); 10] = [
     ("Title", "title", "", "alpha"),
-    ("Body", "[UI]", "<cf-code-editor $value={s.body} />", "abc"),
+    // An editor gets its text in another form, so the page also shows it.
+    (
+        "Body",
+        "[UI]",
+        "<cf-code-editor $value={s.body} /><p>{s.body}</p>",
+        "stored",
+    ),
     ("Words", "[UI]", LIST, "list alpha"),
     ("Items", "[UI]", LIST, "list alpha"),
     (
@@ -147,6 +154,16 @@ pub(super) fn holds(bytes: &[u8], text: &str) -> bool {
     let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let holds = |text: &[u8]| bytes.windows(text.len()).any(|v| v == text);
     holds(&units) || holds(text.as_bytes())
+}
+
+/// What a page holds beside its plans. A plan is the same for every person, and has
+/// the texts that the source of a pattern writes down.
+fn data(page: &[u8]) -> Vec<u8> {
+    let ServerMessage::First(mut first) = ServerMessage::decode(page).unwrap() else {
+        panic!("a page")
+    };
+    first.dictionaries.plans.clear();
+    ServerMessage::First(first).encode().unwrap()
 }
 
 /// What a browser of person `reader` gets for `view`, if it opens.
@@ -251,7 +268,7 @@ impl Shelf {
         text: &str,
     ) -> bool {
         let page = self.page(reader, branch, target, view).await;
-        page.is_some_and(|bytes| holds(&bytes, text))
+        page.is_some_and(|bytes| holds(&data(&bytes), text))
     }
 
     /// What a browser of person `reader` gets for `view`, if it opens.
@@ -468,7 +485,8 @@ async fn a_stricter_label_closes_stored_rows_for_another_space() {
         &rows(&mut shelf.owner, book, titles, None).await,
         Value::text(&"alpha".into()),
     );
-    assert_hidden(&mut shelf.other, book, titles).await;
+    let title = Value::text(&"alpha".into());
+    assert_value_withheld(&mut shelf.other, book, titles, &title).await;
     let frame = invoke(&mut shelf.other, after).await;
     assert!(
         matches!(frame.outcomes[0].kind, Outcome::Refused { .. }),
@@ -514,7 +532,7 @@ async fn a_stricter_label_withdraws_the_value_from_open_pages() {
             }
             let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
             let mut deltas = frame.deltas.iter();
-            if !ended.is_empty() || deltas.any(|d| removes(&d.delta)) {
+            if !ended.is_empty() || deltas.any(|d| removes(&d.delta) || withholds(&d.delta, true)) {
                 break;
             }
         }

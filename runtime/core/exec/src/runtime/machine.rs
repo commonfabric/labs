@@ -44,7 +44,7 @@ enum FailureKind {
     /// A resource fault that names its bound.
     Bound(Limit, u64),
     /// An operand that is a failed value.
-    Unavailable,
+    Unavailable(UnavailableReason),
     Policy,
 }
 
@@ -71,7 +71,7 @@ impl Failure {
     /// The reason that a view gives where this failure ends an expression.
     fn reason(&self) -> Option<UnavailableReason> {
         match &*self.0 {
-            FailureKind::Unavailable => Some(UnavailableReason::Error),
+            FailureKind::Unavailable(reason) => Some(*reason),
             FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
             _ => None,
         }
@@ -97,8 +97,8 @@ impl Failure {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn unavailable() -> Self {
-        Self(Box::new(FailureKind::Unavailable))
+    fn unavailable(reason: UnavailableReason) -> Self {
+        Self(Box::new(FailureKind::Unavailable(reason)))
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -642,7 +642,7 @@ pub(crate) fn execute(
         }
         Err(Failure(cause)) => {
             let (fault, bound) = match *cause {
-                FailureKind::Policy | FailureKind::Unavailable => {
+                FailureKind::Policy | FailureKind::Unavailable(_) => {
                     return Err(crate::Refusal::Refused);
                 }
                 FailureKind::Run(RunFault::FuelExhausted) => {
@@ -850,8 +850,11 @@ impl<'p> Machine<'p, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn arg_ref<'f>(&mut self, frame: &'f Frame<'_>, id: ValueId) -> Step<Cow<'f, Datum>> {
         let value = self.datum_ref(frame.slot(id)?)?;
-        if self.isolated && value.failed() {
-            return Err(Failure::unavailable());
+        if let Value::Reason(reason) = *value.value
+            && self.isolated
+            && value.failed()
+        {
+            return Err(Failure::unavailable(reason));
         }
         Ok(value)
     }
@@ -861,12 +864,14 @@ impl<'p> Machine<'p, '_, '_> {
         self.arg_ref(frame, id).map(Cow::into_owned)
     }
 
-    /// Stops a computation of a view whose input failed (VIEW-80).
+    /// Stops a computation of a view whose input failed or is withheld (VIEW-80).
     fn available(&self, value: Datum) -> Step<Datum> {
-        if self.isolated && value.failed() {
-            return Err(Failure::unavailable());
+        match *value.value {
+            Value::Reason(reason) if self.isolated && value.failed() => {
+                Err(Failure::unavailable(reason))
+            }
+            _ => Ok(value),
         }
-        Ok(value)
     }
 
     /// Stops at a value of another instance that failed. A view goes on with
@@ -1046,8 +1051,11 @@ impl<'p> Machine<'p, '_, '_> {
         while let Some((value, depth)) = root.take().or_else(|| stack.pop()) {
             self.operand(&value.label)?;
             self.branch_on()?;
-            if self.isolated && value.failed() {
-                return Err(Failure::unavailable());
+            if let Value::Reason(reason) = *value.value
+                && self.isolated
+                && value.failed()
+            {
+                return Err(Failure::unavailable(reason));
             }
             let bytes = match &*value.value {
                 Value::Text(text) | Value::Principal(text) => text.index_key().len(),
@@ -1134,11 +1142,13 @@ impl<'p> Machine<'p, '_, '_> {
         self.result(value, false).map(Some)
     }
 
-    /// Reads a member that has no value. One that its provider failed to
-    /// supply makes only the expression around it in a view unavailable
-    /// (VIEW-80), and refuses an event by the member's name (VIEW-84). In any
-    /// other run, such as a rule, and for any other reason it ends the read.
-    /// Each carries the label of the reason (VIEW-83).
+    /// Reads a member that has no value. In a view, one that its reader may not
+    /// have withholds only itself, and one that its provider failed to supply
+    /// makes only the expression around it unavailable (VIEW-80). The second
+    /// refuses an event by the member's name (VIEW-84). In any other run, such
+    /// as a rule, and for any other reason, such as a space that has not
+    /// answered yet, it ends the read. Each carries the label of the reason
+    /// (VIEW-83).
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn missing_member(
         &mut self,
@@ -1147,6 +1157,9 @@ impl<'p> Machine<'p, '_, '_> {
     ) -> Step<Option<Slot>> {
         if let Some(status) = status {
             self.use_label(&status.label)?;
+            if self.isolated && *status.value == Value::Bool(true) {
+                return self.withheld().map(|value| Some(Slot::immutable(value)));
+            }
             let failed = status.reason() == Some(UnavailableReason::Error);
             if failed && self.isolated {
                 return self.immutable_result(Value::Reason(UnavailableReason::Error));
@@ -1503,8 +1516,12 @@ impl<'p> Machine<'p, '_, '_> {
                         self.branch_on()?;
                     }
                     for (index, input) in inputs.iter().enumerate() {
-                        if self.isolated && input.datum.failed() && !self.guards(*callee, index)? {
-                            return Err(Failure::unavailable());
+                        if let Value::Reason(reason) = *input.datum.value
+                            && self.isolated
+                            && input.datum.failed()
+                            && !self.guards(*callee, index)?
+                        {
+                            return Err(Failure::unavailable(reason));
                         }
                     }
                     let dependencies = self.operands.clone();
@@ -1698,9 +1715,12 @@ impl<'p> Machine<'p, '_, '_> {
             self.operand(&label)?;
             self.branch_on()?;
         }
+        // A value that failed or is withheld ends only the expression that needs it.
         // A refused read and a source that is not there yet stop the view.
-        if self.isolated && counters.take_failure().is_some() {
-            return Err(Failure::unavailable());
+        if self.isolated
+            && let Some(reason) = counters.lacking()
+        {
+            return Err(Failure::unavailable(reason));
         }
         let output = result.map_err(|e| match e {
             crate::Refusal::Limit => match counters.limit {

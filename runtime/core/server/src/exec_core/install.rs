@@ -217,16 +217,15 @@ impl DirectoryInputs {
             .then_some(&self.roles)
     }
 
-    /// Whether the reader can use these inputs. A wish checks each linked
-    /// field later, with the session that reads the export.
+    /// Whether the reader may follow the bound instances and verbs. A value, also a
+    /// linked one, keeps its label in the reader's world, and each read of it checks
+    /// that label (VIEW-83).
     pub fn readable(
         &self,
-        reader: &str,
         admits: impl Fn(&FactoredLabel) -> bool,
         labels: &LabelStore,
         time: u64,
         root_read: bool,
-        keeps_readers: impl Fn(&InputId) -> bool,
     ) -> bool {
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
@@ -234,8 +233,8 @@ impl DirectoryInputs {
         bindings.iter().all(|(id, b)| match &b.source {
             Source::Reference(_) => references
                 .get(id)
-                .is_some_and(|r| root_read || r.readable(reader, &admits, time)),
-            _ => inputs::readable(b, labels, &admits, || keeps_readers(id)).is_some(),
+                .is_some_and(|r| root_read || r.live(time)),
+            _ => inputs::readable(b, labels, &admits).is_some(),
         })
     }
 

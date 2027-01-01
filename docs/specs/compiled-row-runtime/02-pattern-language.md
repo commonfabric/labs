@@ -1259,9 +1259,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   only. An array of values is one value with the join of its elements' labels
   (LABEL-90), so for a `T` that is no row `RequiresIntegrity<T, R>[]` requires
   the same as `RequiresIntegrity<T[], R>`: one element without `R` withholds
-  the array. A pattern that a view applies shows nothing at its position where
-  the view gives its input a value without `R`, and the rest of the view is
-  shown. An author is a claim about one value, as every claim except a
+  the array. Where a view gives a pattern that it applies a value without
+  `R`, the pattern's input is refused in its own expressions and the rest of
+  the pattern is shown, as for a value that the viewer may not read
+  (VIEW-83). An author is a claim about one value, as every claim except a
   certificate is, so no array of values that a view makes has it. The compiler
   refuses such an array where the input requires such a claim (PLAN-63).
   `hasIntegrity<R>(value)` is the guard for a reader that wants both cases: it
@@ -1273,7 +1274,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `isObsolete`, each a type guard over a value of any type, with `message`
   readable where `hasError` or `isObsolete` holds. An expression that uses
   no guard needs none: it waits or propagates, and the view shows nothing
-  at that position. A guard is how a view shows "Loading" or an error. The
+  at that position, except that text says that its value is not shown where
+  the value is refused. A guard is how a view shows "Loading" or an error. The
   spellings are placeholders.
 - **LANG-123.** `principalOf(value, kind)` gives the principal that the
   label of `value` attests, or `undefined`. `kind` is the literal

@@ -899,10 +899,7 @@ impl BrowserBindings {
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
             let admits = self.roots.admits(actor, labels, policy.time);
-            let keeps = |id: &InputId| {
-                crate::directory::application::inputs::keeps_readers(plan, state.inputs.get(id))
-            };
-            if !directory.readable(&name, admits, labels, policy.time, root_read, keeps) {
+            if !directory.readable(admits, labels, policy.time, root_read) {
                 return Ok(None);
             }
             self.roots.check_shapes(

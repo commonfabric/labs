@@ -383,7 +383,7 @@ fn link(id: u8, label: commonfabric_core_kernel::TimedLabel) -> Datum {
 }
 
 /// The rest of the row arrives, and what it links to. In the place of the field is
-/// the same as for a value that the row lacks, whatever the value is.
+/// the same reason whatever the value is. A value that the row lacks has another.
 #[test]
 fn either_clearance_can_withhold_a_field_alone() {
     let mut f = Fixture::new();
@@ -410,8 +410,16 @@ fn either_clearance_can_withhold_a_field_alone() {
     let field = &lacking.support[&key(3)].fields[&KEY.0];
     assert_eq!(field.reason, Some(UnavailableReason::Error));
     assert_eq!(field.value, None);
-    for packed in packed {
-        assert_eq!(packed, lacking);
+    for (n, mut output) in packed.into_iter().enumerate() {
+        let fields = &mut output.support.get_mut(&key(3)).unwrap().fields;
+        let withheld = fields.insert(KEY.0, field.clone()).unwrap();
+        assert_eq!(withheld.reason, Some(UnavailableReason::Refused));
+        assert_eq!(withheld.value, None);
+        // Only the person who was refused may read the reason (VIEW-83).
+        let viewer = if n % 2 == 0 { "reader" } else { "other" };
+        let reader = Atom::User(viewer.into());
+        assert_eq!(withheld.labels[0].confidentiality, [[reader]]);
+        assert_eq!(output, lacking);
     }
 }
 
@@ -430,6 +438,7 @@ fn a_child_does_not_take_a_field_that_did_not_arrive_for_an_available_one() {
         }
         let image = [((VIEW, 0), f.pack("other", "other").unwrap())].into();
         let mut first = baseline(&f.parent);
+        first.session.principal = "other".into();
         first.rows.clear();
         first.plans.push(PlanBytes {
             hash: f.child.verified().hash(),
@@ -451,7 +460,7 @@ fn a_child_does_not_take_a_field_that_did_not_arrive_for_an_available_one() {
     }
 }
 
-/// Who asks for a field by name gets it or a refusal.
+/// Who asks for a field by name gets it or the reason that it is refused.
 #[test]
 fn a_field_asked_for_by_name_is_refused_to_who_may_not_read_it() {
     let mut f = Fixture::new();
@@ -459,7 +468,9 @@ fn a_field_asked_for_by_name_is_refused_to_who_may_not_read_it() {
     let target = f.world.rows.get_mut(&key(3)).unwrap();
     target.fields.get_mut(&KEY).unwrap().label = label;
     for (viewer, display) in [("reader", "other"), ("other", "reader")] {
-        assert_eq!(f.named(viewer, display, KEY), Err(Refusal::Refused));
+        let row = f.named(viewer, display, KEY).unwrap();
+        assert_eq!(row.fields[&KEY.0].reason, Some(UnavailableReason::Refused));
+        assert_eq!(row.fields[&KEY.0].value, None);
         let row = f.named(viewer, display, COUNT).unwrap();
         assert_eq!(row.fields.keys().copied().collect::<Vec<_>>(), [COUNT.0]);
     }
@@ -514,7 +525,7 @@ fn a_withheld_field_names_no_row_and_is_not_absent() {
     assert!(!packed[0].support.contains_key(&key(1)));
     for field in [COUNT, LINKS] {
         let field = &packed[0].support[&key(3)].fields[&field.0];
-        assert_eq!(field.reason, Some(UnavailableReason::Error));
+        assert_eq!(field.reason, Some(UnavailableReason::Refused));
         assert_eq!(field.value, None);
         assert!(field.references.is_empty());
     }
@@ -685,7 +696,7 @@ fn a_nested_label_withholds_the_field_and_traversal_stops_there() {
     assert_eq!(packed[0], packed[1]);
     assert!(!packed[0].support.contains_key(&key(1)));
     let fields = &packed[0].support[&key(3)].fields;
-    assert_eq!(fields[&LINKS.0].reason, Some(UnavailableReason::Error));
+    assert_eq!(fields[&LINKS.0].reason, Some(UnavailableReason::Refused));
     assert!(fields[&LINKS.0].references.is_empty());
     assert_eq!(fields[&KEY.0].reason, None);
 }

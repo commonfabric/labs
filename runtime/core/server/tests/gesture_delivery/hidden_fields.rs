@@ -53,8 +53,6 @@ const FIELDS: [(&str, &str, &str); 3] = [
     ),
 ];
 
-const LOST: &str = "This page does not exist, or you cannot open it.";
-
 /// The same page, served by the engine and by the directory.
 fn pages((field, hint, shown): (&str, &str, &str), body: &str) -> [CompiledPlan; 2] {
     let owner = format!("{:?}", socket::key(1).did().to_string());
@@ -146,27 +144,25 @@ async fn a_drawn_pattern_shows_what_a_person_may_read_of_a_row() {
     }
 }
 
-/// A pattern that reads the field loses its place, and the one beside it does not.
-/// An optional value is not shown as absent.
+/// A pattern that reads the field says so where it shows the value, and shows
+/// nothing where the value decides. An optional value is not shown as absent.
 #[tokio::test]
-async fn a_drawn_pattern_that_reads_a_withheld_field_is_left_out_alone() {
+async fn a_drawn_pattern_that_reads_a_withheld_field_shows_the_rest() {
     for field in FIELDS {
         for reads in ["Hint", "Mixed"] {
             let body = format!("<Line note={{note}} /><{reads} note={{note}} />");
             for plan in pages(field, &body) {
                 let mut app = Harness::everyone_writes(plan, &[1, 3]).await;
                 fire(&mut app, 0, "Add").await;
-                let owner = if reads == "Hint" {
-                    "secret 1"
+                let (owner, other) = if reads == "Hint" {
+                    ("secret 1", "Not shown to you")
                 } else {
-                    "textset"
+                    ("textset", "text")
                 };
                 for _ in 0..2 {
                     assert_eq!(texts(app.view(0), "i"), [owner], "{field:?} {reads}");
                     assert_eq!(texts(app.view(1), "b"), ["text"], "{field:?} {reads}");
-                    assert!(texts(app.view(1), "i").is_empty(), "{field:?} {reads}");
-                    let place = texts(app.view(1), "section");
-                    assert_eq!(place, [format!("text{LOST}")], "{field:?} {reads}");
+                    assert_eq!(texts(app.view(1), "i"), [other], "{field:?} {reads}");
                     app.reload(1).await;
                 }
                 app.shutdown().await;
@@ -216,7 +212,7 @@ async fn a_drawn_pattern_shows_a_row_without_the_evidence_of_a_field() {
     for plan in pages((&field, hint, shown), body) {
         let mut app = Harness::everyone_writes(plan, &[1, 3]).await;
         fire(&mut app, 0, "Add").await;
-        for (person, hint) in [(0, &["secret 1"][..]), (1, &[])] {
+        for (person, hint) in [(0, &["secret 1"][..]), (1, &["Not shown to you"])] {
             app.reload(person).await;
             assert_eq!(texts(app.view(person), "b"), ["text"]);
             assert_eq!(texts(app.view(person), "i"), hint);

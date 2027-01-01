@@ -10404,6 +10404,73 @@ fn viewer_role_is_private_to_view_evaluation() {
     );
 }
 
+// LANG-92: a view can ask about any value whether its viewer may read it.
+#[test]
+fn a_view_asks_whether_a_value_of_any_type_is_refused() {
+    use commonfabric_core_ir::plan::{Operation, UnavailableReason};
+    let (_, plan) = accepted(&request(
+        r#"
+        import {isRefused, pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+        type Item = {name: string; price: number; sold: boolean; note?: string};
+        export default pattern((s: PatternState<{title: string; items: Default<Item[], []>}>) => ({
+            [UI]: <div title={isRefused(s.title) ? "Private" : s.title}>
+                {s.items.map((item) => <p>
+                    {isRefused(item.price) ? "Ask" : item.price}
+                    {isRefused(item.note) ? "Private" : item.note}
+                    {isRefused(item.sold) && <b>{item.name}</b>}
+                    {isRefused(item.price * 2) ? "Unknown" : item.price * 2}
+                </p>)}
+            </div>
+        }));"#,
+    ));
+    let asked = plan
+        .functions
+        .iter()
+        .flat_map(|function| &function.body.instructions)
+        .filter(|instruction| {
+            matches!(
+                instruction.operation,
+                Operation::ReasonIs {
+                    reason: UnavailableReason::Refused,
+                    ..
+                }
+            )
+        });
+    assert!(asked.count() >= 5);
+}
+
+// VIEW-83: the reason that only its reader may know is told apart from that of a
+// stored field.
+#[test]
+fn an_export_that_only_a_field_can_refuse_is_known() {
+    let (_, plan) = accepted(&request(
+        r##"
+        import {myRole, pattern, principalOf, type InstanceRef, type PatternState, type Wish} from "@commonfabric/pattern-language";
+        type State = {
+            text: string; other?: InstanceRef<{title: string}>;
+            offered: Wish<string, "home", "offered">;
+        };
+        const loud = (text: string) => text + "!";
+        export default pattern((s: PatternState<State>) => ({
+            field: s.text,
+            computed: loud(s.text),
+            role: s.other === undefined ? "none" : myRole(s.other),
+            author: principalOf(s.text, "authored-by"),
+            title: s.other === undefined ? "none" : s.other.title,
+            wished: s.offered,
+        }));"##,
+    ));
+    let only_fields = plan
+        .interface
+        .outputs
+        .iter()
+        .filter(|(view, _)| plan.refuses_only_fields(**view))
+        .map(|(_, output)| String::from_utf16(&output.name.current.to_utf16()).unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected = ["computed", "field"].map(String::from);
+    assert_eq!(only_fields, expected.into());
+}
+
 // T-PLAN-25, the row of PLAN-101 for a window, and PLAN-102
 #[test]
 fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {

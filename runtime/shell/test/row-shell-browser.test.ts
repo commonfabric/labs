@@ -661,6 +661,15 @@ async function recordPage(page: Page) {
     page.evaluate(() => Reflect.get(globalThis, "shown") as string[]);
 }
 
+/** Waits until the server has answered each press and the page shows the result. */
+function settled(page: Page) {
+  return page.evaluate(() =>
+    (globalThis as typeof globalThis & {
+      commonfabric: { viewSettled(): Promise<void> };
+    }).commonfabric.viewSettled()
+  );
+}
+
 /** The time between each connection and the one before it, in milliseconds. */
 function gaps(opened: number[]) {
   return opened.slice(1).map((time, i) => time - opened[i]);
@@ -953,6 +962,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await page.getByText("Task 1: 0").waitFor();
         await add.click();
         await page.getByText("Task 2: 0").waitFor();
+        await settled(page);
 
         let drawing: Uint8Array<ArrayBuffer> | undefined;
         let old: Uint8Array<ArrayBuffer> | undefined;
@@ -976,6 +986,8 @@ describe("a page without its first content", { ignore: unavailable }, () => {
           // the new row has the number of the pressed one.
           await add.click();
           await page.getByText("Task 3: 0").waitFor();
+          // Without the new row on the server, the old drawing would be right.
+          await settled(page);
           old = drawing;
         }
         expect(drawing).toBeDefined();
@@ -1141,11 +1153,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       });
       await page.reload();
       await add.waitFor();
-      await page.evaluate(() =>
-        (globalThis as typeof globalThis & {
-          commonfabric: { viewSettled(): Promise<void> };
-        }).commonfabric.viewSettled()
-      );
+      await settled(page);
       await page.route("**/.well-known/cf-server", async (route) => {
         await found.promise;
         await route.continue();
@@ -1346,19 +1354,13 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await page.getByRole("button", { name: "Add item" }).click();
       };
       const item = (title: string) => page.locator(`p:text-is("${title}")`);
-      const settled = () =>
-        page.evaluate(() =>
-          (globalThis as typeof globalThis & {
-            commonfabric: { viewSettled(): Promise<void> };
-          }).commonfabric.viewSettled()
-        );
       const message = page.getByText(
         "The action may or may not have been saved.",
       );
 
       await input.pressSequentially("Milk");
       await page.locator('span:text-is("Milk")').waitFor();
-      await settled();
+      await settled(page);
       // The next action that the page sends to the pattern is the press.
       const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
       const before = actions.length;
@@ -1375,7 +1377,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       await isPress.promise;
       await message.waitFor();
       await item("Milk").waitFor();
-      await settled();
+      await settled(page);
       // The page took back what it had predicted, so the draft is there again.
       expect(await input.inputValue()).toBe("Milk");
       await add("Bread");
@@ -1388,7 +1390,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       await sockets[0].close();
       await add("Eggs");
       await item("Eggs").waitFor();
-      await settled();
+      await settled(page);
       expect(opened).toHaveLength(2);
       expect(asked).toBe(1);
       expect(await page.locator("section > p").allTextContents())
@@ -2848,6 +2850,39 @@ export default pattern((s:PatternState<Open>)=>({
         await refusal.waitFor();
         expect(await refusal.innerText()).toBe("The pattern says: Not today");
         await inSight(refusal);
+      },
+    );
+  });
+
+  it("takes no input in a control whose text the person may not see, until they may", async () => {
+    await exerciseInstance(
+      new URL("./withheld-controls.fixture.tsx", import.meta.url),
+      async (page) => {
+        const note = page.getByText("Not shown to you");
+        await note.first().waitFor();
+        const names = [
+          "cf-input input",
+          "cf-textarea textarea",
+          "select",
+          "cf-checkbox",
+          "main > input",
+          "main > textarea",
+        ];
+        const fields = names.map((name) => page.locator(name).first());
+        for (const field of fields) {
+          await field.evaluate((element: HTMLElement) => element.focus());
+          await page.keyboard.type("p ");
+        }
+        await page.getByRole("button", { name: "Pear" }).click();
+        await page.locator('p:text-is("pear")').waitFor();
+        // Only the button wrote.
+        await page.locator('h2:text-is("1 writes")').waitFor();
+        expect(await note.count()).toBe(0);
+        for (const field of fields) expect(await field.isEnabled()).toBe(true);
+        expect(await fields[0].inputValue()).toBe("pear");
+        await fields[0].press("End");
+        await fields[0].pressSequentially("s");
+        await page.locator('p:text-is("pears")').waitFor();
       },
     );
   });

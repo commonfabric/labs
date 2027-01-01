@@ -2030,7 +2030,8 @@ async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
         let shown = read_rows(&mut spaces.tab, spaces.view, field).await;
         assert_value(&shown, Value::Number(1f64.to_bits()));
         for reader in [&mut spaces.owner, &mut other] {
-            assert_hidden(reader, spaces.view, field).await;
+            let stored = Value::Number(1f64.to_bits());
+            assert_value_withheld(reader, spaces.view, field, &stored).await;
         }
     }
     // `checked` and `signed` accept only a value with the certificate of `approved`,
@@ -2270,8 +2271,9 @@ async fn a_called_verb_can_create_an_instance_that_only_the_caller_reads() {
     let text = export(&shape, "text").id;
     let shown = read_rows(&mut spaces.tab, letter, text).await;
     assert_value(&shown, Value::text(&"Hello".into()));
+    // The owner of the space opens the letter, and does not receive its text.
     let owner = answered(&mut spaces.owner, letter, text).await;
-    assert!(matches!(owner, ServerMessage::Refusal(_)), "{owner:?}");
+    super::instance_bindings::assert_withheld(owner, "Hello");
     spaces.stop().await;
 }
 
@@ -2853,7 +2855,8 @@ async fn a_call_with_a_write_keeps_the_limits_of_the_value_it_sends() {
     let field = |name| export(&spaces.board_shape, name).id;
     let count = read_rows(&mut reader, spaces.board, field("n")).await;
     assert_value(&count, Value::Number(0f64.to_bits()));
-    assert_hidden(&mut reader, spaces.board, field("kept")).await;
+    let kept = Value::Number(5f64.to_bits());
+    assert_value_withheld(&mut reader, spaces.board, field("kept"), &kept).await;
     spaces.stop().await;
 }
 

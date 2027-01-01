@@ -93,6 +93,7 @@ pub struct Element {
     pub text: String,
     pub attributes: BTreeMap<String, String>,
     pub value: String,
+    pub disabled: bool,
 
     /// The row that a `cf-drag-source` holds.
     #[serde(default)]

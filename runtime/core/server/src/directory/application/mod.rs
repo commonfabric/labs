@@ -2403,24 +2403,19 @@ impl Execution<'_> {
                 dependencies.extend(reference.role_lenders.iter().map(|id| *id.as_bytes()));
                 let label = reference
                     .label(&did(&actor.0))
-                    .filter(|_| !reference.expired(policy.time));
+                    .filter(|_| reference.live(policy.time));
+                // The value keeps its label in the reader's world, and only what
+                // reads it goes without it (VIEW-83).
                 if root_read {
-                    // Only a wish that reads this field goes without it.
                     if label.is_none_or(|label| home_only && !clearance.allows(&label)) {
                         reference.withhold()?;
                     }
-                } else if !label.is_some_and(|label| admits(&label)) {
+                } else if label.is_none() {
                     return None;
                 }
                 references.insert(input, reference);
             } else {
-                inputs::readable(binding, &store, admits, || {
-                    let Some(lock) = inputs::stored_lock(installed.lock.as_deref()) else {
-                        return false;
-                    };
-                    let columns = input_columns(plan, &lock, &bindings);
-                    inputs::keeps_readers(plan, columns.as_ref().and_then(|c| c.get(&input)))
-                })?;
+                inputs::readable(binding, &store, admits)?;
             }
         }
         let uses_roles = !configured && inputs::uses_roles(plan);

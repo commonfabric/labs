@@ -2,7 +2,7 @@
 //! or that are bound to it.
 
 use super::{
-    instance_bindings::{database, instance, pattern, upgrade},
+    instance_bindings::{database, instance, pattern, upgrade, withholds},
     part_lookups::{Tab, call, send, times},
     *,
 };
@@ -572,15 +572,16 @@ async fn a_page_hides_a_private_field_of_a_returned_line() {
             room.call("keep", "card", Argument::Handle(card.1)).await;
         }
 
-        for (person, private) in [(1, Some(1)), (2, None)] {
+        for (person, private) in [(1, 1), (2, 0)] {
             let case = format!("{shared} {person}");
             let open = room.seen(person, room.app, "open").await;
             let open = open.expect(&case);
             assert_eq!(times(&open, "open text"), 1, "{case}");
             assert_eq!(times(&open, "closed text"), 0, "{case}");
             let closed = room.seen(person, room.app, "closed").await;
-            let closed = closed.map(|closed| times(&closed, "closed text"));
-            assert_eq!(closed, private, "{case}");
+            let closed = closed.expect(&case);
+            assert_eq!(times(&closed, "closed text"), private, "{case}");
+            assert_eq!(withholds(&closed, false), person == 2, "{case}");
         }
     }
 }
@@ -599,7 +600,10 @@ async fn a_page_hides_a_private_line_that_a_card_returns() {
     for (name, text) in [("open", "closed text"), ("counts", "1 lines")] {
         let read = room.seen(1, room.app, name).await.expect(name);
         assert_eq!(times(&read, text), 1, "{name}");
-        assert_eq!(room.seen(2, room.app, name).await, None, "{name}");
+        // They learn that something is withheld, as they would without a line.
+        let other = room.seen(2, room.app, name).await.expect(name);
+        assert!(withholds(&other, false), "{name}");
+        assert_eq!(times(&other, text), 0, "{name}");
     }
     // The card itself gives its lines as references, and the same people get them.
     assert!(room.seen(1, card, "texts").await.is_some());

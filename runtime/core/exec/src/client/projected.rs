@@ -340,7 +340,9 @@ fn hidden_region(
                     default,
                 } => {
                     let selected = |row: &crate::eval::OutputRow| {
+                        // A selector without a value shows no arm.
                         let value = row.fields()?.get(&def.holes[selector].field.0);
+                        let value = value.filter(|value| value.reason().is_none());
                         Ok(value.map(|value| render::selected(value, arms, *default)))
                     };
                     let hidden: Vec<_> = if id != template {
@@ -751,6 +753,11 @@ impl Windows {
                 return Err(Refusal::Missing);
             };
             let fields = row.fields()?;
+            // A reference that is withheld or unavailable leaves its slot empty.
+            let shown = |field: FieldId| {
+                let value = fields.get(&field.0)?;
+                (!value.withheld() && !value.empties_child()).then_some(value)
+            };
             let mut parent_slot = SlotRef {
                 instance: owner.clone(),
                 slot: m.slot,
@@ -763,7 +770,7 @@ impl Windows {
                 TemplateNode::Application { sub_plan, bindings } => {
                     let site = &host.sub_plans[sub_plan];
                     if let Some(field) = reference {
-                        let Some(reference) = fields.get(&field.0) else {
+                        let Some(reference) = shown(field) else {
                             continue;
                         };
                         let reference = match &*reference.value {
@@ -815,7 +822,7 @@ impl Windows {
                     interface, member, ..
                 } => {
                     let field = definition.holes[member].field;
-                    let Some(value) = fields.get(&field.0) else {
+                    let Some(value) = shown(field) else {
                         continue;
                     };
                     if self::member(value) != Some(m.instance) {

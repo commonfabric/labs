@@ -6,13 +6,19 @@ use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, comp
 /// Returns the page of a pattern with a list `s.items` and some handlers.
 /// `body` is what it draws.
 fn page_of(body: &str) -> Page {
+    page_with("", body)
+}
+
+/// Returns such a page of which the state also has `fields`.
+fn page_with(fields: &str, body: &str) -> Page {
     let source = r#"
-import {type Default, type BlobRef, handler, type InstanceRef, members, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
+import {type Confidential, type Default, type BlobRef, handler, type InstanceRef, members, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
 interface Item { title: string; done: Default<boolean, false>; counter?: InstanceRef<{ value: number }>; }
 interface State {
   items: Default<Item[], []>;
   address: Default<string, "">;
   draft: PerSession<Default<string, "">>;
+  FIELDS
 }
 const toggle = handler<{ item: Item }, State>(({ item }, s) => {
   if (s.items.includes(item)) item.done = !item.done;
@@ -35,6 +41,7 @@ export const Entry = pattern((s: PatternState<State>) => {
   const find = name(s);
   return { [UI]: <main>BODY</main> };
 });"#
+        .replace("FIELDS", fields)
         .replace("BODY", body);
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
@@ -107,6 +114,19 @@ fn a_link_finishes_the_page_but_only_its_own_view_needs_that() {
         linked.map(|view| view.needs.clone()).collect::<Vec<_>>(),
         [BTreeSet::from([Need::Destination])]
     );
+}
+
+#[test]
+fn a_field_with_declared_readers_finishes_the_page() {
+    let note = r#"note: Confidential<Default<string, "">, readonly [{
+        type: "https://commonfabric.org/cfc/atom/User"; subject: "did:key:owner" }]>;"#;
+    let page = page_with(
+        note,
+        "<p>{s.note}</p>{s.items.map((item) => <p>{item.title}</p>)}",
+    );
+    assert_eq!(page.finished, [Finished::Private].into());
+    let needs: Vec<_> = page.views.values().map(|view| &view.needs).collect();
+    assert!(needs.contains(&&[Need::Private].into()), "{needs:?}");
 }
 
 #[test]

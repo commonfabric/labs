@@ -14,7 +14,7 @@ use crate::{
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Reference, Refusal, VerifiedPlan, World,
-    cfc::{PartPolicies, Session, meets_requirements},
+    cfc::{PartPolicies, Session, withhold_unmet},
     client::projected::{self, Owner},
     eval::{OutputRow, left_out},
 };
@@ -762,7 +762,6 @@ fn mount(
             let (mut values, relations) =
                 captured(eval, &child, row, &captures, configured, labels)?;
             // A position whose child has a failed input shows nothing (LANG-92).
-            // A value below what the child requires is one (LABEL-92).
             let own = match parts.policies.entry(hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
@@ -840,11 +839,11 @@ fn mount(
                     commonfabric_core_exec::eval::constant_datum(value, &label),
                 );
             }
-            if values.values().any(|value| value.reason().is_some())
-                || !meets_requirements(&child, own.floors(), &values, labels)
-            {
+            // The child stays without an input that its viewer may not read.
+            if values.values().any(Datum::empties_child) {
                 return Some(());
             }
+            withhold_unmet(&child, own.floors(), &mut values, labels);
             next = trail.application();
             if next.is_none() {
                 source.places().leave(views::Undrawn {
@@ -1264,19 +1263,15 @@ fn captured(
         let value = match *binding {
             Capture::Column { field } => row.field(field).ok()?.clone(),
             Capture::Input { input } => {
-                let value = eval.input(input, labels).ok()?;
+                let value = eval.passed_input(input, labels).ok()?;
                 if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
                     && !matches!(
                         child.types[child.inputs.get(&id)?.ty.0 as usize],
                         TypeDef::Reference { .. }
                     )
                 {
-                    let mut datum = eval.world.rows.get(row)?.fields.get(field)?.clone();
-                    let by = labels.observed(&value.label).ok()?;
-                    datum.label = labels
-                        .passed_on(&[&datum.label], commonfabric_core_kernel::LedBy::Data(&by))
-                        .ok()?;
-                    datum
+                    let place = (row, *field);
+                    eval.passed_field(place, &value.label, labels).ok()?
                 } else {
                     value
                 }
@@ -1374,7 +1369,11 @@ fn application(
     // adds its confidentiality to each member, as it does for a member the child
     // reads in a function.
     for (&id, member) in &child.interface.member_inputs {
-        let Some(instance) = values.get(&member.instance) else {
+        // The child goes on without an instance that its viewer may not know.
+        let Some(instance) = values
+            .get(&member.instance)
+            .filter(|v| v.reason().is_none())
+        else {
             continue;
         };
         let named = match &*instance.value {

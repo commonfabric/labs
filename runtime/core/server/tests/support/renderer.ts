@@ -85,6 +85,7 @@ function paint(batch: SubmitResult) {
       text: element.textContent,
       attributes: Object.fromEntries(element.attributes),
       value: element.value,
+      disabled: Reflect.get(element, "disabled") === true,
       events: [...element.listeners.keys()],
       cell: Reflect.get(element, "cell"),
     })),

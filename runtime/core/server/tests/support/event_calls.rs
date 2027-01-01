@@ -332,11 +332,11 @@ impl Shelves {
         );
     }
 
-    async fn hides(&self, viewer: u8, on: Space, name: &str) {
+    async fn hides(&self, viewer: u8, on: Space, name: &str, value: &str) {
         let view = self.shelf.views.active[&format!("entry#Page.{name}")];
         let mut viewer = self.server.connect(viewer).await;
         let shown = read(&mut viewer, on, view, vec![], None).await;
-        assert!(matches!(shown, ServerMessage::Refusal(_)), "{shown:?}");
+        instance_bindings::assert_withheld(shown, value);
     }
 
     /// Nothing of the event is stored in any of the instances.
@@ -1028,10 +1028,10 @@ async fn what_a_bounded_agent_states_and_chooses_keeps_its_bound_in_the_called_i
         .await;
     shelves.shows(OTHER, shelves.a, "notes", "[stated]").await;
     shelves.shows(OWNER, shelves.a, "secret", "stated").await;
-    shelves.hides(OTHER, shelves.a, "secret").await;
+    shelves.hides(OTHER, shelves.a, "secret", "stated").await;
     shelves.shows(OTHER, shelves.b, "notes", "[chosen]").await;
     shelves.shows(OWNER, shelves.b, "secret", "chosen").await;
-    shelves.hides(OTHER, shelves.b, "secret").await;
+    shelves.hides(OTHER, shelves.b, "secret", "chosen").await;
     shelves.server.stop().await;
 }
 
@@ -1180,10 +1180,8 @@ async fn what_called_and_new_instances_store_in_a_private_place_belongs_to_the_p
             String::from_utf8_lossy(&shown)
         );
         let shown = read(&mut reader, page, view, vec![], None).await;
-        assert!(
-            matches!(shown, ServerMessage::Refusal(_)),
-            "{verb}: {shown:?}"
-        );
+        let wish = &wishes[1..wishes.find(',').unwrap()];
+        instance_bindings::assert_withheld(shown, wish);
     }
     server.stop().await;
 }

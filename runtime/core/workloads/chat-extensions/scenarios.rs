@@ -230,7 +230,9 @@ fn participant_events() {
         space.output(&t.decl(), &body, "Cy", "summary").unwrap(),
         text("Lunch on Friday")
     );
-    assert!(space.output(&t.decl(), &body, "Dan", "summary").is_err());
+    let withheld = Value::Reason(UnavailableReason::Refused);
+    let shown = space.output(&t.decl(), &body, "Dan", "summary");
+    assert_eq!(shown.unwrap(), withheld);
     let task = Program::load(&mut store, "task");
     let make = |s: &mut Space, title: &str| {
         s.create(
@@ -695,7 +697,9 @@ fn shared_and_private_note() {
                 .may_receive_presence(&mut space.labels, f.session.clearance(), input),
             !private
         );
-        assert_eq!(space.output(&d, &state, "Cy", "activity").is_err(), private);
+        let activity = space.output(&d, &state, "Cy", "activity").unwrap();
+        let withheld = Value::Reason(UnavailableReason::Refused);
+        assert_eq!(activity == withheld, private);
         let comment = created(&submitted.unwrap());
         check_draft(&mut space, &state, "Bea", "");
         let range = d.field(comment.relation, "range").unwrap();

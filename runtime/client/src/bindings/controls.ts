@@ -198,6 +198,9 @@ export function registerRowControls() {
     set buttonText(text: string) {
       this.#button.textContent = text;
     }
+    get disabled() {
+      return this.#input.disabled;
+    }
     set disabled(value: boolean) {
       this.#input.disabled = value;
       this.#button.disabled = value;

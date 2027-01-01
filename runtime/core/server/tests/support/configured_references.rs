@@ -1129,8 +1129,8 @@ async fn each_row_shows_a_field_of_its_own_instance() {
     }
 }
 
-/// A person who may not read which pattern was offered gets no page that shows it,
-/// as with any other private value. The names of the offers stay readable.
+/// A person who may not read which pattern was offered gets a page without it, as
+/// with any other private value. The names of the offers stay readable.
 #[tokio::test]
 async fn a_private_offer_is_painted_only_for_its_reader() {
     let mut room = Room::new().await;
@@ -1163,11 +1163,17 @@ async fn a_private_offer_is_painted_only_for_its_reader() {
     let mut reader = room.server.connect(2).await;
     let page = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
     let page = open_view(&mut reader, page).await;
-    let ServerMessage::Refusal(page) = page else {
+    // The place of the offer is empty, and the rest of the page opens.
+    let ServerMessage::First(page) = page else {
         panic!("{page:?}")
     };
-    // The page shows a private value without a guard, so it is unavailable.
-    assert_eq!(page.reason, Refusal::NotFound);
+    for part in [
+        &page.rows,
+        &page.support_rows,
+        &page.dictionaries.identifiers,
+    ] {
+        assert_eq!(times(part, "Reds"), 0);
+    }
     let names = lock.views.active["entry#Page.names"];
     let names = rows(&mut reader, *app, names, None).await;
     assert_eq!(texts.map(|text| times(&names, text)), [1, 0]);
@@ -1819,10 +1825,9 @@ async fn a_page_keeps_the_label_of_a_pattern_that_it_cannot_show() {
         assert_eq!(room.page(&["one: 1"]).await, [1]);
         let url = format!("ws://{}/ws", room.server.addr);
         let other = socket::authenticate_url(url, 2).await;
-        match Tab::attempt(other, app, &lock).await {
-            Ok((_, page)) => assert_eq!((drawn, times(&page, "one: 1")), ("", 1)),
-            Err(reason) => assert_eq!((drawn, reason), ("<e.kind/>", Refusal::Refused)),
-        }
+        let page = Tab::attempt(other, app, &lock).await.map(|(_, page)| page);
+        let page = page.expect("the page without the private pattern");
+        assert_eq!(times(&page, "one: 1"), 1, "{drawn}");
         let (room, after) = kept(room).await;
         assert_eq!(after, before);
         room.server.stop().await;

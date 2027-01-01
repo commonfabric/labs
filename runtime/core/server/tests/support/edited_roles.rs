@@ -10,7 +10,7 @@ use super::{
     cross_space_verbs::{described, holds},
     instance_bindings::{
         address, bind_input, database, instance, open, open_view, owned_page, pattern,
-        private_space, removes, text,
+        private_space, removes, text, withholds,
     },
     roles::{agent, agent_with},
     *,
@@ -156,6 +156,8 @@ async fn updates_until(tab: &mut Socket, words: &str) -> usize {
 
 /// Whether an open page loses its notes, because it ends or because the server takes
 /// them away.
+/// Whether an open page loses a value: the server ends the page, removes the row
+/// or says that the value is withheld.
 async fn loses(tab: &mut Socket) -> bool {
     while let Ok(Some(Ok(message))) = timeout(LIMIT, tab.next()).await {
         let Message::Binary(bytes) = message else {
@@ -165,7 +167,8 @@ async fn loses(tab: &mut Socket) -> bool {
             return true;
         }
         let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
-        if !ended.is_empty() || frame.deltas.iter().any(|d| removes(&d.delta)) {
+        let mut deltas = frame.deltas.iter();
+        if !ended.is_empty() || deltas.any(|d| removes(&d.delta) || withholds(&d.delta, true)) {
             return true;
         }
     }

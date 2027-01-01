@@ -147,9 +147,9 @@ pub fn event(
     Ok(())
 }
 
-/// With `isolated`, a failure passes in place of a value of any type. Only the
-/// read of a view may set it, since each use of the value then fails too.
-pub(super) fn check_bound(
+/// With `isolated`, a failure passes in place of a value of any type. Only a
+/// view may set it, since each use of the value then fails too.
+pub(crate) fn check_bound(
     plan: &ExecutablePlan,
     ty: TypeId,
     value: &Datum,

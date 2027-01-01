@@ -2858,11 +2858,29 @@ async fn a_delegate_fetches_only_from_the_spaces_that_its_session_covers() -> Ho
     let fetched = host.fetch(&inside, &seen, &[]).await?;
     assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
 
-    // One that covers only the album's space cannot open a view of the file.
+    // One that covers only the album's space gets the view without the file.
     host.place = album;
     let mut outside = host.open_session(AuthorityCase::Within(host.home));
     let shown = host.answer(&mut outside, "picture").await?;
-    assert!(matches!(shown, ServerMessage::Refusal(_)), "{shown:?}");
+    let ServerMessage::First(shown) = shown else {
+        panic!("no first delivery: {shown:?}")
+    };
+    let changes = decode_projection(&shown.rows, false).unwrap();
+    let fields = changes.values().flatten().filter_map(|edit| match edit {
+        Edit::Update { fields, .. } => Some(fields),
+        _ => None,
+    });
+    let fields = fields
+        .flat_map(|f| f.values().flatten())
+        .collect::<Vec<_>>();
+    assert!(!fields.is_empty());
+    for field in fields {
+        assert_eq!(
+            field.reason,
+            Some(commonfabric_core_ir::plan::UnavailableReason::Refused)
+        );
+        assert_eq!(field.value, None);
+    }
     let fetched = host.fetch(&outside, &at, &[source]).await?;
     assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
     Ok(())

@@ -517,9 +517,9 @@ impl Machine<'_, '_, '_> {
         if matches!(op, BoolEq { .. } | EnumEq { .. }) {
             // A comparison with a value that is not available has no answer. In
             // a view it ends only its own expression (VIEW-79).
-            if left.reason().or(right.reason()).is_some() {
+            if let Some(reason) = left.reason().or(right.reason()) {
                 return Err(if self.isolated {
-                    Failure::unavailable()
+                    Failure::unavailable(reason)
                 } else {
                     Failure::invalid_value()
                 });
@@ -562,7 +562,7 @@ impl Machine<'_, '_, '_> {
                         // A site number alone names a pattern only in its own plan.
                         let (Some(a), Some(b)) = (self.pattern(*a), self.pattern(*b)) else {
                             return Err(if self.isolated {
-                                Failure::unavailable()
+                                Failure::unavailable(UnavailableReason::Error)
                             } else {
                                 Failure::invalid_value()
                             });
@@ -690,7 +690,9 @@ impl Machine<'_, '_, '_> {
                         Value::Array(members.map(|(_, row)| row).collect())
                     }
                     Err(_) if self.handler.is_some() => return Err(Failure::read_refused()),
-                    Err(_) if self.environment.partial => return Err(Failure::unavailable()),
+                    Err(reason) if self.environment.partial => {
+                        return Err(Failure::unavailable(reason));
+                    }
                     Err(reason) => Value::Reason(reason),
                 }
             }
@@ -702,10 +704,10 @@ impl Machine<'_, '_, '_> {
                 if *op == LibraryOpId::UNAVAILABLE
                     && let [value] = arguments.as_slice()
                     && let slot = frame.slot(*value)?
-                    && matches!(*self.peek(slot)?.value, Value::Reason(_))
+                    && let Value::Reason(reason) = *self.peek(slot)?.value
                 {
                     if self.environment.partial {
-                        return Err(Failure::unavailable());
+                        return Err(Failure::unavailable(reason));
                     }
                     self.datum(slot)?;
                     self.branch_on()?;
@@ -721,7 +723,7 @@ impl Machine<'_, '_, '_> {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
                             && !self.environment.partial
-                            && matches!(*kind, FailureKind::Unavailable) =>
+                            && matches!(*kind, FailureKind::Unavailable(_)) =>
                     {
                         self.branch_on()?;
                         return self.immutable_result(Value::Bool(true));
@@ -1017,6 +1019,13 @@ impl Machine<'_, '_, '_> {
                 // A row can lack the field, and a view then goes on without it.
                 let unavailable = match unavailable {
                     None => match self.read_field(key, *field, &link) {
+                        // Only the reader may read this answer. The read has
+                        // observed everything else.
+                        Ok(value) if value.withheld() => {
+                            self.operand(&value.label)?;
+                            self.branch_on()?;
+                            Some(UnavailableReason::Refused)
+                        }
                         // A delivered row holds the reason in place of the value.
                         Ok(value) => match *value.value {
                             Value::Reason(reason) => Some(reason),
@@ -1043,7 +1052,9 @@ impl Machine<'_, '_, '_> {
                 self.operand(&label)?;
                 match role {
                     Some(role) => crate::runtime::membership::role_value(role),
-                    None if self.environment.partial => return Err(Failure::unavailable()),
+                    None if self.environment.partial => {
+                        return Err(Failure::unavailable(UnavailableReason::Refused));
+                    }
                     None => Value::Reason(UnavailableReason::Refused),
                 }
             }
@@ -1518,12 +1529,12 @@ impl Machine<'_, '_, '_> {
                         if let Some(needed) = self.environment.needed_unread {
                             needed.set(true);
                         }
-                        return Err(Failure::unavailable());
+                        return Err(Failure::unavailable(UnavailableReason::Error));
                     }
                 } else if self.environment.partial {
                     // When painting a list of the tab, a missing state cannot
                     // tell us that a call is pending. Keep the server's answer.
-                    return Err(Failure::unavailable());
+                    return Err(Failure::unavailable(UnavailableReason::Error));
                 } else if let Some(pending) = &world.issues
                     && pending.rule == *rule
                     && !matches!(&*event.value, Value::Undefined)
@@ -1783,8 +1794,8 @@ impl Machine<'_, '_, '_> {
             native::disclosure(row, self.labels).ok_or_else(Failure::policy_unavailable)?;
         self.operand(&disclosure)?;
         // A prompt that could not be computed is not sent (VIEW-80).
-        if row.has_failure() {
-            return Err(Failure::unavailable());
+        if let Some(reason) = row.reason() {
+            return Err(Failure::unavailable(reason));
         }
         let mut label = self.operation_label()?;
         let reply = if Request::idle(payload) {

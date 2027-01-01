@@ -948,6 +948,22 @@ impl ExecutablePlan {
         self.reaches_member(views, passed, Block::reads_member)
     }
 
+    /// Whether only a stored field of this pattern can be refused to a reader of
+    /// `view`. A role, a list of members, a claim about an author, a wish and
+    /// another instance can be refused too, and their reasons have other labels.
+    pub fn refuses_only_fields(&self, view: ViewId) -> bool {
+        let passed = |input: &InputId| {
+            self.interface.member_inputs.contains_key(input)
+                || self.inputs.get(input).is_none_or(|i| i.wish.is_some())
+        };
+        !self.reaches_member([view], passed, |body| {
+            body.reads_viewer_role()
+                || body.reads_space_members()
+                || body.reads_member()
+                || body.contains_op(|op| matches!(op, Operation::PrincipalOf { .. }))
+        })
+    }
+
     /// Whether `views` read an input that `passed` accepts, or reach a function
     /// that `reads` accepts.
     fn reaches_member(

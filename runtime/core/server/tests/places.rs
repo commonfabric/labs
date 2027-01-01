@@ -104,9 +104,11 @@ async fn an_output_reads_alike_in_every_place() {
     let more = json!({ "notes": [{ "text": "two", "bold": true }, { "text": "three" }] });
     let steps = [
         scalar(Owner, "secret", json!("for the owner")),
+        // From its own page a person opens the output itself, so all of the view
+        // is withheld.
         read(Writer, "secret", json!(null))
             .missing(UnavailableReason::Refused)
-            .until(Refused(ReasonClass::NotFound), "1.5"),
+            .except(Alone, Refused(ReasonClass::NotFound), "1.6"),
         far_call(call(
             Writer,
             "write",
@@ -114,7 +116,7 @@ async fn an_output_reads_alike_in_every_place() {
         )),
         far_call(call(Agent, "write", more)),
         read(Reader, "notes", json!(["one", "**two**", "three"]))
-            .except(TwoNodes, Refused(ReasonClass::NotFound), "9.8")
+            .except(TwoNodes, Missing(UnavailableReason::Refused), "9.8")
             .except(TwoServers, Refused(ReasonClass::NotFound), "9.6 and 9.8"),
         look(Reader, "**two**")
             .except(TwoSpaces, Shown(NOT_DRAWN.into()), "12.3")
@@ -138,7 +140,7 @@ async fn a_stricter_label_closes_a_stored_value_in_every_place() {
     let hidden = |person| {
         read(person, "total", json!(null))
             .missing(UnavailableReason::Refused)
-            .until(Refused(ReasonClass::NotFound), "1.5")
+            .except(Alone, Refused(ReasonClass::NotFound), "1.6")
     };
     let steps = [
         far_call(call(Owner, "add", json!({"by": 7}))),

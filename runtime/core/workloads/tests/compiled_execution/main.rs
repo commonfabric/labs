@@ -1306,18 +1306,16 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
             ("seen", app.value(Value::Bool(false))),
         ],
     );
-    // The row of a note without that proof is not drawn. The other one is.
-    let only_task = |app: &mut Survey| {
-        let page = app.paint(&mut Default::default());
-        assert_eq!(owners(&page), [task.id]);
-        rendered(&page, number(7.));
-        let failed = page.iter().filter(|c| {
-            matches!(c, render::Command::Minimum { text: Some(shown), .. }
-                if *shown.value == text("This page does not exist, or you cannot open it."))
-        });
-        assert_eq!(failed.count(), 1);
+    // A title without the review is withheld, and the rest of its row stays.
+    let without_title = |app: &mut Survey| {
+        let shown = app.paint(&mut render::Composition::default());
+        assert_eq!(owners(&shown), [task.id, note.id]);
+        rendered(&shown, text("Review"));
+        rendered(&shown, text("Hello"));
+        let title = format!("{:?}", text("Memo"));
+        assert!(!format!("{shown:?}").contains(&title), "{shown:?}");
     };
-    only_task(&mut app);
+    without_title(&mut app);
     let title = app.field(note.relation, "title");
     let unrelated = app
         .labels
@@ -1335,7 +1333,7 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
         .unwrap()
         .fields
         .insert(title, Datum::new(text("Memo"), unrelated));
-    only_task(&mut app);
+    without_title(&mut app);
     app.world
         .rows
         .get_mut(&note)
@@ -4341,10 +4339,9 @@ fn t_client_25_principal_display_obeys_clearance() {
             integrity: vec![],
         })
         .unwrap();
-    assert_eq!(
-        app.try_paint(&mut render::Composition::default()).err(),
-        Some(Refusal::Refused)
-    );
+    // The page stays, and the element does not say whose name it holds.
+    let shown = app.try_paint(&mut render::Composition::default()).unwrap();
+    assert!(!format!("{shown:?}").contains("bob"), "{shown:?}");
 }
 
 #[test]

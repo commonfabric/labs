@@ -1344,7 +1344,8 @@ fn restrict(path: &std::path::Path, space: u8, readers: &[u8]) -> usize {
     count
 }
 
-/// Checks that the server refuses the signer the page and the file at `at`.
+/// Checks that the signer's page has no file, and that the server refuses the
+/// signer the file at `at`.
 async fn denied(page: &Page, signer: u8, at: &Json) {
     use commonfabric_core_server::protocol::{SubscribeMessage, ViewWindow};
     let (mut socket, token) = socket::open_engine(format!("ws://{}/ws", page.addr), signer).await;
@@ -1368,8 +1369,10 @@ async fn denied(page: &Page, signer: u8, at: &Json) {
         .send(Message::Binary(subscribe.encode().unwrap().into()))
         .await
         .unwrap();
-    let reply = socket::receive(&mut socket).await;
-    assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
+    let ServerMessage::First(first) = socket::receive(&mut socket).await else {
+        panic!("the page opens without the file")
+    };
+    assert_eq!(page.locations(&first.rows), [] as [Json; 0]);
     refused(page, token, at).await;
 }
 

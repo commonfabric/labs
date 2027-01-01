@@ -126,38 +126,49 @@ async fn a_row_shows_its_private_field_beside_an_element_for_public_data() {
         let mut app = Harness::everyone_writes(plan, &[1]).await;
         app.fire(0, click("Add")).await;
         assert_eq!(app.view(0).one("i").text, "secret");
-        assert!(app.receives(1, "Ada").await, "{body}");
-        assert!(app.refusal(2).await.is_some(), "{body}");
+        for (signer, own) in [(1, true), (2, false)] {
+            assert!(app.receives(signer, "Ada").await, "{body} {signer}");
+            assert_eq!(app.receives(signer, "secret").await, own, "{body} {signer}");
+        }
         app.shutdown().await;
     }
 }
 
 /// The order does not help where the private value decides whether the element
-/// is there at all, or in how many rows. The person with the note gets no page.
+/// is there at all, or in how many rows. The page opens, and the browser gives such
+/// an element no value (VIEW-83). One beside it that is always there gets its own.
 #[tokio::test]
-async fn an_element_that_a_private_value_brings_is_refused() {
-    for body in [
-        format!(r#"{{s.note !== "" && {BOARD}}}"#),
-        format!(r#"{{s.note !== "" && {BOARD}}}{BOARD}"#),
-        format!(r#"{BOARD}{{s.note !== "" && {BOARD}}}"#),
-        format!(r#"{{s.note === "" ? <i>none</i> : <div>{BOARD}</div>}}"#),
-        format!("{{s.notes.map((note) => <div><i>{{note.text}}</i>{COPY}</div>)}}"),
+async fn an_element_that_a_private_value_brings_gets_no_value() {
+    for (body, beside) in [
+        (format!(r#"{{s.note !== "" && {BOARD}}}"#), false),
+        (format!(r#"{{s.note !== "" && {BOARD}}}{BOARD}"#), true),
+        (format!(r#"{BOARD}{{s.note !== "" && {BOARD}}}"#), true),
+        (
+            format!(r#"{{s.note === "" ? <i>none</i> : <div>{BOARD}</div>}}"#),
+            false,
+        ),
+        (
+            format!("{{s.notes.map((note) => <div><i>{{note.text}}</i>{COPY}</div>)}}"),
+            false,
+        ),
     ] {
         // The page shows it once there is a name, which the other person adds.
         let body = format!("{{s.names.length > 0 && <div>{body}</div>}}");
         let plan = compile_modules(modules("PerUser", "CurrentPrincipal", &body));
         let mut app = Harness::install(plan, &[2, 1]).await;
         app.fire(1, click("Write")).await;
-        app.leave().await;
         app.fire(0, click("Add")).await;
-        assert!(app.refusal(1).await.is_some(), "{body}");
-        assert!(app.refusal(2).await.is_none(), "{body}");
+        app.reload(1).await;
+        assert_eq!(app.commands_hold(1, "Ada"), beside, "{body}");
+        let view = app.view(1);
+        let elements = view.all("cf-iframe").chain(view.all("cf-copy-button"));
+        assert_eq!(elements.count(), 1 + usize::from(beside), "{body}");
         app.shutdown().await;
     }
 }
 
-/// A person who may not read the note gets the same answer whether or not
-/// somebody wrote one, in either order.
+/// A person who may not read the note gets the same page whether or not somebody
+/// wrote one, in either order.
 #[tokio::test]
 async fn a_condition_on_a_private_value_tells_another_person_nothing() {
     let condition = r#"{s.note !== "" && <b>{s.note}</b>}"#;
@@ -169,7 +180,10 @@ async fn a_condition_on_a_private_value_tells_another_person_nothing() {
         for button in ["Add", "Write"] {
             let result = app.fire(0, click(button)).await;
             assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
-            answers.push(app.refusal(2).await);
+            let mut first = app.first(2).await;
+            first.positions = Default::default();
+            first.dictionaries.identifiers.fill(0);
+            answers.push(first);
         }
         assert_eq!(app.view(0).one("b").text, "secret");
         assert_eq!(answers[0], answers[1], "{body:?}");
@@ -177,9 +191,9 @@ async fn a_condition_on_a_private_value_tells_another_person_nothing() {
     }
 }
 
-/// An element for public data does not learn from a statement that did not fail
-/// whether there is a note: the page of its writer is refused with and without
-/// one.
+/// A statement that can fail only because of a private value makes the values of the
+/// page private. An element for public data gets none of them, although nothing
+/// failed. With a note, the statement fails and there is no page.
 #[tokio::test]
 async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_do() {
     let names = r#"const names = ["Ada"];"#;
@@ -188,7 +202,7 @@ async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_d
     let absent = r#"const seen = s.note === "" ? new Set<string>() : undefined;"#;
     let add = r#"if (seen !== undefined) seen.add("x");"#;
     let check = r#"if (s.note !== "") throw new Error("note");"#;
-    for (body, opens) in [
+    for (body, public) in [
         (format!("{names} {check}@@{team}"), false),
         (format!("{names} {absent} {add}@@{team}"), true),
         (format!("{names}@@{team}<i>{{s.note}}</i>"), true),
@@ -222,9 +236,16 @@ async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_d
                 r#"note: PerSpace<Private<Default<string, "">>>"#,
                 &format!("note: PerSpace<Private<Default<string, {note:?}>>>"),
             );
-            let app = Harness::unopened(compile_modules(modules), 1).await;
-            let refused = app.refusal(1).await;
-            assert_eq!(refused.is_none(), opens, "{note} {body} {refused:?}");
+            let plan = compile_modules(modules);
+            if !public && !note.is_empty() {
+                let app = Harness::unopened(plan, 1).await;
+                assert!(app.refusal(1).await.is_some(), "{note} {body}");
+                app.shutdown().await;
+                continue;
+            }
+            let mut app = Harness::install(plan, &[1]).await;
+            app.reload(0).await;
+            assert_eq!(app.commands_hold(0, "Ada"), public, "{note} {body}");
             app.shutdown().await;
         }
     }
