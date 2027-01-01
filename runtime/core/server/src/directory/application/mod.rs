@@ -2356,6 +2356,17 @@ impl Execution<'_> {
                 grant.limit.as_ref(),
             )
         });
+        // A subscription and its preview carry the labels through to the
+        // display. Use the evaluator's delivery mode for both readers.
+        let (clearance, as_person) =
+            if matches!(self.capture, Some(Capture::Window(_) | Capture::Preview)) {
+                (
+                    clearance.for_labeled_delivery(),
+                    as_person.map(commonfabric_core_kernel::Clearance::for_labeled_delivery),
+                )
+            } else {
+                (clearance, as_person)
+            };
         // The page that reads the root can hold a grant for its person's home alone,
         // and such a grant does not extend to the rows of this space.
         let home_only = root_read
