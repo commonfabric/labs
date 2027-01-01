@@ -7281,6 +7281,8 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/absent_lists.rs"]
 mod absent_lists;
+#[path = "support/branched_instances.rs"]
+mod branched_instances;
 #[path = "support/edited_roles.rs"]
 mod edited_roles;
 #[path = "support/editor_page_instances.rs"]

@@ -1744,6 +1744,12 @@ fn branch_snapshot_and_live_authority() {
     );
     assert!(b.get(&s, WRITER, &private, R, &[2; 32]).unwrap().is_none());
     assert_eq!(b.events()[0].arguments, event(3).arguments);
+    assert_eq!(b.events()[0].written, [(R, [2; 32]), (R, [3; 32])]);
+    let receipts = s
+        .read(|snapshot| Branch::receipt_events(snapshot, OWNER, 7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipts[0].written, b.events()[0].written);
     assert_eq!(b.effects()[0].payload, effect().payload);
     assert!(get(&s, 3).is_none());
     assert!(get(&s, 2).is_some());
@@ -2571,7 +2577,10 @@ fn embedded_branch_steps_recover_without_a_source_blob() {
             })
             .unwrap();
         let restored = Branch::open(&dest, WRITER, 7).unwrap();
-        assert_eq!(restored.events(), branch.events());
+        // The embedded entry pairs the original input with the captured row.
+        let mut expected = branch.events()[0].clone();
+        expected.written = vec![(R, local.id)];
+        assert_eq!(restored.events(), &[expected]);
         let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
         let recovered = restored
             .get(&dest, WRITER, &public, R, &local.id)

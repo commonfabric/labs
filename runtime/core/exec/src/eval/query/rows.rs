@@ -178,7 +178,7 @@ impl<'a> Read<'a, '_> {
     ) -> Result<Vec<Step<'a>>, Refusal> {
         let query = &self.evaluator.plan().queries[&id];
         let (params, _) = self.parameters(id, query, &[])?;
-        let demand = node_uses(query);
+        let demand = node_uses(self.evaluator.plan(), query);
         self.scope_legacy_guards(query, &demand)?;
         let mut lists = vec![Vec::new(); query.nodes.len()];
         if !is_empty {
@@ -211,7 +211,7 @@ impl<'a> Read<'a, '_> {
                 ..
             } = operator
             {
-                (values, inputs) = self.query_arrays(*function, sources, &lists)?;
+                (values, inputs) = self.query_arrays(*function, sources, &lists, false)?;
                 let (fixed, shared) = QueryArgument::split_shared(arguments);
                 guarded = self.append_arguments(&mut values, fixed, &params)?;
                 if !is_empty {
