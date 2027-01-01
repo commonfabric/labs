@@ -60,10 +60,56 @@ fn a_predictable_write_can_replace_an_earlier_press_only_if_it_sets_one_value() 
     }
 }
 
+/// A policy that asks who wrote a value.
+fn asks_for_evidence(plan: &mut ExecutablePlan) {
+    let policy = plan.policies.get_mut(&POLICY).unwrap();
+    policy.integrity = IntegrityExpr::Any { terms: vec![] };
+}
+
+/// The browser can check who may read a value. It cannot check who wrote it.
+#[test]
+fn a_policy_about_readers_alone_leaves_a_write_predictable() {
+    let mut plan = fixture();
+    let effects = &mut plan.handlers.get_mut(&HANDLE).unwrap().effects;
+    effects.creates.insert(RELATION);
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.policies.write_ceiling = Some(POLICY);
+    relation.policies.declared_floor = Some(POLICY);
+    relation.fields.get_mut(&FIELD).unwrap().floor = Some(POLICY);
+    assert!(admits(&plan));
+    asks_for_evidence(&mut plan);
+    assert!(!admits(&plan));
+
+    let atom = PolicyAtom {
+        kind: atom_kind::USER,
+        parameters: vec![],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    for declare in [
+        |policy: &mut PolicyDef, atom| policy.authorship = Some(atom),
+        |policy: &mut PolicyDef, atom| policy.represented_principal = Some(atom),
+        |policy: &mut PolicyDef, _| {
+            policy.authorized_writers = Some(Confidentiality {
+                clauses: Default::default(),
+            })
+        },
+    ] {
+        let policy = plan.policies.get_mut(&POLICY).unwrap();
+        policy.integrity = IntegrityExpr::None;
+        let plain = policy.clone();
+        declare(policy, atom.clone());
+        assert!(!admits(&plan));
+        plan.policies.insert(POLICY, plain);
+        assert!(admits(&plan));
+    }
+}
+
 #[test]
 fn a_write_through_an_input_must_fit_every_relation_of_its_row_type() {
     for parameter in [REF_PARAM, FIELD_PARAM] {
         let mut plan = fixture();
+        asks_for_evidence(&mut plan);
         let other = RelationId(1);
         plan.relations
             .insert(other, plan.relations[&RELATION].clone());
@@ -102,6 +148,7 @@ fn a_write_through_an_input_must_fit_every_relation_of_its_row_type() {
 #[test]
 fn a_write_to_a_named_relation_checks_its_own_destination() {
     let mut plan = fixture();
+    asks_for_evidence(&mut plan);
     let other = RelationId(1);
     plan.relations
         .insert(other, plan.relations[&RELATION].clone());
