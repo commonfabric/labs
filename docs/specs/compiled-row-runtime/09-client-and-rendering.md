@@ -114,6 +114,11 @@ dedicated worker.
   long as a gesture that was made on them can wait. It forgets them as soon as
   the element stands for another row or view, or the person may no longer read
   a value of the row (CLIENT-21), and then refuses a gesture that needs them.
+  If the person loses a right in a view, for example because they left an
+  audience, the client forgets all earlier pages of that view. A new policy or
+  grant position alone is no reason to forget them, because most of them take
+  nothing from the person. Any other row that leaves the page stays in the
+  earlier pages until the client forgets them, and a gesture on it is refused.
   This holds for a gesture with evidence too. CLIENT-65 says which delivery
   its evidence names. A gesture that a separate confirmation follows counts as
   made at the confirmation, and the server refuses it if the control then
