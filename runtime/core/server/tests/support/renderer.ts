@@ -91,7 +91,9 @@ function paint(batch: SubmitResult) {
     })),
   };
   write(new TextEncoder().encode(JSON.stringify(view)));
-  write(batch.event ? encodeMessage(batch.event) : new Uint8Array());
+  const restated = batch.changes.find((change) => change.kind === "Restated");
+  const event = batch.event ?? restated?.event;
+  write(event ? encodeMessage(event) : new Uint8Array());
 }
 
 /** Only a mounted listener can produce the instance, binding index and handles. */
