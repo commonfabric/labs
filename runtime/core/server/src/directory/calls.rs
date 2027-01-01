@@ -332,6 +332,9 @@ impl Shared {
             self.publish_home(id, &mut turn.slot)?;
         }
         updated?;
+        if let Some(live) = &turn.slot.live {
+            self.deliver_calls(id, &live.application.calls.routes);
+        }
         delivered.ok_or_else(|| "Missing call answer".into())
     }
 }
