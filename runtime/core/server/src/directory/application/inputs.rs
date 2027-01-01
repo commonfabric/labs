@@ -2039,11 +2039,12 @@ impl Live {
         id: [u8; 32],
         name: &ExportName,
     ) -> Result<Passed<([u8; 32], InstancePlan)>> {
-        self.member_owner_with(peer, person, id, name, None)
+        self.member_owner_with(peer, person, id, name, None, None)
     }
 
     /// The first instance can be a creation in this event. Its captured
-    /// endpoints already name retained instances.
+    /// endpoints already name retained instances. On a branch, follow each
+    /// wrapper through the inputs it had at the fork.
     pub(super) fn member_owner_with(
         &self,
         peer: &Peer,
@@ -2051,6 +2052,7 @@ impl Live {
         mut id: [u8; 32],
         name: &ExportName,
         mut creation: Option<(InstancePlan, &super::compose::Child, &[FactoredLabel])>,
+        branch: Option<u64>,
     ) -> Result<Passed<([u8; 32], InstancePlan)>> {
         let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
             match error.downcast::<commonfabric_core_store::binding::Error>() {
@@ -2065,7 +2067,7 @@ impl Live {
             let (owner, initial) = if let Some((plan, child, staged)) = creation.take() {
                 path.enter(plan.existence.clone());
                 (plan, Some((&child.bindings, staged)))
-            } else if let Some(plan) = self.instance_plan(peer, id, None) {
+            } else if let Some(plan) = self.instance_plan(peer, id, branch) {
                 (plan, None)
             } else {
                 break None;
@@ -2073,12 +2075,21 @@ impl Live {
             if owner.plan.interface.delegate.is_none() {
                 break Some((id, owner));
             }
-            let locks = crate::resolve::lock::retained(
-                self.core.store(),
-                owner.hash,
-                owner.plan.header.lineage,
-            )
-            .map_err(failure)?;
+            // A later release can reserve a name that was free at the fork.
+            let locks = match branch {
+                Some(_) if owner.lock.is_none() => Vec::new(),
+                Some(_) => owner
+                    .part_lock(self.core.store())
+                    .map_err(failure)?
+                    .into_iter()
+                    .collect(),
+                None => crate::resolve::lock::retained(
+                    self.core.store(),
+                    owner.hash,
+                    owner.plan.header.lineage,
+                )
+                .map_err(failure)?,
+            };
             if crate::resolve::lock::owns_member(&owner.plan, &locks, &token).map_err(failure)? {
                 break Some((id, owner));
             }
@@ -2091,6 +2102,17 @@ impl Live {
                     bindings,
                     staged,
                 )
+            } else if let Some((view, _)) = &owner.branch {
+                let bindings = self.core.bindings_at(
+                    peer.session.principal,
+                    Id::from_bytes(id),
+                    view.base_batch,
+                )?;
+                let inputs = crate::resolve::BranchInputs {
+                    bindings,
+                    lock: locks.first(),
+                };
+                path.next_at(self.core.store(), id, owner.hash, &owner.plan, Some(inputs))
             } else {
                 path.next(self.core.store(), id, owner.hash, &owner.plan)
             };

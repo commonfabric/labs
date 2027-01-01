@@ -1,4 +1,4 @@
-//! The claim that a person gave a text as a command (CFC §18.3.1).
+//! The claim that a person gave a text as a command (CFC §18.3.1.1).
 
 /// A `PromptSlotBound` record with the role `direct-command`, kept with the
 /// text that a person approved by pressing a control. The server makes it when

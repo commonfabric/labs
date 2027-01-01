@@ -14579,6 +14579,85 @@ async fn what_a_call_leaves_in_the_tab_tells_of_a_protected_instance() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// What a called verb leaves in a tab on a branch stays off the main line. A merge
+/// runs the event with the values that its writer's tab named, and not with those of
+/// the tab that merges.
+#[tokio::test]
+async fn a_branch_and_the_main_line_share_no_value_that_a_call_leaves_in_the_tab() {
+    let card = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type State={draft?:PerSession<string>;log:Default<string,"log">};
+const write=handler<void,State>((_,s)=>{s.draft="left";});
+const note=handler<void,State>((_,s)=>{s.log=`${s.log}<${s.draft??"nothing"}>`;});
+export const Page=pattern((s:PatternState<State>)=>({log:s.log,write:write(s),note:note(s)}));
+"#;
+    let source = r#"
+import {handler,pattern,type InstanceRef,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+type State={card:InstanceRef<{write:Verb<void>;note:Verb<void>}>};
+const write=handler<void,State>((_,s)=>{s.card.write();});
+const note=handler<void,State>((_,s)=>{s.card.note();});
+export const Page=pattern((s:PatternState<State>)=>({
+    [UI]:<div><button onClick={write(s)}>Write</button><button onClick={note(s)}>Note</button></div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let place = space_for_root(&mut owner).await;
+    let lock = pattern(&mut owner, place, card, 11).await;
+    let card = instance(&mut owner, place, &lock, 12, &[]).await;
+    let page = pattern(&mut owner, place, source, 13).await;
+    let app = instance(
+        &mut owner,
+        place,
+        &page,
+        14,
+        &[("card", Value::Ref(card.1))],
+    )
+    .await;
+    let plan = describe_app(&mut owner, app).await.plan_hash.0;
+    let branch = fork_now(&mut owner, place, 15).await;
+    let log = lock.views.active["entry#Page.log"];
+
+    let url = format!("ws://{}/ws", server.addr);
+    let mut tab = socket::authenticate_url(url.clone(), 1).await;
+    let mut rehearsal = socket::authenticate_url(url, 1).await;
+    let view = subscription(app.0, app.1, page.views.active["entry#Page.[UI]"]);
+    for (tab, on) in [(&mut tab, None), (&mut rehearsal, Some(branch))] {
+        let request = ClientMessage::decode(&view).unwrap().encode_scoped(on);
+        let reply = open_view(tab, request.unwrap()).await;
+        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+    }
+    for (n, handler, on, shown) in [
+        (16, "write", Some(branch), "log"),
+        (17, "note", None, "log<nothing>"),
+        (18, "write", None, "log<nothing>"),
+        (19, "note", Some(branch), "log<nothing>"),
+        (20, "note", None, "log<nothing><left>"),
+    ] {
+        let mut press = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
+        press.handler = page.handlers.active[&format!("entry#{handler}")];
+        press.plan = Some(plan);
+        let press = ClientMessage::Event(press).encode_scoped(on).unwrap();
+        let tab = on.map_or(&mut tab, |_| &mut rehearsal);
+        let reply = FrameMessage::decode_batch(&exchange(tab, press).await);
+        let reply = reply.unwrap().0;
+        let kind = &reply.outcomes[0].kind;
+        assert!(matches!(kind, Outcome::Committed { .. }), "{n}: {kind:?}");
+        assert!(
+            holds(&rows(&mut owner, card, log, None).await, shown),
+            "{n}"
+        );
+    }
+    let merge = one(branch.to_le_bytes());
+    let merge = event(place, 21, SpaceVerbId::Merge, merge, None);
+    // A merge ends the connections that have a page of the space, also this one.
+    exchange(&mut tab, ClientMessage::Event(merge).encode().unwrap()).await;
+    let merged = rows(&mut owner, card, log, None).await;
+    assert!(holds(&merged, "log<nothing><left><nothing>"));
+    server.stop().await;
+}
+
 // LABEL-32. A tab field of the board that everyone may read cannot hold a reference to
 // a protected instance, whichever instance's handler writes it. So a verb of the board
 // that a later press calls cannot tell everyone that there is one.

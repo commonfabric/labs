@@ -339,7 +339,8 @@ impl Session {
     }
 
     /// Whether the press that `handler` answers in this event gives a command in
-    /// `column`. The field has to declare this control with `CommandByAction`.
+    /// `column`. The field has to declare this control with `CommandByAction`
+    /// (CFC §18.3.1.1).
     pub(crate) fn commands_in(
         &self,
         plan: &VerifiedPlan<'_>,
@@ -347,7 +348,6 @@ impl Session {
         ingress: u64,
         column: &ir::FieldUse,
     ) -> bool {
-        // SPEC-PENDING https://github.com/commonfabric/specs/pull/169
         self.command.is_some()
             && self.template_review.as_ref().is_some_and(|(p, h, i, c)| {
                 (*p, *h, *i) == (plan.hash(), handler, ingress)

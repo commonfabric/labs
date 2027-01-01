@@ -1024,18 +1024,29 @@ impl Live {
         let kind = match address.entity() {
             None => Kind::Space,
             Some(target @ (Entity::Root | Entity::Row(_))) if target != &Entity::Row(entity) => {
-                entity = match target {
-                    Entity::Root => *self
-                        .reader
-                        .borrow_mut()
-                        .read(|s| s.root_instance())
+                let installed;
+                (entity, installed) = match target {
+                    Entity::Root => {
+                        // Resolve the designation and its visibility at one read mark.
+                        commonfabric_core_store::binding::Reader::with_snapshot(
+                            &self.reader,
+                            crate::lifecycle::now() / 1000,
+                            || {
+                                let root = self
+                                    .reader
+                                    .borrow_mut()
+                                    .read(|s| s.root_instance())
+                                    .ok()??;
+                                let id = *root.id.as_bytes();
+                                Some((id, self.instance_plan(peer, id, branch)))
+                            },
+                        )
                         .ok()??
-                        .id
-                        .as_bytes(),
-                    Entity::Row(id) => *id,
+                    }
+                    Entity::Row(id) => (*id, self.instance_plan(peer, *id, branch)),
                     _ => return None,
                 };
-                let Some(mut p) = self.instance_plan(peer, entity, branch) else {
+                let Some(mut p) = installed else {
                     let row = self.withheld(peer, entity, branch)?;
                     return self.found(address, entity, unavailable(&row));
                 };
