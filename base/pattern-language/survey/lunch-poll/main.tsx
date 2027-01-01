@@ -22,6 +22,7 @@ import {
   UI,
   type Verb,
   type WriteAuthorizedBy,
+  type WritePolicyAnyOf,
 } from "@commonfabric/pattern-language";
 
 type Color = "green" | "yellow" | "red";
@@ -56,12 +57,19 @@ interface Option {
   imageUrl?: string;
 }
 
+/** Clearing a vote, removing its option and resetting the poll each write the whole vote. */
+type VoteField<T> = WritePolicyAnyOf<T, [
+  WriteAuthorizedBy<unknown, typeof cast>,
+  WriteAuthorizedBy<unknown, typeof clear>,
+  WriteAuthorizedBy<unknown, typeof removeOption>,
+  WriteAuthorizedBy<unknown, typeof reset>,
+]>;
+
 interface Vote {
-  voter: WriteAuthorizedBy<Profile, typeof cast>;
-  option: WriteAuthorizedBy<Option, typeof cast>;
-  mark: WriteAuthorizedBy<
-    AuthoredByCurrentUser<{ color: Color; at: number; day: number }>,
-    typeof cast
+  voter: VoteField<Profile>;
+  option: VoteField<Option>;
+  mark: VoteField<
+    AuthoredByCurrentUser<{ color: Color; at: number; day: number }>
   >;
 }
 
@@ -161,7 +169,12 @@ const cast: (state: Ballot) => Verb<{ option: Option; color: Color }> = handler<
   },
 );
 
-const clear = handler<{ option: Option }, Pick<Poll, "profile" | "votes">>(
+type VoterState = Pick<Poll, "profile" | "votes">;
+
+const clear: (state: VoterState) => Verb<{ option: Option }> = handler<
+  { option: Option },
+  VoterState
+>(
   ({ option }, { profile, votes }, { issuer }) => {
     const own = selectedProfile(profile, issuer);
     if (own === undefined) throw new Error("Your profile is unavailable.");
@@ -216,9 +229,11 @@ const chooseRemoval = handler<{ option?: Option }, RemovalState>(
   },
 );
 
-const removeOption = handler<
+type Removal = Administration & Pick<Poll, "options" | "votes">;
+
+const removeOption: (state: Removal) => Verb<{ option: Option }> = handler<
   { option: Option },
-  Administration & Pick<Poll, "options" | "votes">
+  Removal
 >(({ option }, state, { issuer }) => {
   requireHost(state, issuer);
   if (!state.options.includes(option)) return;
@@ -233,7 +248,9 @@ function resetBallot(state: PatternState<Pick<Poll, "votes">>): void {
   for (const vote of state.votes.slice()) state.votes.remove(vote);
 }
 
-const reset = handler<void, Administration & Pick<Poll, "votes">>(
+type Reset = Administration & Pick<Poll, "votes">;
+
+const reset: (state: Reset) => Verb<void> = handler<void, Reset>(
   (_, state, { issuer }) => {
     requireHost(state, issuer);
     resetBallot(state);
