@@ -77,3 +77,12 @@ export const setDraftNoteHandler = handler<
 >(({ detail }, s) => {
   s.draftNote = detail.value;
 });
+
+export const toggleScorecardHistoryHandler = handler<
+  AdmitsSender<{ track: string }>,
+  Pick<M1TrackerState, "expandedScorecardTrack">
+>(({ track }, state) => {
+  state.expandedScorecardTrack = state.expandedScorecardTrack === track
+    ? ""
+    : track;
+});

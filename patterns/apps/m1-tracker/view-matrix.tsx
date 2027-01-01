@@ -10,6 +10,9 @@ import {
   type Verb,
 } from "@commonfabric/pattern-language";
 import {
+  countEarlierScorecards,
+  isEarlierScorecardForTrack,
+  isLatestScorecardForTrack,
   semanticPillStyle,
   stepStatusLabel,
   stepStatusPillStyle,
@@ -26,7 +29,9 @@ export interface MatrixViewInput {
   trackFilter: string;
   needle: string;
   editingStepId: string;
+  expandedScorecardTrack: string;
   onToggleEditor: Verb<{ id: string; status: string; note: string }>;
+  onToggleScorecardHistory: Verb<{ track: string }>;
 }
 
 export const MatrixView = pattern((s: PatternState<MatrixViewInput>) => {
@@ -34,32 +39,130 @@ export const MatrixView = pattern((s: PatternState<MatrixViewInput>) => {
     [UI]: (
       <cf-vstack gap="4">
         <div style={editorWrapStyle(s.runScorecards.length > 0)}>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">
-            {s.runScorecards.map((sc) => (
+          <cf-vstack gap="3">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">
+              {s.runScorecards
+                .filter((sc) => isLatestScorecardForTrack(s.runScorecards, sc))
+                .map((sc) => (
+                  <cf-card>
+                    <cf-vstack gap="2" style="padding:12px;">
+                      <cf-hstack justify="between" align="center" gap="2">
+                        <cf-heading level={3} noMargin>
+                          {trackLabel(sc.track)}
+                        </cf-heading>
+                        <span
+                          style={semanticPillStyle(
+                            sc.failed === 0 && sc.passed > 0
+                              ? "green"
+                              : "yellow",
+                          )}
+                        >
+                          {sc.passed} pass / {sc.failed} fail
+                        </span>
+                      </cf-hstack>
+                      <cf-text variant="body-compact" style="font-weight:600;">
+                        {sc.runLabel} ({sc.date})
+                      </cf-text>
+                      <cf-text variant="caption" tone="muted">
+                        {sc.summary}
+                      </cf-text>
+                      <div
+                        style={editorWrapStyle(
+                          countEarlierScorecards(s.runScorecards, sc.track) > 0,
+                        )}
+                      >
+                        <cf-button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Toggle ${sc.track} run history`}
+                          onClick={() =>
+                            s.onToggleScorecardHistory({
+                              track: `${sc.track}`,
+                            })}
+                        >
+                          {s.expandedScorecardTrack === sc.track
+                            ? "Hide earlier runs"
+                            : `Earlier runs (${
+                              countEarlierScorecards(s.runScorecards, sc.track)
+                            })`}
+                        </cf-button>
+                      </div>
+                    </cf-vstack>
+                  </cf-card>
+                ))}
+            </div>
+            <div
+              style={editorWrapStyle(
+                s.expandedScorecardTrack !== "" &&
+                  countEarlierScorecards(
+                      s.runScorecards,
+                      s.expandedScorecardTrack,
+                    ) > 0,
+              )}
+            >
               <cf-card>
-                <cf-vstack gap="2" style="padding:12px;">
+                <cf-vstack gap="2" style="padding:12px 14px;">
                   <cf-hstack justify="between" align="center" gap="2">
                     <cf-heading level={3} noMargin>
-                      {trackLabel(sc.track)}
+                      Earlier Runs — {trackLabel(s.expandedScorecardTrack)}
                     </cf-heading>
-                    <span
-                      style={semanticPillStyle(
-                        sc.failed === 0 && sc.passed > 0 ? "green" : "yellow",
-                      )}
+                    <cf-button
+                      size="sm"
+                      variant="ghost"
+                      aria-label="Close run history"
+                      onClick={() =>
+                        s.onToggleScorecardHistory({
+                          track: s.expandedScorecardTrack,
+                        })}
                     >
-                      {sc.passed} pass / {sc.failed} fail
-                    </span>
+                      Hide
+                    </cf-button>
                   </cf-hstack>
-                  <cf-text variant="body-compact" style="font-weight:600;">
-                    {sc.runLabel} ({sc.date})
-                  </cf-text>
-                  <cf-text variant="caption" tone="muted">
-                    {sc.summary}
-                  </cf-text>
+                  {s.runScorecards
+                    .filter((sc) =>
+                      isEarlierScorecardForTrack(
+                        s.runScorecards,
+                        sc,
+                        s.expandedScorecardTrack,
+                      )
+                    )
+                    .map((sc) => (
+                      <div style="padding:8px 10px;border:1px solid #e5e7eb;border-radius:6px;">
+                        <cf-hstack
+                          justify="between"
+                          align="center"
+                          gap="2"
+                          style="flex-wrap:wrap;"
+                        >
+                          <cf-text
+                            variant="body-compact"
+                            style="font-weight:600;"
+                          >
+                            {sc.runLabel} ({sc.date})
+                          </cf-text>
+                          <span
+                            style={semanticPillStyle(
+                              sc.failed === 0 && sc.passed > 0
+                                ? "green"
+                                : "yellow",
+                            )}
+                          >
+                            {sc.passed} pass / {sc.failed} fail
+                          </span>
+                        </cf-hstack>
+                        <cf-text
+                          variant="caption"
+                          tone="muted"
+                          style="display:block;"
+                        >
+                          {sc.summary}
+                        </cf-text>
+                      </div>
+                    ))}
                 </cf-vstack>
               </cf-card>
-            ))}
-          </div>
+            </div>
+          </cf-vstack>
         </div>
         <cf-card>
           <cf-vstack gap="2" style="padding:14px;">
