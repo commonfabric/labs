@@ -535,7 +535,6 @@ fn has_nested_return(body: &Block) -> bool {
 pub type Links = PlanTable<Id, String>;
 
 /// What changes `old` into `new`.
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn link_changes(old: &Links, new: &Links) -> Links {
     let gone = old.keys().filter(|id| !new.contains_key(id));
     let gone = gone.map(|id| (*id, String::new()));
@@ -3260,7 +3259,6 @@ mod tests {
         assert!(diff(&image, &after).is_empty());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_page_keeps_its_links_by_the_changes_alone() {
         let links = |links: &[(u8, &str)]| -> Links {
@@ -3278,6 +3276,7 @@ mod tests {
         assert_eq!(shown, new);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_address_of_a_part_replaces_only_its_reference() {
         let (view, column) = (ViewId(1), 0);
