@@ -18,6 +18,12 @@ the client cannot populate from a template.
   `cf-copy-button`, takes public data only, and the compiler refuses a
   `Confidential` value for it.
   [`viewer_property`](../../../runtime/core/verify/src/plan/viewer.rs) decides.
+- `<cf-tones notes="440" />` plays a tone when the listener presses Play.
+  Separate frequencies in hertz with spaces. The control plays up to 16 tones
+  from 20 through 4,000 Hz, each for a fifth of a second. It disables Play for
+  an invalid list or a string longer than 128 characters. Mute sounds stops
+  playback and silences the page's other tone controls. The browser remembers
+  that choice for this person and pattern instance when storage is available.
 - Use [theme tokens](../patterns/style.md) to inherit host settings.
 - For a separate document, declare a [guest contract](../../../patterns/examples/guest-counter/contract.ts)
   and bind its events in the [entry](../../../patterns/examples/guest-counter/main.tsx).

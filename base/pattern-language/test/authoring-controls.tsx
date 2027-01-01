@@ -40,6 +40,9 @@ export const displayControls = (state: Picked) => {
       <cf-separator orientation="vertical" decorative />
       <cf-progress value={state.count} max={10} />
       <cf-progress indeterminate />
+      <cf-tones notes="440" />
+      {/* @ts-expect-error Only a listener chooses whether tones are muted. */}
+      <cf-tones notes="440" muted />
       <cf-hover-reveal revealed={state.count > 2}>
         Message
         <cf-text slot="actions">React</cf-text>

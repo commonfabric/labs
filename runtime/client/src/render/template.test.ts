@@ -39,6 +39,7 @@ describe("template properties", () => {
       ["cf-separator", "decorative"],
       ...["value", "max", "indeterminate"].map((n) => ["cf-progress", n]),
       ["cf-hover-reveal", "revealed"],
+      ["cf-tones", "notes"],
       ...["label", "color", "size", "removable", "interactive"].map((n) => [
         "cf-chip",
         n,
@@ -96,6 +97,7 @@ describe("template properties", () => {
       ["cf-heading", "theme"],
       ["cf-progress", "min"],
       ["cf-hover-reveal", "open"],
+      ["cf-tones", "muted"],
       ["cf-chip", "variant"],
       ["cf-text", "hidden"],
       ["cf-list-item", "_hasDetail"],
