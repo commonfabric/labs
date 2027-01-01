@@ -1,6 +1,7 @@
 //! Delivers verified member calls inside the originating event’s overlay.
 
 use super::*;
+use crate::directory::application::Controls;
 use commonfabric_core_exec::{
     Reference, VerifiedPlan,
     across::transfer,
@@ -613,6 +614,7 @@ pub(super) struct Transaction<'a, 'store> {
 pub(super) struct Participant {
     pub projection: world::Projection,
     pub edits: Edits,
+    pub tab: columns::Tab,
 }
 
 fn sends(
@@ -627,17 +629,22 @@ fn sends(
 
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
-    /// disposition if a called verb needs an owner or sends a file of another
-    /// space. The evaluator checks each write without a gesture (T-LABEL-38).
+    /// tab's values that they left, or the disposition of an event that it
+    /// refuses.
+    ///
+    /// A called verb runs in the tab of its caller. It reads the session fields
+    /// that the server holds for the member, under those in `carried`, which the
+    /// browser holds. No row of the store has what it changes there (CLIENT-54).
+    /// The evaluator checks each write without a gesture (T-LABEL-38).
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
-        root: PlanHash,
-        parent: Participant,
+        (root, parent): (PlanHash, Participant),
         run: Run,
+        carried: Option<&columns::Carried>,
         budget: u64,
         result: &mut EventOverlay,
-    ) -> HostResult<Option<Disposition>> {
+    ) -> HostResult<Result<Vec<Left>, Disposition>> {
         let host = self.host;
         let actor = self.request.session;
         let root = (self.request.target.instance, root);
@@ -676,9 +683,7 @@ impl Transaction<'_, '_> {
                 self.request.admitted_at_ms(),
                 None,
             )?;
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                participants.entry(destination)
-            {
+            if !participants.contains_key(&destination) {
                 let projection = &mut *worlds.project(
                     &provider,
                     host.viewer(
@@ -691,10 +696,45 @@ impl Transaction<'_, '_> {
                     host.root.as_ref().ok_or("Missing image")?,
                     Some(self.overlay),
                 )?;
-                slot.insert(Participant {
-                    projection: std::mem::take(projection),
+                let mut projection = std::mem::take(projection);
+                let mut tab = columns::Tab::default();
+                if let Some(carried) = carried {
+                    let dictionary = &mut projection.dictionary;
+                    let world = &mut projection.world;
+                    host.show_fields(
+                        actor.id,
+                        &provider,
+                        &policy,
+                        Some(self.overlay),
+                        world,
+                        dictionary,
+                    )?;
+                    let supplied = client::supplied_label(subject(actor.principal));
+                    let supplied = dictionary.intern(supplied)?;
+                    let (session, _) =
+                        checked(policy.session(&host.browser(actor), 0, dictionary))?;
+                    let source = &participants[&root].projection.dictionary;
+                    let brought = tab.carry(
+                        carried,
+                        Some(source),
+                        definition,
+                        &policy,
+                        world,
+                        &session,
+                        &supplied,
+                        dictionary,
+                    );
+                    if brought.is_none() {
+                        return Ok(Err(refused(ReasonClass::Invalid)));
+                    }
+                    tab.expect(host.session_lists(actor.id, destination, Some(self.overlay)));
+                }
+                let participant = Participant {
+                    projection,
                     edits: Edits::default(),
-                });
+                    tab,
+                };
+                participants.insert(destination, participant);
             }
             let source = &mut participants.get_mut(&hash).unwrap().projection.dictionary;
             let (handler, argument) = checked(
@@ -704,7 +744,7 @@ impl Transaction<'_, '_> {
             if definition.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner)
             {
                 let class = ReasonClass::missing_role(person, Role::Owner);
-                return Ok(Some(refused(class)));
+                return Ok(Err(refused(class)));
             }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
@@ -739,12 +779,15 @@ impl Transaction<'_, '_> {
             );
             evaluator.origin = EventOrigin::Engine;
             evaluator.allocations = Some(self.allocations);
+            if !target.tab.may_name(&evaluator, dictionary) {
+                return Ok(Err(refused(ReasonClass::NotFound)));
+            }
             let handler_def = &definition.handlers[&handler];
             let mut args = vec![argument];
             for &id in handler_def.state.values() {
                 args.push(checked(evaluator.input(id, dictionary))?);
             }
-            let next = checked(evaluator.run_handler(
+            let mut next = checked(evaluator.run_handler(
                 handler,
                 args,
                 self.request.ingress(),
@@ -754,32 +797,51 @@ impl Transaction<'_, '_> {
             fuel = fuel
                 .checked_sub(next.fuel_used.max(1))
                 .ok_or("Member fuel exhausted")?;
-            if !client::tab_lists::knew_reads(definition, &next, &Default::default())
-                || next.changes.iter().any(|entry| match &entry.change {
-                    Change::Set(k, ..)
-                    | Change::Remove(k)
-                    | Change::Create(k, _)
-                    | Change::MoveAfter(k, _) => {
-                        definition.relations[&k.relation].scope == Scope::PerSession
-                    }
-                    _ => false,
-                })
-            {
-                return Err("Unbound provider session".into());
+            // An event names each value that the tab has changed, unless the browser
+            // is of an earlier build.
+            let sessions = &host.roots.sessions;
+            let named = sessions.get(&actor.id).is_some_and(|s| s.called_values);
+            let held = host.browser_holds(actor.id, destination.0, plan);
+            let owner = (destination.0, policy.partition);
+            if carried.is_some() && target.tab.lacks(definition, owner, &next, held, named) {
+                return Ok(Err(refused(ReasonClass::Unavailable)));
+            }
+            if client::tab_lists::leaves_row(definition, &next) {
+                return Ok(Err(refused(ReasonClass::Invalid)));
             }
             let space = &host.roots.space;
             if let Some(disposition) =
                 next.refuse_foreign_files(space, definition, &display, dictionary)
             {
-                return Ok(Some(disposition));
+                return Ok(Err(disposition));
             }
+            let left = target.tab.record(definition, handler, &mut next, |_| false);
+            let partition = policy.partition.to_le_bytes();
+            commonfabric_core_exec::runtime::apply_rows(world, left, &partition);
             target.edits.apply(world, policy.partition, &next, None)?;
             participants.insert(destination, target);
             pending.extend(sends(destination, next));
         }
-        let mut new = Vec::new();
-        for ((_, hash), Participant { projection, edits }) in participants {
+        let mut left = Vec::new();
+        for (&(instance, hash), participant) in &mut participants {
             let plan = host.assets.entries[&hash].installed.verified();
+            let Participant {
+                projection, tab, ..
+            } = participant;
+            let world = &projection.world;
+            let labels = &mut projection.dictionary;
+            match host.left_in_tab(actor, instance, &plan, tab, world, labels)? {
+                Ok(of_instance) => left.push(of_instance),
+                Err(class) if carried.is_some() => return Ok(Err(refused(class))),
+                Err(_) => {}
+            }
+        }
+        let mut new = Vec::new();
+        for ((_, hash), participant) in participants {
+            let plan = host.assets.entries[&hash].installed.verified();
+            let Participant {
+                projection, edits, ..
+            } = participant;
             match edits.persist(self, plan.executable(), &projection, result) {
                 Ok(()) => {}
                 Err(error) => new.extend(error.downcast::<NewClasses>()?.0),
@@ -788,7 +850,71 @@ impl Transaction<'_, '_> {
         if !new.is_empty() {
             return Err(NewClasses(new).into());
         }
-        Ok(None)
+        Ok(Ok(left))
+    }
+}
+
+/// The tab's values that one event left for one instance.
+pub(super) struct Left {
+    pub instance: [u8; 32],
+    pub plan: PlanHash,
+    /// The fields that the server keeps for the session.
+    pub fields: Controls,
+    /// The fields that the page of the event shows now.
+    pub edits: Controls,
+    /// The lists that called handlers changed, and the fields that they set.
+    pub lists: BTreeSet<RelationId>,
+    pub given: BTreeSet<FieldUse>,
+    /// What the browser learns.
+    pub changes: Option<client::TabChanges>,
+}
+
+impl BrowserBindings {
+    /// Collects what the runs of an event left for one instance.
+    pub(super) fn left_in_tab(
+        &self,
+        actor: ActingSession,
+        instance: [u8; 32],
+        plan: &VerifiedPlan,
+        tab: &columns::Tab,
+        world: &commonfabric_core_exec::World,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> HostResult<Result<Left, ReasonClass>> {
+        let hash = plan.hash();
+        let owner = (instance, super::partition(actor.principal));
+        let own = tab.of_event;
+        let session = self.roots.sessions.get(&actor.id);
+        let named = session.is_some_and(|session| session.called_values);
+        let told = match session {
+            // An older browser cannot read what a call left.
+            Some(session) if own || named => session.told(),
+            _ => client::Told::Nothing,
+        };
+        let changes = match tab.left(plan.executable(), world, owner, (told, named), labels) {
+            Ok(changes) => changes,
+            Err(class) => return Ok(Err(class)),
+        };
+        // The browser keeps the values of the page that sent the event.
+        let kept = !own || tab.called() || !self.browser_holds(actor.id, instance, hash);
+        let fields = if kept {
+            checked(tab.kept(plan.executable(), owner, labels))?
+        } else {
+            Controls::new()
+        };
+        let edits = if own {
+            checked(tab.edits(plan.executable(), owner, labels))?
+        } else {
+            Controls::new()
+        };
+        Ok(Ok(Left {
+            instance,
+            plan: hash,
+            fields,
+            edits,
+            lists: tab.changed_lists(owner),
+            given: tab.given(owner),
+            changes: changes.filter(|changes| own || !changes.is_empty()),
+        }))
     }
 }
 

@@ -22,6 +22,8 @@ pub(super) struct Demand {
     pub captures: BTreeSet<RelationId>,
     // Dynamic providers in the last successfully released projection.
     pub applied: BTreeMap<Id, PlanHash>,
+    /// Whether `applied` changed since the connection learned its session rows.
+    pub members_changed: bool,
     pub member_interfaces: BTreeSet<InterfaceId>,
     pub slots: BTreeSet<views::Slot>,
     pub projected_editors: BTreeMap<InputId, ProjectedEditor>,
@@ -444,6 +446,26 @@ impl Demand {
             .iter()
             .map(|(k, (_, v))| (k.clone(), v.clone()))
             .collect()
+    }
+
+    /// Takes the committed session fields of one instance of this session.
+    /// `call` is the call that left them, if one did.
+    pub fn commit_fields(
+        &mut self,
+        (instance, plan): ([u8; 32], PlanHash),
+        batch: u64,
+        fields: Option<&crate::directory::application::Controls>,
+        call: Option<u64>,
+    ) {
+        if let Some(fields) = fields
+            && self.subscription.instance == instance
+            && self.subscription.plan == plan
+        {
+            self.commit_controls(batch, fields, call);
+        } else {
+            // An occurrence can be displayed through nested providers.
+            self.cache.park();
+        }
     }
 
     /// Writes the values of `call`, or of an event or a refresh.
@@ -977,6 +999,7 @@ impl Demand {
             opens_parts,
             captures,
             applied: BTreeMap::new(),
+            members_changed: false,
             member_interfaces,
             slots,
             mounted,
