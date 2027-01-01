@@ -365,8 +365,8 @@ pub(crate) struct WholeRows {
 /// The views with a value that only the server checks or adds, such as a file.
 /// The browser gets them finished. Another view can still get the rows that
 /// such a view reads, because each of these rows needs the clearance of the
-/// person and of the display. `links` says whether the browser can decide where
-/// a link leads.
+/// person and of the display. The last argument says whether the browser can
+/// decide where a link leads.
 fn checked_views(plan: &ExecutablePlan, demand: &Demand, links: bool) -> BTreeSet<ViewId> {
     let templates = plan.templates.iter().filter(|&(&id, template)| {
         template.has_reviewed_event()

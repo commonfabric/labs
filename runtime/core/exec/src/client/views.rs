@@ -578,8 +578,8 @@ fn destination(
 }
 
 /// Replaces the value of a link in a view that the browser computes by the
-/// address that [`release_links`] would send. `links` has the addresses that
-/// only the server knows.
+/// address that [`release_links`] would send. The given links have the
+/// addresses that only the server knows.
 pub(crate) fn follow(
     evaluator: &Evaluator,
     view: ViewId,
