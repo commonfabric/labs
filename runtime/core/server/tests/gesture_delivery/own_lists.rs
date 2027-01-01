@@ -55,22 +55,25 @@ fn shown(view: &View) -> Vec<String> {
 #[tokio::test]
 async fn a_press_changes_a_persons_own_list_at_once() {
     for list in LISTS {
-        for mut app in pages(list).await {
+        for (kind, mut app) in pages(list).await.into_iter().enumerate() {
             app.fire(1, click("Add")).await;
             let other = shown(app.view(1));
-            assert_eq!(other, ["1 open", "task 1"], "{list}");
+            assert_eq!(other, ["1 open", "task 1"], "{list} {kind}");
             for (gesture, expected) in [
                 (click("Add"), &["1 open", "task 1"][..]),
                 (click("Add"), &["2 open", "task 1", "task 2"]),
-                (click("Turn").nth(0), &["1 open", "task 1 is done", "task 2"]),
+                (
+                    click("Turn").nth(0),
+                    &["1 open", "task 1 is done", "task 2"],
+                ),
                 (click("Drop").nth(0), &["1 open", "task 2"]),
             ] {
                 let pressed = app.submit(0, gesture);
-                assert_eq!(shown(&pressed.predicted), expected, "{list}");
+                assert_eq!(shown(&pressed.predicted), expected, "{list} {kind}");
                 let answer = app.settle(pressed).await;
                 assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
-                assert_eq!(shown(app.view(0)), expected, "{list}");
-                assert_eq!(shown(app.view(1)), other, "{list}");
+                assert_eq!(shown(app.view(0)), expected, "{list} {kind}");
+                assert_eq!(shown(app.view(1)), other, "{list} {kind}");
             }
             app.shutdown().await;
         }
@@ -81,22 +84,30 @@ async fn a_press_changes_a_persons_own_list_at_once() {
 #[tokio::test]
 async fn a_long_list_of_one_person_keeps_no_other_from_a_press() {
     for list in LISTS {
-        for mut app in pages(list).await {
+        for (kind, mut app) in pages(list).await.into_iter().enumerate() {
             for _ in 0..2 {
                 app.fire(1, click("Fill")).await;
             }
             let pressed = app.submit(0, click("Add"));
-            assert_eq!(shown(&pressed.predicted), ["1 open", "task 1"], "{list}");
+            assert_eq!(
+                shown(&pressed.predicted),
+                ["1 open", "task 1"],
+                "{list} {kind}"
+            );
             app.settle(pressed).await;
             app.reload(0).await;
             let pressed = app.submit(0, click("Turn"));
-            assert_eq!(shown(&pressed.predicted), ["0 open", "task 1 is done"]);
+            assert_eq!(
+                shown(&pressed.predicted),
+                ["0 open", "task 1 is done"],
+                "{list} {kind}"
+            );
             app.settle(pressed).await;
 
             // The page does not get a long list.
             let before = shown(app.view(1));
             let pressed = app.submit(1, click("Add"));
-            assert_eq!(shown(&pressed.predicted), before, "{list}");
+            assert_eq!(shown(&pressed.predicted), before, "{list} {kind}");
             app.settle(pressed).await;
             app.wait(1, |view| texts(view, "b") == ["101 open"]).await;
             app.shutdown().await;

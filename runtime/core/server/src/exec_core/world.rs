@@ -1219,7 +1219,8 @@ impl Worlds {
             if !entry.loaded.contains(&relation) {
                 return None;
             }
-            let source = read.root.relation(key(plan, relation))?;
+            // The image has no relation in which nobody has a row yet.
+            let source = read.root.relation(key(plan, relation));
             let mut rows = Vec::new();
             for (id, &r) in &entry.references {
                 if r != relation {
@@ -1228,6 +1229,7 @@ impl Worlds {
                 if rows.len() == limit {
                     return Some(Collection::TooLong);
                 }
+                let source = source?;
                 let row = source.unindexed_row(source.slot(id)?)?;
                 if !reader.visible(plan, r, &row) {
                     return None;

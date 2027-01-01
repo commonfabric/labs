@@ -203,15 +203,22 @@ impl Holds {
                     )
                 });
                 let mut rows = if plan.relations[&relation].scope == Scope::PerUser {
-                    // Only the current projection knows that it has seen every
-                    // row of this person. Never count or scan other owners to
-                    // decide whether this input fits.
                     if singleton && directory.is_none() {
                         return Ok(None);
                     }
-                    let Some(world::Collection::Complete(rows)) =
-                        worlds.collection(read, verified, relation, remaining)
-                    else {
+                    // Only the current projection knows that it has seen every
+                    // row of this person. Never count or scan other owners to
+                    // decide whether this input fits.
+                    let found = match worlds.collection(read, verified, relation, remaining) {
+                        Some(world::Collection::Complete(rows)) => Some(rows),
+                        // The page of an instance reads a list after it opens. The
+                        // store finds the rows by their owner.
+                        None if !singleton && directory.is_some() => {
+                            owned(read, plan, &reader, relation, remaining)?
+                        }
+                        _ => None,
+                    };
+                    let Some(rows) = found else {
                         return Ok(None);
                     };
                     rows
@@ -714,8 +721,14 @@ fn whole(
         return false;
     }
     let def = &plan.relations[&relation];
-    let personal = def.scope == Scope::PerUser && !columns::limits_a_person(plan, def);
-    (def.scope == Scope::PerSpace || personal)
+    // A field that each person has can start with a default whose readers the
+    // declaration limits. Only the server checks that default.
+    let checked = columns::limits_a_person(plan, def)
+        && policy
+            .inputs
+            .values()
+            .any(|field| field.relation == relation);
+    (def.scope != Scope::PerSession && !checked)
         && def.source == RelationSource::Stored
         && plan
             .interface
@@ -898,34 +911,43 @@ fn collect(
         }
         // Even excluded slots count toward the scan limit. Seek this
         // owner if the installation has an owner index.
-        rows.clear();
     }
-    if let Some(directory) = directory {
-        let complete = read.store.read_accounted(|snapshot| {
-            let owner = directory.collection_scope(
-                relation,
-                plan.relations[&relation].scope,
-                read.actor.principal,
-            );
-            let count = read.collection_len(snapshot, key, owner)?;
-            if count > limit {
-                return Ok(false);
-            }
-            snapshot.scan_selected(key, Some(owner), |batch| {
-                rows.extend(
-                    batch
-                        .into_iter()
-                        .map(|row| confirmed_row(relation, row.into())),
-                );
-                Ok(())
-            })?;
-            Ok(rows.len() == count && rows.iter().all(|r| reader.visible(plan, relation, &r.row)))
-        })?;
-        if !complete {
-            return Ok(None);
-        }
-    } else {
+    owned(read, plan, reader, relation, limit)
+}
+
+/// Reads the rows that belong to the page of an instance, and of a list that each
+/// person has only those of the reader. No other row affects the result.
+fn owned(
+    read: &projection::Read,
+    plan: &ExecutablePlan,
+    reader: &Reader,
+    relation: RelationId,
+    limit: usize,
+) -> HostResult<Option<Vec<ConfirmedRow>>> {
+    let Some(directory) = reader.selection.directory.as_ref() else {
         return Ok(None);
-    }
-    Ok(Some(rows))
+    };
+    let key = key(plan, relation);
+    let mut rows = vec![];
+    let complete = read.store.read_accounted(|snapshot| {
+        let owner = directory.collection_scope(
+            relation,
+            plan.relations[&relation].scope,
+            read.actor.principal,
+        );
+        let count = read.collection_len(snapshot, key, owner)?;
+        if count > limit {
+            return Ok(false);
+        }
+        snapshot.scan_selected(key, Some(owner), |batch| {
+            rows.extend(
+                batch
+                    .into_iter()
+                    .map(|row| confirmed_row(relation, row.into())),
+            );
+            Ok(())
+        })?;
+        Ok(rows.len() == count && rows.iter().all(|r| reader.visible(plan, relation, &r.row)))
+    })?;
+    Ok(complete.then_some(rows))
 }

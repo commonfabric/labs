@@ -2081,7 +2081,7 @@ pub(super) fn held_lists(
         for input in &plan.views[&view].inputs {
             if let ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } = input
                 && !policy.inputs.values().any(|f| f.relation == *relation)
-                && plan.relations[relation].scope == Scope::PerSpace
+                && plan.relations[relation].scope != Scope::PerSession
                 && plan.relations[relation].source == RelationSource::Stored
             {
                 held.insert(*relation);

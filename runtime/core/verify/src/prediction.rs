@@ -134,13 +134,13 @@ pub fn predictable(
         let mut needs = Needs::default();
         let mut available = true;
         function.body.operations(&mut |op| {
-            // Only shared lists can replace a finished view (CLIENT-49).
-            // A stored write from a tab list needs the server to check
-            // which rows the event could state (CLIENT-53).
+            // A page can hold a shared list, or the list of its own person
+            // (CLIENT-49). A stored write from a tab list needs the server to
+            // check which rows the event could state (CLIENT-53).
             match op {
                 Operation::RowScan { relation } | Operation::RowSeek { relation, .. }
                     if plan.relations.get(relation).is_some_and(|def| {
-                        def.scope == Scope::PerSpace && def.source == RelationSource::Stored
+                        def.scope != Scope::PerSession && def.source == RelationSource::Stored
                     }) => {}
                 _ => needs.add(plan, op),
             }

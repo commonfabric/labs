@@ -301,11 +301,14 @@ fn prediction_charges_the_entire_walk_including_helpers_and_writable_inputs() {
         },
     ));
     assert!(admits(&plan));
-    for scope in [Scope::PerUser, Scope::PerSession] {
+    for (scope, held) in [
+        (Scope::PerUser, true),
+        (Scope::PerSession, false),
+        (Scope::PerSpace, true),
+    ] {
         plan.relations.get_mut(&RELATION).unwrap().scope = scope;
-        assert!(!admits(&plan));
+        assert_eq!(admits(&plan), held, "{scope:?}");
     }
-    plan.relations.get_mut(&RELATION).unwrap().scope = Scope::PerSpace;
     plan.functions[2].body.instructions.clear();
     plan.functions[2].calls.insert(FunctionId(3));
     assert!(!admits(&plan));

@@ -314,10 +314,11 @@ impl Facts<'_> {
     /// Whether `relation` is a reason for [`Finished::Private`].
     fn is_private(&self, relation: RelationId) -> bool {
         let mut scoped = self.plan.interface.field_scopes.keys();
+        let def = &self.plan.relations[&relation];
         scoped.any(|field| field.relation == relation)
-            || columns::limits_a_person(self.plan, &self.plan.relations[&relation])
             || self.is_own(relation)
-                && columns::requires_evidence(self.plan, &self.plan.relations[&relation])
+                && (columns::limits_a_person(self.plan, def)
+                    || columns::requires_evidence(self.plan, def))
     }
 
     fn inputs(&self, view: ViewId) -> BTreeSet<ViewInput> {
