@@ -2855,7 +2855,8 @@ async fn a_call_with_a_write_keeps_the_limits_of_the_value_it_sends() {
     let field = |name| export(&spaces.board_shape, name).id;
     let count = read_rows(&mut reader, spaces.board, field("n")).await;
     assert_value(&count, Value::Number(0f64.to_bits()));
-    assert_hidden(&mut reader, spaces.board, field("kept")).await;
+    let kept = Value::Number(5f64.to_bits());
+    assert_value_withheld(&mut reader, spaces.board, field("kept"), &kept).await;
     spaces.stop().await;
 }
 
