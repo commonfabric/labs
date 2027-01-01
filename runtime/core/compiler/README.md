@@ -583,8 +583,8 @@ dynamic or retain its proposed bound. Source annotations are diagnostic
 evidence. The verifier checks executable claims, while names and source
 correspondence remain unauthenticated. The report grants no authority. The
 kernel still checks live labels, grants and integrity. Analysis uses its own
-`work_budget` and `max_nesting_depth` limits. The default budget is 4,194,304
-work units and the maximum is 8,388,608. D16 discards the entire report on
+`work_budget` and `max_nesting_depth` limits. The default budget, which is also
+the maximum, is 8,388,608 work units. D16 discards the entire report on
 exhaustion.
 
 ## Measuring verifier demand
