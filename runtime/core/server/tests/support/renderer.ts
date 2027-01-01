@@ -108,6 +108,7 @@ function paint(batch: SubmitResult) {
   if (issues.length) throw new Error(JSON.stringify(issues));
   const view = {
     refused: batch.changes.some((change) => change.kind === "Refused"),
+    replaced: batch.changes.some((change) => change.kind === "Baseline"),
     wait: "wait" in batch ? batch.wait : undefined,
     unreturned: batch.changes.some((change) => change.kind === "Unreturned"),
     title,

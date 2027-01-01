@@ -767,6 +767,7 @@ client does not follow CONN-28.
   | Which builds a tab loaded because a server asked for a newer one | The tab closes |
   | Which builds a page loaded because its core could not read a plan | The tab closes |
   | An unsettled event and its bytes | It settles or is rejected, or its person gives it up ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
+  | Text typed into an editor that the server has not confirmed, by principal, in one browser tab ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)) | The server confirms or refuses it, it is a week old, or the tab closes. A tab keeps at most 1,048,576 characters |
 
   An engine client keeps these in its replica, which
   [Client replica](30-client-replica.md) specifies. A browser with no

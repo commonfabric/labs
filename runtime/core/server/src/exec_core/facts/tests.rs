@@ -39,6 +39,10 @@ export const Entry = pattern((s: PatternState<State>) => {
   return { [UI]: <main>BODY</main> };
 });"#
         .replace("BODY", body);
+    page_from(source)
+}
+
+fn page_from(source: String) -> Page {
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source)].into(),
@@ -64,6 +68,26 @@ export const Entry = pattern((s: PatternState<State>) => {
     let lock = compiled.updated_lock;
     let view = ViewId(lock.views.active["entry#Entry.[UI]"]);
     page(&assets, hash, &lock, view).unwrap()
+}
+
+#[test]
+fn only_a_personal_selection_has_evidence_for_its_empty_default() {
+    let source = r#"
+import {pattern, UI, type Default, type PatternState, type PerSpace, type PerUser, type Principal, type CurrentPrincipal, type RequiresIntegrity} from "@commonfabric/pattern-language";
+interface Person { principal: Principal; name: string }
+type Selected = RequiresIntegrity<Person, readonly [{kind: "represents-principal"; subject: CurrentPrincipal}]>;
+interface State { people: Default<Person[], []>; me?: SCOPE<Selected>; }
+export const Entry = pattern((s: PatternState<State>) => ({
+  [UI]: <p>{s.me === undefined ? "nobody" : s.me.name}</p>
+}));"#;
+    for (scope, checked) in [("PerSpace", true), ("PerUser", false)] {
+        let page = page_from(source.replace("SCOPE", scope));
+        assert_eq!(
+            page.finished.contains(&Finished::Private),
+            checked,
+            "{scope}"
+        );
+    }
 }
 
 #[test]

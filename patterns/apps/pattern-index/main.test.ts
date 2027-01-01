@@ -1,4 +1,4 @@
-import { test } from "@commonfabric/pattern-language/test";
+import { test, wait } from "@commonfabric/pattern-language/test";
 import { PatternIndex } from "./main.ts";
 
 /** A sender lists a publication, and readers get the fields a reader verifies. */
@@ -344,3 +344,264 @@ export const curates = test("an owner hides and features a listing", (t) => {
     ]),
   ];
 });
+
+/** A sender counts once for a listing, whatever it sends and how often. */
+export const signals = test("a sender signals once for a listing", (t) => {
+  const ada = t.owner("Ada");
+  const pat = t.sender("Pat");
+  const rae = t.reader("Rae");
+  const sam = t.sender("Sam");
+  const eve = t.stranger("Eve");
+  const index = PatternIndex({});
+  return [
+    pat.sends(index.share, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      publisher: "did:peer:3zQmcPMtJC1Up2wzLYvakZDfaNLizQ1YT5QpVabfibAZVhjv",
+      release: "aa",
+      name: "Tally counter",
+      tags: ["counting"],
+    }),
+    pat.sends(index.share, {
+      space: "did:peer:3zQmYz6oqcjoosUJkUmy384ucqVjdKEnNN3mzQ6uHKCYAXd8",
+      lineage:
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      publisher: "did:peer:3zQmc5nADByahzVUbApQBCAQph4Rv2rQU4yjNXRrsq5e5jNJ",
+      release: "dd",
+      name: "Reading list",
+    }),
+    ada.sees(index.cards, [
+      { name: "Tally counter", seeded: 0, kept: 0 },
+      { name: "Reading list", seeded: 0, kept: 0 },
+    ]),
+    rae.sends(index.signal, {
+      space: "did:peer:3zQmYz6oqcjoosUJkUmy384ucqVjdKEnNN3mzQ6uHKCYAXd8",
+      lineage:
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      kind: "seeded",
+    }),
+    rae.sends(index.signal, {
+      space: "did:peer:3zQmYz6oqcjoosUJkUmy384ucqVjdKEnNN3mzQ6uHKCYAXd8",
+      lineage:
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      kind: "seeded",
+    }),
+    ada.sees(index.cards, [
+      { name: "Tally counter", seeded: 0, kept: 0 },
+      { name: "Reading list", seeded: 1, kept: 0 },
+    ]),
+    // Dropping what the sender never kept changes nothing.
+    sam.sends(index.signal, {
+      space: "did:peer:3zQmYz6oqcjoosUJkUmy384ucqVjdKEnNN3mzQ6uHKCYAXd8",
+      lineage:
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      kind: "dropped",
+    }),
+    wait({ days: 3 }),
+    rae.sends(index.signal, {
+      space: "did:peer:3zQmYz6oqcjoosUJkUmy384ucqVjdKEnNN3mzQ6uHKCYAXd8",
+      lineage:
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      kind: "kept",
+    }),
+    sam.sends(index.signal, {
+      space: "did:peer:3zQmYz6oqcjoosUJkUmy384ucqVjdKEnNN3mzQ6uHKCYAXd8",
+      lineage:
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      kind: "kept",
+    }),
+    sam.sends(index.signal, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      kind: "seeded",
+    }),
+    ada.sees(index.cards, [
+      { name: "Tally counter", seeded: 1, kept: 0 },
+      { name: "Reading list", seeded: 2, kept: 2 },
+    ]),
+    rae.sees(index.favorites, [
+      { name: "Reading list", seeded: 2, kept: 2 },
+      { name: "Tally counter", seeded: 1, kept: 0 },
+    ]),
+    rae.sees(index.matches, [{ name: "Reading list", seeded: 2, kept: 2 }])
+      .given("reading"),
+    // Another build from a listing leaves what its sender kept.
+    rae.sends(index.signal, {
+      space: "did:peer:3zQmYz6oqcjoosUJkUmy384ucqVjdKEnNN3mzQ6uHKCYAXd8",
+      lineage:
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      kind: "seeded",
+    }),
+    ada.sees(index.cards, [
+      { name: "Tally counter" },
+      { name: "Reading list", seeded: 2, kept: 2 },
+    ]),
+    rae.sends(index.signal, {
+      space: "did:peer:3zQmYz6oqcjoosUJkUmy384ucqVjdKEnNN3mzQ6uHKCYAXd8",
+      lineage:
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      kind: "dropped",
+    }),
+    rae.sends(index.signal, {
+      space: "did:peer:3zQmYz6oqcjoosUJkUmy384ucqVjdKEnNN3mzQ6uHKCYAXd8",
+      lineage:
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      kind: "dropped",
+    }),
+    ada.sees(index.cards, [
+      { name: "Tally counter", seeded: 1, kept: 0 },
+      { name: "Reading list", seeded: 2, kept: 1 },
+    ]),
+    eve.sends(index.signal, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      kind: "kept",
+    }).refused("not-found"),
+    // Signals leave the fields that a reader verifies as they were.
+    rae.sees(index.publications, [{
+      history: [],
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      name: "Tally counter",
+      publisher: "did:peer:3zQmcPMtJC1Up2wzLYvakZDfaNLizQ1YT5QpVabfibAZVhjv",
+      release: "aa",
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      tags: ["counting"],
+    }, {
+      history: [],
+      lineage:
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      name: "Reading list",
+      publisher: "did:peer:3zQmc5nADByahzVUbApQBCAQph4Rv2rQU4yjNXRrsq5e5jNJ",
+      release: "dd",
+      space: "did:peer:3zQmYz6oqcjoosUJkUmy384ucqVjdKEnNN3mzQ6uHKCYAXd8",
+      tags: [],
+    }]),
+  ];
+});
+
+/** A signal needs a listing that readers can see. */
+export const unlisted = test("a signal for no listing is refused", (t) => {
+  const ada = t.owner("Ada");
+  const pat = t.sender("Pat");
+  const rae = t.reader("Rae");
+  const index = PatternIndex({});
+  return [
+    pat.sends(index.share, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      publisher: "did:peer:3zQmcPMtJC1Up2wzLYvakZDfaNLizQ1YT5QpVabfibAZVhjv",
+      release: "aa",
+      name: "Tally counter",
+    }),
+    rae.sends(index.signal, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      kind: "seeded",
+    }).refused("handler"),
+    rae.sends(index.signal, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      kind: "kept",
+    }),
+    ada.sends(index.curate, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      hidden: true,
+    }),
+    pat.sends(index.signal, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      kind: "seeded",
+    }).refused("handler"),
+    rae.sends(index.signal, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      kind: "dropped",
+    }).refused("handler"),
+    ada.sees(index.cards, []),
+    // A hidden listing keeps its signals.
+    ada.sends(index.curate, {
+      space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+      lineage:
+        "abababababababababababababababababababababababababababababababab",
+      hidden: false,
+    }),
+    ada.sees(index.cards, [{ name: "Tally counter", seeded: 1, kept: 1 }]),
+  ];
+});
+
+/** A full index takes no new sender, and a known one still changes its row. */
+export const brimful =
+  test("the index holds a bounded number of signals", (t) => {
+    const ada = t.owner("Ada");
+    const pat = t.sender("Pat");
+    const rae = t.reader("Rae");
+    const index = PatternIndex({ signaled: 9999 });
+    return [
+      pat.sends(index.share, {
+        space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+        lineage:
+          "abababababababababababababababababababababababababababababababab",
+        publisher: "did:peer:3zQmcPMtJC1Up2wzLYvakZDfaNLizQ1YT5QpVabfibAZVhjv",
+        release: "aa",
+        name: "Tally counter",
+      }),
+      rae.sends(index.signal, {
+        space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+        lineage:
+          "abababababababababababababababababababababababababababababababab",
+        kind: "seeded",
+      }),
+      pat.sends(index.signal, {
+        space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+        lineage:
+          "abababababababababababababababababababababababababababababababab",
+        kind: "seeded",
+      }).refused("handler"),
+      rae.sends(index.signal, {
+        space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+        lineage:
+          "abababababababababababababababababababababababababababababababab",
+        kind: "kept",
+      }),
+      ada.sees(index.cards, [{ name: "Tally counter", seeded: 1, kept: 1 }]),
+      // A withdrawn listing takes its signals along, which makes room again.
+      pat.sends(index.unshare, {
+        space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+        lineage:
+          "abababababababababababababababababababababababababababababababab",
+      }),
+      pat.sends(index.share, {
+        space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+        lineage:
+          "abababababababababababababababababababababababababababababababab",
+        publisher: "did:peer:3zQmcPMtJC1Up2wzLYvakZDfaNLizQ1YT5QpVabfibAZVhjv",
+        release: "aa",
+        name: "Tally counter",
+      }),
+      ada.sees(index.cards, [{ name: "Tally counter", seeded: 0, kept: 0 }]),
+      pat.sends(index.signal, {
+        space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+        lineage:
+          "abababababababababababababababababababababababababababababababab",
+        kind: "seeded",
+      }),
+      rae.sends(index.signal, {
+        space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
+        lineage:
+          "abababababababababababababababababababababababababababababababab",
+        kind: "kept",
+      }).refused("handler"),
+      ada.sees(index.cards, [{ name: "Tally counter", seeded: 1, kept: 0 }]),
+    ];
+  });

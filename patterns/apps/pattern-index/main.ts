@@ -30,6 +30,12 @@ const HISTORY = 64;
 /** The most characters of one signed statement in hexadecimal. */
 const STATEMENT = 65536;
 
+/**
+ * The most signal rows the index holds. A sender adds at most one for each
+ * listing, and a sender is any key, so this is the only bound on them.
+ */
+const SIGNALS = 10000;
+
 const NAME = 120;
 const DESCRIPTION = 2000;
 const TAGS = 16;
@@ -76,6 +82,39 @@ interface Entry {
   hidden: boolean;
   hiddenReason: string;
   featured: boolean;
+
+  /**
+   * How many senders have a signal row for the listing, and how many of those
+   * kept. A view that counted the signal rows for each listing would read them
+   * all for each, so `signal` keeps the two numbers here.
+   */
+  seeded: Default<number, 0>;
+  kept: Default<number, 0>;
+}
+
+// CFC debt: a signal row is public. Who signaled stays secret only because the
+// client signs with a key made for the one listing. With real CFC the row
+// would be confidential to the person who sent it, and an approved function
+// would release the counts. The README's "CFC debt" section has the policy.
+/**
+ * What one sender says about one listing. It holds plain values only, so a
+ * handler looks one up without reading the others.
+ */
+interface Signal {
+  space: string;
+  lineage: string;
+
+  /**
+   * The key that signed it, which a client uses for this listing only. A key
+   * that acts for a person is stored as itself and not as that person.
+   */
+  sender: Principal;
+
+  /** Whether the sender kept using what it built from the listing. */
+  kept: boolean;
+
+  /** The day the row last changed, in days since 1970. */
+  day: number;
 }
 
 interface State {
@@ -83,6 +122,10 @@ interface State {
 
   /** How many rows have ever arrived. */
   arrived: PerSpace<Default<number, 0>>;
+  signals: PerSpace<Default<Signal[], []>>;
+
+  /** How many signal rows there are. Counting the rows would read them all. */
+  signaled: PerSpace<Default<number, 0>>;
 }
 
 interface Share {
@@ -189,6 +232,8 @@ const share = handler<AdmitsSender<Share>, State>(
         hidden: false,
         hiddenReason: "",
         featured: false,
+        seeded: 0,
+        kept: 0,
       });
       return;
     }
@@ -228,6 +273,13 @@ const unshare = handler<
     }
     // Sharing again would list it anew, so only an owner removes a hidden one.
     if (known.hidden) throw new Error("An owner has hidden this listing.");
+    // The signal rows go with the listing, so whoever lists these coordinates
+    // next starts from no counts.
+    const sent = state.signals.filter((row) =>
+      row.space === space && row.lineage === lineage
+    );
+    state.signaled -= sent.length;
+    for (const row of sent) state.signals.remove(row);
     state.entries.remove(known);
   },
 );
@@ -252,6 +304,11 @@ const curate = handler<
   );
   if (known === undefined) throw new Error("No such listing.");
   if (remove === true) {
+    const sent = state.signals.filter((row) =>
+      row.space === space && row.lineage === lineage
+    );
+    state.signaled -= sent.length;
+    for (const row of sent) state.signals.remove(row);
     state.entries.remove(known);
     return;
   }
@@ -261,6 +318,53 @@ const curate = handler<
     known.hiddenReason = hidden ? reason ?? "" : "";
   }
   if (featured !== undefined) known.featured = featured;
+});
+
+/**
+ * Records that the sender started a build from a listing (`seeded`), kept
+ * using what it built (`kept`), or stopped (`dropped`). A sender has one row
+ * for a listing, so it counts once there however often it sends.
+ */
+const signal = handler<
+  AdmitsSender<{
+    space: string;
+    lineage: string;
+    kind: "seeded" | "kept" | "dropped";
+  }>,
+  State
+>(({ space, lineage, kind }, state, { sessionKey, utcDay }) => {
+  const listed = state.entries.find((row) =>
+    row.space === space && row.lineage === lineage
+  );
+  if (listed === undefined || listed.hidden) {
+    throw new Error("No such listing.");
+  }
+  const known = state.signals.find((row) =>
+    row.space === space && row.lineage === lineage &&
+    row.sender === sessionKey
+  );
+  if (known === undefined) {
+    if (kind === "dropped") return;
+    if (state.signaled >= SIGNALS) {
+      throw new Error("The index holds no more signals.");
+    }
+    state.signaled += 1;
+    listed.seeded += 1;
+    if (kind === "kept") listed.kept += 1;
+    state.signals.push({
+      space,
+      lineage,
+      sender: sessionKey,
+      kept: kind === "kept",
+      day: utcDay,
+    });
+    return;
+  }
+  // Starting another build from a listing leaves what the sender kept.
+  if (kind === "seeded" || known.kept === (kind === "kept")) return;
+  known.kept = kind === "kept";
+  known.day = utcDay;
+  listed.kept += kind === "kept" ? 1 : -1;
 });
 
 /** What a card shows about a listing beyond its signed statements. */
@@ -280,6 +384,11 @@ function card(row: Entry) {
     parents: row.parents,
     featured: row.featured,
     sharedDay: row.sharedDay,
+
+    // How many senders started a build from the listing, and how many of
+    // them kept using what they built.
+    seeded: row.seeded,
+    kept: row.kept,
   };
 }
 
@@ -303,6 +412,10 @@ export const PatternIndex = pattern((state: PatternState<State>) => {
     cards: state.entries.filter((row) => !row.hidden).toSorted((a, b) =>
       Number(b.featured) - Number(a.featured) || a.rank - b.rank
     ).map(card),
+    // The cards again, with the listings that the most senders kept first.
+    favorites: state.entries.filter((row) => !row.hidden).toSorted((a, b) =>
+      b.kept - a.kept || b.seeded - a.seeded || a.rank - b.rank
+    ).map(card),
     matches: (text: string) =>
       searchText(state.entries, text, {
         fields: (row) => [row.name, row.tagText, row.description],
@@ -325,5 +438,6 @@ export const PatternIndex = pattern((state: PatternState<State>) => {
     share: share(state),
     unshare: unshare(state),
     curate: curate(state),
+    signal: signal(state),
   };
 });
