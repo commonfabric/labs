@@ -27,7 +27,7 @@ providers
 | The profiles that callers sent (RUN-13)                       | `src/inline.rs`            |
 | The model sign-in and API keys                                | `src/sign_in.rs`           |
 | Notices on their way to follows (RUN-8)                       | `src/hub.rs`               |
-| Profiles, destinations, providers, and the clock              | `src/wiring.rs`            |
+| Profiles, providers, and the clock                            | `src/wiring.rs`            |
 | Defects and faults, with the feature `faults` alone           | `src/faults.rs`            |
 
 `cf-harness help` prints the commands.
@@ -75,7 +75,7 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 
 | Field         | Starts as                                                                                      |
 | ------------- | ---------------------------------------------------------------------------------------------- |
-| `ceiling`     | Public. The gateway's `service` label is public too, and a ceiling has to be within it         |
+| `ceiling`     | The person of the `--fabric` entry, or public without one.                                     |
 | `enforcement` | `enforce-strict`                                                                               |
 | `limits`      | 20 model requests, 40 tool calls, ten minutes, 1 MiB of output, three attempts at each request |
 | `loop_tools`  | `finish`                                                                                       |
@@ -86,8 +86,17 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 `--fabric FILE` adds an entry of the built-in `fabric` provider to the profile.
 The file holds that one object, as a profile's `providers` lists it. The command
 refuses an entry of any other kind, because the entry of a tool endpoint holds a
-secret. The public ceiling still applies, so a session reads public rows alone
-until you raise both labels.
+secret. The issuer of the entry's first delegation link is the person the agent
+acts for. The command names them in the profile's `ceiling`. The agent then
+works with what that person can read, and **what it reads goes to the gateway's
+model provider**. A label in the data that excludes the provider still holds.
+
+A session under a public ceiling is shown nothing of a space that not everyone
+can read, and the provider refuses to open there. `cf-harness config person`
+names the person in the ceiling of an existing profile, for the profile `main`
+or the one of `--profile`. It takes the person from the profile's Fabric entry
+and from the request queues that list the profile. `serve --requests` prints
+this command for each listed profile with a public ceiling.
 
 ## The harness's home
 
@@ -102,27 +111,36 @@ start otherwise.
 | `profiles.json`             | The named profiles, a `ProfileSet` of the records crate. The mode is `0600`        |
 | `model-credentials.json`    | The model credentials, which `auth` writes                                         |
 | `store/`                    | The store (RUN-16), unless `work_root` names another directory                     |
+| `skills/`                   | Pinned skills, copied from a local mirror and checked against their digests        |
+| `acquired-skills/<name>/`   | A store of skills that sessions acquired from a registry                           |
 | `sent-profiles/`            | The profile a caller sent, for each open session that has one. It can hold secrets |
 | `serve.sock`                | The socket, where `serve` is given no other                                        |
 | `serve.sock.<entry>.secret` | The secret of one entry of the socket, made anew by each `serve`                   |
 | `serve.sock.secret`         | The secret of the command `run`, made in the same way                              |
 | `serve.sock.lock`           | Which socket the last `serve` bound. The process that listens holds its lock       |
 
+A gateway is a service of the deployment. Each tool endpoint and native model
+tool declares a `recipient`. Use `"deployment"` only when the service alone
+receives the data and a later request cannot retrieve it. Use `"everyone"` when
+others can see or recover the data. A provider's `destination` names a send
+outside the deployment. The kernel checks it as a send to everyone, including
+values passed by handle, even when a deployment service forwards it.
+
+Remove `destinations` and gateway `service` from the configuration. Replace a
+native tool's `destination` and an endpoint's `spaces` with `recipient`. Stored
+endpoints without a recipient count as `everyone`. The auditor checks
+destination labels through event revision 7 and recipients from revision 8 on,
+including when both occur in one resumed session.
+
 A configuration:
 
 ```json
 {
   "gateways": {},
-  "surfaces": { "desktop": ["did:key:z6MkAda"] },
-  "command_line": { "surface": "desktop", "subject": "did:key:z6MkAda" },
-  "destinations": {
-    "open_internet": { "confidentiality": [], "integrity": [] }
-  },
   "connections": {
     "standard_io": { "inline_profiles": true },
     "socket": {
       "desktop": {
-        "commands": { "desktop": ["did:key:z6MkAda"] },
         "credential_owners": ["ada"],
         "export_roots": ["/var/harness/exports"]
       },
@@ -140,15 +158,15 @@ A configuration:
 
 `cf-harness serve --requests` runs the worker alongside the control protocol on
 the socket or with `--stdio`. Give `configuration.json` a `requests` array with
-one entry for each person and request pattern the worker serves. Each entry has
-these fields.
+one entry for each person and server the worker serves. Each entry has these
+fields.
 
 | Field         | Meaning                                                                                                                                                                                                                                                                                                                |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory.                                                                        |
-| `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                                                                                        |
+| `fabric`      | The Fabric provider settings. Set `target` to the root of the person's home with `home: true`, or to the queue instance with `home: false`. Set `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory.                 |
+| `home`        | Set to `true` to follow the person's requests on this server. The worker reads each prompt in the space that asked. The default is `false` for a direct queue.                                                                                                                                                         |
 | `profiles`    | The named profiles that a request may ask for, at least one. A request that names none gets the first. The ceiling of each declares the read bound of its runs. Any Fabric provider in a profile or its children uses the same deployment, key and delegation. `profile` with one name does the same as a list of one. |
-| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                                                                                              |
+| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the limit of 300000 milliseconds.                                                                                                                 |
 | `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                                                                                                     |
 | `unlisted_ms` | How long a request that names a profile outside the list waits before the worker ends it with an error, in milliseconds. The default is 60000. Another harness of the same person can claim it in that time.                                                                                                           |
 
@@ -163,21 +181,50 @@ the profile. A harness that has its limit of runs in flight claims nothing until
 one ends. So where two harnesses of one person list different profiles, set
 `unlisted_ms` in both to more than the longest wait for a free place.
 
-A request gives no direct command, whoever wrote its text. A prompt part whose
-label names another person or an outside source is quoted material, and every
-other part is context. Under an enforcing mode, the run can make a changing call
-only to a tool whose provider declares a write sink. The mode must be
-`enforce-explicit`, the profile must state `prompt_confidentiality`, and the
-sink must admit what the call carries. Without `prompt_confidentiality` the
-confidentiality of the write is unknown and the call is refused. The built-in
-providers declare no sink.
+Only an unquoted part of a structured request in the space outbox can be a
+direct command. The handler must store the text the requester gave by the press
+that started the run, either intact or after `trim()`, in a field that declares
+`CommandByAction` (`LABEL-129`). The command lets the run make changing calls.
+Plain queue text carries no command.
 
-The worker follows the instance's `requests` view using the chain's issuer as
-the requester. The engine checks the read bound against the response label on
-each write. The worker reserves session keys starting with `cf-request:`. On
-restart it reads the row before resuming an interrupted turn or replaying a
-result. A lost claim ends the run as `superseded`. A new claimant sees a warning
-about earlier effects and starts from the prompt.
+A press counts for one run. The harness records it in its store. If one press
+starts two runs, two harnesses with separate stores can each accept it once. The
+same holds if a second harness takes over a request after the lease of the first
+one has ended. Its prompt then says that an earlier run may have acted on the
+request.
+
+No other part is a command, whoever wrote its text. A part whose label names
+another person or an outside source is quoted material, and every other part is
+context. A structured request states who wrote each part. The worker takes
+authorship from the space instance. In an application queue, each part of a
+structured request, its schema and the names of its inputs are quoted material
+with the label that the server gives the field. If that label exceeds the
+ceiling of the profile, no model reads the request. It ends with an error that
+names `promptParts` and the profile's `ceiling`. None of them is a command. A
+server worker accepts only enforcing profiles, including for children. In both
+enforcing modes, a run with context alone can change rows inside the fabric. The
+server checks what the call carries. A call that leaves must pass the recipient
+check. If it also makes a change outside, the turn needs a verified direct
+command. A declared sink does not authorize it.
+
+With `home: false` the worker connects to the configured pattern instance. It
+follows its `requests` and calls its `claim`, `renew`, `reportProgress`
+(`recordProgress` for a structured task) and `recordResult` verbs. The
+deployment can sign a queue's plan as `harness_requests_plan`. Before switching
+to the server list, finish or cancel outstanding requests in that queue. The
+outbox does not import them.
+
+With `home: true`, the worker follows the space instance's `requests` view with
+`all` and `includeRemoved` set for the chain's issuer. It sends `claim-request`,
+`renew-request`, `report-request` and `settle-request` in the space that asked.
+A failed or canceled run records the reason under the same label as its answer.
+The worker records the identifier, space and state in Home through its
+`announceAgent` verb when available. It clears a run there only on an explicit
+removal. The engine checks the read bound against the response label on each
+write. The worker reserves session keys starting with `cf-request:`. On restart
+it reads the row before resuming an interrupted turn or replaying a result. A
+lost claim ends the run as `superseded`. A new claimant sees a warning about
+earlier effects and starts from the prompt.
 
 Each queue admits up to eight requests at a time. The worker checks local
 settings and paths before starting any queue. If a delegation expires or a
@@ -187,18 +234,25 @@ stay available. A disconnect leaves a live lease in force until its committed
 deadline. The worker keeps a separate journal for each target and issuer, so
 renaming a profile preserves pending writes.
 
-The worker sends the value of `submit_result` to `recordResult`, or the final
-message for a completed turn without a submitted value. The stock pattern
-exposes `claim`, `renew`, `reportProgress` and `recordResult` to workers. For a
-request with progress enabled, the worker sends the latest `report_progress`
-message in each interval. A refused progress write leaves the run in flight. The
-worker intersects the profile's read bound with the request's `readCeiling`
-before opening the run and writing to the queue. A structured request supplies
-the schema that `submit_result` must satisfy. The schema is the pattern's text,
-so the model reads it in a part of the prompt. That part has the response label
-of the request, or none where the response label is public.
+In server mode the worker calls `claim-request`, renews with `renew-request`,
+and sends the value of `submit_result` to `settle-request`, or the final message
+for a completed turn without a submitted value. It sends progress through
+`report-request`. For a request with progress enabled, the worker sends the
+latest `report_progress` message in each interval. A refused progress write
+leaves the run in flight. The worker intersects the profile's read bound with
+the request's `readCeiling` before opening the run and writing to the queue. In
+a space that not everyone can read, the worker reads the queue as the requester,
+and every part of the prompt and the inputs carry the space's readers. A profile
+with a public ceiling then ends each request before the first model request. A
+request that the harness ends for such a reason has that reason as its result. A
+pattern reads the message in `error` and the class in `stopClass`, under the
+same label. A request of the direct protocol gets the message alone. A
+structured request carries the schema that `submit_result` must satisfy in
+`resultSchema`. The model reads it in a part of the prompt. That part has the
+response label of the request, or none where the response label is public and
+everyone can read the space.
 
-The requester can stop a request with the pattern's `cancel` verb or
+The requester can stop a request with the space's `cancel-request` verb or
 [`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
 worker reads the canceled row, stops the model request, tool calls and child
 runs, and ends the run as `cancelled`. It never claims a canceled request. A
@@ -206,10 +260,7 @@ worker that was stopped with the run in flight and reads the canceled row after
 it restarts sends no model request. It asks each provider to cancel the calls
 that were sent and for their outcomes. If the session cannot be restored, or
 another worker claimed the request since, it asks no provider and the record
-says that the effect of each such call is unknown. A worker that follows Home
-and is stopped at that moment does not see the row again after it restarts,
-because it follows Home's `agentNotices` view, which lists only active requests.
-The stored run then stays in flight and does nothing.
+says that the effect of each such call is unknown.
 
 ## A Fabric provider
 
@@ -240,25 +291,26 @@ and it goes in the profile's `providers`:
 ```
 
 `delegation` holds the link files in issuer order. The profile's `ceiling`
-bounds what the session reads. To read the person's own data, its
-confidentiality names that person. The entry can also allow the target's own
-exports by name. The harness reads these settings from the profile alone.
+bounds what the session reads. To read the person's own data, or anything in a
+space that not everyone can read, its confidentiality names that person. The
+local home is such a space. The entry can also allow the target's own exports by
+name. The harness reads these settings from the profile alone.
 
 ## Who may give a command
 
-The right to give a direct command belongs to the connection (RUN-26).
+A prompt typed into `cf-harness run` gives one command. The process that starts
+`serve --stdio` supplies captures for direct commands too. The issuer of the
+session's Fabric delegation is the person who gave the command. The harness uses
+only the providers the session opened. With no delegation it records the local
+operator. With more than one distinct issuer the text is context.
 
-- The process that started `serve --stdio` may give the commands of every
-  surface and subject of `surfaces`. `run` gives its prompt as the command of
-  the person `command_line` names, and as context where it names nobody.
-- A connection of the socket presents a secret with `connect`, and the secret
-  says which entry of `connections.socket` it has. It may give the commands that
-  entry lists. An entry that states nothing lets a connection open sessions and
-  no more. With no entry stated there is one, `default`, that states nothing.
+A socket entry supplies context. A worker accepts the person's press for the run
+it starts (RUN-15). A later rule that reads the same text supplies context. A
+capture with a different digest or one that another turn used supplies no
+authority (AGENT-50).
 
-A part whose evidence names any other surface or subject is context, and the
-turn runs. So is a part whose evidence holds the digest of other bytes, and one
-whose capture another turn used (AGENT-50).
+A connection of the socket presents a secret with `connect` to select an entry
+of `connections.socket`. With no entry stated there is one, `default`.
 
 An entry also says whose stored model credentials the connection's sessions may
 use, in `credential_owners`. With none listed they use no stored credential: a
@@ -314,8 +366,10 @@ and no event.
 
 A follow that states a ceiling is sent an event without its content where the
 event's label is above the ceiling. An event with no label of its own is tested
-by the conversation's label as it stood at the event. Such a follow is sent
-notices only where the session's ceiling is within its own.
+by the conversation's label as it stood at the event. The outcome of a tool call
+is tested by both labels, because it names the tool and the input that the model
+chose from the conversation. Such a follow is sent notices only where the
+session's ceiling is within its own.
 
 ## Processes and sessions
 
@@ -398,11 +452,11 @@ handle names, which a process that ended while it stored one can leave.
 
 Under `observe` a check that fails stops nothing. `gaps` counts these failures
 in the session and its children, by check, by what the check was about, and by
-tool where that was a call. This run changed three things that
+tool and reason where that was a call. This run changed three things that
 `enforce-explicit` would have refused, since nobody had commanded them:
 
 ```json
-"gaps": [{ "check": "gate", "subject": "call", "tool": "send_mail", "count": 3 }]
+"gaps": [{ "check": "gate", "subject": "call", "tool": "send_mail", "class": "evidence", "count": 3 }]
 ```
 
 A run under an enforcing mode has no gaps. A run under `disabled` has none
@@ -411,7 +465,7 @@ child can observe where its parent does not. To add up the gaps of many exports:
 
 ```sh
 for directory in "$exports"/*; do cf-harness audit "$directory"; done |
-  jq -s 'map(.gaps[]) | group_by([.check, .subject, .tool])
+  jq -s 'map(.gaps[]) | group_by([.check, .subject, .tool, .class])
          | map(.[0] + { count: map(.count) | add })'
 ```
 
@@ -438,9 +492,11 @@ The age starts at the root session's close event. An age of zero removes the
 session and its children at close. Omit `export_root` to remove them without an
 archive. Where configured, the directory must already exist outside the store.
 The harness verifies the archive against the session's signer before removing
-the records. A failed archive leaves the records in place. Both `serve` and a
-local `run` catch up at startup. The store keeps the removal event and the
-identifiers of spent captures.
+the records. Where that fails, it leaves the records in place, names the session
+on standard error, and goes on with the others. It also deletes the failed
+archive, and names it where that is not possible. It tries again at its next
+start. Both `serve` and a local `run` catch up at startup. The store keeps the
+removal event and the identifiers of spent captures.
 
 ## Tests
 
@@ -555,10 +611,9 @@ files of at most 1 MiB each. The first component of each result path numbers the
 root from one.
 
 The index uses the agent's 32-byte seed file (raw or hex) outside the corpus.
-Configure the destination's label in the harness home. Use HTTPS with a DNS
-hostname or IPv4 address. An `open-internet` index requires every resolved
-address to be public. A `tool-endpoint` index also allows HTTP on `127.0.0.1`
-and `[::1]`. The index client refuses redirects.
+Use HTTPS with a DNS hostname or IPv4 address. An `open-internet` index requires
+every resolved address to be public. A `tool-endpoint` index also allows HTTP on
+`127.0.0.1` and `[::1]`. The index client refuses redirects.
 
 Source and feedback take a pattern handle from a search. To allow
 `record_pattern_feedback`, an external effect, add it to the index entry's tools
@@ -567,6 +622,108 @@ and name the mediator that bounds the change.
 The [kit index](../kit/src/pattern_index.rs) verifies the signature over the
 endpoint and request bytes. The index call takes at most 15 seconds and accepts
 at most 256 KiB, with a 64 KiB model view.
+
+## Skills from a registry
+
+A profile can let a model search a public registry of skills, download one, read
+it and run its scripts in the sandbox. `config init` does not add this. Put both
+entries in the profile's `providers`:
+
+```json
+[
+  {
+    "name": "skill-registry",
+    "source": {
+      "built_in": {
+        "provider": "skills",
+        "settings": {
+          "acquired": "public",
+          "registry": {
+            "search": "https://skills.sh/api/search",
+            "repositories": "https://api.github.com",
+            "files": "https://raw.githubusercontent.com"
+          }
+        }
+      }
+    },
+    "trust": "labeled-by-origin",
+    "mediator": "skill-store",
+    "default_label": { "confidentiality": [], "integrity": [] },
+    "destination": { "kind": "open-internet" },
+    "required": false,
+    "tools": ["search_skills", "acquire_skill"]
+  },
+  {
+    "name": "skills",
+    "source": {
+      "built_in": {
+        "provider": "skills",
+        "settings": { "acquired": "public" }
+      }
+    },
+    "trust": "mediator",
+    "default_label": { "confidentiality": [], "integrity": [] },
+    "required": true,
+    "tools": ["list_skills", "read_skill_resource"]
+  }
+]
+```
+
+A profile with a sandbox also needs the store's content in `mounts`:
+
+```json
+{
+  "source": "/home/ada/.cf-harness/acquired-skills/public/content",
+  "target": "/skills/acquired",
+  "writable": false
+}
+```
+
+A search sends its query to the registry, and an acquisition tells GitHub which
+skill it wants, so a session that has read private data can do neither. It can
+still read the skills it has.
+
+`acquired` names a store in the harness's home. Both entries and the mount carry
+the store's label, which the first use fixes. A sandbox sees the content of the
+whole store, including skills that other sessions acquired. Give profiles that
+must not share it stores with different names.
+
+`acquire_skill` stores a local copy. Its requests to the registry must pass the
+same recipient check as other outgoing reads. It resolves the default branch of
+the skill's repository to a commit and downloads the skill's directory at that
+commit: at most 256 files, 256 KiB each and 16 MiB together. It refuses the
+whole skill, with the paths, if the directory holds a link, a submodule, a
+hidden file or a name outside `A-Z a-z 0-9 . _ -`. It also refuses one with a
+file under `scripts/` that is not text. The requests are anonymous, and GitHub
+limits how many one address may send in an hour.
+
+A skill that sets `disable-model-invocation: true` in `SKILL.md` can be
+acquired. It stays out of `list_skills`. To use it, send a direct command
+consisting of its name after a slash, such as `/starter` or
+`/baker/skills/bread`. The skills provider allows reads only on that turn. For a
+local skill, the same command is required for an approved host script. An
+acquired skill can run scripts only inside the sandbox. The setting does not
+change which files the sandbox can read on its mounts. A missing skill returns
+`not-found`. A skill with `user-invocable: false` allows model selection alone.
+
+A skill's text is a stranger's. It reaches the model as quoted material with the
+label of its address, and it adds no tool. `run_skill_script`, which runs
+approved scripts outside the sandbox, refuses acquired skills. A command in the
+sandbox names an interpreter, since files are kept without their executable bit:
+`sh /skills/acquired/<digest>/scripts/bake.sh`.
+
+A session keeps up to 32 acquisitions, for later turns and after a restart. A
+child whose profile has the second entry with the same store reads them too.
+Closing a session does not remove them. Without `retention` in
+`configuration.json` they stay. With it, a harness that runs with the same
+`work_root` removes a session's records with the session (see
+[retention](#export-audit-and-retention)), and the content of a skill once no
+session's record names it. A work root that is no longer used keeps its
+acquisitions in the store. A file that changed on disk is refused with the class
+`changed`, and acquiring the skill again replaces it.
+
+An entry with the destination `tool-endpoint` takes a registry on this machine
+instead, at `http://127.0.0.1:PORT`.
 
 ## Sandbox
 
@@ -649,5 +806,5 @@ The reader rejects unknown atom types.
 
 This source leaves credential selection, ceiling and enforcement with the
 deployment. A retry or resume under another declaration fails before the next
-model request. A sink must admit the declared confidentiality joined with the
-run's reads and any held inputs.
+model request. The gate checks the declared confidentiality together with the
+run's reads and any held inputs before sending them to a recipient.

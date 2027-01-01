@@ -8,10 +8,13 @@ import {
   controlTest,
   field,
   test,
+  wait,
 } from "@commonfabric/pattern-language/test";
 
 import { FabriChat } from "./main.tsx";
+import { Note } from "./note.tsx";
 import { People } from "./people.fixture.tsx";
+import { Poll } from "./poll.fixture.tsx";
 
 /** A refusal leaves the text in the composer for another attempt. */
 export const composer = controlTest(
@@ -83,10 +86,8 @@ export const roster =
       ben.lacks(button("Join participants", room)),
       // Only the group's owner sees the controls for access and moderation.
       ada.sees(field("Rename group", room).count, 1),
-      ada.sees(
-        control("p", "", room).all.textContent,
-        (texts) => texts.some((text) => text === "Manage access in Members."),
-      ),
+      ada.sees(control("cf-person-input", "", room).count, 1),
+      ben.lacks(control("cf-person-input", "", room)),
       ben.lacks(field("Rename group", room)),
     ];
   });
@@ -169,6 +170,73 @@ export const editor = controlTest(
     ];
   },
 );
+
+/** An edit starts from the message and leaves the unsent text alone. */
+export const drafted = controlTest(
+  "edits the message's own text and keeps the unsent draft",
+  (t) => {
+    const ada = t.owner("Ada");
+    const people = People({});
+    const room = FabriChat({ attachments: [], profile: people });
+    return [
+      ada.sends(people.rename, { displayName: "Ada" }),
+      ada.fills(field("Message", room), "Hello"),
+      ada.presses(button("Send", room)),
+      ada.fills(field("Message", room), "Not sent yet"),
+      ada.presses(button("Edit", room)),
+      ada.sees(field("Message", room).value, "Hello"),
+      ada.presses(button("Save", room)),
+      ada.sees(room.messages, [{ body: { text: "Hello" } }]),
+      ada.sees(field("Message", room).value, "Not sent yet"),
+      ada.presses(button("Edit", room)),
+      ada.fills(field("Message", room), "Hello, all"),
+      // The message keeps its Edit button while its editor is open.
+      ada.presses(button("Edit", room)),
+      ada.sees(field("Message", room).value, "Hello, all"),
+      ada.presses(button("Save", room)),
+      ada.sees(room.messages, [{ body: { text: "Hello, all" } }]),
+      ada.sees(field("Message", room).value, "Not sent yet"),
+      ada.presses(button("Edit", room)),
+      ada.fills(field("Message", room), "Discarded"),
+      ada.presses(button("Cancel edit", room)),
+      ada.sees(field("Message", room).value, "Not sent yet"),
+      ada.presses(button("Edit", room)),
+      ada.sees(field("Message", room).value, "Hello, all"),
+    ];
+  },
+);
+
+/** The test clock starts at 2023-11-14 22:13:20 UTC. */
+export const times = test("shows when each message was sent", (t) => {
+  const ada = t.owner("Ada");
+  const people = People({});
+  const room = FabriChat({
+    attachments: [],
+    profile: people,
+    messages: [{
+      room: "studio",
+      stamp: "Just now",
+      status: "live",
+      edited: false,
+      sent: 1690000000,
+      replies: 0,
+    }],
+  });
+  return [
+    ada.sends(people.rename, { displayName: "Ada" }),
+    wait({ minutes: 5 }),
+    ada.fills(field("Message", room), "Hello"),
+    ada.presses(button("Send", room)),
+    wait({ hours: 1 }),
+    ada.sees(
+      control("small", "", room).all.textContent,
+      (texts) =>
+        texts.some((text) => text === "2023-07-22 04:26 UTC") &&
+        texts.some((text) => text === "2023-11-14 22:18 UTC") &&
+        texts.every((text) => text !== "Just now"),
+    ),
+  ];
+});
 
 /** The save applies to the message chosen last. */
 export const switched = controlTest(
@@ -651,39 +719,88 @@ export const pages = controlTest(
   },
 );
 
-/** A card can be sent without any text. */
+/** A room starts empty. Members share a live piece, post it and withdraw it. */
 export const attachments = controlTest(
-  "sends an attached piece and drops one the author detaches",
+  "shares a poll with another member who can pin it",
   (t) => {
     const ada = t.owner("Ada");
     const ben = t.writer("Ben");
     const people = People({});
+    const reader = t.reader("Reader");
+    const poll = Poll({});
+    const room = FabriChat({ attachments: [], profile: people });
+    return [
+      ada.sends(people.rename, { displayName: "Ada" }),
+      ada.sees(room.cards, []),
+      reader.sends(room.share, { item: poll }).refused("role"),
+      ada.sends(room.share, { item: poll }),
+      ben.sees(room.cards, [{ title: "Shared piece" }]),
+      reader.sends(room.unshare, ({ read }) => ({ card: read(room.cards)[0] }))
+        .refused("role"),
+      ada.sends(room.share, { item: poll }).refused("handler"),
+      ada.presses(button("Best day?", room)),
+      ada.sees(button("Best day? ×", room).count, 1),
+      ben.sees(button("Best day? ×", room).count, 0),
+      ada.presses(button("Best day? ×", room)),
+      ada.lacks(button("Best day? ×", room)),
+      ada.presses(button("Send", room)).refused("handler"),
+      ada.presses(button("Best day?", room)),
+      ada.presses(button("Send", room)),
+      ada.lacks(button("Best day? ×", room)),
+      ben.sees(room.messages, [{
+        body: { text: "" },
+        card: { title: "Shared piece" },
+      }]),
+      ben.sees(button("Toggle pin · Best day?", room).count, 1),
+      ben.presses(button("Best day?", room)),
+      ben.sends(poll.toggle, undefined),
+      ada.sees(poll.pinned, true),
+      ada.presses(button("Remove · Poll · Pinned", room)),
+      ben.sees(room.cards, []),
+      ben.lacks(button("Poll · Pinned", room)),
+      ben.lacks(button("Poll · Pinned ×", room)),
+      ben.lacks(button("Toggle pin · Poll · Pinned", room)),
+    ];
+  },
+);
+
+/** The room counts pins and unpins on the card that members share. */
+export const notePins = controlTest(
+  "keeps the room card in step with its note across members and sessions",
+  (t) => {
+    const ada = t.owner("Ada");
+    const reopened = ada.session("Reopened");
+    const ben = t.writer("Ben");
+    const people = People({});
+    const note = Note({ title: "Garden notes" });
     const room = FabriChat({
       attachments: [],
       profile: people,
       cards: [{
-        kind: "note",
-        pinChanges: 0,
+        note,
         room: "studio",
-        title: "Field notes",
-        value: "Meet at the north gate.",
+        title: "Garden notes",
+        kind: "piece",
+        value: "",
+        pinChanges: 0,
       }],
     });
     return [
       ada.sends(people.rename, { displayName: "Ada" }),
-      ada.presses(button("Field notes", room)),
-      ada.sees(button("Field notes ×", room).count, 1),
-      ben.sees(button("Field notes ×", room).count, 0),
-      ada.presses(button("Field notes ×", room)),
-      ada.lacks(button("Field notes ×", room)),
-      ada.presses(button("Send", room)).refused("handler"),
-      ada.presses(button("Field notes", room)),
+      ada.presses(button("Garden notes", room)),
       ada.presses(button("Send", room)),
-      ada.lacks(button("Field notes ×", room)),
-      ben.sees(room.messages, [{
-        body: { text: "" },
-        card: { title: "Field notes", value: "Meet at the north gate." },
-      }]),
+      ben.sees(button("Toggle pin · Garden notes", room).count, 1),
+      ben.sees(room.cards, [{ pinChanges: 0 }]),
+      ben.sends(note.toggle, undefined),
+      // The pattern runner sends the room's follow-up separately.
+      ada.sends(room.recordPins, ({ read }) => ({ card: read(room.cards)[0] })),
+      ada.sends(room.recordPins, ({ read }) => ({ card: read(room.cards)[0] })),
+      reopened.sees(room.cards, [{ pinChanges: 1 }]),
+      reopened.sees(note.pinChanges, 1),
+      ada.sends(note.toggle, undefined),
+      ada.sends(room.recordPins, ({ read }) => ({ card: read(room.cards)[0] })),
+      ben.sees(room.cards, [{ pinChanges: 2 }]),
+      ben.sees(note.pinChanges, 2),
     ];
   },
 );

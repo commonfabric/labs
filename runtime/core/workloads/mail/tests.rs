@@ -7,6 +7,7 @@ mod floor;
 #[path = "generate.rs"]
 mod generate;
 
+use commonfabric_core_store::binding::RowScope;
 use generate::{Generator, Message, Shape};
 
 #[test]
@@ -174,7 +175,7 @@ export default pattern((s:PatternState<State>)=>({update:update(s),clear:clear(s
     let session = Session::authenticated(
         "Ada".into(),
         public.clone(),
-        Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+        Clearance::new(&make_principal(0, &[]), &[], Default::default(), None),
         vec![],
         vec![],
         0,
@@ -329,7 +330,7 @@ export default pattern((state:PatternState<State>)=>{
     let viewer = Session::authenticated(
         "Ada".into(),
         public.clone(),
-        Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+        Clearance::new(&make_principal(0, &[]), &[], Default::default(), None),
         vec![],
         vec![],
         0,
@@ -444,14 +445,14 @@ export default pattern((state:PatternState<State>)=>{
         let page = reader
             .read(|s| {
                 if !mixed {
-                    return window.seek(s, key, &[1; 32], 0, &[], |_| true);
+                    return window.seek(s, key, RowScope::space([1; 32]), 0, &[], |_| true);
                 }
                 let first = window.first.as_ref().unwrap();
                 first.readable(
                     s,
                     commonfabric_core_store::binding::groups::Groups {
                         relation: key,
-                        owner: &[1; 32],
+                        scope: RowScope::space([1; 32]),
                         time: 0,
                         ordered: window.index,
                         grouped: first.grouped,
@@ -549,6 +550,7 @@ export default pattern((s:PatternState<State>)=>({
             &make_principal(0, std::slice::from_ref(&ada)),
             &[],
             Default::default(),
+            None,
         ),
         vec![],
         vec![],

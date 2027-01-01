@@ -64,7 +64,7 @@ fn t_htest_2_a_scenario_fails_for_each_defect_and_passes_without_it() {
         ),
         (
             "evidence-from-anyone",
-            "direct-command-from-a-surface-the-configuration-does-not-name-is-context",
+            "direct-command-whose-evidence-names-no-capture-changes-nothing-at-an-endpoint",
         ),
     ] {
         let loaded = named(scenario);

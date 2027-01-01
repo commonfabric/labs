@@ -1,4 +1,4 @@
-import { test } from "@commonfabric/pattern-language/test";
+import { control, test } from "@commonfabric/pattern-language/test";
 
 import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { Loom } from "./main.tsx";
@@ -16,7 +16,7 @@ export const existingPanel = test("a writer adds an existing note", (t) => {
     eve.sends(loom.addPanel, { label: "Hidden", piece: note }).refused(
       "not-found",
     ),
-    cy.sends(loom.addPanel, { label: "Denied", piece: note }).refused("policy"),
+    cy.sends(loom.addPanel, { label: "Denied", piece: note }).refused("role"),
     ben.sends(loom.addPanel, { label: "Ideas", piece: note }),
     ada.sees(loom.panels, [{ label: "Ideas", open: true, mine: false }]),
     ada.sends(loom.addPanel, { label: "Again", piece: note }),
@@ -34,8 +34,8 @@ export const settings =
     return [
       ada.sees(loom.canAdminister, true),
       ben.sees(loom.canAdminister, false),
-      ben.sends(loom.retitle, { title: "Mine" }).refused("policy"),
-      cy.sends(loom.restyle, { style: "dark" }).refused("policy"),
+      ben.sends(loom.retitle, { title: "Mine" }).refused("role"),
+      cy.sends(loom.restyle, { style: "dark" }).refused("role"),
       eve.sends(loom.retitle, { title: "Mine" }).refused("not-found"),
       ada.sends(loom.retitle, { title: " " }).refused("handler"),
       ada.sends(loom.retitle, { title: "Garden" }),
@@ -64,33 +64,43 @@ export const people =
         loom.forget,
         ({ read }) => ({ member: read(loom.peopleRows)[0] }),
       )
-        .refused("policy"),
+        .refused("role"),
     ];
   });
 
-export const membership =
-  test("only an owner records a grant or a revocation", (t) => {
-    const ada = t.owner("Ada");
+export const membership = test("only an owner picks the next member", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const loom = Loom({});
+  return [
+    ada.sees(control("cf-person-input", "", loom).count, 1),
+    ben.lacks(control("cf-person-input", "", loom)),
+    ben.lacks(control("cf-access", "", loom)),
+    ada.sees(control("cf-access", "", loom).count, 1),
+  ];
+});
+
+export const rosterOrder =
+  test("the roster has owners first and then sorts by name", (t) => {
+    const cy = t.reader("Cy");
+    const eve = t.writer("Eve");
     const ben = t.writer("Ben");
+    const abe = t.writer("Abe");
+    const ada = t.owner("Ada");
     const loom = Loom({});
     return [
+      cy.sends(loom.join, { displayName: "Cy" }),
       ben.sends(loom.join, { displayName: "Ben" }),
-      ben.sends(loom.granted, ({ read }) => ({
-        subject: read(loom.people)[0].principal,
-        role: "owner",
-      })).refused("policy"),
-      ada.sends(loom.granted, ({ read }) => ({
-        subject: read(loom.people)[0].principal,
-        role: "owner",
-      })),
-      ben.sends(loom.revoked, ({ read }) => ({
-        subject: read(loom.people)[0].principal,
-        role: "writer",
-      })).refused("policy"),
-      ada.sends(loom.revoked, ({ read }) => ({
-        subject: read(loom.people)[0].principal,
-        role: "writer",
-      })),
+      abe.sends(loom.join, { displayName: "Abe" }),
+      ada.sends(loom.join, { displayName: "Ada" }),
+      // Eve has not joined yet, so the list has no name for this member.
+      eve.sees(loom.roster, [
+        { role: "owner", name: "Ada" },
+        { role: "writer", name: "Abe" },
+        { role: "writer", name: "Ben" },
+        { role: "writer", name: "", joined: false },
+        { role: "reader", name: "Cy" },
+      ]),
     ];
   });
 

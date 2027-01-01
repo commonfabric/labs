@@ -5,6 +5,8 @@
 pub(crate) mod arguments;
 mod codec;
 mod history;
+mod rights;
+pub use rights::LaterRights;
 
 use std::collections::BTreeMap;
 
@@ -24,8 +26,9 @@ use crate::{
 pub use codec::CodecError;
 pub(crate) use history::rebuild_with_senders;
 pub use history::{
-    RebuiltState, RenderState, batch_header, batch_time, history_floor, last_time, read_batch,
-    rebuild_at_batch, rebuild_at_positions, rebuild_render, trim_batch_log,
+    BatchChanges, RebuiltState, RenderState, batch_changes, batch_header, batch_time,
+    history_floor, last_time, read_batch, rebuild_at_batch, rebuild_at_positions, rebuild_render,
+    trim_batch_log,
 };
 
 /// The identity and positions assigned to a committed batch.
@@ -105,6 +108,18 @@ impl EventOutcome {
         }
     }
 
+    /// Keeps both observations until delivery has checked the current viewer.
+    pub fn record_invocation(&mut self, label: Option<crate::schema::outcome::ObservationLabel>) {
+        if let Self::Invocation { receipt, .. } = self {
+            receipt.observation = label.map(|mut entry| {
+                if !matches!(receipt.disposition, Disposition::Committed { .. }) {
+                    entry.discard_result();
+                }
+                Box::new(entry)
+            });
+        }
+    }
+
     pub fn applied(&self) -> bool {
         match self {
             Self::Accepted(_) => true,
@@ -121,6 +136,11 @@ impl EventOutcome {
     pub fn refuse(&mut self, reason: RefusalReason) {
         if let Self::Invocation { receipt, applied } = self {
             *applied = false;
+            // Nothing is stored, so no value of the event is lost (CALL-31).
+            receipt.not_kept.clear();
+            if let Some(held) = &mut receipt.observation {
+                held.discard_result();
+            }
             if !matches!(receipt.disposition, Disposition::Undisclosed) {
                 // CALL-29. The bound depends on the handler's reads. Without
                 // an observation label only the budget class can be released.
@@ -132,7 +152,6 @@ impl EventOutcome {
                         }),
                     };
                 } else {
-                    receipt.observation = None;
                     receipt.disposition = reason.disposition();
                 }
             }
@@ -142,8 +161,50 @@ impl EventOutcome {
     }
 }
 
+/// The label classes of the limits that a session stated with an event. The
+/// entry keeps them beside its inputs: the event ran with the labels in
+/// [`LoggedEvent::arguments`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LoggedProvenance {
+    /// The fact that the event happened.
+    pub trigger: LoggedOrigin,
+    /// The plan that drew the pressed control, which numbers the columns in
+    /// [`LoggedOrigin::from`]. Absent without such a column.
+    #[serde(with = "serde_bytes")]
+    pub plan: Option<[u8; 32]>,
+    /// One entry for each argument, under its number, in ascending order.
+    pub arguments: Vec<(u32, LoggedOrigin)>,
+    /// One entry for each tab field, in the order in which the event has them.
+    pub fields: Vec<LoggedOrigin>,
+}
+
+/// The origin of one value of an event, as its session stated it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LoggedOrigin {
+    /// The stated limits. The class also names the sender as the author if the
+    /// person of the session entered every part of the value.
+    pub label: LabelClassId,
+    /// The earliest deadline of the limits, which the class does not contain.
+    pub expires: Option<u64>,
+    /// The column of the control's row that holds the same value.
+    pub from: Option<u32>,
+}
+
+impl LoggedOrigin {
+    const BYTES: usize = 4 + 9 + 5;
+}
+
+impl LoggedProvenance {
+    /// The size that it counts in the batch bound, with fixed-width numbers.
+    pub fn byte_len(&self) -> usize {
+        33 + 2 * 4
+            + (4 + LoggedOrigin::BYTES) * self.arguments.len()
+            + LoggedOrigin::BYTES * (1 + self.fields.len())
+    }
+}
+
 /// Inputs to the original execution, with its durable verdict.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct LoggedEvent {
     pub ingress: u64,
     #[serde(with = "serde_bytes")]
@@ -160,11 +221,52 @@ pub struct LoggedEvent {
     pub random_seed: [u8; 32],
     pub outcome: EventOutcome,
     /// The signing key is shared across acting principals in this space.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub signer_id: Option<u64>,
     /// The session signature, as the log holds it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub signature: Option<LoggedSignature>,
+    /// What the session stated about the origin of the inputs. A replay keeps
+    /// it. An event that runs now has none, because the server that runs after a
+    /// rollback has to read its entry.
+    #[serde(default)]
+    pub provenance: Option<Box<LoggedProvenance>>,
+}
+
+/// An entry is an array, so a member is left out only if all after it are
+/// absent too. An entry without the later members has the bytes that a build
+/// without them wrote.
+impl Serialize for LoggedEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        use serde_bytes::{ByteArray, Bytes};
+        let later = [
+            self.signer_id.is_some(),
+            self.signature.is_some(),
+            self.provenance.is_some(),
+        ];
+        let later = later.iter().rposition(|set| *set).map_or(0, |at| at + 1);
+        let mut entry = serializer.serialize_struct("LoggedEvent", 9 + later)?;
+        entry.serialize_field("ingress", &self.ingress)?;
+        entry.serialize_field("principal", &ByteArray::new(self.principal))?;
+        entry.serialize_field("target", Bytes::new(&self.target))?;
+        entry.serialize_field("plan_hash", &ByteArray::new(self.plan_hash))?;
+        entry.serialize_field("arguments", &self.arguments)?;
+        entry.serialize_field("evidence", &self.evidence.as_deref().map(Bytes::new))?;
+        entry.serialize_field("admitted_at_ms", &self.admitted_at_ms)?;
+        entry.serialize_field("random_seed", &ByteArray::new(self.random_seed))?;
+        entry.serialize_field("outcome", &self.outcome)?;
+        if later > 0 {
+            entry.serialize_field("signer_id", &self.signer_id)?;
+        }
+        if later > 1 {
+            entry.serialize_field("signature", &self.signature)?;
+        }
+        if later > 2 {
+            entry.serialize_field("provenance", &self.provenance)?;
+        }
+        entry.end()
+    }
 }
 
 /// A session signature as a space's log holds it (STORE-86): a `COSE_Sign1`
@@ -363,6 +465,8 @@ pub enum PlaneRecord {
         #[serde(with = "serde_bytes")]
         instance: [u8; 32],
     },
+    /// Member position just before a handler wrote the member relation.
+    Membership { previous: u64 },
 }
 
 /// The sole history record for a commit (STORE-31).
@@ -436,9 +540,152 @@ fn restore_row(id: [u8; 32], prior: PriorRow, fields: BTreeMap<u32, Value>) -> R
 
 pub(crate) use codec::visibility::encode_index;
 pub(crate) use history::{
-    apply, capture, check_replay_plans, head_batch, meta, purge_deferred, read_batch_header,
-    sql_position, trim_one,
+    apply, capture, check_replay_plans, decode_meta, head_batch, meta, purge_deferred,
+    read_batch_header, sql_position, trim_one,
 };
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_disposition_survives_a_late_refusal() {
+        use crate::schema::outcome::{ObservationLabel, Shown};
+        use commonfabric_core_kernel::{Atom, Label};
+        let private = Label {
+            confidentiality: vec![vec![Atom::User("ada".into())]],
+            ..Label::default()
+        };
+        let mut repeated = ObservationLabel {
+            id: 0,
+            label: private.clone(),
+        };
+        repeated.with_result(&private);
+        assert_eq!(repeated.id, 0);
+        assert_eq!(repeated.label, private);
+        let mut held = ObservationLabel {
+            id: 0,
+            label: Label::default(),
+        };
+        held.with_result(&private);
+        // Rollback readers still see two fields, with every result limit.
+        let encoded = rmp_serde::to_vec(&held).unwrap();
+        let (_, full): (u32, Label) = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(full, private);
+        let old = rmp_serde::to_vec(&(0u32, &private)).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<ObservationLabel>(&old)
+                .unwrap()
+                .disposition_label(),
+            None
+        );
+        let mut outcome = EventOutcome::Invocation {
+            receipt: Box::new(Outcome {
+                event: None,
+                request: None,
+                generation: 0,
+                disposition: Disposition::Committed {
+                    positions: Default::default(),
+                    result: Shown::Value(Value::Unit),
+                    minted: vec![],
+                },
+                not_kept: vec![],
+                observation: None,
+            }),
+            applied: true,
+        };
+        outcome.record_invocation(Some(held.clone()));
+        let EventOutcome::Invocation { receipt, .. } = &outcome else {
+            unreachable!()
+        };
+        assert_eq!(receipt.observation.as_deref(), Some(&held));
+        for reason in [RefusalReason::CommitPages, RefusalReason::Fault] {
+            let mut retry = EventOutcome::decode(&outcome.encode().unwrap()).unwrap();
+            retry.refuse(reason);
+            let EventOutcome::Invocation { receipt, .. } = retry else {
+                unreachable!()
+            };
+            let shown = receipt.observation.unwrap();
+            assert_eq!(shown.id, 0);
+            assert_eq!(shown.label, Label::default());
+        }
+    }
+
+    #[test]
+    fn a_role_refusal_recorded_before_the_observation_keeps_only_the_decision_label() {
+        use crate::schema::{Role, outcome::ObservationLabel};
+        use commonfabric_core_kernel::{Atom, Label};
+
+        let decision = Label {
+            confidentiality: vec![vec![Atom::User("ada".into())]],
+            ..Label::default()
+        };
+        let mut held = ObservationLabel {
+            id: 0,
+            label: decision.clone(),
+        };
+        held.with_result(&Label {
+            confidentiality: vec![vec![Atom::User("bob".into())]],
+            ..Label::default()
+        });
+        let class = ReasonClass::missing_role(Some(Role::Reader), Role::Writer);
+        assert_eq!(class.case(), Some("writer"));
+        for role in [None, Some(Role::Sender)] {
+            assert_eq!(
+                ReasonClass::missing_role(role, Role::Writer),
+                ReasonClass::NotFound
+            );
+        }
+        let mut outcome = EventOutcome::Invocation {
+            receipt: Box::new(Outcome {
+                event: None,
+                request: None,
+                generation: 0,
+                disposition: RefusalReason::class(class).disposition(),
+                not_kept: vec![],
+                observation: None,
+            }),
+            applied: false,
+        };
+        outcome.record_invocation(Some(held));
+        let EventOutcome::Invocation { receipt, applied } = outcome else {
+            unreachable!()
+        };
+        assert!(!applied);
+        assert_eq!(
+            receipt.disposition,
+            RefusalReason::class(class).disposition()
+        );
+        let shown = receipt.observation.unwrap();
+        assert_eq!(shown.id, 0);
+        assert_eq!(shown.label, decision);
+    }
+
+    #[test]
+    fn a_refused_commit_does_not_say_that_a_value_is_not_kept() {
+        let mut outcome = EventOutcome::Invocation {
+            receipt: Box::new(crate::schema::outcome::Outcome {
+                event: None,
+                request: None,
+                generation: 0,
+                disposition: Disposition::Committed {
+                    positions: Default::default(),
+                    result: crate::schema::outcome::Shown::Withheld,
+                    minted: vec![],
+                },
+                not_kept: vec![crate::schema::outcome::NotKept::Unnamed],
+                observation: None,
+            }),
+            applied: true,
+        };
+        outcome.refuse(RefusalReason::CommitPages);
+        let EventOutcome::Invocation { receipt, applied } = outcome else {
+            unreachable!()
+        };
+        assert!(!applied && receipt.not_kept.is_empty());
+        assert!(matches!(receipt.disposition, Disposition::Refused { .. }));
+    }
+}
 
 #[cfg(test)]
 mod logged_signature_tests {
@@ -522,5 +769,124 @@ mod logged_signature_tests {
             rmp_serde::from_slice::<Entry>(&stored).unwrap(),
             Entry { signature: None }
         );
+    }
+}
+
+#[cfg(test)]
+mod logged_event_tests {
+    use super::*;
+
+    fn event() -> LoggedEvent {
+        LoggedEvent {
+            ingress: 3,
+            principal: [1; 32],
+            target: vec![2; 36],
+            plan_hash: [3; 32],
+            arguments: vec![LoggedArgument {
+                value: vec![4, 5],
+                label: 6,
+            }],
+            evidence: Some(vec![7]),
+            admitted_at_ms: 8,
+            random_seed: [9; 32],
+            outcome: EventOutcome::Accepted(vec![10]),
+            signer_id: None,
+            signature: None,
+            provenance: None,
+        }
+    }
+
+    fn stated() -> Option<Box<LoggedProvenance>> {
+        Some(Box::new(LoggedProvenance {
+            trigger: LoggedOrigin {
+                label: 11,
+                ..Default::default()
+            },
+            plan: Some([12; 32]),
+            arguments: vec![(
+                13,
+                LoggedOrigin {
+                    label: 14,
+                    expires: Some(15),
+                    from: Some(16),
+                },
+            )],
+            fields: vec![LoggedOrigin::default()],
+        }))
+    }
+
+    #[test]
+    fn reads_what_a_session_stated_with_and_without_a_signature() {
+        for signer_id in [None, Some(1)] {
+            for signature in [None, LoggedSignature::new(&[7; 3309])] {
+                for provenance in [None, stated()] {
+                    let entry = LoggedEvent {
+                        signer_id,
+                        signature: signature.clone(),
+                        provenance,
+                        ..event()
+                    };
+                    let stored = rmp_serde::to_vec(&entry).unwrap();
+                    assert_eq!(
+                        rmp_serde::from_slice::<LoggedEvent>(&stored).unwrap(),
+                        entry
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_the_bytes_of_an_entry_without_a_statement() {
+        /// An entry as a build without statements wrote it.
+        #[derive(Serialize)]
+        struct Earlier {
+            ingress: u64,
+            #[serde(with = "serde_bytes")]
+            principal: [u8; 32],
+            #[serde(with = "serde_bytes")]
+            target: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            plan_hash: [u8; 32],
+            arguments: Vec<LoggedArgument>,
+            #[serde(with = "serde_bytes")]
+            evidence: Option<Vec<u8>>,
+            admitted_at_ms: i64,
+            #[serde(with = "serde_bytes")]
+            random_seed: [u8; 32],
+            outcome: EventOutcome,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            signer_id: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            signature: Option<LoggedSignature>,
+        }
+        for (signer_id, signature) in [
+            (None, None),
+            (Some(1), None),
+            (Some(1), LoggedSignature::new(&[7; 3309])),
+        ] {
+            let entry = LoggedEvent {
+                signer_id,
+                signature,
+                ..event()
+            };
+            let earlier = Earlier {
+                ingress: entry.ingress,
+                principal: entry.principal,
+                target: entry.target.clone(),
+                plan_hash: entry.plan_hash,
+                arguments: entry.arguments.clone(),
+                evidence: entry.evidence.clone(),
+                admitted_at_ms: entry.admitted_at_ms,
+                random_seed: entry.random_seed,
+                outcome: entry.outcome.clone(),
+                signer_id: entry.signer_id,
+                signature: entry.signature.clone(),
+            };
+            assert_eq!(
+                rmp_serde::to_vec(&entry).unwrap(),
+                rmp_serde::to_vec(&earlier).unwrap()
+            );
+        }
     }
 }

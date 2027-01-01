@@ -158,18 +158,13 @@ struct MountedAction {
     lock: PlanLock,
 }
 
-async fn mount(
-    dir: &Path,
-    root: bool,
-    policy: impl FnOnce(serde_json::Value) -> serde_json::Value,
-) -> (Server, Socket, Socket, MountedAction) {
-    mount_source(dir, root, policy, SOURCE).await
+async fn mount(dir: &Path, root: bool) -> (Server, Socket, Socket, MountedAction) {
+    mount_source(dir, root, SOURCE).await
 }
 
 async fn mount_source(
     dir: &Path,
     root: bool,
-    policy: impl FnOnce(serde_json::Value) -> serde_json::Value,
     source: &str,
 ) -> (Server, Socket, Socket, MountedAction) {
     let entry = "main.tsx".to_owned();
@@ -189,7 +184,7 @@ async fn mount_source(
         panic!("Expected an executable")
     };
     let hash = compiled.plan_hash;
-    // Pin the lineage before startup so the saved plan has the configured hash.
+    // Pin the lineage so the saved plan matches the mounted template.
     let bundle = SourceBundle {
         entry,
         modules,
@@ -199,12 +194,7 @@ async fn mount_source(
     let (&verb, export) = plan.interface.verbs.first_key_value().unwrap();
     let template = plan.templates.values().next().unwrap();
     let template_hash = template_hash(template).unwrap();
-    let mut settings = policy(json!({
-        "plan": hex::encode(hash), "kind": "template", "verb": export.handler.0,
-        "template": hex::encode(template_hash), "action": "0",
-        "purpose": "save", "inputs": {"0": "detail"}
-    }));
-    settings["creators"] = json!({did(&id(1)): 2});
+    let settings = json!({"creators":{did(&id(1)):2}});
     fs::write(dir.join("creation.json"), settings.to_string()).unwrap();
     let server = Server::start(dir, 99).await;
     let (mut owner, target) = if root {
@@ -266,10 +256,6 @@ async fn mount_source(
             lock: compiled.updated_lock,
         },
     )
-}
-
-fn endorse_plan(surface: serde_json::Value) -> serde_json::Value {
-    json!({"require_plan_endorsement":true, "endorsed_plans": [surface["plan"]]})
 }
 
 impl MountedAction {
@@ -336,16 +322,8 @@ impl MountedAction {
             session_values: vec![0; 4],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }
-    }
-
-    async fn assert_refused(&self, browser: &mut Socket) {
-        let reply = self.request(browser, self.binding).await;
-        assert!(matches!(
-            ServerMessage::decode(&reply).unwrap(),
-            ServerMessage::Refusal(_)
-        ));
-        refused(&invoke(browser, self.message(4, None)).await);
     }
 
     async fn assert_commit(&self, browser: &mut Socket, server: &Server) {
@@ -387,16 +365,11 @@ fn refused(frame: &FrameMessage) {
 
 #[tokio::test]
 async fn t_client_12_self_declared_actions_still_require_a_fresh_signed_gesture() {
-    for settings in [
-        json!({}),
-        json!({"require_plan_endorsement":false,"endorsed_plans":[hex::encode([7; 32])]}),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let (server, _owner, mut browser, action) = mount(dir.path(), false, |_| settings).await;
-        refused(&invoke(&mut browser, action.message(4, None)).await);
-        action.assert_commit(&mut browser, &server).await;
-        server.stop().await;
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, mut browser, action) = mount(dir.path(), false).await;
+    refused(&invoke(&mut browser, action.message(4, None)).await);
+    action.assert_commit(&mut browser, &server).await;
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -405,8 +378,7 @@ async fn a_mounted_control_can_satisfy_a_named_field_contract() {
         .replace("TrustedActionWrite", "TrustedActionUiContract")
         .replace("typeof save,", "");
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) =
-        mount_source(dir.path(), false, endorse_plan, &source).await;
+    let (server, _owner, mut browser, action) = mount_source(dir.path(), false, &source).await;
     refused(&invoke(&mut browser, action.message(4, None)).await);
     action.assert_commit(&mut browser, &server).await;
     server.stop().await;
@@ -442,8 +414,7 @@ type State = {
         )
         .replace("READER", &did(&id(9)));
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) =
-        mount_source(dir.path(), false, endorse_plan, &source).await;
+    let (server, _owner, mut browser, action) = mount_source(dir.path(), false, &source).await;
     action.assert_commit(&mut browser, &server).await;
     server.stop().await;
 }
@@ -485,8 +456,7 @@ export default pattern((s: PatternState<State>) => ({
 }));
 "#;
     let dir = tempfile::tempdir().unwrap();
-    let (server, owner, mut browser, mut action) =
-        mount_source(dir.path(), false, endorse_plan, source).await;
+    let (server, owner, mut browser, mut action) = mount_source(dir.path(), false, source).await;
     let proof = sign(&action.payload(&mut browser).await, 1);
     let draft = invoke(&mut browser, action.message(10, Some(proof))).await;
     assert!(
@@ -519,45 +489,58 @@ export default pattern((s: PatternState<State>) => ({
     server.stop().await;
 }
 
+// The mounted control stays the same while the plan gains an output.
 #[tokio::test]
-async fn t_client_12_strict_mode_refuses_unlisted_plans() {
-    for settings in [
-        json!({"require_plan_endorsement":true}),
-        json!({"require_plan_endorsement":true,"endorsed_plans":[hex::encode([7; 32])]}),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let (server, _owner, mut browser, action) = mount(dir.path(), false, |_| settings).await;
-        action.assert_refused(&mut browser).await;
-        server.stop().await;
-    }
-}
-
-#[tokio::test]
-async fn explicit_binding_endorses_only_its_configured_inputs_even_on_an_endorsed_plan() {
+async fn t_label_32_a_gesture_covers_only_its_plan_after_a_save_and_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) = mount(
-        dir.path(),
-        false,
-        |surface| json!({"require_plan_endorsement":true,"reviewed_actions":[surface]}),
-    )
-    .await;
-    action.assert_commit(&mut browser, &server).await;
+    let (server, mut owner, mut browser, mut action) = mount(dir.path(), false).await;
+    let previous = sign(&action.payload(&mut browser).await, 1);
+    drop(browser);
+    let source = SOURCE.replace("saved: s.saved,", "saved: s.saved, version: 2,");
+    let save = SourceMessage::SavePattern {
+        request_id: 6,
+        space: action.review.space_id.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source)].into(),
+            lock: Some(action.lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let options = Options {
+        condition: Some(Condition::ExpectedRevision(1)),
+        client_event_id: Some(vec![6; 32]),
+        ..Default::default()
+    };
+    let reply = exchange(&mut owner, save.encode_with(&options).unwrap()).await;
+    let (response, _) = SourceMessage::decode_with(&reply).unwrap();
+    let SourceMessage::SavePatternResult {
+        result: SaveResult::Accepted { plan_hash, .. },
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    assert_ne!(plan_hash, action.hash);
+    action.hash = plan_hash;
+    drop(owner);
     server.stop().await;
 
-    for strict in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let (server, _owner, mut browser, action) = mount(dir.path(), false, |mut surface| {
-            surface["inputs"]["0"] = json!("different");
-            json!({
-                "require_plan_endorsement":strict,
-                "endorsed_plans":[surface["plan"]],
-                "reviewed_actions":[surface]
-            })
-        })
-        .await;
-        action.assert_refused(&mut browser).await;
-        server.stop().await;
-    }
+    let server = Server::start(dir.path(), 99).await;
+    let browser = socket::authenticate(server.addr, 10, 1).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        action.review.space_id.to_vec(),
+        action.binding.owning_row.to_vec(),
+        true,
+        action.view,
+    )
+    .await;
+    action.binding.positions = first.positions;
+    refused(&invoke(&mut browser, action.message(4, Some(previous))).await);
+    action.assert_commit(&mut browser, &server).await;
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -578,8 +561,7 @@ async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_positi
             "s.saved = detail.value + s.draft;",
         )
         .replace("{s.saved}</div>", r#"{s.saved}{s.draft}{s.alias??"Guest"}</div>"#);
-    let (server, _owner, browser, action) =
-        mount_source(dir.path(), true, endorse_plan, &source).await;
+    let (server, _owner, browser, action) = mount_source(dir.path(), true, &source).await;
     let mut event = socket::browser_event(&browser, 10, PlanHash(action.hash), &[10; 32]);
     drop(browser);
     let (mut reconnect, reply) = action.resume(server.addr).await;
@@ -596,7 +578,7 @@ async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_positi
         .find(|(_, fields)| fields.active.contains_key("draft"))
         .unwrap();
     let partition = u32::from_le_bytes(id(1)[..4].try_into().unwrap()).max(1);
-    event.session_values.insert(
+    event.session_values.fields.insert(
         (
             session_key(action.binding.owning_row, RelationId(relation), partition),
             FieldId(fields.active["draft"]),
@@ -636,7 +618,7 @@ async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_positi
 #[tokio::test]
 async fn reconnect_after_review_receives_the_committed_value() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) = mount(dir.path(), false, endorse_plan).await;
+    let (server, _owner, mut browser, action) = mount(dir.path(), false).await;
     let proof = sign(&action.payload(&mut browser).await, 1);
     let frame = invoke(&mut browser, action.message(10, Some(proof))).await;
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
@@ -679,7 +661,7 @@ async fn first_reviewed_write_reuses_the_browser_writer_reservation() {
         assert_eq!(events[0]["writer"]["syncs"], 1, "{events:?}");
         return;
     }
-    let (server, _owner, mut browser, action) = mount(dir.path(), true, endorse_plan).await;
+    let (server, _owner, mut browser, action) = mount(dir.path(), true).await;
     let proof = sign(&action.payload(&mut browser).await, 1);
     fs::write(std::env::var_os("CF_WORK_LOG").unwrap(), []).unwrap();
     let committed = invoke(&mut browser, action.message(10, Some(proof))).await;
@@ -693,7 +675,7 @@ async fn first_reviewed_write_reuses_the_browser_writer_reservation() {
 #[tokio::test]
 async fn designated_root_commits_a_reviewed_write_from_its_mounted_template() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) = mount(dir.path(), true, endorse_plan).await;
+    let (server, _owner, mut browser, action) = mount(dir.path(), true).await;
     refused(&invoke(&mut browser, action.message(4, None)).await);
     action.assert_commit(&mut browser, &server).await;
     server.stop().await;
@@ -702,7 +684,7 @@ async fn designated_root_commits_a_reviewed_write_from_its_mounted_template() {
 #[tokio::test]
 async fn a_review_nonce_is_single_use_across_binary_and_json_evidence() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, _owner, mut browser, action) = mount(dir.path(), false, endorse_plan).await;
+    let (server, _owner, mut browser, action) = mount(dir.path(), false).await;
     let mut payload = action.payload(&mut browser).await;
     let mut gesture = signed_gesture(&payload, 1);
     let binary = gesture.encode_evidence();
@@ -745,7 +727,7 @@ async fn a_review_nonce_is_single_use_across_binary_and_json_evidence() {
 #[tokio::test]
 async fn newly_saved_template_requires_one_matching_signed_gesture_per_write() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, mut owner, mut browser, action) = mount(dir.path(), false, endorse_plan).await;
+    let (server, mut owner, mut browser, action) = mount(dir.path(), false).await;
     let binding = action.binding;
     for invalid in [
         TemplateReview {
@@ -810,7 +792,6 @@ async fn newly_saved_template_requires_one_matching_signed_gesture_per_write() {
 
 #[tokio::test]
 async fn confidential_owner_review_is_bound_to_the_signers_partition() {
-    use commonfabric_core_exec::{cfc::ReviewTarget, client::session_key};
     let source = r#"
 import {pattern, handler, type Default, type PatternState, type PerUser, type TrustedActionUiContract, UI, type Confidential, type CurrentPrincipal, type RequiresOwner} from "@commonfabric/pattern-language";
 type Private<T> = Confidential<T, readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}]>;
@@ -845,27 +826,15 @@ export default pattern((s: PatternState<State>) => ({
         panic!("{}", serde_json::to_string(&response).unwrap())
     };
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    let (&verb, export) = plan.interface.verbs.first_key_value().unwrap();
-    let (relation, contract) = plan
-        .relations
-        .iter()
-        .find_map(|(&id, relation)| {
-            relation.fields.values().find_map(|field| {
-                Some((
-                    id,
-                    plan.policies[&field.write_ceiling?]
-                        .condition(commonfabric_core_ir::plan::atom_kind::UI_ACTION)?
-                        .ui_contract()?,
-                ))
-            })
-        })
-        .unwrap();
-    let template = ReviewTarget::template_hash(export.handler, &contract);
+    let export = plan.interface.verbs.values().next().unwrap();
+    let template = plan.templates.values().next().unwrap();
     let hash = compiled.plan_hash;
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("creation.json"),json!({"creators":{did(&id(1)):2},"reviewed_actions":[{
-      "plan":hex::encode(hash),"verb":verb.0,"template":template,"action":"RenameEvent","purpose":"calendar edit","inputs":{}
-    }]}).to_string()).unwrap();
+    fs::write(
+        dir.path().join("creation.json"),
+        json!({"creators":{did(&id(1)):2}}).to_string(),
+    )
+    .unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
     let instance = install(
@@ -880,25 +849,38 @@ export default pattern((s: PatternState<State>) => ({
         false,
     )
     .await;
+    let browser = socket::authenticate(server.addr, 10, 1).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        target.0.to_vec(),
+        instance.to_vec(),
+        true,
+        template.view.0,
+    )
+    .await;
+    let binding = TemplateReview {
+        owning_row: instance,
+        template_hash: template_hash(template).unwrap(),
+        action_node: 0,
+        positions: first.positions,
+    };
     let review = Review {
         space_id: target.0,
         request_id: 5,
-        verb_id: verb.0,
+        verb_id: export.handler.0,
     }
-    .encode_pattern(instance)
+    .encode_template(instance, binding)
     .unwrap();
-    let nonce = Nonce::decode(&exchange(&mut owner, review).await).unwrap();
-    let row = |n| {
-        session_key(
-            instance,
-            relation,
-            u32::from_le_bytes(id(n)[..4].try_into().unwrap()).max(1),
-        )
-    };
-    for (n, signer, partition) in [(2, 1, 1), (3, 2, 1), (4, 1, 2), (5, 1, 1), (6, 1, 1)] {
-        let payload = json!({"plan_hash":hex::encode(hash),"template_hash":template,"action_node":"RenameEvent",
-        "instance":hex::encode(instance),"owning_row":hex::encode(row(partition).id.as_bytes()),
-        "positions":{"space":if n==2 {1} else {commonfabric_core_server::protocol::Positions::TOLD}},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(nonce.nonce),"gesture_time":now()});
+    let nonce = Nonce::decode(&exchange(&mut browser, review).await).unwrap();
+    for (n, signer) in [(2, 1), (3, 2), (4, 1), (5, 1), (6, 1)] {
+        let mut positions = json!({"space":binding.positions.space + u64::from(n == 2)});
+        if let Some(user) = binding.positions.user {
+            positions["user"] = json!(user);
+        }
+        let row = if n == 4 { id(2) } else { instance };
+        let payload = json!({"plan_hash":hex::encode(hash),"template_hash":hex::encode(binding.template_hash),"action_node":"0",
+        "instance":hex::encode(instance),"owning_row":hex::encode(row),
+        "positions":positions,"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(nonce.nonce),"gesture_time":now()});
         let mut m = event(
             (target.0, instance),
             n,
@@ -906,9 +888,10 @@ export default pattern((s: PatternState<State>) => ({
             vec![0; 4],
             Some(sign(&payload, signer)),
         );
-        m.handler = verb.0;
+        m.handler = export.handler.0;
+        m.session_values = vec![0; 4];
         m.plan = Some(hash);
-        let reply = invoke(&mut owner, m).await;
+        let reply = invoke(&mut browser, m).await;
         if n == 5 {
             assert!(
                 matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
@@ -934,10 +917,25 @@ export default pattern((s: PatternState<State>) => ({
             .1
     };
     let app = (target.0, instance);
+    commit(
+        &mut owner,
+        target,
+        14,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let mut reader = server.connect(2).await;
+    let other = subscribe(&mut reader, app, view(".request")).await;
     let request = subscribe(&mut owner, app, view(".request")).await;
     let encoded = arguments(&[(1, Value::text(&"renamed".into()))].into()).unwrap();
     assert!(
         request
+            .rows
+            .windows(encoded.len() - 8)
+            .any(|v| v == &encoded[8..])
+    );
+    assert!(
+        !other
             .rows
             .windows(encoded.len() - 8)
             .any(|v| v == &encoded[8..])

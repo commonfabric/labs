@@ -18,7 +18,7 @@ use commonfabric_core_abi::{
     Core,
     describe::{Callable, Describe, Described, ExportKind, Type},
     resolve::{Kind, Resolved, ResolvedMessage},
-    session::{ClientKind, Control, FIRST_VIEW},
+    session::{COMPACT_VIEWS, ClientKind, Control, FIRST_DRAWING, FIRST_VIEW, HELD_PLANS},
 };
 use commonfabric_core_address::Authority;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, Subject};
@@ -29,8 +29,8 @@ use commonfabric_core_server::{
     http::serve_directory,
     lifecycle::{Features, Sessions},
     protocol::{
-        ClientMessage, Positions, ReadOptions, ServerMessage, SubscribeMessage, UnsubscribeMessage,
-        ViewWindow, WindowMessage,
+        ClientMessage, FirstMessage, Positions, ReadOptions, ServerMessage, SubscribeMessage,
+        UnsubscribeMessage, ViewWindow, WindowMessage,
     },
     resolve::{Resolver, SessionIds, space_instance},
 };
@@ -79,6 +79,8 @@ fn shared_subscribe_vectors() {
                     once: true,
                     projection: Some(vec![0, 4]),
                     rows: false,
+                    page: None,
+                    provenance: None,
                 }
             );
             assert_eq!(
@@ -240,14 +242,8 @@ fn t_read_2_role_and_existence_gate_the_interface_without_consulting_data() {
             .unwrap();
         assert_eq!(verb.id, 0);
         assert_eq!(verb.name, "add");
-        assert_eq!(
-            verb.callable,
-            Some(if n == 3 {
-                Callable::DoesNotMeet
-            } else {
-                Callable::Meets
-            })
-        );
+        assert_eq!(verb.requirements, ["reader"]);
+        assert_eq!(verb.callable, Some(Callable::Meets));
         assert!(matches!(verb.event, Some(Type::Record(_))));
     }
     assert!(describe(&store, 4).unwrap().exports.is_empty());
@@ -418,6 +414,23 @@ impl Server {
         socket
     }
 
+    /// Opens the root as `opening` does, with the hashes of kept plans.
+    async fn opening_with(&self, signer: u8, held: &[[u8; 32]]) -> Socket {
+        let features = [FIRST_VIEW, FIRST_DRAWING, HELD_PLANS];
+        self.opening_as(signer, held, &features).await
+    }
+
+    /// Opens the root as `opening_with` does, listing only these features.
+    async fn opening_as(&self, signer: u8, held: &[[u8; 32]], features: &[&str]) -> Socket {
+        let address = format!("cf://{}/{}/~root", self.addr, did(&installed::id(1)));
+        let fields = [(15, address.as_bytes()), (17, held.as_flattened())];
+        let kind = engine_kind();
+        let (socket, reply) =
+            first_view::open_with(self.addr, self.instance, kind, signer, &fields, features).await;
+        assert!(matches!(reply, Control::Welcome { .. }), "{reply:?}");
+        socket
+    }
+
     async fn stop(self) -> tempfile::TempDir {
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
@@ -493,6 +506,41 @@ async fn opening_an_engine_mounts_the_authorized_ui_in_session_order() {
     };
     assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
     assert_ne!(first.dictionaries.plans, [0; 4]);
+    // The page can draw the screen before its core has started (CLIENT-59).
+    let drawn = first.changes.clone().expect("changes of the first screen");
+    let paint = |changes| {
+        // The host numbers the deliveries of a core from 1.
+        let message = ServerMessage::First(FirstMessage {
+            seq: 1,
+            changes,
+            ..first.clone()
+        });
+        let mut core = Core::default();
+        let reply = core.deliver(&message.encode().unwrap());
+        assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+        let tick = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+        let paint = core.tick(&tick);
+        assert!(paint.starts_with(b"CRAB\x01\x00"), "{paint:?}");
+        paint[6..].to_vec()
+    };
+    let whole = paint(None);
+    assert!(whole.starts_with(&drawn));
+    // The core renders the same screen, so its first paint adds nothing.
+    let adds = paint(Some(drawn.clone()));
+    assert!(adds.starts_with(&[0; 8]), "{adds:?}");
+    // It replaces a screen that another version of the server drew.
+    let mut other = drawn;
+    *other.last_mut().unwrap() ^= 1;
+    let replaced = paint(Some(other));
+    let count = std::iter::zip(&whole, &replaced)
+        .position(|(whole, replaced)| whole != replaced)
+        .expect("another number of changes");
+    assert_eq!(replaced[count], whole[count] + 1);
+    let unmount = [1, 0, 0, 0, 0, 0];
+    assert_eq!(
+        replaced[count + 4..],
+        [&unmount, &whole[count + 4..]].concat()
+    );
     let next = Described::decode(&exchange(&mut browser, server.describe()).await).unwrap();
     assert_eq!((next.seq, next.request_id), (4, 11));
     server.stop().await;
@@ -526,6 +574,78 @@ async fn opening_an_explicit_presentation_mounts_its_declared_view() {
         panic!("Expected a mounted presentation")
     };
     assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_browser_can_choose_compact_view_edits_per_session() {
+    let server = Server::start(plan(), 1, None).await;
+    let address = format!("cf://{}/{}/~root", server.addr, did(&installed::id(1)));
+    let mut sizes = vec![];
+    for compact in [true, false] {
+        let mut features = vec![FIRST_VIEW];
+        if compact {
+            features.push(COMPACT_VIEWS);
+        }
+        let (mut browser, reply) = first_view::open_with(
+            server.addr,
+            server.instance,
+            engine_kind(),
+            1,
+            &[(15, address.as_bytes())],
+            &features,
+        )
+        .await;
+        let Control::Welcome { offers, .. } = reply else {
+            panic!("Expected a session")
+        };
+        assert_eq!(offers.iter().any(|name| name == COMPACT_VIEWS), compact);
+        ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+        Described::decode(&receive(&mut browser).await).unwrap();
+        let ServerMessage::First(first) =
+            ServerMessage::decode(&receive(&mut browser).await).unwrap()
+        else {
+            panic!("Expected a mounted view")
+        };
+        assert!(commonfabric_core_abi::resolve::released_rows(&first.rows, false).is_some());
+        sizes.push(first.rows.len());
+    }
+    assert!(sizes[0] < sizes[1], "{sizes:?}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_opening_view_carries_changes_only_for_a_browser_that_draws_them() {
+    let server = Server::start(plan(), 1, None).await;
+    let address = format!("cf://{}/{}/~root", server.addr, did(&installed::id(1)));
+    for draws in [false, true] {
+        let features: &[&str] = if draws {
+            &[FIRST_VIEW, FIRST_DRAWING]
+        } else {
+            &[FIRST_VIEW]
+        };
+        let (mut browser, reply) = first_view::open_with(
+            server.addr,
+            server.instance,
+            engine_kind(),
+            1,
+            &[(15, address.as_bytes())],
+            features,
+        )
+        .await;
+        let Control::Welcome { offers, .. } = reply else {
+            panic!("Expected a session")
+        };
+        assert_eq!(offers.iter().any(|name| name == FIRST_DRAWING), draws);
+        ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+        Described::decode(&receive(&mut browser).await).unwrap();
+        let ServerMessage::First(first) =
+            ServerMessage::decode(&receive(&mut browser).await).unwrap()
+        else {
+            panic!("Expected a mounted view")
+        };
+        assert_eq!(first.changes.is_some(), draws);
+    }
     server.stop().await;
 }
 
@@ -626,6 +746,134 @@ async fn the_opening_address_is_single_bounded_utf8_and_engine_only() {
         (ClientKind::Row, vec![b"a"]),
     ] {
         let (_, reply) = server.open(kind, 1, &fields).await;
+        assert!(matches!(reply, Control::Refused { .. }));
+    }
+    server.stop().await;
+}
+
+/// Reads the resolution, the description and the baseline of an opening.
+async fn opened(browser: &mut Socket) -> FirstMessage {
+    receive(browser).await;
+    receive(browser).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&receive(browser).await).unwrap()
+    else {
+        panic!("Expected a mounted view")
+    };
+    first
+}
+
+/// The plan table of one plan.
+fn plan_table(hash: PlanHash, plan: &[u8]) -> Vec<u8> {
+    [
+        &1u32.to_le_bytes(),
+        hash.0.as_slice(),
+        &(plan.len() as u32).to_le_bytes(),
+        plan,
+    ]
+    .concat()
+}
+
+#[tokio::test]
+async fn a_second_opening_names_a_kept_plan_without_its_bytes() {
+    let server = Server::start(plan(), 1, None).await;
+    let whole = opened(&mut server.opening(1, "~root").await).await;
+    let bytes = encode_executable(&plan()).unwrap();
+    assert_eq!(whole.dictionaries.plans, plan_table(server.hash, &bytes));
+
+    // The page does not use the second plan, and the message does not name it.
+    let mut held = [server.hash.0, [0x55; 32]];
+    held.sort();
+    let mut browser = server.opening_with(1, &held).await;
+    let shorter = opened(&mut browser).await;
+    assert_eq!(shorter.dictionaries.plans, plan_table(server.hash, &[]));
+    assert_eq!(shorter.rows, whole.rows);
+    assert_eq!(shorter.support_rows, whole.support_rows);
+    // The drawing still needs the plan on the server.
+    assert!(shorter.changes.is_some());
+    assert_eq!(shorter.changes, whole.changes);
+
+    // Every view of the session leaves the bytes out.
+    let request = server.request(1).encode_read(&Default::default()).unwrap();
+    let ServerMessage::First(next) =
+        ServerMessage::decode(&exchange(&mut browser, request).await).unwrap()
+    else {
+        panic!("Expected a second view")
+    };
+    assert_eq!(next.dictionaries.plans, plan_table(server.hash, &[]));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_browser_without_the_drawing_can_name_a_kept_plan() {
+    let server = Server::start(plan(), 1, None).await;
+    let features = [FIRST_VIEW, HELD_PLANS];
+    let mut browser = server.opening_as(1, &[server.hash.0], &features).await;
+    let first = opened(&mut browser).await;
+    assert_eq!(first.dictionaries.plans, plan_table(server.hash, &[]));
+    assert!(first.changes.is_none());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_kept_plan_that_the_page_does_not_use_has_no_effect() {
+    let server = Server::start(plan(), 1, None).await;
+    let whole = opened(&mut server.opening(1, "~root").await).await;
+    let same = opened(&mut server.opening_with(1, &[[0x55; 32]]).await).await;
+    assert_eq!(same.dictionaries.plans, whole.dictionaries.plans);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn naming_a_plan_tells_a_stranger_nothing_about_it() {
+    let server = Server::start(plan(), 1, None).await;
+    let mut replies = Vec::new();
+    for held in [server.hash.0, [0x55; 32]] {
+        let mut stranger = server.opening_with(2, &[held]).await;
+        let resolved = receive(&mut stranger).await;
+        assert_eq!(
+            ResolvedMessage::decode(&resolved).unwrap().result,
+            Resolved::NotFound
+        );
+        let described = exchange(&mut stranger, server.describe()).await;
+        replies.push((resolved, described));
+    }
+    assert_eq!(replies[0], replies[1]);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_offer_held_plans_sends_every_plan() {
+    let server = Server::start(plan(), 1, None).await;
+    let mut features = Features::default();
+    features.offers.retain(|name| name != HELD_PLANS);
+    server.sessions.set_features(features);
+    let whole = opened(&mut server.opening_with(1, &[server.hash.0]).await).await;
+    let bytes = encode_executable(&plan()).unwrap();
+    assert_eq!(whole.dictionaries.plans, plan_table(server.hash, &bytes));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_held_plans_are_ordered_hashes_from_an_engine() {
+    let server = Server::start(plan(), 1, None).await;
+    let hashes = |values: &[u8]| values.iter().flat_map(|h| [*h; 32]).collect::<Vec<_>>();
+    for (kind, field) in [
+        (engine_kind(), vec![]),
+        (engine_kind(), vec![1; 33]),
+        (engine_kind(), hashes(&[2, 1])),
+        (engine_kind(), hashes(&[1, 1])),
+        (ClientKind::Row, hashes(&[1])),
+    ] {
+        let fields = [(17, field.as_slice())];
+        let (_, reply) = first_view::open_with(
+            server.addr,
+            server.instance,
+            kind,
+            1,
+            &fields,
+            &[HELD_PLANS],
+        )
+        .await;
         assert!(matches!(reply, Control::Refused { .. }));
     }
     server.stop().await;

@@ -1135,6 +1135,7 @@ describe("test-gap", () => {
       expect(lines.join("\n")).toContain(
         "far.test.ts (bakery; 2 steps from the change; 0 tests)",
       );
+      expect(lines.at(-1)).toMatch(/^test-gap: neither the pull request /);
     });
 
     it("returns a unit holding a changed file as touched by the change", () => {
@@ -1197,13 +1198,16 @@ describe("test-gap", () => {
         "  dear-19.rs (bakery; 1 step from the change; 1 test)",
       );
       for (const reason of ["no Cargo", "no FUSE"]) {
-        expect(lines.filter((line) => line.includes(reason)).length).toBe(1);
+        expect(lines.filter((line) => line.endsWith(`(${reason}):`)).length)
+          .toBe(1);
       }
+      expect(lines).toContain("test-gap: running none of them.");
+      expect(lines).not.toContain("test-gap: nothing to run.");
       expect(lines.at(-1)).toBe(
-        "test-gap: neither the pull request nor this run covers 31 test " +
+        "test-gap: no test runs. Neither the pull request nor this run covers 31 test " +
           "units with 31 tests: 20 test units with 20 tests left out for " +
           "the time limit, and 11 test units with 11 tests that test-gap " +
-          "does not run on this machine.",
+          "does not run on this machine (no Cargo; no FUSE).",
       );
     });
 
@@ -1501,11 +1505,76 @@ describe("test-gap", () => {
       await Deno.remove(kept ?? "", { recursive: true });
     });
 
-    it("runs nothing where the budget holds none of what the change reaches", async () => {
-      expect(await command(["--base", "base", "--seconds", "5"])).toBe(0);
+    it("runs nothing, and returns 3, where the budget holds none of what the change reaches", async () => {
+      const args = ["--base", "base", "--seconds", "5"];
+      expect(await command(["--dry-run", ...args])).toBe(0);
+      expect(await command(args)).toBe(3);
+      expect(printed.at(-1)).toMatch(/^test-gap: no test runs\. /);
       expect(printed.some((line) => line.includes(" test summary "))).toBe(
         false,
       );
+    });
+
+    it("runs nothing, and returns 3, where the machine lacks what every test it reaches needs", async () => {
+      const missing = "no oven";
+      const oven: LabsCapability = {
+        id: "oven",
+        description: "an oven",
+        preparesRunner: true,
+        missing: () => Promise.resolve(missing),
+        open: () => Promise.reject(new Error("a workstation opens no oven")),
+      };
+      const status = await main(["--base", "base", "--seconds", "5000"], root, {
+        manifest: () =>
+          Promise.resolve({
+            manifest: sampleManifestForTestingOnly({
+              entries: [reachedTest, apartTest],
+            }),
+          }),
+        repository: {
+          ...LABS,
+          capabilities: new Map([...LABS.capabilities, [oven.id, oven]]),
+          topology: () =>
+            Promise.resolve([{
+              ...bakery(units, {}, ["linux"]),
+              needs: ["linux", oven.id],
+            }]),
+        },
+        recording: () => Promise.reject(new Error("nothing is recorded")),
+        stop: () => new LaneStop(),
+      });
+      expect(status).toBe(3);
+      expect(printed.at(-1)).toMatch(
+        /^test-gap: no test runs\. .*\(no oven\)\.$/,
+      );
+    });
+
+    it("returns 0 where the pull request leaves out no test the change reaches", async () => {
+      await git(root, "checkout", "-q", "lib.ts");
+      expect(await command(["--base", "base"])).toBe(0);
+      expect(printed).toContain("test-gap: nothing to run.");
+      expect(printed.at(-1)).toBe(
+        "test-gap: no test unit that it found is left out.",
+      );
+    });
+
+    it("reaches the test that opens a data file the change edits", async () => {
+      await git(root, "checkout", "-q", "lib.ts");
+      await Deno.writeTextFile(
+        join(root, "reached.test.ts"),
+        'Deno.readTextFileSync("vectors/frames.json");\n',
+      );
+      await Deno.mkdir(join(root, "vectors"));
+      await Deno.writeTextFile(join(root, "vectors/frames.json"), "[]");
+      await git(root, "add", ".");
+      await git(root, "commit", "-q", "-m", "a test that opens a data file");
+      await git(root, "tag", "-f", "base");
+      await Deno.writeTextFile(join(root, "vectors/frames.json"), "[1]");
+      expect(await command(["--dry-run", "--base", "base"])).toBe(0);
+      const text = printed.join("\n");
+      expect(text).toContain("the change touches 1 file(s)");
+      expect(text).toContain("reached.test.ts");
+      expect(text).not.toContain("apart.test.ts");
     });
 
     it("measures the change against `upstream/main` where it is given no base", async () => {

@@ -43,6 +43,10 @@ pub(crate) struct Session {
 
 struct Subscription {
     request: SubscribeMessage,
+
+    /// The request that opened the view, which later windows and
+    /// replacements do not change.
+    opened: u32,
     needs_resync: bool,
 }
 
@@ -52,6 +56,9 @@ struct Output {
     handoff: Option<mpsc::OwnedPermit<Outbound>>,
     pending: VecDeque<Packet>,
     clearing: usize,
+    /// Pending updates of editors. One change can reach every editor of a page,
+    /// so only their bytes are limited.
+    editing: usize,
     bytes: usize,
     max_bytes: usize,
     max_messages: usize,
@@ -60,8 +67,11 @@ struct Output {
 }
 
 impl Output {
-    fn fits(&self, size: usize) -> bool {
-        self.pending.len() - self.clearing < self.max_messages
+    /// Whether the session has room for one more packet. Only the bytes of an
+    /// editor's packet count.
+    fn fits(&self, kind: PacketKind, size: usize) -> bool {
+        let counted = self.pending.len() - self.clearing - self.editing;
+        (kind == PacketKind::Editor || counted < self.max_messages)
             && size <= self.max_bytes - self.bytes
     }
 
@@ -107,6 +117,9 @@ impl Output {
         if packet.kind == PacketKind::Terminal {
             self.clearing += 1;
         }
+        if packet.kind == PacketKind::Editor {
+            self.editing += 1;
+        }
         self.pending.push_back(packet);
         self.notify();
     }
@@ -127,6 +140,7 @@ enum PacketKind {
     Delta,
     Reply,
     Terminal,
+    Editor,
 }
 
 /// Carried with a single checked batch, never inferred from the viewer.
@@ -212,6 +226,7 @@ impl Session {
                 handoff: None,
                 pending: VecDeque::new(),
                 clearing: 0,
+                editing: 0,
                 replies_due: 0,
                 subscriptions: BTreeMap::new(),
             }),
@@ -251,6 +266,7 @@ impl Session {
             .insert(
                 request.sub_id,
                 Subscription {
+                    opened: request.request_id,
                     request,
                     needs_resync: false,
                 },
@@ -263,6 +279,25 @@ impl Session {
             sub.request.window = message.window;
             sub.request.request_id = sub.request.request_id.max(message.request_id);
         }
+    }
+
+    /// Ends an open view, if `sub_id` is one, and tells the client to subscribe
+    /// again after `wait` (CLIENT-25). `request_id` names the request of a view
+    /// that is not open. The message counts as a reply, so a caller that answers
+    /// no request calls `expect_reply` first.
+    pub fn reopen(&self, sub_id: u32, request_id: u32, wait: std::time::Duration) {
+        let ended = self
+            .output
+            .lock()
+            .expect("session output lock")
+            .subscriptions
+            .remove(&sub_id);
+        self.send(ServerMessage::Refusal(crate::protocol::RefusalMessage {
+            seq: 0,
+            sub_id,
+            request_id: ended.map_or(request_id, |view| view.opened),
+            reason: crate::exec_core::refused::busy(wait),
+        }));
     }
 
     pub fn unsubscribed(&self, id: u32) {
@@ -311,9 +346,22 @@ impl Session {
         true
     }
 
-    pub(crate) fn editor(&self, message: commonfabric_core_abi::collaborative::Delivery) {
+    /// Queues updates, each with the editors that get it.
+    pub(crate) fn editors(
+        &self,
+        updates: &[(
+            commonfabric_core_abi::collaborative::Update,
+            Vec<commonfabric_core_abi::collaborative::Editor>,
+        )],
+    ) {
+        let messages = match commonfabric_core_abi::collaborative::pack(updates) {
+            Ok(messages) => messages.into_iter().map(Some).collect(),
+            Err(_) => vec![None],
+        };
         let mut output = self.output.lock().expect("session output lock");
-        self.deliver(&mut output, message.encode(), PacketKind::Reply, vec![]);
+        for message in messages {
+            self.deliver(&mut output, message, PacketKind::Editor, vec![]);
+        }
     }
 
     // A waiter or retry can have different clearance from the session
@@ -325,20 +373,16 @@ impl Session {
     ) -> crate::protocol::Outcome {
         if let crate::protocol::Outcome::Receipt(receipt) = &mut kind {
             if let Some((authority, handle)) = self.delivery.get() {
-                let hash = commonfabric_core_ir::bundle::content_hash(&target.encode());
                 let released =
                     handle
                         .lock()
                         .expect("receipt reader")
                         .as_mut()
                         .is_some_and(|reader| {
-                            reader
-                                .deliver(authority, target.instance, hash, receipt)
-                                .is_ok()
+                            reader.deliver(authority, target.instance, receipt).is_ok()
                         });
                 if !released {
-                    receipt.observation = None;
-                    receipt.disposition = crate::protocol::Disposition::Undisclosed;
+                    receipt.withhold();
                 }
             } else {
                 // Non-directory test adapters have no session dictionary.
@@ -420,7 +464,7 @@ impl Session {
                     kind = PacketKind::Terminal;
                 }
                 if let Ok(bytes) = message.encode()
-                    && output.fits(bytes.len())
+                    && output.fits(kind, bytes.len())
                 {
                     output.push(Packet {
                         origin,
@@ -505,12 +549,12 @@ impl Session {
             output.hand_off(packet);
             return;
         }
-        if kind != PacketKind::Terminal && !output.fits(packet.queued_bytes()) {
+        if kind != PacketKind::Terminal && !output.fits(kind, packet.queued_bytes()) {
             output.invalidate(&[]);
             if kind == PacketKind::Delta {
                 return;
             }
-            if !output.fits(packet.queued_bytes()) {
+            if !output.fits(kind, packet.queued_bytes()) {
                 self.closed.cancel();
                 return;
             }
@@ -530,6 +574,9 @@ impl Session {
             if packet.kind == PacketKind::Terminal {
                 output.clearing -= 1;
             }
+            if packet.kind == PacketKind::Editor {
+                output.editing -= 1;
+            }
             packet
         };
         if !output.pending.is_empty() {
@@ -548,6 +595,48 @@ mod tests {
     use super::*;
     use commonfabric_core_identity::SigningKey;
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn a_full_session_still_gets_the_packets_of_an_editor() {
+        use crate::protocol::{EventOutcome, Outcome, Reason, ReasonClass};
+        use commonfabric_core_abi::collaborative::{Editor, End, Update};
+        let principal = PrincipalId([1; 32]);
+        let (session, _rx) = Session::authenticated(
+            ActingSession {
+                id: SessionId(1),
+                principal,
+            },
+            principal,
+            1,
+            4096,
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        );
+        let reply = || {
+            ServerMessage::Frame(FrameMessage {
+                outcomes: vec![EventOutcome {
+                    client_event_id: vec![1],
+                    kind: Outcome::Rejected {
+                        reason: Reason::new(ReasonClass::Policy),
+                    },
+                }],
+                ..Default::default()
+            })
+        };
+        session.send(reply());
+        for hole in 0..2 {
+            let editor = Editor {
+                sub_id: 1,
+                view: 1,
+                hole,
+                at: None,
+            };
+            session.editors(&[(Update::Closed(End::Changed), vec![editor])]);
+        }
+        assert!(!session.closed.is_cancelled());
+        assert_eq!(session.output.lock().unwrap().pending.len(), 3);
+        session.send(reply());
+        assert!(session.closed.is_cancelled());
+    }
 
     #[test]
     fn protocol_resync_preserves_the_complete_reply() {

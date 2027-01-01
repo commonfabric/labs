@@ -12,7 +12,7 @@ use commonfabric_core_store::{
     binding::{self, Error},
     events::EventTarget,
     schema::{
-        Value,
+        Role, Value,
         outcome::{Disposition, Outcome, Reason, ReasonClass},
     },
     space::{AdminChange, SpaceTransaction},
@@ -126,10 +126,12 @@ impl SpaceInstance {
             .as_ref()
             .and_then(|c| c.provenance.as_ref())
             .is_some();
-        let refusal = if publishing && (event.session.acts_for || delegated || !role.is_owner()) {
+        let refusal = if publishing && !role.is_owner() {
             Some(ReasonClass::Guard)
-        } else if !role.is_owner() || !event.permitted || event.session.acts_for != delegated {
-            Some(ReasonClass::Policy)
+        } else if !role.is_owner() {
+            Some(ReasonClass::Role(Role::Owner))
+        } else if !event.permitted || event.session.acts_for != delegated {
+            Some(ReasonClass::SCOPE)
         } else {
             None
         };
