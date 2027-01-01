@@ -846,6 +846,7 @@ pub fn language() -> Table {
                 ("indeterminate", "?boolean"),
             ],
         ),
+        ("cf-tones", "CFTones", vec![("notes", "string")]),
         (
             "cf-hover-reveal",
             "CFHoverReveal",
