@@ -149,10 +149,11 @@ server has to do these things:
   value with its label for this reader in the place of the stored one
   (`apply_references`, both in `exec_core/install.rs`). An instance can also
   lend a list. With the stored row of its fields alone, the browser would
-  compute from another value or from none. Lent lists and fields with supplied
-  or linked inputs stay on the server. Where no one supplied or linked an
-  input, a shared singleton can use its stored values and plan defaults.
-  The server checks every field before and after applying those defaults.
+  compute from another value or from none. A lent list stays on the server. So
+  does the row of the fields if one of its inputs is a link or a reference. If
+  all supplied inputs are plain values, the row goes to the browser with these
+  values and the plan defaults in it. The server checks every field before and
+  after it fills them in.
   If the person loses access to an instance input, the server empties
   the whole page and keeps the subscription (`reader_policy` in
   `exec_core.rs`). It withdraws even the rows of independent lists in the
