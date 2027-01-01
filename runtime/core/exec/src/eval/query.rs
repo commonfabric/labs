@@ -2568,8 +2568,14 @@ impl Read<'_, '_> {
             )?;
             // The reader may not be allowed to know how long a list in this field
             // is, so what it holds must not decide the charge.
-            let reason = crate::availability::within(&value, self.labels)
-                .map_err(crate::availability::TraversalError::refusal)?;
+            let reason =
+                crate::availability::within(&value, self.labels).map_err(|error| match error {
+                    crate::availability::TraversalError::Depth => self.bound(
+                        Limit::ValueDepth,
+                        commonfabric_core_oplib::collections::MAX_DEPTH as u64,
+                    ),
+                    error => error.refusal(),
+                })?;
             if let Some(reason) = reason {
                 self.counts.unavailable = crate::availability::Unavailable::first(
                     self.counts.unavailable.take().into_iter().chain([reason]),
