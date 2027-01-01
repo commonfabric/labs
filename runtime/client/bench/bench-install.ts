@@ -533,19 +533,25 @@ export async function install(
       viewers,
       bootstrap,
       false,
+      null,
     ]);
   if (boundHome) {
     for (const [user, id] of homes.entries()) {
       const viewer = viewers[user];
       const path = spaceDatabase(source, id);
       const args = [path, boundHome.plans, [], [viewer]];
-      await run(build.fixture, ["--import"], undefined, [...args, null, false]);
+      await run(build.fixture, ["--import"], undefined, [
+        ...args,
+        null,
+        false,
+        null,
+      ]);
       const seed = boundHome.bootstrap([{
         relation: "/PerSpace",
         subject: 0,
         fields: { owner: { context: "principal" } },
       }], viewer);
-      await run(build.fixture, [], undefined, [...args, seed, false]);
+      await run(build.fixture, [], undefined, [...args, seed, false, null]);
     }
     if (profile) {
       await host(source, "profiles", async (url) => {

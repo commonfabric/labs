@@ -1477,6 +1477,12 @@ server's durable store (DATA-24).
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
   browser against that sink class before the host receives it.
+  The server computes the values of a region's arm only while the region selects
+  that arm. If a change of a session-scope value in the client selects another
+  arm, the client shows that arm at once unless one of its holes, event arguments
+  or application inputs is computed from the changed value. In that case the
+  region keeps its arm until the server has computed the new one, so the client
+  never draws or sends a value that it does not have.
 - **CLIENT-142.** The server computes a view without the rows of a session-scope
   list, because it does not hold them. The client computes a query itself if
   all its inputs are session-scope relations, bound fields, the viewer or the

@@ -889,11 +889,14 @@ impl Windows {
             views::apply(&mut image, &m.changes)?;
             let delivered = Rc::new(views::restore(&child, &image, labels)?);
             // The delivery does not name the space of a member of another space.
-            let own = policies
-                .entry(m.plan)
-                .or_insert_with(|| cfc::PartPolicies::new(&child, &root.session, None, labels));
+            let (own, declared) = policies.entry(m.plan).or_insert_with(|| {
+                let own = cfc::PartPolicies::new(&child, &root.session, None, labels);
+                let declared = own.editor_labels(&child, labels);
+                (own, declared)
+            });
             let mut world = World::default();
             own.enter(&mut world);
+            world.field_labels = declared.clone();
             let bindings = Default::default();
             let authority = Default::default();
             let mut eval = Evaluator::new(

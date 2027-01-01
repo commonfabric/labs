@@ -9,7 +9,10 @@ use commonfabric_core_server::{
     http::PlanAssets,
     queue::SpaceCore,
 };
-use commonfabric_core_store::{binding::Store, events::PrincipalId};
+use commonfabric_core_store::{
+    binding::{SourceFiles, SourcePlan, Store},
+    events::PrincipalId,
+};
 use std::{io, path::PathBuf, sync::Arc};
 
 use commonfabric_core_exec::client::{self, ConfirmedRow};
@@ -175,6 +178,30 @@ fn install(
     Ok(())
 }
 
+/// Stores the modules and lock of an imported root, as a save does. The server
+/// finds the state of its nested patterns through that lock.
+fn install_source(store: &mut Store, plan: &ExecutablePlan, source: &Json) -> HostResult<()> {
+    let text = |name: &str| source[name].as_str().ok_or("Missing source field");
+    let modules: BTreeMap<String, String> = serde_json::from_value(source["modules"].clone())?;
+    let files = SourceFiles {
+        entry: text("entry")?.to_owned(),
+        modules: modules
+            .into_iter()
+            .map(|(name, text)| (name, text.into_bytes()))
+            .collect(),
+        lock: text("lock")?.as_bytes().to_vec(),
+    };
+    let root = SourcePlan {
+        plan,
+        entry: &files.entry,
+        export: text("export")?,
+        debug: None,
+    };
+    let record = files.record("commonfabric-core-compiler")?;
+    store.install_plans_with_source(&[root], &record, Some(&files))?;
+    Ok(())
+}
+
 /// Uses the native session keys and reviewed binding of the installed room.
 /// The wire benchmark supplies only the same draft column as the browser.
 fn chat() -> HostResult<()> {
@@ -307,13 +334,14 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--chat") {
         return chat().unwrap();
     }
-    let (path, plans, libraries, viewers, seed, has_source): (
+    let (path, plans, libraries, viewers, seed, saves, source): (
         PathBuf,
         Vec<PathBuf>,
         Vec<PathBuf>,
         Vec<String>,
         Option<Json>,
         bool,
+        Option<Json>,
     ) = serde_json::from_reader(io::stdin()).unwrap();
     let seed = seed.map(|mut value| {
         if let Some(rows) = value.get_mut("rows").and_then(Json::as_array_mut) {
@@ -366,8 +394,11 @@ fn main() {
             };
             inputs.push((id.0, kind));
         }
-        if imported || !has_source {
+        if imported || !saves {
             assets.install(&mut store).unwrap();
+            if let Some(source) = source {
+                install_source(&mut store, &plan, &source).unwrap();
+            }
         }
         if imported {
             let lineage = plan.header.lineage;

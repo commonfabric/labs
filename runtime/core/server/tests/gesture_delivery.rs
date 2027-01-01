@@ -25,6 +25,8 @@ mod collection_reads;
 mod emptied_fields;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/hidden_editors.rs"]
+mod hidden_editors;
 #[path = "gesture_delivery/hidden_fields.rs"]
 mod hidden_fields;
 #[path = "gesture_delivery/missed_changes.rs"]

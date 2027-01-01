@@ -406,6 +406,32 @@ describe("serve", () => {
         }));
     });
 
+    it("shows a private draft complete when its editor opens again", async () => {
+      await withShell(chat, (local) =>
+        chrome(async (page) => {
+          await page.goto("http://" + local);
+          await page.locator('body[data-ready="true"]').waitFor();
+          const press = (name: string) =>
+            page.getByRole("button", { name, exact: true }).last().click();
+          for (
+            const [show, hide, label] of [
+              ["Show draft", "Hide draft", "Conversation draft"],
+              ["Open thread", "Close thread", "Thread draft"],
+            ]
+          ) {
+            const editor = page.locator(
+              `cf-textarea[aria-label="${label}"] textarea`,
+            );
+            await press(show);
+            await editor.fill("Water the figs");
+            await press(hide);
+            await editor.waitFor({ state: "detached" });
+            await press(show);
+            expect(await editor.inputValue()).toBe("Water the figs");
+          }
+        }));
+    });
+
     it("reloads two interactive viewers under 60 KB each at a development origin", async () => {
       // Map the proxy's authority to the ephemeral listener without intercepting
       // requests. Playwright routing disables Chrome's HTTP cache.
