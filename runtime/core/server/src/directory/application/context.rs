@@ -44,12 +44,16 @@ pub(super) fn contextual(plan: &ExecutablePlan, relation: RelationId) -> bool {
         })
 }
 
+/// Takes the rows of `plan` that the store cannot check out of `overlay`. The rows of
+/// other patterns that the event called stay, and the store checks them.
 pub(super) fn extract(plan: &ExecutablePlan, overlay: &mut EventOverlay) -> Vec<Edit> {
+    let own = |key: &RelationKey| {
+        key.lineage == plan.header.lineage
+            && plan.relations.contains_key(&key.relation)
+            && contextual(plan, key.relation)
+    };
     let mut edits = vec![];
-    for (key, row) in overlay
-        .upserts
-        .extract_if(.., |(key, _)| contextual(plan, key.relation))
-    {
+    for (key, row) in overlay.upserts.extract_if(.., |(key, _)| own(key)) {
         let header = RowHeader {
             partition: row.partition,
             owner: row.owner,
@@ -70,10 +74,7 @@ pub(super) fn extract(plan: &ExecutablePlan, overlay: &mut EventOverlay) -> Vec<
             }),
         });
     }
-    for (key, id) in overlay
-        .deletes
-        .extract_if(.., |(key, _)| contextual(plan, key.relation))
-    {
+    for (key, id) in overlay.deletes.extract_if(.., |(key, _)| own(key)) {
         edits.push(Edit {
             lineage: key.lineage.0,
             relation: key.relation.0,
