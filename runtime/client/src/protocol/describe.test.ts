@@ -296,6 +296,9 @@ describe("row deliveries from the signed socket", () => {
     identifiers.blob(new Uint8Array());
     identifiers.u32(0); // Bindings.
     identifiers.u32(0); // Floors.
+    identifiers.u32(0xffff_fffb); // Removed rows.
+    identifiers.u32(1);
+    identifiers.bytes(new Uint8Array(32).fill(7));
     identifiers.u32(0); // Inputs.
     const browser = { ...frame.deltas[0], subId: 2, delta: Uint8Array.of(42) };
     const mixed = {

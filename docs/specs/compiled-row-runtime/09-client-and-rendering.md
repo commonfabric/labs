@@ -75,7 +75,9 @@ dedicated worker.
   as its label. When the session ends, the client forgets such a value. For
   a field that only the browser reads, the tab keeps the draft and sends
   typed text only if both the field and the value are public. This lets a
-  new version move the view to the server. The tab keeps, but does not send,
+  new version move the view to the server. When the session ends, the tab
+  also forgets a reference that reads as absent because its row is missing
+  (DATA-15), even in a field that no view reads. The tab keeps, but does not send,
   values that are too large for the message, and a value that an event of the
   same instance may have replaced, if the event has no outcome yet or ended
   without the client knowing which value it left. If it leaves out a value, or
@@ -114,6 +116,11 @@ dedicated worker.
   long as a gesture that was made on them can wait. It forgets them as soon as
   the element stands for another row or view, or the person may no longer read
   a value of the row (CLIENT-21), and then refuses a gesture that needs them.
+  If the person loses a right in a view, for example because they left an
+  audience, the client forgets all earlier pages of that view. A new policy or
+  grant position alone is no reason to forget them, because most of them take
+  nothing from the person. Any other row that leaves the page stays in the
+  earlier pages until the client forgets them, and a gesture on it is refused.
   This holds for a gesture with evidence too. CLIENT-65 says which delivery
   its evidence names. A gesture that a separate confirmation follows counts as
   made at the confirmation, and the server refuses it if the control then
@@ -1243,7 +1250,10 @@ server's durable store (DATA-24).
   everybody may read each part of it that the message would state. The server
   refuses an event as `invalid` if its handler read a session-scope field or
   list that the message does not carry, or if it would store a reference to a
-  session-scope row. The values are bounded in bytes. An event over the bound is
+  session-scope row. The values can name a stored row that this session was
+  never sent, because the tab kept them from an earlier session. The handler
+  finds such a row only if the acting principal may read it. The values are
+  bounded in bytes. An event over the bound is
   refused as `budget` with the bound `event-bytes` (CALL-29).
 
   The same holds for a verb of another instance that the handler calls: a call
