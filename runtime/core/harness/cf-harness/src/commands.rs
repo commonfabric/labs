@@ -479,7 +479,13 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             }
         });
         // The socket and its secret files are removed only at an orderly end.
-        let asked_to_end = asked_to_end()?;
+        let asked_to_end = match asked_to_end() {
+            Ok(asked) => asked,
+            Err(problem) => {
+                service.stop().await?;
+                return Err(problem);
+            }
+        };
         let ended = if stdio {
             let access = Access {
                 admission: Admission::Trusted(Grant::standard_io(&configuration)),
