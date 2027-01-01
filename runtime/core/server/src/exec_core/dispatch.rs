@@ -178,12 +178,10 @@ impl Edits {
     ) -> HostResult<()> {
         let mut reordered = BTreeSet::new();
         for entry in &run.changes {
-            if !world.scoped_fields.is_empty() {
-                if let Change::Set(row, field, _) = &entry.change {
-                    self.written.insert((row.clone(), *field));
-                } else {
-                    self.structural = true;
-                }
+            if let Change::Set(row, field, _) = &entry.change {
+                self.written.insert((row.clone(), *field));
+            } else {
+                self.structural = true;
             }
             if entry.text.is_some() || matches!(&entry.change, Change::Create(..)) {
                 self.text.push(entry.clone());
@@ -382,11 +380,12 @@ impl Edits {
                 .row_order
                 .get(&row_key)
                 .map(|(n, _)| n.to_be_bytes().to_vec());
-            let mut prior = std::mem::take(&mut row.fields);
+            row.rewrite(&plan.relations[&r], initial.contains_key(&row_key));
             for (field, value) in &data.fields {
                 // A borrowed value must not become local state when a
                 // handler updates another field of the same singleton.
                 if state.external(r, *field) {
+                    row.fields.remove(&field.0);
                     row.field_labels.remove(&field.0);
                     continue;
                 }
@@ -394,6 +393,7 @@ impl Edits {
                     relation: r,
                     field: *field,
                 };
+                let written = self.written.contains(&(row_key.clone(), *field));
                 if let Some(scope) = plan.interface.field_scopes.get(&column) {
                     let def = &plan.relations[&r].fields[field];
                     // The shared occurrence stores only the declared default.
@@ -409,7 +409,6 @@ impl Edits {
                         &dictionary.public(),
                     );
                     let default = checked(client::encode_field(plan, def.ty.ty, &default))?;
-                    let written = self.written.contains(&(row_key.clone(), *field));
                     if written || initial.contains_key(&row_key) {
                         let value = commonfabric_core_store::instances::Labeled {
                             label: resolve(&value.label)?,
@@ -455,19 +454,17 @@ impl Edits {
                     row.field_labels.insert(field.0, row.labels.existence);
                     continue;
                 }
-                // This run could not resolve the stored pattern. It keeps it with
-                // its label. A handler cannot read or write such a value.
-                if client::unresolved(plan, &column, value)
-                    && let Some(stored) = prior.remove(&field.0)
+                // The event may have read less than is stored: it reads a
+                // reference to a removed row as absent (DATA-15) and may
+                // lack the pattern a stored reference names (DATA-72).
+                if !written && row.has_stored(field.0, plan.relations[&r].fields[field].ty.optional)
                 {
-                    row.fields.insert(field.0, stored);
                     continue;
                 }
                 // Stage ordinary columns first. Each text edit consumes its
                 // predecessor's string, including a row created in this run.
                 let value = if edits.contains(&(&row_key, *field)) {
-                    if let Some(previous) = prior.remove(&field.0) {
-                        row.fields.insert(field.0, previous);
+                    if row.fields.contains_key(&field.0) {
                         continue;
                     }
                     initial
@@ -477,6 +474,7 @@ impl Edits {
                 } else {
                     value
                 };
+                row.fields.remove(&field.0);
                 row.field_labels.insert(field.0, resolve(&value.label)?);
                 if !matches!(*value.value, Value::Undefined) {
                     row.fields.insert(
@@ -970,7 +968,7 @@ mod tests {
     fn a_handler_and_two_editors_share_one_batch_and_restore_its_range() {
         let source = r#"
 import {handler,pattern,type PatternState,type Default,type Text,type TextRange,UI} from "@commonfabric/pattern-language";
-interface Note {body:Default<Text,"abc">;mark?:TextRange}
+interface Note {body:Default<Text,"abc">;mark?:TextRange;title:Default<string,"note">}
 const stamp=handler<void,Note>((_,s)=>{
   s.mark=s.body.range(1,2,0);
   s.body.applyChanges([{from:0,to:0,insert:"!"}]);
@@ -1028,6 +1026,10 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             .unwrap()
             .values()
             .next()
+            .unwrap();
+        let mut columns = plan.relations.values().flat_map(|r| &r.fields);
+        let (&title, _) = columns
+            .find(|(_, f)| f.storage == StorageClass::Column && f.default.is_some())
             .unwrap();
         let mut boot = Bootstrap::default();
         for (&id, def) in &plan.inputs {
@@ -1151,6 +1153,12 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                             .unwrap();
                         let mut edits = Edits::default();
                         edits.apply(world, policy.partition, &run, None).unwrap();
+                        // The title reads as absent, as a reference to a removed
+                        // row does. The handler does not write it.
+                        let absent = Datum::new(Value::Undefined, dictionary.public());
+                        for row in world.rows.values_mut() {
+                            row.fields.insert(title, absent.clone());
+                        }
                         edits
                             .persist_rows(
                                 &RowContext {
@@ -1202,6 +1210,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                 assert_eq!(text::version(snapshot, target)?, 3);
                 let row = snapshot.get(target.relation, &target.row)?.unwrap();
                 assert_eq!(row.fields[&target.field], Stored::Text(b"!ABabc".to_vec()));
+                assert_eq!(row.fields[&title.0], Stored::Text(b"note".to_vec()));
                 let positions = text::anchors(snapshot, target)?;
                 assert_eq!(
                     positions.iter().map(|a| a.offset).collect::<Vec<_>>(),
@@ -1278,6 +1287,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             policy: &policy,
             identity: host.identity.as_ref().unwrap(),
             revisions: &host.revisions,
+            reshaped: &host.reshaped,
             store: &store,
         };
         let mut dictionary = LabelDictionary::default();

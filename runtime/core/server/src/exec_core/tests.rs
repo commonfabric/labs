@@ -1449,6 +1449,64 @@ fn counts_loads(place: bool) -> HostResult<()> {
 }
 
 #[test]
+fn a_reference_in_a_field_outside_the_plan_names_no_removed_row() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let nested = NestedProvider::write(dir.path(), fixture());
+    let mut demand = nested.demand(&nested.catalog(dir.path())?);
+    demand.targets.insert(REL);
+    let mut row = image::Row::default();
+    row.fields.insert(42, Stored::Ref([7; 32]));
+    let rows = [confirmed_row(REL, row)];
+    let image = MemoryImage::new(Default::default());
+    let reader = Reader::from(PrincipalId([1; 32]));
+    let removed = demand.removed(image.sequenced(), &nested.root, &reader, |_| true, &rows)?;
+    assert!(removed.is_empty());
+    Ok(())
+}
+
+/// An answer about a named row must not tell a reader that a row exists whose
+/// label hides it from them.
+#[test]
+fn a_reader_knows_of_a_row_only_if_its_label_allows_it() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (core, mut store, mut labels, actor, _) = prepared_plan(dir.path(), &fixture());
+    let own = Atom::User(did(&actor.principal.0));
+    let other = Atom::User(did(&[7; 32]));
+    // Each inner list names people of whom one is enough.
+    let readers = [
+        vec![vec![own.clone()]],
+        vec![vec![other.clone()]],
+        vec![vec![own.clone(), other.clone()]],
+        vec![vec![own], vec![other]],
+    ];
+    let stored = readers.map(|confidentiality| Label {
+        confidentiality,
+        ..Default::default()
+    });
+    let classes = labels.intern_labels(&mut store, &stored)?;
+    let policy = BrowserPolicy {
+        position: labels.position(),
+        time: 5,
+        ..Default::default()
+    };
+    let session = BrowserSession {
+        principal: did(&actor.principal.0),
+        id: vec![],
+    };
+    let knows = core.bindings.knows(actor, &session, &policy, &labels)?;
+    let knows = |class| {
+        let mut row = image::Row::default();
+        row.labels.existence = class;
+        knows(&row)
+    };
+    assert!(knows(0), "a public row");
+    let known: Vec<_> = classes.iter().copied().map(knows).collect();
+    assert_eq!(known, [true, false, true, false]);
+    assert!(!knows(u32::MAX), "a label that the store does not have");
+    Ok(())
+}
+
+#[test]
 fn refused_first_image_rolls_back_new_and_replacement_registrations() -> HostResult<()> {
     let dir = tempfile::tempdir()?;
     let (mut core, mut store, mut labels, actor, mut request) = prepared_scan(dir.path());

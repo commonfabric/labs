@@ -28,7 +28,7 @@ use commonfabric_core_ir::plan::{ExecutablePlan, InputId, PlanHash};
 use commonfabric_core_protocol::{statement::Provenance, wire::Reader};
 use commonfabric_core_server::{HostResult, protocol::*};
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{Row, Store},
     members::{Role, Subject},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -230,6 +230,9 @@ pub struct Delivery {
     pub broadcasts: usize,
     /// The event as the page sent it again, because the server lacked a value.
     pub restated: Option<EventMessage>,
+    /// What the server sent to the actor's page with the outcome.
+    #[allow(dead_code)]
+    pub answer: Option<FrameMessage>,
 }
 
 struct Renderer(Child);
@@ -451,13 +454,13 @@ impl Viewer {
     }
 
     /// Sends an event and paints up to its answer.
-    async fn answer_to(&mut self, event: &EventMessage) -> Outcome {
+    async fn answer_to(&mut self, event: &EventMessage) -> (Outcome, FrameMessage) {
         self.send(ClientMessage::Event(event.clone())).await;
         self.answer(event).await
     }
 
     /// Paints up to the answer to an event that was sent.
-    async fn answer(&mut self, event: &EventMessage) -> Outcome {
+    async fn answer(&mut self, event: &EventMessage) -> (Outcome, FrameMessage) {
         // Changes of other people can come before the answer.
         let frame = loop {
             let frame = self.frame().await;
@@ -472,7 +475,7 @@ impl Viewer {
             receipt.client_event_id, event.client_event_id,
             "{receipt:?}"
         );
-        receipt.kind.clone()
+        (receipt.kind.clone(), frame)
     }
 
     async fn frame(&mut self) -> FrameMessage {
@@ -667,9 +670,9 @@ impl Harness {
         Self::start(dir, plan, signers).await
     }
 
-    /// Stops the server and returns the owner of each stored row of a relation.
-    /// The name is the one in the plan's lock.
-    pub async fn stored_owners(self, plan: &CompiledPlan, relation: &str) -> Vec<[u8; 32]> {
+    /// Stops the server and returns the stored rows of a relation. The name is
+    /// the one in the plan's lock.
+    pub async fn stored_rows(self, plan: &CompiledPlan, relation: &str) -> Vec<Row> {
         let dir = self.stop().await;
         let lineage = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes)
             .unwrap()
@@ -682,8 +685,7 @@ impl Harness {
             ),
         };
         let store = Store::open(installed::path(dir.path(), SPACE)).unwrap();
-        let rows = store.read(|s| s.scan_relation(relation)).unwrap();
-        rows.into_iter().map(|row| row.owner).collect()
+        store.read(|s| s.scan_relation(relation)).unwrap()
     }
 
     pub(super) fn seed(plan: &CompiledPlan, signers: &[u8]) -> tempfile::TempDir {
@@ -1264,6 +1266,31 @@ impl Harness {
         Some((target, viewer.positions, &mut viewer.socket))
     }
 
+    /// Adds the page of a browser that loaded an earlier build. Returns its
+    /// number.
+    #[allow(dead_code)]
+    pub(super) async fn join_older(&mut self, signer: u8) -> usize {
+        let url = format!("ws://{}/ws", self.addr);
+        let understands = vec!["base".into()];
+        let session = open_with_features(url, signer, browser(), None, understands).await;
+        let (socket, first) = view_in(session, self.addr, SPACE, self.hash, false, self.root).await;
+        let mut viewer = Viewer::start(socket, first, signer);
+        viewer.offer_event_values(0);
+        self.viewers.push(viewer);
+        self.viewers.len() - 1
+    }
+
+    /// Opens the page once more and returns the encoded message with the
+    /// server's drawing, as the first delivery of a new core.
+    #[allow(dead_code)]
+    pub(super) async fn drawn(&self, signer: u8) -> Vec<u8> {
+        let (_socket, mut first) =
+            connect_view(self.addr, SPACE, self.hash, signer, true, self.root).await;
+        assert!(first.changes.is_some());
+        first.seq = 1;
+        ServerMessage::First(first).encode().unwrap()
+    }
+
     /// Delivers frames to a viewer until its view passes `done`.
     #[allow(dead_code)]
     pub(super) async fn wait(&mut self, index: usize, done: impl Fn(&View) -> bool) {
@@ -1411,16 +1438,18 @@ impl Harness {
         let submission = self.look_again(submission);
         let mut broadcasts = 0;
         let mut outcome = None;
+        let mut answer = None;
         let mut restated = None;
         if let Some(event) = &submission.event {
             let viewer = &mut self.viewers[submission.actor];
-            let mut kind = viewer.answer_to(event).await;
+            let mut response = viewer.answer_to(event).await;
             restated = viewer.restated.take();
             if let Some(restated) = &restated {
                 assert_eq!(restated.client_event_id, event.client_event_id);
-                kind = viewer.answer_to(restated).await;
+                response = viewer.answer_to(restated).await;
             }
-            outcome = Some(kind);
+            outcome = Some(response.0);
+            answer = Some(response.1);
             for (index, peer) in self.viewers.iter_mut().enumerate() {
                 if index != submission.actor && peer.connected {
                     broadcasts += peer.sync().await;
@@ -1432,6 +1461,7 @@ impl Harness {
             outcome,
             broadcasts,
             restated,
+            answer,
         }
     }
 
@@ -1466,7 +1496,7 @@ impl Harness {
     #[allow(dead_code)]
     pub async fn answer(&mut self, submission: &Submission) -> Outcome {
         let event = submission.event.as_ref().unwrap();
-        self.viewers[submission.actor].answer(event).await
+        self.viewers[submission.actor].answer(event).await.0
     }
 
     /// An event as the page sends it once it has the values that the server
@@ -1775,7 +1805,7 @@ impl Harness {
 
     /// Continues a page on a new session, with `values` in place of its own.
     #[allow(dead_code)]
-    pub async fn reconnect_stating(&mut self, index: usize, values: Vec<u8>) {
+    pub async fn reconnect_stating(&mut self, index: usize, values: Vec<u8>) -> ServerMessage {
         let held = self.viewers[index].held.clone();
         self.connect(index).await;
         self.subscribe(
@@ -1785,7 +1815,7 @@ impl Harness {
             None,
             true,
         )
-        .await;
+        .await
     }
 
     /// Connects a page again.
