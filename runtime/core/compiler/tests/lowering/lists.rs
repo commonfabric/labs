@@ -8,7 +8,7 @@ use commonfabric_core_ir::plan::{
 use std::collections::BTreeSet;
 
 /// Each is a query, so that it can use an index and update by row.
-const LISTS: [&str; 52] = [
+const LISTS: [&str; 54] = [
     "s.items.map(i=>i.text)",
     "s.items.map(i=>({text:i.text,at:i.at}))",
     "s.items.map(({text,at})=>({text,at}))",
@@ -56,6 +56,8 @@ const LISTS: [&str; 52] = [
     "s.items.map(i=>({text:i.text,people:members().length}))",
     "s.items.map(i=>({role:myRole(),here:i.group===s.current}))",
     "s.items.filter(()=>myRole()===\"owner\").map(i=>i.text)",
+    "s.items.map(i=>({text:i.text,ready:isReady(s.notes)}))",
+    "s.items.map(i=>isUnavailable(s.notes)?\"\":i.text)",
     "s.items.map(i=>({text:i.text,missing:missing(s.notes)}))",
     "s.items.map(i=>isUnavailable(s.board)?\"\":i.text)",
     "s.items.map(i=>isUnavailable(s.extra?.title)?\"\":i.text)",
@@ -81,7 +83,7 @@ const COUNTS: [&str; 11] = [
 ];
 
 /// Each becomes one function over the whole collection.
-const FUNCTIONS: [&str; 20] = [
+const FUNCTIONS: [&str; 18] = [
     // A count takes no arguments.
     "s.items.filter(i=>i.at>s.limit).length",
     "s.items.filter(i=>s.tags.some(t=>t.group===i.group)).length",
@@ -94,8 +96,6 @@ const FUNCTIONS: [&str; 20] = [
     // The callback names the wish, or the member of an instance, that it tests.
     "s.items.map(i=>isUnavailable(s.board.title)?\"\":i.text)",
     "s.items.filter(i=>i.done||isUnavailable(s.board.title)).map(i=>i.text)",
-    "s.items.map(i=>({text:i.text,ready:isReady(s.notes)}))",
-    "s.items.map(i=>isUnavailable(s.notes)?\"\":i.text)",
     "s.items.some(i=>i.done&&isReady(s.notes))",
     // A query stage cannot hold these callbacks.
     "s.items.map((i,n)=>`${n} ${i.text}`)",

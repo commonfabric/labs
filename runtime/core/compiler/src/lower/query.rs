@@ -233,7 +233,7 @@ impl<'a> Lower<'a, '_> {
                 captures = captures.max(match name.as_str() {
                     "members" | "myRole" => Captures::Inputs,
                     "isReady" | "isRefused" | "isSyncing" | "isUnavailable"
-                        if file == f.file && self.tests_wish_or_member(f, call) =>
+                        if file == f.file && self.tests_instance_member(f, call) =>
                     {
                         Captures::Computed
                     }
@@ -259,15 +259,14 @@ impl<'a> Lower<'a, '_> {
             .fold(captures, Captures::max))
     }
 
-    /// Whether an availability test names a wished input, or a member of an
-    /// instance. Only the function evaluator receives what such a test reads.
-    fn tests_wish_or_member(&self, f: &Frame, call: &'a CallExpression<'a>) -> bool {
+    /// A query takes a wish as a guarded parameter. Testing a member of an
+    /// instance still needs the function evaluator.
+    fn tests_instance_member(&self, f: &Frame, call: &'a CallExpression<'a>) -> bool {
         let mut argument = call.arguments.first().and_then(Argument::as_expression);
         let mut member = false;
         while let Some(e) = argument.map(Expression::get_inner_expression) {
-            if let Some(Binding::Field(name)) = self.binding(f, e) {
-                let input = self.state.get(&name).map(|slot| slot.input);
-                return member || input.is_some_and(|id| self.plan.inputs[&id].wish.is_some());
+            if matches!(self.binding(f, e), Some(Binding::Field(_))) {
+                return member;
             }
             argument = e.as_member_expression().map(|m| m.object());
             member = argument.is_some_and(|object| {
