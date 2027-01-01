@@ -302,23 +302,31 @@ impl Trees {
         })
     }
 
-    /// The painted views in the slots of one subscription.
-    pub(super) fn roots(&self, id: u32) -> impl Iterator<Item = &render::Mounted> {
-        self.trees.get(&id).into_iter().flat_map(|tree| {
-            let windows = tree.windows.iter().flat_map(projected::Windows::parts);
-            let children = tree.composition.children().map(|(_, root)| root);
-            children.chain(windows.map(|part| part.root))
-        })
-    }
-
-    /// The data of the nested patterns that this browser draws in one subscription.
-    pub(super) fn worlds(&self, id: u32) -> impl Iterator<Item = &World> {
-        let contexts = self
-            .trees
-            .get(&id)
-            .into_iter()
-            .flat_map(|tree| &tree.active);
-        contexts.map(|context| &context.world)
+    /// Forgets what an earlier paint of a subscription showed and `now` does not.
+    /// A gesture on the earlier paint uses the data that a part has now.
+    pub(super) fn keep(&mut self, id: u32, now: &Self, same: render::Same<'_>) {
+        let (Some(tree), now) = (self.trees.get_mut(&id), now.trees.get(&id)) else {
+            return;
+        };
+        let empty = Tree::default();
+        let now = now.unwrap_or(&empty);
+        tree.composition.keep(&now.composition, same);
+        let none = projected::Windows::default();
+        if let Some(windows) = &mut tree.windows {
+            windows.keep(now.windows.as_ref().unwrap_or(&none), same);
+        }
+        for context in &mut tree.active {
+            *context = Rc::new(Context {
+                view: context.view,
+                key: context.key.clone(),
+                hash: context.hash,
+                instance: context.instance.clone(),
+                world: Default::default(),
+                visible: None,
+                arrays: Default::default(),
+                verbs: context.verbs.clone(),
+            });
+        }
     }
 
     pub fn remove(&mut self, id: u32) {

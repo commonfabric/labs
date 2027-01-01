@@ -538,6 +538,17 @@ impl Windows {
             })
     }
 
+    /// Forgets what an earlier paint showed and `now` does not, and what only the
+    /// next paint would need.
+    pub(super) fn keep(&mut self, now: &Self, same: render::Same<'_>) {
+        self.painted = None;
+        for entry in &mut self.entries {
+            entry.changes = Default::default();
+            entry.delivered = Default::default();
+            self.renderer.keep(entry.id, &now.renderer, same);
+        }
+    }
+
     /// The children that are drawn, each with the slot that shows it.
     pub(super) fn parts(&self) -> impl Iterator<Item = provenance::Part<'_>> {
         self.entries.iter().filter_map(|entry| {

@@ -73,6 +73,9 @@ pub(crate) struct Mounted {
     given: Vec<Given>,
 }
 
+/// Whether a template that is painted now shows the same as an earlier one.
+pub(crate) type Same<'a> = &'a dyn Fn(&Mounted, &Mounted) -> bool;
+
 impl Mounted {
     /// A root can appear or disappear while a press waits in another view.
     pub(crate) fn root_changed(new: Option<&Self>, old: Option<&Self>) -> bool {
@@ -165,6 +168,35 @@ impl Mounted {
             .iter()
             .filter_map(|(_, child)| child.as_ref())
             .chain(self.lists.iter().flatten().map(|(_, child)| child))
+    }
+
+    /// Keeps the templates that `now` has at the same place, if they show the same
+    /// by `same`. One around them stays without its values. Returns whether
+    /// anything stays.
+    pub(crate) fn keep(
+        &mut self,
+        now: &crate::PlanTable<&InstanceRef, &Self>,
+        same: Same<'_>,
+    ) -> bool {
+        for (_, child) in &mut self.regions {
+            child.take_if(|child| !child.keep(now, same));
+        }
+        for list in &mut self.lists {
+            list.retain_mut(|(_, child)| child.keep(now, same));
+        }
+        if now.get(&self.instance).is_some_and(|now| same(now, self)) {
+            return true;
+        }
+        // The label of the row still counts for what is inside.
+        if let Some(row) = self.row.take() {
+            let retained = std::mem::take(&mut self.retained).into_vec();
+            self.retained = retained.into_iter().chain([row.record.label]).collect();
+        }
+        self.holes = Default::default();
+        self.given.clear();
+        // No page has this arm, so no gesture on this template itself counts.
+        self.arm = Some(Rc::new(()));
+        self.children().next().is_some()
     }
 
     pub(crate) fn collect_nodes<'a>(&'a self, nodes: &mut Vec<(&'a InstanceRef, &'a Self)>) {

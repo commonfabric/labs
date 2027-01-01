@@ -210,6 +210,21 @@ impl Composition {
         Ok(output)
     }
 
+    /// Forgets what an earlier paint showed and `now` does not.
+    pub(crate) fn keep(&mut self, now: &Self, same: super::Same<'_>) {
+        let mut nodes = Vec::new();
+        for (_, root) in now.children() {
+            root.collect_nodes(&mut nodes);
+        }
+        let nodes = crate::table(nodes);
+        for child in self.children.values_mut() {
+            child.minimum = None;
+            child
+                .root
+                .take_if(|root| !Rc::make_mut(root).keep(&nodes, same));
+        }
+    }
+
     /// The slots that show a child, with its outermost template.
     pub(crate) fn children(&self) -> impl Iterator<Item = (&SlotRef, &Mounted)> {
         let children = self.children.iter();

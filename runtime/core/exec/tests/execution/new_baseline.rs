@@ -274,6 +274,48 @@ fn a_press_does_not_send_a_number_that_the_person_may_no_longer_read() {
     }
 }
 
+/// An audience that changes gets another label, and the person keeps the same
+/// facts. A press counts if the person is still in the audience.
+#[test]
+fn a_press_does_not_count_after_the_person_left_an_audience() {
+    let reader = baseline(&fixture()).session.principal.to_string();
+    let label = |names: &[&str]| Label {
+        confidentiality: vec![names.iter().map(|&it| Atom::User(it.into())).collect()],
+        ..Default::default()
+    };
+    for (audience, expected) in [
+        (vec!["owner"], None),
+        (vec!["owner", "guest", reader.as_str()], Some(7)),
+    ] {
+        for painted in [false, true] {
+            let mut plan = cards(true);
+            let mut policy = review_policy(atom_kind::REVIEWED_HANDLER);
+            policy.authorized_writers = None;
+            plan.policies.insert(PolicyId(0), policy);
+            verify_plan(&plan).unwrap();
+            let mut first = view(&plan, 1, &[(1, 7)]);
+            first.policy.bindings = [(PolicyId(0), 1)].into();
+            let mut policy = first.policy.clone();
+            let mut core = BrowserCore::default();
+            let before = label(&["owner", &reader]);
+            core.first_with_labels(first, vec![(1, before)]).unwrap();
+            let button = hole(&core.tick(0.).unwrap(), 7);
+
+            policy.position.policy = 1;
+            policy.bindings = [(PolicyId(0), 2)].into();
+            let mut update = delta(2, vec![put(1, 8)]);
+            update.deltas[0].policy = Some(policy);
+            core.frame_with_labels(update, vec![(2, label(&audience))])
+                .unwrap();
+            if painted {
+                core.tick(0.).unwrap();
+            }
+            let submission = press(&mut core, button, painted.into());
+            assert_eq!(sent(&submission), expected, "{audience:?} {painted}");
+        }
+    }
+}
+
 /// The page tells the core before each paint how old the oldest press is that
 /// still waits.
 #[test]
