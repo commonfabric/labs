@@ -67,9 +67,6 @@ pub(crate) struct Grant {
     pub(crate) bindings: Vec<PromptEvidence>,
     /// The `delegate` call.
     pub(crate) delegate: CallId,
-    /// The effect class the `delegate` call passed the gate as: the widest
-    /// class the child's profile granted when the child was started.
-    pub(crate) class: harness_records::EffectClass,
     /// The limits on cost of the runs above, which the child's cost counts
     /// toward while it goes on (AGENT-10).
     pub(crate) costs: Vec<Arc<SharedCost>>,
@@ -1392,7 +1389,14 @@ impl Run {
                     .filter(|tool| native.contains(&tool.name))
                     .map(|tool| tool.recipient),
             )
-            .find(|recipient| !labels::may_send(&conversation, *recipient));
+            .find(|recipient| {
+                harness_records::Leaving {
+                    to: *recipient,
+                    changes: false,
+                }
+                .may_leave(Some(&conversation), &[], None)
+                .is_err()
+            });
         let Some(recipient) = blocked else {
             return Ok(());
         };

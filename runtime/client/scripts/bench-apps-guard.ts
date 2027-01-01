@@ -51,7 +51,7 @@ import {
 
 const usage = `deno task bench-apps-guard [--baseline COMMIT] [--limit PERCENT]
   [--bytes-limit PERCENT] [--iterations 7] [--output FILE] [--report-only]
-  [--finding FILE] [--passed COMMIT] [--search-minutes 150]
+  [--finding FILE] [--passed COMMIT] [--search-minutes 190]
 
 Compares this checkout with the commit in apps-timing-baseline.json. Each version
 is built and its apps are installed and filled once. Both versions then run at
@@ -62,7 +62,9 @@ the run passes.
 Otherwise a failed comparison is repeated once. With --finding, the steps that
 fail again are written to FILE, with the commits that can hold the cause. The
 search builds and times versions between the baseline and this checkout, first
-the one that --passed names, and starts none that would exceed --search-minutes.`;
+the one that --passed names, and starts none that would exceed
+--search-minutes. A single commit that is left is timed once more, with the
+version before it. These two have time of their own.`;
 
 /** The edits that are timed for each number of watchers on each server. */
 const watchedEdits = 30;

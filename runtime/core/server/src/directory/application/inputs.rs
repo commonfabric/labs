@@ -2039,11 +2039,12 @@ impl Live {
         id: [u8; 32],
         name: &ExportName,
     ) -> Result<Passed<([u8; 32], InstancePlan)>> {
-        self.member_owner_with(peer, person, id, name, None)
+        self.member_owner_with(peer, person, id, name, None, None)
     }
 
     /// The first instance can be a creation in this event. Its captured
-    /// endpoints already name retained instances.
+    /// endpoints already name retained instances. On a branch, follow each
+    /// wrapper through the inputs it had at the fork.
     pub(super) fn member_owner_with(
         &self,
         peer: &Peer,
@@ -2051,6 +2052,7 @@ impl Live {
         mut id: [u8; 32],
         name: &ExportName,
         mut creation: Option<(InstancePlan, &super::compose::Child, &[FactoredLabel])>,
+        branch: Option<u64>,
     ) -> Result<Passed<([u8; 32], InstancePlan)>> {
         let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
             match error.downcast::<commonfabric_core_store::binding::Error>() {
@@ -2065,7 +2067,7 @@ impl Live {
             let (owner, initial) = if let Some((plan, child, staged)) = creation.take() {
                 path.enter(plan.existence.clone());
                 (plan, Some((&child.bindings, staged)))
-            } else if let Some(plan) = self.instance_plan(peer, id, None) {
+            } else if let Some(plan) = self.instance_plan(peer, id, branch) {
                 (plan, None)
             } else {
                 break None;
@@ -2073,12 +2075,21 @@ impl Live {
             if owner.plan.interface.delegate.is_none() {
                 break Some((id, owner));
             }
-            let locks = crate::resolve::lock::retained(
-                self.core.store(),
-                owner.hash,
-                owner.plan.header.lineage,
-            )
-            .map_err(failure)?;
+            // A later release can reserve a name that was free at the fork.
+            let locks = match branch {
+                Some(_) if owner.lock.is_none() => Vec::new(),
+                Some(_) => owner
+                    .part_lock(self.core.store())
+                    .map_err(failure)?
+                    .into_iter()
+                    .collect(),
+                None => crate::resolve::lock::retained(
+                    self.core.store(),
+                    owner.hash,
+                    owner.plan.header.lineage,
+                )
+                .map_err(failure)?,
+            };
             if crate::resolve::lock::owns_member(&owner.plan, &locks, &token).map_err(failure)? {
                 break Some((id, owner));
             }
@@ -2091,6 +2102,17 @@ impl Live {
                     bindings,
                     staged,
                 )
+            } else if let Some((view, _)) = &owner.branch {
+                let bindings = self.core.bindings_at(
+                    peer.session.principal,
+                    Id::from_bytes(id),
+                    view.base_batch,
+                )?;
+                let inputs = crate::resolve::BranchInputs {
+                    bindings,
+                    lock: locks.first(),
+                };
+                path.next_at(self.core.store(), id, owner.hash, &owner.plan, Some(inputs))
             } else {
                 path.next(self.core.store(), id, owner.hash, &owner.plan)
             };
@@ -2274,18 +2296,51 @@ pub(super) fn observe_instances(
     protected: &BTreeMap<Id, commonfabric_core_kernel::TimedLabel>,
     labels: &mut commonfabric_core_kernel::LabelDictionary,
 ) -> Option<()> {
-    use commonfabric_core_exec::{Reference, Value as V};
-    if let V::Reference(Reference::Handle(id)) = &*value.value {
-        if let Some(existence) = protected.get(id) {
+    use commonfabric_core_exec::{Reference, Value};
+    each_reference(value, &mut |value| {
+        if let Value::Reference(Reference::Handle(id)) = &*value.value
+            && let Some(existence) = protected.get(id)
+        {
             let by = labels.observed(existence).ok()?;
             value.label = labels
                 .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))
                 .ok()?;
         }
-        return Some(());
+        Some(())
+    })
+}
+
+/// Replaces each qualified address of an instance in a value of the tab with the
+/// handle that this space stores for it, and notes the address.
+pub(super) fn store_handles(
+    value: &mut commonfabric_core_exec::Datum,
+    external: &mut BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
+) -> Option<()> {
+    use commonfabric_core_exec::{Reference, Value};
+    each_reference(value, &mut |value| {
+        if let Value::Reference(Reference::ExternalInstance(target)) = &*value.value {
+            let target = commonfabric_core_store::instances::ExternalInstance {
+                space: target.0,
+                instance: target.1,
+            };
+            let handle = target.handle();
+            external.insert(handle, target);
+            value.value = std::rc::Rc::new(Value::Reference(Reference::Handle(handle)));
+        }
+        Some(())
+    })
+}
+
+/// Visits each reference in a value, at any depth, until one has no answer.
+fn each_reference(
+    value: &mut commonfabric_core_exec::Datum,
+    visit: &mut dyn FnMut(&mut commonfabric_core_exec::Datum) -> Option<()>,
+) -> Option<()> {
+    use commonfabric_core_exec::Value as V;
+    if matches!(&*value.value, V::Reference(_)) {
+        return visit(value);
     }
-    let mut child =
-        |item: &mut commonfabric_core_exec::Datum| observe_instances(item, protected, labels);
+    let mut child = |item: &mut commonfabric_core_exec::Datum| each_reference(item, visit);
     match std::rc::Rc::make_mut(&mut value.value) {
         V::Record(items) => items.values_mut().try_for_each(child),
         V::Array(items) | V::Set(items) => items.iter_mut().try_for_each(child),

@@ -795,7 +795,6 @@ impl Runner<'_> {
         world
             .scoped_fields
             .extend(plan.interface.field_scopes.keys().cloned());
-        world.issue_instance = Some(Id::from_bytes(instance.id));
         // Nothing in a test offers a value to a wish.
         world.wishes.reset(space);
         world.wishes.no_root(space);
@@ -1654,6 +1653,7 @@ impl Runner<'_> {
                 target: None,
                 causes: Default::default(),
                 session_values: Default::default(),
+                spare_values: Default::default(),
                 created_at: self.time as f64,
                 owning_row: None,
                 provenance: Default::default(),
