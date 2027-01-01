@@ -218,13 +218,13 @@ async fn words_event(
 }
 
 /// Sends an event from an open page, without waiting for the answer.
-async fn press(tab: &mut Socket, event: &EventMessage) {
+pub(super) async fn press(tab: &mut Socket, event: &EventMessage) {
     let event = ClientMessage::Event(event.clone()).encode().unwrap();
     tab.send(Message::Binary(event.into())).await.unwrap();
 }
 
 /// What became of an event that an open page sent.
-async fn answer(tab: &mut Socket, event: &EventMessage) -> Outcome {
+pub(super) async fn answer(tab: &mut Socket, event: &EventMessage) -> Outcome {
     while let Ok(Some(Ok(message))) = timeout(LIMIT, tab.next()).await {
         if let Message::Binary(bytes) = message
             && let Ok((frame, _)) = FrameMessage::decode_batch(&bytes)
@@ -741,6 +741,74 @@ async fn a_page_of_another_instance_follows_a_handler_that_changes_a_role() {
         let first = open(&server, BEN, *reader, page).await.encode().unwrap();
         if !shown || !holds(&first, LATER) {
             wrong.push(("after joining again", *same, shown));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+/// The root of a space and a page with a text editor show the notes to who has the
+/// role in the instance that they are from.
+#[tokio::test]
+async fn a_root_and_a_page_with_an_editor_follow_the_role_of_the_card_they_show() {
+    use super::instance_bindings::{designate, save_as, space_for_root};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut ana = server.connect(ANA).await;
+    let space = space_for_root(&mut ana).await;
+    admit(&mut ana, space).await;
+    let bakery = pattern(&mut ana, space, BAKERY, 20).await;
+    let given = [("bakers", people(&[ANA, BEN]))];
+    let app = instance(&mut ana, space, &bakery, 21, &given).await;
+    invoke_unit(&mut ana, app, "first", 22).await;
+
+    let content = r#"<p>{isUnavailable(s.card.shown) ? "a secret" : s.card.shown}</p>"#;
+    let mut pages = vec![];
+    for (n, root) in [(30, true), (32, false)] {
+        let source = owned_page("card: InstanceRef<{shown: string}>", content, !root);
+        let page = save_as(&mut ana, space, &source, n, root).await;
+        let card = [("card", Value::Ref(app.1))];
+        let reader = instance(&mut ana, space, &page, n + 1, &card).await;
+        if root {
+            designate(&mut ana, reader).await;
+        }
+        pages.push((root, reader, page));
+    }
+    // A new instance ends the open pages of a root, so they open after the last one.
+    let mut readers = vec![];
+    for (root, reader, page) in pages {
+        let first = open(&server, BEN, reader, &page).await.encode().unwrap();
+        assert!(holds(&first, FIRST), "root: {root}");
+        let tab = stay(&server, BEN, reader, &page).await;
+        readers.push((root, reader, page, tab));
+    }
+    // The step, whether it is the root, and whether the open page and a new one are
+    // right.
+    let mut wrong = vec![];
+    invoke_unit(&mut ana, app, "alone", 23).await;
+    for (root, reader, page, tab) in &mut readers {
+        let hidden = gets_words(tab, HIDDEN).await;
+        let first = open(&server, BEN, *reader, page).await.encode().unwrap();
+        let opened = holds(&first, HIDDEN) && !holds(&first, FIRST);
+        if !hidden || !opened {
+            wrong.push(("after leaving", *root, hidden, opened));
+        }
+    }
+    invoke_unit(&mut ana, app, "later", 24).await;
+    for (root, _, _, tab) in &mut readers {
+        if holds(&received(tab).await, LATER) {
+            wrong.push(("a later note", *root, false, true));
+        }
+    }
+    let mut ben = server.connect(BEN).await;
+    invoke_unit(&mut ben, app, "join", 25).await;
+    for (root, reader, page, tab) in &mut readers {
+        let shown = gets_words(tab, LATER).await;
+        let first = open(&server, BEN, *reader, page).await.encode().unwrap();
+        let opened = holds(&first, LATER);
+        if !shown || !opened {
+            wrong.push(("after joining again", *root, shown, opened));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

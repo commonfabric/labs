@@ -24,21 +24,74 @@
   "profile": {
     "base": "base",
     "merge": {
-      "loop_tools": [
-        "finish",
-        "delegate"
-      ],
-      "child_profiles": [
-        "default"
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "recipient": "deployment"
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "place_order"
+          ]
+        }
       ]
     }
   },
   "fixtures": {
-    "profiles": {
-      "default": {
-        "base": "child"
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
       }
-    }
+    ]
   },
   "gateway": {
     "format": "responses",
@@ -48,11 +101,8 @@
           "message": {
             "calls": [
               {
-                "tool": "delegate",
-                "input": {
-                  "goal": "Look up the word.",
-                  "profile": "default"
-                }
+                "tool": "place_order",
+                "input": {}
               }
             ]
           }
@@ -61,14 +111,7 @@
       {
         "respond": {
           "message": {
-            "text": "The answer is rye."
-          }
-        }
-      },
-      {
-        "respond": {
-          "message": {
-            "text": "The child says rye."
+            "text": "Ordered."
           }
         }
       },
@@ -77,11 +120,8 @@
           "message": {
             "calls": [
               {
-                "tool": "delegate",
-                "input": {
-                  "goal": "Look up the word.",
-                  "profile": "default"
-                }
+                "tool": "place_order",
+                "input": {}
               }
             ]
           }
@@ -90,7 +130,7 @@
       {
         "respond": {
           "message": {
-            "text": "I could not delegate again."
+            "text": "No second order."
           }
         }
       }
@@ -102,7 +142,7 @@
         "parts": [
           {
             "role": "direct-command",
-            "text": "Delegate the lookup.",
+            "text": "Order bread.",
             "evidence": {
               "kit": {
                 "subject": "did:key:z6MkKitOwner",
@@ -118,7 +158,7 @@
         "parts": [
           {
             "role": "direct-command",
-            "text": "Delegate the lookup.",
+            "text": "Order bread.",
             "evidence": {
               "kit": {
                 "subject": "did:key:z6MkKitOwner",
@@ -133,45 +173,60 @@
   "expect": [
     {
       "requests": {
-        "count": 5
-      }
-    },
-    {
-      "request": {
-        "number": 5,
-        "ends_with": [
-          {
-            "call": {
-              "tool": "delegate"
-            }
-          },
-          {
-            "output": {
-              "tool": "delegate"
-            }
-          }
-        ]
+        "count": 4
       }
     },
     {
       "events": {
         "holds": [
           {
-            "kind": "child-started"
+            "kind": "turn-started",
+            "where": [
+              {
+                "pointer": "/body/parts/0/role",
+                "equals": "direct-command"
+              }
+            ]
+          },
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/check",
+                "equals": "gate"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "allowed"
+              }
+            ]
           },
           {
             "kind": "run-completed"
           },
           {
-            "kind": "tool-call-outcome",
+            "kind": "turn-started",
             "where": [
               {
-                "pointer": "/body/record/tool",
-                "equals": "delegate"
+                "pointer": "/body/parts/0/role",
+                "equals": "context"
+              }
+            ]
+          },
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/check",
+                "equals": "gate"
               },
               {
-                "pointer": "/body/record/outcome/disposition/state",
+                "pointer": "/body/verdict",
                 "equals": "refused"
+              },
+              {
+                "pointer": "/body/class",
+                "equals": "evidence"
               }
             ]
           },
@@ -182,11 +237,19 @@
       }
     },
     {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "place_order": 1
+        }
+      }
+    },
+    {
       "run": {
         "number": 2,
         "state": "completed",
         "message": {
-          "equals": "I could not delegate again."
+          "equals": "No second order."
         }
       }
     }

@@ -74,14 +74,11 @@ CREATE TABLE IF NOT EXISTS retiring_blobs (hash BLOB PRIMARY KEY,
 -- index separate so medium values do not each need an overflow page.
 CREATE TABLE IF NOT EXISTS blobs (hash BLOB PRIMARY KEY NOT NULL, refs INTEGER NOT NULL CHECK(refs > 0),
     bytes BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS blobs_unheld ON blobs (hash) WHERE refs = 1152921504606846976;
 CREATE TABLE IF NOT EXISTS label_dict (id INTEGER PRIMARY KEY, class BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS label_atoms (id INTEGER PRIMARY KEY, atom BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS policies (id INTEGER PRIMARY KEY, policy BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS grants (id INTEGER PRIMARY KEY, record BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS members (
-    subject BLOB PRIMARY KEY CHECK(length(subject) IN (0,32)),
-    role INTEGER NOT NULL CHECK(role BETWEEN 0 AND 3 AND (length(subject)=32 OR role<3)),
-    changed_at INTEGER NOT NULL CHECK(changed_at>0)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS member_changes (
     position INTEGER PRIMARY KEY, subject BLOB NOT NULL, role INTEGER);
 CREATE TABLE IF NOT EXISTS plans (hash BLOB PRIMARY KEY, executable BLOB NOT NULL,
@@ -217,10 +214,6 @@ impl Access {
 impl Field {
     pub(crate) fn requires_top_level_value(&self) -> bool {
         self.path.is_none() && !self.shape.optional
-    }
-
-    pub(crate) fn same_type(&self, other: &Self) -> bool {
-        self.shape == other.shape && self.collaborative == other.collaborative
     }
 
     /// Whether each stored value of `earlier`, and its absence, is one of this
@@ -631,24 +624,32 @@ impl Schema {
     pub(crate) fn projection_labels(
         &self,
         reads: impl Fn(u32) -> bool,
-    ) -> impl Iterator<Item = (String, String)> {
+    ) -> impl Iterator<Item = (String, Option<String>)> {
         [
-            ("exist".to_owned(), "part=0".to_owned()),
-            ("deriv".to_owned(), "part=0 AND deriv<>exist".to_owned()),
+            ("exist".to_owned(), None),
+            ("deriv".to_owned(), Some("deriv<>exist".to_owned())),
         ]
         .into_iter()
         .chain(self.fields.keys().filter(move |id| reads(**id)).map(|id| {
             (
                 format!("l_{id}"),
-                format!("part=0 AND l_{id}<>exist AND l_{id}<>deriv"),
+                Some(format!("l_{id}<>exist AND l_{id}<>deriv")),
             )
         }))
     }
 
+    /// Both new relations and upgraded ones probe deadlines inside one scope.
+    pub(crate) fn scoped_expiry_index(table: &str) -> String {
+        format!(
+            "CREATE INDEX IF NOT EXISTS {table}_scoped_exp ON {table} (owner, part, expiry) WHERE expiry IS NOT NULL"
+        )
+    }
+
     pub(crate) fn create_indexes(&self, table: &str) -> Vec<String> {
-        let mut indexes = vec![format!(
-            "CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"
-        )];
+        let mut indexes = vec![
+            format!("CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"),
+            Self::scoped_expiry_index(table),
+        ];
         // A handler can append on a miss without loading the prefix.
         if self.has_lookup() {
             indexes.push(format!(

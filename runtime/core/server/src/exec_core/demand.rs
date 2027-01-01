@@ -35,6 +35,8 @@ pub(super) struct Demand {
     // A slow writer can lose the removal while this projection is unavailable.
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
+    /// The relations with the states of the calls that each view reads.
+    pub calls: BTreeMap<ViewId, BTreeSet<RelationId>>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
@@ -47,6 +49,12 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
+    /// Whether the page or one of its parts shows a value of another instance, which
+    /// can read further ones for it.
+    pub shows_exports: bool,
+    /// The same, for a page that itself reads the instances which its rows
+    /// name. A page with a place for an instance that it cannot draw does not.
+    pub reads_members: bool,
     /// The last second for which the time inputs and the rows of the last
     /// projection are current.
     pub expiry: ProviderExpiry,
@@ -121,7 +129,21 @@ pub(super) fn checked_destinations(plan: &ExecutablePlan) -> bool {
 /// any instance. It also counts these items and a pattern that a value chooses,
 /// whose plans the browser does get.
 pub(crate) fn shows_members(plan: &ExecutablePlan) -> bool {
-    let installed = |view| {
+    member_places(plan).any(|items| !items)
+}
+
+/// Returns whether `plan` shows the items of a `Members` input.
+fn shows_items(plan: &ExecutablePlan) -> bool {
+    member_places(plan).any(|items| items)
+}
+
+/// Returns for each template that shows an instance whether that is an item of a
+/// `Members` input.
+fn member_places(plan: &ExecutablePlan) -> impl Iterator<Item = bool> {
+    let templates = plan.templates.values();
+    let templates = templates.filter(|t| client::projected::member_holes(t).next().is_some());
+    templates.map(|template| {
+        let view = template.view;
         let inputs = dependencies(plan, [ViewInput::View { view }]);
         inputs.iter().any(|input| {
             let ViewInput::Members { collection, .. } = input else {
@@ -129,27 +151,33 @@ pub(crate) fn shows_members(plan: &ExecutablePlan) -> bool {
             };
             matches!(collection, CollectionSource::Binding { .. })
         })
-    };
-    plan.templates.values().any(|template| {
-        client::projected::sites(&template.root)
-            .into_iter()
-            .any(|site| matches!(site, TemplateNode::MemberView { .. }))
-            && !installed(template.view)
     })
 }
 
-/// Returns whether a page that mounts `plans` needs the server to compose its
-/// children, because one of them receives a stored collection. The browser
-/// composes a child from values in its parent's rows, and a collection is not
-/// one of them.
-///
-/// A projection has no values for the fields that a child keeps for itself, so
-/// a page with such a child stays with the browser.
-pub(crate) fn passes_collection<'a>(
+/// A row can select a declaration from the page, including one bound
+/// in a handler. A site that only creates instances supplies no part.
+fn choices<'a>(
+    plan: &'a ExecutablePlan,
+    made: &'a BTreeSet<SubPlanUseId>,
+) -> impl Iterator<Item = PlanHash> + 'a {
+    plan.sub_plans
+        .iter()
+        .filter_map(|(id, sub)| match sub.target {
+            SubPlanTarget::Plan { hash } if !made.contains(id) => Some(hash),
+            _ => None,
+        })
+}
+
+/// The server composes parts that receive a collection, a writable stored
+/// field or their own state. A projected value alone cannot supply the row
+/// that the handler writes.
+pub(crate) fn passes_storage<'a>(
     assets: &PlanAssets,
     plans: impl IntoIterator<Item = &'a ExecutablePlan>,
 ) -> bool {
     let mut passes = false;
+    let mut local = false;
+    let mut chosen = false;
     for plan in plans {
         for template in plan.templates.values() {
             for node in client::projected::sites(&template.root) {
@@ -161,19 +189,56 @@ pub(crate) fn passes_collection<'a>(
                     .bindings
                     .values()
                     .chain(bindings.values())
-                    .any(|binding| matches!(binding, Binding::Collection { .. }));
+                    .any(|binding| match binding {
+                        Binding::Collection { .. } => true,
+                        Binding::Input { input } => {
+                            let ty = plan.inputs[input].ty;
+                            let TypeDef::Reference {
+                                kind: RefKind::Writable { row_type, field },
+                            } = plan.types[ty.0 as usize]
+                            else {
+                                return false;
+                            };
+                            plan.relations.iter().any(|(&relation, def)| {
+                                let column = FieldUse { relation, field };
+                                def.row_type == row_type
+                                    && plan
+                                        .interface
+                                        .field_scopes
+                                        .get(&column)
+                                        .copied()
+                                        .unwrap_or(def.scope)
+                                        != Scope::PerSession
+                            })
+                        }
+                        _ => false,
+                    });
                 if let SubPlanTarget::Plan { hash } = site.target
                     && let Some(child) = assets.entries.get(&hash)
-                    && lookups::keeps_field(&child.installed.verified(), |id| {
-                        site.bindings.contains_key(id) || bindings.contains_key(id)
-                    })
                 {
-                    return false;
+                    let bound =
+                        |id: &InputId| site.bindings.contains_key(id) || bindings.contains_key(id);
+                    let child = child.installed.verified();
+                    for scope in lookups::kept_fields(&child, bound) {
+                        if scope == Scope::PerUser {
+                            return false;
+                        }
+                        local = true;
+                    }
+                    passes |= part_state::keeps(assets, &child, false, bound);
+                } else if !chosen && plan.interface.ref_sites.contains_key(sub_plan) {
+                    chosen = choices(plan, &lookups::made(plan)).any(|hash| {
+                        assets.entries.get(&hash).is_some_and(|child| {
+                            part_state::keeps(assets, &child.installed.verified(), true, |_| false)
+                        })
+                    });
                 }
             }
         }
     }
-    passes
+    // The server resolves a choice and its state together. In that case
+    // the same walk has to bind the session fields of the other parts too.
+    chosen || (passes && !local)
 }
 
 /// Why the server computes every view of a page, so that the browser gets
@@ -185,6 +250,9 @@ pub enum Finished {
     ReviewedWriter,
     /// The page opens instances or the server composes its embedded patterns.
     Parts,
+    /// The page or an embedded pattern shows a value of another instance, which
+    /// the server reads.
+    Instances,
     /// The instance was not created as the root of its space.
     NotRoot,
     /// A field has a scope of its own within a shared row, or a value that each
@@ -202,11 +270,13 @@ pub enum Finished {
 pub(super) fn finished(
     plan: &ExecutablePlan,
     project_children: bool,
+    reads_members: bool,
     directory: bool,
 ) -> impl Iterator<Item = Finished> {
     let applies = move |reason: &Finished| match reason {
         Finished::ReviewedWriter => !plan.interface.reviewed_writers.is_empty(),
         Finished::Parts => project_children,
+        Finished::Instances => reads_members,
         Finished::NotRoot => directory,
         Finished::Private => columns::private(plan),
         Finished::Destination => checked_destinations(plan),
@@ -215,6 +285,7 @@ pub(super) fn finished(
     let reasons = [
         Finished::ReviewedWriter,
         Finished::Parts,
+        Finished::Instances,
         Finished::NotRoot,
         Finished::Private,
         Finished::Destination,
@@ -225,17 +296,102 @@ pub(super) fn finished(
 
 /// The directory resolves membership, checked destinations and the endpoints of
 /// captured verbs in the mounted plan's own namespace.
-pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
-    child.reads_membership()
+pub(crate) fn needs_mounted_window(
+    assets: &PlanAssets,
+    parent: &ExecutablePlan,
+    child: &commonfabric_core_exec::VerifiedPlan,
+) -> bool {
+    // The same child plan can appear in a direct slot and under another
+    // parent. Only a direct slot has the root's event namespace.
+    let made = lookups::made(child);
+    let nested_verb = child.sub_plans.iter().any(|(id, site)| {
+        if made.contains(id) {
+            return false;
+        }
+        let receives_verb = |plan: &ExecutablePlan| {
+            plan.inputs.values().any(|input| {
+                matches!(
+                    plan.types[input.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Verb { .. }
+                    }
+                )
+            })
+        };
+        match site.target {
+            SubPlanTarget::Plan { hash } => assets
+                .entries
+                .get(&hash)
+                .is_none_or(|entry| receives_verb(&entry.installed.verified())),
+            SubPlanTarget::Reference { interface } => assets.entries.values().any(|entry| {
+                let plan = entry.installed.verified();
+                plan.interface.provides.contains_key(&interface) && receives_verb(&plan)
+            }),
+        }
+    });
+    nested_verb
+        || child.reads_membership()
+        || !calls::read_by_views(child).is_empty()
+        || !child.interface.reviewed_writers.is_empty()
         || checked_destinations(child)
-        || child.inputs.values().any(|input| {
+        || child.templates.values().any(|template| {
+            template.has_reviewed_event()
+                || template
+                    .holes
+                    .values()
+                    .any(|hole| matches!(hole.sink, SinkClass::Trusted { .. }))
+        })
+        || child.inputs.iter().any(|(&id, input)| {
             matches!(
                 child.types[input.ty.0 as usize],
                 TypeDef::Reference {
                     kind: RefKind::Verb { .. }
                 }
-            )
+            ) && client::projected::parent_verbs(parent, child.hash(), id)
+                .is_none_or(|routes| reads_captured_list(parent, &routes))
         })
+}
+
+/// A repeated part that takes values from its row keeps the list on the
+/// server (`holds::inputs()`). Its verb needs a mounted window when it
+/// scans that list (CLIENT-50). A standalone button can take a value from
+/// the page and still predict a press on a list the page holds.
+fn reads_captured_list(plan: &ExecutablePlan, routes: &PlanTable<SiteId, HandlerId>) -> bool {
+    plan.templates.values().any(|template| {
+        client::projected::sites(&template.root)
+            .into_iter()
+            .any(|node| {
+                let TemplateNode::Application { sub_plan, bindings } = node else {
+                    return false;
+                };
+                let part = &plan.sub_plans[sub_plan];
+                let Some(handler) = routes.get(&part.site) else {
+                    return false;
+                };
+                if bindings
+                    .values()
+                    .chain(part.bindings.values())
+                    .all(|b| matches!(b, Binding::Verb { .. }))
+                {
+                    return false;
+                }
+                let handler = &plan.handlers[handler];
+                let reads = &handler.effects.reads.relations;
+                let view = template.view;
+                if !views::is_list_view(plan, view) {
+                    return false;
+                }
+                let inputs = dependencies(plan, [ViewInput::View { view }]);
+                if !reads
+                    .iter()
+                    .any(|&relation| inputs.contains(&ViewInput::Relation { relation }))
+                {
+                    return false;
+                }
+                let needs = commonfabric_core_compiler::needs::needs(plan, [handler.function]);
+                needs.whole_list || needs.lookup
+            })
+    })
 }
 
 impl Demand {
@@ -250,11 +406,12 @@ impl Demand {
     }
 
     /// Hydrate response rows for the server-side join, keeping them out of
-    /// the relations released to the browser.
+    /// the relations released to the browser, and the states of calls.
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
+        relations.extend(self.calls.values().flatten());
         if self.join_responses {
             for (&id, rule) in &plan.rules {
-                if plan.reply(id).is_some() {
+                if plan.response_field(id).is_some() {
                     relations.insert(RelationId(id.0));
                     relations.extend(collections(
                         plan,
@@ -412,7 +569,7 @@ impl Demand {
     ) -> HostResult<Self> {
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
-        let relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
+        let mut relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
         let mut slots = BTreeSet::from([(subscription.view, 0)]);
         let mut mounted = BTreeSet::from([subscription.view]);
         let mut member_interfaces = BTreeSet::new();
@@ -426,6 +583,8 @@ impl Demand {
             .installed
             .verified();
         let mut children_plans = BTreeSet::new();
+        // The places in the page's own templates that draw a part.
+        let mut places = BTreeSet::new();
         let made = lookups::made(plan);
         // The patterns that a value in a row chooses.
         let mut chosen = BTreeSet::new();
@@ -519,15 +678,9 @@ impl Demand {
                     | TemplateNode::Component { children, .. } => nodes.extend(children),
                     TemplateNode::Application { sub_plan, bindings } => {
                         let sub = &plan.sub_plans[sub_plan];
+                        places.insert(*sub_plan);
                         if plan.interface.ref_sites.contains_key(sub_plan) {
-                            children_plans.extend(plan.sub_plans.iter().filter_map(|(id, sub)| {
-                                match sub.target {
-                                    SubPlanTarget::Plan { hash } if !made.contains(id) => {
-                                        Some(hash)
-                                    }
-                                    _ => None,
-                                }
-                            }));
+                            children_plans.extend(choices(plan, &made));
                         } else {
                             children_plans.insert(match sub.target {
                                 SubPlanTarget::Plan { hash } => hash,
@@ -610,7 +763,13 @@ impl Demand {
         }
         // The evaluator owns collection windows. A handler's effect set
         // describes potential work, never a license to send a collection.
-        let mut targets = relations.clone();
+        // Support rows follow references in stored singletons. A selection
+        // kept by the tab adds no stored row to that search.
+        let mut targets = relations
+            .iter()
+            .copied()
+            .filter(|id| plan.relations[id].scope != Scope::PerSession)
+            .collect::<BTreeSet<_>>();
         include_targets(plan, &mut targets);
         targets.retain(|r| !relations.contains(r));
         let mut remote: BTreeSet<_> = mounted
@@ -646,6 +805,14 @@ impl Demand {
             .collect();
         // Keep the checked text for a page that loses an input hold.
         remote.extend(text_properties.keys());
+        let calls: BTreeMap<_, _> = (mounted.iter())
+            .map(|&id| (id, calls::read_by(plan, id)))
+            .filter(|(_, states)| !states.is_empty())
+            .collect();
+        let on_server = calls
+            .iter()
+            .filter(|(id, states)| calls::on_server(plan, **id, states));
+        remote.extend(on_server.map(|(id, _)| *id));
         // A member's plan is selected by the released occurrence. Check
         // potential providers here without authorizing them as mounted.
         let providers = if member_interfaces.is_empty() {
@@ -659,9 +826,8 @@ impl Demand {
                     .then_some(hash)
             }))?
         };
-        // Only the server can resolve a wish that the page leaves to a part, or
-        // has the plan of an instance that a reference names. Only the browser
-        // has the fields that a part keeps.
+        // Only the server has the values and the plans of the instances that
+        // references name, and can resolve a wish that the page leaves to a part.
         let parts = || drawn.iter().chain(&providers);
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];
@@ -680,6 +846,13 @@ impl Demand {
         let page = assets.entries.get(&subscription.plan).map(|a| &a.parts);
         let looks_up_in_parts =
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
+        let part = |hash: &PlanHash| assets.entries[hash].installed.verified().executable();
+        let placed = drawn_parts(assets, &verified, places)?;
+        // The browser draws the items of a `Members` input, and it does not do that
+        // on a page whose children the server draws. A page that opens its instances
+        // itself opens these items too.
+        let shows_items = !opens_parts
+            && (shows_items(plan) || placed.keys().any(|(hash, _)| shows_items(part(hash))));
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
         let shows = |plan: &ExecutablePlan| {
             let mut templates = plan.templates.values();
@@ -691,13 +864,18 @@ impl Demand {
         };
         let shows_members =
             shows(plan) || parts().any(|hash| shows(&assets.entries[hash].installed.verified()));
+        let shows_in_parts = placed
+            .iter()
+            .any(|((hash, _), views)| part(hash).shows_member_exports(views.iter().copied()));
+        let reads_in_parts = shows_in_parts && !shows_items && !keeps_field;
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
-            || (looks_up_in_parts || shows_members) && !keeps_field
+            || (looks_up_in_parts || shows_members || reads_in_parts) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
-                needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
+                needs_mounted_window(assets, plan, &child)
+                    || !child.interface.opened_handlers.is_empty()
             })
-            || passes_collection(
+            || passes_storage(
                 assets,
                 std::iter::once(plan).chain(
                     drawn
@@ -705,10 +883,24 @@ impl Demand {
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
             );
+        let shows_in_page = plan.shows_member_exports(mounted.iter().copied());
+        // The browser draws a page whose instances the server cannot draw because
+        // a part keeps a field. The values of other instances are missing there.
+        // A page that opens its instances itself needs no drawing for them.
+        let reads_exports =
+            shows_in_page && !shows_items && (opens_parts || !shows_members || project_children);
+        let reads_members = reads_exports || reads_in_parts;
+        let shows_exports =
+            shows_in_page || shows_in_parts || shows_declared_instance(plan, &mounted, policy);
         let opens_parts = opens_parts && shows_members;
-        let projected_only = finished(plan, opens_parts || project_children, directory)
-            .next()
-            .is_some();
+        let projected_only = finished(
+            plan,
+            opens_parts || project_children,
+            reads_members,
+            directory,
+        )
+        .next()
+        .is_some();
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.
@@ -726,6 +918,17 @@ impl Demand {
             // The server joins responses for the viewer and delivers editor
             // columns as version steps. Every mounted reader uses that image.
             remote.extend(&mounted);
+        }
+        // The browser gets the states for the views that it computes.
+        let held: BTreeSet<_> = (calls.iter())
+            .filter(|(id, _)| !remote.contains(id))
+            .flat_map(|(_, states)| states)
+            .collect();
+        if !held.is_empty() {
+            targets.extend(held.iter().copied());
+            include_targets(plan, &mut targets);
+            relations.extend(held);
+            targets.retain(|r| !relations.contains(r));
         }
         let wishes = dependencies(
             plan,
@@ -777,6 +980,7 @@ impl Demand {
             session_editors,
             text_properties,
             remote,
+            calls,
             projected_only,
             prediction: if projected_only
                 && !directory
@@ -796,6 +1000,8 @@ impl Demand {
             links: Default::default(),
             bindings: Default::default(),
             targets_read: Default::default(),
+            shows_exports,
+            reads_members,
             expiry: Default::default(),
             leaves: Default::default(),
             read: None,
@@ -812,6 +1018,95 @@ impl Demand {
         demand.holds = holds::Holds::new(&verified, policy, &demand);
         Ok(demand)
     }
+}
+
+/// Whether a page shows a field of an instance that one of its inputs declares.
+/// Such a field is an input of the page too, and it has no stored column.
+fn shows_declared_instance(
+    plan: &ExecutablePlan,
+    mounted: &BTreeSet<ViewId>,
+    policy: &BrowserPolicy,
+) -> bool {
+    provider::declares_instances(plan)
+        && dependencies(plan, mounted.iter().map(|&view| ViewInput::View { view }))
+            .iter()
+            .any(|dependency| match dependency {
+                ViewInput::Binding { input } | ViewInput::BindingRelation { input, .. } => {
+                    plan.inputs[input].wish.is_none() && !policy.inputs.contains_key(input)
+                }
+                _ => false,
+            })
+}
+
+/// The parts that a page draws at `places` and the parts that those draw. Each has
+/// the view that is drawn of it and all the views that this one can show.
+fn drawn_parts(
+    assets: &PlanAssets,
+    page: &commonfabric_core_exec::VerifiedPlan,
+    places: BTreeSet<SubPlanUseId>,
+) -> HostResult<BTreeMap<(PlanHash, ViewId), BTreeSet<ViewId>>> {
+    let mut drawn = BTreeMap::new();
+    let mut pending = Vec::new();
+    for place in places {
+        pending.extend(drawn_at(assets, page, place)?);
+    }
+    while let Some((hash, root)) = pending.pop() {
+        if drawn.contains_key(&(hash, root)) {
+            continue;
+        }
+        let part = assets.entries[&hash].installed.verified();
+        let plan = part.executable();
+        let views = cursor::mounted(plan, root, false).map(|(mut views, _)| {
+            views.insert(root);
+            views
+        });
+        let views = views.unwrap_or_else(|| plan.views.keys().copied().collect());
+        for node in sites(plan, &views) {
+            if let TemplateNode::Application { sub_plan, .. } = node {
+                pending.extend(drawn_at(assets, &part, *sub_plan)?);
+            }
+        }
+        drawn.insert((hash, root), views);
+    }
+    Ok(drawn)
+}
+
+/// The patterns that a page can draw at one place, each with its view there.
+fn drawn_at(
+    assets: &PlanAssets,
+    plan: &commonfabric_core_exec::VerifiedPlan,
+    place: SubPlanUseId,
+) -> HostResult<Vec<(PlanHash, ViewId)>> {
+    let mut drawn = Vec::new();
+    // A value in a row chooses among the patterns of such a place. One of which
+    // only a handler makes instances is not among them.
+    let chosen = plan.interface.ref_sites.contains_key(&place);
+    let made = lookups::made(plan);
+    for (&id, sub) in &plan.sub_plans {
+        let hash = match sub.target {
+            _ if !chosen && id != place || made.contains(&id) => None,
+            SubPlanTarget::Plan { hash } => Some(hash),
+            SubPlanTarget::Reference { interface } => assets.provider(interface),
+        };
+        let Some(hash) = hash else {
+            continue;
+        };
+        let part = assets.entries.get(&hash).ok_or("Missing child plan")?;
+        let part = part.installed.verified();
+        drawn.extend(mounts::drawn_view(plan, place, &part).map(|view| (hash, view)));
+    }
+    Ok(drawn)
+}
+
+/// The places in the templates of `views` that apply a part or draw an instance.
+fn sites<'a>(
+    plan: &'a ExecutablePlan,
+    views: &'a BTreeSet<ViewId>,
+) -> impl Iterator<Item = &'a TemplateNode> {
+    let templates = plan.templates.values();
+    templates
+        .filter(|template| views.contains(&template.view))
+        .flat_map(|template| client::projected::sites(&template.root))
 }
 
 // Row references can be nested in a compound value. Their targets must arrive

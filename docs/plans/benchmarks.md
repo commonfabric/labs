@@ -5,11 +5,12 @@ switch to the Rust runtime removed 111 benchmark files. The
 [catalog](../history/development/performance/2026-12-22-removed-benchmarks.md)
 lists them and what exists today.
 
-The Topics page and some server operations are timed every night, and the work of
-a list of pages is compared every four hours. A test compares how the work of a
-press grows in small patterns. Other tests limit what single requests read, and
-check that some views of the Topics app use an index. On a pull request, no check
-compares the work of an action in a shipped app with an accepted number.
+`deno task work-limits` fails a pull request that makes a main action in one of
+four apps do more work. The pages of Topics, FabriChat, Lunch Poll and Home, a
+person's first visit and some server operations are timed every night, and the
+work of a list of pages is compared every four hours. A test compares how the
+work of a press grows in small patterns. Other tests limit what single requests
+read, and check that some views of the Topics app use an index.
 
 ## Goals
 
@@ -46,15 +47,19 @@ So a pull request is judged by work and not by time:
 1. A test starts the real server with a shipped app and a fixed, generated data
    set.
 2. It performs each measured action once and records the rows read, rows
-   decoded, database steps, syncs, messages and bytes on the socket.
+   decoded, database steps, transactions, syncs, messages and bytes on the
+   socket.
 3. It compares each number with a limit in a file in the repository. A number
    above its limit fails the test, and the failure names the action, the old
    number and the new one.
 4. A change that needs more work raises the limit in the same pull request, so a
    reviewer sees it. A change that needs less work lowers it.
 
-Rows, steps, syncs and messages have exact limits. Bytes have a margin of 2%,
-because identifiers and compression change them slightly. The browser's
+Transactions and messages have exact limits. Rows and steps can exceed theirs by
+10%, so that very small increases do not fail a pull request. Bytes have a margin
+of 2%, because identifiers and compression change them slightly. Syncs can exceed
+their limit by one for each transaction, because SQLite sometimes adds one when
+it restarts the write-ahead log. The browser's
 WebAssembly module also has its limit in a file
 (`runtime/core/wasm-size-ceiling.txt`), but a change does not raise that one to
 make itself pass. The owner sets it for planned work together (CORE-17).
@@ -70,8 +75,13 @@ do with the items has the number 0.
 
 What exists:
 
-- `deno task bench-pages --check` compares bytes, rows, transactions and syncs of
-  the pages in its list, at one size, on `main` every four hours.
+- `deno task work-limits` compares the main actions of the four apps with their
+  limits at two sizes, on each pull request that changes the server, the compiler
+  or one of those apps. See
+  [Limits on the work of an action](../development/BENCHMARKS.md#limits-on-the-work-of-an-action).
+- `deno task bench-pages --check` compares bytes, rows, SQLite read steps,
+  transactions and syncs of the pages in its list, at one size, on `main`
+  every four hours.
 - The server test `work_of_a_press` compares how rows, projections, transactions
   and syncs grow with the cards of a page and with the people who have it open.
   It uses small patterns written for it. See
@@ -79,7 +89,6 @@ What exists:
 
 What is left:
 
-- The check of the shipped apps on every pull request, at two sizes.
 - That `work_of_a_press` runs on every pull request that changes the server.
 - The queries that a request evaluates over rows in memory. The server does not
   count them.
@@ -146,20 +155,28 @@ After a failed comparison, the workflow does these steps:
 1. It repeats the comparison once for the actions that failed. If they pass, the
    run passes and its summary says that it was repeated.
 2. It finds the cause. It builds and times versions from between the last
-   passing night and tonight, and halves the range each time, until one commit is
-   left. A page timing runs a server, a compiler, a browser module and a loader
-   for its data, all built from the version that it times. Only `cf` is published,
-   and not for every commit. When it cannot narrow the range further,
-   for example because the time for the search has run out, the run's
-   summary says why and gives the range that remains.
+   passing night and tonight, and halves the range each time, until one commit
+   is left. A page timing runs a server, a compiler, a browser module and a
+   loader for its data, all built from the version that it times. Only `cf` is
+   published, and not for every commit. When it cannot narrow the range further,
+   for example because the time for the search has run out, the run's summary
+   says why and gives the range that remains. When one commit is left, it times
+   that commit and the version before it once more. The commit is confirmed when
+   the version before it is fast, the commit is slow, and it adds at least half
+   of the slowdown. This check has time of its own, which the search cannot use.
+   When the new timings disagree, the whole range remains. When they cannot be
+   taken, the commit remains and is marked as not confirmed.
 3. It comments on the pull request that merged as that commit. The comment names
-   the action, the timings before and after, the limit and the run, and says what
-   the author can do. When more than one commit is left, it comments nowhere,
-   because all but one of them are innocent. The run's summary holds the finding in
-   both cases.
+   the action, the timings before and after, the limit and the run, and says
+   what the author can do. When more than one commit is left, or the one commit
+   is not confirmed, it comments nowhere, because it can blame an innocent
+   author. The run's summary holds the finding in both cases.
 
-A slowdown that lasts for several nights has one comment, which later runs edit. A
-pull request that slows several actions of one benchmark also has one comment.
+A slowdown that lasts for several nights has one comment, which later runs edit.
+When runs find the same cause on three nights in a row, that pull request also
+gets one reminder. A night that passes, or finds no single cause, starts the
+count again. A pull request that slows several actions of one benchmark also has
+one comment.
 
 The job that comments does not run the measured programs. It reads their results as
 data. It needs no stored key and no access to the private network: the token that
@@ -175,14 +192,14 @@ The order puts first what people use most and what nothing measures today.
 
 | | Benchmark | Why it is here | Who uses it | Cost |
 | ---: | --- | --- | --- | --- |
-| 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Medium: the server can already log the rows, pages, syncs and projections of each request (`CF_WORK_LOG`). Database steps and messages must be added. The growth of a press in small patterns is measured (see "Work limits"). |
+| 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Built: `deno task work-limits`, described in [Benchmarks](../development/BENCHMARKS.md#limits-on-the-work-of-an-action). |
 | 2 | **Nightly page timings for FabriChat, Lunch Poll and Home**, beside Topics. Actions: open, reload, the main write as seen by the author and by a second person. | These are the delays people feel. In a run of `bench-row-demos` on a busy laptop on December 15, a chat with 10,000 messages took 741 ms to show the author's own message ([record](../../runtime/core/workloads/demo-timings.jsonl)). The target is one frame. | Everyone; the speed work on these apps | Medium: it reuses the Topics check. About one machine for under an hour a night. |
 | 3 | **Nightly server timings.** The Topics engine timings that CI already takes, and single operations from `gate-a`. | They show which part became slower when a page did. CI charts some of the first set today, but no check reads it. | Runtime developers | Small: the programs exist. |
-| 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. In the same December 15 run, a burst of 100 votes took 5.2 s to reach a second person's page. | Runtime developers; whoever plans server capacity | Medium: the programs exist, but the steady load needs a Linux machine and a stable setting. |
-| 5 | **A person's first visit.** Create a Home, a profile and a first room, from an empty browser. | It is every new person's first impression. The old report had it at 11.4 s for the Home alone. No page timing covers it now, although a target does. | The onboarding work | Medium: the steps must be scripted in the published page. |
+| 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. In the same December 15 run, a burst of 100 votes took 5.2 s to reach a second person's page. | Runtime developers; whoever plans server capacity | Built: `deno task bench-writers`, described in [Benchmarks](../development/BENCHMARKS.md#several-people-writing-at-once). The nightly comparison reports its slowdowns and does not fail. |
+| 5 | **A person's first visit.** Create a Home, a profile and a first room, from an empty browser. | It is every new person's first impression. The old report had it at 11.4 s for the Home alone. | The onboarding work | Built: `deno task bench-first-visit`, described in [Benchmarks](../development/BENCHMARKS.md#a-persons-first-visit). |
 | 6 | **Compile, check and install a pattern.** One small and one large pattern. | Pattern authors and agents wait for this many times a day. Nothing times it. | Pattern authors, agents | Small: it runs `cf` commands. |
-| 7 | **Information-flow checks as labels grow.** A commit with 10, 100 and 1,000 different labels. | The check runs on every write. Today one size is measured, by hand, and it cannot show growth. | Runtime and security developers | Small: it extends `gate-a`. |
-| 8 | **Many watchers of one space.** 10, 100 and 500 people watch while one writes. | One busy room was the lowest limit found in the December 15 load test. | Runtime developers; capacity planning | Medium: `load.py` has most of it. |
+| 7 | **Information-flow checks as labels grow.** A commit with 10, 100 and 1,000 different labels. | The check runs on every write. The charts show its time at the three sizes. The nightly server comparison includes them. | Runtime and security developers | Built: the `labels` workload of `gate-a`, described in [Benchmarks](../development/BENCHMARKS.md#how-the-information-flow-check-grows). |
+| 8 | **Many watchers of one space.** 10 or 60 people watch while one writes. 100 and 500 are not measured, because a server lets 64 web pages have one space open at the same time. | One busy room was the lowest limit found in the December 15 load test. | Runtime developers; capacity planning | Built: `deno task bench-watchers`, described in [Benchmarks](../development/BENCHMARKS.md#an-edit-that-many-people-watch). |
 
 Build these only when a page timing points to them: the time for an event to
 cross from the page to the worker, the time to show a long list, and the file
@@ -208,10 +225,11 @@ Each step is one item. Steps on one line can be built at the same time.
 
 1. Let CI comment on the pull request that caused a slowdown. A comment on one of
    our own pull requests proves it.
-2. Work limits for the four apps (1). Nightly server timings (3). Compile and
-   install timings (6).
+2. Nightly server timings (3). Compile and install timings (6). The work limits
+   (1) of this step are built.
 3. Nightly page timings (2), after the Topics check lands. Information-flow
-   growth (7).
-4. A person's first visit (5). Several people at once (4). Many watchers (8).
+   growth (7) of this step is built.
+4. A person's first visit (5), several people at once (4) and many watchers (8) of
+   this step are built.
 
 The Topics page stays with `topics-bench-real-shape`.

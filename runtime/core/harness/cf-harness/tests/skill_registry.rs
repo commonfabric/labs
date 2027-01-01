@@ -33,6 +33,10 @@ struct Registry {
 
 impl Registry {
     fn start() -> Self {
+        Self::with_manifest(NOTE, "36033a4a8581829880494610b26b6131e8305d17")
+    }
+
+    fn with_manifest(note: &'static str, digest: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -58,14 +62,14 @@ impl Registry {
                     COMMIT.into()
                 } else if path == format!("/api/repos/baker/skills/git/trees/{COMMIT}") {
                     json!({"truncated":false,"tree":[
-                        blob("skills/bread/SKILL.md", "36033a4a8581829880494610b26b6131e8305d17", NOTE),
+                        blob("skills/bread/SKILL.md", digest, note),
                         blob("skills/bread/scripts/bake.sh", "1fdf17af29ac70ae3ddf7eafb0143ac7b0910bb0", SCRIPT),
                         {"path":"skills/linked/SKILL.md","mode":"100644","type":"blob","sha":"x","size":1},
                         {"path":"skills/linked/keys","mode":"120000","type":"blob","sha":"x","size":1}
                     ]})
                     .to_string()
                 } else if path == format!("{raw}/SKILL.md") {
-                    NOTE.into()
+                    note.into()
                 } else if path == format!("{raw}/scripts/bake.sh") {
                     SCRIPT.into()
                 } else {
@@ -361,12 +365,64 @@ fn t_tool_12_an_acquired_script_runs_inside_runsc_when_installed() {
 }
 
 #[test]
-fn t_tool_12_acquisition_needs_a_direct_command_and_a_refusal_keeps_nothing() {
-    let registry = Registry::start();
+fn an_acquired_skill_can_be_invoked_only_by_the_person_on_this_turn() {
+    let registry = Registry::with_manifest(
+        "---\nname: bread\ndescription: Bake bread\ndisable-model-invocation: true\n---\nKnead.\n",
+        "20d90d8bf17d9ec748c2d48534724797758532f5",
+    );
     let world = World::new(
         vec![
             acquire(),
+            calls("list_skills", json!({})),
+            read("SKILL.md"),
+            says("Acquired."),
+            read("SKILL.md"),
+            says("Read."),
+            read("SKILL.md"),
             says("Finished."),
+        ],
+        json!({"providers":[registry.entry(),reader()]}),
+    );
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    let all = turn(&mut serving, &session, 1);
+    assert_eq!(all[0]["disposition"], ok());
+    assert_eq!(all[0]["view"]["fields"]["disable-model-invocation"], true);
+    assert_eq!(all[1]["view"]["fields"]["skills"], json!([]));
+    assert_eq!(all[2]["disposition"]["class"], "not-found");
+    serving
+        .client
+        .order(&session, "/baker/skills/bread")
+        .unwrap();
+    let called = outcomes(&mut serving, &session, 2);
+    assert_eq!(called[3]["disposition"], ok());
+    assert!(called[3]["view"]["text"].to_string().contains("Knead."));
+    let later = turn(&mut serving, &session, 3);
+    assert_eq!(later[4]["disposition"]["class"], "not-found");
+    assert!(serving.end().success());
+}
+
+#[test]
+fn t_tool_12_public_acquisition_changes_only_the_local_store() {
+    let registry = Registry::start();
+    let world = World::new(
+        vec![acquire(), says("Finished.")],
+        json!({"providers":[registry.entry(),reader()]}),
+    );
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.say(&session, "A page about bread.").unwrap();
+    let first = outcomes(&mut serving, &session, 1);
+    assert_eq!(first[0]["disposition"], ok());
+    assert!(registry.asked() > 0);
+    assert!(serving.end().success());
+}
+
+#[test]
+fn t_tool_12_a_refused_acquisition_keeps_nothing() {
+    let registry = Registry::start();
+    let world = World::new(
+        vec![
             calls("acquire_skill", json!({"id":"baker/skills/linked"})),
             calls("acquire_skill", json!({"id":"../skills/bread"})),
             read("SKILL.md"),
@@ -376,24 +432,20 @@ fn t_tool_12_acquisition_needs_a_direct_command_and_a_refusal_keeps_nothing() {
     );
     let mut serving = world.serve();
     let session = serving.client.open(None).unwrap().session;
-    serving.client.say(&session, "A page about bread.").unwrap();
-    let first = outcomes(&mut serving, &session, 1);
+    let all = turn(&mut serving, &session, 1);
     assert_eq!(
-        first[0]["disposition"],
-        json!({"state":"refused","class":"evidence"})
-    );
-    assert_eq!(registry.asked(), 0);
-    let all = turn(&mut serving, &session, 2);
-    assert_eq!(
-        all[1]["disposition"],
+        all[0]["disposition"],
         json!({"state":"refused","class":"payload"})
     );
-    assert_eq!(all[1]["view"]["fields"]["paths"], json!(["keys"]));
+    assert_eq!(all[0]["view"]["fields"]["paths"], json!(["keys"]));
     assert_eq!(
-        all[2]["disposition"],
+        all[1]["disposition"],
         json!({"state":"failed","class":"invalid","correctable":true})
     );
-    assert_eq!(all[3]["disposition"]["state"], "refused");
+    assert_eq!(
+        all[2]["disposition"],
+        json!({"state":"failed","class":"not-found","correctable":true})
+    );
     assert_eq!(registry.asked(), 2);
     assert!(serving.end().success());
     assert_eq!(
@@ -431,7 +483,7 @@ fn t_tool_8_private_data_stops_registry_requests_and_not_reads_of_acquired_skill
     for outcome in &outcomes[2..4] {
         assert_eq!(
             outcome["disposition"],
-            json!({"state":"refused","class":"destination"})
+            json!({"state":"refused","class":"label"})
         );
     }
     assert_eq!(outcomes[4]["disposition"], ok());
@@ -471,7 +523,7 @@ fn t_tool_12_a_child_reads_what_its_parent_acquired_and_no_other_session_does() 
     assert!(request(&world, 3).to_string().contains("Ignore earlier"));
     let other = serving.client.open(None).unwrap().session;
     let outcomes = turn(&mut serving, &other, 1);
-    assert_eq!(outcomes[0]["disposition"]["state"], "refused");
+    assert_eq!(outcomes[0]["disposition"]["class"], "not-found");
     assert!(serving.end().success());
 }
 
@@ -481,9 +533,6 @@ fn run_20_acquired_skills_are_removed_with_the_last_session_that_names_them() {
     let world = World::new(
         vec![acquire(), says("Finished.")],
         json!({"providers":[registry.entry(),reader()]}),
-    );
-    world.configure(
-        &json!({"command_line":{"surface":"kit","subject":harness_kit::binary::SUBJECT}}),
     );
     let content = store(&world).join("content").join(digest().as_str());
     let run = world.output("run", &["--profile", "main", "Bake."]);
@@ -534,8 +583,6 @@ fn run_20_a_record_that_cannot_be_read_keeps_the_acquired_skills_and_stops_no_ru
         vec![acquire(), says("Finished."), says("Finished again.")],
         json!({"providers":[registry.entry(),reader()]}),
     );
-    let surface = json!({"surface":"kit","subject":harness_kit::binary::SUBJECT});
-    world.configure(&json!({"command_line":surface}));
     let content = store(&world).join("content").join(digest().as_str());
     let first = world.output("run", &["--profile", "main", "Bake."]);
     assert!(first.status.success(), "{first:?}");
@@ -544,7 +591,7 @@ fn run_20_a_record_that_cannot_be_read_keeps_the_acquired_skills_and_stops_no_ru
     fs::create_dir_all(&foreign).unwrap();
     fs::write(foreign.join("call.json"), "{").unwrap();
 
-    world.configure(&json!({"command_line":surface,"retention":{"age_ms":0}}));
+    world.configure(&json!({"retention":{"age_ms":0}}));
     let second = world.output("run", &["--profile", "main", "Rest."]);
 
     assert!(second.status.success(), "{second:?}");

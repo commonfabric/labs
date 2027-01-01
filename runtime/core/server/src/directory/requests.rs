@@ -39,7 +39,12 @@ pub(super) fn is_verb(handler: u32) -> bool {
 
 /// Carries out one verb. The caller hides what the session may not know, and
 /// publishes the outcome.
-pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> HostResult<Outcome> {
+pub(super) fn settle(
+    live: &mut Live,
+    peer: &Peer,
+    message: &EventMessage,
+    progress: &mut Option<[u8; 32]>,
+) -> HostResult<Outcome> {
     let invalid = || rejected(ReasonClass::Invalid);
     let verb = VERBS.iter().find(|v| v.1 as u32 == message.handler);
     let Some(&(name, verb, _)) = verb else {
@@ -76,6 +81,16 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     };
     let key = &message.client_event_id;
     if let Some(receipt) = live.core.store().space_receipt(actor, target, key)? {
+        // Publication can fail after commit. Rebuild the wake from the
+        // receipt, since another use of the key may carry different arguments.
+        if matches!(command, Command::Claim(_) | Command::Report(_))
+            && matches!(receipt.disposition, Disposition::Committed { .. })
+            && let Some(asked) = told(&receipt.disposition)
+            && let Some(entry) = live.core.person_request(actor, asked)?
+            && entry.request.binding.owning_row.is_some()
+        {
+            *progress = Some(entry.request.binding.instance);
+        }
         return Ok(Outcome::Receipt(Box::new(receipt)));
     }
     let entry = live.core.person_request(actor, id)?;
@@ -102,7 +117,13 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
             return Ok(refused(ReasonClass::Budget));
         }
     }
-    let floor = peer.verified.write_bound();
+    let floor = match crate::lifecycle::statement::read(&message.statement) {
+        Ok(statement) => crate::lifecycle::statement::write_floor(
+            peer.verified.write_bound(),
+            statement.as_ref(),
+        ),
+        Err(_) => return Ok(invalid()),
+    };
     let label = if matches!(command, Command::Remove) {
         // Everybody who may read the request sees that it is gone, and knows
         // then that the pattern had its answer. So the step needs a session
@@ -125,6 +146,12 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     } else {
         0
     };
+    let marker = if matches!(command, Command::Claim(_) | Command::Report(_)) {
+        live.request_marker(request)?
+    } else {
+        None
+    };
+    let reports = marker.is_some();
     let digest = content_hash(&message.arguments);
     live.core.set_authenticated_call(
         Call {
@@ -143,10 +170,15 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
         permitted: true,
     };
     let step = command.step(PrincipalId(peer.session.session_signing_key), class);
-    let receipt = live.core.step_request(event, verb, digest, id, step);
+    let receipt = live
+        .core
+        .step_request(event, verb, digest, id, step, marker);
     live.core.set_call(None);
     let receipt = receipt?;
     live.read_position()?;
+    if reports && matches!(receipt.disposition, Disposition::Committed { .. }) {
+        *progress = Some(request.binding.instance);
+    }
     Ok(Outcome::Receipt(Box::new(receipt)))
 }
 
@@ -200,18 +232,20 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(peer: &'a Peer, classes: &'a LabelStore) -> Self {
+        let person = peer.session.principal;
+        let limit = peer.verified.limit_as(person);
         Self {
             peer,
             classes,
-            clearance: crate::describe::clearance(peer.session.principal, classes),
+            clearance: crate::describe::clearance(person, classes, limit.as_ref())
+                .for_labeled_delivery(),
         }
     }
 
     /// The label, if the session may read what bears it.
     fn readable(&self, shape: &FactoredLabel) -> Option<Label> {
         let label = plain(shape)?;
-        let admitted = self.clearance.allows(shape) && self.peer.verified.admits_label(&label);
-        admitted.then_some(label)
+        self.clearance.allows(shape).then_some(label)
     }
 
     fn stored(&self, class: LabelClassId) -> Option<Label> {
@@ -310,7 +344,17 @@ fn fields(
 ) -> Option<Vec<(Option<Value>, Label)>> {
     let (request, lease) = (&entry.request, &entry.lease);
     // The connector lets no harness claim a request without a prompt.
-    let task = AgentPayload::of(request, asked)?;
+    let mut task = AgentPayload::of(request, asked)?;
+    for (_, label) in &mut task.parts {
+        *label = reader.peer.verified.redact(std::mem::take(label));
+    }
+    let mut names_instance = false;
+    for reference in task.inputs.values_mut() {
+        if reference.get("collection").is_some() {
+            names_instance = true;
+            reference["instance"] = json!(crate::auth::hex(&request.binding.instance));
+        }
+    }
     // A page carries no longer text. The rest of the row stays without it.
     let text = |value: &str| {
         let text = Text::from(value);
@@ -341,7 +385,19 @@ fn fields(
     let claimed = lease.claims > 0;
     let report = lease.report.as_ref();
     let result = lease.result.as_deref();
-    let result = result.and_then(|result| std::str::from_utf8(result).ok());
+    let result = result.and_then(|bytes| {
+        commonfabric_core_exec::space_instance::requests::failure(bytes)
+            .map(|(_, message)| message)
+            .or_else(|| std::str::from_utf8(bytes).ok())
+    });
+    let inputs = if names_instance {
+        match &instance {
+            Some(label) => (json(json!(task.inputs)), label.clone()),
+            None => asked(None),
+        }
+    } else {
+        asked(json(json!(task.inputs)))
+    };
     Some(vec![
         asked(bytes(&request.request_id)),
         course(text(entry.state(now_ms))),
@@ -352,7 +408,7 @@ fn fields(
         asked(int(request.enqueued_at_ms)),
         asked(int(request.expires_at_ms)),
         asked(json(json!(task.parts))),
-        asked(json(json!(task.inputs))),
+        inputs,
         asked(json(json!(task.tools))),
         asked(if task.profile.is_empty() {
             None
@@ -368,7 +424,7 @@ fn fields(
         asked(if task.unbounded {
             None
         } else {
-            json(json!(ceiling))
+            json(json!(reader.peer.verified.redact(ceiling)))
         }),
         asked(Some(Value::Bool(task.progress))),
         course(int(lease.claims.into())),
@@ -379,5 +435,86 @@ fn fields(
         written(report.and_then(|_| int(lease.reports.into()))),
         written(report.and_then(|report| int(report.at_ms))),
         written(result.and_then(text)),
+        asked(None),
     ])
+}
+
+/// A server listing carries no prompt or result. A locator never grants
+/// access. Read the source space's current membership, lease and labels at
+/// the same position, without acquiring another space's writer.
+pub(super) fn all(live: &Live, peer: &Peer, include_removed: bool) -> HostResult<Vec<Shown>> {
+    use commonfabric_core_exec::roles::SpaceRoles;
+    use commonfabric_core_store::{binding::ParkedRead, outbox::Outbox};
+    let directory = live
+        .application
+        .directory
+        .upgrade()
+        .ok_or("Directory closed")?;
+    directory.watch_requests(live.core.space_id());
+    let person = peer.session.principal;
+    let mut rows = Vec::new();
+    let time = now() as i64;
+    for space in directory.catalog.request_spaces(person)? {
+        if !peer.verified.covers(&space) || directory.fenced(space) {
+            continue;
+        }
+        let path = super::layout::locate(&directory.space_root(space).join("data"), space)?;
+        let source = ParkedRead::open(path.join("space.sqlite"))?;
+        let snapshot = source.snapshot();
+        let members = snapshot.request_members()?;
+        if !peer
+            .own_role(&SpaceRoles::new(&members))
+            .is_some_and(|role| role.can_read())
+        {
+            continue;
+        }
+        let classes = LabelStore::load(&snapshot)?;
+        let reader = Reader::new(peer, &classes);
+        for (id, lease) in snapshot.request_leases(person, include_removed)? {
+            let Some(request) = Outbox::at(&snapshot, id)? else {
+                continue;
+            };
+            let Some(label) = reader.stored(request.request_label) else {
+                continue;
+            };
+            let entry = PersonRequest { request, lease };
+            let existence = peer.verified.redact(label);
+            let mut fields = vec![
+                (None, existence.clone());
+                commonfabric_core_exec::space_instance::requests::VIEW
+                    .2
+                    .len()
+            ];
+            fields[0].0 = Some(Value::Bytes(id.to_vec()));
+            if entry.lease.phase == Phase::Removed {
+                // EFFECT-85 lets everyone who could see the request see
+                // its removal, even if the last report was more private.
+                fields[1].0 = Some(Value::text(&"removed".into()));
+            } else if let Some(label) = reader.course(&entry) {
+                fields[1] = (
+                    Some(Value::text(&entry.state(time).into())),
+                    peer.verified.redact(label),
+                );
+            }
+            fields[20].0 = Some(Value::text(&crate::auth::did(&space).as_str().into()));
+            rows.push(Shown {
+                id: content_hash(&[space, id].concat()),
+                fields,
+                existence,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+impl Live {
+    pub(in crate::directory) fn requests_changed(&mut self) -> HostResult<()> {
+        if let Some(directory) = self.application.directory.upgrade() {
+            let people = self.core.store().read(|snapshot| snapshot.requesters())?;
+            let id = self.core.space_id();
+            directory.catalog.replace_requests(id, &people)?;
+            directory.refresh_requests(id);
+        }
+        self.publish_requests()
+    }
 }

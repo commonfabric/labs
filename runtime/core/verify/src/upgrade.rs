@@ -116,6 +116,16 @@ impl<'a> LockSnapshot<'a> {
         Ok(())
     }
 
+    /// The active name of a table, a view or an export. Each begins with the
+    /// path of the pattern that declares it. The name of a handler does not,
+    /// because several patterns can bind one.
+    pub fn declaration(&self, id: u32) -> Option<&'a str> {
+        match self.entries.get(&id) {
+            Some(&(LockScope::Relation | LockScope::View | LockScope::Export, name)) => name,
+            _ => None,
+        }
+    }
+
     fn name(&self, scope: LockScope, id: u32) -> Result<&str, UpgradeRejection> {
         match self.entries.get(&id) {
             Some((found, Some(name))) if *found == scope => Ok(name),
@@ -188,7 +198,15 @@ impl<'a> LockSnapshot<'a> {
             }
         }
         for id in plan.interface.outputs.keys() {
-            self.name(LockScope::View, id.0)?;
+            // The `[UI]` that a page gets through an interface has the number
+            // of that interface.
+            let provided = plan.interface.provides.keys().any(|known| known.0 == id.0);
+            let scope = if provided {
+                LockScope::Export
+            } else {
+                LockScope::View
+            };
+            self.name(scope, id.0)?;
         }
         for id in plan.policies.keys() {
             self.name(LockScope::Policy, id.0)?;
@@ -347,6 +365,9 @@ pub struct UpgradeCheckInput<'a> {
     pub migrations: BTreeMap<FieldUse, MigrationFunction<'a>>,
     pub consumers: &'a [ConsumerContract<'a>],
     pub upgraded_consumers: BTreeSet<LineageId>,
+    /// Another pattern creates the instances and supplies some of their
+    /// inputs. A list among those stays in use when this pattern drops it.
+    pub created: bool,
 
     /// The function representation is part of the executable format (PLAN-13).
     pub max_supported_fn_version: u32,
@@ -367,6 +388,7 @@ impl<'a> UpgradeCheckInput<'a> {
             migrations: BTreeMap::new(),
             consumers: &[],
             upgraded_consumers: BTreeSet::new(),
+            created: false,
             max_supported_fn_version: 1,
         }
     }
@@ -477,6 +499,8 @@ pub enum UpgradeRejection {
     LoosenedConfidentiality(Target),
     LoosenedIntegrity(Target),
     ConsumerContractBroken(LineageId),
+    /// Only a creation supplies this input, and existing instances lack it.
+    MissingInput(InputId),
 }
 
 /// Compares verified schemas by permanent identity before any row is read.
@@ -494,6 +518,7 @@ pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, Upgr
             };
             let mut update = UpgradeCheckInput::new(input.current, plan, locks);
             update.consumers = input.consumers;
+            update.created = input.created;
             update.max_supported_fn_version = input.max_supported_fn_version;
             compare_plans(&update, Some(plan)).is_ok().then_some(plan)
         }
@@ -523,6 +548,14 @@ fn compare_plans(
             return Err(ConsumerContractBroken(contract.consumer));
         }
     }
+    if input.created
+        && let Some(&id) = new
+            .inputs
+            .keys()
+            .find(|id| needs_input(new, id) && !needs_input(old, id))
+    {
+        return Err(MissingInput(id));
+    }
     let before: BTreeSet<_> = locks.current.sites.values().copied().collect();
     let after: BTreeSet<_> = locks.candidate.sites.values().copied().collect();
     let mut report = UpgradePlan {
@@ -545,6 +578,9 @@ fn compare_plans(
     }
     for (&id, relation) in &old.relations {
         if !new.relations.contains_key(&id) {
+            if input.created && locks.candidate.name(LockScope::Relation, id.0).is_ok() {
+                continue;
+            }
             locks.candidate.retired(id.0)?;
             report.push(Target::Relation(id), Change::RetiredForMaintenance);
             if !fixed_response(old, id) {
@@ -560,6 +596,24 @@ fn compare_plans(
         report.relation(input, recompiled, locks, &stored, id, moved)?;
     }
     Ok(report)
+}
+
+/// Whether an instance runs only with a value that its creation supplied.
+fn needs_input(plan: &PlanSchema<'_>, id: &InputId) -> bool {
+    let Some(def) = plan.inputs.get(id) else {
+        return false;
+    };
+    if def.default.is_some() || def.wish.is_some() {
+        return false;
+    }
+    match &plan.types[def.ty.0 as usize] {
+        TypeDef::Optional { .. } => false,
+        // The engine derives these from the instance's own rows.
+        TypeDef::Reference {
+            kind: RefKind::Writable { .. } | RefKind::FieldRef { .. } | RefKind::Members { .. },
+        } => false,
+        _ => true,
+    }
 }
 
 impl UpgradePlan {
@@ -1330,12 +1384,12 @@ pub fn accepts_arguments(
     received: Arguments<'_>,
 ) -> bool {
     accepts_arguments_with(old, sent, next, received, |other, ty| {
-        accepts_field(next, other, old, ty)
+        presence_and_evidence(next, other, old, ty) && next.accepts_argument(other.ty, old, ty.ty)
     })
 }
 
-/// Matches the arguments and their presence requirements. Dispatch resolves
-/// instance and pattern types through the two installed locks.
+/// Matches the arguments and their presence requirements. `accepts` compares the
+/// type that an argument of the handler has with the one that is sent.
 pub fn accepts_arguments_with(
     old: &PlanSchema<'_>,
     sent: Arguments<'_>,
@@ -1364,6 +1418,21 @@ pub fn accepts_arguments_with(
     })
 }
 
+/// Checks that an exported verb still admits the same callers.
+pub fn same_callers(old: &PlanSchema<'_>, next: &PlanSchema<'_>, id: VerbId) -> bool {
+    let (Some(a), Some(b)) = (old.interface.verbs.get(&id), next.interface.verbs.get(&id)) else {
+        return false;
+    };
+    let limited = |plan: &PlanSchema<'_>, handler| {
+        (
+            plan.interface.owner_handlers.contains(&handler),
+            plan.interface.sender_handlers.contains(&handler),
+        )
+    };
+    limited(old, a.handler) == limited(next, b.handler)
+        && policy(old, a.caller_requirements) == policy(next, b.caller_requirements)
+}
+
 impl ConsumerContract<'_> {
     /// Checks the recorded provider-side identifiers after binding (XSPACE-37).
     pub fn accepts(&self, next: &PlanSchema<'_>) -> bool {
@@ -1383,11 +1452,7 @@ impl ConsumerContract<'_> {
                 };
                 keeps_arguments(old, sent, next, received)
                     && old.accepts_export(a.result, next, b.result)
-                    && old.interface.owner_handlers.contains(&a.handler)
-                        == next.interface.owner_handlers.contains(&b.handler)
-                    && old.interface.sender_handlers.contains(&a.handler)
-                        == next.interface.sender_handlers.contains(&b.handler)
-                    && policy(old, a.caller_requirements) == policy(next, b.caller_requirements)
+                    && same_callers(old, next, *id)
             })
             && self.views.iter().all(|(id, columns)| {
                 let (Some(a), Some(b)) = (

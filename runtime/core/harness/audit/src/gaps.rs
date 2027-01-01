@@ -31,6 +31,9 @@ pub struct Gaps {
     /// The tool, where the check was about a call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// The reason an enforcing run would have stopped this call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<harness_records::Class>,
     /// How often it failed.
     pub count: usize,
 }
@@ -55,19 +58,25 @@ pub(crate) fn count(events: &[Event], gaps: &mut Vec<Gaps>) {
             continue;
         }
         let (subject, tool) = match &decision.subject {
-            Subject::Call(call) => (GapSubject::Call, tools.get(call).copied()),
+            Subject::Call(call) | Subject::OutcomePart { call, .. } => {
+                (GapSubject::Call, tools.get(call).copied())
+            }
             Subject::Prompt | Subject::PromptPart(_) => (GapSubject::Prompt, None),
             Subject::Handle(_) => (GapSubject::Handle, None),
             Subject::Child(_) => (GapSubject::Child, None),
             Subject::ModelRequest(_) => (GapSubject::ModelRequest, None),
         };
         let known = gaps.iter_mut().find(|gap| {
-            gap.check == decision.check && gap.subject == subject && gap.tool.as_deref() == tool
+            gap.check == decision.check
+                && gap.class == decision.class
+                && gap.subject == subject
+                && gap.tool.as_deref() == tool
         });
         match known {
             Some(gap) => gap.count += 1,
             None => gaps.push(Gaps {
                 check: decision.check,
+                class: decision.class.clone(),
                 subject,
                 tool: tool.map(str::to_owned),
                 count: 1,

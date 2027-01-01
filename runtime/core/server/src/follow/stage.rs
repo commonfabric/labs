@@ -37,7 +37,7 @@ impl<'a> OwnerApply<'a> {
         Event {
             permitted: self.event.permitted
                 && self.peer.active()
-                && self.peer.permits_follow("apply", api::Verb::Apply),
+                && self.peer.permits_follow("apply"),
             ..self.event
         }
     }
@@ -385,6 +385,7 @@ impl Prepared<'_> {
         };
         let position = view.event_count as u64 + 1;
         let receipt = Outcome {
+            not_kept: vec![],
             observation: None,
             event: Some(event.key.to_vec()),
             request: None,
@@ -1163,6 +1164,7 @@ pub(super) fn apply_release(
     let event = owner.current();
     if branch.is_some() {
         return Ok(Outcome {
+            not_kept: vec![],
             observation: None,
             event: Some(event.key.to_vec()),
             request: None,

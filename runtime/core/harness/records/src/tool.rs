@@ -152,6 +152,33 @@ pub struct ToolDescriptor {
     pub view_bytes: Option<u64>,
 }
 
+impl ToolDescriptor {
+    /// The loop owns this argument only on closed objects where the
+    /// provider cannot accept it. The provider receives its own schema.
+    pub fn offers_release(&self) -> bool {
+        let schema = &self.input_schema;
+        schema["type"] == "object"
+            && schema["additionalProperties"] == false
+            && schema.get("properties").is_none_or(|properties| {
+                properties
+                    .as_object()
+                    .is_some_and(|p| !p.contains_key("cf_release"))
+            })
+    }
+
+    /// The zero-based index of the direct command selected by the one-based argument.
+    pub fn release(&self, input: &Value) -> Option<usize> {
+        self.offers_release().then_some(())?;
+        let release = input.get("cf_release")?.as_object()?;
+        if release.len() != 2 || release.get("reason")?.as_str()?.trim().is_empty() {
+            return None;
+        }
+        usize::try_from(release.get("command")?.as_u64()?)
+            .ok()?
+            .checked_sub(1)
+    }
+}
+
 /// The context of a call: everything of the session a provider is given
 /// (TOOL-5). The signal that a call is canceled travels beside it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -559,6 +586,28 @@ impl std::fmt::Debug for AttachmentData {
     }
 }
 
+/// A JSON Pointer into the fields or the position of a span in the text.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PartPlace {
+    /// A whole field, including the fields inside it.
+    Field(String),
+    /// One span, before substitution and cutting.
+    Text(u32),
+}
+
+/// A part whose content can be withheld without hiding its existence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutcomePart {
+    /// Where this part appears.
+    pub at: PartPlace,
+    /// Index in the outcome's label table.
+    pub label: u32,
+    /// The source of this part, when it differs from the enclosing source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<StatedOrigin>,
+}
+
 /// The outcome of a tool call, as a provider returns it (TOOL-6).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolOutcome {
@@ -588,6 +637,12 @@ pub struct ToolOutcome {
     /// provider's trust kind (TOOL-8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<Label>,
+    /// Labels shared by the parts of this result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<Label>,
+    /// The outer label covers the order, count and existence of these parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<OutcomePart>,
     /// The things the view names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referents: Vec<Referent>,
@@ -627,6 +682,8 @@ impl ToolOutcome {
             attachment_data: Vec::new(),
             raw: None,
             label: None,
+            labels: Vec::new(),
+            parts: Vec::new(),
             referents: Vec::new(),
             usage: None,
             resources: Vec::new(),

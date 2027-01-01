@@ -105,7 +105,7 @@ impl Request {
         let mut stdin = Vec::new();
         let args = if tool == "bash" {
             let command = input["command"].as_str()?;
-            if command.contains('\0') || terminal.as_ref().is_some_and(|s| !valid_terminal(s)) {
+            if !harness_records::Mount::valid_shell(input) {
                 return None;
             }
             for mount in &mounts.entries {
@@ -151,13 +151,6 @@ impl Request {
             label,
         })
     }
-}
-
-fn valid_terminal(s: &str) -> bool {
-    s.len() <= 32
-        && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 pub(super) struct Output {

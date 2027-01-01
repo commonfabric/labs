@@ -32,7 +32,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    auth::{decode_hex, did, hex},
+    auth::{did, hex},
     connectors::{OutboxDispatcher, Registry as Effects},
     interconnect::{GateRefusal, InterconnectGate, SpaceLocation, WritePermit},
     plans::verified::{SpacePlans, VerifiedPlans},
@@ -41,25 +41,56 @@ use crate::{
 use commonfabric_core_ir::plan::LineageId;
 use std::time::SystemTime;
 
-/// Deployment choices for reviewed transfers and integrity-sensitive listings.
+/// Deployment setting for reviewed transfers.
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct CompositionPolicy {
     pub release_by_gesture: bool,
-    pub skip_for_integrity: bool,
+}
+
+fn ignore_sender_role<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    bool::deserialize(input)?;
+    eprintln!("The server ignores sender_role. Space owners can grant the sender role.");
+    Ok(true)
+}
+
+fn ignore_invitation_by_secret<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<bool, D::Error> {
+    bool::deserialize(input)?;
+    eprintln!("The server ignores invitation_by_secret. Space owners can issue invitation links.");
+    Ok(true)
 }
 
 /// Per-creator limits keyed by canonical principal DID. A named limit takes precedence over the default.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreationPolicy {
+    /// In a comparison of event writers, send queue events to the directory
+    /// and count the diversions. A test can check that it exercised both.
+    #[cfg(feature = "measure")]
+    #[serde(skip)]
+    pub force_directory: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
+    /// Runs before each try to take in an answer.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) before_answer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
     /// Gives a turn no time, so that it sends one request, records one response
     /// and runs the event of at most one.
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) single_response: bool,
+    /// Gives a view no time in the turn, so that each one that is read once is
+    /// evaluated outside it.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) reads_outside: bool,
+    /// Replaces how long a commit waits to be shown together with others.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) publication_limit: Option<std::time::Duration>,
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(skip)]
@@ -84,9 +115,9 @@ pub struct CreationPolicy {
     pub default: Option<usize>,
     #[serde(default)]
     pub creators: BTreeMap<String, usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ignore_sender_role")]
     pub sender_role: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ignore_invitation_by_secret")]
     pub invitation_by_secret: bool,
     #[serde(default)]
     pub invitation_lifetime_ms: i64,
@@ -105,16 +136,6 @@ pub struct CreationPolicy {
     #[serde(default)]
     pub preview_rate: Option<u32>,
 
-    /// Require deployment approval for verified template bindings (CLIENT-70).
-    #[serde(default)]
-    pub require_plan_endorsement: bool,
-
-    /// Plan hashes whose verified template bindings the deployment endorses.
-    #[serde(default)]
-    pub endorsed_plans: BTreeSet<String>,
-
-    #[serde(default)]
-    pub reviewed_actions: Vec<super::Surface>,
     #[serde(default)]
     pub max_unspent_reviews: Option<usize>,
 }
@@ -137,13 +158,15 @@ pub(super) enum Registration {
 pub(super) struct Live {
     pub stages: BTreeMap<SpaceId, space_instance::following::Stage>,
     pub consumers: Vec<super::follow::Subscription>,
-    /// The revision of each lineage whose source was last looked at.
-    pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
     // The large parts are in boxes, because each step of an evaluation moves this
     // value.
     pub application: Box<super::application::Worker>,
+    /// What the reads of this space found in other spaces. All but `foreign` is
+    /// for the current turn.
+    pub notes: Box<super::application::ReadNotes>,
+
     pub reader: Box<std::cell::RefCell<commonfabric_core_store::binding::Reader>>,
     pub instance: SpaceId,
     pub generation: u64,
@@ -177,6 +200,26 @@ impl CreationPolicy {
         crate::connectors::RESPONSE_SHARE
     }
 
+    /// The time that a view which is read once can hold the turn of its space
+    /// before it goes on outside it.
+    pub(super) fn view_share(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if self.reads_outside {
+            return std::time::Duration::ZERO;
+        }
+        crate::connectors::RESPONSE_SHARE
+    }
+
+    /// How long a commit waits at most until its pages show it together with the
+    /// commits that follow it in the same turn (EFFECT-83).
+    pub(super) fn publication_limit(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(limit) = self.publication_limit {
+            return limit;
+        }
+        crate::connectors::PUBLICATION_LIMIT
+    }
+
     pub(super) fn configure(&self, core: &mut SpaceInstance) {
         core.set_ingress_journal(record_bound);
         core.set_invitation_settings(space_instance::InvitationSettings {
@@ -198,18 +241,40 @@ impl Live {
         Self {
             core,
             application: Box::new(application),
+            notes: Default::default(),
 
             reader: Box::new(std::cell::RefCell::new(reader)),
             instance,
             generation,
             journal_gap_gen: 0,
             stages: Default::default(),
-            compared: Default::default(),
             consumers: vec![],
             engine: None,
             position: 1,
             subscribers: BTreeMap::new(),
         }
+    }
+
+    /// The space as it is now, for a read that goes on when the turn has ended.
+    /// The caller holds the turn. `readers` is how many connections the read can
+    /// use besides the store's own.
+    pub(super) fn reading_copy(
+        &self,
+        time: u64,
+        readers: usize,
+    ) -> HostResult<(Self, commonfabric_core_store::binding::Copied)> {
+        let (store, copied) = self.core.store().reading_copy(time, readers)?;
+        let mut engine = super::application::Worker::engine();
+        // Load relations from the pinned snapshot into the copy's own arena.
+        // Sharing the live root would charge a rebound reference to the writer.
+        engine.open_directory(&store, self.core.space_id())?;
+        let application = self.application.reading_copy(engine, &store, &copied)?;
+        let reader = store.reader()?;
+        let core = self.core.reading_copy(store);
+        let mut copy = Self::new(core, application, reader, self.instance, self.generation);
+        copy.journal_gap_gen = self.journal_gap_gen;
+        copy.position = self.position;
+        Ok((copy, copied))
     }
 
     fn park(self) -> HostResult<bool> {
@@ -222,6 +287,7 @@ impl Live {
         drop(self.engine);
         drop(self.reader);
         drop(self.application);
+        drop(self.notes);
         self.core.into_store()?.park()?;
         Ok(dirty)
     }
@@ -236,6 +302,8 @@ pub(super) struct ReadLane {
 }
 
 type Readers = Arc<Mutex<Option<ReadLane>>>;
+/// Presses, each with the generation and position of the change it began.
+type Presses = BTreeSet<((u64, u64), String)>;
 
 pub(crate) struct SpaceSlot {
     readers: Readers,
@@ -305,7 +373,7 @@ impl SpaceSlot {
         let _turn = super::remote::Active::enter();
         let record = std::mem::replace(&mut self.record, Registration::Fenced);
         let live = self.live.take().expect("live directory entry");
-        let directory = live.application.directory.clone();
+        let directory = live.application.directory.downgrade();
         let id = live.core.space_id();
         // Any publication can end a subscription. Send the departed
         // editors' carets after that turn has released its subscriber locks.
@@ -373,6 +441,8 @@ impl SpaceSlot {
             && !live.application.pending
             && !live.application.awaited()
             && live.active_subscriptions() == 0
+            // A read outside the turn goes on, and its answer comes back here.
+            && !live.core.store().is_read()
         {
             if !live.consumers.is_empty() {
                 catalog.replace_follows(id, &super::follow::index(live)?)?;
@@ -518,6 +588,7 @@ struct Resident {
     callers: usize,
     open: bool,
     subscribed: bool,
+    watches_requests: bool,
     activity: Instant,
     fenced: bool,
     /// When to try reopening the space, if it is fenced and can be reopened.
@@ -645,6 +716,7 @@ impl Drop for Turn {
             || resident.activity != self.slot.last_activity
             || resident.subscribed != subscribed;
         resident.subscribed = subscribed;
+        resident.watches_requests &= subscribed;
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
         let fenced = self.slot.fenced();
@@ -979,6 +1051,8 @@ impl Drop for WriterLock {
 
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
+    /// What the last events left in their tabs.
+    pub(super) answers: Arc<crate::exec_core::answers::Answers>,
     pub(super) plans: Arc<VerifiedPlans>,
     pub(super) weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
@@ -987,6 +1061,12 @@ pub(crate) struct Shared {
     pub(crate) remote: Arc<dyn super::remote::RemoteView>,
     /// Signals each new answer to the events that wait for one.
     pub(super) arrivals: tokio::sync::watch::Sender<()>,
+    /// Names each space that is created here, whose files come to this server, or
+    /// that this server recovers.
+    pub(super) arrived: tokio::sync::broadcast::Sender<SpaceId>,
+    /// The scans that wait for word about a session, by space and ingress.
+    pub(super) undecided_scans:
+        Mutex<BTreeMap<(SpaceId, u64), tokio_util::sync::CancellationToken>>,
     /// The host's runtime. The directory can open before it starts.
     pub(super) runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The recovery of each space that a gated directory defers until the
@@ -995,8 +1075,11 @@ pub(crate) struct Shared {
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
+    /// What tells whether a delegation was revoked, for work that goes on without
+    /// its session. Without this, nobody can say.
+    pub(super) delegations: Mutex<Option<crate::lifecycle::chain::Policy>>,
     /// The timers for events that a read caused, with the sessions that wait.
-    pub(super) held_reads: Mutex<BTreeMap<super::routing::HeldRead, std::sync::Weak<super::Peer>>>,
+    pub(super) held_reads: Mutex<BTreeMap<super::routing::HeldRead, super::routing::ReadTimer>>,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
@@ -1012,13 +1095,14 @@ pub(crate) struct Shared {
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) rounds: Mutex<Option<Arc<super::routing::TestRounds>>>,
     /// How many refreshes of each space for a source have started. The gate
     /// can still refuse one of them.
     #[cfg(test)]
     pub(super) refreshes: Mutex<BTreeMap<SpaceId, usize>>,
     #[cfg(test)]
     pub(super) completed_rules: Mutex<BTreeMap<(super::catalog::RuleCut, SpaceId), usize>>,
-    pub(super) federation: super::federation::Federation,
     pub(super) waves: Arc<Mutex<super::routing::Waves>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
     /// The refreshes that wait until the gate admits their reader, by the
@@ -1035,6 +1119,9 @@ pub(crate) struct Shared {
     /// since. Empty at a start, for the files can have changed before it.
     revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
+    /// The presses that began the changes of a space that its readers have not
+    /// been told of yet, by the position of the change.
+    pub(super) pressed: Mutex<BTreeMap<SpaceId, Presses>>,
     /// The chain of rules that runs in each space (VIEW-70).
     pub(super) chains: Mutex<BTreeMap<SpaceId, super::routing::Chain>>,
     /// The sessions that read each space from another one. Locked after
@@ -1044,15 +1131,27 @@ pub(crate) struct Shared {
     pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
-    pub(super) authority: std::sync::RwLock<()>,
+    /// Orders a withdrawal ahead of a returning reader while the withdrawal
+    /// waits for earlier uses of a delegation.
+    pub(super) withdrawal: Mutex<()>,
+    /// Changes with each withdrawal so that a check made without this lock
+    /// can tell whether it still holds.
+    pub(super) authority: std::sync::RwLock<u64>,
     pub(super) effects: Arc<Effects>,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
+    /// Limits the copies of spaces that slow reads use.
+    pub(super) places: Arc<super::outside::Places>,
     /// Limits the threads that help requests to open spaces.
     pub(super) openers: tokio::sync::Semaphore,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    /// How many deliveries of a space have failed one after the other.
+    pub(super) failed_deliveries: Mutex<BTreeMap<SpaceId, u32>>,
+    /// How often the server panicked while it took in the answer to a request.
+    /// A restart of the server forgets it.
+    pub(super) interrupted_answers: Mutex<BTreeMap<[u8; 32], u32>>,
     /// The deliveries of calls between spaces that have not finished.
     pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,
     pub(super) view_timers: Mutex<super::clock::Timers>,
@@ -1143,63 +1242,6 @@ fn directory_lock_ends_with_the_last_writer_despite_a_duplicate_descriptor() -> 
     Ok(())
 }
 
-#[test]
-fn reviewed_actions_are_unique_by_export_or_complete_template_binding() -> HostResult<()> {
-    use super::SurfaceKind::{Template, Verb};
-
-    let surface = |kind, template, action: &str| super::Surface {
-        plan: hex(&[1; 32]),
-        kind,
-        verb: 7,
-        template: hex(&[template; 32]),
-        action: action.into(),
-        purpose: "save".into(),
-        inputs: Default::default(),
-    };
-    let dir = tempfile::tempdir()?;
-    let open = |reviewed_actions| {
-        Directory::open(
-            dir.path(),
-            CreationPolicy {
-                reviewed_actions,
-                ..Default::default()
-            },
-        )
-    };
-    for entries in [
-        vec![surface(Verb, 2, "0"), surface(Verb, 3, "0")],
-        vec![surface(Verb, 2, "0"), surface(Verb, 2, "1")],
-        vec![surface(Template, 2, "0"), surface(Template, 2, "0")],
-    ] {
-        assert_eq!(
-            open(entries).err().unwrap().to_string(),
-            "Invalid reviewed action"
-        );
-    }
-    // The server has a rule of its own for a decision on a Home proposal.
-    let proposals = &super::system::PROPOSALS;
-    let supplied = |kind, verb| super::Surface {
-        plan: hex(&proposals.hash().0),
-        verb: proposals.verb(verb),
-        ..surface(kind, 2, "0")
-    };
-    for verb in ["approve", "reject", "expire"] {
-        let refused = open(vec![supplied(Verb, verb)]).err().unwrap();
-        assert_eq!(refused.to_string(), "Invalid reviewed action");
-    }
-    open(vec![
-        supplied(Verb, "propose"),
-        supplied(Template, "approve"),
-    ])?;
-    open(vec![
-        surface(Verb, 2, "0"),
-        surface(Template, 2, "0"),
-        surface(Template, 2, "1"),
-        surface(Template, 3, "0"),
-    ])?;
-    Ok(())
-}
-
 impl Directory {
     /// Finishes interrupted deletions before admitting any session. A missing
     /// published database is a storage error and must never be initialized.
@@ -1257,37 +1299,6 @@ impl Directory {
         remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
         let workers = crate::launch::directory_workers()?;
-        let canonical_hash = |s: &str| decode_hex::<32>(s).is_some_and(|hash| hex(&hash) == s);
-        if !policy
-            .endorsed_plans
-            .iter()
-            .all(|hash| canonical_hash(hash))
-        {
-            return Err("Invalid endorsed plan hash".into());
-        }
-        let mut actions = BTreeSet::new();
-        for surface in &policy.reviewed_actions {
-            let binding = match surface.kind {
-                super::SurfaceKind::Verb => None,
-                super::SurfaceKind::Template => Some((&surface.template, &surface.action)),
-            };
-            if !canonical_hash(&surface.plan)
-                || !canonical_hash(&surface.template)
-                || surface.action.is_empty()
-                || surface.purpose.is_empty()
-                || !actions.insert((&surface.plan, surface.verb, binding))
-                || super::system::decides(surface)
-                || surface.inputs.values().any(String::is_empty)
-                || surface
-                    .inputs
-                    .values()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    != surface.inputs.len()
-            {
-                return Err("Invalid reviewed action".into());
-            }
-        }
         if policy
             .creators
             .keys()
@@ -1340,11 +1351,15 @@ impl Directory {
             gate,
             remote,
             arrivals: Default::default(),
+            arrived: tokio::sync::broadcast::channel(16).0,
+            undecided_scans: Default::default(),
             runtime: Default::default(),
             recovering: Default::default(),
             file_deadlines: Default::default(),
             #[cfg(test)]
             collected: Default::default(),
+            // No delegation is revoked in a test that does not say otherwise.
+            delegations: Mutex::new(cfg!(test).then(crate::lifecycle::chain::Policy::local)),
             held_reads: Default::default(),
             heads: homes.heads.clone(),
             homes,
@@ -1360,26 +1375,33 @@ impl Directory {
             #[cfg(test)]
             issue_busy: Default::default(),
             #[cfg(test)]
+            rounds: Default::default(),
+            #[cfg(test)]
             refreshes: Default::default(),
             #[cfg(test)]
             completed_rules: Default::default(),
-            federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
+            pressed: Default::default(),
             chains: Default::default(),
             watchers: Default::default(),
             followed: Default::default(),
             commits: Default::default(),
             columns: Default::default(),
+            answers: Default::default(),
             plans: Default::default(),
+            withdrawal: Default::default(),
             authority: Default::default(),
             effects,
             stop: Default::default(),
             tasks: tokio_util::task::TaskTracker::new(),
             worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
+            places: super::outside::Places::new(workers),
             openers: tokio::sync::Semaphore::new(workers),
             worker_timers: Default::default(),
+            failed_deliveries: Default::default(),
+            interrupted_answers: Default::default(),
             calling: Default::default(),
             view_timers: Default::default(),
             view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
@@ -1450,6 +1472,7 @@ impl Directory {
             Arc::downgrade(&self.shared),
             sessions,
         )?;
+        *self.shared.delegations.lock().unwrap() = Some(policy.clone());
         Ok(())
     }
 
@@ -1545,9 +1568,13 @@ fn reconcile(
         Registration::Active { owner, .. } if owner == active.owner => {
             if let Some(mut live) = recovered.open(root, policy, id, effects)? {
                 super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
+                // A lease can commit just before a crash leaves its space
+                // missing from the person's list, or still there after removal.
+                let people = live.core.store().read(|s| s.requesters())?;
+                catalog.replace_requests(id, &people)?;
                 // The server can have stopped after the last commit and before
                 // the catalog had the rules in other spaces that it evaluates.
-                // The session that made the commit has ended.
+                // Who made the commit is not known any more.
                 let head = live.core.store().read(|s| s.image_positions())?;
                 let cut = (head.generation, head.space_position);
                 let writer = super::routing::RuleWriter::ended(PrincipalId(owner));
@@ -1910,6 +1937,9 @@ impl SpaceSlot {
         store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, policy)?;
         application.effects = effects.clone();
+        effects
+            .rates()
+            .restore(id, &store, crate::lifecycle::now())?;
         // A space that has never sent a request opens without this work.
         if requests {
             let dispatcher = OutboxDispatcher::open(store, effects.specs().clone())?;
@@ -1918,6 +1948,10 @@ impl SpaceSlot {
                     .read(commonfabric_core_store::events::pending_internal)?
                     .is_empty();
             application.sweep_journal(&dispatcher, policy);
+            // The next opening tries again.
+            if let Err(error) = super::restore::forget_unused_causes(dispatcher.outbox()) {
+                crate::auth::log_error("Cannot delete records of answered requests", error);
+            }
             store = dispatcher.into_store();
         }
         application.restore_calls(&mut reader)?;
@@ -1955,6 +1989,19 @@ impl SpaceSlot {
         self.fence_failed(found)
     }
 
+    /// The root instance of the space, if it is parked.
+    pub(super) fn parked(
+        &mut self,
+        directory: &Shared,
+        id: SpaceId,
+    ) -> HostResult<Option<SpaceId>> {
+        self.discover(directory, id)?;
+        Ok(match self.record {
+            Registration::Active { instance, .. } if self.live.is_none() => Some(instance),
+            _ => None,
+        })
+    }
+
     /// Whether the space has its database open, to write or to read.
     fn holds_files(&self) -> bool {
         self.live.is_some() || self.readers.lock().unwrap().is_some()
@@ -1984,7 +2031,19 @@ impl SpaceSlot {
         })
     }
 
+    /// Opens the space if it is closed, which also runs the rules that wait
+    /// there. A view of another space can need it, and that view's reader can
+    /// leave.
     pub(super) fn wake_for(
+        &mut self,
+        directory: &Shared,
+        id: SpaceId,
+        inputs: Option<&BTreeSet<SpaceId>>,
+    ) -> HostResult<()> {
+        commonfabric_core_store::binding::work_to_end(|| self.wake_fully(directory, id, inputs))
+    }
+
+    fn wake_fully(
         &mut self,
         directory: &Shared,
         id: SpaceId,
@@ -2139,6 +2198,38 @@ impl Shared {
         self.registry.lock().unwrap().signal.clone()
     }
 
+    /// Register before reading the catalog so a concurrent insertion cannot
+    /// fall between the baseline and the first change.
+    pub(super) fn watch_requests(&self, id: SpaceId) {
+        if let Some(slot) = self.registry.lock().unwrap().slots.get_mut(&id) {
+            slot.watches_requests = true;
+        }
+    }
+
+    pub(super) fn refresh_requests(&self, source: SpaceId) {
+        let watching: Vec<_> = self
+            .registry
+            .lock()
+            .unwrap()
+            .slots
+            .iter()
+            .filter_map(|(&id, slot)| (id != source && slot.watches_requests).then_some(id))
+            .collect();
+        for id in watching {
+            let Some(shared) = self.weak.upgrade() else {
+                return;
+            };
+            self.tasks.spawn(async move {
+                if let Some(mut turn) = shared.turn_once_admitted(id).await
+                    && let Some(live) = turn.slot.live.as_mut()
+                    && let Err(error) = live.publish_requests()
+                {
+                    turn.slot.fence(&*error);
+                }
+            });
+        }
+    }
+
     pub(super) fn readers(&self, id: SpaceId) -> Option<Readers> {
         let registry = self.registry.lock().unwrap();
         let slot = registry.slots.get(&id)?;
@@ -2155,6 +2246,7 @@ impl Shared {
                 callers: 0,
                 open: false,
                 subscribed: false,
+                watches_requests: false,
                 activity: Instant::now(),
                 fenced: false,
                 reopen_at: None,
@@ -2558,6 +2650,7 @@ impl Shared {
             })
             .collect();
         self.columns.sweep();
+        self.answers.sweep();
         self.plans.sweep();
         let mut parked = 0;
         let mut failure = None;
@@ -2597,6 +2690,10 @@ impl Shared {
             .unwrap()
             .retain(|id, _| watchers.contains_key(id));
         self.published
+            .lock()
+            .unwrap()
+            .retain(|id, _| registry.slots.contains_key(id));
+        self.pressed
             .lock()
             .unwrap()
             .retain(|id, _| registry.slots.contains_key(id));
@@ -2740,10 +2837,12 @@ impl Shared {
 
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
         self.clear_departed(id);
-        live.application.directory = self.weak.clone();
+        live.application.directory = super::application::Reach::new(self.weak.clone());
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
+        let people = live.core.store().read(|s| s.requesters())?;
+        self.catalog.replace_requests(id, &people)?;
         live.attach_head(self)?;
         if let Some(head) = self.heads.get(id) {
             let p = head.root.positions();
@@ -2759,6 +2858,28 @@ impl Shared {
             .or_insert_with(|| super::routing::Ingress::new(live.instance, &self.policy))
             .refresh(live);
         Ok(())
+    }
+
+    /// A press and a received call both run a handler under the space's
+    /// turn. Save its new authority before firing any insertion handlers.
+    pub(super) fn finish_membership(
+        &self,
+        id: SpaceId,
+        slot: &mut SpaceSlot,
+        previous: u64,
+    ) -> HostResult<()> {
+        let live = slot.live.as_ref().expect("live directory entry");
+        if live.core.deleted() {
+            return self.delete(id, slot);
+        }
+        if live.core.membership_position() == previous {
+            return Ok(());
+        }
+        if let Err(error) = checkpoint(&self.space_root(id), id, live.core.store()) {
+            slot.fence(&*error);
+            return Err(error);
+        }
+        slot.update(|live| live.inserted_members(previous, &self.policy))
     }
 
     pub(super) fn delete(&self, id: SpaceId, slot: &mut SpaceSlot) -> HostResult<()> {
@@ -2777,6 +2898,7 @@ impl Shared {
         let root = self.space_root(id);
         publish(&root, id, &Registration::Deleted)?.sync_all()?;
         slot.record = Registration::Deleted;
+        self.pressed.lock().unwrap().remove(&id);
         self.following.deleted(id);
         self.columns.remove_space(id);
         self.file_deadlines.lock().unwrap().remove(&id);
@@ -2798,6 +2920,8 @@ impl Shared {
         let result = self.create_in_turn(actor, g, &mut turn, reviews)?;
         if matches!(result, CreateResult::Created { .. }) {
             turn.finish_permit()?;
+            // Without a receiver, nobody waits for a space.
+            let _ = self.arrived.send(g.space_id);
         }
         Ok(result)
     }
@@ -3050,6 +3174,7 @@ impl Shared {
             }
             shared.resume_stalled()?;
         }
+        let _ = self.arrived.send(id);
         let mut recovering = self.recovering.lock().unwrap();
         if deliver {
             recovering.insert(id, Recovery::Deliver);
@@ -3201,6 +3326,7 @@ impl Shared {
             self.space_roots.write().unwrap().insert(id, root);
         }
         self.clear_departed(id);
+        let _ = self.arrived.send(id);
         Ok(())
     }
 
@@ -3287,6 +3413,7 @@ impl Shared {
         self.ingress.lock().unwrap().remove(&id);
         self.file_deadlines.lock().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);
+        self.pressed.lock().unwrap().remove(&id);
         self.catalog.credit(id)?;
         if matches!(
             self.admit_local(id),
@@ -3309,7 +3436,8 @@ impl Shared {
         mut turn: Turn,
         peer: &super::Peer,
     ) -> Option<serde_json::Value> {
-        turn.slot.wake(self, turn.id).ok()?;
+        let id = turn.id;
+        self.wake_as(&mut turn.slot, id, peer, None).ok()?;
         let live = turn.slot.live.as_ref()?;
         if !peer.read_access(live)?.can_read() || !peer.verified.unrestricted() {
             return None;
@@ -3647,5 +3775,5 @@ fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult
 #[test]
 fn a_space_that_each_step_moves_is_small() {
     let size = size_of::<Live>();
-    assert!(size <= 4096, "{size}");
+    assert!(size <= 2560, "{size}");
 }

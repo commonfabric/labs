@@ -49,6 +49,7 @@ pub(crate) struct PlanAsset {
     /// What the parts of the plan need from the host that composes them.
     pub(crate) parts: Parts,
     windows: BTreeMap<QueryId, SortedWindow>,
+    addresses_only: OnceLock<bool>,
     used: AtomicU64,
     /// The imports of a plan that a branch installed. The store may lack the
     /// plan and them.
@@ -62,6 +63,7 @@ impl PlanAsset {
             parts,
             windows: cursor::projected_windows(installed.verified().executable()),
             installed: Arc::new(installed),
+            addresses_only: OnceLock::new(),
             used: Default::default(),
             private: Default::default(),
         }
@@ -82,6 +84,13 @@ impl PlanAsset {
     /// Whether the plan or a part of it looks up something in the viewer's home.
     pub(crate) fn reads_home(&self) -> bool {
         self.wishes().any(|wish| wish.source == WishSource::Home)
+    }
+
+    /// Whether a page that opens its own instances can use their addresses alone.
+    pub(crate) fn addresses_only(&self) -> bool {
+        *self
+            .addresses_only
+            .get_or_init(|| crate::exec_core::window::addresses_only(self))
     }
 
     /// The windows that the engine can read through an index.
@@ -265,6 +274,23 @@ impl SpacePlans {
             space: server.spaces.fetch_add(1, Ordering::Relaxed),
             server,
             ..Default::default()
+        }
+    }
+
+    /// The same plans for a read on a copy of the space. The copy looks up the
+    /// roots and their imports itself, because their position belongs to one
+    /// connection.
+    pub(crate) fn reading_copy(&self) -> Self {
+        Self {
+            server: self.server.clone(),
+            space: self.space,
+            used: self.used.clone(),
+            refused: self.refused.clone(),
+            unfixed: self.unfixed.clone(),
+            used_unfixed: self.used_unfixed.clone(),
+            unreplaced: self.unreplaced.clone(),
+            owners: Default::default(),
+            roots: Default::default(),
         }
     }
 

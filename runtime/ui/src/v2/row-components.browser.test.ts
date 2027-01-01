@@ -14,9 +14,11 @@ import { RowCFCheckbox } from "./components/cf-checkbox/row.ts";
 import { CFChip } from "./components/cf-chip/cf-chip.ts";
 import { CFCollapsible } from "./components/cf-collapsible/cf-collapsible.ts";
 import { CFHeading } from "./components/cf-heading/cf-heading.ts";
+import { CFHoverReveal } from "./components/cf-hover-reveal/cf-hover-reveal.ts";
 import { RowCFKeybind as CFKeybind } from "./components/cf-keybind/cf-keybind.ts";
 import { CFListItem } from "./components/cf-list-item/cf-list-item.ts";
 import { RowCFMarkdown } from "./components/cf-markdown/row.ts";
+import { CFProgress } from "./components/cf-progress/cf-progress.ts";
 import { CFResizableHandle } from "./components/cf-resizable-handle/cf-resizable-handle.ts";
 import { CFResizablePanel } from "./components/cf-resizable-panel/cf-resizable-panel.ts";
 import { CFResizablePanelGroup } from "./components/cf-resizable-panel-group/cf-resizable-panel-group.ts";
@@ -41,6 +43,8 @@ test("registering row controls twice preserves their constructors", () => {
       "cf-text": CFText,
       "cf-heading": CFHeading,
       "cf-separator": CFSeparator,
+      "cf-progress": CFProgress,
+      "cf-hover-reveal": CFHoverReveal,
       "cf-chip": CFChip,
       "cf-list-item": CFListItem,
       "cf-keybind": CFKeybind,
@@ -114,6 +118,30 @@ test("the row display controls show the values the renderer writes", async () =>
     const line = separator.shadowRoot!.querySelector(".separator")!;
     assertEquals(line.getAttribute("role"), "none");
     assertEquals(separator.getAttribute("orientation"), "vertical");
+  }
+  {
+    using progress = await mounted(CFProgress, "cf-progress", {
+      value: 1,
+      max: 4,
+    });
+    assertEquals(progress.getAttribute("aria-valuetext"), "25%");
+    const bar = progress.shadowRoot!.querySelector(".indicator")!;
+    assertEquals((bar as HTMLElement).style.width, "25%");
+    progress.indeterminate = true;
+    await progress.updateComplete;
+    assertEquals(progress.hasAttribute("aria-valuenow"), false);
+  }
+  {
+    using reveal = await mounted(CFHoverReveal, "cf-hover-reveal", {});
+    const actions = reveal.shadowRoot!.querySelector(".actions")!;
+    // Chrome under test reports a pointer that hovers, so the actions hide.
+    if (matchMedia("(hover: hover)").matches) {
+      assertEquals(getComputedStyle(actions).opacity, "0");
+    }
+    reveal.revealed = true;
+    await reveal.updateComplete;
+    assertEquals(reveal.hasAttribute("revealed"), true);
+    assertEquals(getComputedStyle(actions).opacity, "1");
   }
 });
 

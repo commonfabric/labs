@@ -125,7 +125,7 @@ fn t_label_43_point_facts_keep_the_stored_class_constant() -> HostResult<()> {
                 roles.role(viewer),
             ));
         }
-        let clearance = Clearance::new(&make_principal(0, &facts), &[], Default::default());
+        let clearance = Clearance::new(&make_principal(0, &facts), &[], Default::default(), None);
         dictionary.can_access_id(&clearance, &stored).unwrap()
     };
     let mut a = PublishedRoles::default();
@@ -155,6 +155,7 @@ fn t_label_43_point_facts_keep_the_stored_class_constant() -> HostResult<()> {
                     after: Some(Role::Reader),
                     cause: Cause::Projection,
                     evidence: None,
+                    pattern: None,
                 })?;
                 records.push(serde_json::from_value(entry.clone())?);
             }
@@ -665,7 +666,7 @@ fn read_count(
     let viewer = Session::authenticated(
         did(&principal.0).as_str().into(),
         dictionary.public(),
-        Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+        Clearance::new(&make_principal(0, &[]), &[], Default::default(), None),
         vec![],
         vec![],
         0,
@@ -2243,7 +2244,8 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     use commonfabric_core_server::protocol::{FrameMessage, ServerMessage, WindowMessage};
     let dir = tempfile::tempdir()?;
     let mut plan = fixture();
-    scan_template(&mut plan, REL, ROW);
+    // The click creates a row whose declared floor the server enforces.
+    scan_template(&mut plan, REL, ROW).prediction = Prediction::ConfirmedOnly;
     let module = [6; 32];
     let policy = ModulePolicy {
         module,

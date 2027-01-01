@@ -214,7 +214,7 @@ impl Shelves {
         let mut turn = self.turn(&self.reader).await?;
         finish(&self.directory.shared, &mut turn)?;
         let live = turn.slot.live.as_ref().unwrap();
-        Ok(live.application.foreign.borrow().len())
+        Ok(live.notes.foreign.borrow().len())
     }
 
     /// Makes `owner` the only member of the space of `space`.
@@ -240,7 +240,7 @@ fn finish(shared: &Arc<Shared>, turn: &mut Turn) -> HostResult<()> {
 /// one after a change in the other space.
 #[test]
 fn a_call_keeps_the_rows_of_another_space_until_they_change() {
-    on_worker_stack(|| async {
+    crate::directory::on_directory_stack(async || {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
         let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
@@ -268,7 +268,7 @@ fn a_call_keeps_the_rows_of_another_space_until_they_change() {
 /// Sealing a space for a move leaves the same published head.
 #[test]
 fn a_call_drops_the_rows_of_a_sealed_space() {
-    on_worker_stack(|| async {
+    crate::directory::on_directory_stack(async || {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, creator, _out) = connect(&host);
         let dir = tempfile::tempdir()?;
@@ -301,7 +301,7 @@ fn a_call_drops_the_rows_of_a_sealed_space() {
 /// The values of a list are not kept where the other pattern has calls itself.
 #[test]
 fn a_list_of_a_pattern_with_calls_is_loaded_each_time() {
-    on_worker_stack(|| async {
+    crate::directory::on_directory_stack(async || {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
         let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
@@ -318,7 +318,7 @@ fn a_list_of_a_pattern_with_calls_is_loaded_each_time() {
 /// The creator leaves the other space while its rows are kept for the call.
 #[test]
 fn a_call_does_not_read_kept_rows_after_its_creator_left() {
-    on_worker_stack(|| async {
+    crate::directory::on_directory_stack(async || {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
         let (_b, other, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
@@ -340,7 +340,7 @@ fn a_call_does_not_read_kept_rows_after_its_creator_left() {
 /// declares no readers where everyone may read that space.
 #[test]
 fn a_call_stores_what_it_read_in_another_space() {
-    on_worker_stack(|| async {
+    crate::directory::on_directory_stack(async || {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
         let shelves = Shelves::new(&creator, SHELF, 3).await?;
@@ -372,7 +372,7 @@ fn a_call_stores_what_it_read_in_another_space() {
 
 #[test]
 fn two_instances_of_a_creator_keep_the_rows_that_each_reads() {
-    on_worker_stack(|| async {
+    crate::directory::on_directory_stack(async || {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
         let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
@@ -405,7 +405,7 @@ fn two_instances_of_a_creator_keep_the_rows_that_each_reads() {
 
 #[test]
 fn nothing_of_another_space_is_kept_without_a_call_that_may_read_it() {
-    on_worker_stack(|| async {
+    crate::directory::on_directory_stack(async || {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
         let (_b, other, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
@@ -464,7 +464,7 @@ fn nothing_of_another_space_is_kept_without_a_call_that_may_read_it() {
 /// refused after a restart. A row that is added with it again has its event.
 #[test]
 fn a_restart_does_not_send_what_a_creator_without_access_was_refused() {
-    on_worker_stack(|| async {
+    crate::directory::on_directory_stack(async || {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
         let (_b, other, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);

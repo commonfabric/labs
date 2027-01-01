@@ -41,7 +41,7 @@ export type Genesis = {
 };
 
 /** Permanent handler identifiers for actions that require a gesture. */
-export type ReviewedVerb = 1 | 2 | 4 | 5 | 6;
+export type ReviewedVerb = 1 | 2 | 4 | 5;
 
 /** A space creation or nonce request carries no session authority of its own. */
 export type SpaceRequest =
@@ -116,7 +116,7 @@ function hash(key: string) {
 }
 
 function verb(id: number): ReviewedVerb {
-  if (id === 1 || id === 2 || id === 4 || id === 5 || id === 6) return id;
+  if (id === 1 || id === 2 || id === 4 || id === 5) return id;
   throw new TypeError("Expected a reviewed verb");
 }
 
@@ -500,7 +500,7 @@ export function invitationParameters(id: Bytes, secret?: Bytes): Bytes {
 /** Trusted terms for an addressed or secret-bearing invitation. */
 export interface Invitation {
   readonly id: Bytes;
-  readonly role: 1 | 2;
+  readonly role: 1 | 2 | 3;
   readonly addressee?: string;
   readonly secret?: Bytes;
   readonly uses: number;
@@ -539,7 +539,7 @@ export function inviteArguments(m: Invitation): Bytes {
 }
 
 /** Reconstructs the exact SHARE-5 member-access warning and terms. */
-function inviteReview(args: Bytes): Bytes {
+export function inviteReview(args: Bytes): Bytes {
   const fields = readSpaceArguments(args);
   const id = fields.get(1),
     role = fields.get(2),
@@ -552,7 +552,7 @@ function inviteReview(args: Bytes): Bytes {
     inviterName = fields.get(9);
   if (
     id?.kind !== "bytes" || id.value.length !== 16 || role?.kind !== "enum" ||
-    (role.value !== 1 && role.value !== 2) ||
+    ![1, 2, 3].includes(role.value) ||
     (address && (address.kind !== "bytes" || address.value.length !== 32)) ||
     uses?.kind !== "int" || expires?.kind !== "int" || note?.kind !== "bytes" ||
     (secret && secret.kind !== "bytes") ||

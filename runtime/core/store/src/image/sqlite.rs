@@ -25,6 +25,24 @@ impl Store {
 }
 
 impl Snapshot<'_> {
+    /// Reads the collection size from the projection's complete relation
+    /// when available. The caller supplies the root for this snapshot.
+    pub fn collection_len_in(
+        &self,
+        root: &super::Root,
+        relation: RelationKey,
+        owner: &RowId,
+    ) -> binding::Result<usize> {
+        if let Some(count) = root
+            .relation(relation)
+            .and_then(|rows| rows.collection_len(owner))
+        {
+            binding::check_wanted()?;
+            return Ok(count);
+        }
+        self.collection_len(relation, crate::binding::RowScope::space(*owner))
+    }
+
     /// Returns the durable owner of a user partition visible in this snapshot.
     pub fn partition_principal(&self, part: u32) -> binding::Result<Option<[u8; 32]>> {
         Ok(self.db().query(PRINCIPAL, [part], |row| row.get(0))?.pop())

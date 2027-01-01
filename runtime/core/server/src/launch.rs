@@ -6,6 +6,7 @@ use crate::{
     HostResult,
     auth::Auth,
     compile::{CompileConfig, CompileMode},
+    connectors::DailyLimits,
     directory::{CreationPolicy, Directory},
     http,
     lifecycle::{Features, SessionConfig, Sessions},
@@ -71,12 +72,14 @@ struct Config {
     #[serde(default)]
     services: BTreeMap<String, services::Service>,
 
+    /// How many paid requests each space sends in a day.
+    #[serde(default)]
+    daily_limits: DailyLimits,
+
     /// Identifies stored answers. Only `services` configures connectors.
     sinks: Option<serde_json::Value>,
     #[serde(default)]
     release_by_gesture: bool,
-    #[serde(default)]
-    skip_for_integrity: bool,
     #[serde(default)]
     dev_reload: bool,
     valid_for_ms: Option<u64>,
@@ -288,7 +291,6 @@ pub async fn serve(
     policy.network = options.network;
     policy.composition = crate::directory::CompositionPolicy {
         release_by_gesture: config.release_by_gesture,
-        skip_for_integrity: config.skip_for_integrity,
     };
     if config.sinks.is_some() && config.services.is_empty() {
         eprintln!(
@@ -296,6 +298,7 @@ pub async fn serve(
         );
     }
     let mut services = services::registry(config.services, base, &public)?;
+    services.limit_daily(config.daily_limits);
     services.set_answers(crate::connectors::answers::Answers::open(
         &data,
         config.sinks,

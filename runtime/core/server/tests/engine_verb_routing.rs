@@ -5,15 +5,22 @@
 
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "support/event_paths.rs"]
+mod event_paths;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "support/gesture.rs"]
+mod gesture;
 #[allow(dead_code)]
 #[path = "support/installed.rs"]
 mod installed;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
+#[path = "support/stopped.rs"]
+mod stopped;
 
 use std::fs;
 
@@ -38,8 +45,8 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, Reason, ReasonClass, Refusal,
-        ServerMessage, SubscribeMessage, Unsupported, ViewWindow,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage,
+        SubscribeMessage, Unsupported, ViewWindow,
     },
 };
 use commonfabric_core_store::{
@@ -269,67 +276,6 @@ async fn board_caller(addr: std::net::SocketAddr) -> socket::Socket {
 }
 
 #[tokio::test]
-async fn review_of_file_does_not_block_the_close_export_with_a_colliding_handler() {
-    let source = BOARD
-        .replace("file: file(s),", "file: file(s), close: close(s),")
-        .replace(
-            "<span>{s.title}",
-            "<button onClick={file(s)}>File</button><span>{s.title}",
-        );
-    let (dir, hash, lock, file_handler) = seed_source(&source, true);
-    let file = lock.handlers.active["entry#close"];
-    let close = lock.exports.active["verb:entry#Topics.close"];
-    let policy = serde_json::from_value(serde_json::json!({"reviewed_actions":[{
-        "plan": socket::hex(&hash.0), "verb": file, "template": socket::hex(&[1;32]),
-        "action":"confirm", "purpose":"file", "inputs":{}
-    }]}))
-    .unwrap();
-    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
-    let mut caller = board_caller(addr).await;
-    for (id, verb) in [(1, file), (2, close)] {
-        let mut event = socket::browser_event(&caller, 7, hash, &[id; 32]);
-        event.handler = HandlerId(verb);
-        event.arguments.clear();
-        send(&mut caller, &event).await;
-        let outcome = receipt(&mut caller, &event).await;
-        if verb == file {
-            assert!(
-                matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
-                "{outcome:?}"
-            );
-        } else {
-            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
-        }
-    }
-    let (mut browser, _) = socket::connect_view(
-        addr,
-        7,
-        hash,
-        1,
-        false,
-        lock.views.active["entry#Topics.[UI]"],
-    )
-    .await;
-    let mut click = socket::browser_event(&browser, 7, hash, &[3; 32]);
-    click.handler = file_handler;
-    click.arguments.clear();
-    let mut stale = socket::browser_event(&browser, 7, PlanHash([0; 32]), &[4; 32]);
-    stale.handler = file_handler;
-    stale.arguments.clear();
-    send(&mut browser, &stale).await;
-    assert_eq!(receipt(&mut browser, &stale).await, Outcome::PlanChanged);
-    send(&mut browser, &click).await;
-    let outcome = receipt(&mut browser, &click).await;
-    assert!(
-        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
-        "{outcome:?}"
-    );
-    drop((caller, browser));
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
 async fn an_endless_loop_is_refused_and_the_next_event_runs() {
     let source = BOARD
         .replace("file: file(s),", "file: file(s), close: close(s),")
@@ -361,7 +307,7 @@ async fn an_endless_loop_is_refused_and_the_next_event_runs() {
 }
 
 #[tokio::test]
-async fn a_template_endorsement_does_not_review_a_colliding_export() {
+async fn a_template_writer_does_not_require_a_press_for_a_colliding_export() {
     let source = BOARD
         .replace("type BlobRef", "type TrustedActionWrite, type BlobRef")
         .replace(
@@ -380,18 +326,7 @@ async fn a_template_endorsement_does_not_review_a_colliding_export() {
     let (plan, _) = decode_hashed_executable(&bytes).unwrap();
     let file = lock.handlers.active["entry#close"];
     assert!(plan.interface.reviewed_writers.contains(&HandlerId(file)));
-    let template = plan
-        .templates
-        .values()
-        .find(|t| t.reviewed(0).is_some())
-        .unwrap();
-    let policy = serde_json::from_value(serde_json::json!({"reviewed_actions":[{
-        "plan": socket::hex(&hash.0), "kind":"template", "verb": file,
-        "template": socket::hex(&commonfabric_core_ir::plan::template_hash(template).unwrap()),
-        "action":"0", "purpose":"close", "inputs":{}
-    }]}))
-    .unwrap();
-    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
     let mut caller = board_caller(addr).await;
     let mut call = socket::browser_event(&caller, 7, hash, &[1; 32]);
     call.handler = HandlerId(file);
@@ -505,17 +440,36 @@ async fn a_history_fork_after_the_last_unsubscribe_keeps_the_directory_session()
 
 #[tokio::test]
 async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
+    signed_calls(true).await;
+}
+
+#[tokio::test]
+async fn both_ordinary_and_explicit_calls_reach_an_unambiguous_verb() {
+    signed_calls(false).await;
+}
+
+async fn signed_calls(collide: bool) {
     use commonfabric_core_identity::sha256;
     use commonfabric_core_protocol::interaction as wire;
 
-    let (dir, hash, lock, _) = seed_export(true);
+    let (dir, hash, lock, _) = seed_export(collide);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let (mut browser, session) =
         socket::signed_view(addr, 7, hash, 1, lock.views.active["entry#Topics.[UI]"]).await;
-    for (id, authority, title) in [
-        (1, wire::Authority::Export, "Filed"),
-        (2, wire::Authority::Ordinary, "Closed"),
-    ] {
+    let close = lock.handlers.active["entry#close"];
+    let file = if collide {
+        close
+    } else {
+        lock.exports.active["verb:entry#Topics.file"]
+    };
+    let mut actions = vec![
+        (1, wire::Authority::Export, file, "Filed"),
+        (2, wire::Authority::Ordinary, close, "Closed"),
+    ];
+    if !collide {
+        actions.push((3, wire::Authority::Ordinary, file, "Filed"));
+    }
+    for (id, authority, handler, title) in actions {
         let mut signed = wire::Signed {
             request_id: id.into(),
             session_slot: session.session_slot,
@@ -531,7 +485,7 @@ async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
                 action: wire::Action::Event(Box::new(wire::Event {
                     target: wire::Target {
                         instance: browser.instance,
-                        handler: lock.handlers.active["entry#close"],
+                        handler,
                         owning_row: None,
                     },
                     plan_hash: hash.0,
@@ -845,13 +799,22 @@ fn a_browser_seeks_both_private_windows() {
 const LISTS: [(u32, u8); 6] = [(10, 1), (100, 1), (1000, 1), (10, 3), (100, 3), (1000, 3)];
 
 /// The page of an instance loads a list when it first shows it. A change to one
-/// row then reads that row, however long the list is. This holds for one open
-/// page. Of several, those that another thread computes have no kept rows.
+/// row then reads that row, however long the list is.
 #[test]
 fn a_page_reads_only_the_changed_row_of_a_long_list() {
-    const NAME: &str = "a_page_reads_only_the_changed_row_of_a_long_list";
+    check_list_reads("a_page_reads_only_the_changed_row_of_a_long_list", false);
+}
+
+/// A press through the directory also keeps the list between events, even
+/// when another thread updates a second page.
+#[test]
+fn a_directory_press_keeps_the_rows_of_an_open_list() {
+    check_list_reads("a_directory_press_keeps_the_rows_of_an_open_list", true);
+}
+
+fn check_list_reads(name: &str, directory: bool) {
     if std::env::var_os("CF_LIST_CHILD").is_some() {
-        change_long_lists();
+        change_long_lists(directory);
         return;
     }
     let data = tempfile::tempdir().unwrap();
@@ -859,7 +822,7 @@ fn a_page_reads_only_the_changed_row_of_a_long_list() {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .env("CF_LIST_CHILD", "1")
         .env("CF_WORK_LOG", &log)
-        .args(["--exact", NAME, "--nocapture"])
+        .args(["--exact", name, "--nocapture"])
         .status();
     assert!(status.unwrap().success());
     let work = fs::read_to_string(log).unwrap();
@@ -868,15 +831,23 @@ fn a_page_reads_only_the_changed_row_of_a_long_list() {
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .filter(|record| record["request"] == "event")
         .map(|event| {
-            event["rows_read"].as_u64().unwrap() + event["writer"]["rows_read"].as_u64().unwrap()
+            let total = |field: &str| {
+                event[field].as_u64().unwrap() + event["writer"][field].as_u64().unwrap()
+            };
+            (total("rows_read"), total("rows_decoded"))
         })
         .collect();
     // One event fills each list, and four change it. The last two repeat the
     // first two, which can also do work that is done only once.
     assert_eq!(reads.len(), 5 * LISTS.len(), "{work}");
     let mut alone = vec![];
+    let mut decoded = std::collections::BTreeMap::new();
     for ((rows, pages), reads) in LISTS.into_iter().zip(reads.chunks(5)) {
-        let [added, changed] = [reads[3], reads[4]];
+        let [(added, add_rows), (changed, change_rows)] = [reads[3], reads[4]];
+        decoded
+            .entry(pages)
+            .or_insert_with(Vec::new)
+            .push([add_rows, change_rows]);
         eprintln!("{rows} rows, {pages} pages: {added} reads to add, {changed} to change");
         if pages == 1 {
             alone.push([added, changed]);
@@ -884,18 +855,27 @@ fn a_page_reads_only_the_changed_row_of_a_long_list() {
     }
     // The independent load oracle also reads the full snapshot.
     if std::env::var_os("CF_CHECK_LOADS").is_none() {
-        assert!(alone.iter().all(|reads| *reads == alone[0]), "{alone:?}");
+        if directory {
+            for series in decoded.values() {
+                assert!(
+                    series.iter().all(|reads| *reads == series[0]),
+                    "{decoded:?}"
+                );
+            }
+        } else {
+            assert!(alone.iter().all(|reads| *reads == alone[0]), "{alone:?}");
+        }
     }
 }
 
 #[tokio::main]
-async fn change_long_lists() {
+async fn change_long_lists(directory: bool) {
     for (rows, pages) in LISTS {
-        change_a_list(rows, pages).await;
+        change_a_list(rows, pages, directory).await;
     }
 }
 
-async fn change_a_list(rows: u32, pages: u8) {
+async fn change_a_list(rows: u32, pages: u8, directory: bool) {
     let source = r#"
 import {handler, pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
 interface State { rows: Default<{key:number; text:string}[], []> }
@@ -918,7 +898,16 @@ export const Inbox = pattern((s: PatternState<State>) => ({
 "#;
     let (dir, ..) = seed_board();
     let (hash, lock, instance) = install_inbox_source(dir.path(), source);
-    let (addr, stop, task) = installed::serve(dir.path()).await;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let forced = Arc::new(AtomicUsize::new(0));
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        force_directory: directory.then(|| forced.clone()),
+        ..Default::default()
+    };
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
     let mut writer = socket::authenticate(addr, 7, 1).await;
     writer.instance = instance;
     let mut fill = socket::browser_event(&writer, 7, hash, &[8; 32]);
@@ -939,9 +928,13 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         let space = installed::id(7).to_vec();
         let (tab, first) =
             socket::subscription(reader, space, instance.to_vec(), false, view).await;
-        assert!(contains(&first.rows, &format!("{rows} rows")));
-        tabs.push(tab);
+        let mut core = Core::default();
+        let first = ServerMessage::First(first).encode().unwrap();
+        let painted = socket::paint(&mut core, &first);
+        assert!(contains(&painted, &format!("{rows} rows")));
+        tabs.push((tab, core));
     }
+    forced.store(0, Ordering::Relaxed);
     let [added, more] = [1, 2].map(|n| format!("{} rows", rows + n));
     for (id, name, shown) in [
         (9, "add", added.as_str()),
@@ -949,15 +942,21 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         (11, "add", more.as_str()),
         (12, "change", "Row changed changed"),
     ] {
-        let mut press = socket::browser_event(&tabs[0], 7, hash, &[id; 32]);
+        let mut press = socket::browser_event(&tabs[0].0, 7, hash, &[id; 32]);
         press.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
         press.arguments.clear();
-        send(&mut tabs[0], &press).await;
-        for (page, tab) in tabs.iter_mut().enumerate() {
+        send(&mut tabs[0].0, &press).await;
+        for (page, (tab, core)) in tabs.iter_mut().enumerate() {
             let frame = expect_frame(tab, &[1], (page == 0).then_some(id)).await;
-            assert!(contains(&frame.deltas[0].delta, shown), "{name}: {frame:?}");
+            let message = ServerMessage::Frame(frame).encode().unwrap();
+            let painted = socket::paint(core, &message);
+            assert!(contains(&painted, shown), "{name} on page {page}: {shown}");
         }
     }
+    assert_eq!(
+        forced.load(Ordering::Relaxed),
+        if directory { 4 } else { 0 }
+    );
     drop(tabs);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -1785,10 +1784,8 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
     );
 }
 
-/// Creates an instance, saves the edited source, and creates another one. If
-/// that is refused, it saves the first source again and creates the instance.
-/// Returns the outcome of the creation after the edit.
-async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
+/// Creates an instance, saves the edited source, and creates another one.
+async fn create_after_an_edit(source: &str, edited: &str) {
     assert_ne!(edited, source);
     let (dir, hash, lock) = seed_pattern(source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
@@ -1800,20 +1797,14 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
     assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
     drop(page);
     let saved = socket::save_pattern(addr, installed::id(7), &lock, revision, edited);
-    let (revision, edited_lock) = saved.await;
+    saved.await;
     let hash = current_plan(addr).await;
     let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
     let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
     let make = click(&page, hash, &lock, "make", 2);
     let second = settle(&mut page, &make).await;
-    let repeated = settle(&mut page, &make).await;
-    if let Outcome::Refused { reason } = &second {
-        // The stored refusal has a class that earlier releases read.
-        let recorded = Reason::new(reason.class().recorded());
-        assert_eq!(repeated, Outcome::Refused { reason: recorded });
-    } else {
-        assert_eq!(repeated, second);
-    }
+    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    assert_eq!(settle(&mut page, &make).await, second);
     // Neither page loses its connection, and other buttons work.
     for (tab, id) in [(&mut other, 3), (&mut page, 4)] {
         let add = click(tab, hash, &lock, "add", id);
@@ -1821,21 +1812,10 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
         assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
     }
     drop((page, other));
-    if !matches!(second, Outcome::Committed { .. }) {
-        let restored = socket::save_pattern(addr, installed::id(7), &edited_lock, revision, source);
-        restored.await;
-        let hash = current_plan(addr).await;
-        let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
-        let make = click(&page, hash, &lock, "make", 5);
-        let made = settle(&mut page, &make).await;
-        assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
-        drop(page);
-    }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(stored(dir.path(), &lock, "count"), [number(2)]);
     assert_eq!(stored(dir.path(), &lock, "piece").len(), 2);
-    second
 }
 
 /// `Note` with a list, and a button that gives the list its first row.
@@ -1847,39 +1827,59 @@ fn noted_line() -> String {
     )
 }
 
-#[track_caller]
-fn expect_other_tables(outcome: &Outcome) {
-    assert!(
-        matches!(outcome, Outcome::Refused { reason, .. } if reason.class() == ReasonClass::Unsupported(Unsupported::Tables)),
-        "{outcome:?}"
-    );
-}
-
-/// The space keeps the tables that the first instance brought.
 #[tokio::test]
-async fn an_instance_whose_pattern_got_a_field_is_refused() {
+async fn an_instance_is_created_after_its_pattern_got_a_field() {
     let field = NOTES.replace(
         r#"type NoteInput = { title: Default<string, "Note"> };"#,
         r#"type NoteInput = { title: Default<string, "Note">; color: Default<string, "red"> };"#,
     );
-    expect_other_tables(&create_after_an_edit(NOTES, &field).await);
+    create_after_an_edit(NOTES, &field).await;
 }
 
 #[tokio::test]
-async fn an_instance_with_rows_whose_list_got_a_field_is_refused() {
+async fn an_instance_is_created_after_its_list_got_a_field() {
     let lines = noted_line();
     let column = lines.replace("by?: string };", "by?: string; tone?: string };");
-    expect_other_tables(&create_after_an_edit(&lines, &column).await);
+    create_after_an_edit(&lines, &column).await;
 }
 
 #[tokio::test]
-async fn an_instance_whose_list_got_another_index_is_refused() {
+async fn an_instance_is_created_after_its_list_got_another_index() {
     let ranked = noted_line().replace("text: string;", "text: string; rank: Default<number, 0>;");
     let sorted = ranked.replace(
         "s.lines.map(",
         "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
     );
-    expect_other_tables(&create_after_an_edit(&ranked, &sorted).await);
+    create_after_an_edit(&ranked, &sorted).await;
+}
+
+/// The creator's plan declares the index too, so the save builds it.
+#[tokio::test]
+async fn an_instance_can_order_the_list_of_its_creator_in_another_way() {
+    let shares = NOTES
+        .replace(
+            r#"type NoteInput = { title: Default<string, "Note"> };"#,
+            r#"interface Mark { name: string; rank: number }
+type NoteInput = { title: Default<string, "Note">; marks: Mark[] };"#,
+        )
+        .replace(
+            "<p>{s.title}</p>\n",
+            "<p>{s.title}{s.marks.map(mark => <i>{mark.name}</i>)}</p>\n",
+        )
+        .replace("marks: Default<{ name: string }[], []>", "marks: Mark[]")
+        .replace(
+            r#"const make = handler<void, Pick<Board, "topics">>"#,
+            r#"const make = handler<void, Pick<Board, "topics" | "marks">>"#,
+        )
+        .replace(
+            r#"Note({ title: "New" })"#,
+            r#"Note({ title: "New", marks: s.marks })"#,
+        );
+    let sorted = shares.replace(
+        "{s.title}{s.marks.map(",
+        "{s.title}{s.marks.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
+    );
+    create_after_an_edit(&shares, &sorted).await;
 }
 
 #[tokio::test]
@@ -1893,8 +1893,7 @@ async fn an_instance_can_bring_another_table() {
             "<p>{s.title}</p>\n",
             "<p>{s.title}{s.tags.map(tag => <i>{tag.tag}</i>)}</p>\n",
         );
-    let second = create_after_an_edit(NOTES, &edited).await;
-    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    create_after_an_edit(NOTES, &edited).await;
 }
 
 /// One member's button creates an instance, and both members keep working.
@@ -2166,14 +2165,14 @@ export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
 
 #[tokio::test]
 async fn a_refused_creation_leaves_no_rows_behind() {
-    // An event creates at most one instance, so the second creation refuses
-    // the first one with its rows.
+    // The handler fails after it has created two instances with rows.
     let source = notes_with_lines(
         r#"  s.marks.push({ mark: "early" });
   for (const text of ["one", "two"]) {
     const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text }] });
     s.topics.push({ name: "New", piece });
   }
+  throw new Error("No more notes.");
 "#,
     );
     let (dir, hash, lock) = seed_pattern(&source);
@@ -2303,6 +2302,61 @@ type Board = {
             );
         }
     }
+}
+
+// LABEL-130. The person whose event creates an instance stores the values that
+// the creation gives it.
+#[tokio::test]
+async fn a_created_instance_keeps_the_readers_of_a_value_that_it_gets() {
+    use commonfabric_core_kernel::Atom;
+    use commonfabric_core_store::{instances::Source, labels::LabelStore};
+    let source = notes_with(
+        r#"type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type Inputs = { title: Default<string, "Note">; wish: Confidential<string, Own> };
+export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
+  [UI]: <p>{s.title}{s.wish}</p>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", wish: "Rye bread" });
+  s.topics.push({ name: "New", piece });
+"#,
+    )
+    .replace(
+        "  handler, once,",
+        "  handler, once, type Confidential, type CurrentPrincipal,",
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    let made = settle(&mut author, &make).await;
+    assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let [commonfabric_core_store::schema::Value::Ref(piece)] =
+        stored(dir.path(), &lock, "piece")[..]
+    else {
+        panic!("The creation stored no reference");
+    };
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let readers = |class| labels.class_shape(class).unwrap().confidentiality();
+    let piece = commonfabric_core_ir::identity::Id::from_bytes(piece);
+    let bindings = store.read(|s| s.bindings(piece)).unwrap();
+    let given = |name: &str| {
+        let input = lock.exports.active[&format!("input:entry#Note.{name}")];
+        let binding = &bindings[&commonfabric_core_ir::plan::InputId(input)];
+        let Source::Value(value) = &binding.source else {
+            panic!("{binding:?}");
+        };
+        readers(value.label)
+    };
+    let author = vec![vec![Atom::User(socket::key(1).did().as_str().into())]];
+    assert_eq!(given("wish"), author);
+    assert_eq!(given("title"), Vec::<Vec<Atom>>::new());
 }
 
 /// Replaces the pattern whose instances `make` creates.
@@ -2505,9 +2559,134 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     }
 }
 
+// PLAN-101 and STORE-73. The page and its cards keep their rows in one table.
+// Each finds rows by a field of its own and shows the list in its own order.
+// The list is long, so a view whose index lacked a row would not show it.
 #[tokio::test]
-async fn a_button_starts_an_event_that_a_pattern_sends_once() {
-    let source = NOTES
+async fn patterns_that_read_a_shared_list_in_different_ways_both_write_it() {
+    use commonfabric_core_store::schema::Value;
+    let source = notes_with(
+        r#"interface Shown { total: number }
+interface Entry { text: string; kind: string; rank: number }
+type Shared = { title: Default<string, "Note">; entries: Entry[] };
+const append = handler<void, Pick<Shared, "entries">>((_, s) => {
+  if (s.entries.some(entry => entry.rank === 2)) return;
+  s.entries.push({ text: "child", kind: "all", rank: 2 });
+});
+export const Note = pattern((s: PatternState<Shared>) => ({
+  append: append(s),
+  total: s.entries.length,
+  texts: s.entries.filter(entry => entry.kind === "all").toSorted((a, b) => a.rank - b.rank).slice(0, 3).map(entry => ({ text: entry.text })),
+  [UI]: <p>{s.title}</p>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", entries: s.shared });
+  s.topics.push({ name: "shares", piece });
+"#,
+    )
+    .replace("interface Shown {}\n", "")
+    .replace("  draft: PerSession", "  shared: Entry[];\n  draft: PerSession")
+    .replace(r#""topics" | "marks""#, r#""topics" | "shared""#)
+    .replace(
+        r#""title">>((_, s) => { s.title = "Closed"; });"#,
+        r#""topics">>((_, s) => {
+  const piece: InstanceRef<Shown> = Note({ title: "New", entries: [{ text: "own", kind: "all", rank: 9 }] });
+  s.topics.push({ name: "keeps", piece });
+});"#,
+    )
+    .replace(
+        r#""count" | "topics">>((_, s) => {"#,
+        r#""count" | "shared">>((_, s) => {
+  for (let i = 0; i < 500; i++) {
+    const rank = s.count * 500 + i;
+    s.shared.push({ text: `entry ${rank}.`, kind: "all", rank });
+  }"#,
+    )
+    .replace(
+        r#""count">>((_, s) => { s.count = s.count + 10; });"#,
+        r#""shared">>((_, s) => {
+  for (const entry of s.shared.filter(entry => entry.text === "entry 700.")) entry.rank = 5000;
+});"#,
+    )
+    .replace(
+        "  count: s.count,\n",
+        r#"  last: s.shared.filter(entry => entry.kind === "all").toSorted((a, b) => b.rank - a.rank).slice(0, 3).map(entry => ({ text: entry.text })),
+"#,
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let child = PlanHash(compile_board(&source).links[0].plan_hash);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let presses = ["add", "make", "close", "add", "add", "add", "bump"];
+    for (id, handler) in (1..).zip(presses) {
+        let event = click(&author, hash, &lock, handler, id);
+        let outcome = settle(&mut author, &event).await;
+        assert!(
+            matches!(outcome, Outcome::Committed { .. }),
+            "{handler}: {outcome:?}"
+        );
+    }
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (columns, topics) = stored_rows(dir.path(), &lock, "piece");
+    let (name, piece) = (columns["name"], columns["piece"]);
+    let card = |kind: &str| {
+        let topic = topics
+            .iter()
+            .find(|topic| topic.fields[&name] == Value::Text(kind.into()))
+            .unwrap();
+        let Value::Ref(instance) = topic.fields[&piece] else {
+            panic!("{topic:?}")
+        };
+        instance
+    };
+
+    // Each view is read again after a restart, from the stored indexes.
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let texts = lock.views.active["entry#Note.texts"];
+    let last = lock.views.active["entry#Topics.last"];
+    let space = installed::id(7);
+    let shown = async |instance: [u8; 32], view: u32| {
+        let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+        socket::subscription(page, space.to_vec(), instance.to_vec(), false, view).await
+    };
+    let expect = |first: &FirstMessage, expected: &[&str]| {
+        for text in expected {
+            assert!(contains(&first.rows, text), "{text}: {first:?}");
+        }
+        let entry: Vec<_> = "entry ".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let entries = first
+            .rows
+            .windows(entry.len())
+            .filter(|part| *part == entry);
+        let all = expected.iter().filter(|text| text.starts_with("entry "));
+        assert_eq!(entries.count(), all.count(), "{first:?}");
+    };
+    let (_, first) = shown(card("shares"), texts).await;
+    expect(&first, &["entry 0.", "entry 1.", "entry 2."]);
+    let (_, first) = socket::connect_view(addr, 7, hash, 1, false, last).await;
+    expect(&first, &["entry 700.", "entry 1999.", "entry 1998."]);
+    let (mut page, first) = shown(card("keeps"), texts).await;
+    expect(&first, &["own"]);
+    let mut append = click(&page, child, &lock, "append", 20);
+    append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
+    // The second press finds the row that the first one wrote.
+    for id in [20, 21] {
+        append.id = vec![id; 32];
+        let outcome = settle(&mut page, &append).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    let (_, first) = shown(card("keeps"), texts).await;
+    expect(&first, &["child", "own"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "rank").len(), 2002);
+}
+
+fn once_source() -> String {
+    NOTES
         .replace(
             "export const Topics = pattern((s: PatternState<Board>) => ({",
             r#"const note = handler<{ by: number }, Pick<Board, "count">>(({ by }, s) => {
@@ -2520,7 +2699,12 @@ export const Topics = pattern((s: PatternState<Board>) => {
   send,
   pending: sent.pending,"#,
         )
-        .replace("  </div>\n}));", "  </div>\n};});");
+        .replace("  </div>\n}));", "  </div>\n};});")
+}
+
+#[tokio::test]
+async fn a_button_starts_an_event_that_a_pattern_sends_once() {
+    let source = once_source();
     let (dir, hash, lock) = seed_pattern(&source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     save(addr, &lock, 1, &source).await;
@@ -2536,29 +2720,20 @@ export const Topics = pattern((s: PatternState<Board>) => {
     assert_eq!(stored(dir.path(), &lock, "count"), [number(100)]);
 }
 
-// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
-// set back.
-#[tokio::test]
-async fn an_event_is_never_earlier_than_the_last_commit() {
+/// A committed batch puts a lower bound on the event time of the next
+/// batch. This also fixes the time that DATA-17 puts in each new identifier.
+fn advance_clock(root: &std::path::Path, hash: PlanHash) -> i64 {
     use commonfabric_core_store::{
         log::EventOutcome,
         sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
     };
 
-    // An event that creates an instance runs in the directory.
-    let source = NOTES.replace(
-        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
-        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
-  s.count = time;"#,
-    );
-    assert_ne!(source, NOTES);
-    let (dir, hash, lock) = seed_pattern(&source);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let ahead = now as i64 + 3600;
-    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let mut store = Store::open(installed::path(root, 7)).unwrap();
     let event = QueuedEvent {
         ingress: 1 << 40,
         principal: [1; 32],
@@ -2585,6 +2760,22 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
         )
         .unwrap();
     drop(store);
+    ahead
+}
+
+// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
+// set back.
+#[tokio::test]
+async fn an_event_is_never_earlier_than_the_last_commit() {
+    // An event that creates an instance runs in the directory.
+    let source = NOTES.replace(
+        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
+        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
+  s.count = time;"#,
+    );
+    assert_ne!(source, NOTES);
+    let (dir, hash, lock) = seed_pattern(&source);
+    let ahead = advance_clock(dir.path(), hash);
 
     let (addr, stop, task) = installed::serve(dir.path()).await;
     save(addr, &lock, 1, &source).await;
@@ -3448,11 +3639,11 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
             (2, "add", None),
             (2, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
+            (3, "hidden", None),
             (3, "add", Some(ReasonClass::Role(Role::Writer))),
             (3, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
+            (3, "hidden", None),
             (3, "vote", Some(ReasonClass::NotFound)),
         ]
     );
@@ -3476,6 +3667,8 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
         (person(3), text("my reason")),
         (person(2), text("my reason")),
         (person(2), text("hidden")),
+        (person(3), text("hidden")),
+        (person(3), text("hidden")),
         (person(2), text("added")),
     ];
     expected.sort_by_key(|vote| format!("{vote:?}"));
@@ -3526,4 +3719,165 @@ async fn a_call_without_a_page_finds_no_list_of_a_tab() {
         let title = commonfabric_core_store::schema::Value::Text(title.index_key().to_vec());
         assert_eq!(stored, [title]);
     }
+}
+
+/// The same button reads a stored list, opens the selection in the tab and
+/// remembers it for the person. Saving the selection would change the list.
+#[tokio::test]
+async fn a_reader_unfolds_a_stored_list_and_changes_only_their_own_selection() {
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, type PerSession,
+ type PerUser, UI} from "@commonfabric/pattern-language";
+type State = {
+  items: Default<{title:string}[], []>;
+  open: PerSession<Default<string, "">>;
+  filter: PerUser<Default<string, "">>;
+};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"Lemon"});});
+const unfold = handler<void,State>((_,s)=>{
+  for (const item of s.items) s.open = item.title;
+});
+const select = handler<void,State>((_,s)=>{
+  for (const item of s.items) s.filter = item.title;
+});
+const save = handler<void,State>((_,s)=>{
+  s.filter = "Lost";
+  for (const item of s.items) item.title = "Lemon";
+});
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={unfold(s)}>Open</button>
+    <button onClick={select(s)}>Select</button>
+    <button onClick={save(s)}>Save</button>
+    <p>{s.open}</p><p>{s.filter}</p>
+    {s.items.map(item => <p>{item.title}</p>)}
+  </div>
+}));
+"#;
+    let (dir, hash, lock) = seed_pattern(source);
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    for member in [3, 4] {
+        store
+            .set_member(
+                Subject::Principal(PrincipalId(installed::id(member))),
+                Some(Role::Reader),
+            )
+            .unwrap();
+    }
+    store.park().unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    for (member, name, id) in [
+        (1, "add", 1),
+        (3, "unfold", 2),
+        (3, "select", 3),
+        (3, "save", 4),
+        (4, "select", 5),
+    ] {
+        let (mut tab, _) = socket::connect_view(addr, 7, hash, member, false, view).await;
+        let event = click(&tab, hash, &lock, name, id);
+        let answer = settle(&mut tab, &event).await;
+        if name == "save" {
+            assert!(
+                matches!(&answer, Outcome::Refused{reason} | Outcome::Rejected{reason} if reason.class()==ReasonClass::Role(Role::Writer)),
+                "{answer:?}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Outcome::Committed { .. }),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (fields, rows) = stored_rows(dir.path(), &lock, "filter");
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].owner, rows[1].owner);
+    assert!(
+        rows.iter()
+            .all(|row| row.fields[&fields["filter"]] == shown("Lemon"))
+    );
+    assert_eq!(stored(dir.path(), &lock, "title"), [shown("Lemon")]);
+}
+
+#[tokio::test]
+async fn the_personal_row_limit_is_per_reader_and_charges_only_live_rows() {
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, type PerUser, UI}
+ from "@commonfabric/pattern-language";
+type State = { notes: PerUser<Default<{note:string}[], []>> };
+const add = handler<void,State>((_,s)=>{s.notes.push({note:"a".repeat(80000)});});
+const clear = handler<void,State>((_,s)=>{for (const note of s.notes) s.notes.remove(note);});
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]:<div><button onClick={add(s)}>Add</button><button onClick={clear(s)}>Clear</button><span>{s.notes.length}</span></div>
+}));
+"#;
+    let (dir, hash, lock) = seed_pattern(source);
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    for member in [3, 4] {
+        store
+            .set_member(
+                Subject::Principal(PrincipalId(installed::id(member))),
+                Some(Role::Reader),
+            )
+            .unwrap();
+    }
+    store.park().unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut tab, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+    let mut written = 0;
+    for id in 1..=16 {
+        let event = click(&tab, hash, &lock, "add", id);
+        let answer = settle(&mut tab, &event).await;
+        if let Outcome::Refused { reason } = &answer {
+            use commonfabric_core_store::schema::outcome::{Detail, Limit};
+            assert_eq!(
+                reason.detail(),
+                Some(&Detail::Limit {
+                    limit: Limit::ValueBytes,
+                    value: 1_048_576
+                })
+            );
+            break;
+        }
+        assert!(matches!(answer, Outcome::Committed { .. }), "{answer:?}");
+        written += 1;
+    }
+    assert!((1..16).contains(&written), "{written}");
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 4, false, view).await;
+    let event = click(&other, hash, &lock, "add", 20);
+    let answer = settle(&mut other, &event).await;
+    assert!(matches!(answer, Outcome::Committed { .. }), "{answer:?}");
+    drop((tab, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (_, rows) = stored_rows(dir.path(), &lock, "note");
+    assert_eq!(rows.len(), written + 1);
+    let foreign = rows
+        .iter()
+        .find(|row| row.owner == installed::id(3))
+        .unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 4, false, view).await;
+    let mut event = click(&other, hash, &lock, "clear", 21);
+    event.owning_row = Some(foreign.id);
+    let answer = settle(&mut other, &event).await;
+    assert!(
+        matches!(&answer, Outcome::Refused {reason} | Outcome::Rejected {reason}
+        if reason.class() == ReasonClass::NotFound),
+        "{answer:?}"
+    );
+    let (mut tab, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+    for (name, id) in [("clear", 22), ("add", 23)] {
+        let event = click(&tab, hash, &lock, name, id);
+        let answer = settle(&mut tab, &event).await;
+        assert!(matches!(answer, Outcome::Committed { .. }), "{answer:?}");
+    }
+    drop((tab, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored_rows(dir.path(), &lock, "note").1.len(), 2);
 }

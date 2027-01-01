@@ -157,3 +157,37 @@ const Outer = pattern((s:PatternState<{profile?:InstanceRef<ProfileView>}>)=>({
         assert_eq!(delivery(&source), expected, "{name}");
     }
 }
+
+#[test]
+fn a_page_needs_more_than_addresses_for_members_or_nested_instance_inputs() {
+    use commonfabric_core_ir::plan::{RefKind, TypeDef, TypeId, decode_executable};
+
+    let source = r#"
+import {pattern, members, UI, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {title:Default<string,"Cards">; cards:Default<{card:InstanceRef<{likes:number}>}[],[]>};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]: <main><p>{s.title}</p>{s.cards.map(entry=><section>{entry.card}</section>)}</main>
+}));
+"#;
+    let page = |source: &str| {
+        let compiled = super::super::tests::compile(source);
+        decode_executable(&compiled.plan_bytes).unwrap()
+    };
+    let mut plan = page(source);
+    assert!(addresses_only(&plan));
+    let members = page(&source.replace("{s.title}", "{members().length}"));
+    assert!(members.reads_space_members());
+    assert!(!addresses_only(&members));
+
+    // A lock can supply exports through a binding. Put the same interface
+    // inside a composite input, leaving the view operations unchanged.
+    let interface = *plan.interface.requires.keys().next().unwrap();
+    let element = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::Instance { interface },
+    });
+    let array = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Array { element });
+    plan.inputs.values_mut().next().unwrap().ty = array;
+    assert!(!addresses_only(&plan));
+}
