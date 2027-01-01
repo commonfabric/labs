@@ -9115,6 +9115,7 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/stored_evidence.rs"]
 mod stored_evidence;
 
