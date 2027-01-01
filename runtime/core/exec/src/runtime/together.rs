@@ -12,7 +12,7 @@ use commonfabric_core_kernel::{FactoredLabel, KernelFault, Label, LabelDictionar
 /// event again and gives the first handler [`Together::missing`] in
 /// [`crate::eval::Evaluator::together`]. The calls pass it on.
 // RULING-PENDING(LABEL-132)
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/173
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/181
 #[derive(Default)]
 pub struct Together {
     decided: FactoredLabel,
