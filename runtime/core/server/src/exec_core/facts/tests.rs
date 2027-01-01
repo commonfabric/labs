@@ -9,7 +9,7 @@ fn page_of(body: &str) -> Page {
     let source = r#"
 import {type Default, type BlobRef, handler, type InstanceRef, members, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
 interface Item { title: string; done: Default<boolean, false>; counter?: InstanceRef<{ value: number }>; }
-interface Note { text: string }
+interface Note { text: string; photo: BlobRef }
 interface State {
   items: Default<Item[], []>;
   notes: Default<Note[], []>;
@@ -100,15 +100,17 @@ fn only_slices_with_literals_bound_a_list() {
 }
 
 #[test]
-fn a_link_finishes_the_page_but_only_its_own_view_needs_that() {
-    let page = page_of("<a href={s.address}>Open</a>{s.items.map((item) => <p>{item.title}</p>)}");
+fn a_picture_finishes_the_page_but_only_its_own_view_needs_that() {
+    let page = page_of(
+        "{s.notes.map((note) => <img src={note.photo} alt={note.text} />)}{s.items.map((item) => <p>{item.title}</p>)}",
+    );
     assert_eq!(page.finished, [Finished::Destination].into());
     let list = &page.views[&page.lists[0].view];
     assert!(list.reads_rows && list.follows_from_rows());
-    let linked = page.views.values().filter(|view| !view.follows_from_rows());
+    let others = page.views.values().filter(|view| !view.follows_from_rows());
     assert_eq!(
-        linked.map(|view| view.needs.clone()).collect::<Vec<_>>(),
-        [BTreeSet::from([Need::Destination])]
+        others.map(|view| view.needs.clone()).collect::<Vec<_>>(),
+        [BTreeSet::from([Need::File])]
     );
 }
 
@@ -117,9 +119,8 @@ fn a_link_finishes_the_page_but_only_its_own_view_needs_that() {
 #[test]
 fn a_view_that_needs_the_server_keeps_no_other_view_there() {
     for beside in [
-        "<a href={s.address}>Open</a>",
         "<cf-input value={s.address} />",
-        "{s.notes.map((note) => <a href={note.text}>Open</a>)}",
+        "{s.notes.map((note) => <img src={note.photo} alt={note.text} />)}",
     ] {
         let page = page_of(&format!(
             "{beside}{{s.notes.map((note) => <p>{{note.text}}</p>)}}\
@@ -137,15 +138,22 @@ fn a_view_that_needs_the_server_keeps_no_other_view_there() {
 }
 
 #[test]
-fn a_link_holds_back_what_a_control_changes_in_the_same_view() {
-    let page = page_of(
-        r#"<a href={s.address}>{s.draft}</a><input value={s.draft} onChange={draft(s)} />"#,
-    );
-    let [control] = page.controls.as_slice() else {
-        panic!("{:?}", page.controls)
-    };
-    assert_eq!(control.shown, Shown::None);
-    assert_eq!(control.held_by, [Need::Destination].into());
+fn a_picture_holds_back_what_a_control_changes_in_the_same_view() {
+    for (beside, shown, held_by) in [
+        (
+            "<img src={note.photo} alt={note.text} />",
+            Shown::None,
+            [Need::File].into(),
+        ),
+        ("<a href={note.text}>Open</a>", Shown::All, BTreeSet::new()),
+    ] {
+        let page = page_of(&format!(
+            "{{s.notes.map((note) => <p>{{note.text}}{beside}</p>)}}\
+             <button onClick={{forget(s)}}>Forget</button>"
+        ));
+        assert_eq!(page.controls[0].shown, shown, "{beside}");
+        assert_eq!(page.controls[0].held_by, held_by, "{beside}");
+    }
 }
 
 #[test]

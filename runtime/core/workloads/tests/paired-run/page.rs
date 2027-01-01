@@ -188,6 +188,7 @@ async fn open_session(addr: SocketAddr, key: &SigningKey, kind: ClientKind) -> R
         kind,
         understands: [
             "base",
+            "called-values",
             "list-reason",
             TAB_LIST_CHANGES,
             COMPUTED_VIEWS,
@@ -344,6 +345,9 @@ impl Page {
             include_changes: false,
             session_values: vec![],
         });
+        // The host says that the server offers `called-values`.
+        let offer = b"CRAB\x01\x48\x05\0\0\0\x01\0\0\0\0";
+        success(&page.core.deliver(offer))?;
         for _ in 0..100 {
             page.send(&subscribe).await?;
             match page.message().await? {

@@ -1176,8 +1176,10 @@ impl Schema<'_> {
                         },
                     ) = (self.ty(actual)?, self.ty(expected.ty)?)
                     {
+                        // A contract states a handle's whole type in the field.
+                        let (a, b) = (self.row_field(*a, *x)?, self.row_field(*b, *y)?);
                         require(
-                            self.row_field(*a, *x)? == self.row_field(*b, *y)?,
+                            a.held(&self.plan.types) == b.held(&self.plan.types),
                             InvalidBinding,
                         )?;
                     } else {

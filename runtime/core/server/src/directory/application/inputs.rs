@@ -2312,18 +2312,51 @@ pub(super) fn observe_instances(
     protected: &BTreeMap<Id, commonfabric_core_kernel::TimedLabel>,
     labels: &mut commonfabric_core_kernel::LabelDictionary,
 ) -> Option<()> {
-    use commonfabric_core_exec::{Reference, Value as V};
-    if let V::Reference(Reference::Handle(id)) = &*value.value {
-        if let Some(existence) = protected.get(id) {
+    use commonfabric_core_exec::{Reference, Value};
+    each_reference(value, &mut |value| {
+        if let Value::Reference(Reference::Handle(id)) = &*value.value
+            && let Some(existence) = protected.get(id)
+        {
             let by = labels.observed(existence).ok()?;
             value.label = labels
                 .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))
                 .ok()?;
         }
-        return Some(());
+        Some(())
+    })
+}
+
+/// Replaces each qualified address of an instance in a value of the tab with the
+/// handle that this space stores for it, and notes the address.
+pub(super) fn store_handles(
+    value: &mut commonfabric_core_exec::Datum,
+    external: &mut BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
+) -> Option<()> {
+    use commonfabric_core_exec::{Reference, Value};
+    each_reference(value, &mut |value| {
+        if let Value::Reference(Reference::ExternalInstance(target)) = &*value.value {
+            let target = commonfabric_core_store::instances::ExternalInstance {
+                space: target.0,
+                instance: target.1,
+            };
+            let handle = target.handle();
+            external.insert(handle, target);
+            value.value = std::rc::Rc::new(Value::Reference(Reference::Handle(handle)));
+        }
+        Some(())
+    })
+}
+
+/// Visits each reference in a value, at any depth, until one has no answer.
+fn each_reference(
+    value: &mut commonfabric_core_exec::Datum,
+    visit: &mut dyn FnMut(&mut commonfabric_core_exec::Datum) -> Option<()>,
+) -> Option<()> {
+    use commonfabric_core_exec::Value as V;
+    if matches!(&*value.value, V::Reference(_)) {
+        return visit(value);
     }
-    let mut child =
-        |item: &mut commonfabric_core_exec::Datum| observe_instances(item, protected, labels);
+    let mut child = |item: &mut commonfabric_core_exec::Datum| each_reference(item, visit);
     match std::rc::Rc::make_mut(&mut value.value) {
         V::Record(items) => items.values_mut().try_for_each(child),
         V::Array(items) | V::Set(items) => items.iter_mut().try_for_each(child),

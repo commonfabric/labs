@@ -10,7 +10,7 @@
 
 use super::holds::Written;
 use super::{
-    demand::{Abilities, Demand, checked_destination, dependencies, finished},
+    demand::{Abilities, Demand, dependencies, finished},
     *,
 };
 use crate::directory::application::input_columns;
@@ -35,8 +35,8 @@ pub enum Need {
     /// It reads a relation for which the page has [`Finished::Private`]. Other
     /// rows can have labels of their own.
     Private,
-    /// It has a link, a title or an image.
-    Destination,
+    /// It shows a file, such as an image.
+    File,
     /// It has a control that releases what it shows.
     Review,
     /// It has an editor for text that several people edit.
@@ -361,9 +361,9 @@ impl Facts<'_> {
                     needs.insert(Need::Parts);
                 }
             }
-            let checked = |hole: &Hole| checked_destination(&hole.sink);
-            if template.holes.values().any(checked) {
-                needs.insert(Need::Destination);
+            let mut holes = template.holes.values();
+            if holes.any(|hole| hole.sink == SinkClass::BlobSource) {
+                needs.insert(Need::File);
             }
             if template.has_reviewed_event() {
                 needs.insert(Need::Review);

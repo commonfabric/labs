@@ -63,7 +63,7 @@ mod native {
     /// What the browser learns to compute, in the order of the plan.
     const ABILITIES: [(&str, &[Need]); 4] = [
         ("Every view that needs nothing but rows", &[]),
-        ("Views with links, titles and images", &[Need::Destination]),
+        ("Views with files", &[Need::File]),
         (
             "Views that read looked-up values or other instances",
             &[Need::Wish, Need::Instances],
