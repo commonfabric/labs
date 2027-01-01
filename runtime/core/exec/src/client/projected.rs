@@ -525,17 +525,16 @@ pub(super) struct Windows {
 
 impl Windows {
     pub(super) fn changed(&self, old: &Self) -> bool {
-        self.entries.len() < old.entries.len()
+        self.entries.len() != old.entries.len()
             || self.entries.iter().zip(&old.entries).any(|(a, b)| {
                 a.id != b.id
                     || a.verbs != b.verbs
                     || a.instance != b.instance
                     || a.path != b.path
-                    || self
-                        .renderer
-                        .root(a.id)
-                        .zip(old.renderer.root(b.id))
-                        .is_some_and(|(a, b)| a.changed(b))
+                    || crate::render::Mounted::root_changed(
+                        self.renderer.root(a.id),
+                        old.renderer.root(b.id),
+                    )
             })
     }
 

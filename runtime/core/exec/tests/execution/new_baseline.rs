@@ -327,7 +327,8 @@ fn new_baselines_of_other_views_do_not_refuse_a_press() {
         for own in 3..=5 {
             let (mut core, button) = page(&plan, &[(1, 7), (2, 9)]);
             core.first(other(2)).unwrap();
-            core.tick(0.).unwrap();
+            let added = core.tick(0.).unwrap();
+            assert!(added.changes.contains(&Change::Baseline));
             for sequence in 3..=5 {
                 core.first(if sequence == own {
                     view(&plan, sequence, after)

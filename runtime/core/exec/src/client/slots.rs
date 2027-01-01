@@ -217,7 +217,7 @@ impl Trees {
     /// Checks the rows of embedded controls and the verbs supplied by parents.
     pub fn changed(&self, id: u32, old: &Self) -> bool {
         let Some(old) = old.trees.get(&id) else {
-            return false;
+            return self.trees.contains_key(&id);
         };
         let Some(tree) = self.trees.get(&id) else {
             return true;
@@ -225,12 +225,17 @@ impl Trees {
         match (&tree.windows, &old.windows) {
             (Some(new), Some(old)) => new.changed(old),
             (None, None) => {
-                tree.active.len() < old.active.len()
+                tree.active.len() != old.active.len()
                     || tree
                         .active
                         .iter()
                         .zip(&old.active)
-                        .any(|(a, b)| a.verbs != b.verbs)
+                        .any(|(a, b)| a.key != b.key || a.hash != b.hash || a.verbs != b.verbs)
+                    || tree
+                        .composition
+                        .children()
+                        .map(|(slot, _)| slot)
+                        .ne(old.composition.children().map(|(slot, _)| slot))
                     || tree
                         .composition
                         .children()

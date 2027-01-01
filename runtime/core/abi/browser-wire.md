@@ -173,8 +173,12 @@ canonical envelopes.
   press, a blob with the identifier that its event would have, a byte that is 1
   if the press repeats an earlier one, and a list of blobs with the identifiers
   of the presses that it waits for (CLIENT-141). When each of these has ended,
-  the host submits the same gesture again with the number of the press. The
-  optional publications extension can follow any of the three outcomes.
+  the host submits the same gesture again with the number of the press. The core
+  checks the control and its displayed arguments separately from the values the
+  handler reads. On retry the handler reads the tab as it was at the press, with
+  the changes from the earlier answers. Typing after the press does not change
+  those inputs. The optional publications extension can follow any of the three
+  outcomes.
 
   The instance identifier names the durable event target. Tagged field 1 carries
   the 32-byte hash of the plan that supplied the binding. The field may occur

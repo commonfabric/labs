@@ -2414,6 +2414,7 @@ impl BrowserCore {
         // answer. Check the displayed row before deciding to wait for it.
         if !self.shifted.is_empty()
             && self.shifted_row(
+                id,
                 made,
                 &prediction::named(&observed, row.as_ref().map(|row| row.id), &args, &target),
             )
@@ -2788,7 +2789,7 @@ impl BrowserCore {
             let named =
                 prediction::named(&observed, row.as_ref().map(|row| row.id), &args, &target);
             // A handler can name a row indirectly through a field of the tab.
-            if self.shifted_row(made, &named) {
+            if self.shifted_row(id, made, &named) {
                 return publish(outdated());
             }
             let (dependencies, mut causes) =
@@ -2994,10 +2995,10 @@ impl BrowserCore {
     }
 
     /// Whether replay has made a press name a creation it did not see.
-    fn shifted_row(&self, made: u32, ids: &PlanSet<Id>) -> bool {
-        self.shifted
-            .iter()
-            .any(|&(page, _, key)| page >= made && ids.contains(&self.confirmed_id(key)))
+    fn shifted_row(&self, subscription: u32, made: u32, ids: &PlanSet<Id>) -> bool {
+        self.shifted.iter().any(|&(page, sub, key)| {
+            sub == subscription && page >= made && ids.contains(&self.confirmed_id(key))
+        })
     }
 
     fn confirmed_id(&self, mut id: Id) -> Id {
@@ -3188,20 +3189,28 @@ impl BrowserCore {
     ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
         let (subscriptions, trees, mut batch) = self.prepare_tick(time, None)?;
+        // No press can precede the first paint of the page.
+        let painted = self.painted.is_some()
+            || self
+                .snapshots
+                .keys()
+                .any(|&id| self.subscriptions.root(id).is_some());
         let replaced: Vec<_> = self
             .snapshots
             .iter()
             .filter_map(|(&id, snapshot)| {
-                let old = self.subscriptions.root(id);
-                let changed = old.is_some_and(|root| {
-                    subscriptions.root(id).is_none_or(|next| next.changed(root))
-                        || trees.changed(id, &self.trees)
-                });
+                let changed = crate::render::Mounted::root_changed(
+                    subscriptions.root(id),
+                    self.subscriptions.root(id),
+                ) || trees.changed(id, &self.trees);
                 let shifted = self
                     .shifted
                     .iter()
                     .any(|&(page, sub, _)| sub == id && page == self.baselines);
-                (snapshot.needs_paint || snapshot.clearance_changed || changed || shifted)
+                (snapshot.needs_paint
+                    || snapshot.clearance_changed
+                    || (painted && changed)
+                    || shifted)
                     .then_some(id)
             })
             .collect();

@@ -74,6 +74,15 @@ pub(crate) struct Mounted {
 }
 
 impl Mounted {
+    /// A root can appear or disappear while a press waits in another view.
+    pub(crate) fn root_changed(new: Option<&Self>, old: Option<&Self>) -> bool {
+        match (new, old) {
+            (Some(new), Some(old)) => new.changed(old),
+            (None, None) => false,
+            _ => true,
+        }
+    }
+
     /// Compares the inputs to a gesture, including labels on shared values
     /// and rows that supply arguments without supplying a visible hole.
     pub(crate) fn changed(&self, old: &Self) -> bool {
@@ -85,18 +94,19 @@ impl Mounted {
             || self.template != old.template
             || self.row.as_ref().map(|r| (r.id, &r.record))
                 != old.row.as_ref().map(|r| (r.id, &r.record))
+            || self.holes != old.holes
             || self.condition != old.condition
             || self.retained != old.retained
             || self
                 .regions
                 .iter()
-                .map(|r| r.0)
-                .ne(old.regions.iter().map(|r| r.0))
+                .map(|r| (r.0, r.1.is_some()))
+                .ne(old.regions.iter().map(|r| (r.0, r.1.is_some())))
             || self
                 .lists
                 .iter()
-                .zip(&old.lists)
-                .any(|(new, old)| new.len() < old.len())
+                .map(Vec::len)
+                .ne(old.lists.iter().map(Vec::len))
             || self
                 .children()
                 .zip(old.children())
