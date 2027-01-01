@@ -436,6 +436,7 @@ fn fields(
         written(report.and_then(|report| int(report.at_ms))),
         written(result.and_then(text)),
         asked(None),
+        asked(int(task.hops.into())),
     ])
 }
 

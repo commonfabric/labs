@@ -2476,6 +2476,14 @@ who can read the instance and makes a change can see a due call fail with
 `creator-lost-access`. That key keeps the error. Other keys can run once
 the creator has access again.
 
+The events that calls send can make other calls due, and an agent can change
+data that starts the next agent. A chain of calls ends after 32 steps. The next
+call is not sent, and its `error` says that the count starts again when a person
+acts. Show `error` where the person sees the call, so that they learn why the
+work stopped. An agent that adds many rows is one step in the chain of each row.
+A run and its children keep the count when they act and when the run returns
+its result. A model or service response starts a new count.
+
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:
 

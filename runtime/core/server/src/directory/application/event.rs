@@ -123,7 +123,7 @@ pub(super) enum Input<'a> {
     Issue(
         Option<&'a Peer>,
         RuleId,
-        [u8; 32],
+        ([u8; 32], u32),
         &'a Datum,
         &'a commonfabric_core_kernel::LabelDictionary,
         // The presses that began the chain.
@@ -4989,7 +4989,7 @@ impl Execution<'_> {
                             site: handler_site(instance, *id),
                             ordinal: *ordinal,
                             payload_bytes: if registry.is_harness(&sink.sink_id) {
-                                if let Input::Issue(.., presses, _) = input
+                                if let Input::Issue(_, _, (_, hops), _, _, presses, _) = input
                                     && let Some(rule) = rule
                                     && rule.0 == id.0
                                     && matches!(
@@ -5002,6 +5002,7 @@ impl Execution<'_> {
                                         &labels,
                                         self.core.ok_or(ReasonClass::Invalid)?.space_id(),
                                         presses,
+                                        hops,
                                         matches!(
                                             plan.rules[&rule].principal,
                                             RulePrincipal::Writer { ceiling: None, .. }
@@ -5113,7 +5114,7 @@ impl Execution<'_> {
                                 instance,
                                 handler: effect.receiver.0,
                                 owning_row: match input {
-                                    Input::Issue(_, _, marker, ..)
+                                    Input::Issue(_, _, (marker, _), ..)
                                         if rule.is_some_and(|rule| rule.0 == id.0) =>
                                     {
                                         Some(marker)

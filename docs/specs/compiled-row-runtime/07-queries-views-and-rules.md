@@ -1018,8 +1018,14 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   runs as the writer of that commit.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
-  sets that number when it creates the firing, and no caller supplies it. A
-  firing past a stated limit is refused and recorded. Recording the answer of
+  sets that number when it creates the firing. A firing past 32 is refused
+  and recorded. Its error says when the count starts again. Each session of a
+  harness run or its children states the count of the request in `open`.
+  The server counts from there for the session's acts. It counts from zero
+  for a session without a count. The count limits unintended chains. A
+  caller can state a lower number, so the limit does not bound deliberate
+  work. A local act starts from its own count even if another space has a
+  change waiting. Recording the answer of
   an `agent` run continues the chain from the firing that made the request.
   The server keeps the request and the depth with the waiting evaluation,
   including across a restart. A model or service response starts a new count.

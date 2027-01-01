@@ -521,7 +521,10 @@ impl Live {
             let whole = kept.as_ref().filter(|scan| scan.again);
             let reader = follow.as_ref().is_some_and(|f| !f.changed);
             let original = kept.is_none() && !reader;
-            let depth = follow.as_ref().map_or(0, |f| f.depth.saturating_sub(1));
+            // A fresh scan continues the request of the acting session.
+            // A retry or a follow keeps the depth of its original cause.
+            let hops = cause.as_ref().unwrap_or(&writer).hops;
+            let depth = follow.as_ref().map_or(hops, |f| f.depth.saturating_sub(1));
             let depth = whole.map_or(depth, |scan| scan.depth.max(depth));
             let kept_until = kept.as_ref().map_or_else(now, |scan| scan.deadline);
             let (retained, resumed) = match kept {
@@ -2036,7 +2039,10 @@ impl Live {
         } else {
             let local = local.as_ref().map(|scan| scan.depth);
             let depth = local.or_else(|| remote.as_ref().map(|remote| remote.cause.depth));
-            Passes::after(plan, depth.unwrap_or(0))
+            let hops = person
+                .and_then(|(_, peer)| peer)
+                .map_or(0, |peer| peer.verified.hops);
+            Passes::after(plan, depth.unwrap_or(hops))
         };
         loop {
             for (&id, rule) in &plan.rules {
@@ -2635,7 +2641,7 @@ impl Live {
                                 Input::Issue(
                                     peer,
                                     id,
-                                    marker,
+                                    (marker, depth),
                                     &arg,
                                     &projected.labels,
                                     &presses,
