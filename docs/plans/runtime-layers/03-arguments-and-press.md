@@ -16,15 +16,19 @@ of the guide, for events.
   nobody can tell the difference. Text that code moves keeps its label.
 - A guest frame gets private data in every browser.
 
-**Assumes:**
+**The rule for a reviewed release (CFC §8.12.7)**
 
-- A press also releases that the control was shown, when the limits of that
-  condition are limits of a disclosed value. If a press should release any
-  condition that the presser holds, drop the restriction. If none, a button that
-  exists only while there is a draft cannot post.
-- The audience is part of the signed record. No control has to show it, and `cf`
-  tells the author when no part of the control names it. Otherwise that notice
-  becomes an error.
+- Release the condition that decided whether the control was shown only
+  when every clause of the condition is a clause of a value the control
+  disclosed. Otherwise the condition keeps its label.
+- The signed evidence names the audience. If the audience changes after
+  the press, refuse the event.
+
+**Assumption about the authoring tools**
+
+The control need not display the audience. When it does not name the
+audience, `cf` gives the author a notice. If the control has to display it,
+that notice becomes an error.
 
 ## Today
 
@@ -202,13 +206,13 @@ plan 5 lands first, `exec_core.rs` drops out.
    apply `release` to each disclosed argument, and to `trigger` if each of its
    clauses is a clause of a disclosed value. All other reads keep their labels,
    and the ordinary write check follows. Until change 5 of plan 2, `commit` in
-   both copies of the machine also joins the label of each value that a write
-   replaces (`previous_field_label`). For a disclosed field that still has the
-   displayed value, use the released label there. Without that, a handler that
-   posts a draft and clears it would be refused if the draft was filled from
-   another private field. After change 5b of plan 2, only a draft of type `Text`
-   needs this. The browser predicts with the same function. In
-   `cf test`, `.presses()` releases and `.sends()` does not.
+   both copies of the machine also joins the label of a value that a write
+   replaces, if it is a `Text` or can belong to another person
+   (`observes_replaced`). For a disclosed `Text` that still has the displayed
+   value, use the released label there. Without that, a handler that posts a
+   draft and clears it would be refused if the draft was filled from another
+   private field. The browser predicts with the same function. In `cf test`,
+   `.presses()` releases and `.sends()` does not.
    _Converted:_ the composers under `patterns/`,
    `patterns/examples/cfc-staged-publish` and
    `docs/common/patterns/compiled.md`.

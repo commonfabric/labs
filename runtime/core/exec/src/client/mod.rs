@@ -33,19 +33,21 @@ mod slots;
 pub use slots::BrowserBatch;
 pub mod tab_lists;
 pub mod views;
+mod waiting;
 use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
 pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
-    storage_columns, update_rows, valid_input,
+    storage_columns, unresolved, update_rows, valid_input,
 };
 pub use session::{
     ListChange, ListChanges, ListDelivery, ListPlace, ListStep, ListValue, SessionResult,
     TabChanges, Told, tab_changes,
 };
 pub use tab_lists::{TabLists, TabValues};
+pub use waiting::Wait;
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
@@ -308,10 +310,14 @@ pub struct Submission {
     pub children: Vec<render::Command>,
     pub event: Option<Event>,
 
+    /// Set if the press waits for the answer to an earlier one.
+    pub wait: Option<Wait>,
+
     /// The pending events of the same space that `event` can run before.
     pub independent_of: Vec<Vec<u8>>,
 }
 
+#[derive(Clone)]
 struct SessionOverlay {
     ordinal: u64,
     space: Vec<u8>,
@@ -468,6 +474,8 @@ struct Pending {
     remote_reset: Option<(crate::RowKey, FieldId)>,
     /// The session fields that the handler can write.
     session_writes: PlanKeys<FieldUse>,
+    /// Where the person pressed.
+    control: waiting::Control,
     /// Whether the handler can change anything in the tab, also only its lists.
     changes_tab: bool,
     /// Whether this browser knows what the handler does to the tab. It ran the
@@ -515,8 +523,10 @@ impl Pending {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GestureMode {
     /// Submits the gesture. The page painted `behind` new baselines
-    /// ([`render::Change::Baseline`]) after the person made it.
-    Commit { behind: u32 },
+    /// ([`render::Change::Baseline`]) after the person made it. A press that
+    /// waited has the number that the core gave to it ([`Wait::number`]). For
+    /// every other gesture, `waited` is zero.
+    Commit { behind: u32, waited: u32 },
     /// Resolves a reviewed invocation without submitting it.
     Preview,
 }
@@ -554,6 +564,12 @@ pub struct BrowserCore {
     /// What the page showed of each view before the last new baseline of it.
     earlier: PlanMap<u32, Earlier>,
     trees: slots::Trees,
+    /// Presses that are no event yet, in the order in which they were made.
+    waiting: Vec<waiting::Waiting>,
+    /// Lets no press wait, as in the page of an older build. The tests of the
+    /// server use it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub never_waits: bool,
     pending: Vec<Pending>,
     session_local: Vec<SessionOverlay>,
     // Only paints register templates. Changes queued between paints
@@ -1414,6 +1430,32 @@ impl BrowserCore {
         // events. Until then a failed frame leaves every replay unchanged.
         self.stage_rows(&mut replacement)?;
         let mut pending = Vec::new();
+        // The loop below discards the allocations of rejected events.
+        // First remove their rows from the saved values of later presses.
+        if !self.waiting.is_empty() && (!rejected.is_empty() || !undisclosed.is_empty()) {
+            for entry in &self.pending {
+                if !undisclosed.contains(&entry.id) && !rejected.contains_key(&entry.id) {
+                    if !entry
+                        .dependencies
+                        .iter()
+                        .any(|id| rejected.contains_key(id))
+                    {
+                        continue;
+                    }
+                    rejected.insert(entry.id.clone(), Reason::new(ReasonClass::Dependency));
+                }
+                let mut lost = entry.varied.clone().unwrap_or_default();
+                lost.extend(entry.allocations.keys().copied());
+                for press in &mut self.waiting {
+                    press.forget(
+                        entry,
+                        &plans[&entry.plan].verified(),
+                        &lost,
+                        &self.labels.public(),
+                    );
+                }
+            }
+        }
         for mut entry in std::mem::take(&mut self.pending) {
             if undisclosed.contains(&entry.id) {
                 for overlay in &mut self.session_local {
@@ -1466,6 +1508,11 @@ impl BrowserCore {
                         if answers.contains(&entry.id) {
                             // Replaying on the new baseline can count this press
                             // twice. Keep the tab as it was before it (CLIENT-144).
+                            // A waiting press would reuse the value from before the
+                            // commit, even if the handler cleared it (CLIENT-141).
+                            for press in &mut self.waiting {
+                                press.over |= press.earlier.contains(&entry.id);
+                            }
                             entry.edits.retain(|edit| {
                                 if !edit.is_session(plan) {
                                     return true;
@@ -1504,6 +1551,11 @@ impl BrowserCore {
                             matching::forget_rows(plan, &mut local.edits, &mut lost, &public);
                             rekey_edits(&mut local.edits, &rekeys);
                         }
+                    }
+                }
+                if !lost.is_empty() {
+                    for press in &mut self.waiting {
+                        press.forget(&entry, plan, &lost, &public);
                     }
                 }
                 rekey_edits(&mut entry.edits, &rekeys);
@@ -1548,6 +1600,9 @@ impl BrowserCore {
                 }
                 pending.push(entry);
             }
+        }
+        for press in &mut self.waiting {
+            press.settle(&rejected, &rekeys);
         }
         for (
             id,
@@ -1616,6 +1671,9 @@ impl BrowserCore {
         self.pending = pending;
         self.plans = plans;
         for overlay in finalized {
+            for press in &mut self.waiting {
+                press.follow(&overlay);
+            }
             self.finalize(overlay);
         }
         for (old, new) in replaced {
@@ -1794,7 +1852,15 @@ impl BrowserCore {
         now_ms: f64,
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
-        self.gesture_with(gesture, now_ms, GestureMode::Commit { behind: 0 }, publish)
+        self.gesture_with(
+            gesture,
+            now_ms,
+            GestureMode::Commit {
+                behind: 0,
+                waited: 0,
+            },
+            publish,
+        )
     }
 
     /// A preview resolves a reviewed invocation at the published cut. It
@@ -1812,14 +1878,10 @@ impl BrowserCore {
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
-        let (preview, behind) = match mode {
-            GestureMode::Preview => (true, 0),
-            GestureMode::Commit { behind } => (false, behind),
+        let (preview, behind, waited) = match mode {
+            GestureMode::Preview => (true, 0, 0),
+            GestureMode::Commit { behind, waited } => (false, behind, waited),
         };
-        if preview && (self.painted != Some((self.last_sequence, time)) || !self.staged.is_empty())
-        {
-            return Err(Refusal::Refused);
-        }
         let outdated = || Submission {
             render: RenderBatch {
                 changes: vec![Change::Outdated],
@@ -1827,8 +1889,34 @@ impl BrowserCore {
             },
             ..Default::default()
         };
-        let made = self.baselines.saturating_sub(behind);
-        if !preview {
+        if preview && (self.painted != Some((self.last_sequence, time)) || !self.staged.is_empty())
+        {
+            return Err(Refusal::Refused);
+        }
+        let mut waited = if waited == 0 {
+            None
+        } else {
+            // The press ends with its view.
+            let Some(index) = self.waiting.iter().position(|w| w.number == waited) else {
+                return publish(outdated());
+            };
+            let press = self.waiting.remove(index);
+            // The host comes back when none of these waits any more. It has
+            // given up one that is still here.
+            self.waiting.retain(|w| !press.earlier.contains(&w.id));
+            Some(press)
+        };
+        if waited.as_ref().is_some_and(|w| w.over) {
+            return publish(outdated());
+        }
+        // Check a retry against the row the page shows now. The saved
+        // arguments already describe the row at the original press.
+        let made = if waited.is_some() {
+            self.baselines
+        } else {
+            self.baselines.saturating_sub(behind)
+        };
+        if !preview && waited.is_none() {
             // Gestures arrive in the order in which people made them.
             for earlier in self.earlier.values_mut() {
                 let end = earlier.shown.end;
@@ -1980,6 +2068,27 @@ impl BrowserCore {
             }
             (binding, None)
         };
+        let handler = match binding.target {
+            EventBindingTarget::Handler { handler }
+            | EventBindingTarget::Reviewed { handler, .. } => Some(handler),
+            _ => None,
+        };
+        let control = waiting::Control {
+            instance: gesture.instance.clone(),
+            binding: gesture.binding,
+            plan: source_plan,
+            template: source_template,
+            handler,
+        };
+        if waited.as_ref().is_some_and(|press| {
+            press.subscription != id
+                || press.space != request.space
+                || press.instance != request.instance
+                || press.plan != plan
+                || press.control != control
+        }) {
+            return publish(outdated());
+        }
         let reviewed = matches!(binding.target, EventBindingTarget::Reviewed { .. });
         if preview && !reviewed {
             return Err(Refusal::Refused);
@@ -1990,7 +2099,7 @@ impl BrowserCore {
         // A part that the server draws keeps its tab columns on this connection.
         // Only a locally composed part can apply its edits in the browser.
         let session_local = binding.prediction == Prediction::SessionLocal && !projected;
-        if !session_local && self.pending.len() >= MAX_PENDING {
+        if !session_local && self.pending.len() + self.waiting.len() >= MAX_PENDING {
             return Err(Refusal::Limit);
         }
         let identity = prediction_identity(&self.first_session);
@@ -2006,10 +2115,25 @@ impl BrowserCore {
         } else {
             self.world(&request, &policy)?
         };
+        if let Some(press) = &waited {
+            press
+                .lists
+                .restore(&mut world, &request, &verified, policy.partition);
+        }
+        let next_event = match &waited {
+            Some(press) => press.number,
+            None => self.last_event.checked_add(1).ok_or(Refusal::Limit)?,
+        };
+        let stated = if waited.is_some() || session_local || reviewed {
+            Vec::new()
+        } else {
+            waiting::tab_values(&verified, &world, &self.session_local, &request)
+        };
         let authority = PlanTable::new();
         let bindings = PlanTable::new();
         let mut candidates = Vec::new();
         Replay {
+            through: u64::from(next_event),
             local: &self.session_local,
             request: &request,
             plan: &verified,
@@ -2032,6 +2156,14 @@ impl BrowserCore {
             },
         );
 
+        if let Some(press) = &waited {
+            press.restore(
+                &mut world,
+                &self.session_local,
+                &request,
+                verified.header.lineage,
+            );
+        }
         if session_local && let EventBindingTarget::Handler { handler } = binding.target {
             image::bind_unused(
                 &mut world,
@@ -2068,7 +2200,16 @@ impl BrowserCore {
                 dropped.insert(name.clone(), value);
             }
         }
-        let pressed = self.pressed(&gesture, made);
+        // The trigger and the origins of the arguments belong to the press.
+        // The values of the tab can still change before the event goes out.
+        let saved = waited
+            .as_mut()
+            .map(|press| std::mem::take(&mut press.provenance));
+        let pressed = if saved.is_none() {
+            self.pressed(&gesture, made)
+        } else {
+            None
+        };
         if let Some(pressed) = &pressed
             && !preview
         {
@@ -2088,7 +2229,7 @@ impl BrowserCore {
                 &authority,
             )
         });
-        let fields = prediction::arguments(
+        let mut fields = prediction::arguments(
             &browser,
             &gesture,
             source_binding,
@@ -2105,6 +2246,18 @@ impl BrowserCore {
             &mut self.labels,
             &mut observed,
         )?;
+        if let Some(press) = &waited {
+            if (press.shown.iter()).any(|(number, shown)| {
+                waiting::shows(*number, &press.sent, &fields, row.as_ref())
+                    .is_none_or(|now| *now.value != *shown.value)
+            }) {
+                return publish(outdated());
+            }
+            // An argument that depends on the space stays what the page showed.
+            if let Value::Record(shown) = &*press.argument.value {
+                fields.clone_from(shown);
+            }
+        }
         // A checked directory view can omit durable state from the browser.
         // As with unbound wishes, only the server can resolve that state.
         let remote = match binding.target {
@@ -2168,20 +2321,148 @@ impl BrowserCore {
             &args[0],
         )
         .map_err(|_| Refusal::Refused)?;
-        let next_event = self.last_event.checked_add(1).ok_or(Refusal::Limit)?;
         let ordinal = u64::from(next_event);
         // Cores sharing a session count gestures independently. The host
         // assigns each mount a distinct subscription for the session's life.
         // Number its namespace from zero for the default subscription (1).
-        let mut event_id = browser.id.clone();
-        event_id.extend_from_slice(&next_event.to_le_bytes());
-        event_id.extend_from_slice(&id.wrapping_sub(1).to_le_bytes());
+        let event_id = if let Some(press) = &waited {
+            // A reconnect can have changed the session. Other waiting
+            // presses still name this one by the ID that the host received.
+            press.id.clone()
+        } else {
+            let mut id_bytes = browser.id.clone();
+            id_bytes.extend_from_slice(&next_event.to_le_bytes());
+            id_bytes.extend_from_slice(&id.wrapping_sub(1).to_le_bytes());
+            id_bytes
+        };
         // The owning-row identifier must also fit the event, site and ordinal.
         if event_id.len() + 4 + 32 + 8 > MAX_IDENTIFIER_BYTES {
             return Err(Refusal::Limit);
         }
-        let mut known = false;
         let mut session_fields = binding.session_reads.clone();
+        // The plan of the page has the handler unless a verb leads to another.
+        let own = route
+            .is_none_or(|target| target == plan)
+            .then_some(match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            })
+            .flatten();
+        let bound = Bound {
+            world: &world,
+            known: remote.is_none(),
+            home: request.space == session.home_space(),
+        };
+        // Text and other entries go out in the order in which they are made.
+        let entry = matches!(
+            gesture.event_type.index_key(),
+            b"input" | b"change" | b"cf-input" | b"cf-change"
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let entry = entry || self.never_waits;
+        if !session_local
+            && !reviewed
+            && !entry
+            && !(self.pending.is_empty() && self.waiting.is_empty())
+        {
+            let first = waited.is_none();
+            let mut press = waited.unwrap_or_else(|| {
+                let mut read: Vec<_> = session_fields.iter().cloned().collect();
+                let mut writes = Vec::new();
+                if let Some(id) = own {
+                    let def = &verified.handlers[&id];
+                    read.extend(session_reads(&verified, def, &policy).iter().cloned());
+                    waiting::queried(&verified, &policy, def, &mut read);
+                    writes.extend(session_writes(&verified, def).iter().cloned());
+                }
+                waiting::Waiting {
+                    provenance: Default::default(),
+                    id: event_id.clone(),
+                    subscription: id,
+                    space: request.space.clone(),
+                    instance: request.instance.clone(),
+                    plan,
+                    number: next_event,
+                    control: control.clone(),
+                    view: (!forwarded && parent_handler.is_none())
+                        .then(|| child_plan.executable().templates[&source_template].view),
+                    sent: waiting::sent(
+                        &child_plan,
+                        source_template,
+                        control.binding,
+                        source_binding,
+                    ),
+                    argument: args[0].clone(),
+                    shown: Vec::new(),
+                    values: stated,
+                    lists: Default::default(),
+                    read,
+                    writes,
+                    footprint: own.and_then(|handler| {
+                        Footprint::of_handler(&verified, plan, &request.instance, handler, &bound)
+                    }),
+                    earlier: Vec::new(),
+                    repeats: None,
+                    over: false,
+                }
+            });
+            let (earlier, open) = self.waits_for(&verified, &policy, &press);
+            if !earlier.is_empty() {
+                // The first look decides what the person saw and typed.
+                if first {
+                    press
+                        .lists
+                        .keep(&verified, &policy, &self.session_local, &request);
+                    for number in open {
+                        if let Some(shown) =
+                            waiting::shows(number, &press.sent, &fields, row.as_ref())
+                        {
+                            press.shown.push((number, shown.clone()));
+                        }
+                    }
+                }
+                if press.repeats.is_none() {
+                    let events = (self.pending.iter())
+                        .map(|event| (&event.id, &event.control, event.args.first()));
+                    let others = (self.waiting.iter())
+                        .map(|other| (&other.id, &other.control, Some(&other.argument)));
+                    press.repeats = (events.chain(others))
+                        .find(|(id, place, sent)| {
+                            earlier.contains(id)
+                                && **place == control
+                                && sent.is_some_and(|sent| *sent.value == *args[0].value)
+                        })
+                        .map(|(id, ..)| id.clone());
+                }
+                press.earlier.clone_from(&earlier);
+                press.provenance = saved.unwrap_or_else(|| {
+                    self.provenance(
+                        pressed,
+                        &gesture,
+                        binding,
+                        row.as_ref(),
+                        &fields,
+                        &Default::default(),
+                    )
+                });
+                let reply = publish(Submission {
+                    wait: Some(Wait {
+                        subscription: id,
+                        number: next_event,
+                        id: event_id,
+                        repeats: press.repeats.is_some(),
+                        earlier,
+                    }),
+                    ..Default::default()
+                })?;
+                let at = (self.waiting.iter().position(|w| w.number > next_event))
+                    .unwrap_or(self.waiting.len());
+                self.waiting.insert(at, press);
+                self.last_event = self.last_event.max(next_event);
+                return Ok(reply);
+            }
+        }
+        let mut known = false;
         let mut edits = vec![];
         let mut handler = None;
         let mut confirmed_mixed = None;
@@ -2333,11 +2614,6 @@ impl BrowserCore {
                     if verified.relations[&key.relation].fields[field].storage
                         == StorageClass::Presence)
             });
-        let bound = Bound {
-            world: &world,
-            known: remote.is_none(),
-            home: request.space == session.home_space(),
-        };
         let event = if session_local {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
                 return Err(Refusal::Refused);
@@ -2506,6 +2782,7 @@ impl BrowserCore {
                     session_writes: own
                         .map(|id| session_writes(&verified, &verified.handlers[&id]))
                         .unwrap_or_default(),
+                    control,
                     changes_tab: own.is_some_and(|id| {
                         writes_session(&verified, &verified.handlers[&id], &world)
                     }),
@@ -2531,7 +2808,13 @@ impl BrowserCore {
                 &payload,
             );
             Some(Event {
-                provenance,
+                provenance: match saved {
+                    Some(mut original) => {
+                        original.fields = provenance.fields;
+                        original
+                    }
+                    None => provenance,
+                },
                 subscription: id,
                 id: event_id,
                 space: request.space,
@@ -2581,6 +2864,7 @@ impl BrowserCore {
                 render: render.roots,
                 children: render.children,
                 event,
+                wait: None,
                 independent_of,
             })
         };
@@ -2601,7 +2885,7 @@ impl BrowserCore {
             self.pending.pop();
         }
         let reply = result?;
-        self.last_event = next_event;
+        self.last_event = self.last_event.max(next_event);
         Ok(reply)
     }
 
@@ -2870,6 +3154,7 @@ impl BrowserCore {
         #[cfg(test)]
         self.reconcile_local_models();
         self.presence.retain(|(sub, _), _| *sub != id);
+        self.waiting.retain(|press| press.subscription != id);
         let mut retired = PlanSet::new();
         self.pending.retain(|event| {
             if event.subscription == id || event.dependencies.iter().any(|id| retired.contains(id))
@@ -3123,11 +3408,15 @@ impl BrowserCore {
     }
 
     // A finalized session owns current row state, independent of pending capacity.
-    fn finalize(&mut self, mut overlay: SessionOverlay) {
+    fn finalize(&mut self, overlay: SessionOverlay) {
+        Self::apply_answer(&mut self.session_local, overlay);
+    }
+
+    fn apply_answer(local: &mut Vec<SessionOverlay>, mut overlay: SessionOverlay) {
         if overlay.edits.is_empty() {
             return;
         }
-        for current in &mut self.session_local {
+        for current in &mut *local {
             if current.belongs(&overlay.space, &overlay.instance, overlay.lineage) {
                 if current.ordinal > overlay.ordinal {
                     overlay.edits.retain(|edit| !current.replaces(edit));
@@ -3136,9 +3425,9 @@ impl BrowserCore {
                 }
             }
         }
-        self.session_local.retain(|state| !state.edits.is_empty());
+        local.retain(|state| !state.edits.is_empty());
         if !overlay.edits.is_empty() {
-            self.session_local.push(overlay);
+            local.push(overlay);
         }
     }
 
@@ -3173,6 +3462,7 @@ impl BrowserCore {
             });
             if let Ok((session, mut world)) = state {
                 Replay {
+                    through: u64::MAX,
                     local: &self.session_local,
                     request: &request,
                     plan: &installed.verified(),
@@ -3467,6 +3757,8 @@ type RecordReplay<'a> =
 /// Each replay starts from an authenticated snapshot. A failed dependency
 /// suppresses later predictions in the same pass.
 struct Replay<'a> {
+    /// A press that waited sees only the edits of the tab up to that press.
+    through: u64,
     local: &'a [SessionOverlay],
     request: &'a BrowserSubscription,
     plan: &'a crate::VerifiedPlan<'a>,
@@ -3721,20 +4013,11 @@ fn seconds(now_ms: f64) -> Result<i64, Refusal> {
 fn session_writes(plan: &ExecutablePlan, def: &HandlerDef) -> PlanKeys<FieldUse> {
     let effects = &def.effects;
     let mut writes = effects.writes.iter().cloned().collect::<Vec<_>>();
-    for (param, fields) in &effects.writes_through_parameters {
-        let input = def.state.get(param).and_then(|id| plan.inputs.get(id));
-        let Some(TypeDef::Reference {
-            kind: RefKind::Writable { row_type, .. } | RefKind::RowRef { row_type },
-        }) = input.and_then(|input| plan.types.get(input.ty.0 as usize))
-        else {
-            continue;
-        };
-        for (&relation, target) in &plan.relations {
-            if target.row_type == *row_type {
-                writes.extend(fields.iter().map(|&field| FieldUse { relation, field }));
-            }
-        }
-    }
+    writes.extend(waiting::through(
+        plan,
+        def,
+        &effects.writes_through_parameters,
+    ));
     writes
         .into_iter()
         .filter(|field| plan.relations[&field.relation].scope == Scope::PerSession)

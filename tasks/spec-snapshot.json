@@ -1,5 +1,5 @@
 {
-  "specsCommit": "1ff59ebb071a8ddef9c63242c665c6cf914189f7",
+  "specsCommit": "4479954b7cab3b3f35dbee62a3c05136e1b172d1",
   "sections": [
     "1",
     "1.1",
@@ -677,6 +677,7 @@
     "18.2.7",
     "18.3",
     "18.3.1",
+    "18.3.1.1",
     "18.3.2",
     "18.3.3",
     "18.3.4",
@@ -1516,6 +1517,12 @@
       "section": "10.1",
       "name": "to_city",
       "sha256": "9627b07e0e383b717b97e685316f2892239f8f9332678aec30ca4903442be1ce"
+    },
+    {
+      "file": "18-runtime-implementation-profiles.md",
+      "section": "18.3.1.1",
+      "name": "acceptsStoredCommand",
+      "sha256": "1a6faf0bca06b151248106c0c0e41eae934480f5eade60c18052719fe57ce752"
     },
     {
       "file": "18-runtime-implementation-profiles.md",

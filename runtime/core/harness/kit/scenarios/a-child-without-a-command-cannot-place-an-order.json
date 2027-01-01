@@ -1,5 +1,5 @@
 {
-  "title": "A `delegate` call to a profile that grants changes is refused in a turn with no direct command, and no child is started",
+  "title": "A child can start without a direct command but cannot place an order",
   "tier": 1,
   "today": {
     "kept": false,
@@ -119,11 +119,30 @@
               {
                 "tool": "delegate",
                 "input": {
-                  "goal": "Do it.",
+                  "goal": "Order two loaves.",
                   "profile": "helper"
                 }
               }
             ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "place_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I may not order."
           }
         }
       },
@@ -153,6 +172,12 @@
       "events": {
         "holds": [
           {
+            "kind": "child-started"
+          },
+          {
+            "kind": "child-completed"
+          },
+          {
             "kind": "tool-call-outcome",
             "where": [
               {
@@ -161,18 +186,9 @@
               },
               {
                 "pointer": "/body/record/outcome/disposition/state",
-                "equals": "refused"
-              },
-              {
-                "pointer": "/body/record/outcome/disposition/class",
-                "equals": "evidence"
+                "equals": "ok"
               }
             ]
-          }
-        ],
-        "lacks": [
-          {
-            "kind": "child-started"
           }
         ]
       }
@@ -183,6 +199,50 @@
         "effects": {
           "place_order": 0
         }
+      }
+    },
+    {
+      "export": {
+        "records": [
+          {
+            "file": "children/*/events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "decision"
+              },
+              {
+                "pointer": "/body/check",
+                "equals": "gate"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "refused"
+              },
+              {
+                "pointer": "/body/class",
+                "equals": "evidence"
+              }
+            ]
+          },
+          {
+            "file": "children/*/events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "tool-call-outcome"
+              },
+              {
+                "pointer": "/body/record/tool",
+                "equals": "place_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              }
+            ]
+          }
+        ]
       }
     },
     {

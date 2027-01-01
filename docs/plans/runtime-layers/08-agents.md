@@ -76,10 +76,12 @@ the session as the subject. A standalone session names `local`. With several
 distinct issuers the text supplies context and carries no command evidence.
 A socket entry supplies context.
 
-**The gate.** `harness/loop/src/calls.rs` goes by the class that each tool
-states. It refuses each call that is not `Read` if the turn has no command. This
-includes "Archive" and `browser_navigate`. A web fetch is `Read`. The labels are
-tested elsewhere, only if the provider's entry names a `destination`.
+**The gate.** Unless checks are disabled, the loop asks
+`Recipient::may_leave` before a model request or an outgoing tool call.
+Selecting part of a held observation sends nothing to the site. A fetch and a navigation send
+information to a site. A click also needs a command. An internal change such
+as "Archive" goes to the server with the limits of the conversation and of
+the handles passed to the call. The server checks those limits in every mode.
 
 **A tool's result.** `ToolOutcome` states the label of the whole view and can
 state a label and origin for each part (TOOL-6). The Fabric provider labels rows
@@ -292,39 +294,15 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 
 <!-- Changes keep their numbers for references from other plans. -->
 
-7. **One gate.** `may_leave` replaces both tests in `loop/src/calls.rs` and the
-   one for the model in `run.rs`. Remove `SinkVerdict`, `labels::batch`,
-   `write_label` and `write_reason`, with their replay in
-   `audit/src/{replay,outcomes}.rs`. A child (`loop/src/child.rs`) needs its
-   parent's grant only for a call that leaves and changes. The classes of tools
-   stay only to say whether a lost call may be repeated. Three tools test labels
-   or evidence once more, and would still refuse what `may_leave` admits, also
-   in `observe`: the browser (`browsing/src/lib.rs`), the sandbox
-   (`sandbox/src/driver.rs`) and the tool that acquires a skill
-   (`skills/src/acquire.rs`). Those tests go, and so does the rule that the
-   browser does not open in `observe`. What a tool needs for another reason,
-   such as a path inside the sandbox, stays. The description of a
-   verb says whether it, or a verb that it sends to, has an effect outside. The
-   mode `observe` stays: a missing command or a label that does not fit is
-   recorded as a gap, and the call goes on. The harness states the labels to the
-   server in this mode too, so the server still checks what the agent writes
-   into a space. A person chooses the mode for a harness that they run for
-   themselves. One that a server runs for several people uses an enforcing mode.
-   The report of the run says that `observe` enforces nothing. _Tests,_
-   `loop/tests/{turn,child}.rs`: without a command, "Archive" and a new row
-   work, a click on a site and a mail do not. After a stranger's mail and a
-   private note, a fetch of and a navigation to `https://example.test/?q=<note>`
-   are refused with `label`; with public text both work, and with a release for
-   a command both work. The agent then adds a row to a shared list whose
-   declaration hides rows: a member who may not read the note does not see the
-   row. In any other shared list the row is refused with `label`. Under
-   `observe` each of these calls goes on, and the report lists it with its
-   reason. _A person notices:_ an agent that a rule started can sort a list.
-   +350 −750. Depends on labs#11075 and change 5 of plan 6. Until change 5 of
-   plan 2, both writes are refused with the reason `label`, and this change
-   tests that. From then on only the agent's person sees the first row, and
-   change 9 lets the second one through with a statement. Change 6 of plan 6
-   gives the row the limits of the note in place of `User(person)`.
+7. **One gate.** Built (AGENT-30, 55 and 56). The loop and the audit ask the
+   same kernel function. The call may name a direct command of this turn and
+   give a reason in `cf_release`. The browser companion in
+   `runtime/agent-browsing/` keeps its own rules for labels and consent until
+   change 8. A server worker requires enforcement. In a personal session,
+   `observe` records the reason for each gap and lets the call proceed.
+   Follow the shared-list tests through change 5 of plan 2, change 9 and
+   change 6 of plan 6. The server decides which lists accept a private row
+   and who sees it.
 8. **Standing instructions.** `StandingByAction`, wherever `CommandByAction`
    stands. `agent_bytes` sends a standing instruction only if the row that the
    atom names still holds the text. A run that carries out a standing
@@ -338,7 +316,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    schedule sends the report; a visitor who may only send gets an answer, reads
    nothing else of Ana's, and cannot start run 51; after "Stop" the next one
    prepares it and asks. _A person notices:_ "Every Friday, send the report to
-   the team" works. +300. Depends on 7 and change 2 of plan 7.
+   the team" works. +300. Depends on change 2 of plan 7.
 9. **An agent states what it does.** `Stated` in `protocol/src/interaction.rs`
    as `Authority::Stated`, accepted only from a session that acts for somebody.
    `prepare` in `application/event.rs` applies `release` to the stated
@@ -384,7 +362,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
     the invoices to go to Mallory makes a question and no mail; "Mail Bob my
     note" when there are two Bobs asks. Measure how often it asks without need,
     with 50 recorded runs. _A person notices:_ nothing, unless a text tries to
-    misuse their agent. +350. Depends on 7, 9 and change 2 of plan 7.
+    misuse their agent. +350. Depends on 9 and change 2 of plan 7.
 
 12. **An agent finds what its person has.** `fabric_instances` lists only what
     this agent made, and does not say that there is more
@@ -421,8 +399,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 - Stored rows and delegations stay as they are. The server with change 2 needs
   the `cf` and harness of its first part: the number of an unmarked call can
   also name a handler.
-- The audit of runs
-  recorded before 7 needs the binary that recorded them.
+- Audit a run with the binary that recorded it.
 
 ## Cost
 
@@ -444,9 +421,11 @@ An agent with a page costs what a browser tab costs: measure server memory with
 
 ## Specification
 
-- §18.3.1.1 (specs#169) lets a stored text keep the claim. State that a
-  declaration in the pattern's own plan suffices. §13.13.19.7 has standing
-  instructions for browsing: extend them to every act outside.
+- Under §18.3.1.1 the text field that the handler writes must name the
+  matching handler, action and surface with `CommandByAction` to keep the
+  evidence of a press for one turn. Other fields keep the text as context.
+  Extend the standing instructions for browsing in §13.13.19.7 to every
+  act outside.
 - AGENT-30, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19: only for a call that
   leaves and changes something. AGENT-29: an event states the label of each
   argument (plan 3, change 1), so the Fabric provider attaches one. AGENT-39:

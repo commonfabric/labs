@@ -267,6 +267,7 @@ pub(super) struct Called {
     pub handler: HandlerId,
     pub role: Role,
     pub run: Run,
+    pub given: super::calls::Given,
     pub disposition: Disposition,
     pub observation: Option<ObservationLabel>,
 }
@@ -370,10 +371,11 @@ impl Execution<'_> {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         };
         let sender = &participants[from];
-        // A merge could not send the call again.
-        if sender.installed.branch.is_some() {
-            return Err(ReasonClass::Unsupported(Unsupported::Branch));
-        }
+        let branch = sender
+            .installed
+            .branch
+            .as_ref()
+            .map(|(view, _)| view.branch_id);
         let decided = labels
             .join_ids(&entry.label, &target.label)
             .map_err(unlabeled)?;
@@ -393,10 +395,8 @@ impl Execution<'_> {
                 .ok_or(ReasonClass::NotFound)?;
             creation = Some((owner, child, sent.staged));
         }
-        // `outgoing` sends a call to another space if the event does nothing else.
-        if let Some(to) = self.foreign_instance(calls.known, id)
-            && to.space != live.core.space_id()
-        {
+        // Only calls within this space join the caller's overlay.
+        if self.outgoing_target(calls.known, id)?.is_some() {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         }
         let contract_verb = sender
@@ -410,10 +410,11 @@ impl Execution<'_> {
         let passed = live
             .member_owner_with(
                 peer,
-                &live.path_reader(peer, None),
+                &live.path_reader(peer, branch),
                 *id.as_bytes(),
                 &contract_verb.name,
                 creation,
+                branch,
             )
             .map_err(|error| match error {
                 AdminError::Refused(class) => class,
@@ -536,7 +537,7 @@ impl Execution<'_> {
             )?;
         }
         self.show_argument(calls, (live, peer), part, handler, &mut argument, labels)?;
-        self.admit_calls(plan, handler, &mut part.world, labels);
+        self.admit_calls(plan, handler, &mut part.world, labels)?;
         part.lenders.extend(self.lend(
             actor,
             (plan, handler),
@@ -572,6 +573,7 @@ impl Execution<'_> {
         }
         let edits = self.edits_since(plan);
         evaluator.text_edits = Some(&edits);
+        let mut given = super::calls::Given::new(&argument);
         let mut args = vec![argument];
         for &input in plan.handlers[&handler].state.values() {
             let value = match part.home_inputs.get(&input) {
@@ -588,7 +590,9 @@ impl Execution<'_> {
                 let observation = observed(labels, calls.viewer, &args[0].label);
                 return Ok(Delivered::Refused(refusal, observation));
             }
-            args.push(value.map_err(|error| self.notes.unread(world, error.into()))?);
+            let value = value.map_err(|error| self.notes.unread(world, error.into()))?;
+            given.add(plan, input, &value, world.inputs.get(&input), false);
+            args.push(value);
         }
         let (execution, observation) = evaluator.invoke_labeled(
             handler,
@@ -653,6 +657,7 @@ impl Execution<'_> {
             handler,
             role,
             run,
+            given,
             disposition,
             observation,
         })))
@@ -673,19 +678,26 @@ impl Execution<'_> {
     ) -> Result<Participant<'static>, ReasonClass> {
         let mut execution = live.execution();
         execution.creation = creation;
+        execution.replaying = self.replaying;
         let mut projection = execution
             .composed(
                 peer,
                 &installed,
                 labels,
                 &Trail::new(id),
-                ProjectionFor::Handler(calls.written),
+                ProjectionFor::Handler(PrincipalId(calls.event.principal), calls.written),
             )
             .ok_or(ReasonClass::Policy)?;
         *labels = std::mem::take(&mut projection.labels);
         let (mut caller, _) = projection.policy.session(&projection.session, 0, labels)?;
         if let Input::Call(call) = calls.input {
             caller.bind_session_key(call.session_key.into());
+        } else if let Input::Verb(_, _, _, Origin::Replay { signer, .. }) = calls.input {
+            if let Some(key) = signer {
+                caller.bind_session_key(did(&key).as_str().into());
+            } else {
+                caller.clear_session_key();
+            }
         } else if peer.detached {
             caller.clear_session_key();
         } else {
@@ -771,10 +783,10 @@ impl Execution<'_> {
             std::mem::take(&mut part.world),
             calls.revision,
         );
-        let trail = Trail::outside();
+        let trail = Trail::argument(&part.installed);
         let mut protected = BTreeMap::new();
         for (id, interface) in edges {
-            let target = self.foreign_instance(calls.known, id);
+            let target = self.foreign_instance(calls.known, id)?;
             let mut audience = labels.public();
             let shown = live.project_handle(
                 peer,

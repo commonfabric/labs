@@ -191,9 +191,11 @@ a list of people given as an input. Passing a reference unchanged into a
 conditional arm or back to the start of a loop does not count as a use. Reading
 the field counts even when the handler discards the result.
 
-An input that requires integrity (LABEL-93) keeps its binding, and so does a row
-that the handler captures. The compiler derives the handler's effects and binds
-its verbs after assigning the remaining slots.
+A row that the handler captures keeps its binding. A handler has no input for a
+member of an instance: it reads the member through the reference when its code
+gets there. A call of `isUnavailable` or `isSyncing` about a member of an
+instance checks its availability without reading its value. The compiler derives
+the handler's effects and binds its verbs after assigning the remaining slots.
 
 ## Handler draws and display properties
 
@@ -414,10 +416,8 @@ Topics UI files a batch, selects a topic, posts a reply, and filters the
 displayed topics.
 
 The Topics `setSearch` handler changes a private query and a public mode
-atomically. The prior query label affects admission of the mode write, so the
-native test checks that the executor refuses this batch. It checks the search
-projection separately with a saved query and mode. The UI entry changes these
-inputs in separate handlers.
+atomically. The native test checks the search projection after the handler
+stores both values. The UI entry changes these inputs in separate handlers.
 
 ## Composite fixtures
 
@@ -516,8 +516,8 @@ request.
   normal completion's `admission` maps staged write indices to the kernel's
   verdicts with the final observations, including on early return. A fault
   abandons the batch and has no admission entries. The emitted verdict stays
-  live when the final label can change the result, including when overwrites
-  with different ceilings share a batch. Without a path history the compiler
+  live when the final label can change the result, including when a write can
+  depend on the value it replaces. Without a path history the compiler
   conservatively considers the final branch and all staged operands together.
 - The kernel compares the fixed parts of declared confidentiality labels.
   `Allowed` and `Refused` describe these pairs on the paths considered. A known

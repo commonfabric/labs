@@ -2109,7 +2109,7 @@ fn guarded_copy(body: &Block, slot: ValueId) -> Option<ValueId> {
 
 /// Maps a block-local slot to its instruction position and operation.
 /// Only instructions with a result allocate a slot after the parameters.
-fn producer(body: &Block, slot: ValueId) -> Option<(usize, &Operation)> {
+pub(super) fn producer(body: &Block, slot: ValueId) -> Option<(usize, &Operation)> {
     let index = (slot.0 as usize).checked_sub(body.parameters.len())?;
     body.instructions
         .iter()
@@ -2120,7 +2120,7 @@ fn producer(body: &Block, slot: ValueId) -> Option<(usize, &Operation)> {
 }
 
 /// Recognizes a singleton array constructed immediately before the exit.
-fn single_record(body: &Block, slot: ValueId) -> Option<ValueId> {
+pub(super) fn single_record(body: &Block, slot: ValueId) -> Option<ValueId> {
     let (at, Operation::ArrayNew { elements }) = producer(body, slot)? else {
         return None;
     };
@@ -2296,6 +2296,21 @@ pub(super) fn guarded_editor(
 /// A bound singleton is available for local reads. A delivered window
 /// does not establish that the browser holds an entire stored relation.
 fn local_inputs(plan: &ExecutablePlan, policy: &BrowserPolicy, query: &QueryDef) -> bool {
+    // A delivered query can also read a call whose state only the server
+    // knows. The query does not list that relation among its inputs.
+    if !plan.rules.is_empty()
+        && plan
+            .reachable(query.dependencies(plan).functions)
+            .is_none_or(|functions| {
+                functions.iter().any(|id| {
+                    plan.functions[id.0 as usize]
+                        .body
+                        .contains_op(|op| matches!(op, Operation::Issue { .. }))
+                })
+            })
+    {
+        return false;
+    }
     query.inputs.iter().all(|input| match input {
         ViewInput::Relation { relation } => plan.relations[relation].scope == Scope::PerSession,
         ViewInput::Binding { input } => policy.inputs.contains_key(input),

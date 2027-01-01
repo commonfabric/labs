@@ -13,7 +13,7 @@ how they were made.
 - [x] Step 2: draw choices, ticks, new rows and removed rows at once
 - [x] Step 3: time in a new row
 - [x] Step 4: handlers that read a whole list
-- [ ] Step 5: long lists, with a design of its own
+- [ ] Step 5: long lists, in [Keep the rows in the browser](client-row-store.md)
 
 ## What a person sees
 
@@ -314,8 +314,8 @@ the row read (support rows, CLIENT-49). The browser computes the row again and
 changes the finished view: replaces the row, removes it or adds a new one. Where
 the order or the filter needs more, the list waits for the answer.
 
-This is the largest piece of work here. It needs its own design with
-measurements before code. The comments of a topic are not on the page before the
+This is step R6 of [Keep the rows in the browser](client-row-store.md), which has
+the design and the measurements. The comments of a topic are not on the page before the
 topic is open, so they come with the answer in any case.
 
 ## When the server decides otherwise
@@ -345,8 +345,8 @@ that the person may not read: not from its kind, a `null`, its length, or the
 branch that the handler would take. Then a person learns only that there is
 something that they may not read. The owner accepted that on December 25, 2026
 ([Decisions](#decisions)). The CFC specification does not state it yet, so step
-5 needs a specs pull request that does, before its code. It also needs its own
-design with measurements.
+5 needs a specs pull request that does, before its code (R6.0 of
+[Keep the rows in the browser](client-row-store.md)).
 
 Steps 1 and 5 each get a test with two states that differ only in the hidden
 value. The person's page receives the same bytes in both, and the same controls

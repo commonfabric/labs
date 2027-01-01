@@ -721,8 +721,9 @@ computation never receives an unavailable value as if it were data.
 - **VIEW-84.** A handler is not run while its event, or a state input that
   its code uses, is unavailable. Its event is refused, with the reason and
   the input named as LABEL-50 allows. An input that the handler's state type
-  lists and its code never uses decides nothing, except as LABEL-93 says for
-  required integrity. A derived relation stores no row for an unavailable
+  lists and its code never uses decides nothing. A handler reads a member of an
+  instance when its code gets there, and its event is refused then if the member
+  is unavailable. A derived relation stores no row for an unavailable
   result, except as VIEW-85 says for an interface relation, and keeps the
   reason beside the view, so a transient reason
   writes nothing durable.
@@ -1017,7 +1018,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   The server keeps the request and the depth with the waiting evaluation,
   including across a restart. A model or service response starts a new count.
   A change that wakes a rule in another space passes its number on, so a
-  chain through several spaces has the same limit. An evaluation reads the
+  chain through several spaces has the same limit. A chain of calls between
+  spaces counts one step per crossing. The server records the count with the
+  call, so a restart cannot start the count over. A call past the limit
+  receives `budget`. An evaluation reads the
   last state of every space that it watches. If changes of other spaces wait,
   it counts from the least number among the change it runs for, the earlier
   ones of the same space that this change replaced, and those that arrived

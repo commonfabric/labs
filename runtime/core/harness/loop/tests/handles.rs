@@ -888,7 +888,14 @@ async fn agent_37_a_referent_returned_again_with_a_higher_label_keeps_its_handle
 #[tokio::test]
 async fn a_request_handle_is_bound_to_its_recorded_input_across_retries() {
     use harness_records::{CallerRecord, RawJson};
-    let world = World::new(profile(), tools());
+    let find = tool_with(descriptor("find", ToolEffect::Read), |_| {
+        let mut result = found(IDENTITY);
+        result.referents[0].label = Some(secret("alice"));
+        Ok(result)
+    });
+    let mut owner = profile();
+    owner.ceiling = secret("alice");
+    let world = World::new(owner, vec![find]);
     let mut request = world.request("request");
     let note = referent(IDENTITY);
     request.idempotency_key = Some("cf-request:notes".into());
@@ -902,6 +909,17 @@ async fn a_request_handle_is_bound_to_its_recorded_input_across_retries() {
     assert!(mint("note", referent("of:another")).is_err());
     let first = mint("note", note.clone()).unwrap();
     assert_eq!(first, mint("note", note.clone()).unwrap());
+    world
+        .script
+        .push([calls(&[("find", json!({}))]), says("found")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "find it")])
+        .await;
+    let saved = world.store.handles(&session).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].handle, first);
+    assert_eq!(saved[0].initial.as_ref().unwrap().label, note.label);
+    assert_eq!(saved[0].referent.label, Some(secret("alice")));
     let regular = world.open("regular").await;
     assert!(
         world

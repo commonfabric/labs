@@ -134,8 +134,8 @@ pub struct Failure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Check {
-    /// The gate: whether a call that is not a read has the authority of a
-    /// direct command (AGENT-30).
+    /// Whether the recipient may receive the inputs and a direct command
+    /// authorizes the outside change (AGENT-30, AGENT-56).
     Gate,
     /// Whether a label is within a ceiling (AGENT-27, AGENT-39, AGENT-40,
     /// AGENT-50).
@@ -520,8 +520,7 @@ pub struct ToolCallRecord {
     /// The decisions of the gate and of the check of the outcome's label.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<Decision>,
-    /// The `delegate` call of the parent's run that started this run, for a
-    /// call of a child that is not a read (AGENT-55).
+    /// The parent's `delegate` call that started this child run (AGENT-55).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegate: Option<CallId>,
     /// The receipts the call supplied, by name. A run resumed from the log
@@ -579,6 +578,15 @@ pub struct HeldValue {
     pub content: Content,
 }
 
+/// What a request or a parent supplied before a later return changed
+/// the handle's label. An absent label means the input was incomplete.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HandleInput {
+    /// The label supplied with the handle, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Label>,
+}
+
 /// One entry of a session's handle table (AGENT-37).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HandleEntry {
@@ -588,6 +596,9 @@ pub struct HandleEntry {
     pub referent: Referent,
     /// How the session came to hold it.
     pub source: HandleSource,
+    /// The original input when its label has since changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial: Option<HandleInput>,
     /// The value it names, where the session holds the value itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<HeldValue>,
@@ -793,14 +804,4 @@ pub struct TerminalReport {
     /// What the run read (TOOL-6).
     #[serde(default, skip_serializing_if = "ReportedSources::is_empty")]
     pub sources: ReportedSources,
-}
-
-/// Policy codes shared by the command gate and independent replay.
-pub mod write_reason {
-    pub const FITS: &str = "cfc_enforce_explicit_write_fits_sink";
-    pub const EXCEEDS: &str = "cfc_enforce_explicit_write_exceeds_sink";
-    pub const UNKNOWN: &str = "cfc_enforce_explicit_write_label_unknown";
-    pub const DIRECT: &str = "cfc_enforce_explicit_requires_direct_command";
-    pub const OBSERVED: &str = "cfc_observe_write_fits_sink";
-    pub const WARNING: &str = "enforce-strict would refuse this write without a direct command.";
 }

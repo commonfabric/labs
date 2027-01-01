@@ -13,26 +13,20 @@ type Connection = Arc<Mutex<SessionColumns>>;
 /// Charge keys, class IDs and decoded values across all spaces on a socket.
 const SESSION_BYTES: usize = 1024 * 1024;
 
-pub(crate) fn fits<'a>(
-    columns: &Connection,
-    writes: impl IntoIterator<Item = &'a SessionColumns>,
-) -> bool {
-    let changes = writes.into_iter().flatten().collect::<BTreeMap<_, _>>();
-    if changes.is_empty() {
-        return true;
-    }
-    let current = columns.lock().expect("session columns");
-    let values = current
-        .iter()
-        .filter(|(key, _)| !changes.contains_key(key))
-        .map(|(_, v)| v)
-        .chain(changes.values().copied());
-    values.fold(0usize, |bytes, value| {
-        bytes.saturating_add(size_of::<Key>() + size_of::<u32>() + value.value.decoded_bytes())
-    }) <= SESSION_BYTES
+type WeakColumns = std::sync::Weak<Mutex<SessionColumns>>;
+
+#[derive(Default)]
+struct Connections {
+    live: Vec<WeakColumns>,
+    /// Pending values belong to the connection until the last answer.
+    waiting: Vec<(WeakColumns, u64, WeakColumns)>,
 }
 
-type Connections = Vec<std::sync::Weak<Mutex<SessionColumns>>>;
+impl Connections {
+    fn is_empty(&self) -> bool {
+        self.live.is_empty() && self.waiting.is_empty()
+    }
+}
 
 /// An exported call can retain values without a subscription. Keep a weak
 /// index per space so owner deletion reaches those sessions after parking.
@@ -40,18 +34,101 @@ type Connections = Vec<std::sync::Weak<Mutex<SessionColumns>>>;
 pub(crate) struct Sessions(Mutex<BTreeMap<[u8; 32], Connections>>);
 
 impl Sessions {
-    pub(crate) fn install(&self, connection: &Connection, values: SessionColumns) {
-        let Some((key, _)) = values.first_key_value() else {
+    /// A call may fail, or answer before another call on the same connection.
+    /// Reserve the largest possible value of each field across all spaces.
+    /// An immediate write supersedes every earlier value of its fields.
+    pub(crate) fn fits<'a>(
+        &self,
+        connection: &Connection,
+        writes: impl IntoIterator<Item = &'a SessionColumns>,
+        delayed: bool,
+    ) -> bool {
+        let writes = writes.into_iter().flatten().collect::<BTreeMap<_, _>>();
+        if writes.is_empty() {
+            return true;
+        }
+        let sessions = self.0.lock().expect("column sessions");
+        let handle = Arc::downgrade(connection);
+        let mut sizes = BTreeMap::new();
+        let mut include = |columns: &Connection| {
+            let columns = columns.lock().expect("session columns");
+            for (key, value) in columns.iter() {
+                let size = sizes.entry(key.clone()).or_insert(0usize);
+                *size = (*size).max(value.value.decoded_bytes());
+            }
+        };
+        include(connection);
+        for (owner, _, pending) in sessions.values().flat_map(|entries| &entries.waiting) {
+            if owner.ptr_eq(&handle)
+                && let Some(values) = pending.upgrade()
+            {
+                include(&values);
+            }
+        }
+        for (key, value) in writes {
+            let bytes = value.value.decoded_bytes();
+            let size = sizes.entry(key.clone()).or_default();
+            *size = if delayed { (*size).max(bytes) } else { bytes };
+        }
+        sizes.values().fold(0usize, |bytes, size| {
+            bytes.saturating_add(size_of::<Key>() + size_of::<u32>() + size)
+        }) <= SESSION_BYTES
+    }
+
+    pub(crate) fn wait(&self, connection: &Connection, first: u64, values: &Connection) {
+        let Some(space) = values
+            .lock()
+            .expect("waiting columns")
+            .keys()
+            .next()
+            .map(|k| k.0)
+        else {
             return;
+        };
+        let mut sessions = self.0.lock().expect("column sessions");
+        let entries = sessions.entry(space).or_default();
+        entries
+            .waiting
+            .retain(|(_, _, values)| values.strong_count() > 0);
+        entries
+            .waiting
+            .push((Arc::downgrade(connection), first, Arc::downgrade(values)));
+    }
+
+    pub(crate) fn install(&self, connection: &Connection, values: SessionColumns) {
+        self.apply(connection, values, None);
+    }
+
+    /// A later edit takes precedence, even if the earlier call answers last.
+    pub(crate) fn apply(
+        &self,
+        connection: &Connection,
+        values: SessionColumns,
+        call: Option<u64>,
+    ) -> bool {
+        let Some((key, _)) = values.first_key_value() else {
+            return false;
         };
         let space = key.0;
         let mut sessions = self.0.lock().expect("column sessions");
         let entries = sessions.entry(space).or_default();
         let handle = Arc::downgrade(connection);
-        if !entries.iter().any(|entry| entry.ptr_eq(&handle)) {
-            entries.push(handle);
+        for (owner, sequence, pending) in &entries.waiting {
+            if owner.ptr_eq(&handle)
+                && call.is_none_or(|at| *sequence < at)
+                && let Some(pending) = pending.upgrade()
+            {
+                pending
+                    .lock()
+                    .expect("waiting columns")
+                    .retain(|key, _| !values.contains_key(key));
+            }
+        }
+        if !entries.live.iter().any(|entry| entry.ptr_eq(&handle)) {
+            entries.live.push(handle);
         }
         connection.lock().expect("session columns").extend(values);
+        true
     }
 
     pub(crate) fn tracks(&self, space: [u8; 32]) -> bool {
@@ -63,7 +140,10 @@ impl Sessions {
             .lock()
             .expect("column sessions")
             .retain(|_, entries| {
-                entries.retain(|entry| entry.strong_count() > 0);
+                entries.live.retain(|entry| entry.strong_count() > 0);
+                entries
+                    .waiting
+                    .retain(|(_, _, values)| values.strong_count() > 0);
                 !entries.is_empty()
             });
     }
@@ -73,14 +153,16 @@ impl Sessions {
         let Some(entries) = sessions.get_mut(&space) else {
             return;
         };
-        entries.retain(|entry| {
+        let keep = |entry: &WeakColumns| {
             let Some(connection) = entry.upgrade() else {
                 return false;
             };
             let mut columns = connection.lock().expect("session columns");
             columns.retain(|key, _| key.0 != space || !remove(key));
             columns.keys().any(|key| key.0 == space)
-        });
+        };
+        entries.live.retain(keep);
+        entries.waiting.retain(|(_, _, values)| keep(values));
         if entries.is_empty() {
             sessions.remove(&space);
         }
@@ -464,6 +546,7 @@ impl Pending {
 
     pub fn fits(
         &self,
+        sessions: &Sessions,
         actor: SessionId,
         view: &OverlayView<'_>,
         peers: &BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
@@ -475,12 +558,13 @@ impl Pending {
         let Some(columns) = peers.get(&actor).and_then(|peer| peer.columns()) else {
             return false;
         };
-        fits(
+        sessions.fits(
             &columns,
             staged.iter().filter_map(|(&(id, ingress), writes)| {
                 (id == actor && (ingress == view.ingress() || view.applied(ingress)))
                     .then_some(writes)
             }),
+            false,
         )
     }
 

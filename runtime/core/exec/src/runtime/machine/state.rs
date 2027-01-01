@@ -5,8 +5,9 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, Observed,
-    TimedLabel, decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
+    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, LedBy,
+    Observed, TimedLabel, decisions::authorize_write, integrity_satisfies_floor,
+    ref_writes::Writer,
 };
 use commonfabric_core_store::schema::projection::{Creation, Place};
 
@@ -326,10 +327,20 @@ impl Machine<'_, '_, '_> {
         Ok(self.row(key).is_some())
     }
 
-    /// Reads the field from the current overlay.
+    /// Reads the field from the current overlay. A handler cannot read a pattern
+    /// that is not resolved, not even in a guard (VIEW-84). Elsewhere the reason
+    /// stands in place of the pattern: a guard and a comparison with `undefined`
+    /// answer, and every other use fails.
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let stored = self.overlay.reads.stored;
         let value = self.read_stored_field(key, field, link)?;
+        let column = FieldUse {
+            relation: key.relation,
+            field,
+        };
+        if self.handler.is_some() && crate::client::unresolved(self.plan, &column, &value) {
+            return Err(Failure::read_refused());
+        }
         let supplied = self
             .supplied
             .is_some_and(|inputs| inputs.contains_key(&(key.clone(), field)));
@@ -362,7 +373,6 @@ impl Machine<'_, '_, '_> {
             .get(&(key.relation, field))
             .ok_or_else(Failure::policy_unavailable)?
             .clone();
-        self.use_read_label(&declared)?;
         let row = self.existence(key, link)?;
         let mut value = row
             .fields
@@ -376,6 +386,7 @@ impl Machine<'_, '_, '_> {
             .and_then(|relation| relation.fields.get(&field))
             .ok_or_else(Failure::invalid_plan)?;
         if self.isolated && crate::cfc::lost(self.plan, column, Some(&value)) {
+            self.use_read_label(&declared)?;
             self.use_read_label(&value.label)?;
             return Err(Failure::unavailable());
         }
@@ -418,6 +429,10 @@ impl Machine<'_, '_, '_> {
                 }
             }
         }
+        // The value's own label includes what its field declares. Neither led
+        // to the value, so its evidence may release both (§5.3.5).
+        let led_by = self.led_by()?;
+        self.use_read_label(&declared)?;
         self.use_read_label(&value.label)?;
         if self.trace_reads {
             self.overlay
@@ -427,8 +442,8 @@ impl Machine<'_, '_, '_> {
         }
         self.check_field_integrity(&definition.ty, &value.label)?;
         self.remember_representation(&value)?;
-        let observed = self.operation_label()?;
-        value.label = self.overwrite_label(&observed, &value.label)?;
+        let own = self.labels.declare(&value.label, &declared)?;
+        value.label = self.labels.passed_on(&[&own], LedBy::Data(&led_by))?;
         Ok(value)
     }
 
@@ -539,6 +554,34 @@ impl Machine<'_, '_, '_> {
             self.check_event_field(field, values.get(&id.0))?;
         }
         Ok(())
+    }
+
+    /// Marks the state inputs that require integrity. The instruction that uses
+    /// one tests it, however the value got there (LABEL-93). A wish with no
+    /// binding was checked when it resolved.
+    pub(super) fn mark_state(&self, id: HandlerId, slots: &mut [Slot]) -> Step<()> {
+        let (plan, world) = (self.plan, self.environment.world);
+        for (input, slot) in plan.handlers[&id].state.values().zip(slots) {
+            let def = plan.inputs.get(input).ok_or_else(Failure::invalid_plan)?;
+            if def.wish.is_none() || world.inputs.contains_key(input) {
+                slot.requires = def.requires_integrity;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tests a state input before an instruction uses it. An absent value meets
+    /// every requirement here, while a view refuses one whose label lacks the
+    /// integrity.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn check_use(&mut self, requirement: Option<PolicyId>, value: &Datum) -> Step<()> {
+        // RULING-PENDING(LABEL-93) Absence is an observation too.
+        self.branch_on()?;
+        if matches!(*value.value, Value::Undefined) {
+            return Ok(());
+        }
+        self.check_integrity(requirement, &value.label)?;
+        self.remember_representation(value)
     }
 
     fn check_event_field(&mut self, field: &FieldType, value: Option<&Datum>) -> Step<()> {
@@ -1334,10 +1377,13 @@ impl Machine<'_, '_, '_> {
             }
         }
         let attempted = self.operation_label()?;
-        // Prior field labels bound the observation of atomic admission.
         let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
+                && self
+                    .lent(key.relation)
+                    .map_or(self.plan, Lent::plan)
+                    .observes_replaced(key.relation, *field)
                 && let Some(previous) = previous_field_label(self.snapshot, key, *field)
                     .cloned()
                     .or_else(|| {
@@ -1505,6 +1551,19 @@ impl Machine<'_, '_, '_> {
         let lent = self.lent(relation);
         let plan = lent.map_or(self.plan, Lent::plan);
         let world = lent.map_or(self.environment.world, Lent::rules);
+        // A personal field's declaration protects the stored value and the
+        // receipt. It says nothing about the event's other writes.
+        if let Some(field) = field
+            && !plan.shared_place(relation, Some(field))
+        {
+            let declared = world
+                .field_labels
+                .get(&(relation, field))
+                .ok_or_else(Failure::policy_unavailable)?;
+            self.observe(declared)?;
+            *label = self.labels.declare(label, declared)?;
+            return Ok(());
+        }
         let mut bind_collection = true;
         if let Some(row) = row
             && let Some(collection) = plan.stored_readers(relation, None).next()
