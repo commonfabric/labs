@@ -267,6 +267,7 @@ pub(super) struct Called {
     pub handler: HandlerId,
     pub role: Role,
     pub run: Run,
+    pub given: super::calls::Given,
     pub disposition: Disposition,
     pub observation: Option<ObservationLabel>,
 }
@@ -394,7 +395,7 @@ impl Execution<'_> {
                 .ok_or(ReasonClass::NotFound)?;
             creation = Some((owner, child, sent.staged));
         }
-        // `outgoing` sends a call to another space if the event does nothing else.
+        // Only calls within this space join the caller's overlay.
         if self.outgoing_target(calls.known, id)?.is_some() {
             return Err(ReasonClass::Unsupported(Unsupported::Call));
         }
@@ -572,6 +573,7 @@ impl Execution<'_> {
         }
         let edits = self.edits_since(plan);
         evaluator.text_edits = Some(&edits);
+        let mut given = super::calls::Given::new(&argument);
         let mut args = vec![argument];
         for &input in plan.handlers[&handler].state.values() {
             let value = match part.home_inputs.get(&input) {
@@ -588,7 +590,9 @@ impl Execution<'_> {
                 let observation = observed(labels, calls.viewer, &args[0].label);
                 return Ok(Delivered::Refused(refusal, observation));
             }
-            args.push(value.map_err(|error| self.notes.unread(world, error.into()))?);
+            let value = value.map_err(|error| self.notes.unread(world, error.into()))?;
+            given.add(plan, input, &value, world.inputs.get(&input), false);
+            args.push(value);
         }
         let (execution, observation) = evaluator.invoke_labeled(
             handler,
@@ -653,6 +657,7 @@ impl Execution<'_> {
             handler,
             role,
             run,
+            given,
             disposition,
             observation,
         })))

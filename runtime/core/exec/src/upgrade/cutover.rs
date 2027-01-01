@@ -637,6 +637,7 @@ impl<'s> UpgradeSpace<'s> {
             signer_keys: options.signer_keys,
             delegates: options.delegates,
             signatures: options.signatures,
+            call: options.call,
             coarse_time_ms: options.coarse_time_ms,
             remote_basis: options.remote_basis,
             partition_principals: options.partition_principals,

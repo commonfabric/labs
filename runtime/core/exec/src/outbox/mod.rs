@@ -328,6 +328,7 @@ impl OutboxCheck<'_> {
                     }
                     Ok(())
                 })),
+                call: options.call,
                 coarse_time_ms: options.coarse_time_ms,
                 signer_keys: options.signer_keys,
                 delegates: options.delegates,
