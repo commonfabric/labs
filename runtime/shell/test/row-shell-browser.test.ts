@@ -967,12 +967,19 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const add = page.getByRole("button", { name: "Add" });
         const tasks = page.locator("p", { hasText: "Task" });
         const press = page.getByRole("button", { name: "Press 2" });
+        // The page shows its own rows before the server has them. The server's
+        // drawing has only stored rows, and so does another tab.
+        const stored = async (row: string) => {
+          const reader = await page.context().newPage();
+          await reader.goto(page.url());
+          await reader.getByText(row).waitFor();
+          await reader.close();
+        };
         await add.click();
         await page.getByText("Task 1: 0").waitFor();
         await add.click();
         await page.getByText("Task 2: 0").waitFor();
-        // A predicted row can appear before the server can draw it on reload.
-        await viewSettled(page);
+        await stored("Task 2: 0");
 
         let drawing: Uint8Array<ArrayBuffer> | undefined;
         let old: Uint8Array<ArrayBuffer> | undefined;
@@ -996,7 +1003,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
           // the new row has the number of the pressed one.
           await add.click();
           await page.getByText("Task 3: 0").waitFor();
-          await viewSettled(page);
+          await stored("Task 3: 0");
           old = drawing;
         }
         expect(drawing).toBeDefined();

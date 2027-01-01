@@ -39,6 +39,7 @@ import {
   FrameWriter,
   withoutDelivery,
 } from "../src/protocol/mod.ts";
+import { reviewMounts } from "../src/protocol/rows.ts";
 import type { Change } from "../src/render/change.ts";
 import { testDom } from "./dom.ts";
 import { Setter, VisibleRows } from "../src/trusted/burst.ts";
@@ -2027,6 +2028,35 @@ describe("D52 session-bound interactions", () => {
       planHash: child.plan,
       path: [card.step, child.step],
     };
+    expect(labels.bindings(target)).toEqual([]);
+    expect(labels.bindings({ ...target, path: [other.step, child.step] }))
+      .toBeUndefined();
+
+    // Removing the other card moves the child back to its first parent.
+    const w = new FrameWriter("payload");
+    w.u32(1);
+    w.u32(7);
+    // Positions, time, partition, empty evidence, bindings and floors.
+    w.bytes(bytes(3 * 8 + 4 + 3 * 4));
+    for (const word of [0xffff_ffff, 2, 0xffff_ffff, 1, 0xffff_fffe, 1, 2, 0]) {
+      w.u32(word);
+    }
+    const mounts = reviewMounts({
+      kind: "frame",
+      seq: 1n,
+      plans: bytes(0),
+      labels: bytes(0),
+      identifiers: w.finish(),
+      deltas: [],
+      outcomes: [],
+    }).get(7)!;
+    labels.mount(mounts);
+    // A moved reference must still name a prior window once, in order,
+    // and a parent that has already arrived in this delivery.
+    expect(() => labels.mount([0, { parent: 1, index: 0 }])).toThrow(TypeError);
+    expect(() => labels.mount([0, { parent: 1, index: 2 }])).toThrow(TypeError);
+    expect(() => labels.mount([0, { parent: 2, index: 1 }])).toThrow(TypeError);
+    labels.mount([0, 1]);
     expect(labels.bindings(target)).toEqual([]);
     expect(labels.bindings({ ...target, path: [other.step, child.step] }))
       .toBeUndefined();
