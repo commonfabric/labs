@@ -127,8 +127,13 @@ class TestNode implements DomNode {
     return this.dom.root?.contains(this) ?? false;
   }
 
-  append(...nodes: TestNode[]): void {
-    for (const node of nodes) this.insertBefore(node, null);
+  append(...nodes: (TestNode | string)[]): void {
+    for (const node of nodes) {
+      this.insertBefore(
+        typeof node === "string" ? this.dom.createTextNode(node) : node,
+        null,
+      );
+    }
   }
 
   prepend(...nodes: TestNode[]): void {
@@ -369,6 +374,10 @@ class TestElement extends TestNode implements DomElement {
     capture = false,
   ): void {
     (capture ? this.captures : this.listeners).get(type)?.delete(listener);
+  }
+
+  attachShadow(_options: ShadowRootInit): TestNode {
+    return this.dom.createDocumentFragment();
   }
 
   focus(): void {
@@ -645,4 +654,17 @@ export function testDom(atomicMoves = true, templateContent = true) {
   const document = new TestDocument(atomicMoves, templateContent);
   const root = document.root = document.createElement("main");
   return { document, root };
+}
+
+/** An event as the browser marks one that a person made. */
+export function trusted(event: Event, target: DomElement | EventTarget): Event {
+  return new Proxy(event, {
+    get(source, name) {
+      if (name === "isTrusted") return true;
+      if (name === "eventPhase") return Event.AT_TARGET;
+      if (name === "composedPath") return () => [target];
+      const value = Reflect.get(source, name, source);
+      return typeof value === "function" ? value.bind(source) : value;
+    },
+  });
 }

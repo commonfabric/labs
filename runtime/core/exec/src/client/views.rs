@@ -1666,7 +1666,7 @@ pub fn walk(
         &root,
         None,
         &mut read,
-        &mut |template, hole, _, v| {
+        &mut |template, hole, _, v, _| {
             // Walking selects regions and lists only. A wrapped member is
             // resolved separately against its provider, never as a selector.
             if matches!(*v.value, Value::Some(_))
