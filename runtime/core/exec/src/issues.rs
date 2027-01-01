@@ -3,9 +3,9 @@
 use crate::{Datum, eval::order::Key};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, IdentityKey, SpaceIdentity, mint},
-    plan::{PlanTable, RuleId, SiteId},
+    plan::{PlanTable, RelationId, RuleId, SiteId},
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod reads;
@@ -14,19 +14,22 @@ mod rows;
 #[cfg(not(target_arch = "wasm32"))]
 mod trigger;
 #[cfg(not(target_arch = "wasm32"))]
-pub use reads::{Reads, markers, reads, reads_instance};
+pub use reads::{Reads, keyless, markers, reads, reads_instance};
 #[cfg(not(target_arch = "wasm32"))]
-pub use rows::RowSteps;
+pub use rows::{PendingRows, RowSteps, Turn};
 #[cfg(not(target_arch = "wasm32"))]
 pub use trigger::{Event, Failure, Sent, trigger};
 
 /// Each marker key selects one owning row and one event argument.
 type Events = PlanTable<Id, (Option<Id>, Datum)>;
 
+/// What the evaluation of a trigger query collects.
 #[derive(Clone)]
 pub struct Candidates {
     pub rule: RuleId,
     pub events: Rc<RefCell<Events>>,
+    /// The responses that the query looked up, whether or not they are stored.
+    pub responses: Rc<RefCell<BTreeSet<Id>>>,
 }
 
 impl Candidates {
@@ -34,8 +37,36 @@ impl Candidates {
         Self {
             rule,
             events: Default::default(),
+            responses: Default::default(),
         }
     }
+}
+
+/// The identifier under which a page holds the state of the call of `rule` that
+/// `owner` makes: the calling row, or the instance. A page cannot compute the
+/// stored one, whose key stays on the host. Only a call without a key has one
+/// state for each owner.
+pub fn held(rule: RuleId, owner: Id) -> Id {
+    crate::client::session_key(*owner.as_bytes(), RelationId(rule.0), 0).id
+}
+
+/// The stored marker of a call whose author gave no key.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn keyless_marker(
+    space: &SpaceIdentity,
+    instance: Id,
+    site: SiteId,
+    owner: Option<Id>,
+    user: Option<&[u8]>,
+) -> Id {
+    marker(
+        space,
+        instance,
+        site,
+        owner,
+        user,
+        &Key::Text(Vec::new(), false),
+    )
 }
 
 pub(crate) fn marker(

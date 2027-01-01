@@ -24,6 +24,9 @@ pub enum ChildKey {
         instance: Vec<u8>,
         site: SiteId,
         owner: Option<Id>,
+        /// Whether the site names the plan directly. A pattern reference also
+        /// resolves to a plan by the time the snapshot supplies the inputs.
+        named: bool,
         target: SubPlanTarget,
     },
     Member {
@@ -497,7 +500,16 @@ impl<'a> Frame<'a> {
                         let bound = evaluator.plan().sub_plans.get(use_id);
                         let bound = bound.ok_or(Refusal::Missing)?;
                         target = bound.target.clone();
-                        inputs = bindings.clone();
+                        let SubPlanTarget::Plan { hash } = target else {
+                            return Err(Refusal::Missing);
+                        };
+                        // A reference numbers its inputs by the contract.
+                        for (field, value) in bindings {
+                            let field = ExportFieldId(field.0);
+                            let input = self.snapshot.slot_input(hash, field);
+                            let input = input.ok_or(Refusal::Missing)?;
+                            inputs.insert(input, value.clone());
+                        }
                     }
                 }
                 for (input, binding) in &sub.bindings {
@@ -538,6 +550,7 @@ impl<'a> Frame<'a> {
                 ChildKey::Application {
                     instance: request.instance.clone(),
                     site: sub.site,
+                    named: matches!(sub.target, SubPlanTarget::Plan { .. }),
                     owner,
                     target,
                 }
@@ -934,7 +947,7 @@ impl Evaluator<'_> {
                     return Err(Refusal::InvalidInput);
                 }
                 let values = record.get_or_insert_with(|| columns.clone());
-                let label = cfc::join(labels, &value.label, &inner.label)?;
+                let label = cfc::observe(labels, &inner.label, &value.label)?;
                 let mut payload = inner.clone();
                 payload.label = label;
                 values.insert(id, payload);

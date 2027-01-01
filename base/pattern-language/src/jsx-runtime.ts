@@ -4,6 +4,7 @@ import type { Profile } from "../guest/contract.ts";
 import type { JSXElement } from "@commonfabric/api";
 
 import type {
+  Access,
   BlobRef,
   InstanceRef,
   Presence,
@@ -79,6 +80,15 @@ type SentText = { value: string; detail: { value: string } };
 /** What a native text field or choice sends. */
 type SentValue = { value: string; type: string };
 
+/**
+ * The row of the `cf-drag-source` that a person dropped. The compiler lets it
+ * go only into a handler's field for a row.
+ */
+type SentRow = {
+  // deno-lint-ignore no-explicit-any
+  sourceCell: any;
+};
+
 /** What a component sends when the person presses a key in it. */
 type SentKey = {
   key: string;
@@ -105,6 +115,7 @@ type SentEvents = {
   "cf-tabs": { "oncf-change": SentText };
   "cf-image-input": { "oncf-change": SentText };
   "cf-checkbox": { "oncf-change": { checked: boolean } };
+  "cf-drop-zone": { "oncf-drop": SentRow & SentPlace & { detail: SentRow } };
   "cf-markdown": {
     "oncf-checkbox-change": { checked: boolean; index: number };
   };
@@ -217,14 +228,17 @@ export declare namespace JSX {
     Omit<
       NativeIntrinsic,
       | "input"
+      | "cf-access"
       | "cf-iframe"
       | "cf-chip"
       | "cf-code-editor"
       | "cf-collapsible"
       | "cf-file"
       | "cf-heading"
+      | "cf-hover-reveal"
       | "cf-keybind"
       | "cf-list-item"
+      | "cf-progress"
       | "cf-profile-badge"
       | "cf-map"
       | "cf-resizable-handle"
@@ -271,6 +285,7 @@ export declare namespace JSX {
       bindings?: readonly { id: number; value: string | number | boolean }[];
       subjects?: readonly { role: string; subject: Principal | "everyone" }[];
     };
+    "cf-access": { value: Access };
     "cf-principal": { value: Principal };
     // A face of a person the pattern names and does not hold. The viewer's
     // host says who that is, and the answer stays inside the face.
@@ -343,6 +358,12 @@ export declare namespace JSX {
     "cf-separator":
       & Omit<NativeIntrinsic["cf-separator"], "orientation" | "decorative">
       & { orientation?: "horizontal" | "vertical"; decorative?: boolean };
+    "cf-progress":
+      & Omit<NativeIntrinsic["cf-progress"], "value" | "max" | "indeterminate">
+      & { value?: number; max?: number; indeterminate?: boolean };
+    "cf-hover-reveal":
+      & Omit<NativeIntrinsic["cf-hover-reveal"], "revealed">
+      & { revealed?: boolean };
     "cf-chip":
       & Omit<
         NativeIntrinsic["cf-chip"],

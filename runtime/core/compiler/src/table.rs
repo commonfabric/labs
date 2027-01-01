@@ -141,6 +141,7 @@ pub fn language() -> Table {
         ("CfcUserSurfaceInputAtom", "type", &[0][..]),
         ("CfcVouchedChannelExternalIngestAtom", "type", &[0][..]),
         ("Collection", "type", &[1][..]),
+        ("CommandByAction", "type", &[5][..]),
         ("Confidential", "type", &[2][..]),
         ("CurrentPrincipal", "type", &[0][..]),
         ("Default", "type", &[2][..]),
@@ -168,6 +169,7 @@ pub fn language() -> Table {
         ("PerSpace", "type", &[1][..]),
         ("PerUser", "type", &[1][..]),
         ("PolicyOf", "type", &[1][..]),
+        ("Access", "type", &[0][..]),
         ("Principal", "type", &[0][..]),
         ("Projection", "type", &[1][..]),
         ("ProjectionOf", "type", &[2][..]),
@@ -223,6 +225,7 @@ pub fn language() -> Table {
         ("htmlToMarkdown", "function", &[0][..]),
         ("principalOf", "function", &[0][..]),
         ("onInsert", "function", &[0][..]),
+        ("space", "function", &[0][..]),
         ("members", "function", &[0][..]),
         ("myRole", "function", &[0][..]),
         ("hasIntegrity", "function", &[1][..]),
@@ -528,6 +531,13 @@ pub fn language() -> Table {
         },
     );
     components.insert(
+        "cf-access",
+        Component {
+            element: "CFAccess",
+            attributes: Names::from([("value", "Access")]),
+        },
+    );
+    components.insert(
         "cf-principal",
         Component {
             element: "CFPrincipal",
@@ -828,6 +838,20 @@ pub fn language() -> Table {
             ],
         ),
         (
+            "cf-progress",
+            "CFProgress",
+            vec![
+                ("value", "?number"),
+                ("max", "?number"),
+                ("indeterminate", "?boolean"),
+            ],
+        ),
+        (
+            "cf-hover-reveal",
+            "CFHoverReveal",
+            vec![("revealed", "?boolean")],
+        ),
+        (
             "cf-chip",
             "CFChip",
             vec![
@@ -1084,22 +1108,7 @@ pub fn language() -> Table {
                 ("maxConfidentiality", "PublicCeiling"),
             ],
         ),
-        (
-            "cf-cfc-authorship",
-            "CFCFCAuthorship",
-            vec![
-                ("$value", "CfcBinding"),
-                ("author", "?CfcBinding"),
-                ("$author", "?CfcBinding"),
-                ("authorName", "?string"),
-                ("badgePlacement", r#"?"start" | "end""#),
-                ("data-badge-placement", r#"?"start" | "end""#),
-                ("data-authorship-surface", "?string"),
-                ("verifyTextIntegrity", "?boolean"),
-                ("allowLiteralText", "?boolean"),
-                ("requiredTextIntegrity", "?AuthorshipClaim"),
-            ],
-        ),
+        ("cf-author", "CFAuthor", vec![("$value", "CfcBinding")]),
         (
             "cf-custody-answer",
             "CFCustodyAnswer",

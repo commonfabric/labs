@@ -67,9 +67,6 @@ pub(crate) struct Grant {
     pub(crate) bindings: Vec<PromptEvidence>,
     /// The `delegate` call.
     pub(crate) delegate: CallId,
-    /// The effect class the `delegate` call passed the gate as: the widest
-    /// class the child's profile granted when the child was started.
-    pub(crate) class: harness_records::EffectClass,
     /// The limits on cost of the runs above, which the child's cost counts
     /// toward while it goes on (AGENT-10).
     pub(crate) costs: Vec<Arc<SharedCost>>,
@@ -324,7 +321,10 @@ impl RunState {
                 self.receipts.extend(record.receipts.iter().cloned());
                 let raw = outcome.raw.as_ref();
                 self.resources.extend(call_resources(outcome));
-                self.sources.add(outcome);
+                self.sources.add(
+                    outcome,
+                    event.labels.as_ref().and_then(|l| l.event.as_ref()),
+                );
                 if record.outcome.disposition != Disposition::Ok {
                     return Ok(());
                 }
@@ -515,7 +515,11 @@ impl crate::Observations for CallFiles<'_> {
                 if visitor(crate::Observation {
                     tool: &out.record.tool,
                     shown: &view,
-                    label: &label,
+                    label: event
+                        .labels
+                        .as_ref()
+                        .and_then(|l| l.event.as_ref())
+                        .unwrap_or(&label),
                     origin: &origin,
                     raw: &value,
                 }) {
@@ -1377,17 +1381,23 @@ impl Run {
         let conversation = self.conversation();
         let support = &self.live.support;
         let native = &self.live.profile().model.native_tools;
-        let blocked = std::iter::once(&support.service)
+        let blocked = std::iter::once(harness_records::Recipient::Deployment)
             .chain(
                 support
                     .native_tools
                     .iter()
                     .filter(|tool| native.contains(&tool.name))
-                    .map(|tool| &tool.destination),
+                    .map(|tool| tool.recipient),
             )
-            .find(|destination| !labels::flows(&conversation, destination))
-            .cloned();
-        let Some(destination) = blocked else {
+            .find(|recipient| {
+                harness_records::Leaving {
+                    to: *recipient,
+                    changes: false,
+                }
+                .may_leave(Some(&conversation), &[], None)
+                .is_err()
+            });
+        let Some(recipient) = blocked else {
             return Ok(());
         };
         // A run resumed after the decision was recorded and before the
@@ -1407,16 +1417,11 @@ impl Run {
                     },
                     class: Some(LoopClass::Destination.into()),
                     raw: Some(DecisionBasis {
-                        labels: vec![
-                            ComparedLabel {
-                                role: LabelRole::Conversation,
-                                label: conversation,
-                            },
-                            ComparedLabel {
-                                role: LabelRole::Destination,
-                                label: destination,
-                            },
-                        ],
+                        recipient: Some(recipient),
+                        labels: vec![ComparedLabel {
+                            role: LabelRole::Conversation,
+                            label: conversation,
+                        }],
                         evidence: Vec::new(),
                     }),
                 }),
@@ -1428,7 +1433,7 @@ impl Run {
             return Err(Stop::Fail(failure::failure(
                 LoopClass::Destination.into(),
                 harness_records::Boundary::Gateway,
-                "The conversation's label does not flow to the model service.",
+                "The model request would share private data through a native tool.",
             )));
         }
         Ok(())
@@ -1774,6 +1779,7 @@ impl Run {
                 receipts: Vec::new(),
             },
             raw: Some(ToolCallRaw {
+                part_view: None,
                 input,
                 outcome: None,
                 label: None,
@@ -1816,7 +1822,10 @@ impl Run {
             if let EventBody::ToolCallOutcome(outcome) = &event.body {
                 closed += 1;
                 resources.extend(call_resources(outcome));
-                sources.add(outcome);
+                sources.add(
+                    outcome,
+                    event.labels.as_ref().and_then(|l| l.event.as_ref()),
+                );
             }
         }
         let mut spent = self.state.usage.clone();

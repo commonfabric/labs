@@ -75,6 +75,61 @@ fn refused<T: std::fmt::Debug>(result: Result<T>, reason: &str) {
 }
 
 #[test]
+fn a_configured_collection_excludes_only_other_top_level_instances_of_its_lineage() -> Result<()> {
+    let (_dir, mut store) = space();
+    let root = provider();
+    let sibling = instance(30, PROVIDER, None);
+    let child = instance(40, PROVIDER, Some(root.id));
+    for row in [root, consumer(), sibling, child] {
+        store.write(|w| w.create_instance(row, &BTreeMap::new()))?;
+    }
+    let mut reader = store.reader()?;
+    reader.read(|_| Ok(()))?;
+    reader.take_work();
+    let others = reader.read(|s| s.other_instance_owners(root.lineage, *root.id.as_bytes()))?;
+    assert_eq!(others, [*sibling.id.as_bytes()].into());
+    // The snapshot version and the sibling.
+    assert_eq!(reader.take_work().rows_read, 2);
+    Ok(())
+}
+
+#[test]
+fn the_order_of_two_visits_to_a_page_does_not_change_its_instance_reads() -> Result<()> {
+    let (dir, mut store) = space();
+    let cards = [consumer(), provider(), instance(30, PROVIDER, None)];
+    for card in cards {
+        store.write(|w| w.create_instance(card, &BTreeMap::new()))?;
+    }
+    let other = rusqlite::Connection::open(dir.path().join("space"))?;
+    for second in [cards, [cards[2], cards[0], cards[1]]] {
+        let mut reader = store.reader()?;
+        reader.read(|_| Ok(()))?;
+        reader.take_work();
+        reader.read(|s| {
+            for card in cards.into_iter().chain(second) {
+                assert_eq!(s.instance(card.id)?, Some(card));
+            }
+            Ok(())
+        })?;
+        // One row of version numbers and one row per instance.
+        assert_eq!(reader.take_work().rows_read, 1 + cards.len() as u64);
+    }
+    let mut reader = store.reader()?;
+    reader.read(|s| {
+        for card in cards {
+            assert_eq!(s.instance(card.id)?, Some(card));
+        }
+        other.execute("DELETE FROM instances", [])?;
+        assert_eq!(s.instance(cards[0].id)?, Some(cards[0]));
+        Ok(())
+    })?;
+    for card in cards {
+        assert_eq!(reader.read(|s| s.instance(card.id))?, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_reader_reuses_inputs_only_for_the_same_instance_and_snapshot() -> Result<()> {
     let (dir, mut store) = space();
     let id = consumer().id;

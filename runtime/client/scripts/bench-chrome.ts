@@ -12,8 +12,10 @@ import { decodeServerMessage, textHandler } from "../src/protocol/mod.ts";
 import { transfers } from "./browser-transfers.ts";
 import { discussion, mentionTarget, switches } from "./bench-discussion.ts";
 import type { Demo } from "./bench-fixtures.ts";
+import { quiet } from "./bench-quiet.ts";
 import { burst, tally } from "./bench-stress.ts";
 import type { Samples } from "./bench-stats.ts";
+import { saveSample } from "./bench-topics-save.ts";
 
 declare global {
   interface Document {
@@ -87,11 +89,27 @@ export function transport({ rtt, mbps }: { rtt: number; mbps: number }) {
   };
 }
 
-/** Sets HTTP latency on the actual Chrome target. */
-export async function network(page: Page, rtt: number) {
-  if (!rtt) return;
+/**
+ * Sets HTTP latency on the actual Chrome target. With `mbps`, Chrome also limits
+ * the download rate of files, which share one link. It does not limit sockets,
+ * which `transport()` does.
+ */
+export async function network(page: Page, rtt: number, mbps = 0) {
+  if (!rtt && !mbps) return;
   const session = await page.context().newCDPSession(page);
   await session.send("Network.enable");
+  if (mbps) {
+    await session.send("Network.emulateNetworkConditionsByRule", {
+      offline: false,
+      matchedNetworkConditions: [{
+        urlPattern: "http://*:*/*",
+        latency: rtt,
+        downloadThroughput: mbps * 1e6 / 8,
+        uploadThroughput: -1,
+      }],
+    });
+    return;
+  }
   await session.send("Network.emulateNetworkConditions", {
     offline: false,
     latency: rtt,
@@ -103,21 +121,33 @@ export async function network(page: Page, rtt: number) {
 /**
  * Checks unmodified and shaped WebSocket exchanges before recording a run. An
  * empty message measures latency and a large one the download rate.
- * Port 0 takes any free port.
+ * Port 0 takes any free port. With `files`, the download rate of a file is
+ * checked too.
  */
 export async function calibrate(
   browser: Browser,
   port: number,
   rtt: number,
   mbps = 0,
+  files = false,
 ) {
+  const size = 1_000_000, expectedMs = mbps && size * 8 / (mbps * 1000);
+  const checkRate = (what: string, ms: number) => {
+    if (ms < expectedMs * 0.95 || ms > expectedMs * 1.25) {
+      throw new Error(
+        `${what} took ${ms} ms for a transfer of ${expectedMs} ms`,
+      );
+    }
+  };
   const server = Deno.serve(
     { hostname: "127.0.0.1", port, onListen() {} },
     (request) => {
       if (request.headers.get("upgrade") !== "websocket") {
-        return new Response(
-          "ready",
-        );
+        return new URL(request.url).pathname === "/file"
+          ? new Response(new Uint8Array(size), {
+            headers: { "cache-control": "no-store" },
+          })
+          : new Response("ready");
       }
       const { socket, response } = Deno.upgradeWebSocket(request);
       socket.onmessage = (e) => socket.send(e.data);
@@ -127,7 +157,7 @@ export async function calibrate(
   try {
     const page = await browser.newPage();
     try {
-      await network(page, rtt);
+      await network(page, rtt, files ? mbps : 0);
       await page.goto("http://127.0.0.1:" + server.addr.port);
       const echo = (bytes = 0) =>
         page.evaluate((bytes) =>
@@ -157,12 +187,15 @@ export async function calibrate(
       if (measuredMs < rtt * 0.95) {
         throw new Error("WebSocket RTT below configured latency");
       }
-      const size = 1_000_000, expectedMs = mbps && size * 8 / (mbps * 1000);
       const transferMs = mbps && await fastest(size) - measuredMs;
-      if (transferMs < expectedMs * 0.95 || transferMs > expectedMs * 1.25) {
-        throw new Error(
-          `WebSocket took ${transferMs} ms for a transfer of ${expectedMs} ms`,
-        );
+      checkRate("WebSocket", transferMs);
+      if (files) {
+        const fileMs = await page.evaluate(async () => {
+          const start = performance.now();
+          await (await fetch("/file")).arrayBuffer();
+          return performance.now() - start;
+        });
+        checkRate("File", fileMs - rtt);
       }
       return { rtt, mbps, delay, nativeMs, measuredMs, transferMs };
     } finally {
@@ -187,6 +220,7 @@ export function arm(
     listing,
     article,
     exact,
+    every,
     count,
     total,
   }: {
@@ -198,6 +232,8 @@ export function arm(
     listing?: number[];
     article?: ReturnType<typeof discussion>;
     exact?: string[];
+    /** Texts that must all be shown, each by any matching element. */
+    every?: string[];
     count?: number;
     total?: number;
   },
@@ -300,6 +336,15 @@ export function arm(
           exact.some((value) => !values.includes(value))
         ) return;
       }
+      if (every) {
+        const values = Array.from(
+          document.querySelectorAll(selector),
+          (node) => content(node) ?? "",
+        );
+        if (!every.every((text) => values.some((v) => v.includes(text)))) {
+          return;
+        }
+      }
       if (
         mark &&
         ![...editor?.querySelectorAll("mark") ?? []].some((node) =>
@@ -380,7 +425,7 @@ async function viewer(
     ready.chat = { ...ready.chat, count: Math.min(50, scenario.size) };
   }
   await page.addInitScript(arm, ready[demo.name]);
-  let sent = 0, incoming = 0;
+  let sent = 0, incoming = 0, last = 0;
   let handler: number | undefined;
   let receipt:
     | ReturnType<typeof Promise.withResolvers<number>>
@@ -393,6 +438,7 @@ async function viewer(
         return fail(new Error("Expected binary request"));
       }
       sent += payload.length;
+      last = performance.now();
       if (!receipt || id || payload[5] !== 41) return;
       const msg = decodeSigned(new Uint8Array(payload));
       if (msg.kind === "event" && msg.target.handler === handler) {
@@ -404,6 +450,7 @@ async function viewer(
         return fail(new Error("Expected binary response"));
       }
       incoming += payload.length;
+      last = performance.now();
       const seq = index++;
       const msg = decodeServerMessage(new Uint8Array(payload));
       if (msg.kind === "refusal") fail(new Error(msg.reason));
@@ -421,6 +468,7 @@ async function viewer(
   return {
     page,
     bytes: () => ({ sentBytes: sent, payloadBytes: sent + incoming }),
+    quiet: () => quiet(() => last),
     async open(reload = false) {
       sent = incoming = 0;
       const response = reload
@@ -430,6 +478,7 @@ async function viewer(
       const ms = await page.evaluate(async () =>
         await document.rowBench.paint - performance.timeOrigin
       );
+      await quiet(() => last);
       const { resources, total } = await transfers(page);
       const size = (suffix: string) =>
         resources.filter((r) => r.name.endsWith(suffix)).reduce(
@@ -493,6 +542,8 @@ async function viewer(
           ],
         react: demo.handlers["fabrichat/rows.tsx#react"],
       };
+      expected.commentNext = expected.comment;
+      expected.commentThird = expected.comment;
       handler = expected[key];
       if (!Number.isInteger(handler)) {
         throw new Error("Missing handler for " + key);
@@ -525,9 +576,11 @@ export async function browserSample(
   const samples: Samples = {};
   const prefix = demo.key + ".";
   const pages: Page[] = [];
+  const tabs: Awaited<ReturnType<typeof viewer>>[] = [];
   const open = async (i: number) => {
     const tab = await viewer(browser, demo, url, i, net, failed.reject);
     pages.push(tab.page);
+    tabs.push(tab);
     return tab;
   };
   async function exercise() {
@@ -557,11 +610,15 @@ export async function browserSample(
       event = "click",
     ) => {
       stage = key;
-      const peerTab = key === "thread" ||
-          (demo.name === "topics" &&
-            !["comment", "add", "reference"].includes(key))
-        ? undefined
-        : bob;
+      const peerTab = key !== "thread" && (demo.name !== "topics" || [
+          "comment",
+          "commentNext",
+          "commentThird",
+          "add",
+          "reference",
+        ].includes(key))
+        ? bob
+        : undefined;
       await page.evaluate(arm, { ...target, event });
       if (peerTab) await peerTab.page.evaluate(arm, target);
       const before = alice.bytes();
@@ -576,6 +633,7 @@ export async function browserSample(
         })),
         peerTab?.page.evaluate(() => document.rowBench.paint),
       ]);
+      await Promise.all([alice.quiet(), peerTab?.quiet()]);
       const after = alice.bytes();
       const record = (
         suffix: string,
@@ -772,6 +830,8 @@ export async function browserSample(
           await tab.evaluate(arm, target);
           await act();
           await tab.evaluate(() => document.rowBench.paint);
+          // Leaves nothing of this step for the count of the next one.
+          await Promise.all(tabs.map((tab) => tab.quiet()));
         };
         const mode = (tab: Page, name: string) =>
           go(
@@ -800,12 +860,44 @@ export async function browserSample(
         const peer = bob.page;
         const from = first.numericId;
         await go(peer, read(first), () => link(peer, sidebar, from).click());
-        const comment = "Comment " + token;
-        await input(page, "Comment").fill(comment);
-        await measure("comment", {
-          selector: "article ol li:last-child p",
-          expected: comment,
-        }, () => button("Post Comment").click());
+        const comment = "Next comment " + token;
+        // The first save after a server starts also prepares the board for
+        // writing. The next one is what a save costs on a running server.
+        for (
+          const [key, text] of [
+            ["comment", "Comment " + token],
+            ["commentNext", comment],
+          ]
+        ) {
+          stage = key + " setup";
+          await input(page, "Comment").fill(text);
+          await measure(key, {
+            selector: "article ol li:last-child p",
+            expected: text,
+          }, () => button("Post Comment").click());
+        }
+
+        // Each person's page has its own copy of the board on the server. The
+        // first save after the third person arrives is left out, too.
+        stage = "third viewer navigation";
+        const third = await open(2);
+        await third.open();
+        await go(
+          third.page,
+          { selector: "article ol li:last-child p", expected: comment },
+          () => link(third.page, sidebar, from).click(),
+        );
+        const last = "Last comment " + token;
+        for (const text of ["Third comment " + token, last]) {
+          stage = "commentThird setup";
+          await input(page, "Comment").fill(text);
+          await measure("commentThird", {
+            selector: "article ol li:last-child p",
+            expected: text,
+          }, () => button("Post Comment").click());
+        }
+        await third.page.close();
+        pages.splice(pages.indexOf(third.page), 1);
 
         stage = "mention setup";
         const { target, term, matches } = mentionTarget(demo.topics, first);
@@ -840,7 +932,7 @@ export async function browserSample(
         }));
         await measure(
           "backlink",
-          { selector: "article ol li:last-child p", expected: comment },
+          { selector: "article ol li:last-child p", expected: last },
           () => link(page, incoming, from).click(),
         );
         await Promise.all([page, peer].map((tab) => mode(tab, "Activity")));
@@ -868,10 +960,18 @@ export async function browserSample(
   }
 }
 
+/** The server unloads a board that nobody has used for 30 seconds. */
+const UNUSED_MS = 33_000;
+
 /**
  * Opens the Topics board in the web shell, as a person who has signed in on this
  * device. The first opening also fetches the pattern's code and starts the
- * server's work on the space. The second one finds both ready.
+ * server's work on the space. The second one finds both ready. The third one
+ * comes after nobody has used the board for `UNUSED_MS`. Before that wait, the
+ * person saves two comments, and then a program without a page saves some. The
+ * first save after a server starts also prepares the board for writing, so only
+ * the person's second one is timed. The person then opens the largest topic in
+ * the list.
  */
 export async function shellSample(
   browser: Browser,
@@ -885,14 +985,16 @@ export async function shellSample(
   page.on("console", (msg) => {
     if (msg.type() === "error") console.error("Web shell:", msg.text());
   });
-  let sent = 0, incoming = 0;
+  let sent = 0, incoming = 0, last = 0;
   let stage = "the page after sign-in";
   page.on("websocket", (socket) => {
     socket.on("framesent", ({ payload }) => {
       sent += payload.length;
+      last = performance.now();
     });
     socket.on("framereceived", ({ payload }) => {
       incoming += payload.length;
+      last = performance.now();
     });
   });
   const visit = async () => {
@@ -923,19 +1025,80 @@ export async function shellSample(
       const ms = await page.evaluate(async () =>
         await document.rowBench.paint - performance.timeOrigin
       );
+      await quiet(() => last);
       return { ms, sentBytes: sent, payloadBytes: sent + incoming };
     };
-    return {
+    const samples: Samples = {
       [demo.key + ".shellFirst"]: await open(),
       [demo.key + ".shellOpen"]: await open(),
     };
+    stage = "a topic";
+    const list = page.locator("aside li button");
+    const numbers = (await list.allTextContents()).map((label) =>
+      Number(label.trim().match(/^#(\d+) /)?.[1])
+    );
+    const [largest] = switches(demo.topics, numbers);
+    const link = (number: number) =>
+      list.filter({ hasText: new RegExp("^#" + number + " ") });
+    const other = numbers.find((number) => number !== largest.numericId)!;
+    await page.evaluate(arm, {
+      selector: "article h2",
+      expected: "#" + other + " ",
+    });
+    await link(other).click();
+    await page.evaluate(() => document.rowBench.paint);
+    await quiet(() => last);
+    const act = async (
+      target: Parameters<typeof arm>[0],
+      step: () => Promise<void>,
+    ) => {
+      await page.evaluate(arm, { ...target, event: "click" });
+      const before = { sent, incoming };
+      await step();
+      const ms = await page.evaluate(async () =>
+        await document.rowBench.paint - document.rowBench.start
+      );
+      await quiet(() => last);
+      const sentBytes = sent - before.sent;
+      return {
+        ms,
+        sentBytes,
+        payloadBytes: sentBytes + incoming - before.incoming,
+      };
+    };
+    for (const text of ["First web comment", "Next web comment"]) {
+      stage = text;
+      await page.locator('cf-input[aria-label="Comment"] input').fill(text);
+      samples[demo.key + ".shellSave"] = await act(
+        { selector: "article ol li:last-child p", expected: text },
+        () =>
+          page.getByRole("button", { name: "Post Comment", exact: true })
+            .click(),
+      );
+    }
+    stage = "the largest topic";
+    samples[demo.key + ".shellSwitch"] = await act(
+      {
+        selector: "article h2",
+        expected: "#" + largest.numericId + " ",
+        article: discussion(largest),
+      },
+      () => link(largest.numericId).click(),
+    );
+    await page.goto("about:blank");
+    stage = "saves without a page";
+    Object.assign(samples, await saveSample(demo, url));
+    stage = "the board after a quiet time";
+    await new Promise((resolve) => setTimeout(resolve, UNUSED_MS));
+    samples[demo.key + ".shellQuiet"] = await open();
+    return samples;
   };
   const deadline = setTimeout(
     () =>
       failed.reject(
-        new Error(`${demo.key}: the web shell did not show ${stage}`),
+        new Error(`${demo.key}: the web shell did not reach ${stage}`),
       ),
-    120_000,
+    120_000 + UNUSED_MS,
   );
   try {
     return await Promise.race([visit(), failed.promise]);

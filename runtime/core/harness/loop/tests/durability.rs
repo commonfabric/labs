@@ -21,7 +21,7 @@ use support::*;
 
 /// The tool `send`, which changes something outside the session.
 fn send(repeatable_for_ms: Option<u64>, stall: bool) -> KitTool {
-    let mut send = descriptor("send", ToolEffect::Change);
+    let mut send = descriptor("send", ToolEffect::External);
     send.repeatable_for_ms = repeatable_for_ms;
     let run: Run = Arc::new(|_| Ok(outcome("sent", Some(Label::default()))));
     KitTool {
@@ -1667,10 +1667,9 @@ fn observing(halt_after_events: Option<u64>) -> World {
     let mut world = World::new(profile, vec![read]);
     {
         let mut support = world.script.support.lock().unwrap();
-        support.service = secret("alice");
         support.native_tools = vec![NativeTool {
             name: "web_search".into(),
-            destination: Label::default(),
+            recipient: harness_records::Recipient::Everyone,
         }];
     }
     if halt_after_events.is_some() {

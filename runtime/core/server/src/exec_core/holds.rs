@@ -179,7 +179,20 @@ impl Holds {
                     d.instance,
                 )
             });
-            let mut rows = if let Some((recipient, sub)) = previous
+            let mut rows = if plan.relations[&relation].scope == Scope::PerUser {
+                // Only the current projection knows that it has seen every
+                // row of this person. Never count or scan other owners to
+                // decide whether this input fits.
+                if directory.is_none() {
+                    continue;
+                }
+                let Some(world::Collection::Complete(rows)) =
+                    worlds.collection(read, verified, relation, remaining)
+                else {
+                    continue;
+                };
+                rows
+            } else if let Some((recipient, sub)) = previous
                 && let Some(revision) = revision
                 && self.lists.get(&relation) == Some(&revision)
             {
@@ -399,6 +412,12 @@ fn inputs(
     for input in demand::dependencies(plan, [ViewInput::View { view: id }]) {
         let relation = match input {
             ViewInput::View { view } => {
+                // The inputs of a view omit the states of its calls. A
+                // browser that gets only these inputs would show a finished
+                // call as pending.
+                if demand.calls.contains_key(&view) {
+                    return None;
+                }
                 // A later installation can replace the index while this
                 // instance keeps its plan. Both paths must send the same
                 // window, including its labels.
@@ -446,7 +465,13 @@ fn inputs(
             _ => return None,
         };
         let def = &plan.relations[&relation];
-        if def.scope != Scope::PerSpace
+        let personal = def.scope == Scope::PerUser
+            && policy
+                .inputs
+                .values()
+                .any(|field| field.relation == relation)
+            && !columns::limits_a_person(plan, def);
+        if !(def.scope == Scope::PerSpace || personal)
             || def.source != RelationSource::Stored
             || plan
                 .interface
@@ -590,8 +615,12 @@ fn collect(
     }
     if let Some(directory) = directory {
         let complete = read.store.read_accounted(|snapshot| {
-            let owner = &directory.instance;
-            let count = snapshot.collection_len_in(read.root, key, owner)?;
+            let owner = directory.collection_scope(
+                relation,
+                plan.relations[&relation].scope,
+                read.actor.principal,
+            );
+            let count = read.collection_len(snapshot, key, owner)?;
             if count > limit {
                 return Ok(false);
             }

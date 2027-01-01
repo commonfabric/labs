@@ -20,7 +20,7 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_store::{
     binding::{Row, Store},
-    events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
+    events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId, pending_internal},
     labels::LabelStore,
     members::{Role, Subject},
     outbox::{Egress, Outbox, Request},
@@ -79,6 +79,7 @@ fn clearance(id: u8, now: u64) -> Clearance {
         &make_principal(now / 1000, &[user(id)]),
         &[],
         Default::default(),
+        None,
     )
 }
 fn subject(_: &[u8; 32]) -> String {
@@ -285,10 +286,10 @@ impl Fixture {
     }
 
     fn receive(&mut self, id: RequestId, time: i64) {
-        self.receive_as(id, time, false);
+        self.receive_as(id, time, None);
     }
 
-    fn receive_as(&mut self, id: RequestId, time: i64, lost: bool) {
+    fn receive_as(&mut self, id: RequestId, time: i64, instead: Option<LostAnswer>) {
         let request = self.outbox.request(id).unwrap().unwrap();
         let mut event = self.event(time);
         event.ingress = self.outbox.response(id).unwrap().unwrap().ingress;
@@ -301,9 +302,25 @@ impl Fixture {
         .encode();
         let report = self
             .site
-            .receive(&mut self.outbox, event, &[], lost)
+            .receive(&mut self.outbox, event, &[], instead)
             .unwrap();
         assert_eq!(report.accepted, 1);
+        if let Some(error) = instead {
+            let mut answer = self.outbox.response(id).unwrap().unwrap();
+            if matches!(answer.response, OutboxResponse::Ok(_)) {
+                answer.response = error.response();
+            }
+            let head = report.durable;
+            let batch = self
+                .outbox
+                .store()
+                .read(|snapshot| {
+                    commonfabric_core_store::log::read_batch(snapshot, head.generation, head.batch)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.events[0].arguments, [answer.argument().unwrap()]);
+        }
     }
 }
 
@@ -482,22 +499,41 @@ fn pending_and_outbox_commit_together_and_deduplicate_across_reopen() {
 
 #[test]
 fn a_lost_answer_leaves_an_error_and_a_new_request_can_follow() {
-    let mut f = Fixture::new();
-    f.ask(1, 0, b"first", 1);
-    let id = f.fire(1).outbox[0].idempotency_key;
-    f.answer(id, OutboxResponse::Ok(b"done".to_vec()), 2, false);
-    f.receive_as(id, 3, true);
-    assert_eq!(
-        f.read(1, 0, 3),
-        Some(DerivedState::Failed {
-            failure: DerivedFailure::Sink(Failure::Expired),
-            received_at_ms: 3
-        })
-    );
-    // The row keeps its error for this request, and another payload asks again.
-    assert!(f.fire(4).outbox.is_empty());
-    f.ask(1, 0, b"second", 2000);
-    assert_eq!(f.fire(2000).outbox.len(), 1);
+    for (instead, failure) in [
+        (LostAnswer::Expired, DerivedFailure::Sink(Failure::Expired)),
+        (LostAnswer::Unknown, DerivedFailure::Unknown),
+    ] {
+        let mut f = Fixture::new();
+        f.ask(1, 0, b"first", 1);
+        let id = f.fire(1).outbox[0].idempotency_key;
+        f.answer(id, OutboxResponse::Ok(b"done".to_vec()), 2, false);
+        f.receive_as(id, 3, Some(instead));
+        assert_eq!(
+            f.read(1, 0, 3),
+            Some(DerivedState::Failed {
+                failure,
+                received_at_ms: 3
+            })
+        );
+        // The service can still finish. A second answer makes no second event,
+        // so it can run no handler again.
+        let request = f.outbox.request(id).unwrap().unwrap();
+        let late = OutboxResponse::Ok(b"late".to_vec());
+        let egress = Egress {
+            response: late.clone(),
+            recorded_at_ms: 4,
+            retry: false,
+        };
+        assert!(f.outbox.record(&request, egress).is_err());
+        assert!(f.outbox.settle(&request, late).is_err());
+        let events = f.outbox.store().read(pending_internal).unwrap();
+        assert!(events.is_empty());
+        assert!(matches!(f.read(1, 0, 4), Some(DerivedState::Failed { .. })));
+        // The row keeps its error for this request, and another payload asks again.
+        assert!(f.fire(4).outbox.is_empty());
+        f.ask(1, 0, b"second", 2000);
+        assert_eq!(f.fire(2000).outbox.len(), 1);
+    }
 }
 
 #[test]
@@ -514,7 +550,7 @@ fn a_lost_failure_stays_the_failure_it_is() {
         f.ask(1, 0, b"first", 1);
         let id = f.fire(1).outbox[0].idempotency_key;
         f.answer(id, response, 2, false);
-        f.receive_as(id, 3, true);
+        f.receive_as(id, 3, Some(LostAnswer::Expired));
         assert_eq!(
             f.read(1, 0, 3),
             Some(DerivedState::Failed {
@@ -813,6 +849,7 @@ fn settled_rows_keep_the_readers_and_replace_author_integrity_even_on_error() {
             message_id: None,
         }],
         labels.position(),
+        None,
     );
     let can_write = |class| {
         labels
@@ -854,7 +891,12 @@ fn evaluated_embedding_projects_the_bound_request_and_its_digest() {
     let session = Session::authenticated(
         Text::from("viewer"),
         labels.public(),
-        Clearance::new(&make_principal(0, &private()), &[], classes.position()),
+        Clearance::new(
+            &make_principal(0, &private()),
+            &[],
+            classes.position(),
+            None,
+        ),
         vec![],
         vec![],
         0,

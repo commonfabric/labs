@@ -153,6 +153,7 @@ export interface Chat {
   /** Name that the room is created with. The page shows it until a rename. */
   firstTitle: Default<string, "Design studio">;
 
+  invitee?: PerSession<Principal>;
   direct: Default<string, "group">;
   uploads: PerUser<Default<PendingFile[], []>>;
   files: Default<SharedFile[], []>;
@@ -675,3 +676,18 @@ export function focusThread(
   }
   s.thread = target;
 }
+
+export const cancel = handler<
+  void,
+  Pick<Chat, "quote" | "editing" | "revision" | "pending">
+>(
+  (_, s) => {
+    cancelAction(s);
+  },
+);
+export const focus = handler<
+  { target: Message; close: boolean },
+  Pick<Chat, "current" | "messages" | "thread">
+>(({ target, close }, s) => {
+  focusThread(s, target, close);
+});

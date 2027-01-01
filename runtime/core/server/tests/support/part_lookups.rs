@@ -1,7 +1,9 @@
 //! A part of a page that looks up the viewer's name or profile by itself.
 
 use super::{
-    instance_bindings::{address, instance, open_view, pattern},
+    cross_space_verbs::described,
+    edited_roles::{answer, press},
+    instance_bindings::{address, instance, open_view, pattern, root_instance},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -155,7 +157,8 @@ pub(super) async fn call(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) {
-    assert_eq!(send(caller, target, verb, n, arguments).await, None);
+    let refusal = send(caller, target, verb, n, arguments).await;
+    assert_eq!(refusal, None, "{verb}");
 }
 
 /// Sends an event with named arguments to an exported verb. Returns the class of
@@ -167,7 +170,26 @@ pub(super) async fn send(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) -> Option<ReasonClass> {
-    match outcome(caller, target, verb, n, arguments).await {
+    send_on(caller, target, verb, n, arguments, None).await
+}
+
+/// Sends an event to the instance as a branch has it, or as the space has it.
+pub(super) async fn send_on(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+    branch: Option<u64>,
+) -> Option<ReasonClass> {
+    let reply = verb_reply_on(caller, target, verb, n, arguments, branch).await;
+    match &reply
+        .outcomes
+        .first()
+        .or(reply.replies.first())
+        .unwrap()
+        .kind
+    {
         Outcome::Committed { .. } => None,
         Outcome::Refused { reason } => Some(reason.class()),
         other => panic!("{other:?}"),
@@ -197,6 +219,17 @@ pub(super) async fn verb_reply(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) -> FrameMessage {
+    verb_reply_on(caller, target, verb, n, arguments, None).await
+}
+
+async fn verb_reply_on(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+    branch: Option<u64>,
+) -> FrameMessage {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -216,8 +249,25 @@ pub(super) async fn verb_reply(
     message.handler = verb.id;
     message.plan = Some(described.plan_hash.0);
     loop {
-        let reply = invoke(caller, message.clone()).await;
-        match &reply.outcomes[0].kind {
+        let reply = match branch {
+            None => invoke(caller, message.clone()).await,
+            Some(branch) => {
+                let request = ClientMessage::Event(message.clone());
+                let bytes = request.encode_scoped(Some(branch)).unwrap();
+                let mut bytes = exchange(caller, bytes).await;
+                loop {
+                    let frame = FrameMessage::decode_batch(&bytes).unwrap().0;
+                    if let Some(reply) = frame.replies.first() {
+                        assert_eq!(reply.client_event_id, message.client_event_id);
+                        break frame;
+                    }
+                    bytes = receive(caller).await;
+                }
+            }
+        };
+        // A reply about a branch has no outcome for the space.
+        let outcome = reply.outcomes.first().or(reply.replies.first());
+        match &outcome.unwrap().kind {
             Outcome::Busy { retry_after_ms } => {
                 let time = std::time::Duration::from_millis((*retry_after_ms).into());
                 tokio::time::sleep(time).await;
@@ -454,15 +504,35 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
-        let shown = Self::attempt(socket, app, lock).await;
+        Self::show_on(socket, page, app, lock, None).await
+    }
+
+    /// Opens a page as a branch has it, or as the space has it.
+    pub(super) async fn show_on(
+        socket: Socket,
+        page: &str,
+        app: Space,
+        lock: &PlanLock,
+        branch: Option<u64>,
+    ) -> (Self, Vec<u8>) {
+        let shown = Self::attempt_on(socket, app, lock, branch).await;
         shown.unwrap_or_else(|reason| panic!("{page}: {reason:?}"))
     }
 
-    /// The same, or the reason why the server does not open the page.
+    /// Opens a page, or gives the reason why the server does not.
     pub(super) async fn attempt(
         socket: Socket,
         app: Space,
         lock: &PlanLock,
+    ) -> Result<(Self, Vec<u8>), Refusal> {
+        Self::attempt_on(socket, app, lock, None).await
+    }
+
+    async fn attempt_on(
+        socket: Socket,
+        app: Space,
+        lock: &PlanLock,
+        branch: Option<u64>,
     ) -> Result<(Self, Vec<u8>), Refusal> {
         let mut tab = Self {
             socket,
@@ -471,7 +541,9 @@ impl Tab {
             received: vec![],
         };
         let view = lock.views.active["entry#Page.[UI]"];
-        let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
+        let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
+        let request = request.encode_scoped(branch).unwrap();
+        let reply = open_view(&mut tab.socket, request).await;
         if let ServerMessage::Refusal(refusal) = reply {
             return Err(refusal.reason);
         }
@@ -479,6 +551,23 @@ impl Tab {
         tab.first = reply.encode().unwrap();
         let render = tab.paint(&tab.first.clone());
         Ok((tab, render))
+    }
+
+    /// Presses a button of the open page that runs a handler without arguments.
+    pub(super) async fn press(
+        &mut self,
+        describer: &mut Socket,
+        page: Space,
+        lock: &PlanLock,
+        handler: &str,
+        n: u8,
+    ) -> Outcome {
+        let none = encode_arguments(&Default::default()).unwrap();
+        let mut message = event(page, n, SpaceVerbId::Leave, none, None);
+        message.handler = lock.handlers.active[&format!("entry#{handler}")];
+        message.plan = Some(described(describer, page).await.plan_hash.0);
+        press(&mut self.socket, &message).await;
+        answer(&mut self.socket, &message).await
     }
 
     /// Whether a message had the text, painted or not.
@@ -945,4 +1034,35 @@ async fn a_part_keeps_a_field_beside_the_instances_that_the_page_shows() {
     call(&mut owner, board, "add", 90, note).await;
     let (_, first) = Tab::open(&server, "with a note", board, &lock).await;
     assert_eq!(shown(&first), ["Ada", "Kept"]);
+}
+
+/// A browser that draws a part needs the columns of its session fields. The
+/// engine serves these pages, or the directory. The directory serves another
+/// instance that has a place for instances, and each page that shows the answer
+/// of a model.
+#[tokio::test]
+async fn a_tab_draws_a_part_with_a_session_field_on_each_page() {
+    const NOTES: &str = "{s.notes.map(({note})=><section>{note}</section>)}";
+    const ANSWER: &str = r#"<b>{generateText({prompt:""}).result ?? "no answer"}</b>"#;
+    for beside in [NOTES, "", ANSWER] {
+        let source = BOARD.replace(NOTES, beside);
+        let source = source.replace("{pattern,", "{pattern,generateText,");
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let modules = [("main.tsx", source.as_str())];
+        let (mut owner, lock, space) = save_first(&server, 1, 1, "main.tsx", &modules, true).await;
+        let root = root_instance(&mut owner, space, &lock, 2).await;
+        let other = instance(&mut owner, space, &lock, 3, &[]).await;
+        for (page, app) in [("the root", root), ("another instance", other)] {
+            let features = ["base", "presence", "parts"];
+            let (_, first) = Tab::open_as(&server, &features, page, app, &lock).await;
+            let missing = times(&first, "This page does not exist");
+            assert_eq!(
+                (shown(&first), missing),
+                (vec!["Kept"], 0),
+                "{page}: {source}"
+            );
+        }
+        server.stop().await;
+    }
 }

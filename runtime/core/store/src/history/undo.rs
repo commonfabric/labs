@@ -164,6 +164,9 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                 if let Some(prior) = before {
                     let mut row = prior.clone();
                     later.supply(&mut row);
+                    if !snapshot.accepts_row(relation, &row)? {
+                        return Err(Error::LayoutChanged(location));
+                    }
                     let result = policy.prepare(
                         store,
                         relation,
@@ -183,7 +186,7 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                     if row.issuer.is_some_and(|issuer| issuer != input.actor.0) {
                         authorize(store, input.actor, Role::Owner)?;
                     }
-                    let result = policy.delete(store, relation, row, &[]);
+                    let result = policy.delete(store, relation, row, Some(input.actor));
                     if !report.admit(&mut policy, start, staged, result)? {
                         continue;
                     }

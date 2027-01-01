@@ -123,6 +123,7 @@ fn group_entries_survive_backup_and_authority_replay_without_admitting_a_reader(
                 after: Some(Role::Writer),
                 cause: Cause::Grant,
                 evidence: None,
+                pattern: None,
             }),
             invitation: None,
         });
@@ -169,4 +170,27 @@ fn group_keys_require_the_tag_width_and_role_or_list_side() {
     let mut list = [2; 70];
     list[65] = 3;
     assert!(Subject::decode(&list).is_err());
+}
+
+#[test]
+fn a_parked_request_uses_the_roles_at_its_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = Store::open(&path).unwrap();
+    let owner = Subject::Principal(PrincipalId([1; 32]));
+    let requester = Subject::Principal(PrincipalId([2; 32]));
+    store.set_member(owner, Some(Role::Owner)).unwrap();
+    store.set_member(requester, Some(Role::Writer)).unwrap();
+    let pinned = crate::binding::ParkedRead::open(&path).unwrap();
+    let grant = store.last_member_change().unwrap().unwrap();
+    store.set_member(requester, None).unwrap();
+    let revoke = store.last_member_change().unwrap().unwrap();
+    assert_eq!(grant.entry_id, revoke.entry_id);
+    let before = pinned.snapshot().request_members().unwrap();
+    assert_eq!(before.get(requester).unwrap().role, Role::Writer);
+    assert_eq!(before.entry(requester).unwrap().id, grant.entry_id);
+    let after = crate::binding::ParkedRead::open(&path).unwrap();
+    let members = after.snapshot().request_members().unwrap();
+    assert_eq!(members.get(requester), None);
+    assert_eq!(members.get(owner).unwrap().role, Role::Owner);
 }

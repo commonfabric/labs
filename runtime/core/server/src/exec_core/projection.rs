@@ -132,6 +132,31 @@ fn a_departure_invalidates_both_loads_of_a_refresh() {
 }
 
 impl Read<'_> {
+    fn released_page(&self, k: RelationKey, owner: &[u8; 32]) -> Option<&world::ReleasedPage> {
+        self.host
+            .released_page
+            .as_ref()
+            .filter(|page| page.at(self.root, k, owner))
+    }
+
+    pub(super) fn collection_len(
+        &self,
+        snapshot: &binding::Snapshot,
+        k: RelationKey,
+        scope: binding::RowScope,
+    ) -> binding::Result<usize> {
+        if scope.partition != 0 {
+            return snapshot.collection_len(k, scope);
+        }
+        let owner = &scope.owner;
+        if !binding::is_unwanted()
+            && let Some(page) = self.released_page(k, owner)
+        {
+            return Ok(page.count());
+        }
+        snapshot.collection_len_in(self.root, k, owner)
+    }
+
     /// Whether the viewer's page can show why a list has no rows.
     pub(super) fn list_reasons(&self) -> bool {
         let session = self.roots.sessions.get(&self.actor.id);
@@ -208,9 +233,15 @@ impl Read<'_> {
         let mut rows = Vec::new();
         let mut references = BTreeMap::new();
         let mut targets = BTreeSet::new();
+        let k = key(plan, source);
+        let shared = scope
+            .selection
+            .directory
+            .as_ref()
+            .filter(|_| plan.relations[&source].scope == Scope::PerSpace)
+            .and_then(|d| self.released_page(k, &d.collection_instance(source)));
         for id in ids {
-            let Some(row) = pages.get(self.root, snapshot, key(plan, source), id.as_bytes())?
-            else {
+            let Some(row) = pages.read_page(self.root, snapshot, shared, k, id.as_bytes())? else {
                 return Ok(None);
             };
             if target.is_some() {
@@ -281,7 +312,10 @@ impl Read<'_> {
         for &relation in relations {
             let source = self.root.relation(key(plan, relation));
             let source = source.ok_or("Unloaded relation")?;
-            for row in source.slots().filter_map(|slot| source.row_header(slot)) {
+            for row in source
+                .slots()
+                .filter_map(|slot| calls::header(plan, relation, source, slot))
+            {
                 if let Some(end) = row.expiry.and_then(|end| u64::try_from(end).ok())
                     && end < self.policy.time
                     && scope.visible(plan, relation, &row)
@@ -336,9 +370,15 @@ impl Read<'_> {
         let selection = &self.host.installations[&self.policy.instance].selection;
         let scope = plan.relations[&relation].scope;
         let key = key(plan, relation);
-        self.revisions
-            .selected(key, selection, scope, self.actor.principal)
-            .max(self.host.loaded)
+        // A call in a list belongs to the row that made it. Its owner can
+        // differ from the owner of the collection.
+        let revision = if calls::caller(plan, relation).is_some() {
+            self.revisions.get(&key).copied().unwrap_or_default()
+        } else {
+            self.revisions
+                .selected(key, selection, scope, self.actor.principal)
+        };
+        revision.max(self.host.loaded)
     }
 
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
@@ -381,6 +421,10 @@ impl Read<'_> {
             batch: pos.batch,
             inputs,
         };
+        for &relation in demand.calls.get(&view).into_iter().flatten() {
+            let input = ViewInput::Relation { relation };
+            result.inputs.insert(input, revision(relation));
+        }
         result.tick(self.policy.time);
         result
     }
@@ -435,6 +479,7 @@ impl Read<'_> {
             targets_read,
             // The basis has the positions of what these name, and the expiry.
             mounted: _,
+            calls: _,
             bindings: _,
             controls: _,
             prediction: _,
@@ -684,11 +729,11 @@ impl Read<'_> {
             columns::Source::Store(self.store),
         );
         if demand.join_responses {
-            viewer.reader.answers = Some(AnswerReaders {
-                instance: self.policy.instance,
-                actor: self.actor.principal,
-                delegated: self.roots.reader(self.actor),
-            });
+            viewer.reader.answers = Some(AnswerReaders::for_page(
+                self.policy.instance,
+                self.actor,
+                self.roots,
+            ));
         }
         let mut projection = worlds.project_without(
             &demand.optional,
@@ -700,7 +745,9 @@ impl Read<'_> {
             None,
         )?;
         demand.begin(self.policy.time);
-        if self.host.has_instances(self.policy.instance) {
+        if self.host.has_instances(self.policy.instance)
+            || super::composition::lists_absent(verified)
+        {
             let read = demand.shows_exports.then_some(self);
             demand.cache.park();
             self.host.compose_inputs(
@@ -804,7 +851,7 @@ impl Read<'_> {
                 .read_accounted(|s| projection.restore_text(plan, self.labels, s, edits))?;
         }
         self.roots
-            .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
+            .check_projection(self.actor, self.labels, projection)?;
         self.host.bind_local_roles(
             plan,
             self.roots.access(self.actor),
@@ -867,6 +914,7 @@ impl Read<'_> {
                 ))
             });
             if let Some(requests) = &requests {
+                self.host.effects.bind_embeddings(plan, world, dictionary);
                 demand.expiry.include(requests.expiry());
             }
             world.requests = requests
@@ -901,8 +949,14 @@ impl Read<'_> {
                     demand.cache.park();
                 }
             }
+            if super::composition::lists_absent(plan) {
+                let clearance = session.clearance();
+                super::composition::named_lists(verified, clearance, dictionary, world)?;
+            }
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
+            // The mounted instances are parts of the same page.
+            let calls = Default::default();
             let request = &demand.subscription.clone();
             let params = request
                 .params
@@ -1005,6 +1059,7 @@ impl Read<'_> {
                 evaluator.world = scoped.as_ref().unwrap_or(evaluator.world);
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
+                evaluator.repeated_calls = Some(&calls);
                 // The template walk returns only evaluator refusals. Carry a
                 // storage failure back to the enclosing snapshot unchanged.
                 let mut page_error = None;
@@ -1047,7 +1102,10 @@ impl Read<'_> {
                         });
                         if let (Some(relation), Some(directory)) = (source, &selection.directory)
                             && mode == ProjectionMode::Live
-                            && plan.relations[&relation].scope == Scope::PerSpace
+                            && matches!(
+                                plan.relations[&relation].scope,
+                                Scope::PerSpace | Scope::PerUser
+                            )
                             && !self.host.has_instances(self.policy.instance)
                         {
                             scoped = if plan.interface.index_reads.contains_key(&view.query)
@@ -1056,7 +1114,11 @@ impl Read<'_> {
                                 index = indexed::InstanceIndex::new(
                                     snapshot,
                                     key(plan, relation),
-                                    directory.collection_instance(relation),
+                                    directory.collection_scope(
+                                        relation,
+                                        plan.relations[&relation].scope,
+                                        self.actor.principal,
+                                    ),
                                 );
                                 evaluator.with_instance_prefix(
                                     view.query,
@@ -1076,7 +1138,13 @@ impl Read<'_> {
                                             || missing_inputs.contains(&r))
                                             && stored_collection(r)
                                             && has_indexes(r))
-                                        .then(|| directory.collection_instance(r))
+                                        .then(|| {
+                                            directory.collection_scope(
+                                                r,
+                                                plan.relations[&r].scope,
+                                                self.actor.principal,
+                                            )
+                                        })
                                     },
                                 )
                             };
@@ -1280,10 +1348,7 @@ impl Read<'_> {
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
             ) && ((self.host.has_instances(self.policy.instance) || demand.reads_members)
-                && world
-                    .member_unavailable
-                    .values()
-                    .any(|v| !matches!(*v.value, commonfabric_core_exec::Value::Bool(false)))
+                && world.lacks_member()
                 || provider::hides_instance_input(plan, world, session.clearance(), dictionary)?)
             {
                 // A page with an instance input that this reader may not read
@@ -1317,7 +1382,7 @@ impl Read<'_> {
                     && world.visible(&display, dictionary);
                 return Err(Box::new(failure.reached(bound, visible)));
             }
-            let evaluator = Evaluator::new(
+            let mut evaluator = Evaluator::new(
                 verified,
                 world,
                 &session,
@@ -1325,6 +1390,7 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
+            evaluator.repeated_calls = Some(&calls);
             let mut parts = Default::default();
             let mounts = if demand.project_children || demand.opens_parts {
                 // A mounted reader shares one authorized snapshot per projection.
@@ -1402,6 +1468,10 @@ impl Read<'_> {
                 None
             };
             views::release_parts(&mut result, &parts);
+            // `prediction_rows` compares stored rows with these columns.
+            if demand.project_children && demand.prediction.is_empty() {
+                views::empty_captures(plan, &mut result, dictionary);
+            }
             self.release_links(
                 plan,
                 &mut result,
@@ -1697,6 +1767,7 @@ impl ExecSpaceCore {
             read.labels,
             actor,
             policy_time(read.sequencer)?,
+            host.roots.limit(actor).as_ref(),
         )?;
         let installation = &host.installations[&policy.instance];
         let mut demand = Demand::new(
@@ -1769,6 +1840,27 @@ impl ExecSpaceCore {
         if !demand.remote.is_empty() && read_old.lost_row(plan, &relations, since)? {
             return Err("A row expired since the retained position".into());
         }
+        // It also hides, on both sides, what the reader may no longer read.
+        let calls = demand.calls.values().flatten().copied().collect();
+        let release = Release {
+            plan: &verified,
+            policy: &policy,
+            session: &peer.session,
+        };
+        if let Some(states) = host.call_states(release, actor, read.labels, &calls)? {
+            // The positions do not say which limits an earlier session had. What
+            // this session may not know of must not decide the answer.
+            let same_session = held.is_none();
+            if !same_session && host.roots.has_read_grant(actor) {
+                return Err("The page can hold states of calls outside a limit".into());
+            }
+            let reader = host.reader(actor.principal, policy.instance);
+            for state in world::rows(old.sequenced(), plan, reader, calls)? {
+                if !states.returns(&state.row, same_session)? {
+                    return Err("The page can hold another state of a call".into());
+                }
+            }
+        }
         let (views, applied, mounts) = read_old.project_at(
             &verified,
             &mut demand,
@@ -1779,9 +1871,12 @@ impl ExecSpaceCore {
         let inputs = policy.inputs.clone();
         let mut rows = host.reader_rows(
             old.sequenced(),
-            plan,
-            &policy,
-            actor.principal,
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &peer.session,
+            },
+            actor,
             read.labels,
             &demand.relations,
         )?;
@@ -1862,14 +1957,14 @@ impl ExecSpaceCore {
         }
         policy.inputs = inputs;
         let root = host.root.as_ref().ok_or("Missing current image")?;
-        let mut rows = host.reader_rows(
-            root,
-            plan,
-            &policy,
-            actor.principal,
-            read.labels,
-            &current.relations,
-        )?;
+        let release = Release {
+            plan: &verified,
+            policy: &policy,
+            session: &peer.session,
+        };
+        let mut rows = with_release_reader(reader.clone(), || {
+            host.reader_rows(root, release, actor, read.labels, &current.relations)
+        })?;
         rows.extend(with_release_reader(reader.clone(), || {
             current.prediction_rows(
                 Release {
@@ -1957,11 +2052,12 @@ impl ExecSpaceCore {
                 projections,
             )
         }))?;
-        let bytes = commonfabric_core_abi::encode_frame_for(
-            &delivery,
-            &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader)?,
-        )
-        .ok_or("Invalid resume frame")?;
+        let bytes = view_encoding(&host.roots, peer)
+            .frame(
+                &delivery,
+                &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader)?,
+            )
+            .ok_or("Invalid resume frame")?;
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {
             return Err("Expected resume frame".into());
         };

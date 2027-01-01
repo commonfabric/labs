@@ -1,5 +1,6 @@
-//! Presses on a row that an earlier press of the same person creates, made
-//! before the answer to that press is there.
+//! Presses on a row that an earlier press of the same person creates, sent
+//! before the answer to that press is there. The page of an older build sends
+//! them like this. In a page of today such a press waits (CLIENT-141).
 
 use super::*;
 use commonfabric_core_server::protocol::{ClientMessage, EventMessage, ServerMessage};
@@ -60,6 +61,7 @@ enum List {
 /// Presses Add and then Strike without waiting, and settles both.
 async fn press_twice(scope: &str, add: &str, list: List) -> (Harness, Delivery) {
     let mut app = Harness::install(compile(&lines(scope, add)), &[1, 2]).await;
+    app.never_waits(1);
     let added = app.submit(1, click("Add"));
     let pressed = app.submit(1, click("Strike"));
     if list == List::Closed {
@@ -73,6 +75,75 @@ async fn press_twice(scope: &str, add: &str, list: List) -> (Harness, Delivery) 
     );
     let answer = app.settle(pressed).await;
     (app, answer)
+}
+
+/// The second press uses the choice that came back with the first answer.
+#[tokio::test]
+async fn a_press_that_waited_names_the_row_that_the_server_chose() {
+    let add = format!(r#"if (s.open) {{ put("mine"); {CHOOSE} }} else put("late");"#);
+    let source = lines("PerSpace", &add);
+    for (list, line) in [(List::Kept, "mine:struck"), (List::Closed, "late:")] {
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let added = app.submit(1, click("Add"));
+        let pressed = app.submit(1, click("Strike"));
+        assert!(pressed.event.is_none(), "{list:?}");
+        if list == List::Closed {
+            app.fire(0, click("Close")).await;
+        }
+        app.settle(added).await;
+        let answer = app.settle(pressed).await.outcome;
+        assert!(
+            matches!(answer, Some(Outcome::Committed { .. })),
+            "{list:?}: {answer:?}"
+        );
+        assert!(!app.view(1).refused, "{list:?}");
+        assert_eq!(texts(app.view(1), "p"), [line], "{list:?}");
+        app.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn the_directory_resolves_a_new_row_only_for_the_tab_that_added_it() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let plan = compile(&lines("PerSpace", &format!(r#"put("mine"); {CHOOSE}"#)));
+    let signers = [1, 1];
+    let dir = Harness::seed(&plan, &signers);
+    let count = Arc::new(AtomicUsize::new(0));
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        force_directory: Some(count.clone()),
+        ..Default::default()
+    };
+    let mut app = Harness::start_with_policy(dir, plan, &signers, Some(policy)).await;
+    app.never_waits(0);
+    let added = app.submit(0, click("Add"));
+    let pressed = app.submit(0, click("Strike"));
+    let dependencies = pressed.event.as_ref().unwrap().dependencies.clone();
+    assert_eq!(
+        dependencies,
+        [added.event.as_ref().unwrap().client_event_id.clone()]
+    );
+    assert!(matches!(
+        app.settle(added).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    let answer = app.settle(pressed).await;
+    assert!(
+        matches!(answer.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        answer.outcome
+    );
+    assert_eq!(texts(app.view(0), "p"), ["mine:struck"]);
+    let mut other = app.submit(1, click("Close"));
+    other.event.as_mut().unwrap().dependencies = dependencies;
+    let result = app.settle(other).await;
+    assert!(
+        matches!(result.outcome, Some(Outcome::Rejected { reason } | Outcome::Refused { reason }) if reason.class() == ReasonClass::Dependency)
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    app.shutdown().await;
 }
 
 /// The person is told that the press did not count, and it changed no row.
@@ -368,9 +439,8 @@ async fn a_tab_holds_no_new_row_after_two_different_runs() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A list of the tab can hold a new row too. The server returns no values of a
-/// press that adds to such a list, so the tab has what its own run added. That
-/// must not become an entry for another row.
+/// A tab that knows only its own choice never transfers it to another row.
+/// A tab that receives the committed list has the server's choice (CLIENT-143).
 #[tokio::test]
 async fn an_entry_of_a_tabs_list_names_no_row_that_the_tab_did_not_choose() {
     let add = r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({ text });
@@ -392,20 +462,27 @@ async fn an_entry_of_a_tabs_list_names_no_row_that_the_tab_did_not_choose() {
         assert_eq!(source.matches(part).count(), 1);
         source = source.replace(part, with_list);
     }
-    for (list, lines) in [
-        (List::Kept, ["other marked", "mine"].as_slice()),
-        (List::Closed, &["mine"]),
-    ] {
-        let mut app = Harness::install(compile(&source), &[1, 2]).await;
-        let added = app.submit(1, click("Add"));
-        if list == List::Closed {
-            app.fire(0, click("Close")).await;
+    for older in [true, false] {
+        let closed: &[&str] = if older { &["mine"] } else { &["mine marked"] };
+        for (list, lines) in [
+            (List::Kept, ["other marked", "mine"].as_slice()),
+            (List::Closed, closed),
+        ] {
+            let mut app = Harness::install(compile(&source), &[1, 2]).await;
+            if older {
+                app.reopen_older().await;
+            }
+            let added = app.submit(1, click("Add"));
+            if list == List::Closed {
+                app.fire(0, click("Close")).await;
+            }
+            let answer = app.settle(added).await;
+            assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+            let strike = app.fire(1, click("Strike")).await;
+            assert!(matches!(strike.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(texts(app.view(0), "p"), lines, "{list:?} {older}");
+            app.shutdown().await;
         }
-        let answer = app.settle(added).await;
-        assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
-        app.fire(1, click("Strike")).await;
-        assert_eq!(texts(app.view(0), "p"), lines, "{list:?}");
-        app.shutdown().await;
     }
 }
 
@@ -506,11 +583,22 @@ async fn a_waiting_press_strikes_no_row_that_it_did_not_choose() {
     let looped =
         r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") put(text);"#;
     let skipped = r#"if (s.open) put("other"); put("mine");"#;
-    for add in [looped, skipped] {
+    for (add, immediate) in [
+        (looped, true),
+        (skipped, true),
+        (looped, false),
+        (skipped, false),
+    ] {
         let source = lines("PerSpace", &format!("{add} {CHOOSE}"));
         let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        if immediate {
+            app.never_waits(1);
+        }
         let added = app.submit(1, click("Add"));
         let pressed = app.submit(1, click("Strike"));
+        assert_eq!(pressed.event.is_some(), immediate);
+        let id = &added.event.as_ref().unwrap().client_event_id;
+        let session = id[..id.len() - 8].to_vec();
         app.lose_reply(&added).await;
         app.shows(0, "other:").await;
         app.fire(0, click("Close")).await;
@@ -519,7 +607,11 @@ async fn a_waiting_press_strikes_no_row_that_it_did_not_choose() {
         assert_eq!(other(&app).as_deref(), Some("other:"), "{add}");
         let answer = app.settle(pressed).await;
         assert_eq!(other(&app).as_deref(), Some("other:"), "{add}");
-        if add == looped {
+        if !immediate {
+            if let Some(event) = &answer.submission.event {
+                assert!(event.client_event_id.starts_with(&session));
+            }
+        } else if add == looped {
             refused(&app, &answer, ReasonClass::Evidence, add);
         }
         app.shutdown().await;
@@ -530,6 +622,7 @@ async fn a_waiting_press_strikes_no_row_that_it_did_not_choose() {
 async fn each_press_that_waits_for_a_refused_one_is_refused() {
     let add = format!(r#"if (!s.open) throw new Error("closed"); put("mine"); {CHOOSE}"#);
     let mut app = Harness::install(compile(&lines("PerSpace", &add)), &[1, 2]).await;
+    app.never_waits(1);
     let added = app.submit(1, click("Add"));
     let waiting = [(); 2].map(|()| app.submit(1, click("Strike")));
     app.fire(0, click("Close")).await;
@@ -552,6 +645,7 @@ async fn a_press_on_a_new_row_survives_a_new_connection() {
     let source = lines("PerSpace", &add);
     for (list, line) in [(List::Kept, "mine:struck"), (List::Closed, "late:")] {
         let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        app.never_waits(1);
         let added = app.submit(1, click("Add"));
         let pressed = app.submit(1, click("Strike"));
         if list == List::Closed {
@@ -632,6 +726,7 @@ async fn a_name_without_a_place_is_refused() {
     let source = lines("PerSpace", &add);
     for list in [List::Kept, List::Closed] {
         let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        app.never_waits(1);
         let added = app.submit(1, click("Add"));
         let mut pressed = app.submit(1, click("Strike"));
         let event = pressed.event.as_mut().unwrap();
@@ -657,6 +752,7 @@ async fn a_name_without_a_place_is_refused() {
 async fn a_stored_answer_without_places_admits_no_name() {
     let add = format!(r#"put("mine"); {CHOOSE}"#);
     let mut app = Harness::install(compile(&lines("PerSpace", &add)), &[1, 2]).await;
+    app.never_waits(1);
     let added = app.submit(1, click("Add"));
     let pressed = app.submit(1, click("Strike"));
     app.lose_reply(&added).await;
@@ -696,6 +792,7 @@ async fn a_press_after_an_edit_reaches_no_other_row() {
         // The edit is compared with the saved source.
         let (revision, lock) = socket::save_pattern(app.addr, space, &lock, 1, &source).await;
         let mut app = app.restart(compile(&source), &[1, 2]).await;
+        app.never_waits(1);
         let mut added = Some(app.submit(1, click("Add")));
         let event = added.as_ref().and_then(|added| added.event.clone());
         let event = event.unwrap();
@@ -703,6 +800,8 @@ async fn a_press_after_an_edit_reaches_no_other_row() {
             app.settle(added.take().unwrap()).await;
         }
         app.edit(&edited, lock, revision).await;
+        // The edit loaded the page again.
+        app.never_waits(1);
         if let Some(added) = added {
             app.settle(added).await;
         }

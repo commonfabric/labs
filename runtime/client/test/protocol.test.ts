@@ -146,8 +146,32 @@ describe("protocol", () => {
       clientEventId: "62",
       kind: "refused",
       generation: 1n,
-      reason: { class: "unavailable" },
+      reason: { class: "unknown" },
     }]);
+  });
+
+  it("reads an outcome of an unknown kind, and the outcome after it (CONN-28)", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const outcomes = [
+      { clientEventId: "62", kind: "unknown" as const },
+      { clientEventId: "63", kind: "fault" as const, generation: 1n },
+    ];
+    const result = decodeServerMessage(encodeMessage({ ...frame, outcomes }));
+    if (result.kind !== "frame") throw new Error("Missing event frame");
+    expect(result.outcomes).toEqual(outcomes);
+  });
+
+  it("reads a refusal with an unknown reason as a refusal of that request (CONN-28)", () => {
+    const refusal = {
+      kind: "refusal" as const,
+      seq: 3n,
+      subId: 1,
+      requestId: 12,
+      reason: "refused" as const,
+    };
+    const unknown = { ...refusal, code: "unknown" as const };
+    expect(decodeServerMessage(encodeMessage(unknown))).toEqual(unknown);
+    expect(decodeServerMessage(encodeMessage(refusal))).toEqual(refusal);
   });
 
   it("reads that a committed event lost a value, and skips an unknown tag", () => {
@@ -281,6 +305,7 @@ describe("protocol", () => {
       "call-depth",
       "value-depth",
       "daily-calls",
+      "delegation-lifetime-ms",
     ]);
     for (const limit of limits) {
       const message = {
@@ -296,10 +321,28 @@ describe("protocol", () => {
     }
   });
 
+  it("round trips the label of a refusal without a detail", () => {
+    const reply = {
+      kind: "refused",
+      generation: 1n,
+      reason: { class: "budget" },
+      dispositionLabel: { id: 1, label: "0000000000000000" },
+    } as const;
+    const w = new FrameWriter("payload");
+    writeResponse(w, reply);
+    expect(readResponse(new FrameReader(w.finish(), "payload"))).toEqual(reply);
+    expect(() =>
+      writeResponse(new FrameWriter("payload"), {
+        ...reply,
+        kind: "undisclosed",
+      })
+    ).toThrow();
+  });
+
   it("validates observations even when it skips a future bound", async () => {
     const path = new URL("../../core/server/tests/limits.hex", import.meta.url);
     const vectors = (await Deno.readTextFile(path)).trim().split("\n");
-    expect(vectors.length).toBe(limits.length + 4);
+    expect(vectors.length).toBe(limits.length + 6);
     for (const [index, vector] of vectors.entries()) {
       const w = new FrameWriter("payload");
       w.blob(Uint8Array.fromHex(vector));
@@ -333,7 +376,7 @@ describe("protocol", () => {
     }
   });
 
-  it("reads a label with every kind of integrity claim", async () => {
+  it("reads a caveat and every kind of integrity claim", async () => {
     const path = new URL(
       "../../core/protocol/tests/label.hex",
       import.meta.url,
@@ -814,6 +857,34 @@ describe("browserCoreCodec.decodeSubmit", () => {
     }]);
   });
 
+  it("names a press that waits and the presses before it", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(0);
+    write.u8(2);
+    write.u32(1);
+    write.u32(7);
+    write.identifier("0a");
+    write.bool(true);
+    write.list(["0b", "0c"], (id) => write.identifier(id));
+    const { event, wait } = abi.browserCoreCodec.decodeSubmit(write.finish());
+    expect(event).toBeUndefined();
+    expect(wait).toEqual({
+      subId: 1,
+      number: 7,
+      id: "0a",
+      repeats: true,
+      earlier: ["0b", "0c"],
+    });
+
+    const unknown = new FrameWriter("payload");
+    unknown.u32(0);
+    unknown.u32(0);
+    unknown.u8(3);
+    expect(() => abi.browserCoreCodec.decodeSubmit(unknown.finish()))
+      .toThrow(TypeError);
+  });
+
   it("names the pending events that a new one can run before", () => {
     const message = {
       kind: "event" as const,
@@ -847,12 +918,14 @@ describe("browserCoreCodec.decodeChanges", () => {
   it("distinguishes lost text from a refusal of one view", () => {
     const write = new FrameWriter("payload");
     write.u32(0);
-    write.u32(4);
+    write.u32(5);
     write.u8(15);
     write.u8(16);
     write.u32(7);
     write.u8(17);
     write.u32(8);
+    write.u8(18);
+    write.identifier("020703");
     write.u8(8);
     write.bool(true);
     write.identifier("ab");
@@ -863,6 +936,7 @@ describe("browserCoreCodec.decodeChanges", () => {
       { kind: "Refused", event: undefined, reason: textLost },
       { kind: "ViewRefused", subId: 7 },
       { kind: "Ended", subId: 8 },
+      { kind: "Unreturned", event: "020703" },
       {
         kind: "Refused",
         event: "ab",
@@ -946,10 +1020,11 @@ describe("browserCoreCodec.encodeGesture", () => {
     }
   });
 
-  it("sorts record Map entries and appends the number of new baselines", () => {
+  it("sorts record Map entries and appends the numbers of new baselines and of a waiting press", () => {
     const encoded = abi.browserCoreCodec.encodeGesture(
       gesture({ rec: new Map([[3, "b"], [1, "a"]]) }),
       2,
+      7,
     );
     const reader = new FrameReader(encoded);
     expect(reader.u8()).toBe(0);
@@ -964,6 +1039,7 @@ describe("browserCoreCodec.encodeGesture", () => {
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([1, 4, "a"]);
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([3, 4, "b"]);
     expect(reader.u32()).toBe(2);
+    expect(reader.u32()).toBe(7);
     reader.end();
   });
 });

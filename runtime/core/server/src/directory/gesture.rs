@@ -1,15 +1,30 @@
 //! Trusted shell actions for installed templates and proposal decisions.
 //! Reviews are session-local and die with the signing connection.
 
-use super::{Peer, create::Live};
-use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
+use super::{Peer, SpaceId, create::Live};
+use crate::{
+    auth::{did, hex},
+    lifecycle::now,
+    plans::ReviewCrypto,
+    protocol::EventMessage,
+};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
-use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
+use commonfabric_core_exec::{
+    cfc::{GivenCommand, ReviewTarget},
+    space_instance::{Role, SpaceVerbId},
+};
 use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, VerbId, ViewId};
-use commonfabric_core_kernel::trusted::{
-    self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
+use commonfabric_core_kernel::{
+    CommandCapture,
+    trusted::{
+        self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction,
+        Values,
+    },
 };
 use serde::Deserialize;
+
+/// The kind of program that checks a press, as the origin of its command.
+const COMMAND_KERNEL: &str = "commonfabric-server";
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
@@ -121,7 +136,9 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
             trusted_pattern: "Review".into(),
             required_event_integrity: vec!["Review".into()],
         },
+        words: None,
         disclosed: Default::default(),
+        acts: vec![],
         bindings: Default::default(),
         inputs: Default::default(),
         fractions: Default::default(),
@@ -238,17 +255,19 @@ impl Live {
         } else {
             let verb = installed.plan.interface.verbs.get(&VerbId(m.verb_id))?;
             let name = String::from_utf16(&verb.name.current.to_utf16()).ok()?;
-            if !peer
-                .verified
-                .permits(installed.plan.header.lineage.0, &name)
-            {
+            if !peer.verified.permits_role(
+                installed.plan.header.lineage.0,
+                &name,
+                crate::describe::verb_role(&installed.plan, verb.handler).unwrap_or(Role::Reader),
+            ) {
                 return None;
             }
             verb.handler
         };
         if peer.session.acts_for
             || !installed.plan.handlers.contains_key(&handler)
-            || peer.access(self)? < crate::describe::verb_role(&installed.plan, handler)
+            || peer.access(self)?
+                < crate::describe::verb_role(&installed.plan, handler).unwrap_or(Role::Reader)
             || (action.is_some() && !installed.plan.interface.reviewed_writers.contains(&handler))
             || (action.is_none() && installed.plan.template_actions(handler).next().is_some())
         {
@@ -422,6 +441,9 @@ fn signed_slice(
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    if review.acts != current.map_or(&[][..], |action| action.acts.as_slice()) {
+        return None;
+    }
     let slice = snapshot_bytes(&disclosed)?;
     (sha256(&slice) == review.snapshot_digest
         && discloses_digest(&disclosed, sha256)? == review.discloses_digest)
@@ -599,6 +621,17 @@ pub(super) struct ApprovalEvidence {
     pub slice: Option<Vec<u8>>,
 }
 
+/// A press on a control of a template, and the event that carries it.
+#[derive(Clone, Copy)]
+pub(super) struct TemplatePress<'a> {
+    pub state: &'a super::application::TemplateAction,
+    pub binding: &'a TemplateReview,
+    pub plan: PlanHash,
+    pub handler: HandlerId,
+    pub space: SpaceId,
+    pub ingress: u64,
+}
+
 pub(super) fn verify_gesture(
     reader: &mut commonfabric_core_store::binding::Reader,
     peer: &Peer,
@@ -606,13 +639,7 @@ pub(super) fn verify_gesture(
     surface: Option<&EndorsedSurface>,
     session: &mut commonfabric_core_exec::cfc::Session,
     target: Option<ReviewTarget>,
-    template: Option<(
-        &super::application::TemplateAction,
-        &TemplateReview,
-        PlanHash,
-        HandlerId,
-        u64,
-    )>,
+    template: Option<TemplatePress<'_>>,
 ) -> Result<Option<ApprovalEvidence>, Refusal> {
     if m.evidence.is_none() && surface.is_none() && target.is_none() {
         return Ok(None);
@@ -633,7 +660,7 @@ pub(super) fn verify_gesture(
             None => Some(view.ok_or(Refusal::Missing)?),
         };
         let (signed, record, slice) =
-            confirmation(peer, m, template.map(|t| t.0), shown).ok_or(Refusal::Binding)?;
+            confirmation(peer, m, template.map(|t| t.state), shown).ok_or(Refusal::Binding)?;
         (
             signed,
             Some(ReviewNonce {
@@ -667,7 +694,7 @@ pub(super) fn verify_gesture(
         surface,
         position,
         arguments: &m.arguments,
-        template: template.map(|t| t.0),
+        template: template.map(|t| t.state),
     };
     let request = trusted::Request {
         session: &reviewer,
@@ -683,24 +710,24 @@ pub(super) fn verify_gesture(
         verified: tx.direct.as_ref().map(|_| &signed),
         principal: peer.session.session_signing_key,
     };
-    if let Some((state, binding, plan, handler, ingress)) = template {
+    if let Some(press) = template {
         session.verify_template(
             &crypto,
             &mut tx,
             request,
             commonfabric_core_exec::cfc::TemplateTarget {
-                plan,
-                handler,
-                ingress,
+                plan: press.plan,
+                handler: press.handler,
+                ingress: press.ingress,
                 instance: m
                     .instance
                     .as_slice()
                     .try_into()
                     .map_err(|_| Refusal::Target)?,
-                template: binding.template_hash,
-                node: binding.action_node,
-                owner: binding.owning_row,
-                contract: state.contract.clone(),
+                template: press.binding.template_hash,
+                node: press.binding.action_node,
+                owner: press.binding.owning_row,
+                contract: press.state.contract.clone(),
             },
             target,
         )?;
@@ -709,10 +736,37 @@ pub(super) fn verify_gesture(
     } else {
         trusted::commit(&crypto, &mut tx, request)?;
     }
-    Ok(Some(ApprovalEvidence {
-        id: crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?,
-        slice,
-    }))
+    let id = crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?;
+    // Only a confirmation has a slice: it proves that this session received the
+    // page with the texts. A review that the server's challenge starts proves
+    // no such thing, so it gives no command (LABEL-129).
+    if let (Some(_), Some(press)) = (&slice, template) {
+        let state = press.state;
+        let evidence: trusted::Evidence =
+            serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
+        // What the person typed, what the control disclosed, and its whole text.
+        let texts = evidence
+            .user_inputs
+            .into_values()
+            .chain(state.disclosed.values().cloned())
+            .chain(state.words.clone());
+        let capture = CommandCapture {
+            kernel_name: COMMAND_KERNEL.into(),
+            subject: did(&peer.session.principal.0),
+            surface: serde_json::json!([
+                state.contract.trusted_pattern,
+                state.contract.action,
+                hex(&press.plan.0),
+                hex(&press.binding.template_hash),
+                press.binding.action_node,
+            ])
+            .to_string(),
+            event_id: super::routing::press_id(press.space, press.ingress),
+            value_digest: [0; 32],
+        };
+        session.give_command(GivenCommand::new(&capture, texts));
+    }
+    Ok(Some(ApprovalEvidence { id, slice }))
 }
 
 struct Approval<'a> {
@@ -846,64 +900,21 @@ impl Transaction for Approval<'_> {
     }
 }
 
-/// A SPACE-25 proof bound to one writer transaction. The nonce used by the
-/// store for atomic claim consumption stays entirely inside the writer.
-pub(super) struct SpaceProof<'a> {
-    envelope: commonfabric_core_protocol::interaction::Signed,
-    verifier: commonfabric_core_kernel::trusted::interaction::Verifier,
-    peer: &'a Peer,
-    instance: [u8; 32],
-    review: commonfabric_core_exec::space_instance::Review,
-}
-
-impl trusted::SessionCrypto for SpaceProof<'_> {
-    fn verify_principal(
-        &self,
-        key: &[u8; 32],
-        _public_key: &[u8],
-        payload: &[u8],
-        signature: &[u8],
-    ) -> bool {
-        *key == self.peer.session.session_signing_key
-            && payload
-                == commonfabric_core_identity::cose::to_be_signed(
-                    &commonfabric_core_exec::space_instance::space_review_signing_bytes(
-                        &self.review,
-                    ),
-                )
-            && signature == self.envelope.signature
-            && self.peer.verified.public_key.as_deref().is_some_and(|key| {
-                self.envelope
-                    .verify(
-                        &self.verifier,
-                        key,
-                        self.instance,
-                        super::views::plan().0,
-                        None,
-                    )
-                    .is_ok()
-            })
-    }
-    fn decode(&self, _: &str) -> Option<trusted::Evidence> {
-        None
-    }
-    fn disclosure_digest(&self, values: &Values) -> String {
-        ReviewCrypto.disclosure_digest(values)
-    }
-}
-
 impl Live {
-    pub(super) fn signed_space<'a>(
-        &mut self,
-        peer: &'a Peer,
+    /// Authenticates the event and derives its one-use claim. The executor
+    /// compares the signed terms with the change under the space writer.
+    pub(super) fn signed_space(
+        &self,
+        peer: &Peer,
         message: &EventMessage,
-        verb: SpaceVerbId,
-        args_digest: [u8; 32],
         time: i64,
-    ) -> Result<SpaceProof<'a>, commonfabric_core_exec::space_instance::AdminError> {
+    ) -> Result<
+        commonfabric_core_exec::space_instance::ActEvidence<'static>,
+        commonfabric_core_exec::space_instance::AdminError,
+    > {
         use crate::protocol::ReasonClass;
-        use commonfabric_core_exec::space_instance::{Review, ReviewSurface};
-        use commonfabric_core_identity::{did_from_public_key, space_digest};
+        use commonfabric_core_exec::space_instance::ActEvidence;
+        use commonfabric_core_identity::space_digest;
         use commonfabric_core_protocol::interaction::{Action, Authority, Body, Signed};
         let invalid = ReasonClass::Evidence;
         let envelope =
@@ -914,28 +925,18 @@ impl Live {
         let Action::Event(e) = &i.action else {
             return Err(invalid.into());
         };
-        let surface = match e.authority {
-            Authority::Space(1) => ReviewSurface::Shell,
-            Authority::Space(2) => ReviewSurface::Terminal,
-            Authority::Space(3) => ReviewSurface::Native,
-            _ => return Err(invalid.into()),
+        let Authority::Space(signed) = &e.authority else {
+            return Err(invalid.into());
         };
         let space_id = self.core.space_id();
         if peer.session.acts_for
-            || !self
-                .core
-                .role(peer.session.principal)
-                .is_some_and(|role| role.is_owner())
             || i.client_event_id != message.client_event_id
             || i.created_at_ms as f64 != message.created_at_ms
-            || e.target.handler != verb as u32
             || e.target.instance != self.instance
             || e.arguments != message.arguments
             || message.handler != e.target.handler
             || peer.session.principal != peer.verified.access_principal()
-            || did_from_public_key(envelope.space.as_slice().try_into().map_err(|_| invalid)?)
-                .digest()
-                != space_id
+            || signed.act.space != space_id
         {
             return Err(invalid.into());
         }
@@ -954,67 +955,19 @@ impl Live {
                 None,
             )
             .map_err(|_| invalid)?;
-        let gesture_time_ms = i.created_at_ms as i64;
-        let expires = gesture_time_ms
-            .checked_add(peer.verified.validity as i64)
-            .ok_or(invalid)?;
-        // The device signed the time of the gesture. This bounds how old that
-        // may be, and admission how far ahead it may lie (CALL-6).
+        let expires = i64::try_from(signed.until_ms).map_err(|_| invalid)?;
         if time > expires {
             return Err(invalid.into());
         }
-        // The executor consumes this claim in the space transaction. Its key
-        // is the digest of this exact transcript.
         let payload = envelope
             .payload(anchor, None, commonfabric_core_identity::sha256)
             .map_err(|_| invalid)?;
         let nonce = commonfabric_core_identity::sha256(&payload);
-        let db = super::restore::space_writer(self.core.store().path())
-            .map_err(commonfabric_core_store::binding::Error::Sqlite)?;
-        db.execute(
-            "INSERT OR IGNORE INTO review_nonces(nonce,space,principal,verb,expires)
-             VALUES(?,?,?,?,?)",
-            rusqlite::params![
-                nonce,
-                space_id,
-                peer.session.principal.0,
-                verb as u32,
-                expires
-            ],
-        )
-        .map_err(commonfabric_core_store::binding::Error::Sqlite)?;
-        Ok(SpaceProof {
-            envelope,
-            peer,
-            verifier,
-            instance: self.instance,
-            review: Review {
-                space_id,
-                verb_id: verb,
-                args_digest,
-                nonce,
-                gesture_time_ms,
-                surface,
-            },
+        Ok(ActEvidence::Interaction {
+            signed: (**signed).clone(),
+            nonce,
+            digest: commonfabric_core_identity::sha256(&[payload, envelope.signature].concat()),
         })
-    }
-}
-
-impl SpaceProof<'_> {
-    pub(super) fn evidence(&self) -> commonfabric_core_exec::space_instance::ReviewEvidence {
-        commonfabric_core_exec::space_instance::ReviewEvidence {
-            review: self.review,
-            // A session with no key gives an empty one, which no
-            // signature verifies with.
-            key: self
-                .peer
-                .verified
-                .public_key
-                .as_deref()
-                .map(|key| key.to_vec())
-                .unwrap_or_default(),
-            signature: self.envelope.signature.clone(),
-        }
     }
 }
 
@@ -1045,4 +998,54 @@ impl super::Directory {
             Ok(super::create::Registration::Active{instance:registered,..}) if registered==instance
         )
     }
+}
+
+#[test]
+fn a_signed_slice_requires_the_same_acts_as_the_pressed_control() {
+    use commonfabric_core_identity::sha256;
+    use trusted::interaction::{Act, Review, discloses_digest, snapshot_digest};
+
+    let mut template = super::application::TemplateAction {
+        contract: commonfabric_core_ir::plan::UiContract {
+            action: "Confirm".into(),
+            trusted_pattern: "Review".into(),
+            required_event_integrity: vec!["Review".into()],
+        },
+        words: None,
+        disclosed: Default::default(),
+        acts: vec![],
+        bindings: Default::default(),
+        inputs: Default::default(),
+        fractions: Default::default(),
+        input_wrappers: Default::default(),
+        captures: Default::default(),
+        positions: Default::default(),
+    };
+
+    let mut review = Review {
+        template_hash: [1; 32],
+        action_node: 0,
+        path: vec![],
+        instance_handle: vec![],
+        row_handle: vec![],
+        rendered_positions: vec![],
+        render_seq: 1,
+        snapshot_digest: snapshot_digest(&[], sha256).unwrap(),
+        discloses_digest: discloses_digest(&[], sha256).unwrap(),
+        inputs_digest: [0; 32],
+        acts: vec![Act {
+            space: [1; 32],
+            verb: 1,
+            terms: vec![1, 2],
+        }],
+    };
+    let plan = [1; 32];
+    assert_eq!(signed_slice(&review, plan, None), None);
+    assert_eq!(signed_slice(&review, plan, Some(&template)), None);
+    template.acts.clone_from(&review.acts);
+    assert!(signed_slice(&review, plan, Some(&template)).is_some());
+    review.acts[0].terms[1] = 3;
+    assert_eq!(signed_slice(&review, plan, Some(&template)), None);
+    review.acts.clear();
+    assert_eq!(signed_slice(&review, plan, Some(&template)), None);
 }

@@ -101,6 +101,11 @@ pub enum Change {
     ViewRefused {
         subscription: u32,
     },
+    /// An event was saved, but its answer lacks what it changed in the tab, and
+    /// this browser cannot tell.
+    Unreturned {
+        event: Vec<u8>,
+    },
     /// The batch paints the new baseline of a view that the page already showed.
     Baseline,
     /// The page shows a new version of its pattern, which has no place for a
@@ -795,6 +800,29 @@ fn selector_arm(value: &Datum) -> Option<u32> {
 mod targets;
 pub(crate) use targets::{Target, bound_text, hole_targets, text_payloads};
 
+/// Names a single author from integrity evidence on the displayed value.
+/// A person and a delegation are distinct even when they share a principal.
+pub fn author(atoms: &[commonfabric_core_kernel::IntegrityAtom], viewer: &[u8]) -> String {
+    use commonfabric_core_kernel::IntegrityAtom;
+    let mut names = atoms.iter().filter_map(|atom| match atom {
+        IntegrityAtom::AuthoredBy { sender, .. } => Some((sender, false)),
+        IntegrityAtom::AuthoredFor { principal, .. } => Some((principal, true)),
+        _ => None,
+    });
+    let Some((name, delegated)) = names.next() else {
+        return "Unknown author".into();
+    };
+    if names.any(|other| other != (name, delegated)) {
+        return "Multiple authors".into();
+    }
+    match (viewer == name.as_bytes(), delegated) {
+        (true, true) => "Your agent".into(),
+        (true, false) => "You".into(),
+        (false, true) => format!("{name}'s agent"),
+        (false, false) => name.clone(),
+    }
+}
+
 fn collect_constants(
     plan: &ExecutablePlan,
     node: &TemplateNode,
@@ -835,15 +863,36 @@ pub fn event_binding<'a>(
     node: &'a TemplateNode,
     index: &mut usize,
 ) -> Option<(&'a Text, &'a EventBinding)> {
+    event_control(node, index).map(|(name, binding, _)| (name, binding))
+}
+
+/// The type and the binding of an event, and the attributes of its control.
+type EventControl<'a> = (
+    &'a Text,
+    &'a EventBinding,
+    Option<&'a PlanTable<Text, Attribute>>,
+);
+
+/// As `event_binding`, with the attributes of the control. A guest has none.
+pub(crate) fn event_control<'a>(
+    node: &'a TemplateNode,
+    index: &mut usize,
+) -> Option<EventControl<'a>> {
     let children = match node {
         TemplateNode::Element {
-            events, children, ..
+            attributes,
+            events,
+            children,
+            ..
         }
         | TemplateNode::Component {
-            events, children, ..
+            properties: attributes,
+            events,
+            children,
+            ..
         } => {
-            if *index < events.len() {
-                return events.iter().nth(*index);
+            if let Some((name, binding)) = events.iter().nth(*index) {
+                return Some((name, binding, Some(attributes)));
             }
             *index -= events.len();
             children
@@ -851,14 +900,14 @@ pub fn event_binding<'a>(
         TemplateNode::Guest { events, .. } => {
             let result = events.iter().nth(*index);
             *index = index.saturating_sub(events.len());
-            return result;
+            return result.map(|(name, binding)| (name, binding, None));
         }
         TemplateNode::Fragment { children } => children,
         _ => return None,
     };
     children
         .iter()
-        .find_map(|child| event_binding(child, index))
+        .find_map(|child| event_control(child, index))
 }
 
 mod composition;

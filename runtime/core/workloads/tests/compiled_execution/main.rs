@@ -62,7 +62,7 @@ fn counter_writes_render_and_confidential_events_cannot_write_public_state() {
     let session = Session::authenticated(
         "reader".into(),
         public.clone(),
-        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None),
         vec![],
         vec![],
         0,
@@ -373,6 +373,7 @@ impl Survey {
                         &make_principal(0, &[Atom::User("alice".into())]),
                         &required,
                         MemoPosition::default(),
+                        None,
                     ),
                 );
             }
@@ -466,6 +467,7 @@ impl Survey {
                 &make_principal(0, &[Atom::User(self.viewer.into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],
@@ -910,25 +912,7 @@ fn topics_dispatches_tagged_actions_and_projects_activity() {
         panic!()
     };
     assert_eq!(*card[&count.0].value, number(1.));
-    // Atomic admission joins the previous private query label into the
-    // public mode write. Exercise search on a preexisting words-mode snapshot.
-    let search = app.record(vec![Value::Enum(2), text("agen")]);
-    assert!(matches!(
-        app.invoke("setSearch", search, app.labels.public()),
-        Err(RunFault::WriteRefused(_))
-    ));
-    for (name, value) in [("mode", Value::Enum(2)), ("query", text("agen"))] {
-        let (key, id) = app.input(name);
-        let field = app
-            .world
-            .rows
-            .get_mut(&key)
-            .unwrap()
-            .fields
-            .get_mut(&id)
-            .unwrap();
-        *field = Datum::new(value, field.label.clone());
-    }
+    app.send("setSearch", vec![Value::Enum(2), text("agen")]);
     assert!(app.query(activity).is_empty());
     let Value::Array(hits) = app.output("textHits") else {
         panic!()
@@ -1215,6 +1199,7 @@ fn fabrichat_routes_thread_input_and_keeps_both_drafts_private() {
         &make_principal(0, &[Atom::User("bob".into())]),
         &[],
         MemoPosition::default(),
+        None,
     );
     for draft in [room, thread] {
         assert!(
@@ -2194,6 +2179,7 @@ fn only_reviewed_writers_can_post_edit_and_obliterate_the_same_body() {
                 &make_principal(0, &[Atom::User(actor.into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],

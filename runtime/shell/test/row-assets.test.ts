@@ -27,9 +27,7 @@ import {
   type WebSocketRoute,
   withServer,
 } from "../../client/integration/browser.ts";
-import { buildFixture } from "../../client/scripts/native-fixture.ts";
 import { compileRust } from "../../client/scripts/rust-compiler.ts";
-import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import {
   decodeDetachedDelegation,
@@ -53,40 +51,6 @@ const systemPatterns = fromFileUrl(new URL("patterns/system", root));
 type MountedRowPage = typeof globalThis & {
   commonfabric: { viewSettled(): Promise<void> };
 };
-
-/** Installs the compiler's column bindings and the owner's initial directory row. */
-async function seed(
-  dir: string,
-  owner: string,
-  compiled: Awaited<ReturnType<typeof compileRust>>,
-) {
-  const { fixture } = await buildFixture(
-    dir,
-    fromFileUrl(new URL("../../client/demo/fixtures.rs", import.meta.url)),
-  );
-  const { lock, plans } = compiled;
-  const state = lock.relations.active["entry#Home/PerSpace"];
-  const directory = lock.relations.active["entry#Home.directory"];
-  const bootstrap = {
-    inputs: plans.flatMap((p) => p.inputs),
-    rows: [{
-      relation: state,
-      subject: owner,
-      fields: { [lock.fields[state].active.owner]: { context: "principal" } },
-    }, {
-      relation: directory,
-      fields: { [lock.fields[directory].active.label]: "My home" },
-    }],
-  };
-  await run(fixture, [], root, [
-    spaceDatabase(dir, spaceDigest(owner)),
-    plans.map((p) => join(dir, p.file)),
-    [],
-    [owner],
-    bootstrap,
-    true,
-  ]);
-}
 
 /** Checks both the decoded entity and the encoding selected by the listener. */
 async function checkAssets(origin: string, manifest: BuildManifest) {
@@ -1128,7 +1092,7 @@ it("T-LANG-26 and T-CLIENT-27 promote a writer on an open Chrome connection", ()
   }));
 
 it("T-SHARE-14 starts no run without a release or readable source", () =>
-  withPatterns(async ({ page, install, writer, open }) => {
+  withPatterns(async ({ page, cli, install, writer, open }) => {
     const file = await Deno.makeTempFile({ suffix: ".tsx" });
     try {
       await Deno.writeTextFile(
@@ -1139,7 +1103,29 @@ it("T-SHARE-14 starts no run without a release or readable source", () =>
         export default pattern((s:PatternState<Room>)=>({[UI]:<div>{s.title}</div>}));
       `,
       );
-      const source = await install(file, "root");
+      // The reader can see the root. Its space installed only the executable
+      // from another space and has no publication of its own.
+      const { address: publisher } = await cli("create");
+      const { lineage } = await cli("save", publisher, file, "--first");
+      await cli("publish", publisher, lineage, "--audience", "everyone");
+      const { address } = await cli("create", "--root", lineage);
+      const { did } = await cli("identity");
+      await cli(
+        "follow",
+        address,
+        lineage,
+        "--source",
+        publisher,
+        "--publisher",
+        did,
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+      );
+      await cli("apply", address, lineage, "1");
+      await cli("instantiate", address, lineage, "--root");
+      const source = address + "/~root";
       await Deno.writeTextFile(
         file,
         `
@@ -1307,7 +1293,7 @@ async function approve(page: Page, ...values: string[]) {
 function spaceReceipt(
   page: Page,
   verb: number,
-  authority: "space" | "export" = "space",
+  authority: "space" | "export" | "review" = "space",
 ) {
   const committed = Promise.withResolvers<string>();
   page.on("websocket", (socket) => {
@@ -1316,8 +1302,10 @@ function spaceReceipt(
       if (typeof payload === "string" || payload[5] !== 41) return;
       const event = decodeSigned(new Uint8Array(payload));
       if (
-        event.kind === "event" && event.target.handler === verb &&
-        event.authority.kind === authority
+        event.kind === "event" && event.authority.kind === authority &&
+        (event.authority.kind === "review"
+          ? event.authority.acts.some((act) => act.verb === verb)
+          : event.target.handler === verb)
       ) {
         target = {
           id: event.clientEventId.toHex(),
@@ -1364,9 +1352,9 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
             directInput: inputId("direct"),
           }),
         );
-        const granted = spaceReceipt(ada, spaceVerbs.grant);
-        const revoked = spaceReceipt(ada, spaceVerbs.revoke);
-        const deleted = spaceReceipt(ada, spaceVerbs.delete);
+        const granted = spaceReceipt(ada, spaceVerbs.grant, "review");
+        const revoked = spaceReceipt(ada, spaceVerbs.revoke, "review");
+        const deleted = spaceReceipt(ada, spaceVerbs.delete, "review");
         await open(manager);
         await ada.locator("cf-principal").filter({ hasText: did }).first()
           .waitFor();
@@ -1394,11 +1382,13 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await ada.getByRole("heading", { name: group, exact: true }).waitFor();
         await ada.locator("cf-principal").filter({ hasText: did }).first()
           .waitFor();
-        await ada.getByRole("link", { name: "Members", exact: true }).click();
-        await ada.getByLabel("Principal DID").fill(peer.did);
-        await ada.getByLabel("Role").selectOption("2");
-        await button(ada, "Grant").click();
-        await approve(ada, peer.did, "writer");
+        await ada.getByText("Invite a writer", { exact: true }).click();
+        await ada.locator("cf-person-input input").fill(peer.did);
+        await ada.locator("cf-person-input [role=option]").click();
+        await settled(ada);
+        await ada.locator("details button:has(cf-access article[data-shown])")
+          .click();
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         expect(await withStuckNet(granted, "Room grant")).toBe(space);
         await open(room);
         await ada.getByRole("heading", { name: group, exact: true }).waitFor();
@@ -1473,10 +1463,10 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
           .waitFor();
         expect(await ada.getByText("Invite people", { exact: true }).count())
           .toBe(0);
-        await ada.getByRole("link", { name: "Members", exact: true }).click();
-        await ada.locator("p").filter({ hasText: peer.did })
-          .getByRole("button", { name: "Revoke", exact: true }).click();
-        await approve(ada, peer.did);
+        await ada.locator("p").filter({ hasText: peer.did }).locator(
+          "button:has(cf-access article[data-shown])",
+        ).click();
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         expect(await withStuckNet(revoked, "Room revocation")).toBe(space);
         await bea.reload();
         await bea.getByText(
@@ -1486,8 +1476,10 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         expect(await bea.locator("article").count()).toBe(0);
         await open(room);
         await ada.getByRole("heading", { name: group, exact: true }).waitFor();
-        await button(ada, "delete…").click();
-        await approve(ada, "Delete this space");
+        await ada.locator("button:has(cf-access article[data-shown])").filter({
+          hasText: "Delete ",
+        }).click();
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         expect(await withStuckNet(deleted, "Room deletion")).toBe(space);
         await ada.reload();
         await ada.getByText(
@@ -1713,7 +1705,9 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
 
     await page.getByRole("link", { name: "History" }).click();
     const overlay = page.locator(".row-shell > header");
-    await overlay.getByText("History unavailable").waitFor();
+    await overlay.getByText(
+      "What this action needs does not exist, or you cannot open it.",
+    ).waitFor();
     expect(await overlay.getByRole("slider").count()).toBe(0);
     const clearance = await overlay.evaluate((header) => {
       globalThis.scrollTo(0, document.documentElement.scrollHeight);
@@ -2600,7 +2594,6 @@ describe("row-assets", () => {
         ).toEqual(manifest);
         await Deno.writeFile(path, bytes);
       });
-      await seed(dir, did, compiled);
       await serve(true, async (host) => {
         const base = new URL("http://" + host);
         const origin = base.origin;

@@ -92,6 +92,52 @@ struct Relation {
     fenced: bool,
 }
 
+impl crate::binding::Snapshot<'_> {
+    /// The roles at the same cut as a parked space's requests.
+    pub fn request_members(&self) -> Result<Members> {
+        let members = Members::default();
+        load_members(&self.db().read_only(), &members)?;
+        Ok(members)
+    }
+}
+
+fn load_members(db: &crate::binding::ReadOnlyDb<'_>, members: &Members) -> Result<()> {
+    let mut state = members.0.write().expect("member relation");
+    db.scan(
+        "SELECT subject,role,changed_at,entry_id FROM members
+             LEFT JOIN authority_log ON changed_at=position",
+        [],
+        |r| {
+            let subject = Subject::decode(&r.get::<_, Vec<u8>>(0)?)?;
+            let member = Member {
+                subject,
+                role: Role::decode(r.get(1)?)?,
+                changed_at: r.get(2)?,
+            };
+            state.entries.insert(
+                subject,
+                MemberEntry {
+                    id: r.get(3)?,
+                    member,
+                },
+            );
+            Ok(true)
+        },
+    )?;
+    if !state
+        .entries
+        .values()
+        .any(|e| matches!(e.member.subject, Subject::Principal(_)) && e.member.role.is_owner())
+        && (!state.entries.is_empty()
+            || !db
+                .query("SELECT 1 FROM member_changes LIMIT 1", [], |_| Ok(()))?
+                .is_empty())
+    {
+        return Err(Error::Format("Missing space owner"));
+    }
+    Ok(())
+}
+
 impl Members {
     /// Reads one entry without applying any authorization policy.
     pub fn get(&self, subject: Subject) -> Option<Member> {
@@ -116,6 +162,18 @@ impl Members {
                 lookup(Subject::Everyone),
             )
         }))
+    }
+
+    /// The entries as they are now. Later changes do not reach the result.
+    pub(crate) fn frozen(&self) -> Result<Self> {
+        let state = self.0.read().expect("member relation");
+        if state.fenced {
+            return Err(Error::Format("Member relation unavailable"));
+        }
+        Ok(Self(Arc::new(RwLock::new(Relation {
+            entries: state.entries.clone(),
+            fenced: false,
+        }))))
     }
 
     pub(crate) fn close(&self) {
@@ -266,6 +324,9 @@ pub struct Change {
     pub after: Option<Role>,
     pub cause: Cause,
     pub evidence: Option<Evidence>,
+    /// The installed plan that made the change, if it came from a handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<[u8; 32]>,
 }
 
 /// Complete entry for the directory's restore journal (SERVER-48).
@@ -378,6 +439,7 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
                     },
                     cause: invitation.map_or(Cause::Projection, Cause::Redemption),
                     evidence: None,
+                    pattern: None,
                 })
             } else {
                 None
@@ -416,6 +478,7 @@ fn log(db: &Database, position: u64, change: Option<Change>) -> Result<()> {
 }
 
 impl Writer<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn change_member(
         &self,
         actor: Option<PrincipalId>,
@@ -424,6 +487,7 @@ impl Writer<'_> {
         cause: Cause,
         evidence: Option<Evidence>,
         event: Option<Event>,
+        pattern: Option<[u8; 32]>,
     ) -> Result<()> {
         if matches!(subject, Subject::Group(_)) {
             return Err(Error::Format("Unsupported member subject"));
@@ -464,6 +528,7 @@ impl Writer<'_> {
                 after,
                 cause,
                 evidence,
+                pattern,
             };
             self.apply_authority(db, position, Some(change), event)
         })
@@ -520,7 +585,7 @@ impl Store {
 
     /// Projects a trusted grant or genesis entry without a client event.
     pub fn set_member(&mut self, subject: Subject, role: Option<Role>) -> Result<()> {
-        self.write(|w| w.change_member(None, subject, role, Cause::Projection, None, None))
+        self.write(|w| w.change_member(None, subject, role, Cause::Projection, None, None, None))
     }
 
     /// The last membership transition, skipping invitation-only positions.
@@ -537,10 +602,15 @@ impl Store {
 
     /// Reads the ordered owner view, before host authorization.
     pub fn member_changes(&self) -> Result<Vec<Change>> {
+        self.member_changes_after(0)
+    }
+
+    /// Reads just the changes made since the start of a writer turn.
+    pub fn member_changes_after(&self, previous: u64) -> Result<Vec<Change>> {
         self.db()
             .query(
-                "SELECT detail FROM authority_log WHERE detail IS NOT NULL ORDER BY position",
-                [],
+                "SELECT detail FROM authority_log WHERE detail IS NOT NULL AND position>? ORDER BY position",
+                [previous],
                 |r| r.get::<_, Vec<u8>>(0),
             )?
             .iter()
@@ -615,41 +685,7 @@ impl Store {
     }
 
     pub(crate) fn open_members(&mut self) -> Result<()> {
-        let mut state = self.members.0.write().expect("member relation");
-        self.db().scan(
-            "SELECT subject,role,changed_at,entry_id FROM members
-             LEFT JOIN authority_log ON changed_at=position",
-            [],
-            |r| {
-                let subject = Subject::decode(&r.get::<_, Vec<u8>>(0)?)?;
-                let member = Member {
-                    subject,
-                    role: Role::decode(r.get(1)?)?,
-                    changed_at: r.get(2)?,
-                };
-                state.entries.insert(
-                    subject,
-                    MemberEntry {
-                        id: r.get(3)?,
-                        member,
-                    },
-                );
-                Ok(true)
-            },
-        )?;
-        if !state
-            .entries
-            .values()
-            .any(|e| matches!(e.member.subject, Subject::Principal(_)) && e.member.role.is_owner())
-            && (!state.entries.is_empty()
-                || !self
-                    .db()
-                    .query("SELECT 1 FROM member_changes LIMIT 1", [], |_| Ok(()))?
-                    .is_empty())
-        {
-            return Err(Error::Format("Missing space owner"));
-        }
-        Ok(())
+        load_members(&self.db(), &self.members)
     }
 }
 

@@ -3,6 +3,7 @@
 use commonfabric_core_exec::{
     Datum, InstalledPlan, Row, RowKey, Value, World, client,
     eval::{Evaluator, QueryOutput},
+    runtime::HANDLER_BASE_FUEL,
     space_instance as space,
 };
 use commonfabric_core_ir::{
@@ -34,7 +35,8 @@ mod setup;
 mod value;
 
 const START: i64 = 1_700_000_000_000;
-const FUEL: u64 = 1_048_576;
+/// The budget of a query. A handler has the server's, `HANDLER_BASE_FUEL`.
+const QUERY_FUEL: u64 = 1_048_576;
 type Result<T> = std::result::Result<T, String>;
 fn debug(e: impl Debug) -> String {
     format!("{e:?}")
@@ -253,6 +255,7 @@ struct Instance<'a> {
     creator: Text,
 
     sessions: Map<usize, Map<RowKey, SessionRow>>,
+    columns: Map<(usize, RowKey, FieldId), Datum>,
     rooms: Map<FieldUse, presence::Room>,
 }
 struct Runner<'a> {

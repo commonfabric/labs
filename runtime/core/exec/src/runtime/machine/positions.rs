@@ -237,23 +237,23 @@ impl List {
             rows: true,
         };
         let mut keys = Vec::with_capacity(items.len());
-        let mut joined = None;
+        let mut joined = Observed::default();
         let mut previous = None;
         for (at, item) in items.iter().enumerate() {
             if let Err(error) = machine.charge(1) {
                 // The list is read this far because these elements are rows.
-                if let Some(joined) = &joined {
-                    machine.observe(joined)?;
+                if !joined.is_empty() {
+                    let joined = machine.labels.computed(&joined);
+                    machine.observe(&joined)?;
                 }
                 return Err(error);
             }
             if previous != Some(&item.label) {
-                Machine::accumulate(machine.labels, &mut joined, &item.label)?;
+                machine.labels.depend(&mut joined, &item.label)?;
                 previous = Some(&item.label);
-                if let Some(joined) = &joined
-                    && list.labels.last().is_none_or(|(_, label)| label != joined)
-                {
-                    list.labels.push((at + 1, joined.clone()));
+                let joined = machine.labels.computed(&joined);
+                if list.labels.last().is_none_or(|(_, label)| *label != joined) {
+                    list.labels.push((at + 1, joined));
                 }
             }
             let Some(key) = key(item) else {
@@ -308,6 +308,9 @@ impl Machine<'_, '_, '_> {
         {
             return Ok(Searched::Runs);
         }
+        // The first search of a list also pays for reading it.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.varies();
         self.operand(&array.label)?;
         let list = known
             .lists

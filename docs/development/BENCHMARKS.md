@@ -53,7 +53,7 @@ you replace a table, rename `generatedShape` so that the new timings are not
 compared with timings of the earlier shape. A snapshot may give each reply a
 `sentAt` number. Replies are then submitted in that order, which decides what
 heads the Activity list. `--topics-sizes 4800` generates a board of about the
-team board's size.
+team board's size, and `--generated-only` leaves out the snapshot board.
 
 Run a local demo client and wire smoke test with
 `deno task bench-row-demos --suite topics --quick --no-record`. For a
@@ -180,21 +180,32 @@ results for 90 days.
   pattern grows.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds eight of its timings to the same report.
-  They are charted at `/bench` and served by `/bench/runs.json` and
+  `tasks/add-topics-benchmarks.ts` adds 14 of its timings to the same
+  report. They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
-  simulated network wait, so read them without the machine calibration. The two
-  times "in the web page" open the board in the web shell, as a person who has
+  simulated network wait, so read them without the machine calibration. The
+  times "in the web page" come from the web shell, as used by one person who has
   already signed in there. Read these for what a person waits for. "Server just
   started" is the first opening of the board on a new server, so it includes the
   server's first read of the board. "Second visit" opens it again in the same
-  session. The other times come from the test page, which is the demo client. It
-  does not ask the server for the drawing of the first screen, so opening and
-  reloading the board there leave out what that drawing saves. In the test page,
-  "server just started" is the first visit to a new server and also includes the
-  first read of the board. "Server already running" is a second person's visit,
-  and is the one to compare with a deployed server. The benchmark starts the
-  server anew for each sample.
+  session. "Unused for 33 seconds" opens it after nobody has used the board for
+  that long. If the server unloaded the board in that time, this includes
+  loading it again. "Save a comment without a page" is what a program waits for,
+  such as the Topics command line: a new connection, the signed comment and the
+  server's receipt, with no simulated network. The other times come from the
+  test page, which is the demo client. Both pages ask the server for the drawing
+  of the first screen. In the test page, "server just started" is the first
+  visit to a new server and also includes the first read of the board. "Server
+  already running" is a second person's visit, and is the one to compare with a
+  deployed server. The times of a save in a page run from the click to the
+  comment on that page. In the test page, one or two other people have the same
+  topic open, as the name of the time says. No time of a save includes the first
+  save on a new server, which also prepares the board for writing. The time with
+  two other people also leaves out the first save after the third person
+  arrives. The benchmark starts the server anew for each sample. A page goes on
+  loading in the background after it has drawn what a person waits for. A time
+  in a page ends when that is drawn. The bytes in the benchmark's own record are
+  counted until the page's socket has been quiet for a second.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
@@ -205,6 +216,21 @@ results for 90 days.
   `deno task bench-apps`, and `tasks/add-app-benchmarks.ts` adds the times to the
   same report under `match=bench-apps`. "Opening FabriChat, Lunch Poll and Home"
   below describes the task.
+
+- The job then times a new person's first visit with `deno task
+  bench-first-visit`, and `tasks/add-first-visit-benchmarks.ts` adds the times to
+  the same report under `match=bench-first-visit`. "A person's first visit" below
+  describes the task.
+
+- The job times several people writing at once with `deno task bench-writers`, and
+  `tasks/add-writer-benchmarks.ts` adds the six times to the same report under
+  `match=several%20writers`. "Several people writing at once" below describes the
+  task.
+
+- The job times an edit that many people watch with `deno task bench-watchers`,
+  and `tasks/add-watcher-benchmarks.ts` adds the four times to the same report
+  under `match=many%20watchers`. "An edit that many people watch" below describes
+  the task.
 
 The dashboard reads only `bench-results`. The job saves its Rust dependencies in
 a build cache for later runs.
@@ -260,8 +286,11 @@ number of the person who presses. The server skips the other visitors' pages
 when only that person's rows change. Compare this with "Mark 1.3", which
 changes a shared row and refreshes each visitor's window.
 
-"Server" and "rows" come from the server's `CF_WORK_LOG`. The line of an event
-covers the time and the store reads from the start of the request until the
+"Server", "rows" and "read steps" come from the server's `CF_WORK_LOG`.
+Read steps count SQLite virtual machine instructions in read statements on
+both the reader and writer connections. An index seek that finds no rows
+still takes steps. The line of an event covers the time and the store reads
+from the start of the request until the
 server has computed and queued the change for every subscriber of that space,
 not only for the person who pressed. It leaves out the wait for the space's
 turn, the sending over the network, the work in other spaces, and calls to
@@ -275,13 +304,17 @@ the page's own view. Rows count only what is read from the store, so a page that
 is computed again from rows in memory adds to the time and not to the rows.
 
 `--output` also writes counts that are the same on a slow or busy machine: the
-bytes on the socket, the rows that the server read, its transactions and syncs,
+bytes on the socket, rows read, SQLite read steps, transactions and syncs,
 and whether the page showed the effect of a press before the answer. Only the
 bytes of an opening differ between runs, by about 0.1%, in the message with the
 page's first view.
 `runtime/client/bench/pages.work.json` holds the accepted counts. `--check` fails
-when bytes or rows grow by more than 10%, when a page or press needs another
-transaction or sync, or when a press that did not wait for the server now does.
+when bytes, rows or recorded `readSteps` grow by more than 10%, when a page or
+press needs another transaction or sync, or when a press that did not wait for
+the server now does.
+For each press, `rows` is the median over all rounds. When `firstRows` is
+present, the same 10% limit also applies separately to the row count from
+the first round alone. Later presses can reuse rows in memory.
 After an intended change, or after a gain, write the new counts with `--accept`
 and commit the file. A page without accepted counts also fails the check, which
 prints the page's counts.
@@ -322,6 +355,103 @@ The generated messages are invented. Their lengths are not measured from a real
 room. When you change the data or a size, change `dataName` in
 `runtime/client/scripts/bench-apps.ts` too, so that the new times are not compared
 with the earlier ones. `--quick` checks in a short time that the benchmark works.
+
+## A person's first visit
+
+`deno task bench-first-visit` times what a new person waits for. Each visit starts
+with an empty browser: no stored identity and no cached files. The visits share one
+new local server, and the first visit is discarded, so the server has already
+started and has made a Home and a room before. The connection has a 28 ms round
+trip and 15 Mbit/s, which also limits the download of the site's files.
+
+| Step | From | Until the page draws |
+| --- | --- | --- |
+| Open | The navigation to the site | The button "Create New Identity" |
+| Home | The click on "Create identity & sign in" | The tabs of the new Home |
+| Profile | The click that asks for a profile, and the one that confirms it | What each click leads to: the question, and the field for the name |
+| Name | The click on "Save name" | The name in the list of profiles |
+| Room | The clicks that prepare, ask for and confirm a FabriChat room | What each click leads to, the last being the link to the room |
+| Enter | The navigation to the room | The field for a message |
+
+A step with several clicks has the sum of its waits. The time that a person needs
+to read and to type is left out. The person clicks "Create New Identity" only when
+the rest of the site's files have arrived, because saving the recovery phrase takes
+longer than that download.
+
+The page offers a new person no list of rooms. Between "Name" and "Room", the
+benchmark installs FabriChat's list of rooms for the person with `cf`, and that is
+not timed. The new room uses the pattern of a room that the server already has and
+that everyone can open.
+
+"Home" is near the target "First-time Home creation" in
+[Targets and measurement](../specs/compiled-row-runtime/01-targets-and-measurement.md),
+but it starts at the click and not at the navigation, and it runs on another
+machine and connection. Do not compare the two directly.
+
+When a step does something else, change `visitData` in
+`runtime/client/scripts/bench-first-visit.ts`, so that the new times are not
+compared with the earlier ones.
+
+## Several people writing at once
+
+Waiting in line appears only when several people write. `deno task bench-writers`
+times that in the installed apps, on a copy of the server that
+`deno task bench-apps` fills.
+
+| Writes | The writers | Times |
+| --- | --- | --- |
+| 100 votes at once | Ten people vote on ten places in Lunch Poll. | From the first vote, until the last receipt (**saved**) and until another person's page shows all the votes (**seen**). |
+| Eight messages at once | Four people send two messages each in a FabriChat room with 1,000 messages. FabriChat accepts a message only from its page, so each person has two pages open. | From the first click, until each page shows its own message (**sent**) and until another person's page shows all eight (**seen**). |
+| Steady edits | People change the titles of 20 shared notes at a fixed rate. Each note is open for ten people. | From each edit, until its editor has the receipt (**saved**) and until each other person has received the change (**seen**). |
+
+The pages run in the web shell on the simulated connection of `bench-apps`. The
+voters and the editors of notes have no browser and no simulated delay. Their
+writes are signed before the clock starts. They connect as a web page does, open
+the app's page, and name the page's own handler, as a press on the page does. The
+server then sends the change at once. It holds the change of a program's call, which
+names an exported verb, until its next delivery, up to 16 ms later.
+
+Each kind of write runs on a server of its own. In the nightly comparison, both
+versions therefore start each kind together, and neither times its edits while the
+other one still handles votes.
+
+A whole burst is one sample, and the first burst of each kind is discarded. The
+server can answer a call with "busy" during a burst. The writer then sends the call
+again after the delay that the server asks for, as a web page does, and the delay is
+part of the time. The task fails when a write is lost, or when a note's readers do
+not receive one change for each edit. The largest load that a server can hold is a
+different question, which [`load.py`](../../runtime/core/workloads/load.py)
+answers.
+
+When you change the data or a size, change `dataName` in
+`runtime/client/scripts/bench-writers.ts` too.
+
+## An edit that many people watch
+
+The server sends each change of a page to everybody who has it open, so one edit
+costs more in a busy space. `deno task bench-watchers` shows how much more. One
+person changes the title of a Shared Note that 10 or 60 other people have open.
+The next edit starts after everybody has received the one before, so no edit
+waits in line.
+
+- **Saved**: from the edit until its author has the receipt.
+- **Seen**: from the edit until the last of the other people has the change.
+
+There is no browser and no simulated delay. The author and the others connect as
+web pages do, and the edit names the page's own handler, as a press does. The
+edit is signed before the clock starts. The time that a page needs to draw the
+change is not included.
+
+A server lets 64 web pages have one space open at the same time, and refuses the
+next one with `not-found`. The person who edits has one of them. `--counts` sets
+other numbers of watchers.
+
+On some machines a server is a fifth faster or slower than the next one for as
+long as it runs. The nightly comparison therefore starts three servers for each
+version in each round and averages their middle times.
+
+When you change the data, change `dataName` in
+`runtime/client/scripts/bench-watchers.ts` too.
 
 ## How the work of a press grows
 
@@ -452,11 +582,17 @@ timed, or when no time is left for another version, which takes about 25 minutes
 on the CI machine. A single commit must be confirmed: the task builds and times
 it and the version before it once more. The commit must be slow again, the
 version before it must be fast again, and the commit must add at least half of
-the slowdown. If this does not confirm the commit, for example because several
-small slowdowns add up, all commits since the baseline remain. A search that
+the slowdown. If the new timings disagree, for example because several small
+slowdowns add up, all commits since the baseline remain. If they cannot be taken,
+the commit remains, and the finding says that it is not confirmed. A search that
 stops earlier leaves the range that it had reached. The run's log gives both
 timings. `--finding FILE` receives the slow actions with the commits that
 remain.
+
+`--search-minutes` limits the search, and is 190 by default. The two versions that
+confirm a commit have time of their own after it, so a search that uses all of
+its time can still be confirmed. The time limit of the workflow must cover the
+comparison, its repeat, the search and the two versions.
 
 After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated
@@ -519,16 +655,26 @@ When `main` can use the patterns of no commit, nothing is compared. The run then
 fails, also with `--report-only`, so that missing timings are noticed. A
 replaced baseline does not fail a run.
 
-## The nightly comparison of FabriChat, Lunch Poll and Home
+## The nightly comparison of the apps and a first visit
 
 The Apps timing workflow (`.github/workflows/apps-timing.yml`) compares the times
-of `deno task bench-apps`, and the bytes that each step moves over the page's
-socket. `deno task bench-apps-guard` runs it locally. It orders the runs, repeats
-a failure and searches for the cause as the comparison of the server does.
+of `deno task bench-apps`, `deno task bench-first-visit`, `deno task bench-writers`
+and `deno task bench-watchers`, and the bytes that each step moves. These are the
+bytes of the sockets, and for opening the site in an empty browser those of its
+files. A page goes on loading in the background after it has drawn what a person
+waits for. The time of a step ends when that is drawn, and its bytes are counted
+until the page's socket has been quiet for a second. For the steady load and an edit
+that many people watch, the bytes of saving an edit are those of the call and its
+answers. The bytes of seeing it are, for the steady load, those of the message that
+brings the change to another person, and for the watched edit those of the messages
+to all who watch. `deno task bench-apps-guard` runs the comparison locally. It orders
+the runs, repeats a failure and searches for the cause as the comparison of the
+server does.
 `runtime/client/bench/apps-timing-baseline.json` names its baseline commit and its
 limits. Its workflow passes `--report-only`, so a slowdown does not fail it.
 
-The `bench-apps.ts` of this checkout times both versions. Each version runs its own
+The `bench-apps.ts`, `bench-first-visit.ts`, `bench-writers.ts` and
+`bench-watchers.ts` of this checkout time both versions. Each version runs its own
 `cf`, web shell and patterns, so an app that does more work also counts as slower.
 The baseline can therefore be older than the benchmark, as long as its pages have
 the same controls.

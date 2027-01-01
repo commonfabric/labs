@@ -7,9 +7,9 @@ use std::{fs, path::PathBuf};
 
 use commonfabric_core_exec::space_instance::{
     Busy, ChangeCause, Genesis, InvitationPreview, InvitationSettings, InvitationState, Invite,
-    PrincipalId, QueueLimits, Redeemed, Review, ReviewError, ReviewEvidence, ReviewSurface,
+    PrincipalId, QueueLimits, Redeemed, Review, ReviewError, ReviewSurface,
     Role::*,
-    RowViewer, SPACE_VERBS, SPACE_VIEWS, SenderQueueQuota, Session, SpaceInstance,
+    RowViewer, SPACE_VERBS, SPACE_VIEWS, SenderQueueQuota, Session, SignedReview, SpaceInstance,
     SpaceMessageKind,
     SpaceVerb::{self, Grant, Redeem, Revoke, Withdraw},
     SpaceVerbId,
@@ -153,7 +153,7 @@ fn session(principal: PrincipalId) -> Session {
     }
 }
 
-fn review(s: &mut SpaceInstance, actor: PrincipalId, verb: SpaceVerb<'_>) -> ReviewEvidence {
+fn review(s: &mut SpaceInstance, actor: PrincipalId, verb: SpaceVerb<'_>) -> SignedReview {
     let space_id = s.space_id();
     let nonce = s
         .reviews()
@@ -168,7 +168,7 @@ fn review(s: &mut SpaceInstance, actor: PrincipalId, verb: SpaceVerb<'_>) -> Rev
         gesture_time_ms: 2,
         surface: ReviewSurface::Terminal,
     };
-    ReviewEvidence {
+    SignedReview {
         review,
         key: vec![],
         signature: content_hash(
@@ -243,10 +243,6 @@ fn t_share_1_owner_views_and_reviewed_terms() {
     s.set_invitation_settings(SETTINGS);
     for (i, args) in [
         Invite {
-            role: Owner,
-            ..OPEN
-        },
-        Invite {
             role: Sender,
             ..OPEN
         },
@@ -318,6 +314,10 @@ fn t_share_1_owner_views_and_reviewed_terms() {
             ..OPEN
         },
         Invite {
+            role: Owner,
+            ..OPEN
+        },
+        Invite {
             addressee: Some(C),
             ..OPEN
         },
@@ -378,7 +378,7 @@ fn t_share_1_owner_views_and_reviewed_terms() {
     refused(
         s.invoke(&Crypto, session(C), &[6; 16], verb, Some(&proof), 10)
             .unwrap(),
-        NotFound,
+        ReasonClass::Role(Owner),
     );
     park(s);
     let mut s = dir.open();
@@ -826,7 +826,7 @@ fn t_share_6_issuer_demotion_withdraws_only_its_invitations_at_the_same_position
 }
 
 #[test]
-fn t_share_7_delegation_cannot_issue_preview_or_redeem_even_on_retries() {
+fn t_share_7_a_delegate_can_redeem_leave_and_withdraw_but_cannot_issue() {
     let dir = Fixture::new();
     let mut s = dir.create(SPACE, true);
     let delegated = |actor| Session {
@@ -851,9 +851,18 @@ fn t_share_7_delegation_cannot_issue_preview_or_redeem_even_on_retries() {
                 .is_err()
         );
     }
-    misses(&mut s, delegated(B), NAMED, 20);
-    s.redeem(session(B), &[95; 16], NAMED.id, None, 20).unwrap();
-    misses(&mut s, delegated(B), NAMED, 20);
+    assert!(s.preview(delegated(B), NAMED.id, None, 20).is_none());
+    s.redeem(delegated(B), &[95; 16], NAMED.id, None, 20)
+        .unwrap();
+    assert_eq!(s.role(B), Some(Writer));
+    committed(
+        &s.invoke(&Crypto, delegated(B), &[96; 16], SpaceVerb::Leave, None, 21)
+            .unwrap(),
+    );
+    assert_eq!(s.role(B), None);
+    issue(&mut s, OPEN);
+    s.withdraw(delegated(A), &[97; 16], OPEN.id).unwrap();
+    misses(&mut s, session(C), OPEN, 21);
 }
 
 #[test]
@@ -908,6 +917,7 @@ fn clearance(user: &str) -> Clearance {
         &make_principal(10, &[Atom::User(user.into())]),
         &[],
         MemoPosition::default(),
+        None,
     )
 }
 
@@ -996,8 +1006,19 @@ fn t_share_9_senders_see_only_their_own_outcomes_and_explicitly_named_rows() {
         assert_eq!(s.check_sender_commit(actor, Some(Sender)), Ok(()));
     }
     assert!(s.admits_verb(A, None));
-    assert!(!admit_sender_verb(Reader, None));
+    assert!(admit_sender_verb(Reader, None));
     assert!(admit_sender_verb(Writer, None));
+}
+
+#[test]
+fn a_write_needs_the_role_for_its_scope_or_the_declared_role() {
+    use commonfabric_core_exec::space_instance::needed_role;
+    use commonfabric_core_ir::plan::Scope::{PerSession, PerSpace, PerUser};
+    for declared in [None, Some(Owner), Some(Sender)] {
+        assert_eq!(needed_role(PerSession, declared), None);
+        assert_eq!(needed_role(PerUser, declared), declared.or(Some(Reader)));
+        assert_eq!(needed_role(PerSpace, declared), declared.or(Some(Writer)));
+    }
 }
 
 #[test]

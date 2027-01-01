@@ -26,6 +26,30 @@ export type BlobRef = {
 /** An opaque identity obtained from context or a row. */
 export type Principal = { readonly [principal]: true };
 
+/** The membership change a control shows. Times are Unix milliseconds. */
+export type Access =
+  | {
+    act: "give" | "invite";
+    subject: Principal;
+    role: "reader" | "writer" | "owner";
+    space: string;
+  }
+  | {
+    act: "give";
+    subject: "everyone";
+    role: "reader" | "writer";
+    space: string;
+  }
+  | { act: "take"; subject: Principal | "everyone"; space: string }
+  | { act: "delete"; space: string; members: number }
+  | {
+    act: "link";
+    role: "reader" | "writer" | "owner";
+    space: string;
+    limit: number;
+    until: number;
+  };
+
 declare const defaultUI: unique symbol;
 
 /** The default view and the keys for target-specific presentations. */
@@ -284,6 +308,26 @@ export type Verb<Event> =
   & ((event: Event) => void)
   & { readonly [verb]: true }
   & BoundReading<Event>;
+
+/** Changes membership in the same commit as the handler's other writes. */
+export declare function space(): {
+  /** Gives the displayed person the displayed role. */
+  give(
+    subject: Principal,
+    role: "reader" | "writer" | "owner",
+  ): void;
+  give(subject: "everyone", role: "reader" | "writer"): void;
+
+  /** Removes the displayed entry. */
+  take(subject: Principal): void;
+  take(subject: "everyone"): void;
+
+  /** Removes the caller's own entry. */
+  leave(): void;
+
+  /** Deletes this space for all its members. */
+  delete(): void;
+};
 
 /**
  * Reads the viewer's role in this space or the space containing `ref`.
@@ -749,6 +793,15 @@ interface AgentRequest {
 
 /** The latest milestone stays available after the run settles. */
 interface AgentResult<T> extends DemandResult<T> {
+  /** Why the request ended without a result. The caller's message is in `.error`. */
+  stopClass?:
+    | "limit"
+    | "gateway"
+    | "canceled"
+    | "configuration"
+    | "refused"
+    | "other";
+
   progress?: { message: string; sequence: number; time: number };
 }
 
@@ -803,6 +856,13 @@ interface Generation extends DemandOptions {
 
   /** The length of the answer, 16,384 tokens if left out. */
   maxTokens?: number;
+
+  /**
+   * A value that was not used before asks again, also with the same prompt. An
+   * earlier value shows the answer that was stored for it. The model does not
+   * get the key.
+   */
+  key?: IssueKey;
 }
 
 /** Requests the text field of a model response. */

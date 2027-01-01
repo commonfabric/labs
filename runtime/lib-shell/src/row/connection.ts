@@ -8,6 +8,7 @@ import {
   encodeSpaceMessage,
   type EndSession,
   FrameWriter,
+  invitesBack,
   type ResultValue,
   spaceArguments,
   type SpaceRequest,
@@ -16,9 +17,13 @@ import {
 } from "@commonfabric/client/protocol";
 
 import { browserSupport } from "../../../client/src/boot/manifest.ts";
+import { ServerUnavailable } from "../../../client/src/driver/connection.ts";
 import { EngineSession } from "../../../client/src/driver/engine.ts";
 import { arrivedAt } from "../../../client/src/host/session-sockets.ts";
-import { directorySocket } from "../../../client/src/host/transport.ts";
+import {
+  directorySocket,
+  type RootSource,
+} from "../../../client/src/host/transport.ts";
 import {
   encodeDelegation,
   fullScope,
@@ -48,12 +53,16 @@ import {
 /** The transport closed before the server accepted or refused the device. */
 export class DeviceHandshakeInterrupted extends Error {}
 
-/** Starts control handling before the first challenge and keeps it through renewal. */
+/**
+ * Starts control handling before the first challenge and keeps it through
+ * renewal. `end` receives what ended the session, except a refusal because the
+ * server is unavailable, which rejects with `ServerUnavailable`.
+ */
 export async function connectDevice(
   deployment: Deployment,
   device: DeviceIdentity,
   did: string,
-  end: (message: EndSession) => Promise<void>,
+  end: (message: EndSession, socket: WebSocket) => Promise<void>,
   firstView?: string,
 ) {
   const { identity, base } = deployment;
@@ -67,13 +76,15 @@ export async function connectDevice(
     const plans = of === space ? kept : device.keptPlans(of);
     plans?.forgetSpace().catch(cannotRemove);
   };
-  const { socket, homeRoot, profileRoot } = await deviceChannel(deployment);
+  const { socket, homeRoot, profileRoot, defaultRoots } = await deviceChannel(
+    deployment,
+  );
   socket.binaryType = "arraybuffer";
   const ready = Promise.withResolvers<Welcome>();
   function finish(message: EndSession) {
     ending = true;
     socket.close();
-    return end(message);
+    return end(message, socket);
   }
   let proof: Awaited<ReturnType<DeviceIdentity["open"]>> | undefined;
   let challenged = false;
@@ -100,6 +111,14 @@ export async function connectDevice(
       event.stopImmediatePropagation();
       const message = decodeControl(bytes);
       if (message.kind === "closing" || message.kind === "refused") {
+        if (
+          message.kind === "refused" &&
+          (message.reason === "unavailable" || invitesBack(message))
+        ) {
+          ready.reject(new ServerUnavailable(message.retryAfterMs));
+          socket.close();
+          return;
+        }
         if (
           message.reason === "authority" || message.reason === "authentication"
         ) {
@@ -195,6 +214,7 @@ export async function connectDevice(
     socket,
     homeRoot,
     profileRoot,
+    defaultRoots,
     driver,
     exchange,
     engine,
@@ -281,7 +301,9 @@ export async function exchangeGenesis(
 ) {
   const maxWaitMs = options?.maxWaitMs ?? SETTLE_BUDGET_MS;
   let deadline = performance.now() + maxWaitMs;
-  let late: Error = new Error("Space operation refused");
+  let late: Error = new Error(
+    "The server did not answer the space creation request.",
+  );
   let current = request;
   let fallbackId = request.requestId;
   while (true) {
@@ -303,14 +325,14 @@ export async function exchangeGenesis(
           retryAfterMs = reply.result.retryAfterMs;
           break;
         }
-        throw new Error("Space operation refused");
+        throw new Error("The server declined to create this space.");
       }
       if (reply.kind === "refusal") {
         if (reply.reason === "busy") {
           retryAfterMs = reply.retryAfterMs;
           break;
         }
-        throw new Error("Space operation refused");
+        throw new Error("The server declined to create this space.");
       }
     }
     if (!(late instanceof DirectoryBusy)) {
@@ -377,11 +399,12 @@ export async function registerHome(
   key: SigningKey,
 ) {
   const space = spaceDigest(key.did);
-  const { socket, homeRoot, profileRoot } = await channels?.open(true) ??
-    await directorySocket(
-      base.href,
-      identity,
-    );
+  const { socket, homeRoot, profileRoot, defaultRoots } =
+    await channels?.open(true) ??
+      await directorySocket(
+        base.href,
+        identity,
+      );
   let driver: RowDriver | undefined;
   try {
     driver = await RowDriver.authenticate(socket, space, key, identity, {
@@ -419,6 +442,7 @@ export async function registerHome(
           driver,
           homeRoot,
           profileRoot,
+          defaultRoots,
         }),
     ]);
   } finally {
@@ -434,9 +458,9 @@ export async function registerHome(
  */
 export async function ensurePersonalRoot(
   { base, identity }: Deployment,
-  { driver, homeRoot, profileRoot }: Pick<
+  { driver, homeRoot, profileRoot, defaultRoots }: Pick<
     DeviceConnection,
-    "driver" | "homeRoot" | "profileRoot"
+    "driver" | "homeRoot" | "profileRoot" | "defaultRoots"
   >,
 ) {
   if (!homeRoot) return;
@@ -452,7 +476,14 @@ export async function ensurePersonalRoot(
   if (declared?.kind !== "bytes" || declared.value.toHex() !== homeRoot) {
     return;
   }
-  await installHome(driver, instance, homeRoot, identity, profileRoot);
+  await installHome(
+    driver,
+    instance,
+    homeRoot,
+    identity,
+    profileRoot,
+    defaultRoots?.home,
+  );
   const installed = await resolveSettled(driver, address);
   if (installed.kind === "unavailable") throw new DirectoryBusy();
   if (
@@ -474,7 +505,7 @@ type FollowTarget =
  * the view again from the start if the space moves meanwhile.
  */
 export function stagedFollowRelease(
-  driver: RowDriver,
+  driver: Pick<RowDriver, "describe" | "follow">,
   instance: string,
   target: FollowTarget,
 ) {
@@ -483,7 +514,7 @@ export function stagedFollowRelease(
 
 /** Helper for `stagedFollowRelease()`, which follows the view once. */
 async function followRelease(
-  driver: RowDriver,
+  driver: Pick<RowDriver, "describe" | "follow">,
   instance: string,
   target: FollowTarget,
 ): Promise<{ readonly kind: "bytes"; readonly value: Bytes }> {
@@ -558,14 +589,14 @@ type SpaceCall = ReturnType<typeof spaceCaller>;
 function followSystem(
   call: SpaceCall,
   lineage: string,
-  publisher: string,
+  source: RootSource,
   mode: "auto" | "review",
 ) {
   return call(
     25,
     [1, bytes(lineage)],
-    [2, bytes(publisher)],
-    [3, bytes(publisher)],
+    [2, bytes(spaceDigest(source.space))],
+    [3, bytes(spaceDigest(source.publisher))],
     [4, { kind: "enum", value: mode === "auto" ? 0 : 1 }],
     [5, bytes("00".repeat(8))],
     [6, { kind: "bool", value: true }],
@@ -578,9 +609,9 @@ async function installSystem(
   instance: string,
   call: SpaceCall,
   lineage: string,
-  publisher: string,
+  source: RootSource,
 ) {
-  const follow = await followSystem(call, lineage, publisher, "review");
+  const follow = await followSystem(call, lineage, source, "review");
   if (follow.kind !== "value" || follow.value.kind !== "bytes") {
     throw new Error("Missing system follow");
   }
@@ -589,7 +620,28 @@ async function installSystem(
     follow: follow.value.value.toHex(),
   });
   await call(27, [1, bytes(lineage)], [2, number]);
-  await followSystem(call, lineage, publisher, "auto");
+  await followSystem(call, lineage, source, "auto");
+}
+
+/** Purpose numbers in the space instance's creation verb. */
+enum RootPurpose {
+  Home = 0,
+  Profile = 1,
+}
+
+/** Creation uses the server's copy of the signed input declarations. */
+function instantiateDefault(
+  call: SpaceCall,
+  lineage: string,
+  purpose: RootPurpose,
+) {
+  return call(
+    spaceVerbs.instantiate,
+    [1, bytes(lineage)],
+    [2, { kind: "record", fields: new Map() }],
+    [3, { kind: "bool", value: true }],
+    [5, { kind: "enum", value: purpose }],
+  );
 }
 
 /** Installs a new Home or creates the missing root of an installed Home. */
@@ -599,9 +651,10 @@ async function installHome(
   lineage: string,
   identity: string,
   profileRoot?: string,
+  source?: RootSource,
 ) {
   const call = spaceCaller(driver, instance, "Home setup refused");
-  const publisher = spaceDigest(identity);
+
   const installed = async () => {
     const rows = await lookupSettled(() => driver.read(8, { instance }));
     if (rows.hasMore) throw new Error("Incomplete Home catalog");
@@ -618,10 +671,22 @@ async function installHome(
   // Preserve the owner's follow settings. If setup stopped between applying
   // the release and enabling automatic updates, this leaves the Home in review.
   if (!plan) {
-    await installSystem(driver, instance, call, lineage, publisher);
+    await installSystem(
+      driver,
+      instance,
+      call,
+      lineage,
+      source ?? { space: identity, publisher: identity },
+    );
     plan = await installed();
   }
   if (!plan) throw new Error("Missing Home installation");
+  if (source) {
+    await instantiateDefault(call, lineage, RootPurpose.Home);
+    return;
+  }
+  // A deployment that advertises only lineages expects the client to
+  // supply the input numbers of its bundled Home.
   const { result } = await lookupSettled(() => driver.source(plan));
   if (result.kind !== "found" || !result.lock || result.planHash !== plan) {
     throw new Error("Home source unavailable");
@@ -655,10 +720,21 @@ async function installSystemRoot(
   instance: string,
   lineage: string,
   identity: string,
+  source?: RootSource,
 ) {
   const call = spaceCaller(driver, instance, "System root setup refused");
-  const publisher = spaceDigest(identity);
-  await installSystem(driver, instance, call, lineage, publisher);
+
+  await installSystem(
+    driver,
+    instance,
+    call,
+    lineage,
+    source ?? { space: identity, publisher: identity },
+  );
+  if (source) {
+    await instantiateDefault(call, lineage, RootPurpose.Profile);
+    return;
+  }
   await call(
     spaceVerbs.instantiate,
     [1, bytes(lineage)],
@@ -731,12 +807,15 @@ export async function registerProfile(
  * Mints an `IDENT-11` persona principal controlled by `device.rootPrincipal`,
  * sets up its Home and default-public Profile space, issues an `IDENT-24`
  * `reads-for` delegation from the person's root key, and discards the persona key.
+ * `opened` opens each session, and decides whether to wait for a server that is
+ * unavailable.
  */
 export async function mintPersona(
   deployment: Deployment,
   device: DeviceIdentity,
   prompt: RootPrompt,
   label: string,
+  opened: <T>(open: () => Promise<T>) => Promise<T>,
 ) {
   const personaKey = new SigningKey();
   const principal = personaKey.did;
@@ -747,21 +826,30 @@ export async function mintPersona(
     notBefore: BigInt(Date.now()),
   }));
   // Create the persona's Home space with the persona key before discarding it.
-  await registerHome({ ...deployment, channels: undefined }, personaKey);
-  // Record the control statement in the persona's Home space while the key exists.
-  const { socket: setupSocket, profileRoot } = await directorySocket(
-    deployment.base.href,
-    deployment.identity,
+  await opened(() =>
+    registerHome({ ...deployment, channels: undefined }, personaKey)
   );
-  let setupDriver: RowDriver | undefined;
-  try {
-    setupDriver = await RowDriver.authenticate(
-      setupSocket,
-      spaceDigest(principal),
-      personaKey,
+  // Record the control statement in the persona's Home space while the key exists.
+  const { setupDriver, profileRoot, defaultRoots } = await opened(async () => {
+    const { socket, profileRoot, defaultRoots } = await directorySocket(
+      deployment.base.href,
       deployment.identity,
-      { authority: deployment.base.host },
     );
+    try {
+      const setupDriver = await RowDriver.authenticate(
+        socket,
+        spaceDigest(principal),
+        personaKey,
+        deployment.identity,
+        { authority: deployment.base.host },
+      );
+      return { setupDriver, profileRoot, defaultRoots };
+    } catch (error) {
+      socket.close();
+      throw error;
+    }
+  });
+  try {
     const spaceInst = await spaceInstanceSettled(setupDriver);
     const api = await describeSettled(setupDriver, spaceInst);
     const recordVerb = api.exports.find((e) =>
@@ -777,8 +865,7 @@ export async function mintPersona(
       );
     }
   } finally {
-    if (setupDriver) await setupDriver.close();
-    else setupSocket.close();
+    await setupDriver.close();
   }
   const readsFor = await device.issueReadsFor(principal, prompt);
   // Verify delegated access through the control statement without the persona key.
@@ -789,11 +876,8 @@ export async function mintPersona(
     const profileSpaceHex = genesis.space;
     const profileDid = didFromDigest(Uint8Array.fromHex(profileSpaceHex));
     const noopEnd = () => Promise.resolve();
-    const homeConn = await connectDevice(
-      deployment,
-      personaDevice,
-      principal,
-      noopEnd,
+    const homeConn = await opened(() =>
+      connectDevice(deployment, personaDevice, principal, noopEnd)
     );
     try {
       const created = await homeConn.exchange({
@@ -804,11 +888,8 @@ export async function mintPersona(
       if (created.kind !== "created" || created.result.kind !== "created") {
         throw new Error("Persona profile creation refused");
       }
-      const profileConn = await connectDevice(
-        deployment,
-        personaDevice,
-        profileDid,
-        noopEnd,
+      const profileConn = await opened(() =>
+        connectDevice(deployment, personaDevice, profileDid, noopEnd)
       );
       try {
         const profileInst = await spaceInstanceSettled(profileConn.driver);
@@ -817,6 +898,7 @@ export async function mintPersona(
           profileInst,
           profileRoot,
           deployment.identity,
+          defaultRoots?.profile,
         );
         const grantArgs = spaceArguments(
           new Map<number, ResultValue>([

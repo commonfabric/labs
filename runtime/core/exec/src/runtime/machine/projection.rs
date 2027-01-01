@@ -13,9 +13,9 @@ const MAX_ENTRIES: usize = 8;
 pub(crate) struct Projection(Rc<RefCell<Vec<Filter>>>);
 
 struct Filter {
-    entry: TimedLabel,
-    branch: Option<TimedLabel>,
-    observed: Option<TimedLabel>,
+    entry: Observed,
+    branch: Observed,
+    observed: Observed,
     spent: u64,
     allocated: usize,
     slots: [Slot; 4],
@@ -75,9 +75,7 @@ impl Projection {
         let entries = self.0.borrow();
         // A new control label or a short fuel budget must execute normally
         // so even the first fault has exactly the observations it would have had.
-        let saved = entries
-            .iter()
-            .find(|saved| vm.branch.as_ref() == Some(&saved.entry));
+        let saved = entries.iter().find(|saved| vm.branch == saved.entry);
         let Some(saved) = saved.filter(|saved| vm.fuel.remaining() >= saved.spent) else {
             return Ok(());
         };
@@ -104,7 +102,7 @@ impl Projection {
         &self,
         vm: &Machine<'_, '_, '_>,
         root: &Frame<'_>,
-        entry: TimedLabel,
+        entry: Observed,
         fuel: u64,
     ) {
         let mut entries = self.0.borrow_mut();

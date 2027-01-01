@@ -131,13 +131,20 @@ impl Window {
         instances: &BTreeSet<[u8; 32]>,
         person: PrincipalId,
     ) -> u64 {
-        let relations = self.plan.relations.iter().flat_map(|(&id, relation)| {
+        let revisions = &engine.bindings.revisions;
+        let relations = self.plan.relations.iter().filter_map(|(&id, relation)| {
             let key = super::key(&self.plan, id);
-            instances.iter().map(move |&instance| {
-                let owner =
-                    crate::directory::application::owner(instance, person.0, relation.scope);
-                engine.bindings.revisions.of(key, owner)
-            })
+            if super::calls::caller(&self.plan, id).is_some() {
+                return revisions.get(&key).copied();
+            }
+            instances
+                .iter()
+                .map(|&instance| {
+                    let owner =
+                        crate::directory::application::owner(instance, person.0, relation.scope);
+                    revisions.of(key, owner)
+                })
+                .max()
         });
         relations.max().unwrap_or_default()
     }
@@ -506,6 +513,8 @@ pub(crate) fn view_image(
         .map(|p| constant_datum(p, &labels.public()))
         .collect::<Vec<_>>();
     let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
+    let calls = Default::default();
+    let eval = &eval.with_repeated_calls(eval.repeated_calls.unwrap_or(&calls));
     let mut image = views::Image::new();
     let walked = views::walk(plan, request, |id, nested| {
         if let Some(window) = nested
@@ -559,7 +568,7 @@ pub(crate) enum DeliveryKind {
 }
 
 fn reads_response(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
-    plan.reply(rule).is_some()
+    plan.response_field(rule).is_some()
         && plan.views.get(&view).is_some_and(|slot| {
             slot.inputs.contains(&ViewInput::Relation {
                 relation: RelationId(rule.0),

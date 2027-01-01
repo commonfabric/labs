@@ -41,9 +41,11 @@ empty label if everyone may read. A copy keeps the list of that day.
 `exec/src/runtime/`, and the same in `reference/src/plan_exec/`). `use_label`
 (reference: `use_read_label`) adds the label of every stored value that a
 handler reads to the branch label, or refuses the read. `inspect` does so for
-every value that is written, and charges for its bytes. `commit` joins all
+every value that is written, and charges for its bytes. `commit` joins all these
 labels into every write, and `admit` compares that with the field's ceiling,
-which is empty without a declaration.
+which is empty without a declaration. The label of a value that a write replaces
+is joined only for a `Text` and where the value can belong to another person
+(`observes_replaced`).
 
 An event is stored as a whole or not at all. So if private data can make a write
 or the run fail, the other writes show that it did not. The label of a value
@@ -108,9 +110,8 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
 `can_access`, and the case `Unknown` in `Access` (`kernel/src/denied.rs`), which
 `check_read` and `may_send` (plan 6) return. With the memberships, `can_write`
 lets `Space(T)` into a field declared for Ana if Ana reads T. Encode the atom in
-`store/src/labels/codec.rs`, `protocol/src/payload/evidence.rs` and
-`exec/src/remote/wire.rs` (not in the last one if change 10 of plan 9 has
-landed). _Tests:_ kernel vectors for one clause, alternatives with a user, two
+`store/src/labels/codec.rs` and `protocol/src/payload/evidence.rs`.
+_Tests:_ kernel vectors for one clause, alternatives with a user, two
 spaces, a missing answer. +350 −60. _Person:_ nothing, as in 2 and 3a.
 
 **2. Data of a space carries the clause in memory.** `resolve` and `my_role` use
@@ -131,7 +132,7 @@ role cannot read the space. Until
 change 4, the callers of `members_label` replace `Space(here)` by the list of
 people, also inside a clause with alternatives: `User(Ana) or Space(here)`
 becomes Ana or one of the list. This change also removes the condition of
-EFFECT-2 that an `everyone` service takes requests only from a space that
+LABEL-8 that an `everyone` service takes requests only from a space that
 everybody may read (`SinkSpec::serves`). `may_send` still compares the label of
 the value with everyone.
 
@@ -183,11 +184,8 @@ and labs#11075.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views
-that asked. [Plan 16](16-groups.md) adds groups to the same lookup. Remove the
-role leases, which nothing uses: only `bind_remote_membership` adds one, and
-nothing calls it. That is `RoleLease`, `RoleCache`, `RoleCheck`, `Fence`,
-`bind_remote_membership`, and their test in `d51_cross_server.rs`. Between
-servers all stays as today: the list of people, and 15 seconds for exports
+that asked. [Plan 16](16-groups.md) adds groups to the same lookup. Between
+servers the list of people and 15 seconds for exports stay in effect
 (`LEASE`, `consumer/images.rs`). _Tests:_ `server/tests/live_multi_space.rs`:
 joining, leaving. +250 −650. Depends on 2.
 
@@ -217,27 +215,6 @@ has the copy after that, and no longer the note. Copied back, the value is
 ordinary. The same with Ana's agent, and with a Family that everyone may read
 until that role is removed (`SinkSpec::serves` and `LabelDictionary::may_send`). _Person:_ the first sentence of
 this plan. +250 −350. Depends on 3a.
-
-**5b. A replaced value does not limit the other writes.** A handler that sets
-the title and the private price of an existing item is refused with `policy`,
-even with two constants. Adding a new item with both works. `commit` in both
-copies of the machine joins the label of the old price (`previous_field_label`)
-into every write of the event. That is not needed. `commit` also refuses each
-write whose label does not fit the declared label of its field and row
-(`readable_at`), so whoever sees that the price changed may know what decided
-it. Change 1 of plan 13 stops the join for fields whose readers name the acting
-person. Do the same for every other field, comparing with `readable_at`. A
-collaborative `Text` keeps the join, because an edit tells how long the text
-before it was. So a handler that writes a private `Text` again and a field that
-others read stays refused. `live_admission` in `compiler/src/flow.rs` and
-`verify/src/plan/derivations.rs` describe the same dependency, and keep it for
-`Text` only. _Tests:_
-`admission_observes_the_previous_label_of_another_overwritten_field` in
-`exec/tests/execution/handler_admission.rs` expects the refusal today. It then
-expects both writes, with constants and with typed values, in both orders, and
-still a refusal if a private condition decides them. A form in the browser
-changes the title and the price of an existing item. _Person:_ one "Save" for
-both fields. +60 −30. Depends on change 1 of plan 13.
 
 **5. A write keeps the label of its value.** In both copies of the machine:
 
@@ -273,7 +250,7 @@ reports a private condition (D18), and says nothing about a text that is built
 from a private value, although the server refuses both beside a public write.
 With this change it reports both, because the length of the text sets an amount.
 
-_Tests:_ `exec/tests/execution/handler_admission.rs`, then the four places. Ana
+_Tests:_ `exec/tests/execution/handler_admission.rs`, then the five places. Ana
 pushes a private price and a public name; Ben reads the name, and can sort and
 remove. Ben receives the same for both values of a secret: the [example](#today)
 from a button, a query and a stored field; a shared write under a private
@@ -302,9 +279,9 @@ besides the owner can, a press that changes a row from before change 1 of plan
 way to give those rows the name of whoever they belong to.
 
 _Person:_ the private price. +500 −250. Depends on 2,
-3a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
-plan 3, change 5: until then a button stores a private value that it passes on
-without its limits. Change 3 of plan 4 follows.
+3a and change 5 of plan 1. Merge on the same day as plan 3, change 5:
+until then a button stores a private value that it passes on without its limits.
+Change 3 of plan 4 follows.
 
 **6. An author can name the readers of another space.** `MembersOf<"orders">`
 stands in `Confidential` for "whoever may read the space of `orders`", an input
@@ -315,7 +292,7 @@ way out, `AllowListingSkip`. [Plan 16](16-groups.md#open) uses the same form
 with a role, `MembersOf<"family", "writer">`. _Where:_
 `compiler/src/types/annotations.rs`, which gives the atom `Space(S)` of the
 input, `compiler/src/types/exchange.rs`, and the check of rules in the verifier.
-The refusal of the rule names both declarations. _Tests,_ in the four places:
+The refusal of the rule names both declarations. _Tests,_ in the five places:
 the example with Carl, once without a declaration and once with each of the
 three. _Person:_ an item for each order, in a list that more people read. +450
 −40. Depends on 4 and 5.

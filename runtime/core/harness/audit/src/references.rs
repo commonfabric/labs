@@ -4,6 +4,7 @@
 use crate::{Result, require};
 use harness_records::*;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// Reconstruct a provider invocation using only the positions the tool
 /// declared. A token anywhere else is ordinary data.
@@ -14,6 +15,9 @@ pub(super) fn positions(
     sent: &Value,
 ) -> Result<()> {
     let mut expected = written.clone();
+    if descriptor.release(written).is_some() {
+        expected.as_object_mut().unwrap().remove("cf_release");
+    }
     for position in &descriptor.references {
         let Some(place) = expected.pointer_mut(&position.pointer) else {
             continue;
@@ -104,10 +108,13 @@ fn exposed(value: &Value, id: &str) -> bool {
 fn identifiers<'a>(
     returned: &'a ToolOutcome,
     passed: &'a [&'a HandleEntry],
+    withheld: &'a BTreeSet<usize>,
 ) -> impl Iterator<Item = &'a String> {
     returned
         .referents
         .iter()
+        .enumerate()
+        .filter_map(|(i, r)| (!withheld.contains(&i)).then_some(r))
         .chain(passed.iter().map(|e| &e.referent))
         .flat_map(|r| std::iter::once(&r.identity).chain(&r.space))
         .chain(returned.resources.iter().map(|r| &r.locator))
@@ -117,8 +124,9 @@ pub(super) fn redacted(
     view: &ShownView,
     returned: &ToolOutcome,
     passed: &[&HandleEntry],
+    withheld: &BTreeSet<usize>,
 ) -> Result<()> {
-    for id in identifiers(returned, passed) {
+    for id in identifiers(returned, passed, withheld) {
         require(
             !contains(&view.text, id) && !view.fields.as_ref().is_some_and(|v| exposed(v, id)),
             "AGENT-32: private identifier in a model view",
@@ -137,6 +145,7 @@ pub(super) fn complete(
     returned: &ToolOutcome,
     entries: &[HandleEntry],
     passed: &[&HandleEntry],
+    withheld: &BTreeSet<usize>,
 ) -> Result<()> {
     let clause = "AUD-20: undisclosed omission";
     let Some(whole) = &returned.view else {
@@ -176,7 +185,7 @@ pub(super) fn complete(
             .and_then(|fields| fields.pointer_mut(&position.pointer))
             .ok_or(clause)? = handle(position.referent).ok_or(clause)?.into();
     }
-    if identifiers(returned, passed)
+    if identifiers(returned, passed, withheld)
         .any(|id| contains(&text, id) || fields.as_ref().is_some_and(|v| exposed(v, id)))
     {
         return Ok(());

@@ -88,7 +88,12 @@ fn session(labels: &LabelDictionary, name: &str, partition: u8) -> Session {
     Session::authenticated(
         name.into(),
         labels.public(),
-        Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default()),
+        Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        ),
         vec![partition],
         Vec::new(),
         0,
@@ -2209,7 +2214,7 @@ fn the_rows_of_an_event_follow_those_of_an_earlier_second() {
         let viewer = Session::authenticated(
             "reader".into(),
             labels.public(),
-            Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+            Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None),
             vec![0],
             vec![],
             time,
@@ -2621,6 +2626,138 @@ fn every_delta_and_paint_reconstructs_three_fresh_reads() {
                     .collect::<Vec<_>>()
             );
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_reader_pays_for_each_reference_and_its_fields() {
+    use commonfabric_core_exec::{
+        Reference,
+        eval::member::{Rows, carry},
+    };
+
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[55; 32]);
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "a", 0);
+    let mut world = world(&labels);
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("a".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    world.field_labels.insert((REL, KEY), private.clone());
+    let mut entries = vec![];
+    for n in 1..=2 {
+        let target = key(&identity, n);
+        world.rows.insert(
+            target.clone(),
+            Row {
+                existence: labels.public(),
+                fields: [(KEY, Datum::new(Value::Int(7), labels.public()))].into(),
+            },
+        );
+        entries.push(Datum::new(
+            Value::Reference(Reference::Row(target)),
+            labels.public(),
+        ));
+    }
+    let list = Datum::new(Value::Array(entries.clone()), labels.public());
+    let (bindings, writers) = Default::default();
+    let source = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    for (mut fuel, expected, count) in [
+        (1, Err(Refusal::Limit), 0),
+        (3, Err(Refusal::Limit), 1),
+        (4, Ok(()), 2),
+    ] {
+        let mut rows = Rows::new();
+        let status = carry(&source, &list, &mut rows, |_| false, &mut labels, &mut fuel);
+        if count == 1 {
+            // The first row's field was projected before the second row reached the limit.
+            assert_eq!(
+                status.as_ref().unwrap_err().label,
+                Ok(Some(private.clone()))
+            );
+        }
+        assert_eq!(status.map_err(|failed| failed.refusal), expected);
+        assert_eq!(rows.len(), count);
+        for row in rows.values() {
+            assert_eq!(*row.fields[&KEY].value, Value::Int(7));
+        }
+    }
+
+    // The stack visits the last element first. Only the label of the reference
+    // that reached the limit contributes to the failure here.
+    entries[0].label = private.clone();
+    for expected in [labels.public(), private] {
+        let list = Datum::new(Value::Array(entries.clone()), labels.public());
+        let failed = carry(
+            &source,
+            &list,
+            &mut Rows::new(),
+            |_| false,
+            &mut labels,
+            &mut 1,
+        )
+        .unwrap_err();
+        assert_eq!(failed.refusal, Refusal::Limit);
+        assert_eq!(failed.label, Ok(Some(expected)));
+        entries.reverse();
+    }
+}
+
+#[test]
+fn a_point_read_reports_syncing_only_to_the_reader_of_the_reference() {
+    use commonfabric_core_exec::{
+        Reference,
+        availability::{Reason, Unavailable},
+        runtime::ReferenceRead,
+    };
+    let mut plan = fixture();
+    let query = QueryId(1);
+    plan.queries.insert(query, point_query());
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[55; 32]);
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("a".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let viewer = session(&labels, "a", 0);
+    let mut world = world(&labels);
+    let target = key(&identity, 1);
+    let args = [Datum::new(
+        Value::Reference(Reference::Row(target.clone())),
+        labels.public(),
+    )];
+    let pending = Value::Reason(UnavailableReason::Syncing);
+    for (reader, reason, value, label) in [
+        ("a", Reason::Syncing, pending, private.clone()),
+        ("a", Reason::Refused, Value::Undefined, labels.public()),
+        ("b", Reason::Syncing, Value::Undefined, labels.public()),
+    ] {
+        let fault = Unavailable {
+            reason,
+            label: private.clone(),
+        };
+        let read = ReferenceRead::new(reader.into(), Err(fault));
+        world.references.insert(target.clone(), read);
+        let output = Evaluator::new(
+            &verified,
+            &world,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .query(query, &args, &mut labels, 65536, &mut Default::default())
+        .unwrap();
+        assert_eq!(output.rows[0].record, Datum::new(value, label));
     }
 }
 
@@ -4748,8 +4885,10 @@ fn mixed_editor() -> ExecutablePlan {
     plan
 }
 
+/// Both presses send a value of a row of the tab, and the first one can change
+/// it. The second one repeats the first, so it ends with it.
 #[test]
-fn refusing_a_scalar_source_cancels_follow_up_gestures() {
+fn a_press_ends_with_the_refused_one_that_could_change_its_row() {
     let plan = mixed_editor();
     verify_plan(&plan).unwrap();
     let mut first = baseline(&plan);
@@ -4757,17 +4896,19 @@ fn refusing_a_scalar_source_cancels_follow_up_gestures() {
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
     let instance = hole(&core.tick(0.).unwrap(), 7);
-    let a = core.submit(click(instance), 1.).unwrap().event.unwrap();
-    let b = core.submit(click(instance), 2.).unwrap().event.unwrap();
-    assert_eq!(b.dependencies, vec![a.id.clone()]);
-    core.frame(settled(2, a.id, refusal_outcome())).unwrap();
-    assert!(
-        core.tick(3.)
-            .unwrap()
-            .changes
-            .iter()
-            .any(|c| matches!(c,Change::Refused{event:Some(id), reason} if *id==b.id && reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Dependency))
-    );
+    let first = core.submit(click(instance), 1.).unwrap().event.unwrap();
+    let second = core.submit(click(instance), 2.).unwrap();
+    assert!(second.event.is_none());
+    let wait = second.wait.unwrap();
+    assert_eq!(wait.earlier, std::slice::from_ref(&first.id));
+    core.frame(settled(2, first.id, refusal_outcome())).unwrap();
+    core.tick(3.).unwrap();
+    let mode = GestureMode::Commit {
+        behind: 0,
+        waited: wait.number,
+    };
+    let again = core.gesture_with(click(instance), 4., mode, Ok).unwrap();
+    assert!(again.event.is_none() && again.wait.is_none());
 }
 
 /// The editor and the count belong to the same instance. Losing the target
@@ -6019,7 +6160,12 @@ fn apply_projects_guarded_paths_and_computes_arguments_after_source_arrays() {
     }];
     world.integrity.insert(
         floor,
-        Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default()),
+        Clearance::new(
+            &make_principal(0, &[]),
+            &required,
+            MemoPosition::default(),
+            None,
+        ),
     );
     world.existence.insert(
         REL,
@@ -7012,6 +7158,9 @@ mod derived_requests;
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
 
+#[path = "execution/handler_inputs.rs"]
+mod handler_inputs;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/failed_statements.rs"]
 mod failed_statements;
@@ -7026,6 +7175,10 @@ mod session_draft;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/updated_pattern.rs"]
 mod updated_pattern;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/waiting_press.rs"]
+mod waiting_press;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/arrays.rs"]
@@ -7314,10 +7467,25 @@ fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
         };
         assert_eq!(result, shown);
     }
-    let exhausted = evaluator
-        .invoke(HANDLER, vec![event], 1, &mut labels, 0, author.clearance())
-        .err()
-        .unwrap();
+    // The event itself carries the private value. A viewer who cannot
+    // read it must not learn even the class of a refusal.
+    let (hidden, observation) = evaluator.invoke_labeled(
+        HANDLER,
+        vec![event.clone()],
+        1,
+        &mut labels,
+        0,
+        viewer.clearance(),
+    );
+    assert!(matches!(hidden, Err(Disposition::Undisclosed)));
+    assert!(observation.is_none());
+    let (exhausted, observation) =
+        evaluator.invoke_labeled(HANDLER, vec![event], 1, &mut labels, 0, author.clearance());
+    assert_eq!(
+        observation.unwrap().label.confidentiality,
+        vec![vec![Atom::User("author".into())]]
+    );
+    let exhausted = exhausted.err().unwrap();
     assert_eq!(
         exhausted,
         Disposition::Refused {
@@ -7500,7 +7668,12 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
     }];
     world.integrity.insert(
         requirement,
-        Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default()),
+        Clearance::new(
+            &make_principal(0, &[]),
+            &required,
+            MemoPosition::default(),
+            None,
+        ),
     );
     let bindings = BTreeMap::new();
     let writers = BTreeMap::new();
@@ -7712,6 +7885,7 @@ fn exchange_read_and_sink_require_the_same_authenticated_space_and_principal() {
             ),
             &[],
             MemoPosition::default(),
+            None,
         )
     };
     let alice = clearance(reference.space, "alice");
@@ -7836,25 +8010,54 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
         space: [7; 32],
     };
     let mut labels = LabelDictionary::new();
-    let private = labels
-        .intern(Label {
-            confidentiality: vec![vec![Atom::ModulePolicy(Box::new(reference.clone()))]],
-            ..Default::default()
-        })
-        .unwrap();
+    let policy = Atom::ModulePolicy(Box::new(reference.clone()));
+    let [private, shared] =
+        [vec![policy.clone()], vec![Atom::User("ana".into()), policy]].map(|clause| {
+            labels
+                .intern(Label {
+                    confidentiality: vec![clause],
+                    ..Default::default()
+                })
+                .unwrap()
+        });
     labels.install_exchange(vec![kernel::ModulePolicy {
         reference,
-        rules: vec![kernel::ExchangeRule::Transform {
-            required: vec![kernel::Operation::Verified {
-                code_hash: module,
-                operation: "tally".into(),
-            }],
-            to_seal: false,
-        }],
+        rules: vec![
+            kernel::ExchangeRule::Reader,
+            kernel::ExchangeRule::Transform {
+                required: vec![kernel::Operation::Verified {
+                    code_hash: module,
+                    operation: "tally".into(),
+                }],
+                to_seal: false,
+            },
+        ],
     }]);
     let viewer = session(&labels, "reader", 0);
     let world = world(&labels);
     let identity = SpaceIdentity::new(&[42; 32]);
+    let tally =
+        |installed: &InstalledPlan, input: &kernel::TimedLabel, labels: &mut LabelDictionary| {
+            let verified = installed.verified();
+            let run = Evaluator::new(
+                &verified,
+                &world,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            )
+            .function(
+                id,
+                vec![Datum::new(Value::Int(3), input.clone())],
+                labels,
+                1000,
+            )
+            .unwrap();
+            let result = run.result.unwrap();
+            assert_eq!(*result.value, Value::Int(3));
+            result
+        };
     let mut check = |installed: &InstalledPlan, allowed| {
         let verified = installed.verified();
         let bindings = Default::default();
@@ -7875,16 +8078,7 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             labels.can_write_ids(&result.label, &labels.public()),
             Ok(false)
         );
-        let run = evaluator
-            .function(
-                id,
-                vec![Datum::new(Value::Int(3), private.clone())],
-                &mut labels,
-                1000,
-            )
-            .unwrap();
-        let result = run.result.unwrap();
-        assert_eq!(*result.value, Value::Int(3));
+        let result = tally(installed, &private, &mut labels);
         assert_eq!(
             labels.can_write_ids(&result.label, &labels.public()),
             Ok(allowed)
@@ -7902,6 +8096,27 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             .is_err()
     );
     check(&installed, false);
+
+    // Ana or a reader of the space may read the input. The release needs both
+    // alternatives, so the result stays readable to that reader.
+    installed.endorse_operations(hash, &[binding]).unwrap();
+    let facts = [
+        Atom::User("bob".into()),
+        Atom::SpaceReader {
+            space: [7; 32],
+            principal: "bob".into(),
+        },
+    ];
+    let bob = kernel::Clearance::new(
+        &kernel::make_principal(0, &facts),
+        &[],
+        kernel::MemoPosition::default(),
+        None,
+    );
+    let result = tally(&installed, &shared, &mut labels);
+    for label in [&shared, &result.label] {
+        assert_eq!(labels.can_access_id(&bob, label), Ok(true));
+    }
 }
 
 #[test]
@@ -8229,6 +8444,7 @@ fn overwrite_checks_only_the_declared_integrity_floor() {
             message_id: None,
         }],
         MemoPosition::default(),
+        None,
     ));
     assert_eq!(replace(&data, &mut labels), Err(Refusal::Refused));
 }
@@ -8903,8 +9119,14 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
 #[path = "execution/failures.rs"]
 mod failures;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/repeated_calls.rs"]
+mod repeated_calls;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_events.rs"]
 mod row_events;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_labels.rs"]
 mod row_labels;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/stored_readers.rs"]
+mod stored_readers;

@@ -19,7 +19,7 @@ export const milestoneAndReaderAccess = test(
       owner.sees(app.openDecisionCount, 4),
       owner.sees(app.topicsLive, false),
       owner.sees(app.githubStoreLive, false),
-      // Readers can switch tabs freely via AdmitsSender, but cannot mutate durable state.
+      // Readers can switch tabs. Saving a shared edit needs a writer.
       reader.presses(button("PR Pipeline", app)),
       reader.sees(app.activeView, "prs"),
       reader.presses(button("Topics Pulse", app)),

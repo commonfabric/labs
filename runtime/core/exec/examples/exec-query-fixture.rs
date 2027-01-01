@@ -103,7 +103,12 @@ fn bound_world(
             };
             world.integrity.insert(
                 id,
-                Clearance::new(&make_principal(0, &[]), &[floor], MemoPosition::default()),
+                Clearance::new(
+                    &make_principal(0, &[]),
+                    &[floor],
+                    MemoPosition::default(),
+                    None,
+                ),
             );
         }
     }

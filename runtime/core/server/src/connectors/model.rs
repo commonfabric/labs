@@ -282,6 +282,23 @@ struct Asked {
     limited: bool,
 }
 
+/// Distinguishes a refused request from a provider that can answer later.
+pub(super) fn check_status(status: StatusCode) -> Result<(), ExchangeFailure> {
+    if status.is_success() {
+        return Ok(());
+    }
+    let later = [
+        StatusCode::REQUEST_TIMEOUT,
+        StatusCode::TOO_EARLY,
+        StatusCode::TOO_MANY_REQUESTS,
+    ];
+    Err(if status.is_client_error() && !later.contains(&status) {
+        ExchangeFailure::Refused
+    } else {
+        ExchangeFailure::Transport
+    })
+}
+
 impl Asked {
     /// Logs a failure that the operator can repair. The log gets nothing that
     /// the service wrote, because that can repeat the request.
@@ -292,16 +309,7 @@ impl Asked {
             note(format!(
                 "The service {service:?} answered {status} to a request for the model {model:?}"
             ));
-            let later = [
-                StatusCode::REQUEST_TIMEOUT,
-                StatusCode::TOO_EARLY,
-                StatusCode::TOO_MANY_REQUESTS,
-            ];
-            return Err(if status.is_client_error() && !later.contains(&status) {
-                ExchangeFailure::Refused
-            } else {
-                ExchangeFailure::Transport
-            });
+            check_status(status)?;
         }
         let written = generate(response).await;
         let (fault, failure) = match written {

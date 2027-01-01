@@ -447,6 +447,7 @@ impl Trees {
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
                     | Change::Ended { .. }
+                    | Change::Unreturned { .. }
                     | Change::ViewRefused { .. }
                     | Change::Baseline
                     | Change::TextLost
@@ -527,9 +528,7 @@ fn member_text(
             && let Some(mut text) = field(FieldId(export.0))
         {
             for source in [existence, &value.label] {
-                text.label = labels
-                    .join_ids(source, &text.label)
-                    .map_err(|_| Refusal::Refused)?;
+                text.label = crate::cfc::observe(labels, &text.label, source)?;
             }
             minimum.push(((*interface, *id), (export, text)));
             break;
@@ -791,6 +790,7 @@ impl render::Snapshot for Library<'_> {
                 site,
                 owner,
                 target,
+                ..
             } => {
                 let hash = match target {
                     SubPlanTarget::Plan { hash } => *hash,
@@ -935,9 +935,9 @@ impl render::Snapshot for Library<'_> {
                 world.inputs.insert(input, (row, field.field));
             }
         }
-        if matches!(key, ChildKey::Application { .. }) {
+        if let ChildKey::Application { named, .. } = key {
             let passed = |id: &InputId| inputs.contains_key(id) || world.inputs.contains_key(id);
-            let left_out = crate::eval::left_out(plan, passed).map(|id| (id, collection));
+            let left_out = crate::eval::left_out(plan, *named, passed).map(|id| (id, collection));
             world.left_out = left_out.collect();
         }
         apply_session(
@@ -1003,6 +1003,19 @@ impl render::Snapshot for Library<'_> {
                 );
             }
         }
+        // The list of an absent instance has no rows.
+        for (&list, member) in &plan.interface.member_inputs {
+            if let Some(instance) = inputs.get(&member.instance)
+                && matches!(*instance.value, Value::Undefined)
+            {
+                let nothing = QueryOutput {
+                    rows: vec![],
+                    existence: instance.label.clone(),
+                    cursors: Default::default(),
+                };
+                arrays.insert(list, nothing);
+            }
+        }
         let n = self.count.get();
         let page = self
             .pages
@@ -1016,6 +1029,7 @@ impl render::Snapshot for Library<'_> {
         let mut visible = None;
         let mut failed = PlanSet::new();
         let replay = Replay {
+            through: u64::MAX,
             request: self.subscription,
             local: self.state,
             plan: &verified,

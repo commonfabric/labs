@@ -2,9 +2,10 @@
   "counter": {
     "load": {
       "bytes": 68479,
-      "rows": 106,
+      "rows": 50,
       "syncs": 0,
-      "transactions": 0
+      "transactions": 0,
+      "readSteps": 1562
     },
     "presses": {
       "+ Increment": {
@@ -25,8 +26,8 @@
   },
   "habit-tracker": {
     "load": {
-      "bytes": 70252,
-      "rows": 114,
+      "bytes": 108205,
+      "rows": 55,
       "syncs": 0,
       "transactions": 0
     },
@@ -42,46 +43,55 @@
   },
   "topics": {
     "load": {
-      "bytes": 85983,
-      "rows": 118,
+      "bytes": 94977,
+      "rows": 57,
       "syncs": 0,
-      "transactions": 0
+      "transactions": 0,
+      "readSteps": 2269
     },
     "presses": {
       "#1 First topic*": {
-        "local": false,
+        "local": true,
         "bytes": 8564,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 50,
+        "readSteps": 635
       },
       "#2 Second topic*": {
-        "local": false,
+        "local": true,
         "bytes": 8566,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 19,
+        "readSteps": 635
       },
       "Words": {
-        "local": false,
+        "local": true,
         "bytes": 6723,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 19,
+        "readSteps": 635
       },
       "Activity": {
-        "local": false,
+        "local": true,
         "bytes": 6723,
-        "rows": 20,
+        "rows": 19,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 19,
+        "readSteps": 635
       }
     }
   },
   "lunch-poll": {
     "load": {
-      "bytes": 77971,
-      "rows": 108,
+      "bytes": 146364,
+      "rows": 48,
       "syncs": 0,
       "transactions": 0
     },
@@ -118,8 +128,8 @@
   },
   "shared-note": {
     "load": {
-      "bytes": 98982,
-      "rows": 117,
+      "bytes": 157368,
+      "rows": 61,
       "syncs": 0,
       "transactions": 0
     },
@@ -139,14 +149,14 @@
         "transactions": 1
       },
       "Resolve": {
-        "local": false,
+        "local": true,
         "bytes": 6201,
         "rows": 17,
         "syncs": 1,
         "transactions": 1
       },
       "Reopen": {
-        "local": false,
+        "local": true,
         "bytes": 6201,
         "rows": 17,
         "syncs": 1,
@@ -157,9 +167,10 @@
   "budget-tracker": {
     "load": {
       "bytes": 158354,
-      "rows": 200,
+      "rows": 100,
       "syncs": 0,
-      "transactions": 0
+      "transactions": 0,
+      "readSteps": 4270
     },
     "presses": {
       "Add Expense": {
@@ -172,7 +183,7 @@
       "Remove expense 41": {
         "local": false,
         "bytes": 6273,
-        "rows": 27,
+        "rows": 22,
         "syncs": 1,
         "transactions": 1
       }
@@ -180,8 +191,8 @@
   },
   "project-list": {
     "load": {
-      "bytes": 82776,
-      "rows": 106,
+      "bytes": 144313,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -204,29 +215,29 @@
   },
   "battleship": {
     "load": {
-      "bytes": 100222,
-      "rows": 106,
+      "bytes": 288841,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "A1": {
-        "local": false,
-        "bytes": 9213,
+        "local": true,
+        "bytes": 12357,
         "rows": 13,
         "syncs": 1,
         "transactions": 1
       },
       "Reset Game": {
-        "local": false,
-        "bytes": 9139,
-        "rows": 112,
+        "local": true,
+        "bytes": 14359,
+        "rows": 13,
         "syncs": 1,
         "transactions": 1
       },
       "I'm Player 1 - Ready!": {
-        "local": false,
-        "bytes": 18233,
+        "local": true,
+        "bytes": 96998,
         "rows": 12,
         "syncs": 1,
         "transactions": 1
@@ -235,73 +246,80 @@
   },
   "many-spaces": {
     "load": {
-      "bytes": 72920,
-      "rows": 130,
+      "bytes": 93724,
+      "rows": 52,
       "syncs": 0,
-      "transactions": 0
+      "transactions": 0,
+      "readSteps": 1855
     },
     "presses": {
       "Star Counter 3": {
-        "local": false,
+        "local": true,
         "bytes": 5915,
-        "rows": 52,
+        "rows": 31,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 1015
       },
       "Unstar Counter 3": {
-        "local": false,
+        "local": true,
         "bytes": 5911,
-        "rows": 49,
+        "rows": 28,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 917
       },
       "Increment Counter 3": {
-        "local": false,
+        "local": true,
         "bytes": 6007,
-        "rows": 36,
+        "rows": 15,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 413
       },
       "Decrement Counter 3": {
-        "local": false,
+        "local": true,
         "bytes": 6007,
-        "rows": 39,
+        "rows": 18,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 511
       }
     }
   },
   "long-list": {
     "load": {
-      "bytes": 70768,
-      "rows": 129,
+      "bytes": 79694,
+      "rows": 71,
       "syncs": 0,
-      "transactions": 0
+      "transactions": 0,
+      "readSteps": 2179
     },
     "presses": {
       "Mark 1.3": {
-        "local": false,
+        "local": true,
+        "firstRows": 33,
         "bytes": 5861,
         "rows": 34,
         "syncs": 1,
         "transactions": 1
       },
       "Count for me": {
-        "local": false,
+        "local": true,
         "bytes": 5796,
         "rows": 12,
         "syncs": 1,
         "transactions": 1
       },
       "Mark 1.3, 10 visitors": {
-        "local": false,
+        "local": true,
         "bytes": 5861,
         "rows": 73,
         "syncs": 1,
         "transactions": 1
       },
       "Count for me, 10 visitors": {
-        "local": false,
+        "local": true,
         "bytes": 5796,
         "rows": 12,
         "syncs": 1,
@@ -311,61 +329,65 @@
   },
   "bar-42": {
     "load": {
-      "bytes": 119873,
-      "rows": 126,
+      "bytes": 270952,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "Bar 10*": {
-        "local": false,
-        "bytes": 14429,
+        "local": true,
+        "bytes": 41416,
         "rows": 27,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 27
       },
       "Bar 11*": {
-        "local": false,
-        "bytes": 14371,
+        "local": true,
+        "bytes": 41416,
         "rows": 27,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 27
       },
       "plans it": {
-        "local": false,
-        "bytes": 16063,
+        "local": true,
+        "bytes": 46826,
         "rows": 27,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 27
       },
       "opens it": {
-        "local": false,
-        "bytes": 15937,
+        "local": true,
+        "bytes": 46190,
         "rows": 27,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 27
       }
     }
   },
   "cuttings": {
     "load": {
-      "bytes": 123278,
-      "rows": 121,
+      "bytes": 205847,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "Jam jar": {
-        "local": false,
-        "bytes": 7301,
-        "rows": 32,
+        "local": true,
+        "bytes": 8795,
+        "rows": 31,
         "syncs": 1,
         "transactions": 1
       },
       "Clay pot": {
-        "local": false,
-        "bytes": 7292,
-        "rows": 32,
+        "local": true,
+        "bytes": 8796,
+        "rows": 31,
         "syncs": 1,
         "transactions": 1
       }
@@ -373,21 +395,21 @@
   },
   "do-you-know-anyone-notebook": {
     "load": {
-      "bytes": 76184,
-      "rows": 109,
+      "bytes": 115550,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "Bartek*": {
-        "local": false,
+        "local": true,
         "bytes": 7422,
         "rows": 10,
         "syncs": 1,
         "transactions": 1
       },
       "Lena*": {
-        "local": false,
+        "local": true,
         "bytes": 7432,
         "rows": 10,
         "syncs": 1,
@@ -397,8 +419,8 @@
   },
   "do-you-know-anyone": {
     "load": {
-      "bytes": 76918,
-      "rows": 114,
+      "bytes": 120637,
+      "rows": 49,
       "syncs": 0,
       "transactions": 0
     },
@@ -406,8 +428,8 @@
   },
   "laundry-room": {
     "load": {
-      "bytes": 116886,
-      "rows": 117,
+      "bytes": 430015,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -430,8 +452,8 @@
   },
   "line-4-is-bruno": {
     "load": {
-      "bytes": 202124,
-      "rows": 130,
+      "bytes": 1092864,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -452,14 +474,14 @@
       },
       "Line 4, Bruno": {
         "local": true,
-        "bytes": 17002,
+        "bytes": 66281,
         "rows": 16,
         "syncs": 0,
         "transactions": 0
       },
       "Line 1, Amparo": {
         "local": true,
-        "bytes": 15312,
+        "bytes": 55436,
         "rows": 16,
         "syncs": 0,
         "transactions": 0
@@ -468,8 +490,8 @@
   },
   "line-4-blank-network": {
     "load": {
-      "bytes": 95291,
-      "rows": 129,
+      "bytes": 428562,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -492,22 +514,22 @@
   },
   "mikas-shop": {
     "load": {
-      "bytes": 171461,
-      "rows": 124,
+      "bytes": 786958,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "The shop is open. Close it.": {
         "local": false,
-        "bytes": 7435,
+        "bytes": 13283,
         "rows": 29,
         "syncs": 1,
         "transactions": 1
       },
       "The shop is closed. Open it.": {
         "local": false,
-        "bytes": 7569,
+        "bytes": 13657,
         "rows": 29,
         "syncs": 1,
         "transactions": 1
@@ -516,8 +538,8 @@
   },
   "nine-assumptions": {
     "load": {
-      "bytes": 76927,
-      "rows": 120,
+      "bytes": 240305,
+      "rows": 51,
       "syncs": 0,
       "transactions": 0
     },
@@ -525,15 +547,15 @@
   },
   "nine-part-machine": {
     "load": {
-      "bytes": 76646,
-      "rows": 111,
+      "bytes": 154614,
+      "rows": 48,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "Take the covers off": {
         "local": true,
-        "bytes": 6634,
+        "bytes": 10464,
         "rows": 26,
         "syncs": 1,
         "transactions": 1
@@ -549,8 +571,8 @@
   },
   "nine-part-machine-box-office": {
     "load": {
-      "bytes": 71482,
-      "rows": 108,
+      "bytes": 78507,
+      "rows": 48,
       "syncs": 0,
       "transactions": 0
     },
@@ -558,8 +580,8 @@
   },
   "oat-milk-court": {
     "load": {
-      "bytes": 96770,
-      "rows": 117,
+      "bytes": 257995,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -567,8 +589,8 @@
   },
   "one-paragraph": {
     "load": {
-      "bytes": 81576,
-      "rows": 116,
+      "bytes": 182523,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -576,8 +598,8 @@
   },
   "oven-2-is-lying": {
     "load": {
-      "bytes": 79085,
-      "rows": 132,
+      "bytes": 281301,
+      "rows": 51,
       "syncs": 0,
       "transactions": 0
     },
@@ -585,21 +607,21 @@
   },
   "shadow-line": {
     "load": {
-      "bytes": 79765,
-      "rows": 114,
+      "bytes": 163392,
+      "rows": 49,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "5 minutes on": {
-        "local": false,
+        "local": true,
         "bytes": 6517,
         "rows": 27,
         "syncs": 1,
         "transactions": 1
       },
       "5 minutes back": {
-        "local": false,
+        "local": true,
         "bytes": 6115,
         "rows": 27,
         "syncs": 1,
@@ -609,8 +631,8 @@
   },
   "snowed-at-christmas": {
     "load": {
-      "bytes": 107125,
-      "rows": 124,
+      "bytes": 379956,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
@@ -631,7 +653,7 @@
       },
       "Every Christmas": {
         "local": true,
-        "bytes": 7826,
+        "bytes": 12960,
         "rows": 16,
         "syncs": 0,
         "transactions": 0
@@ -645,7 +667,7 @@
       },
       "One week": {
         "local": true,
-        "bytes": 9538,
+        "bytes": 21118,
         "rows": 16,
         "syncs": 0,
         "transactions": 0
@@ -654,22 +676,22 @@
   },
   "two-sleeves": {
     "load": {
-      "bytes": 166428,
-      "rows": 127,
+      "bytes": 1189002,
+      "rows": 50,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "One round up": {
-        "local": false,
-        "bytes": 10769,
+        "local": true,
+        "bytes": 45419,
         "rows": 16,
         "syncs": 0,
         "transactions": 0
       },
       "One round down": {
-        "local": false,
-        "bytes": 10842,
+        "local": true,
+        "bytes": 45447,
         "rows": 16,
         "syncs": 0,
         "transactions": 0

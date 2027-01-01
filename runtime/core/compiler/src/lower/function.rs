@@ -732,30 +732,13 @@ impl<'a> Lower<'a, '_> {
     /// Omits each state argument that no instruction uses, as if the author
     /// had left the field out of the handler's state type. A browser holds
     /// only some of an instance's inputs and refuses a handler that asks for
-    /// another. An input or a member of an instance that requires integrity
-    /// (LABEL-93) keeps its argument, and so does a captured row.
+    /// another. A captured row keeps its argument.
     fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
-        let requires_integrity =
-            |input: &InputId| self.plan.inputs[input].requires_integrity.is_some();
-        let required = |name: &str| {
-            self.state
-                .get(name)
-                .is_some_and(|slot| requires_integrity(&slot.input))
-                || self.projections.iter().any(|((source, label), input)| {
-                    requires_integrity(input)
-                        && name
-                            .strip_prefix(source.as_str())
-                            .and_then(|rest| rest.strip_prefix('.'))
-                            == Some(label.as_str())
-                })
-        };
         let candidates = f
             .slots
-            .iter()
-            .filter(|(name, value)| {
-                (value.id.0 as usize) < f.block.parameters.len() && !required(name)
-            })
-            .map(|(_, value)| value.id)
+            .values()
+            .map(|value| value.id)
+            .filter(|id| (id.0 as usize) < f.block.parameters.len())
             .collect();
         view::compact_arguments(&mut f.block, candidates)
     }
@@ -996,13 +979,6 @@ impl<'a> Lower<'a, '_> {
                             let v = f.param(self.plan.inputs[&input].ty);
                             state.insert(ParameterId(v.id.0), input);
                             f.slots.insert(name.clone(), v);
-                            for ((source, label), &member) in &self.projections {
-                                if input == slot.input && name == source {
-                                    let value = f.param(self.plan.inputs[&member].ty);
-                                    state.insert(ParameterId(value.id.0), member);
-                                    f.slots.insert(format!("{source}.{label}"), value);
-                                }
-                            }
                         }
                     }
                     patterns.push((&p.pattern, Binding::State));
@@ -1480,6 +1456,7 @@ impl<'a> Lower<'a, '_> {
         .collect();
         Sink {
             write: true,
+            observes_replaced: false,
             direct: None,
             destination: Trace::new(),
             site,
@@ -1489,6 +1466,8 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             ceiling,
+            // A collection's writers govern membership. Each field has its own.
+            writers: def.map_or(policies.authorized_writers, |field| field.write_ceiling),
             dynamic: policies.authorized_writers.is_some(),
         }
     }
@@ -1561,13 +1540,16 @@ impl<'a> Lower<'a, '_> {
             })?
             .id;
         let slot = &self.state[name];
-        let rel = &self.plan.relations[&slot.relation];
-        let def = rel.fields[&slot.field.ok_or_else(|| f.fail("use a singleton field"))?].clone();
-        let policies = rel.policies.clone();
+        let relation = slot.relation;
+        let field = slot.field.ok_or_else(|| f.fail("use a singleton field"))?;
+        let rel = &self.plan.relations[&relation];
+        let (def, policies) = (rel.fields[&field].clone(), rel.policies.clone());
         let ty = self.read_type(&def.ty);
         let value = self.cast_value(f, value, ty, span)?;
         self.graph.budget.charge(&f.file, 8 * f.calls.len())?;
+        let observes = self.plan.observes_replaced(relation, field);
         let sink = self.sink(f, span, name, value.trace, &policies, Some(&def))?;
+        sink.observes_replaced = observes;
         sink.direct = Some(flow::Assignment {
             span,
             field: name.into(),
@@ -3895,10 +3877,12 @@ impl<'a> Lower<'a, '_> {
         (name, span): (&str, Span),
         value: Value,
     ) -> Result<()> {
+        let observes = self.plan.observes_replaced(relation, field);
         let relation = &self.plan.relations[&relation];
         let (def, policies) = (relation.fields[&field].clone(), relation.policies.clone());
-        self.sink(f, span, name, value.trace, &policies, Some(&def))?
-            .destination = row.trace.clone();
+        let sink = self.sink(f, span, name, value.trace, &policies, Some(&def))?;
+        sink.observes_replaced = observes;
+        sink.destination = row.trace.clone();
         f.effect(Operation::RowSet {
             row: row.id,
             field,
@@ -4042,6 +4026,59 @@ impl<'a> Lower<'a, '_> {
                     one,
                 )?;
                 self.write(f, name, u.span, v)
+            }
+            Expression::CallExpression(c) if matches!(self.graph.operation(&f.file, c)?, Ty::Method(owner, _) if matches!(&**owner, Ty::Builtin(n) if n == "space")) =>
+            {
+                let Ty::Method(_, method) = self.graph.operation(&f.file, c)? else {
+                    unreachable!()
+                };
+                let action = match method.as_str() {
+                    "give" => match c.arguments[1]
+                        .as_expression()
+                        .map(Expression::get_inner_expression)
+                    {
+                        Some(Expression::StringLiteral(role)) if role.value == "reader" => {
+                            SpaceAction::GiveReader
+                        }
+                        Some(Expression::StringLiteral(role)) if role.value == "writer" => {
+                            SpaceAction::GiveWriter
+                        }
+                        Some(Expression::StringLiteral(role)) if role.value == "owner" => {
+                            SpaceAction::GiveOwner
+                        }
+                        _ => return Err(f.fail("give expects a literal role")),
+                    },
+                    "take" => SpaceAction::Take,
+                    "leave" => SpaceAction::Leave,
+                    "delete" => SpaceAction::Delete,
+                    _ => return Err(f.fail("expected a space verb")),
+                };
+                let subject = match c
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(Expression::get_inner_expression)
+                {
+                    None => None,
+                    Some(Expression::StringLiteral(name)) if name.value == "everyone" => None,
+                    Some(value) => Some(self.expr(f, value)?),
+                };
+                self.sink(
+                    f,
+                    c.span,
+                    "membership",
+                    subject
+                        .as_ref()
+                        .map(|s| s.trace.clone())
+                        .unwrap_or_default(),
+                    &RelationPolicies::default(),
+                    None,
+                )?;
+                f.effect(Operation::Space {
+                    action,
+                    subject: subject.map(|s| s.id),
+                });
+                Ok(())
             }
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_)) =>
@@ -4305,6 +4342,25 @@ impl<'a> Lower<'a, '_> {
         Ok((field, self.read_type(&ty), default))
     }
 
+    /// The runtime must distinguish an omitted default from an explicit write
+    /// of the same value for a command or a writer's readers (RUN-15, LABEL-130).
+    fn needs_presence(&self, columns: Columns, field: FieldId) -> bool {
+        let Columns::Stored(relation) = columns else {
+            return false;
+        };
+        let column = FieldUse { relation, field };
+        if let Some(policy) = self.plan.relations[&relation].fields[&field].floor
+            && self.plan.policies[&policy].confidentiality.names_actor()
+        {
+            return true;
+        }
+        self.plan
+            .interface
+            .commands
+            .values()
+            .any(|columns| columns.contains(&column))
+    }
+
     /// Evaluates the argument once and translates local record slots to
     /// durable field IDs. The caller fills omitted columns and checks the write.
     pub(super) fn creation_fields(
@@ -4347,7 +4403,11 @@ impl<'a> Lower<'a, '_> {
                     ) {
                     let optional = self.optional(ty);
                     let value = self.expected(f, &p.value, optional)?;
-                    self.present_or(f, value, default)?
+                    if self.needs_presence(columns, FieldId(field)) {
+                        value
+                    } else {
+                        self.present_or(f, value, default)?
+                    }
                 } else {
                     self.expected(f, &p.value, ty)?
                 };
@@ -4435,7 +4495,7 @@ impl<'a> Lower<'a, '_> {
             let value = self
                 .convert_checked_value(f, value, target, Some(&source.ty))
                 .map_err(|error| self.locate(&f.file, span, error))?;
-            let value = if use_default {
+            let value = if use_default && !self.needs_presence(columns, FieldId(field)) {
                 self.present_or(f, value, default)?
             } else {
                 value
@@ -4468,9 +4528,11 @@ impl<'a> Lower<'a, '_> {
         let mut field_checks = false;
         for (&id, def) in &rel.fields {
             if !def.ty.optional && !fields.iter().any(|e| e.field == id.0) {
-                // Nobody writes the default of a protected field, so the plan
-                // leaves the field out and the runtime fills it in (LANG-120).
-                if def.write_ceiling.is_some()
+                // Only the runtime can fill in a default without treating it as
+                // a handler write (LANG-120). A command declared on a list
+                // covers even a column without its own write condition.
+                if (def.write_ceiling.is_some()
+                    || self.needs_presence(Columns::Stored(relation), id))
                     && def.default.is_some()
                     && rel.owner_column != Some(id)
                 {

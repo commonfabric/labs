@@ -235,6 +235,11 @@ temporary directory. Production admission always uses the workspace verifier.
 
 ## Browser host and wire contract
 
+On `/ws`, the shell offers
+[per-delivery compression](../core/server/README.md#open-a-session) when the
+browser supports it. The session socket expands each compressed delivery before
+routing its CRAB frame to the host.
+
 `RowClientHost` connects an authenticated row transport, a browser core, and the
 renderer. The TypeScript CRAB v1 envelope in
 [`src/protocol/codec.ts`](src/protocol/codec.ts) defines the browser-host wire
@@ -413,6 +418,9 @@ requests it.
   with the keyboard, by a screen reader or through a label has no place. An
   optional field of the handler is then absent. Clicking or focusing a control
   supplies none of its contents.
+- `cf-drop` of a `cf-drop-zone` supplies `sourceCell`, the handle of the dropped
+  row, on its own or in `detail`. It also supplies `fractionX` and `fractionY`,
+  the place in the zone where the person let go.
 - A component supplies only its own event's fields listed in `EVENT_DATA` in
   [the renderer](src/render/renderer.ts). Other tags, events and fields supply
   no scalar detail. The renderer ignores a nested control's edits and custom
@@ -530,15 +538,19 @@ issue names it in `declaration`. Links opening a new tab force
 emphasis, code, lists, quotes and HTTP(S) links through DOM constructors. Raw
 HTML remains text. The display wrappers `cf-theme`, `cf-screen`, `cf-card`,
 `cf-badge`, `cf-avatar`, `cf-profile-badge`, `cf-text` and `cf-heading` provide
-default styling and slots, and `cf-separator` draws a styled divider. `cf-chip`
-sends `cf-click` and `cf-remove` and `cf-list-item` sends `cf-click` without
-data a compiled handler reads, and a list item sends its `expanded` state with
-`cf-expand`. A compiled `cf-keybind` matches shortcuts that bubble to its
-parent. It ignores text entry even when `ignoreEditable` is false, events inside
-dialogs, and shortcuts while a modal dialog is open. `cf-collapsible` sends
-`open` with `cf-toggle`, and a resizable panel group lays out the panels and
-handles that joined it before it connected. The renderer's vocabulary is
-independent of the elements accepted by the native compiler.
+default styling and slots, and `cf-separator` draws a styled divider.
+`cf-progress` draws its `value` out of `max` as a bar, or a moving bar while
+`indeterminate`, and `cf-hover-reveal` shows the controls in its `actions` slot
+while the pointer or the focus is on it, always while `revealed`, and always on
+a device that cannot hover. `cf-chip` sends `cf-click` and `cf-remove` and
+`cf-list-item` sends `cf-click` without data a compiled handler reads, and a
+list item sends its `expanded` state with `cf-expand`. A compiled `cf-keybind`
+matches shortcuts that bubble to its parent. It ignores text entry even when
+`ignoreEditable` is false, events inside dialogs, and shortcuts while a modal
+dialog is open. `cf-collapsible` sends `open` with `cf-toggle`, and a resizable
+panel group lays out the panels and handles that joined it before it connected.
+The renderer's vocabulary is independent of the elements accepted by the native
+compiler.
 
 A trusted sink checks the policy on a `TrustedValue` before writing its string
 to a text or checked attribute destination. Only the core ABI or boundary

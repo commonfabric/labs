@@ -19,12 +19,18 @@ describe("add-topics-benchmarks", () => {
     browser: {
       [key + "shellFirst"]: timing,
       [key + "shellOpen"]: timing,
+      [key + "shellQuiet"]: timing,
       [key + "cold"]: timing,
       [key + "openWarm"]: timing,
       [key + "reload"]: timing,
       [key + "switchCold"]: timing,
       [key + "switchNext"]: timing,
       [key + "search"]: timing,
+      [key + "shellSwitch"]: timing,
+      [key + "shellSave"]: timing,
+      [key + "commentNext.local"]: timing,
+      [key + "commentThird.local"]: timing,
+      [key + "saveAlone"]: timing,
     },
   };
 
@@ -51,6 +57,18 @@ describe("add-topics-benchmarks", () => {
       expect(() => topicsBenches({ ...record, browser: {} }, 4800))
         .toThrow("Missing timing " + key + "shellFirst");
     });
+
+    it("names the simulated connection only for a timing that uses it", () => {
+      const names = topicsBenches(record, 4800).map(({ name }) => name);
+      expect(names).toContain(
+        "save a comment in the web page " +
+          "(4800 topics like board-a, 28 ms round trip, 15 Mbit/s)",
+      );
+      expect(names).toContain(
+        "save a comment without a page " +
+          "(4800 topics like board-a, no network delay)",
+      );
+    });
   });
 
   describe("addTopicsBenches()", () => {
@@ -60,7 +78,7 @@ describe("add-topics-benchmarks", () => {
       const { metrics } = parseBenchmarkReport(
         addTopicsBenches(history.join(""), report(readable), 4800),
       );
-      expect(metrics.size).toBe(readable.length + 8);
+      expect(metrics.size).toBe(readable.length + 14);
       expect(
         metrics.get(
           "runtime/client/scripts/bench-demos.ts > " +

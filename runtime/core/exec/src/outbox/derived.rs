@@ -77,9 +77,9 @@ pub struct DerivedRequestKey {
 
 impl DerivedRequestKey {
     /// Names the response that the same request stored under another sink.
-    pub fn with_sink(self, sink: SinkId, payload: &[u8]) -> Self {
+    pub fn with_sink(self, sink: SinkId, key: &[u8], payload: &[u8]) -> Self {
         Self {
-            digest: request_digest(sink, &[], payload),
+            digest: request_digest(sink, key, payload),
             ..self
         }
     }
@@ -98,6 +98,22 @@ impl DerivedRequestKey {
             },
         )
         .as_bytes()
+    }
+}
+
+/// Why a value from the service cannot settle the row.
+#[derive(Clone, Copy, Debug)]
+pub enum LostAnswer {
+    Expired,
+    Unknown,
+}
+
+impl LostAnswer {
+    pub fn response(self) -> OutboxResponse {
+        match self {
+            Self::Expired => OutboxResponse::Error(Failure::Expired),
+            Self::Unknown => OutboxResponse::Unknown,
+        }
     }
 }
 
@@ -490,6 +506,19 @@ impl DerivedRequests {
         now_ms: u64,
     ) {
         let digest = request_digest(self.binding.sink_id, &self.binding.parameters, &payload);
+        self.demand_answer(demand, asking, (class, digest), payload, now_ms);
+    }
+
+    /// As [`Self::demand`], with a digest that can also cover a key that the
+    /// destination does not get.
+    pub fn demand_answer(
+        &mut self,
+        demand: Demand,
+        asking: Asking,
+        (class, digest): (LabelClassId, [u8; 32]),
+        payload: Vec<u8>,
+        now_ms: u64,
+    ) {
         let fuel = request_fuel(&payload);
         self.track(
             demand,
@@ -593,8 +622,11 @@ impl DerivedRequests {
                 {
                     OutboxResponse::Error(f) => DerivedFailure::Sink(f),
                     OutboxResponse::Unknown => DerivedFailure::Unknown,
-                    // The answer was lost before it could run.
-                    OutboxResponse::Ok(_) => DerivedFailure::Sink(Failure::Expired),
+                    // The row got an error in place of the value.
+                    OutboxResponse::Ok(_) => match row.fields.get(&10) {
+                        Some(Value::Bytes(error)) if error == b"Unknown" => DerivedFailure::Unknown,
+                        _ => DerivedFailure::Sink(Failure::Expired),
+                    },
                 };
                 DerivedState::Failed {
                     failure,
@@ -694,7 +726,8 @@ impl DerivedRequests {
                 let allowed = sink.zip(label.as_ref());
                 allowed.is_some_and(|(sink, label)| {
                     let person = input.asking.person;
-                    senders.admits(person, true) && senders.may_send(sink, person, label, time)
+                    senders.admits(person, super::Role::Reader)
+                        && senders.may_send(sink, person, label, time)
                 })
             });
         }
@@ -790,8 +823,12 @@ impl DerivedRequests {
                         site: key.call_site,
                         ordinal,
                         payload_bytes: input.payload.clone(),
+                        // The row's key has the digest, which covers it.
+                        replay_key: Vec::new(),
                         request_label: input.class,
                         expires_at_ms: binding.expires_at_ms,
+                        response_role: None,
+                        response_plan: None,
                         response_target: EventTarget {
                             instance: key.instance,
                             handler: self.site.receiver,
@@ -832,7 +869,7 @@ impl DerivedRequests {
         if request.is_none_or(|request| request.sink_id != self.binding.sink_id) {
             return Err(invalid_row());
         }
-        self.site.receive(outbox, event, &[], false)
+        self.site.receive(outbox, event, &[], None)
     }
 }
 
@@ -843,17 +880,17 @@ impl Site {
     /// request was sent has lost their role.
     ///
     /// Queue dependent rules in the response batch only when the request
-    /// still owns the pending row. A `lost` answer has no plan left to run
-    /// in, so its row shows the error of an expired request in place of a
-    /// value. A failure stays the failure it is.
+    /// still owns the pending row. If the host cannot use a value, it passes
+    /// the error that the row gets `instead`. A failure stays the failure it
+    /// is.
     pub fn receive(
         &self,
         outbox: &mut Outbox,
         mut event: QueuedEvent,
         firings: &[commonfabric_core_store::sequencer::RuleFiring],
-        lost: bool,
+        instead: Option<LostAnswer>,
     ) -> Result<BatchReport> {
-        let response = outbox
+        let mut response = outbox
             .response_for_ingress(event.ingress)?
             .ok_or_else(invalid_row)?;
         let request = outbox
@@ -873,12 +910,14 @@ impl Site {
         {
             return Err(invalid_row());
         }
+        // Replay needs the answer that settled the row, with the service's label.
+        if matches!(response.response, OutboxResponse::Ok(_))
+            && let Some(error) = instead
+        {
+            response.response = error.response();
+        }
         event.arguments = vec![response.argument()?];
-        let expired = OutboxResponse::Error(Failure::Expired);
-        let answer = match &response.response {
-            OutboxResponse::Ok(_) if lost => &expired,
-            answer => answer,
-        };
+        let answer = &response.response;
         let time = event.admitted_at_ms;
         let relation = self.relation;
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;

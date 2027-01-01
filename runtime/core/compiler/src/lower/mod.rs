@@ -126,6 +126,9 @@ struct Lower<'a, 'b> {
     pending: Map<SubPlanUseId, PendingUse>,
     instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
+    /// The lists of instances that can be absent, by the names of the state
+    /// field and of the list. Only a query reads them.
+    optional_lists: Map<(String, String), InputId>,
     arguments: Map<InputId, Trace>,
     providers: schema::Providers,
     plan: ExecutablePlan,
@@ -475,15 +478,8 @@ pub(crate) fn build(
                     )
                 }
                 lock::LockError::Ambiguous { section, missing, added } => format!(
-                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>{}",
-                    edit_names(&missing),
-                    edit_names(&added),
-                    if section == "exports" && missing.iter().all(|name| lock::is_contract(name)) {
-                        ". An `interface:` name stands for the fields that this pattern expects of \
-                         another one. A type has several of them if it contains another such type"
-                    } else {
-                        ""
-                    }
+                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
+                    edit_names(&missing), edit_names(&added)
                 ),
                 lock::LockError::Invalid(reason) => reason,
             };
@@ -527,6 +523,8 @@ pub(crate) fn build(
     let mut local_verbs = Map::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
+    let mut drawn = Set::new();
+    let mut writers = Map::new();
     let mut style_work = view::STYLE_WORK;
     let mut share_work = view::SHARE_WORK;
     for root in sequence.into_iter().rev() {
@@ -556,6 +554,7 @@ pub(crate) fn build(
             pending: Map::new(),
             instances: Map::new(),
             projections: Map::new(),
+            optional_lists: Map::new(),
             arguments: Map::new(),
             providers,
             plan: emit::new_plan(LineageId(bytes)),
@@ -665,6 +664,13 @@ pub(crate) fn build(
                 );
             }
             let writes = &l.sinks[start..];
+            if drawn.contains(&root)
+                && let Some(error) = writes
+                    .iter()
+                    .find_map(|sink| l.foreign_write(id, sink, &writers))
+            {
+                return Err(error);
+            }
             if !writes.is_empty() {
                 let report = handler.and_then(|h| h.body.as_ref().ok());
                 let batch = flow::Batch::new(report, &branch, writes, &inputs, l.graph.budget)?;
@@ -772,6 +778,18 @@ pub(crate) fn build(
         }
         l.bind_operations()?;
         l.name_arguments(&root)?;
+        for child in l.pending.values().filter(|child| child.element.is_some()) {
+            drawn.insert(child.target.clone());
+        }
+        // A page is lowered before its children. Keep its writer names for
+        // diagnostics even when a child has no local writer for the field.
+        for (&id, policy) in &l.plan.policies {
+            if let Some(condition) = &policy.authorized_writers {
+                let atoms = condition.clauses.iter().flat_map(|c| &c.alternatives);
+                let handlers = atoms.filter_map(PolicyAtom::writer).map(|(id, _)| id);
+                writers.entry(id).or_insert_with(|| handlers.collect());
+            }
+        }
         policies.extend(l.plan.policies.clone());
         // A field setter has no instruction of its own in the view's SSA.
         // Check its flow separately from the debug entries keyed by instruction.
@@ -846,7 +864,7 @@ pub(crate) fn build(
                 && target
                     .rules
                     .keys()
-                    .any(|&rule| target.reply(rule).is_some())
+                    .any(|&rule| target.response_field(rule).is_some())
             {
                 return Err(graph.error(
                     file,
@@ -908,16 +926,24 @@ pub(crate) fn build(
             });
         }
         let debug = flow::debug(&plan, &flows, &diagnostics);
+        let undeclared = view::undeclared_control(&plan);
         let (artifact, debug_frame, blank) = emit::with_debug(plan, debug, &imports, |verified| {
             blank_control(private_texts, verified)
         })
-        .map_err(|e| match e {
-            emit::EmitError::Invalid(PlanRejection::UndisclosedArgument(template, node))
+        .map_err(|e| match (e, undeclared) {
+            (emit::EmitError::Invalid(PlanRejection::UndisclosedArgument(template, node)), _)
                 if let Some(error) = undisclosed.remove(&(template, node)) =>
             {
                 error
             }
-            _ => error("PLAN-7", format!("invalid executable: {e:?}")),
+            (
+                emit::EmitError::Invalid(PlanRejection::InvalidEventBinding),
+                Some((site, message)),
+            ) => match undisclosed.remove(&site) {
+                Some(control) => Error { message, ..control },
+                None => error("LANG-122", message),
+            },
+            (e, _) => error("PLAN-7", format!("invalid executable: {e:?}")),
         })?;
         if let Some(blank) = blank {
             return Err(blank);

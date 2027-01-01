@@ -90,7 +90,6 @@ struct RenderedControl<'a> {
     tag: String,
     template: TemplateId,
     attributes: &'a PlanTable<Text, Attribute>,
-    children: &'a [TemplateNode],
     content: String,
     role: String,
     name: String,
@@ -160,90 +159,21 @@ impl<'a> Tree<'a> {
         Ok(commonfabric_core_exec::cfc::disclosure_text(self.plan, ty, &datum).unwrap_or_default())
     }
 
-    // Only observations of the delivered, labeled projection can establish
-    // authorship. A sender name or a literal child contributes no evidence.
-    fn authorship(&self, node: &RenderedControl, labels: &LabelDictionary) -> Result<Json> {
-        use commonfabric_core_kernel::{
-            IntegrityAtom, IntegrityPattern, integrity_satisfies_floor,
-        };
-        let (_, value) = self.attribute(node, "value")?;
-        let evidence = labels.resolve(&value.label).map_err(debug)?.integrity();
-        if !evidence
-            .iter()
-            .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
-        {
-            return Ok(json!("unknown"));
-        }
-        let (_, author) = self.attribute(node, "author")?;
-        let Value::Principal(id) = &*author.value else {
-            return Ok(json!("unverified"));
-        };
-        let requirement = [IntegrityPattern::AuthoredBy {
-            sender: Some(text(id)),
-            message_id: None,
-        }];
-        let matches = |v: &Datum| -> Result<bool> {
-            Ok(integrity_satisfies_floor(
-                labels.resolve(&v.label).map_err(debug)?.integrity(),
-                &requirement,
-                &Default::default(),
-            ))
-        };
-        if !matches(&value)? {
-            return Ok(json!("unverified"));
-        }
-        let flag = |name: &str| -> Result<bool> {
-            if !node.attributes.contains_key(&Text::from(name)) {
-                return Ok(false);
-            }
-            match *self.attribute(node, name)?.1.value {
-                Value::Bool(flag) => Ok(flag),
-                _ => Err(format!("expected boolean {name}")),
-            }
-        };
-        if !flag("verifyTextIntegrity")? {
-            return Ok(json!("verified"));
-        }
-        if !node
-            .attributes
-            .contains_key(&Text::from("requiredTextIntegrity"))
-        {
-            return Ok(json!("unverified"));
-        }
-        let (_, claim) = self.attribute(node, "requiredTextIntegrity")?;
-        let Value::Record(fields) = &*claim.value else {
-            return Err("expected authorship claim".into());
-        };
-        if !matches!(fields.get(&0).map(|kind| &*kind.value), Some(Value::Text(kind)) if kind.index_key()==b"authored-by")
-            || !matches!(fields.get(&1),Some(subject) if subject.value == author.value)
-        {
-            return Ok(json!("unverified"));
-        }
-        let literal = flag("allowLiteralText")?;
-        let mut pending: Vec<_> = node.children.iter().collect();
-        while let Some(child) = pending.pop() {
-            match child {
-                TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => {
-                    pending.extend(children)
-                }
-                TemplateNode::Text { .. } if literal => {}
-                TemplateNode::Hole { hole }
-                    if matches(self.hole(node.row, node.template, *hole)?)? => {}
-                _ => return Ok(json!("unverified")),
-            }
-        }
-        Ok(json!("verified"))
-    }
-
     fn property(
         &self,
         node: &RenderedControl,
         query: &Observation,
         labels: &LabelDictionary,
+        viewer: &[u8],
     ) -> Result<Json> {
         let name = match query.property.as_str() {
-            "authorshipState" if node.tag == "cf-cfc-authorship" => {
-                return self.authorship(node, labels);
+            "textContent" if node.tag == "cf-author" => {
+                let (_, value) = self.attribute(node, "value")?;
+                let label = labels.resolve(&value.label).map_err(debug)?;
+                return Ok(json!(commonfabric_core_exec::render::author(
+                    label.integrity(),
+                    viewer
+                )));
             }
             "className" => "class",
             "textContent" => return Ok(json!(node.content)),
@@ -251,10 +181,6 @@ impl<'a> Tree<'a> {
         };
         let (ty, datum) = self.attribute(node, name)?;
         let shape = match name {
-            "requiredTextIntegrity" => Shape::Record(Map::from([
-                ("kind".into(), Shape::String),
-                ("subject".into(), Shape::Opaque),
-            ])),
             "maxConfidentiality" => Shape::Array(Box::new(Shape::Opaque)),
             _ => Shape::Opaque,
         };
@@ -490,7 +416,6 @@ impl<'a> Tree<'a> {
         let index = self.controls.len();
         self.controls.push(RenderedControl {
             tag: tag_name.clone(),
-            children,
             template: t,
             attributes,
             role,
@@ -554,7 +479,6 @@ impl<'a> Tree<'a> {
             let name = format!("Remove {}", node.name).trim_end().to_string();
             self.controls.push(RenderedControl {
                 tag: String::new(),
-                children: &[],
                 template: t,
                 attributes,
                 role: "button".into(),
@@ -640,10 +564,10 @@ impl Runner<'_> {
         &mut self,
         actor: usize,
         index: usize,
-    ) -> Result<(ViewId, client::views::Delivered)> {
+    ) -> Result<(ViewId, client::views::Delivered, execution::Snapshot)> {
         let view = self.presentation(index).ok_or("pattern has no view")?;
-        let (projection, _) = self.projection(actor, index, view, None)?;
-        Ok((view, projection))
+        let (projection, snapshot) = self.projection(actor, index, view, None)?;
+        Ok((view, projection, snapshot))
     }
 
     /// Renders the view of every instance that computes a style, for each
@@ -677,7 +601,11 @@ impl Runner<'_> {
 
     pub(super) fn observe(&mut self, actor: usize, index: usize, params: Json) -> Result<Json> {
         let query: Observation = serde_json::from_value(params).map_err(debug)?;
-        let (view, projection) = self.control_projection(actor, index)?;
+        let viewer = self.actors[self.session_principals[actor]]
+            .key
+            .did()
+            .to_string();
+        let (view, projection, _) = self.control_projection(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
         let found = tree
@@ -693,7 +621,7 @@ impl Runner<'_> {
         }
         if query.all {
             return found
-                .map(|c| tree.property(c, &query, &self.labels))
+                .map(|c| tree.property(c, &query, &self.labels, viewer.as_bytes()))
                 .collect::<Result<Vec<_>>>()
                 .map(Json::Array);
         }
@@ -704,7 +632,7 @@ impl Runner<'_> {
         if found.next().is_some() {
             return Err("ambiguous control".into());
         }
-        tree.property(hit, &query, &self.labels)
+        tree.property(hit, &query, &self.labels, viewer.as_bytes())
     }
 
     pub(super) fn activate(
@@ -721,10 +649,21 @@ impl Runner<'_> {
             None
         };
         let supplier = self.supplier(actor)?;
-        let (view, projection) = self.control_projection(actor, index)?;
+        let (view, projection, snapshot) = self.control_projection(actor, index)?;
         // A press can send several events, so the runner stays free for them.
         let installed = self.instances[index].plan.clone();
         let plan = installed.verified();
+        // All events of this gesture read the row and session of the same projection.
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(
+            &plan,
+            &snapshot.world,
+            &snapshot.session,
+            &snapshot.identity,
+            &bindings,
+            &authority,
+        );
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
         let mut found = tree
             .controls
@@ -804,6 +743,17 @@ impl Runner<'_> {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));
             }
         }
+        let capture = |function, labels: &mut LabelDictionary| {
+            evaluator
+                .event_capture(
+                    function,
+                    *template,
+                    Some(row),
+                    labels,
+                    &mut Default::default(),
+                )
+                .map_err(debug)
+        };
         // A pointer also goes down and up on a native element, at its place. The
         // element's own click has that place too, and the click then toggles a
         // collapsible. A reviewed click follows on its own path.
@@ -867,6 +817,9 @@ impl Runner<'_> {
                             row.field(*field).map_err(debug)?.clone()
                         }
                         EventArgument::Constant { value } => tree.constant(*value)?,
+                        EventArgument::Compute { function } => {
+                            capture(*function, &mut self.labels)?
+                        }
                         EventArgument::Payload { name } => {
                             let name = text(name);
                             let next;
@@ -1002,6 +955,13 @@ impl Runner<'_> {
                     (
                         *handler,
                         Some(gesture::Surface::Template {
+                            acts: space::access_acts(
+                                self.space_id,
+                                || self.members.len(),
+                                definition,
+                                &disclosed,
+                            )
+                            .ok_or("incomplete membership display")?,
                             hash: template_hash(definition).map_err(debug)?,
                             node: *node,
                             owner,
@@ -1020,6 +980,11 @@ impl Runner<'_> {
                 let datum = match argument {
                     EventArgument::Column { field } => row.field(*field).map_err(debug)?.clone(),
                     EventArgument::Constant { value } => tree.constant(*value)?,
+                    EventArgument::Compute { function } if reviewed => {
+                        space::captured_principal(&plan, *function, row, &mut self.labels)
+                            .ok_or("missing disclosed principal")?
+                    }
+                    EventArgument::Compute { function } => capture(*function, &mut self.labels)?,
                     EventArgument::Payload { name } => {
                         let sent = match (&value, payload) {
                             (Some(v), _) => Some(v),

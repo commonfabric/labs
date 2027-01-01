@@ -102,6 +102,8 @@ export type Change =
   | { readonly kind: "ViewRefused"; readonly subId: number }
   /** The subscription ended. The host reports the server's reason. */
   | { readonly kind: "Ended"; readonly subId: number }
+  /** An event was saved, but the page does not know what it changed in the tab. */
+  | { readonly kind: "Unreturned"; readonly event: string }
   /** The batch paints the new baseline of a view that the page already showed. */
   | { readonly kind: "Baseline" };
 
@@ -116,6 +118,9 @@ export type EventValue =
 
 /** The declared handles and payload of one template event. */
 export interface RenderEvent {
+  /** Name of the control for the local list of unsaved actions. */
+  readonly controlName?: string;
+
   /** The subscription that drew this binding. */
   readonly subId: number;
 

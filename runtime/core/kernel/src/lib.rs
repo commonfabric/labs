@@ -5,6 +5,8 @@
 #[cfg(any(feature = "serde", test, not(target_arch = "wasm32")))]
 use serde::{Deserialize, Serialize};
 
+mod caveat;
+pub use caveat::{PROMPT_INFLUENCE, PROMPT_RISK};
 pub mod clearance;
 mod command;
 pub mod decisions;
@@ -31,7 +33,7 @@ use ref_writes::Writer;
 pub mod text;
 pub mod trusted;
 
-pub use clearance::Clearance;
+pub use clearance::{Clearance, ReadLimit};
 pub use command::CommandCapture;
 pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
@@ -39,10 +41,10 @@ pub use decisions::{
 };
 pub use denied::{Access, Check, Checked, Denied, Recipient};
 pub use dictionary::{
-    KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, PrincipalClaim, TimedLabel,
-    Trace,
+    KernelFault, LabelClass, LabelDictionary, LabelId, LedBy, MemoPosition, Observed,
+    PrincipalClaim, TimedLabel, Trace,
 };
-pub use factored::{ExchangeUnit, FactoredLabel};
+pub use factored::{ExchangeUnit, FactoredLabel, validate_clauses};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
 // RULING-PENDING(LABEL-102)
 #[cfg(not(target_arch = "wasm32"))]
@@ -95,6 +97,11 @@ pub enum Atom {
     /// Opaque commitment supplied by the releasing host (CLIENT-89).
     Redacted {
         digest: [u8; 32],
+    },
+    /// A use constraint with the reference of its source entry (§4.1).
+    Caveat {
+        kind: String,
+        source: [u8; 32],
     },
 }
 
@@ -200,8 +207,7 @@ pub enum IntegrityAtom {
     /// RULING-PENDING(LABEL-101) Provenance for one prompt invocation.
     #[cfg(not(target_arch = "wasm32"))]
     PromptSlotInfluence(Box<PromptSlotInfluence>),
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/169
-    /// A person gave exactly this text by a press.
+    /// A person gave exactly this text by a press (CFC §18.3.1.1).
     PromptSlotBound(Box<CommandCapture>),
 }
 
@@ -209,7 +215,22 @@ impl IntegrityAtom {
     /// Whether the claim names who wrote exactly this value. Such a claim
     /// belongs to one value: a computed or replaced value does not inherit it.
     pub fn is_authorship(&self) -> bool {
-        matches!(self, Self::AuthoredBy { .. } | Self::AuthoredFor { .. })
+        self.author().is_some()
+    }
+
+    /// The person who wrote the value or for whom a delegate wrote it.
+    pub fn author(&self) -> Option<&str> {
+        match self {
+            Self::AuthoredBy { sender, .. } => Some(sender),
+            Self::AuthoredFor { principal, .. } => Some(principal),
+            _ => None,
+        }
+    }
+
+    /// Whether the claim says who wrote or entered a text. An operation that
+    /// leaves the text as its writer wrote it keeps such a claim (§8.7.2).
+    pub fn names_writer(&self) -> bool {
+        self.is_authorship() || links::is_direct_event(self)
     }
 
     /// Whether the claim is about exactly this value, so that an unchanged copy
@@ -563,6 +584,43 @@ mod tests {
         // A value computed from the text is not what the delegate wrote.
         let evidence = [written_for("alice")];
         assert!(join_integrity(&evidence, &evidence).is_empty());
+    }
+
+    #[test]
+    fn a_stored_label_can_drop_authorship_but_cannot_change_the_writer() {
+        let direct = IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: None,
+        };
+        let delegated = IntegrityAtom::AuthoredFor {
+            principal: "alice".into(),
+            delegate: "agent".into(),
+        };
+        let policy = IntegrityAtom::PolicyCertified {
+            policy_id: "approved".into(),
+            enforcer: None,
+        };
+        assert_eq!(policy.author(), None);
+        assert!(!policy.is_of_one_value());
+        for claim in [&direct, &delegated] {
+            assert_eq!(claim.author(), Some("alice"));
+            assert!(claim.is_of_one_value());
+        }
+        let original = Label {
+            integrity: vec![delegated, policy.clone()],
+            ..Default::default()
+        };
+        let remaining = Label {
+            integrity: vec![policy],
+            ..Default::default()
+        };
+        let changed = Label {
+            integrity: vec![direct],
+            ..Default::default()
+        };
+        assert!(decisions::can_update_store_label(&original, &remaining));
+        assert!(!decisions::can_update_store_label(&original, &changed));
+        assert!(!decisions::can_update_store_label(&remaining, &original));
     }
 
     #[test]

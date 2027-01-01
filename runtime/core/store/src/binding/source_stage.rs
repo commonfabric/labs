@@ -11,21 +11,48 @@ const ROWS_PER_TURN: u32 = 128;
 // Deleting a row changes a leaf of every index, under a lower ceiling.
 const ROWS_PER_RECLAIM: u32 = 32;
 
+/// The stored and the next schema of each relation whose rows a save rewrites.
+type Rewrites = BTreeMap<RelationId, (Schema, Schema)>;
+
 impl Store {
-    /// Fills a private table for each changed relation. Returns `None` when
-    /// the installing transaction can change the rows itself.
+    /// Fills a private table for each changed relation of the plans, which one
+    /// transaction installs. Returns `None` for a plan whose rows that
+    /// transaction can change itself.
     pub(super) fn stage_source(
         &mut self,
-        plan: &ExecutablePlan,
-    ) -> Result<Option<ReleaseMigration>> {
-        let lineage = plan.header.lineage;
+        plans: &[&ExecutablePlan],
+    ) -> Result<Vec<Option<ReleaseMigration>>> {
         // A stopped attempt or a failed cleanup can leave tables behind. The
         // abandoned ones also record each later write.
-        self.reclaim_source(lineage)?;
-        let changed = self.source_rewrites(plan)?;
-        if changed.is_empty() {
-            return Ok(None);
+        if let Some(root) = plans.first() {
+            self.reclaim_source(root.header.lineage)?;
         }
+        let mut seen = BTreeSet::new();
+        let mut rows = 0;
+        let mut rewrites = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let (changed, count) = self.source_rewrites(plan, &seen)?;
+            seen.extend(plan.relations.keys().copied());
+            rows += count;
+            rewrites.push(changed);
+        }
+        plans
+            .iter()
+            .zip(rewrites)
+            .map(|(plan, changed)| {
+                if changed.is_empty() || rows <= ROWS_IN_ONE_COMMIT {
+                    return Ok(None);
+                }
+                self.stage_plan(plan, &changed).map(Some)
+            })
+            .collect()
+    }
+
+    fn stage_plan(
+        &mut self,
+        plan: &ExecutablePlan,
+        changed: &BTreeMap<RelationId, (Schema, Schema)>,
+    ) -> Result<ReleaseMigration> {
         let work = changed.keys().map(|&r| (r, BTreeSet::from([r]))).collect();
         let mut stage = ReleaseMigration::begin(self, plan, work)?;
         let invalid = |_| Error::Format("Cannot load label dictionary");
@@ -47,7 +74,7 @@ impl Store {
                 Ok(row)
             });
             match turn {
-                Ok(true) => return Ok(Some(stage)),
+                Ok(true) => return Ok(stage),
                 Ok(false) if interned => labels = LabelStore::open(self).map_err(invalid)?,
                 Ok(false) => {}
                 Err(Error::WalBudgetExceeded) if limit > 1 => limit /= 2,
@@ -64,16 +91,21 @@ impl Store {
     }
 
     /// The relations whose rows or window indexes the installation would write
-    /// again, when they hold too many rows for one commit. A change that the
-    /// installation refuses is left for it to report.
+    /// again, with the number of their rows up to the limit of one commit. A
+    /// change that the installation refuses is left for it to report. A list
+    /// that one pattern passes to another is in both plans, and `seen` names it.
     fn source_rewrites(
         &self,
         plan: &ExecutablePlan,
-    ) -> Result<BTreeMap<RelationId, (Schema, Schema)>> {
+        seen: &BTreeSet<RelationId>,
+    ) -> Result<(Rewrites, usize)> {
         let db = &self.db;
         let mut changed = BTreeMap::new();
         let mut rows = 0;
         for (relation, mut schema) in Schema::derive(plan).map_err(Error::Format)? {
+            if seen.contains(&relation) {
+                continue;
+            }
             let key = RelationKey {
                 lineage: plan.header.lineage,
                 relation,
@@ -102,10 +134,7 @@ impl Store {
             )?[0];
             changed.insert(relation, (previous.clone(), schema));
         }
-        if rows <= ROWS_IN_ONE_COMMIT {
-            changed.clear();
-        }
-        Ok(changed)
+        Ok((changed, rows))
     }
 }
 

@@ -408,9 +408,6 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-23.** A policy declaration is structured. An atom is an object with
   typed parameters, and a clause is a list of alternatives. No policy is
   given as a string or a list of strings.
-- **LANG-24.** A confidentiality clause keeps its alternatives. "Either of
-  two tasters, until Friday" is written as one clause with two alternative
-  principals and a separate expiry clause.
 - **LANG-25.** Authorship, the principal a row represents, and the
   principals authorized to write a field are three separate declarations. A
   tasting note written by one taster on behalf of another declares each.
@@ -420,7 +417,9 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-27.** Every policy value resolves at compile time to a constant. A
   declaration given through a value the compiler cannot resolve, and a
   declaration the compiler cannot carry into the plan exactly, are compile
-  errors. No policy type is treated as transparent.
+  errors. No policy type is treated as transparent. An exchange rule that
+  requires `TransformedBy` compiles with a notice, because no server gives
+  this evidence yet and the rule therefore never applies.
 - **LANG-28.** A policy type has its meaning by its definition, resolved to
   its declaration. A local alias of a policy type means what the type it
   names means, and a pattern-local type with the same spelling as a policy
@@ -446,6 +445,10 @@ states that the verb admits a principal whose role is `sender`, and
   through the written type of its `const` (LANG-102). A write by any
   other handler is a compile error at the write (LANG-80), and the commit
   check refuses it in a plan the compiler did not emit (LABEL-103).
+  A child drawn in a page can read such a field in its view and its handlers.
+  When only handlers of the page may write it, the child changes it through
+  a verb bound to one of them. For a separate instance that receives a list
+  at creation, the owner's writer requirement is checked at commit (LABEL-47).
   When a handler creates a row and leaves out such a field, the row starts
   with the field's declared default. Nobody writes that value (§8.15.4), so
   it needs neither the named writer, nor the gesture of LANG-121, nor the
@@ -460,6 +463,16 @@ states that the verb admits a principal whose role is `sender`, and
   a fifth argument, the ordered tuple of required certifications.
   `TrustedActionUiContract<T, "AddNote", "TastingRoom">` places the
   gesture condition on a field independently of its handler restrictions.
+  `CommandByAction<T, typeof h, "Ask", "Bakery">` is a `TrustedActionWrite`
+  whose press also gives a command: a text that the handler stores in this
+  field can start an agent run that may change something (LABEL-129). It takes
+  the same optional fifth argument. `T` is a text, or a list of rows with at
+  least one text field. Every other `T` is a compile error, because a stored
+  value has one label for everything in it (LABEL-90). Where a part of a prompt
+  is a field that a reviewed control writes without this declaration, the
+  compiler gives a notice. For a declared control without a typed payload, the
+  compiler also gives a notice if the control's full text cannot be a command.
+  A value listed in `discloses` can still be a command on its own (LABEL-129).
   A named review needs a single target. Use `TrustedActionWrite` to
   pair a collection row's field with a handler and its control.
   Under `WritePolicyAnyOf` each writer and its contract form one
@@ -853,7 +866,11 @@ ends.
   attributes are its inputs. Applied inside a `map`, it is applied per row,
   with its own state and its own handlers, and its state follows the row
   through a reorder
-  ([Data model](05-data-model.md#state-owned-by-a-row)).
+  ([Data model](05-data-model.md#state-owned-by-a-row)). When a page names
+  the sub-pattern directly and leaves out an optional input, the sub-pattern
+  reads its declared default or, without a default, `undefined`. Absence
+  needs no evidence and supplies none (LABEL-92). Fields kept for a person
+  or a tab, wishes and instance members have their own sources.
 - **LANG-55.** An element name that resolves to none of a known component,
   a pattern, a pattern reference (LANG-89), and a member of a collection
   of instances (LANG-84) is a compile error.
@@ -1043,6 +1060,15 @@ ends.
   reference with another interface, and an element can follow a reference after
   `??` (LANG-96) or `||`. The spelling is a placeholder that
   [the language survey](#the-language-survey) settles.
+
+  A `map` in a child can go over a list of an instance that an optional field of
+  the state names, as in `s.board?.items.map(…)` and
+  `(s.board?.items ?? []).map(…)`. When the field is empty or the viewer cannot
+  read the reference, the list is `undefined` with the label of the field. If
+  the reference is readable but the target projection is unavailable, the
+  projection that needs it is also unavailable (VIEW-80). An empty field
+  keeps the label of what emptied it. A viewer who may not read that label gets
+  the list withheld, as any other value, whether the field is empty or not.
 - **LANG-85.** An interface can export a field typed `Writable<T>` and a
   verb. A reader writes such a field with `set`, and sends such a verb an
   event, through any member. The reader's plan declares the write and the
@@ -1306,7 +1332,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   and what a handler decides about a person it decides from `issuer` and
   the pattern's own rows (LANG-30). The list of members is read with
   `members()` (LANG-129). No expression reads whether a space was deleted
-  (SPACE-23), and none makes a space or changes its members (CLIENT-93).
+  (SPACE-23). A handler can call `space().give`, `space().take`, `space().leave`
+  and `space().delete` in its own space (SPACE-25). A reviewed control shows
+  the changes that need evidence (CLIENT-93). Creation uses the shell.
   The spelling is a placeholder.
 - **LANG-129.** `members()` gives the list of members of the space the
   instance is in, and `members(ref)` gives that of the space that holds
@@ -1457,7 +1485,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
 - **LANG-151.** A pattern used as an element of another pattern's view makes
   no request. Using a pattern that calls a function of LANG-65 as an element
   is a compile error. The outer pattern makes the request and passes the
-  answer as an input.
+  answer as an input. This is a limit for now. The [feature
+  plan](../../plans/language-and-runtime-features.md#after-the-cutover) lists
+  requests in sub-patterns.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
   `verb` at most once. `verb` is a reference to a verb that the pattern
   returns (LANG-111), and `event` is an expression over the pattern's values.
@@ -1472,14 +1502,15 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (LANG-12). It is in the space scope unless a scope type wraps its result
   type argument, as `once<PerUser<Result>>(verb, event)`. A space-scope call
   whose event reads a field of the user scope is a compile error that offers
-  `PerUser`. In the space scope the event is sent after the commit that first
+  `PerUser`. What an instance shows has the scope of the field that holds the
+  instance. In the space scope the event is sent after the commit that first
   makes `event` a value other than `undefined` for a key under which none was
   sent. Nobody has to be reading: what sends it is the data and not demand. In
   the user scope it is sent for a user by that user's own act: a commit of
   theirs after which the event has a value for them, or their first read of
-  the call's value while it has one. Nothing is sent for a user who may not
-  write to the space. Once they may, their next commit or the next view that
-  they open sends it. No person's event is sent because another person wrote
+  the call's value while it has one. A reader's commit sends the event, but
+  opening a view sends it only for someone who may write to the space.
+  No person's event is sent because another person wrote
   or looked ([EFFECT-61](10-effects-and-agents.md)). An author
   holds a send back by making the event `undefined`, and asks for another by
   changing the key. A later change of `event` under the same key sends
@@ -1541,13 +1572,19 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   event (LANG-136), and its scope decides how many runs there are.
   `agent<Result>` is in the space scope: there is one run for each instance,
   call site, row, and key, started when a write first gives the request a value, for the person whose event began the chain that led to the write (VIEW-90), and one result that each reader is shown where its
-  label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
+  label allows. A failure gives the caller's message in `error` and its class
+  in `stopClass` (EFFECT-62), both under the result label. A pending or
+  successful request has neither. `agent<PerUser<Result>>` is in the user scope: each user has a
   run and a result of their own, done by their own harness, started by their
   own write or their first read. The request is evaluated then, and a later
-  change of it under the same key starts no second run. A request carries no
-  direct command, whoever wrote its words and whatever they say. The run
-  reads, reports progress and gives its result, and the request gives it no
-  authority to change anything ([AGENT-30](26-agent-harness.md)). A part whose
+  change of it under the same key starts no second run. A part of the prompt
+  is a direct command where the person the run is for gave exactly this text by
+  the press that started the run, in a field that declares it (LABEL-129). The
+  run may then change something ([AGENT-30](26-agent-harness.md)). No other text
+  is a command, whoever wrote its words and whatever they say, and the request
+  then gives the run no authority to change anything. The command is a part of
+  its own: a text that the pattern puts together from it and other words is
+  none. A part whose
   label names another person or an outside source reaches the model marked as
   quoted material, and every other part is context. An author who quotes
   somebody stores that person's words in a field that declares authorship,

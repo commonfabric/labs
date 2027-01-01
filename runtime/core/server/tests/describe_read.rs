@@ -18,7 +18,7 @@ use commonfabric_core_abi::{
     Core,
     describe::{Callable, Describe, Described, ExportKind, Type},
     resolve::{Kind, Resolved, ResolvedMessage},
-    session::{ClientKind, Control, FIRST_DRAWING, FIRST_VIEW, HELD_PLANS},
+    session::{COMPACT_VIEWS, ClientKind, Control, FIRST_DRAWING, FIRST_VIEW, HELD_PLANS},
 };
 use commonfabric_core_address::Authority;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, Subject};
@@ -242,14 +242,8 @@ fn t_read_2_role_and_existence_gate_the_interface_without_consulting_data() {
             .unwrap();
         assert_eq!(verb.id, 0);
         assert_eq!(verb.name, "add");
-        assert_eq!(
-            verb.callable,
-            Some(if n == 3 {
-                Callable::DoesNotMeet
-            } else {
-                Callable::Meets
-            })
-        );
+        assert_eq!(verb.requirements, ["reader"]);
+        assert_eq!(verb.callable, Some(Callable::Meets));
         assert!(matches!(verb.event, Some(Type::Record(_))));
     }
     assert!(describe(&store, 4).unwrap().exports.is_empty());
@@ -580,6 +574,43 @@ async fn opening_an_explicit_presentation_mounts_its_declared_view() {
         panic!("Expected a mounted presentation")
     };
     assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_browser_can_choose_compact_view_edits_per_session() {
+    let server = Server::start(plan(), 1, None).await;
+    let address = format!("cf://{}/{}/~root", server.addr, did(&installed::id(1)));
+    let mut sizes = vec![];
+    for compact in [true, false] {
+        let mut features = vec![FIRST_VIEW];
+        if compact {
+            features.push(COMPACT_VIEWS);
+        }
+        let (mut browser, reply) = first_view::open_with(
+            server.addr,
+            server.instance,
+            engine_kind(),
+            1,
+            &[(15, address.as_bytes())],
+            &features,
+        )
+        .await;
+        let Control::Welcome { offers, .. } = reply else {
+            panic!("Expected a session")
+        };
+        assert_eq!(offers.iter().any(|name| name == COMPACT_VIEWS), compact);
+        ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+        Described::decode(&receive(&mut browser).await).unwrap();
+        let ServerMessage::First(first) =
+            ServerMessage::decode(&receive(&mut browser).await).unwrap()
+        else {
+            panic!("Expected a mounted view")
+        };
+        assert!(commonfabric_core_abi::resolve::released_rows(&first.rows, false).is_some());
+        sizes.push(first.rows.len());
+    }
+    assert!(sizes[0] < sizes[1], "{sizes:?}");
     server.stop().await;
 }
 

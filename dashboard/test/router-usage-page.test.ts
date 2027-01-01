@@ -49,8 +49,8 @@ describe("routerUsagePage()", () => {
     const { body, status } = page(
       report(A, HOUR, "principal", "requests", { past_ceiling: 2 }),
     );
-    expect(status).toBe("bad");
-    expect(body).toContain('<span class="dot red"></span>');
+    expect(status).toBe("warn");
+    expect(body).toContain('<span class="dot amber"></span>');
     expect(body).toContain(
       `${A}, hour from 2026-12-22 05:00 UTC: 2 clients passed`,
     );
@@ -71,7 +71,7 @@ describe("routerUsagePage()", () => {
       ceilingLine(A, HOUR + HOUR_MS, NOW),
     );
     expect(body).toContain(`${A}<small>no hourly report</small>`);
-    expect(body).toContain("all clients together passed the ceiling on");
+    expect(body).toContain("all clients together passed the limit on");
   });
 
   it("says where the names are, with reports or without", () => {
@@ -84,12 +84,12 @@ describe("routerUsagePage()", () => {
   it("says that nearness is not known until a report gives a ceiling", () => {
     const of = (numbers: Record<string, unknown>) =>
       page(report(A, HOUR, "space", "requests", numbers)).body;
-    expect(of({})).toContain("No report of these routers gives a ceiling");
+    expect(of({})).toContain("No report of these routers gives an hourly limit");
     expect(of({ ceiling: null })).toContain(
-      "No report of these routers gives a ceiling",
+      "No report of these routers gives an hourly limit",
     );
     expect(of({ ceiling: 9 })).not.toContain(
-      "No report of these routers gives a ceiling",
+      "No report of these routers gives an hourly limit",
     );
     const both = page(
       report("memory-router-y-cccc", HOUR, "space", "requests"),

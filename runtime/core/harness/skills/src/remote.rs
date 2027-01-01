@@ -18,8 +18,8 @@ use tokio::task::JoinSet;
 const SEARCH_BYTES: usize = 256 * 1024;
 const TREE_BYTES: usize = 8 * 1024 * 1024;
 const FILE_BYTES: u64 = 256 * 1024;
-const TOTAL_BYTES: u64 = 4 * 1024 * 1024;
-const FILES: usize = 128;
+const TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+const FILES: usize = 256;
 const DEPTH: usize = 6;
 /// How many manifests are read to find a skill whose directory has another
 /// name than the skill.
@@ -285,6 +285,7 @@ fn payload(entries: &[Entry], directory: &str) -> Result<Vec<Entry>, Refusal> {
 pub(crate) struct Fetched {
     pub name: String,
     pub description: String,
+    pub invocation: crate::registry::Invocation,
     pub commit: String,
     pub directory: String,
     pub source: String,
@@ -603,7 +604,7 @@ impl Remote {
             .ok_or_else(|| {
                 Refusal::new(
                     "manifest",
-                    "SKILL.md has no usable name and description, or turns off use by a model.",
+                    "SKILL.md needs a valid name, description and a way to invoke the skill.",
                 )
                 .at(&source)
             })?;
@@ -614,6 +615,7 @@ impl Remote {
             return Err(Refusal::new("payload", "A script of the skill is not text.").at(&source));
         }
         Ok(Fetched {
+            invocation: m.invocation(),
             name: m.name,
             description: clean(&m.description, 2048),
             commit,
@@ -632,4 +634,24 @@ impl Fetched {
     pub fn digests(&self) -> BTreeMap<String, Digest> {
         digests(&self.files)
     }
+}
+
+#[test]
+fn a_package_can_reach_both_limits_exactly() {
+    let mut entries = (0..256)
+        .map(|n| Entry {
+            path: if n == 0 {
+                "SKILL.md".into()
+            } else {
+                format!("note{n}")
+            },
+            mode: "100644".into(),
+            kind: "blob".into(),
+            sha: "x".into(),
+            size: Some(64 * 1024),
+        })
+        .collect::<Vec<_>>();
+    assert!(matches!(payload(&entries, ""), Ok(files) if files.len() == 256));
+    entries[0].size = Some(64 * 1024 + 1);
+    assert!(matches!(payload(&entries,""), Err(r) if r.class == "size"));
 }

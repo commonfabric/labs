@@ -25,6 +25,7 @@ import {
   consumeDeviceLinkFragment,
   type DeviceLinkFragment,
 } from "../lib/device-link.ts";
+import { openWithNotice } from "./busy.ts";
 import { element } from "./controls.ts";
 import { brandMark } from "./navigation.ts";
 
@@ -325,7 +326,7 @@ export async function openEnrolledConnection(
   candidate: DeviceIdentity,
   renewing: boolean,
   options: {
-    end?: (message: EndSession) => Promise<void>;
+    end?: (message: EndSession, socket: WebSocket) => Promise<void>;
     firstView?: string;
     connect?: typeof connectDevice;
     establish?: typeof registerHome;
@@ -335,17 +336,19 @@ export async function openEnrolledConnection(
   const establishHome = options.establish ?? registerHome;
   let connection: DeviceConnection | undefined;
   const connect = () =>
-    openDevice(
-      server,
-      candidate,
-      candidate.principal,
-      (message) => options.end?.(message) ?? Promise.resolve(),
-      options.firstView,
-    );
+    openWithNotice(server, () =>
+      openDevice(
+        server,
+        candidate,
+        candidate.principal,
+        (message, socket) =>
+          options.end?.(message, socket) ?? Promise.resolve(),
+        options.firstView,
+      ));
   const establishAndReconnect = async () => {
     connection?.socket.close();
     connection = undefined;
-    await establishHome(server, root);
+    await openWithNotice(server, () => establishHome(server, root));
     connection = await connect();
   };
   let opened: DeviceConnection;
@@ -391,7 +394,7 @@ export async function openEnrolledConnection(
 /** How a page takes part in a sign-in. */
 interface SignInOptions {
   /** Handles the end of the session that the sign-in opens. */
-  end?: (message: EndSession) => Promise<void>;
+  end?: (message: EndSession, socket: WebSocket) => Promise<void>;
 
   /** Names the address that the session opens first. */
   firstView?: (device: DeviceIdentity) => string | undefined;
@@ -540,7 +543,7 @@ export function deviceLogin(
     async authenticate(
       server: Deployment,
       record: RecordStatement,
-      end: (message: EndSession) => Promise<void>,
+      end: (message: EndSession, socket: WebSocket) => Promise<void>,
       firstView?: (device: DeviceIdentity) => string | undefined,
     ) {
       if (server.now) now = server.now;

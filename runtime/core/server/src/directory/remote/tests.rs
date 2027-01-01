@@ -15,7 +15,7 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
 };
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
-use commonfabric_core_ir::plan::{PlanHash, TypeDef, ViewId};
+use commonfabric_core_ir::plan::{InputId, PlanHash, TypeDef, ViewId};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
@@ -105,6 +105,30 @@ export default pattern((s:PatternState<State>)=>({
 const TAGS: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{tags:Default<string,"">}>)=>({tags:s.tags.split(",")}));
+"#;
+
+/// Calls a verb of the instance that an event names.
+const RELAY: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default,
+    type Verb} from "@commonfabric/pattern-language";
+type Entry = {profile:InstanceRef<{name:string}>};
+type State = {profiles:Default<Entry[],[]>; greeting:Default<string,"none">};
+const addProfile = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+const removeProfile = handler<Entry,State>(({profile},s)=>{
+    const row = s.profiles.find(row=>row.profile===profile);
+    if (row!==undefined) s.profiles.remove(row);
+});
+const greetLast = handler<{},State>((_,s)=>{
+    s.greeting="nobody";
+    for (const row of s.profiles) s.greeting=row.profile.name;
+});
+const relay = handler<{people:InstanceRef<{greetLast:Verb<{}>}>},State>(({people})=>{
+    people.greetLast({});
+});
+export default pattern((s:PatternState<State>)=>({
+    addProfile:addProfile(s), removeProfile:removeProfile(s), greetLast:greetLast(s),
+    relay:relay(s), greeting:s.greeting
+}));
 "#;
 
 const NOTES: &str = r#"
@@ -407,20 +431,7 @@ impl Place {
         turn.slot.wake(&directory.shared, home)?;
         let live = turn.slot.live.as_mut().unwrap();
         live.save_system(peer.session, lineage, request, compiled)?;
-        let people = *live
-            .core
-            .instantiate_event(
-                peer.session,
-                lineage,
-                &bindings,
-                false,
-                crate::lifecycle::now() as i64,
-                Some((&[33; 32], live.position + 1)),
-            )
-            .unwrap()
-            .instance_id
-            .as_bytes();
-        live.position += 1;
+        let people = instantiate(live, peer, lineage, &bindings, 33);
         for label in crate::exec_core::principal_labels(peer.session.principal) {
             live.core.admin_class(label).unwrap();
         }
@@ -462,7 +473,7 @@ impl std::ops::Deref for Host {
 /// an answer stays valid until its space changes, and needs no turn.
 fn forget(turn: &Turn) {
     if let Some(live) = &turn.slot.live {
-        live.application.foreign.borrow_mut().clear();
+        live.notes.foreign.borrow_mut().clear();
     }
 }
 
@@ -513,6 +524,18 @@ impl Host {
             requests,
             place,
         })
+    }
+
+    /// Creates another instance of the pattern, which `client` may name.
+    async fn instance(&self, client: &Client) -> HostResult<[u8; 32]> {
+        let lineage = self.plan.verified().header.lineage;
+        let mut turn = self.directory.shared.turn(self.home).await?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let id = instantiate(live, &client.peer, lineage, &Default::default(), 34);
+        turn.slot
+            .update(|live| live.advance_image(&self.directory.shared.policy))?;
+        client.peer.ids.lock().unwrap().sent(self.home, id);
+        Ok(id)
     }
 
     /// Sends what follows to an instance of `source` in a space of its own.
@@ -875,6 +898,29 @@ impl Host {
         .await??;
         Ok(())
     }
+}
+
+/// Commits a new instance of `lineage` as event `key`.
+fn instantiate(
+    live: &mut crate::directory::create::Live,
+    peer: &Peer,
+    lineage: commonfabric_core_ir::plan::LineageId,
+    bindings: &BTreeMap<InputId, Binding>,
+    key: u8,
+) -> [u8; 32] {
+    let created = live
+        .core
+        .instantiate_event(
+            peer.session,
+            lineage,
+            bindings,
+            false,
+            crate::lifecycle::now() as i64,
+            Some((&[key; 32], live.position + 1)),
+        )
+        .unwrap();
+    live.position += 1;
+    *created.instance_id.as_bytes()
 }
 
 /// Returns the text fields that a delivery sets.
@@ -1750,6 +1796,31 @@ async fn a_handler_that_reads_a_remote_value_commits_nothing() -> HostResult<()>
 }
 
 #[tokio::test]
+async fn a_forwarded_call_that_reads_a_remote_value_can_be_sent_again() -> HostResult<()> {
+    let host = Host::with(RELAY, ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    let sender = host.instance(&client).await?;
+    let relay = || {
+        let mut event = host.event("relay", Argument::Handle(host.people), 2);
+        event.instance = sender.to_vec();
+        event
+    };
+    let outcome = host.settle(&mut client, relay()).await?;
+    assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+    // Without the row, the called handler reads no remote value. The same event
+    // now runs and commits, so its refusal was not recorded.
+    let removal = host.remote("removeProfile", 3);
+    let before = committed(host.settle(&mut client, removal).await?);
+    let outcome = host.settle(&mut client, relay()).await?;
+    assert_eq!(committed(outcome), before + 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_view_reads_one_element_of_a_remote_list_and_a_handler_reads_none() -> HostResult<()> {
     let list = |public: TimedLabel| {
         let tag = |tag: &str| Datum::new(Value::Text(tag.into()), public.clone());
@@ -1897,6 +1968,33 @@ async fn a_view_tells_a_value_that_can_still_arrive_from_a_refused_one() -> Host
     Ok(())
 }
 
+/// A grant takes nothing from the access that the session has by itself.
+#[tokio::test]
+async fn a_session_with_a_limited_grant_reads_another_server_as_itself() -> HostResult<()> {
+    let host = Host::new(ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    let add = host.remote("addProfile", 1);
+    committed(host.settle(&mut client, add).await?);
+    let user = |principal| Atom::User(did(principal));
+    let own = user(&client.peer.session.principal.0);
+    let ends = vec![Atom::Expires(crate::lifecycle::now() / 1000 + 3600)];
+    for (readers, expected) in [
+        (vec![own, user(&[9; 32])], "Ada"),
+        (vec![user(&[9; 32])], "unavailable"),
+    ] {
+        host.peers.answer(ready(ExportImage {
+            audience: Label {
+                confidentiality: vec![readers, ends.clone()],
+                ..Default::default()
+            },
+            ..profile("Ada", 1)
+        }));
+        let mut viewer = host.open_session(AuthorityCase::ReadsPublicFor(9, ELSEWHERE));
+        assert_eq!(host.subscribe(&mut viewer, "names").await?, [expected]);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_view_tells_a_closed_space_from_one_that_nothing_shows_to_exist() -> HostResult<()> {
     let host = Host::new(ready(profile("Ada", 1))).await?;
@@ -1993,6 +2091,7 @@ export default pattern((s:PatternState<State>)=>({
 }));
 "#;
     let mut modules = crate::directory::system::HOME_ROOT.request.modules.clone();
+    modules.remove("asks.tsx");
     modules.remove("saved-pieces.ts");
     let compiled = compile_with(PAGE, modules);
     let mut host = Host::install(compiled, named_profile(None, 1)).await?;
@@ -2050,7 +2149,7 @@ async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
     assert!(greeting.fields.contains_key("greeting"));
     assert!(greeting.basis.busy.is_empty() && greeting.basis.current(shared));
     let live = turn.slot.live.as_ref().unwrap();
-    assert!(live.application.remote.borrow().touched.is_empty());
+    assert!(live.notes.remote.borrow().touched.is_empty());
     Ok(())
 }
 
@@ -2863,6 +2962,11 @@ async fn name_a_row_of_the_page(page: &str, card: &str, export: &str) -> HostRes
     let texts = host.subscribe(&mut host.connect(), "own").await?;
     assert_eq!(texts, ["marked"]);
     Ok(())
+}
+
+#[tokio::test]
+async fn another_server_cannot_name_a_row_of_the_page() -> HostResult<()> {
+    name_a_row_of_the_page(LINES, LINES, "texts").await
 }
 
 /// The other server also chooses its plan. Lists of a plan that names no record are

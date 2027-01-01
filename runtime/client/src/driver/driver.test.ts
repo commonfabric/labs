@@ -11,6 +11,7 @@ import {
 } from "../../integration/directory.ts";
 import { buildFixture } from "../../scripts/native-fixture.ts";
 import { spaceDatabase } from "../../scripts/space-path.ts";
+import { RowDisconnected } from "./connection.ts";
 import { EngineSession } from "./engine.ts";
 import { baselineMode } from "../protocol/binary.ts";
 import { decodeOutcomeQuery } from "../protocol/codec.ts";
@@ -614,6 +615,38 @@ describe("EngineSession", () => {
     await home.close();
   });
 
+  it("gives a view on a new lease the outcomes of the events that it sent before", async () => {
+    for (const unsettled of [true, false]) {
+      const { home, engine, deliver } = directoryPair(true);
+      const clientEventId = "12".repeat(32);
+      const view = engine!.mount(
+        undefined,
+        undefined,
+        unsettled ? [clientEventId] : [],
+      );
+      const received: number[] = [];
+      view.listen((bytes) => {
+        const message = decodeServerMessage(bytes);
+        if (message.kind === "frame") received.push(message.outcomes.length);
+      });
+      deliver(encodeMessage({
+        kind: "frame",
+        seq: 1n,
+        plans: empty,
+        labels: empty,
+        identifiers: empty,
+        deltas: [{
+          subId: view.subId,
+          positions: { space: 1n, generation: 1n },
+          delta: empty,
+        }],
+        outcomes: [{ kind: "undisclosed", generation: 1n, clientEventId }],
+      }));
+      expect(received).toEqual([unsettled ? 1 : 0]);
+      await home.close();
+    }
+  });
+
   it("hands off a retry when its inline view closes before the receipt", async () => {
     const { home, engine, deliver } = directoryPair(true);
     const received: string[] = [];
@@ -895,6 +928,15 @@ describe("EngineSession", () => {
     await home.close();
   });
 
+  it("throws `RowDisconnected` when the socket closes before the first screen", async () => {
+    const { engine, socket } = directoryPair(true);
+    const view = engine!.mount();
+    const screen = view.open({ ...sub, subId: view.subId });
+    socket.close();
+    await expect(screen).rejects.toThrow(RowDisconnected);
+    expect(() => view.listen(() => {})).toThrow(RowDisconnected);
+  });
+
   it("separates mixed receipts and keeps a sibling active after cancellation", async () => {
     const { home, engine, deliver } = directoryPair(true);
     const one = engine!.mount();
@@ -971,7 +1013,11 @@ describe("RowDriver", () => {
 
       it("separates simultaneous follows and ignores unrelated baselines", async () => {
         const { home, target, sent, deliver } = directoryPair();
-        const one = home.follow("11".repeat(32), 17);
+        const stop = new AbortController();
+        const one = home.follow("11".repeat(32), 17, {
+          signal: stop.signal,
+          wholeList: true,
+        });
         const two = target.follow("22".repeat(32), 17);
         const a = one.next();
         const b = two.next();
@@ -1002,7 +1048,9 @@ describe("RowDriver", () => {
         baseline(3n, 7, 8);
         baseline(4n, right.subId, right.requestId);
         expect((await next).value).toMatchObject({ message: { seq: 4n } });
-        await one.return();
+        const idle = one.next();
+        stop.abort();
+        expect((await idle).done).toBe(true);
         await two.return();
         expect(sent.slice(2).map((bytes) => decodeClientMessage(bytes)))
           .toMatchObject([
@@ -1191,6 +1239,25 @@ describe("RowDriver", () => {
         await home.close();
       });
     }
+
+    it("cancels a follow before the baseline without waiting for another message", async () => {
+      const { home, sent } = directoryPair();
+      const controller = new AbortController();
+      const { signal } = controller;
+      const opening = home.follow(instance, 17, { signal }).next();
+      const { subId } = ids(sent[0]);
+      controller.abort();
+      expect((await opening).done).toBe(true);
+      expect(decodeClientMessage(sent[1])).toMatchObject({
+        kind: "unsubscribe",
+        subId,
+      });
+      expect((await home.follow(instance, 17, { signal }).next()).done).toBe(
+        true,
+      );
+      expect(sent.length).toBe(2);
+      await home.close();
+    });
 
     it("follow() throws `DirectoryBusy` when an answered view ends", async () => {
       const { home, sent, deliver } = directoryPair();

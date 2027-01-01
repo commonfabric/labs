@@ -1,7 +1,7 @@
 //! Authenticated execution context and caller-visible delivery gates.
 
 use commonfabric_core_ir::plan::{self as ir, AtomParameter, atom_kind};
-use commonfabric_core_kernel::{Atom, IntegrityPattern, MemoPosition, make_principal};
+use commonfabric_core_kernel::{Atom, IntegrityPattern, MemoPosition, ReadLimit, make_principal};
 use std::rc::Rc;
 
 /// Evidence resolved for one viewer at the release position.
@@ -10,26 +10,52 @@ pub struct Access {
     pub facts: Vec<Atom>,
     pub display: Vec<Atom>,
     pub required: Vec<IntegrityPattern>,
+    /// What the session says it will read at most (IDENT-17).
+    pub limit: Option<ReadLimit>,
+    /// The person who lets the session read as that person (IDENT-24).
+    pub granted: Option<Granted>,
+}
+
+/// A person as whom a session of somebody else reads, within the grant's limit.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Granted {
+    pub facts: Vec<Atom>,
+    pub limit: Option<ReadLimit>,
 }
 
 impl Access {
+    /// The clearance for a read and the one for what is shown.
     pub fn clearances(&self, time: u64, position: MemoPosition) -> (Clearance, Clearance) {
         let resolve = |facts: &[Atom]| {
+            let new = |facts: &[Atom]| {
+                let principal = make_principal(time, facts);
+                Clearance::new(&principal, &self.required, position, self.limit.as_ref())
+            };
+            let own = new(facts);
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(reader) = exchange::release_reader(facts) {
-                let mut local = facts.to_vec();
-                local.push(reader);
-                return Clearance::new(&make_principal(time, &local), &self.required, position);
+            let own = match exchange::release_reader(facts) {
+                Some(reader) => new(&[facts, &[reader]].concat()),
+                None => own,
+            };
+            match &self.granted {
+                Some(Granted { facts, limit }) => own.or_as(facts, limit.as_ref()),
+                None => own,
             }
-            Clearance::new(&make_principal(time, facts), &self.required, position)
         };
-        (resolve(&self.facts), resolve(&self.display))
+        // A projection checks both the session and its display. Both carry
+        // the label all the way to the receiving client.
+        (
+            resolve(&self.facts).for_labeled_delivery(),
+            resolve(&self.display).for_labeled_delivery(),
+        )
     }
 }
 
 use crate::runtime::{Run, RunFault};
 use commonfabric_core_ir::plan::{ContextValue, ParameterSource, Text};
-use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{
+    Clearance, KernelFault, LabelDictionary, LedBy, Observed, TimedLabel,
+};
 
 use crate::{Datum, Refusal, RowKey, Value, World};
 
@@ -45,6 +71,8 @@ pub struct Session {
     review: Option<Rc<ReviewTarget>>,
     #[cfg(not(target_arch = "wasm32"))]
     template_review: Option<(ir::PlanHash, ir::HandlerId, u64, Rc<ir::UiContract>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    command: Option<Rc<GivenCommand>>,
     clearance: Clearance,
     partition: Vec<u8>,
     trust_context: Vec<u8>,
@@ -71,6 +99,8 @@ impl Session {
             review: None,
             #[cfg(not(target_arch = "wasm32"))]
             template_review: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            command: None,
             clearance,
             partition,
             trust_context,
@@ -130,6 +160,15 @@ impl Session {
 
     pub(crate) fn is_reader(&self, reader: &Text) -> bool {
         matches!(&*self.principal.value, Value::Principal(actor) if actor == reader)
+    }
+
+    /// The principal that a read by this session is for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reader(&self) -> Option<Text> {
+        match &*self.principal.value {
+            Value::Principal(actor) => Some(actor.clone()),
+            _ => None,
+        }
     }
 
     pub(crate) fn owns(&self, required: &Text) -> bool {
@@ -198,7 +237,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn principal_key(&self) -> &[u8] {
+    pub fn principal_key(&self) -> &[u8] {
         match &*self.principal.value {
             Value::Principal(name) => name.index_key(),
             _ => self.partition(),
@@ -325,6 +364,27 @@ pub(crate) fn join(
     labels.join_ids(left, right).map_err(|_| Refusal::Refused)
 }
 
+/// Adds an input to what a result depends on.
+pub(crate) fn depend(
+    labels: &mut LabelDictionary,
+    on: &mut Observed,
+    input: &TimedLabel,
+) -> Result<(), Refusal> {
+    labels.depend(on, input).map_err(|_| Refusal::Refused)
+}
+
+/// Gives a value computed from `label` and from what `on` observed its label.
+pub(crate) fn include(
+    labels: &mut LabelDictionary,
+    on: &Observed,
+    label: &mut TimedLabel,
+) -> Result<(), Refusal> {
+    let mut all = on.clone();
+    depend(labels, &mut all, label)?;
+    *label = labels.computed(&all);
+    Ok(())
+}
+
 /// Whether no label within a value restricts a reader. Integrity does not matter.
 pub(crate) fn is_public(value: &Datum, labels: &LabelDictionary) -> bool {
     labels.is_public(&value.label) && value.children().all(|child| is_public(child, labels))
@@ -339,8 +399,9 @@ pub(crate) fn observe(
     if observation == &labels.public() {
         return Ok(value.clone());
     }
+    let by = labels.observed(observation).map_err(|_| Refusal::Refused)?;
     labels
-        .observe(value, observation)
+        .passed_on(&[value], LedBy::Data(&by))
         .map_err(|_| Refusal::Refused)
 }
 
@@ -354,7 +415,7 @@ pub(crate) fn declare(
         return Ok(value.clone());
     }
     labels
-        .declare(value, declared)
+        .passed_on(&[value], LedBy::Declared(declared))
         .map_err(|_| Refusal::Refused)
 }
 
@@ -422,12 +483,16 @@ pub(crate) fn project_field(
 
 /// Whether a row lacks a value that this plan requires. A later save can have
 /// removed the field. Only what a view does with it then fails (VIEW-79). A
-/// field that each person has a value of can be without one.
+/// field that each person has a value of can be without one. The same goes for a
+/// stored pattern that cannot be resolved here.
 pub(crate) fn lost(
     plan: &ir::ExecutablePlan,
     column: ir::FieldUse,
     stored: Option<&Datum>,
 ) -> bool {
+    if stored.is_some_and(|value| crate::client::unresolved(plan, &column, value)) {
+        return true;
+    }
     let ty = &plan.relations[&column.relation].fields[&column.field].ty;
     !plan.interface.field_scopes.contains_key(&column)
         && stored.is_none_or(|value| matches!(*value.value, Value::Undefined))
@@ -554,6 +619,9 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
     if !atom.guards.is_empty() || !atom.evidence.is_empty() {
         return Ok(None);
     }
+    if let Some((kind, source)) = atom.caveat() {
+        return Ok(Atom::caveat(kind, source));
+    }
     let atom = match (atom.kind, atom.parameters.as_slice()) {
         (
             kind @ (atom_kind::USER | atom_kind::SERVICE | atom_kind::DISPLAYABLE_TO_USER),
@@ -601,13 +669,9 @@ pub fn space_readers(
     policy: &ir::Confidentiality,
     principal: &str,
     space: [u8; 32],
+    roles: &ir::PlanTable<ir::InputId, Vec<String>>,
 ) -> Result<Vec<Vec<Atom>>, Refusal> {
-    readers(
-        policy,
-        principal,
-        &ir::PlanTable::new(),
-        Some((plan, space)),
-    )
+    readers(policy, principal, roles, Some((plan, space)))
 }
 
 fn readers(
@@ -697,6 +761,27 @@ pub(crate) fn check_roles(
     Ok(())
 }
 
+/// A page and a part use the same destination for a declared field. The
+/// caller supplies its resolved floor, including the existence of the owner.
+pub fn field_destination(
+    world: &World,
+    policies: &ir::RelationPolicies,
+    field: &ir::FieldDef,
+    declared: TimedLabel,
+) -> Result<crate::runtime::WritePolicy, Refusal> {
+    let ceiling = match field.write_ceiling.or(policies.write_ceiling) {
+        Some(id) => world.policies.get(&id).cloned().ok_or(Refusal::Refused)?,
+        None => declared,
+    };
+    let integrity = match field.ty.requires_integrity {
+        Some(id) => Some(world.integrity.get(&id).cloned().ok_or(Refusal::Refused)?),
+        None => field
+            .write_policy(policies)
+            .and_then(|id| world.integrity.get(&id).cloned()),
+    };
+    Ok(crate::runtime::WritePolicy { ceiling, integrity })
+}
+
 /// Resolves static declarations locally and dynamic declarations from the
 /// authenticated bindings at this position. Missing evidence fails closed.
 /// Start with a fresh world or refresh the same declarations and bindings
@@ -756,6 +841,7 @@ pub fn resolve(
                 &make_principal(policy.time, &policy.access.facts),
                 floor,
                 policy.position,
+                None,
             );
             #[cfg(not(target_arch = "wasm32"))]
             world.integrity.refresh_floor(id, clearance);
@@ -803,19 +889,7 @@ pub fn resolve(
                     .field_labels
                     .insert((relation, field), declared.clone());
             }
-            let mut destination = write(definition.write_policy(p))?;
-            if definition.write_ceiling.is_none() && p.write_ceiling.is_none() {
-                destination.ceiling = declared;
-            }
-            if let Some(requirement) = definition.ty.requires_integrity {
-                destination.integrity = Some(
-                    world
-                        .integrity
-                        .get(&requirement)
-                        .ok_or(Refusal::Refused)?
-                        .clone(),
-                );
-            }
+            let destination = field_destination(world, p, definition, declared)?;
             world
                 .destinations
                 .insert(Destination::Field(relation, field), destination);
@@ -826,6 +900,9 @@ pub fn resolve(
     // The provider checks its own caller requirements on the labeled argument.
     for handler in plan.handlers.values() {
         for target in &handler.effects.sends {
+            if let ir::EventTarget::Space { .. } = target {
+                world.destinations.insert(Destination::Space, write(None)?);
+            }
             if let ir::EventTarget::Member { interface, verb } = *target {
                 world
                     .destinations
@@ -839,7 +916,9 @@ pub fn resolve(
 #[cfg(not(target_arch = "wasm32"))]
 mod review;
 #[cfg(not(target_arch = "wasm32"))]
-pub use review::{ReviewTarget, TemplateTarget, disclosure_text, hex as review_hex, review_number};
+pub use review::{
+    GivenCommand, ReviewTarget, TemplateTarget, disclosure_text, hex as review_hex, review_number,
+};
 
 mod diagnostics;
 pub use diagnostics::{Cause, SinkKind, diagnose};
@@ -954,6 +1033,7 @@ mod tests {
             &commonfabric_core_kernel::make_principal(0, &facts),
             &[],
             Default::default(),
+            None,
         );
         assert!(!labels.can_access_id(&viewer, &label).unwrap());
     }
@@ -975,7 +1055,12 @@ mod tests {
         let alice = readers(&["Alice"]).unwrap();
         let both = readers(&["Alice", "Bob"]).unwrap();
         let facts = [Atom::User("Bob".into())];
-        let clearance = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let clearance = Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
         let text = |label: &TimedLabel| Datum::new(Value::Text("text".into()), label.clone());
         for fields in [[&bob, &alice], [&alice, &bob]] {
             let record = Value::Record(crate::table((0..).zip(fields.map(text)).collect()));
