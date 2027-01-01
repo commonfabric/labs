@@ -2159,22 +2159,29 @@ export default pattern((s:PatternState<Open>)=>({
         const connect = () =>
           RowDriver.connectDirectory(url, owner, identity, home);
         let driver = await connect();
-        const statement = signRevocation(
-          owner,
-          owner.did,
-          crypto.getRandomValues(new Uint8Array(16)),
-        );
-        const revocation = driver.event(
-          spaceVerbs.revokeDelegation,
-          spaceArguments(
-            new Map([[1, {
-              kind: "bytes",
-              value: encodeRevocation(statement),
-            }]]),
-          ),
-          undefined,
-          { instance: await driver.spaceInstance() },
-        );
+        const instance = await driver.spaceInstance();
+        const revoke = () => {
+          const statement = signRevocation(
+            owner,
+            owner.did,
+            crypto.getRandomValues(new Uint8Array(16)),
+          );
+          return driver.event(
+            spaceVerbs.revokeDelegation,
+            spaceArguments(
+              new Map([[1, {
+                kind: "bytes",
+                value: encodeRevocation(statement),
+              }]]),
+            ),
+            undefined,
+            { instance },
+          );
+        };
+        // Home creates the journal tables on the first write. The page
+        // can open before sign-in has recorded the device's delegation.
+        expect((await driver.invoke(revoke())).kind).toBe("committed");
+        const revocation = revoke();
         // The server can neither finish this write nor open the Home again. It
         // can still read which delegations are revoked.
         const journal = spacePath(root, "restore", home) + ".entries";
