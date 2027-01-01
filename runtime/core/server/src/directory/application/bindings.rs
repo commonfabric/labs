@@ -1301,23 +1301,6 @@ pub(super) struct Browser {
 }
 
 impl Subscription {
-    /// A fetch uses a private copy of the delivering engine demand's controls.
-    pub(in crate::directory) fn for_fetch(
-        &mut self,
-        hash: PlanHash,
-        controls: Controls,
-    ) -> Option<()> {
-        if self.hash != hash {
-            return None;
-        }
-        let Some(browser) = self.browser.as_mut() else {
-            return controls.is_empty().then_some(());
-        };
-        browser.controls = Arc::new(Mutex::new(controls.into()));
-        browser.detached = true;
-        Some(())
-    }
-
     pub(in crate::directory) fn take_session_inputs(&mut self) -> Option<BTreeSet<[u8; 32]>> {
         self.browser.as_mut()?.session_inputs.take()
     }
