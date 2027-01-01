@@ -4168,8 +4168,8 @@ pub(super) struct Effects {
     pub writer: Option<commonfabric_core_store::space::Provenance>,
     /// Who created `children` for the person, if no session takes part.
     pub creator_delegate: Option<PrincipalId>,
-    /// The scan that continues an agent's chain when its answer commits.
-    pub agent_scan: Option<(u64, Vec<u8>)>,
+    /// Scans that continue a chain across a call or an agent's answer.
+    pub continuations: Vec<(u64, Vec<u8>)>,
     pub issue_result: Option<(
         Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
@@ -4378,7 +4378,7 @@ impl Effects {
             && self.removed_owners.is_empty()
             && self.children.is_empty()
             && self.patterns.is_empty()
-            && self.agent_scan.is_none()
+            && self.continuations.is_empty()
         {
             return Ok(());
         }
@@ -4388,7 +4388,7 @@ impl Effects {
         if let Some(dispatch) = &self.dispatch {
             dispatch.commit(writer)?;
         }
-        if let Some((ingress, scan)) = &self.agent_scan {
+        for (ingress, scan) in &self.continuations {
             writer.keep_scan(*ingress, scan)?;
         }
         writer.apply_membership(actor, batch, &self.space_changes)?;

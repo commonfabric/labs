@@ -735,9 +735,11 @@ anything in this section.
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through
   the ordinary commit path, in order. Each may be refused, and the merge
-  reports each outcome by the original event's ingress. A call runs the
-  receiver on the main line. If it refuses, none of that event's writes
-  commit. Earlier accepted events stand. Row states are never merged.
+  reports each outcome by the original event's ingress. A call within the
+  space runs the receiver on the main line. If it refuses, none of that
+  event's writes commit. A call to another space is recorded in the replayed
+  event's commit and runs separately (XSPACE-67). Earlier accepted events
+  stand. Row states are never merged.
   A merge has no
   evidence of a reviewed press, so it refuses a verb that needs one, whether
   a field or the deployment asks for it.

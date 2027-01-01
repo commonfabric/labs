@@ -1,7 +1,6 @@
 //! Executes an installed verb and commits its row changes and invocation
-//! receipt in a single sequencer turn. An event that calls a verb in another
-//! space commits without an outcome. A later turn records it, once the other
-//! space has answered.
+//! receipt in a single sequencer turn. A press that calls a verb in another
+//! space leaves its outcome to the turn that records the last answer.
 
 use super::{Execution, Live, Peer, Projection, Ui, owner};
 use crate::session::DeliveryOrigin;
@@ -1599,14 +1598,24 @@ impl Live {
                         return Ok((self, Some(outcome), None));
                     }
                 }
-                if let Ok(prepared) = &mut prepared {
-                    self.dispatch(
-                        peer,
+                // A branch records the input. Only its merge sends calls.
+                if branch.is_none()
+                    && let Ok(prepared) = &mut prepared
+                    && !prepared.2.calls.is_empty()
+                {
+                    calls::Dispatch::prepare(
+                        self.generation,
+                        calls::Sender {
+                            writer: RuleWriter::new(actor, Some(peer)),
+                            key: Some(did(&peer.session.session_signing_key)),
+                            delegate: peer.creator_delegate(),
+                            depth: 0,
+                        },
                         target,
                         &queued,
                         (message.created_at_ms as i64, admitted_at_ms),
                         signed.as_ref(),
-                        None,
+                        true,
                         prepared,
                     )?;
                 }
@@ -3638,7 +3647,11 @@ impl Execution<'_> {
             }
         }
         if let Input::Call(call) = input {
-            caller.bind_session_key(call.session_key.into());
+            if let Some(key) = call.session_key {
+                caller.bind_session_key(key.into());
+            } else {
+                caller.clear_session_key();
+            }
         }
         let mut shown = Vec::new();
         let mut claim = None;
@@ -5067,7 +5080,7 @@ impl Execution<'_> {
                             )?);
                         }
                         let (outgoing, stored) = self.outgoing(
-                            input,
+                            peer,
                             installed,
                             call_page.as_ref(),
                             &run,
@@ -6687,14 +6700,15 @@ impl Live {
                         &mut prepared.0,
                     )?;
                 let mut store = self.core.into_store()?;
-                let report = commit(
+                let report = self.application.commit_background(
                     &mut store,
-                    &mut self.application.sequencing,
-                    &self.application.effects,
+                    self.generation,
                     Some(plan.as_ref()),
+                    target,
                     queued,
                     prepared,
                     None,
+                    calls::Sender::acting(RuleWriter::new(actor, None), 1),
                 )?;
                 let (store, frames) = Self::install_batch_for(
                     &mut self.engine,
@@ -7021,7 +7035,10 @@ impl Live {
                     .response_writer
                     .as_ref()
                     .ok_or("Missing agent writer")?;
-                prepared.2.agent_scan = Some(reply.continuation(writer, &prepared.0)?);
+                prepared
+                    .2
+                    .continuations
+                    .push(reply.continuation(writer, &prepared.0)?);
             }
             let others = prepared.2.others().map(|(id, _)| *id).collect::<Vec<_>>();
             for (target, plan) in prepared.2.others() {
@@ -7036,14 +7053,20 @@ impl Live {
             {
                 writer.awaits(&store, &reply.queued)?;
             }
-            let report = commit(
+            let writer = self
+                .application
+                .response_writer
+                .clone()
+                .ok_or("Missing response writer")?;
+            let report = self.application.commit_background(
                 &mut store,
-                &mut self.application.sequencing,
-                registry,
+                self.generation,
                 installed.as_ref().map(|p| &**p.plan),
+                reply.target,
                 reply.queued,
                 prepared,
                 None,
+                calls::Sender::acting(writer, 0),
             )?;
             attempt.finish();
             self.application.pending |= !report.outbox.is_empty();
@@ -7666,7 +7689,8 @@ fn commit_batch(
             } else {
                 effects
                     .dispatch
-                    .is_some()
+                    .as_ref()
+                    .is_some_and(|dispatch| dispatch.waits)
                     .then_some(CallCommit::Sending { ingress })
             },
             remote_basis: effects.basis.clone(),
@@ -8169,14 +8193,17 @@ impl Live {
                 }
             }
         }
-        let report = commit(
+        let mut sender = calls::Sender::acting(caller.writer(), 0);
+        sender.key = signing_key.map(|key| did(&key));
+        let report = worker.commit_background(
             store,
-            &mut worker.sequencing,
-            &worker.effects,
+            generation,
             Some(&installed.plan),
+            target,
             queued,
             prepared,
             Some(caller),
+            sender,
         )?;
         worker.pending |= !report.outbox.is_empty();
         worker
