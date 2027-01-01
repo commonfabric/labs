@@ -519,6 +519,7 @@ type Orders = BTreeMap<(RelationKey, Vec<u32>), CombinedOrder>;
 pub(super) struct Combined {
     next_reader: AtomicU64,
     epoch: AtomicU64,
+    external: AtomicU64,
     orders: Mutex<Orders>,
     pub(super) collections: Mutex<super::rows::CollectionReads>,
 }
@@ -563,6 +564,30 @@ impl Combined {
             db.changed_groups.replace(Some(BTreeSet::new()));
         }
     }
+
+    /// A reader's data version includes local commits. The writer's
+    /// excludes them, so a change on the writer invalidates even prefixes
+    /// whose table heads agree. `BEGIN IMMEDIATE` excludes another writer
+    /// between this observation and the local write.
+    pub(super) fn check_external(&self, db: &Database) -> Result<()> {
+        if db.memory {
+            return Ok(());
+        }
+        if let Some(data) = db.writer_data.borrow().as_ref()
+            && db.unchanged_since(**data)?
+        {
+            return Ok(());
+        }
+        db.writer_data.take();
+        db.writer_mark()?;
+        self.external.store(self.epoch(), Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn external_epoch(&self) -> u64 {
+        self.external.load(Ordering::Acquire)
+    }
+
     pub(super) fn finish(&self, db: &Database) {
         let mut held = self.orders.lock().expect("aggregate orders");
         if let Some(changes) = db.changed_groups.take() {

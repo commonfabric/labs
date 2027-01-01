@@ -548,7 +548,7 @@ impl Live {
         ));
         // The commit can add classes, consume a claim or change policies.
         let labels = match labels {
-            Some(labels) if store.read(|s| Ok(labels.current_at(s)))? => *labels,
+            Some(labels) if store.read(|s| Ok(labels.current_for_event(s, &store)))? => *labels,
             _ => LabelStore::open(&store)?,
         };
         let Some(queue) = engine.take() else {

@@ -90,6 +90,7 @@ pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Database {
     reader_version: Cell<Option<(i64, u64)>>,
+    pub(super) writer_data: std::cell::RefCell<Option<Arc<i64>>>,
     pub(crate) positions: std::cell::RefCell<Option<crate::image::Positions>>,
     pub(crate) instances: std::cell::RefCell<crate::instances::StoredInstances>,
     pub(super) writer_position: Cell<Option<super::WriterPosition>>,
@@ -194,6 +195,7 @@ impl Database {
         Ok(Self {
             changed_groups: Default::default(),
             reader_version: Default::default(),
+            writer_data: Default::default(),
             positions: Default::default(),
             instances: Default::default(),
             writer_position: Default::default(),
@@ -217,6 +219,21 @@ impl Database {
     /// Whether the statement that is being prepared belongs to a [`ReadOnlyDb`].
     pub(super) fn authorizing_read(&self) -> Arc<AtomicBool> {
         self.authorizing_read.clone()
+    }
+
+    /// The same allocation identifies the connection and its last observed
+    /// external commit. A lease can change connections without changing gates.
+    pub(super) fn writer_mark(&self) -> Result<Arc<i64>> {
+        let mut mark = self.writer_data.borrow_mut();
+        if let Some(data) = mark.as_ref() {
+            return Ok(data.clone());
+        }
+        let data = if self.memory {
+            0
+        } else {
+            self.query("PRAGMA data_version", [], |r| r.get(0))?[0]
+        };
+        Ok(mark.insert(Arc::new(data)).clone())
     }
 
     /// Pins the read mark, returning a row only for an external change.

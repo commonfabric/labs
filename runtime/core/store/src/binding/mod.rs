@@ -640,6 +640,9 @@ pub(crate) fn counter(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Resul
     ))
 }
 
+/// A data version is comparable only on the connection that read it.
+pub(crate) struct WriterMark(Arc<i64>);
+
 /// A locked space with one primary connection and a separate checkpointer for writes.
 pub struct Store {
     pub(crate) members: crate::members::Members,
@@ -1735,6 +1738,14 @@ impl Store {
         self.unlogged
     }
 
+    /// Records a baseline before loading a dictionary on a separate reader.
+    pub(crate) fn writer_mark(&self) -> Result<Option<WriterMark>> {
+        if self.projection {
+            return Ok(None);
+        }
+        Ok(Some(WriterMark(self.db.writer_mark()?)))
+    }
+
     /// Identifies this open writer across a handoff to another thread.
     pub fn same_writer(&self) -> impl FnOnce(&Self) -> bool + use<> {
         let readers = Arc::downgrade(&self.readers);
@@ -2150,8 +2161,10 @@ impl Store {
         probe::take_wal_frames();
         let combined = &self.readers.combined;
         combined.begin(&self.db);
-        let result =
-            bounded_transaction(&self.db, self.page_size, frames, |db| f(db, &self.catalog));
+        let result = bounded_transaction(&self.db, self.page_size, frames, |db| {
+            combined.check_external(db)?;
+            f(db, &self.catalog)
+        });
         combined.finish(&self.db);
         if matches!(result, Err(Error::WalBudgetExceeded)) {
             self.wal_budget_rollbacks += 1;
@@ -2898,7 +2911,15 @@ impl Reader {
             return Err(Error::Format("SQLite ended the pinned read transaction"));
         }
         if self.pinned.as_ref().is_none_or(|pin| !pin.catalog_ready) {
+            let previous = self.db.snapshot_version();
             Self::prepare_catalog(&self.db, &mut self.catalog, epoch)?;
+            if !self.db.memory
+                && (self.db.snapshot_version().is_none()
+                    || previous
+                        .is_none_or(|(_, epoch)| epoch < self.gate.combined.external_epoch()))
+            {
+                self.db.labels.take();
+            }
             if let Some(pin) = &mut self.pinned {
                 pin.catalog_ready = true;
             }
@@ -2945,6 +2966,26 @@ pub struct Snapshot<'a> {
 }
 
 impl Snapshot<'_> {
+    /// Confirms after pinning this snapshot that no other connection
+    /// committed since the writer took the mark.
+    pub(crate) fn writer_unchanged(&self, store: &Store, mark: &WriterMark) -> Result<bool> {
+        let Some((combined, _, _)) = self.combined else {
+            return Ok(false);
+        };
+        if !store
+            .db
+            .writer_data
+            .borrow()
+            .as_ref()
+            .is_some_and(|data| Arc::ptr_eq(data, &mark.0))
+            || !std::ptr::eq(combined, &store.readers.combined)
+            || self.stable_epoch().is_none()
+        {
+            return Ok(false);
+        }
+        Ok(store.db.memory || store.db.unchanged_since(*mark.0)?)
+    }
+
     /// The identity that the names of this space's rows come from, as in
     /// [`Store::space_identity`].
     pub fn space_identity(&self) -> Result<commonfabric_core_ir::identity::SpaceIdentity> {

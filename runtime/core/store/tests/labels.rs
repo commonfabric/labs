@@ -1025,13 +1025,17 @@ fn a_reader_reuses_only_the_durable_dictionary_at_its_sqlite_version() {
     assert!(cold > 0);
     assert_eq!(warm.rows_read, 0);
     assert!(warm.read_steps < 30, "{warm:?}");
-    store.write(|_| Ok(())).unwrap();
+    store.record_installation(LINEAGE, b"local").unwrap();
+    store.take_work();
     reader
         .read(|s| {
-            assert!(labels.current_at(s));
+            assert!(labels.current_for_event(s, &store));
             Ok(())
         })
         .unwrap();
+    let validation = store.take_work();
+    assert_eq!(validation.rows_read, 0);
+    assert!(validation.read_steps < 30, "{validation:?}");
     reader.take_work();
     assert_eq!(
         load(&mut reader).unwrap().class_shape(class),
@@ -1050,6 +1054,77 @@ fn a_reader_reuses_only_the_durable_dictionary_at_its_sqlite_version() {
         })
         .unwrap();
     assert!(matches!(load(&mut reader), Err(Error::Decode(_))));
+}
+
+#[test]
+fn an_event_uses_the_dictionary_of_its_own_writer_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("writer");
+    for mut store in [
+        Store::open_in_memory().unwrap(),
+        Store::open(&path).unwrap(),
+    ] {
+        let mut labels = LabelStore::open(&store).unwrap();
+        let mut reader = store.reader().unwrap();
+        let id = labels
+            .write(&mut store, |tx| tx.intern_class(private("owner")))
+            .unwrap();
+        let current = |reader: &mut Reader, writer: &Store| {
+            reader
+                .read(|s| Ok(labels.current_for_event(s, writer)))
+                .unwrap()
+        };
+        assert!(current(&mut reader, &store));
+        assert_eq!(load(&mut reader).0.class_shape(id), labels.class_shape(id));
+        if store.path() == path {
+            let projection = store.projection_reader().unwrap();
+            assert!(!current(&mut reader, projection.store()));
+            drop(projection);
+            drop(reader);
+            drop(store);
+            let reopened = Store::open(&path).unwrap();
+            assert!(!current(&mut reopened.reader().unwrap(), &reopened));
+        }
+    }
+}
+
+#[test]
+fn a_reader_rejects_a_rewritten_class_even_after_a_local_commit() {
+    for external_first in [true, false] {
+        for check_writer in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("classes");
+            let mut store = Store::open(&path).unwrap();
+            let mut labels = LabelStore::open(&store).unwrap();
+            let class = labels
+                .write(&mut store, |tx| tx.intern_class(private("owner")))
+                .unwrap();
+            let mut reader = store.reader().unwrap();
+            let _ = load(&mut reader);
+            let replace_class = || {
+                Connection::open(&path)
+                    .unwrap()
+                    .execute("UPDATE label_dict SET class=x'ff' WHERE id=?", [class])
+                    .unwrap();
+            };
+            if external_first {
+                replace_class();
+            }
+            store.record_installation(LINEAGE, b"local").unwrap();
+            if !external_first {
+                replace_class();
+            }
+            reader
+                .read(|s| {
+                    if check_writer {
+                        assert!(!labels.current_for_event(s, &store));
+                    }
+                    assert!(matches!(LabelStore::load(s), Err(Error::Decode(_))));
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
 }
 
 #[test]

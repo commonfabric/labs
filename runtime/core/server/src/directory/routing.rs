@@ -15073,11 +15073,16 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
                 for (sub, number) in [(2, Some(view)), (3, None)] {
                     work(turn);
                     open_view(shared, turn, owner, inbox, page.instance, number, sub)?;
-                    let rows = work(turn).rows_read;
+                    let read = work(turn);
                     let live = turn.slot.live.as_ref().unwrap();
                     assert!(live.subscribers[&owner.id].demands.contains_key(&sub));
-                    // Choosing the view for a part shares the routing lookup.
-                    assert!((1..=4).contains(&rows), "view {number:?} read {rows} rows");
+                    // Pinning an unchanged read mark executes SQLite instructions
+                    // but returns no row. Choosing the view shares the lookup.
+                    assert!(
+                        (1..=180).contains(&read.read_steps),
+                        "view {number:?}: {read:?}"
+                    );
+                    assert!(read.rows_read <= 1, "view {number:?}: {read:?}");
                     close_view(shared, turn, owner, inbox, sub)?;
                 }
                 Ok(())

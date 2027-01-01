@@ -338,6 +338,12 @@ impl LabelCache {
             self.position.policy,
             self.position.grants,
         ];
+        // Equal lengths alone cannot validate a replacement in place.
+        if kept == heads[0]
+            && let (Some((old, _)), Some((data, _))) = (self.version, version)
+        {
+            return Ok(old == data);
+        }
         Ok(kept.iter().zip(&heads[0]).all(|(kept, head)| kept <= head))
     }
 }
@@ -350,6 +356,7 @@ pub type Shapes = Arc<HashMap<FactoredLabel, LabelClassId>>;
 #[derive(Default)]
 pub struct LabelStore {
     path: Option<PathBuf>,
+    writer: Option<binding::WriterMark>,
     identity: Option<DatabaseIdentity>,
     dictionary: LabelDictionary,
     classes: Vec<ClassEntry>,
@@ -369,6 +376,7 @@ struct ClassEntry {
 impl LabelStore {
     /// Rebuilds the label state from a stable snapshot of the sequencer's store.
     pub fn open(store: &Store) -> Result<Self> {
+        let writer = store.writer_mark()?;
         let mut rejected = None;
         let mut labels = store
             .read(|snapshot| binding_result(Self::load(snapshot), &mut rejected))
@@ -379,20 +387,33 @@ impl LabelStore {
             ));
         }
         labels.path = Some(store.path().to_owned());
+        labels.writer = writer;
         Ok(labels)
     }
 
-    /// Checks whether a writer dictionary still describes this snapshot.
+    /// Checks the database identity and lengths of the four label tables.
+    /// Only [`Self::current_for_event`] checks for replacements in place.
     /// A restore changes the database generation even when every table has
     /// the same length. A read-only dictionary can have provisional classes.
     pub fn current_at(&self, snapshot: &Snapshot<'_>) -> bool {
-        let db = snapshot.db();
-        if self.path.is_none() || self.check_head(db).is_err() {
+        self.path.is_some() && self.check_head(snapshot.db()).is_ok()
+    }
+
+    /// Checks the same heads for an event that holds the writer. Only the
+    /// writer can distinguish its own commit from a later external change.
+    pub fn current_for_event(&self, snapshot: &Snapshot<'_>, store: &Store) -> bool {
+        if !self.current_at(snapshot) {
             return false;
         }
-        // The writer check just read all four table heads. Across a local
-        // commit they also validate a reader prefix of exactly those lengths.
-        // A change at the same epoch still needs a full reload in precedes.
+        let db = snapshot.db();
+        if !self
+            .writer
+            .as_ref()
+            .is_some_and(|mark| snapshot.writer_unchanged(store, mark).unwrap_or(false))
+        {
+            db.labels.take();
+            return false;
+        }
         let mut kept = db.labels.borrow_mut();
         if let Some(version) = db.snapshot_version()
             && let Some((_, before)) = kept.version
