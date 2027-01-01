@@ -50,12 +50,10 @@ computed checklist summary.
   member's own plan remain open. The fixture can open and rename a member that
   implements the interface. LANG-85 also permits the member call that LANG-70
   omits from its closed-call-graph exceptions.
-- A drop needs a typed compiled row or occurrence reference. The authoring JSX
-  inherits a permissive cell payload from the existing drag components. This
-  fixture names the desired typed row in the binding. L.3 and the renderer need
-  to agree on that payload and on targeting a specific occurrence of a
-  duplicated member. Converting an address or a position supplied by the drag
-  event to a reference would not preserve DATA-60 and DATA-61.
+- A drop sends the row that the person dropped (CLIENT-140). It does not say
+  which occurrence of a duplicated member they dragged. Converting an address or
+  a position supplied by the drag event to a reference would not preserve
+  DATA-60 and DATA-61.
 - LABEL-45 decides whether a reference write is admitted. The notes on sent
   event principal and fenced cross-space commit are still open. The move
   requires all-or-nothing behavior across order and provider status, including

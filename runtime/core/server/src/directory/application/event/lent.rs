@@ -17,6 +17,7 @@ pub(in crate::directory::application) type Borrowed = BTreeMap<RelationId, [u8; 
 pub(super) struct Lender {
     pub instance: [u8; 32],
     pub installed: InstancePlan,
+    pub configured: bool,
 }
 
 /// The owner of each lent list, or why this event cannot write to the list.
@@ -40,6 +41,12 @@ pub(super) fn written(lenders: Lenders, overlay: &EventOverlay) -> Vec<([u8; 32]
     let deletes = overlay.deletes.iter().map(|(key, _)| key.relation);
     let relations = upserts
         .chain(deletes)
+        .chain(
+            overlay
+                .personal_columns
+                .iter()
+                .map(|((key, _), _)| key.relation),
+        )
         .collect::<std::collections::BTreeSet<_>>();
     let mut owners = BTreeMap::new();
     for (relation, lender) in lenders {
@@ -134,14 +141,26 @@ impl Execution<'_> {
             reader
                 .read(|s| {
                     let bindings = s.authenticated_bindings(row)?;
+                    let lenders = inputs::lenders(plan, &bindings);
+                    let lock = inputs::role_lock(plan, installed.lock.as_deref());
+                    let present =
+                        inputs::Present::stored(s, plan, lock.as_ref(), id, &bindings, &lenders)?;
                     let plan = |hash| {
                         let bytes = following::executable_bytes(s, hash)?;
                         Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
                     };
-                    inputs::policy_roles(s, &mut classes, &policies, &bindings, plan)
+                    inputs::policy_roles(
+                        s,
+                        &mut classes,
+                        &policies,
+                        &bindings,
+                        &present,
+                        plan,
+                        |_| {},
+                    )
                 })
+                .map(inputs::people)
                 .map_err(|_| ReasonClass::Unavailable)?
-                .ok_or(ReasonClass::Policy)?
         };
         let person = did(&actor.0);
         for definition in plan.policies.values() {
@@ -181,6 +200,7 @@ impl Execution<'_> {
         let lender = Lender {
             instance,
             installed: *installed,
+            configured,
         };
         Ok((lent, lender))
     }

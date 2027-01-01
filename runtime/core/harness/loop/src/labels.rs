@@ -23,54 +23,39 @@ pub fn same_prompt(
     a.as_ref().map(ordered) == b.as_ref().map(ordered)
 }
 
-/// The clearance test: whether a reader whose bound is `bound` may hold
-/// something with the label `value`. Every test of a label against a
-/// ceiling or a destination in the harness is a call of this function, and
-/// it is the kernel's `within_ceiling`.
-fn clears(value: &Label, bound: &Label) -> bool {
-    kernel::within_ceiling(&value.0, &bound.0)
-}
-
 /// Whether something with the label `value` may be shown to a reader whose
 /// bound is `bound`: a model under its session's ceiling (AGENT-27), or a
 /// child under its parent's (AGENT-39).
 pub(crate) fn within(value: &Label, bound: &Label) -> bool {
-    clears(value, bound)
+    kernel::within_ceiling(&value.0, &bound.0)
 }
 
-/// Whether content with the label `value` may be sent to a destination with
-/// the label `destination` (AGENT-56).
-pub(crate) fn flows(value: &Label, destination: &Label) -> bool {
-    clears(value, destination)
+/// The leaf model receives labeled data under the observation policy (§18.3).
+pub(crate) fn observable(value: &Label, ceiling: &Label) -> bool {
+    value.0.within_observation(&ceiling.0)
 }
 
-/// The join of two labels (AGENT-28).
-///
-/// The kernel's join holds every clause of both labels, so a clause that
-/// both hold is there twice. A clause stated twice requires what it requires
-/// once, and only the first is kept. A conversation that reads one thing a
-/// thousand times then has the label of having read it once, and the label
-/// each of its events records does not grow with their number (AGENT-45).
+/// A capture can only attest the role of the effective input.
+pub(crate) fn accepts_role(value: &Label, role: PromptRole) -> bool {
+    !value.0.has_caveat() || role == PromptRole::Quote
+}
+
 pub(crate) fn join(a: &Label, b: &Label) -> Label {
-    let mut joined = kernel::join_labels(&a.0, &b.0);
-    // A clause is a choice among its atoms, so their order says nothing.
-    let same = |one: &Vec<kernel::Atom>, other: &Vec<kernel::Atom>| {
-        one.iter().all(|atom| other.contains(atom)) && other.iter().all(|atom| one.contains(atom))
-    };
-    let mut held: Vec<Vec<kernel::Atom>> = Vec::with_capacity(joined.confidentiality.len());
-    for clause in joined.confidentiality.drain(..) {
-        if !held.iter().any(|known| same(known, &clause)) {
-            held.push(clause);
-        }
-    }
-    joined.confidentiality = held;
-    Label(joined)
+    a.join(b)
 }
 
 /// Includes the confidentiality of inputs retained by a service without
 /// letting those inputs vouch for its output.
 pub fn include_inputs(label: &mut Label, inputs: &Label) {
     label.0.confidentiality = join(label, inputs).0.confidentiality;
+}
+
+/// A presented capture can add source constraints even when it cannot
+/// authorize this turn.
+pub(crate) fn include_caveats(label: &mut Label, captured: &Label) {
+    if captured.0.has_caveat() {
+        include_inputs(label, captured);
+    }
 }
 
 /// The label the kernel gives an external ingest of the origin a provider
@@ -112,18 +97,27 @@ pub(crate) fn accepts(
 }
 
 /// The role of a part whose sender stated `stated`, given whether the part
-/// holds accepted evidence. A direct command with none is context, and no
-/// other role changes (AGENT-50).
-pub(crate) fn role(stated: PromptRole, accepted: bool) -> PromptRole {
+/// holds accepted evidence. The effective label includes the host's inputs
+/// and the prompt declaration (AGENT-50).
+pub(crate) fn role(label: &Label, stated: PromptRole, accepted: bool) -> PromptRole {
+    if !accepts_role(label, stated) {
+        return PromptRole::Quote;
+    }
     match stated {
         PromptRole::DirectCommand if !accepted => PromptRole::Context,
         other => other,
     }
 }
 
-/// Every verified prompt slot contributes provenance to a complete write.
-/// Command authority is checked separately.
-pub(crate) fn write_label(
+/// An input without a label leaves the provenance of the write incomplete.
+pub(crate) fn incomplete(input: &mut harness_records::WriteLabel) {
+    input.complete = Some(false);
+    input.label.0.integrity.clear();
+}
+
+/// The inputs sent to a labeled endpoint or inherited by a child.
+/// A complete report includes the provenance of every verified slot.
+pub(crate) fn inputs(
     conversation: &Label,
     prompt: Option<&harness_records::Confidentiality>,
     assumed: bool,
@@ -147,63 +141,32 @@ pub(crate) fn write_label(
     }
 }
 
-#[derive(PartialEq, Eq)]
-pub(crate) enum SinkVerdict {
-    Fits,
-    Exceeds,
-    Unknown,
-    None,
-}
-
-/// Clearance under every writing ceiling is clearance under their meet.
-/// A missing sink or integrity floor takes precedence over a partial result.
-pub(crate) fn batch<'a>(
-    input: &harness_records::WriteLabel,
-    rows: impl Iterator<
-        Item = Option<(
-            &'a harness_records::ToolDescriptor,
-            Option<&'a harness_records::Sink>,
-        )>,
-    >,
-) -> SinkVerdict {
-    use harness_records::ToolEffect;
-    let mut fits = true;
-    let mut writes = false;
-    for row in rows {
-        let Some((tool, sink)) = row else {
-            return SinkVerdict::None;
-        };
-        if tool.effect == ToolEffect::Read {
-            continue;
-        }
-        let Some(sink) =
-            sink.filter(|s| tool.effect == ToolEffect::Change && s.integrity.is_empty())
-        else {
-            return SinkVerdict::None;
-        };
-        writes = true;
-        fits &= flows(
-            &input.label,
-            &Label(kernel::Label {
-                confidentiality: sink.confidentiality.0.clone(),
-                integrity: Vec::new(),
-            }),
-        );
-    }
-    if !writes {
-        SinkVerdict::None
-    } else if input.complete == Some(false) {
-        SinkVerdict::Unknown
-    } else if fits {
-        SinkVerdict::Fits
-    } else {
-        SinkVerdict::Exceeds
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caveated_inputs_are_quotes_and_stay_on_writes() {
+        let mut label = Label::default();
+        let mut source = Label::default();
+        source.0.confidentiality.push(vec![kernel::Atom::Caveat {
+            kind: kernel::PROMPT_RISK.into(),
+            source: [42; 32],
+        }]);
+        include_inputs(&mut label, &source);
+        for requested in [
+            PromptRole::Context,
+            PromptRole::DirectCommand,
+            PromptRole::Quote,
+        ] {
+            assert_eq!(role(&label, requested, true), PromptRole::Quote);
+            assert_eq!(role(&label, requested, false), PromptRole::Quote);
+        }
+        assert!(observable(&label, &Label::default()));
+        assert!(!within(&label, &Label::default()));
+        assert!(within(&label, &source));
+        assert_eq!(inputs(&label, None, false, &[]).label, source);
+    }
 
     #[test]
     fn agent_45_a_choice_among_the_same_readers_is_held_once_in_any_order() {

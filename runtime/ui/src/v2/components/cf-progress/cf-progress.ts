@@ -4,7 +4,7 @@
  *
  * @tag cf-progress
  *
- * @attribute {number} value - Current progress value (0-100). Defaults to 0.
+ * @attribute {number} value - Current progress value, shown from 0 to `max`. Defaults to 0.
  * @attribute {number} max - Maximum value for the progress bar. Defaults to 100.
  * @attribute {boolean} indeterminate - Whether the progress bar is in indeterminate state (loading animation).
  *
@@ -61,19 +61,6 @@ export class CFProgress extends BaseElement {
     this.setAttribute("aria-valuemin", "0");
   }
 
-  override willUpdate(changedProperties: PropertyValues) {
-    // Clamp value within bounds
-    if (changedProperties.has("value") || changedProperties.has("max")) {
-      const clampedValue = Math.max(
-        0,
-        Math.min(this.value ?? 0, this.max ?? 100),
-      );
-      if (this.value !== clampedValue) {
-        this.value = clampedValue;
-      }
-    }
-  }
-
   override updated(changedProperties: PropertyValues) {
     if (
       changedProperties.has("value") || changedProperties.has("max") ||
@@ -117,7 +104,7 @@ export class CFProgress extends BaseElement {
     this.setAttribute("aria-valuemax", this.max?.toString() ?? "100");
 
     if (!this.indeterminate) {
-      this.setAttribute("aria-valuenow", this.value?.toString() ?? "0");
+      this.setAttribute("aria-valuenow", this.shown().toString());
       const percentage = this.getPercentage();
       this.setAttribute("aria-valuetext", `${Math.round(percentage)}%`);
     } else {
@@ -126,8 +113,16 @@ export class CFProgress extends BaseElement {
     }
   }
 
+  /**
+   * The value the bar shows, from zero to `max`. The property keeps what was
+   * written, so a bar whose `max` rises later shows the value it was given.
+   */
+  private shown(): number {
+    return Math.max(0, Math.min(this.value ?? 0, this.max ?? 100));
+  }
+
   private getPercentage(): number {
     if (this.max === 0 || !Number.isFinite(this.max)) return 0;
-    return ((this.value ?? 0) / this.max) * 100;
+    return (this.shown() / this.max) * 100;
   }
 }

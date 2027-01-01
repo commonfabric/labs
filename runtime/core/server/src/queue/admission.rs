@@ -32,8 +32,12 @@ pub struct EventInput {
 pub type EventPreparer =
     Box<dyn Fn(ActingSession, &EventMessage) -> Result<EventInput, ReasonClass> + Send>;
 
+/// Says whether the events after this one have to wait for its commit.
+pub type BatchEnd = Box<dyn Fn(&EventMessage) -> bool + Send>;
+
 /// A fresh event with the session identity and sequencer-assigned inputs.
 pub struct AdmittedRequest {
+    pub(crate) scan: Option<Box<commonfabric_core_store::sequencer::RuleFiring>>,
     pub(crate) rule: Option<commonfabric_core_ir::plan::RuleId>,
     pub session: ActingSession,
     pub message: EventMessage,
@@ -71,6 +75,7 @@ impl AdmittedRequest {
         };
         Ok(Self {
             rule: None,
+            scan: None,
             signer: None,
             signature: None,
             session,
@@ -113,6 +118,7 @@ pub(super) type Redeliver = fn(ActingSession, &EventMessage, &[u8]) -> HostResul
 pub(super) struct AdmissionState {
     pub events: ReadAdmission,
     pub prepare: EventPreparer,
+    pub ends_batch: BatchEnd,
     pub redeliver: Redeliver,
     pub last_time: i64,
     pub lookups: usize,
@@ -149,7 +155,7 @@ impl AdmissionState {
 }
 
 /// Resolves the wire invocation site to its canonical retry scope.
-pub(super) fn event_target(event: &EventMessage) -> Option<EventTarget> {
+pub(crate) fn event_target(event: &EventMessage) -> Option<EventTarget> {
     let owning_row = match &event.owning_row {
         Some(bytes) if bytes.len() == 32 => Some(bytes.as_slice().try_into().ok()?),
         Some(bytes) => {

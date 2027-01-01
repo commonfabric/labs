@@ -3,6 +3,7 @@ use crate::session::DeliveryOrigin;
 use commonfabric_core_identity::{did_from_public_key, sha256, space_digest};
 use commonfabric_core_kernel::trusted::interaction::Verifier;
 use commonfabric_core_protocol::{
+    admin::SpaceVerbId,
     administration::Options,
     interaction::{Action, Authority, Body, Save, Signed},
     protocol::EventMessage,
@@ -296,11 +297,21 @@ impl Sequences {
         if matches!(event.authority, Authority::Guest(_)) {
             return None;
         }
-        if matches!(event.authority, Authority::Space(_))
-            && (commonfabric_core_protocol::space::reviewed_verb(event.target.handler).is_none()
-                || !directory.reserved_target(space, event.target.instance, event.plan_hash))
-        {
-            return None;
+        let handler = event.target.handler;
+        let reserved = || directory.reserved_target(space, event.target.instance, event.plan_hash);
+        match event.authority {
+            Authority::SpaceConfirmation(_)
+                if handler != SpaceVerbId::Recover as u32 || !reserved() =>
+            {
+                return None;
+            }
+            Authority::Space(_)
+                if commonfabric_core_protocol::space::reviewed_verb(handler).is_none()
+                    || !reserved() =>
+            {
+                return None;
+            }
+            _ => {}
         }
         Some(VerifiedEvent {
             export: matches!(event.authority, Authority::Export),
@@ -323,8 +334,11 @@ impl Sequences {
                     owning_row: event.target.owning_row.map(|r| r.to_vec()),
                     arguments: event.arguments.clone(),
                     session_values: event.session_scope_values.clone(),
-                    evidence: (!matches!(event.authority, Authority::Ordinary | Authority::Export))
-                        .then(|| bytes.to_vec()),
+                    evidence: matches!(
+                        event.authority,
+                        Authority::Reviewed(_) | Authority::Space(_)
+                    )
+                    .then(|| bytes.to_vec()),
                     dependencies: dependencies(&event.dependencies)?,
                     statement: event.statement.clone(),
                 },
@@ -501,6 +515,41 @@ impl Render {
     }
 }
 
+/// The signed path starts with the subscription and view. A nested control
+/// also names its application steps before the JSON gesture.
+pub(crate) fn gesture_payload<'a>(event: &EventMessage, review: &'a Review) -> Option<&'a [u8]> {
+    use commonfabric_core_protocol::wire::Reader;
+    let mut path = Reader::payload(&review.path);
+    let sub = path.u32().ok()?;
+    path.u32().ok()?;
+    if let Some(control) = crate::lifecycle::statement::read(&event.statement)
+        .ok()?
+        .and_then(|s| s.control)
+    {
+        let at = control.at;
+        if sub != control.sub_id
+            || at.space != event.space.as_slice()
+            || at.instance != event.instance.as_slice()
+        {
+            return None;
+        }
+        if !at.path.is_empty() {
+            if Some(at.plan) != event.plan || path.u32().ok()? as usize != at.path.len() {
+                return None;
+            }
+            for step in at.path {
+                if step.template != path.u32().ok()?
+                    || step.row != path.fixed::<32>().ok()?
+                    || step.slot != path.u32().ok()?
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(path.remaining())
+}
+
 impl Renders {
     pub(crate) fn request(&mut self, request: &ClientMessage, main: bool) {
         let id = match request {
@@ -593,6 +642,7 @@ impl Renders {
         now: u64,
         validity: u64,
     ) -> Option<Render> {
+        gesture_payload(event, r)?;
         let sub = u32::from_le_bytes(r.path.get(..4)?.try_into().ok()?);
         let (space, instance, view) = self.subscriptions.get(&sub)?;
         let render = self.history.get(&(sub, r.render_seq))?;
@@ -688,6 +738,7 @@ mod tests {
             snapshot_digest: [0; 32],
             discloses_digest: [0; 32],
             inputs_digest: [0; 32],
+            acts: vec![],
         };
         (event, review)
     }
@@ -701,6 +752,62 @@ mod tests {
         });
         assert_eq!((slow, fast), (right, right), "{render_seq} {now}");
         right
+    }
+
+    #[test]
+    fn a_press_cannot_move_between_rows_subscriptions_or_instances() {
+        use commonfabric_core_protocol::{
+            place::{Occurrence, Step},
+            statement::{Control, Statement},
+        };
+        let mut renders = Renders::default();
+        subscribe(&mut renders);
+        deliver(&mut renders, 5, 1000);
+        let (mut event, mut review) = press(5, 1000.);
+        let step = Step {
+            template: 23,
+            row: [6; 32],
+            slot: 2,
+        };
+        let at = Occurrence {
+            space: [2; 32],
+            instance: [3; 32],
+            plan: [8; 32],
+            template: 9,
+            row: None,
+            path: vec![step],
+            mount: 10,
+        };
+        event.plan = Some(at.plan);
+        event.statement = Statement {
+            control: Some(Control {
+                sub_id: SUB,
+                node: 0,
+                at,
+            }),
+            ..Default::default()
+        }
+        .encode()
+        .unwrap();
+        review.row_handle = step.row.to_vec();
+        event.owning_row = Some(review.row_handle.clone());
+        review.path.extend(1u32.to_le_bytes());
+        review.path.extend(step.template.to_le_bytes());
+        review.path.extend(step.row);
+        review.path.extend(step.slot.to_le_bytes());
+        review.path.extend(b"{}");
+        let accepts = |event: &EventMessage, review: &Review| {
+            renders.resolve(event, review, 1000, VALIDITY).is_some()
+        };
+        assert!(accepts(&event, &review));
+        assert_eq!(gesture_payload(&event, &review), Some(&b"{}"[..]));
+        for offset in [0, 8, 12, 16, 48] {
+            review.path[offset] ^= 1;
+            assert!(!accepts(&event, &review));
+            review.path[offset] ^= 1;
+        }
+        event.instance[0] ^= 1;
+        assert!(!accepts(&event, &review));
     }
 
     #[test]

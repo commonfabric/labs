@@ -5,7 +5,7 @@ use crate::{Settings, fault};
 use harness_loop::Fault;
 use harness_records::{Digest, Label, ProviderSource, SnapshotProfile};
 use rustix::fs::{Dir, Mode, OFlags, openat};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -31,6 +31,7 @@ pub(crate) struct Pin {
 pub(crate) struct Skill {
     directory: PathBuf,
     description: String,
+    pub invocation: Invocation,
     files: BTreeMap<String, Digest>,
     digest: Digest,
     commit: Option<String>,
@@ -238,6 +239,43 @@ pub(crate) struct Manifest {
     user_invocable: Option<bool>,
 }
 
+/// How a skill can be selected through the skills provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Invocation {
+    #[default]
+    Either,
+    Explicit,
+    Model,
+}
+
+impl Invocation {
+    pub fn accepts(self, name: &str, evidence: &[harness_records::PromptEvidence]) -> bool {
+        if self == Self::Either {
+            return true;
+        }
+        // The loop supplies only verified commands of this turn. The model
+        // cannot select an explicit invocation with a tool argument.
+        let digest = Digest::of(format!("/{name}").as_bytes()).to_bytes();
+        let named = evidence
+            .iter()
+            .any(|e| e.influence.0.value_digest == digest);
+        named == (self == Self::Explicit)
+    }
+}
+
+impl Manifest {
+    pub fn invocation(&self) -> Invocation {
+        if self.disable_model_invocation {
+            Invocation::Explicit
+        } else if self.user_invocable == Some(false) {
+            Invocation::Model
+        } else {
+            Invocation::Either
+        }
+    }
+}
+
 pub(crate) fn manifest(bytes: &[u8]) -> Option<Manifest> {
     let text = std::str::from_utf8(bytes).ok()?.replace("\r\n", "\n");
     let rest = text.strip_prefix("---\n")?;
@@ -248,8 +286,7 @@ pub(crate) fn manifest(bytes: &[u8]) -> Option<Manifest> {
     (valid_name(&m.name)
         && !m.description.trim().is_empty()
         && m.description.len() <= 2048
-        && !m.disable_model_invocation
-        && m.user_invocable != Some(false))
+        && (!m.disable_model_invocation || m.user_invocable != Some(false)))
     .then_some(m)
 }
 
@@ -300,6 +337,7 @@ impl Skill {
         let digest = Digest::of(&serde_json::to_vec(&files).unwrap());
         Ok(Self {
             directory: path.into(),
+            invocation: manifest.invocation(),
             description: manifest.description,
             files,
             digest,
@@ -491,7 +529,13 @@ impl Registry {
     }
 
     pub fn catalog(&self) -> Value {
-        json!({"skills":self.skills.iter().map(|(name,skill)|skill.summary(name)).collect::<Vec<_>>(),"diagnostics":self.diagnostics})
+        let skills = self
+            .skills
+            .iter()
+            .filter(|(_, skill)| skill.invocation != Invocation::Explicit)
+            .map(|(name, skill)| skill.summary(name))
+            .collect::<Vec<_>>();
+        json!({"skills":skills,"diagnostics":self.diagnostics})
     }
 }
 
@@ -703,7 +747,10 @@ mod tests {
             ("c", &HEADER.replace("starter", "hidden")),
             (
                 "disabled",
-                &HEADER.replace("allowed-tools: [extra]", "user-invocable: false"),
+                &HEADER.replace(
+                    "allowed-tools: [extra]",
+                    "user-invocable: false\ndisable-model-invocation: true",
+                ),
             ),
             ("missing", "---\nname: missing\n---\n"),
             ("malformed", "---\nname: bad--name\ndescription: bad\n---\n"),

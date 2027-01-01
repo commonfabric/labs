@@ -236,6 +236,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     type="button"
                     aria-label="One round down"
                     style={STEP_BUTTON}
+                    data-pending-group="round"
+                    data-pending-text={`${Math.max(1, focus - 1)}`}
                     onClick={() => goTo({ round: Math.max(1, focus - 1) })}
                   >
                     ↓
@@ -250,6 +252,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     type="button"
                     aria-label="One round up"
                     style={STEP_BUTTON}
+                    data-pending-group="round"
+                    data-pending-text={`${Math.min(ROUNDS, focus + 1)}`}
                     onClick={() => goTo({ round: Math.min(ROUNDS, focus + 1) })}
                   >
                     ↑

@@ -1,5 +1,6 @@
 //! What a person can read and do with a pattern is the same from its own page,
-//! from an instance beside it, from another space and from another server.
+//! from an instance beside it, from another space, from another
+//! node of one deployment and from another server.
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
@@ -61,33 +62,35 @@ export const Board = pattern<State, Output>((s: PatternState<State>) => ({
 "#;
 
 /// What a page shows in place of a page that it cannot draw.
-const NOT_DRAWN: &str = "This item is not available.";
+const NOT_DRAWN: &str = "This page does not exist, or you cannot open it.";
 
-/// What `TwoServers` answers to every call until a call reaches another server.
+/// The other server cannot use the session opened on the page's server.
+fn scalar(person: Person, output: &'static str, value: serde_json::Value) -> Step {
+    read(person, output, value).except(TwoServers, Refused(ReasonClass::NotFound), "9.6")
+}
+
+/// A call cannot leave the node that holds the page.
 fn far_call(step: Step) -> Step {
-    step.except(TwoServers, Refused(ReasonClass::NotFound), "9.7")
+    step.except(TwoNodes, Refused(ReasonClass::NotFound), "9.7")
+        .except(TwoServers, Refused(ReasonClass::NotFound), "9.7")
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verb_answers_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
-    let beside = |step: Step, plan| step.except(OneSpace, Refused(ReasonClass::Policy), plan);
     let steps = [
-        read(Reader, "total", json!(0)),
+        scalar(Reader, "total", json!(0)),
         far_call(call(Writer, "add", by(2))),
-        read(Reader, "total", json!(2)).while_away(UnavailableReason::Syncing),
+        scalar(Reader, "total", json!(2)).while_away(UnavailableReason::Syncing),
         far_call(call(Agent, "add", by(3))),
-        read(Agent, "total", json!(5)),
-        // An instance beside the pattern hides why the called handler failed.
-        beside(
-            far_call(call(Writer, "add", by(13)).refused(ReasonClass::Handler)),
-            "1.3",
-        ),
-        call(Reader, "add", by(1)).refused(ReasonClass::Role(Role::Writer)),
+        scalar(Agent, "total", json!(5)),
+        far_call(call(Writer, "add", by(13)).refused(ReasonClass::Handler)),
+        far_call(call(Reader, "write", json!({"notes": []}))),
+        far_call(call(Reader, "add", by(1)).refused(ReasonClass::Role(Role::Writer))),
         far_call(call(Writer, "reset", json!({})).refused(ReasonClass::Role(Role::Owner))),
-        read(Writer, "total", json!(5)),
+        scalar(Writer, "total", json!(5)),
         far_call(call(Owner, "reset", json!({}))),
-        read(Writer, "total", json!(100)),
+        scalar(Writer, "total", json!(100)),
     ];
     places(BOARD, &[("total", "number")], &steps).await;
 }
@@ -96,7 +99,7 @@ async fn a_verb_answers_alike_in_every_place() {
 async fn an_output_reads_alike_in_every_place() {
     let more = json!({ "notes": [{ "text": "two", "bold": true }, { "text": "three" }] });
     let steps = [
-        read(Owner, "secret", json!("for the owner")),
+        scalar(Owner, "secret", json!("for the owner")),
         read(Writer, "secret", json!(null))
             .missing(UnavailableReason::Refused)
             .until(Refused(ReasonClass::NotFound), "1.5"),
@@ -106,15 +109,12 @@ async fn an_output_reads_alike_in_every_place() {
             json!({ "notes": [{ "text": "one" }] }),
         )),
         far_call(call(Agent, "write", more)),
-        // This exception does not report by itself that 9.8 has landed, because a
-        // list that is still loading is refused too. Change 9.8 removes it by hand.
-        read(Reader, "notes", json!(["one", "**two**", "three"])).except(
-            TwoServers,
-            Refused(ReasonClass::NotFound),
-            "9.8",
-        ),
+        read(Reader, "notes", json!(["one", "**two**", "three"]))
+            .except(TwoNodes, Refused(ReasonClass::NotFound), "9.8")
+            .except(TwoServers, Refused(ReasonClass::NotFound), "9.6 and 9.8"),
         look(Reader, "**two**")
             .except(TwoSpaces, Shown(NOT_DRAWN.into()), "12.3")
+            .except(TwoNodes, Shown(NOT_DRAWN.into()), "12.6")
             .except(TwoServers, Shown(NOT_DRAWN.into()), "12.6"),
     ];
     let outputs = [("secret", "string"), ("notes", "string[]")];
@@ -138,10 +138,10 @@ async fn a_stricter_label_closes_a_stored_value_in_every_place() {
     };
     let steps = [
         far_call(call(Owner, "add", json!({"by": 7}))),
-        read(Reader, "total", json!(7)),
-        read(Agent, "total", json!(7)),
+        scalar(Reader, "total", json!(7)),
+        scalar(Agent, "total", json!(7)),
         save(private),
-        read(Owner, "total", json!(7)),
+        scalar(Owner, "total", json!(7)),
         hidden(Reader),
         hidden(Writer),
         hidden(Agent),
@@ -161,8 +161,8 @@ async fn a_stricter_label_closes_a_stored_value_in_every_place() {
 async fn a_rule_runs_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
     let gaps = |step: Step| {
-        step.except(OneSpace, Shown(json!(null)), "9.12")
-            .except(TwoSpaces, Refused(ReasonClass::Policy), "2.5")
+        step.except(TwoSpaces, Refused(ReasonClass::Policy), "2.5")
+            .except(TwoNodes, Shown(json!(null)), "9.8 and 9.9")
             .except(TwoServers, Shown(json!(null)), "9.8 and 9.9")
     };
     let steps = [
@@ -195,8 +195,8 @@ export const Board = pattern((s: PatternState<State>) => ({
 "#;
     let steps = [
         far_call(call(Writer, "fill", json!({}))),
-        read(Reader, "title", json!("first")),
-        read(Agent, "title", json!("first")),
+        scalar(Reader, "title", json!("first")),
+        scalar(Agent, "title", json!("first")),
     ];
     places(pattern, &[("title", "string")], &steps).await;
 }

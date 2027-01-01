@@ -112,6 +112,34 @@ export const COMPILER_TESTS: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
+/**
+ * The directories of the message, address and identity vectors that the Rust
+ * and TypeScript implementations share, and the tests here that read each. A
+ * change to a vector reaches them.
+ */
+export const VECTOR_TESTS: Readonly<Record<string, readonly string[]>> = {
+  "runtime/core/abi/vectors/": [
+    "runtime/client/conformance/vectors.test.ts",
+    "runtime/client/src/address/address.test.ts",
+    "runtime/client/src/driver/vectors.test.ts",
+    "runtime/client/src/protocol/codec.test.ts",
+    "runtime/client/src/protocol/describe.test.ts",
+    "runtime/client/src/protocol/resolve.test.ts",
+    "runtime/client/test/identity/handshake.test.ts",
+    "runtime/client/test/protocol/session.test.ts",
+    "runtime/client/test/trusted/interaction.test.ts",
+  ],
+  "runtime/core/identity/tests/vectors/": [
+    "runtime/client/conformance/vectors.test.ts",
+    "runtime/client/src/identity/delegation.test.ts",
+    "runtime/client/src/identity/device-key.test.ts",
+    "runtime/client/src/identity/releases.test.ts",
+    "runtime/client/test/identity/earlier-records.test.ts",
+    "runtime/client/test/protocol/jose.test.ts",
+    "runtime/client/test/trusted/review.test.ts",
+  ],
+};
+
 /** The test of the harness console, which its own task builds for. */
 const HARNESS_CONSOLE = "runtime/harness-console/test/console.browser.test.ts";
 
@@ -200,12 +228,16 @@ export async function loadNativeSuites(root: string): Promise<Suite[]> {
         needs: ["deno", "browser", "cargo", "binaryen"],
         parts: partsOf(files.filter((file) => !WEBKIT.includes(file))),
       }),
-      unitsForChange: (changed) =>
-        Object.entries(COMPILER_TESTS)
+      unitsForChange: (changed) => [
+        ...Object.entries(COMPILER_TESTS)
           .filter(([, paths]) =>
             reachedByChange([...compiler, ...paths], changed)
           )
           .map(([test]) => test),
+        ...Object.entries(VECTOR_TESTS)
+          .filter(([directory]) => reachedByChange([directory], changed))
+          .flatMap(([, tests]) => tests),
+      ],
     },
     fileSuite({
       id: "native-webkit",

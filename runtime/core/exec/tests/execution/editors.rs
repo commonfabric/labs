@@ -323,7 +323,10 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
                         (Err(Refusal::Refused), Some(Cause::Clearance))
                     );
                     assert!(matches!(delivery.deltas.as_slice(), [Delta::Refused]));
-                    assert_eq!(delivery.render.changes, [Change::Refused { event: None }]);
+                    assert_eq!(
+                        delivery.render.changes,
+                        [Change::ViewRefused { subscription: 0 }]
+                    );
                 }
             }
         }
@@ -631,21 +634,30 @@ mod outside_links {
         arguments: &[Datum],
         labels: &mut LabelDictionary,
     ) -> views::Output {
+        packed_within(None, plan, data, arguments, labels)
+    }
+
+    /// The page of the owner, whose session states this limit.
+    fn packed_within(
+        limit: Option<commonfabric_core_kernel::ReadLimit>,
+        plan: &ExecutablePlan,
+        data: &World,
+        arguments: &[Datum],
+        labels: &mut LabelDictionary,
+    ) -> views::Output {
         let verified = verify_plan(plan).unwrap();
-        let (viewer, _) = BrowserPolicy {
+        let mut policy = BrowserPolicy {
             viewer_role: Some(commonfabric_core_store::schema::Role::Owner),
             partition: 1,
             ..Default::default()
-        }
-        .session(
-            &BrowserSession {
-                principal: "did:owner".into(),
-                id: vec![],
-            },
-            0,
-            labels,
-        )
-        .unwrap();
+        };
+        let session = BrowserSession {
+            principal: "did:owner".into(),
+            id: vec![],
+        };
+        let (viewer, _) = policy.session(&session, 0, labels).unwrap();
+        policy.access.limit = limit;
+        let (limited, _) = policy.session(&session, 0, labels).unwrap();
         let identity = SpaceIdentity::new(&[6; 32]);
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
@@ -659,7 +671,7 @@ mod outside_links {
                 &mut Default::default(),
             )
             .unwrap();
-        views::pack_window(&eval, viewer.clearance(), VIEW, &output, labels).unwrap()
+        views::pack_window(&eval, limited.clearance(), VIEW, &output, labels).unwrap()
     }
 
     fn check_release(plan: &ExecutablePlan, output: views::Output, expected: &str) {
@@ -797,40 +809,38 @@ mod outside_links {
             .fields
             .get_mut(&KEY)
             .unwrap()
-            .label = labels.intern(private.clone()).unwrap();
-        let output = packed(&plan, &data, &[], &mut labels);
-        let mut image = views::Image::from([((VIEW, 0), output)]);
-        views::release_links(&plan, "did:owner", &mut image, |_| unreachable!(), |_| true);
-        for (admitted, expected) in [(true, INPUT), (false, "")] {
-            views::withhold_outside_links(&plan, &mut image, |label| {
-                assert_eq!(label.confidentiality, private.confidentiality);
-                admitted
-            });
-            let field = &image[&(VIEW, 0)].rows[0].fields[&KEY.0];
-            assert_eq!(
-                field.value,
-                Some(Stored::Opaque(expected.as_bytes().to_vec()))
-            );
+            .label = labels.intern(private).unwrap();
+        for (limit, expected) in [(None, INPUT), (Some(vec![]), "")] {
+            let output = packed_within(limit, &plan, &data, &[], &mut labels);
+            check_release(&plan, output, expected);
         }
     }
 }
 
-#[test]
-fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_viewer() {
+fn nested_commands(
+    child: &commonfabric_core_exec::InstalledPlan,
+    data: &World,
+    confirmed: Option<&World>,
+    viewer: &Session,
+    identity: &SpaceIdentity,
+    labels: &mut LabelDictionary,
+) -> Vec<commonfabric_core_exec::render::Command> {
     use commonfabric_core_exec::{
         InstalledPlan,
-        render::{ChildKey, ChildSnapshot, Command, Composition, Snapshot},
+        render::{ChildKey, ChildSnapshot, Composition, Snapshot},
     };
 
-    struct Nested<'a>(&'a InstalledPlan, &'a World);
+    struct Nested<'a>(&'a InstalledPlan, &'a World, Option<&'a World>);
 
     impl Snapshot for Nested<'_> {
         fn child(
             &self,
             _: &ChildKey,
             _: &PlanTable<InputId, Datum>,
+            _: &mut commonfabric_core_kernel::LabelDictionary,
         ) -> Result<ChildSnapshot<'_>, Refusal> {
             Ok(ChildSnapshot {
+                confirmed: self.2,
                 installed: self.0,
                 instance: vec![3],
                 world: self.1,
@@ -848,6 +858,48 @@ fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_vie
         }
     }
 
+    let hash = child.verified().hash();
+    let mut parent = fixture();
+    let sub_plan = SubPlanUseId(0);
+    parent.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            site: SiteId([3; 32]),
+            mode: SubPlanMode::Once,
+            target: SubPlanTarget::Plan { hash },
+            bindings: Default::default(),
+        },
+    );
+    parent.handlers.get_mut(&HANDLER).unwrap().bound = false;
+    let root = parent.templates.get_mut(&TemplateId(0)).unwrap();
+    root.holes.clear();
+    root.root = TemplateNode::Application {
+        sub_plan,
+        bindings: Default::default(),
+    };
+    let parent = commonfabric_core_verify::verify_plan_with_imports(&parent, &[child]).unwrap();
+    let own = world(labels);
+    let batch = Composition::default().refresh(
+        &Evaluator::new(
+            &parent,
+            &own,
+            viewer,
+            identity,
+            &Default::default(),
+            &Default::default(),
+        ),
+        &request(&parent, viewer.clone()),
+        &Nested(child, data, confirmed),
+        labels,
+        &mut Default::default(),
+        65536,
+    );
+    batch.unwrap().commands
+}
+
+#[test]
+fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_viewer() {
+    use commonfabric_core_exec::{InstalledPlan, render::Command};
     let identity = SpaceIdentity::new(&[6; 32]);
     let mut labels = LabelDictionary::new();
     let private = labels
@@ -886,44 +938,8 @@ fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_vie
             data.field_labels.insert((relation, KEY), private.clone());
         }
 
-        let mut parent = fixture();
-        let sub_plan = SubPlanUseId(0);
-        parent.sub_plans.insert(
-            sub_plan,
-            SubPlanUse {
-                site: SiteId([3; 32]),
-                mode: SubPlanMode::Once,
-                target: SubPlanTarget::Plan { hash },
-                bindings: Default::default(),
-            },
-        );
-        parent.handlers.get_mut(&HANDLER).unwrap().bound = false;
-        let root = parent.templates.get_mut(&TemplateId(0)).unwrap();
-        root.holes.clear();
-        root.root = TemplateNode::Application {
-            sub_plan,
-            bindings: Default::default(),
-        };
-        let parent =
-            commonfabric_core_verify::verify_plan_with_imports(&parent, &[&child]).unwrap();
-        let own = world(&labels);
-        let batch = Composition::default().refresh(
-            &Evaluator::new(
-                &parent,
-                &own,
-                &viewer,
-                &identity,
-                &Default::default(),
-                &Default::default(),
-            ),
-            &request(&parent, viewer.clone()),
-            &Nested(&child, &data),
-            &mut labels,
-            &mut Default::default(),
-            65536,
-        );
+        let commands = nested_commands(&child, &data, None, &viewer, &identity, &mut labels);
         // The child stays on the page, without the value that it may not send.
-        let commands = batch.unwrap().commands;
         let mounted = |command: &Command| matches!(command, Command::MountSlot { .. });
         assert!(commands.iter().any(mounted), "{tag} {name}");
         assert_eq!(
@@ -933,6 +949,77 @@ fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_vie
             )),
             shown,
             "{tag} {name}"
+        );
+    }
+}
+
+#[test]
+fn an_embedded_view_draws_a_pending_value_beside_its_confirmed_trusted_text() {
+    use commonfabric_core_exec::{InstalledPlan, render::Command};
+
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 1);
+    let (mut plan, relation) = display_plan("span", "title", SinkClass::Text);
+    plan.header.lineage = LineageId([7; 32]);
+    let policy = PolicyId(7);
+    plan.policies.insert(
+        policy,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: Default::default(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    let mut hole = template.holes[&HoleId(0)].clone();
+    hole.sink = SinkClass::Trusted { policy };
+    template.holes.insert(HoleId(1), hole);
+    template.root = TemplateNode::Fragment {
+        children: vec![
+            TemplateNode::Hole { hole: HoleId(0) },
+            TemplateNode::Hole { hole: HoleId(1) },
+        ],
+    };
+    let hash = executable_hash(&plan).unwrap();
+    let child = InstalledPlan::install(&encode_executable(&plan).unwrap(), hash).unwrap();
+    let draw = |text: &str| {
+        let mut data = world(&labels);
+        data.policies.insert(policy, labels.public());
+        insert_ordered(
+            &mut data,
+            relation,
+            &identity,
+            &labels,
+            1,
+            [(KEY, Value::Text(text.into()))],
+        );
+        data
+    };
+    let confirmed = draw("Ada");
+    let pending = draw("Ben");
+    let commands = nested_commands(
+        &child,
+        &pending,
+        Some(&confirmed),
+        &viewer,
+        &identity,
+        &mut labels,
+    );
+    for (index, expected) in [
+        (0, Value::Text("Ben".into())),
+        (1, Value::Trusted(policy, "Ada".into())),
+    ] {
+        assert!(
+            commands.iter().any(|command| matches!(command,
+                Command::Render(Change::SetHole { hole, value, .. })
+                    if *hole == HoleId(index) && *value.value == expected
+            )),
+            "{commands:?}"
         );
     }
 }

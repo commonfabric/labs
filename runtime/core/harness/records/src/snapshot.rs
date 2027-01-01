@@ -286,25 +286,296 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Configured local reads do not contribute a writing sink.
-    pub fn loop_read(&self, name: &str) -> bool {
-        let offered = &self.profile.loop_tools;
-        offered.iter().any(|tool| {
-            tool.name() == name && tool.descriptor(offered).effect == crate::ToolEffect::Read
+    /// Stored snapshots through revision 8 can omit the recipient. They
+    /// grant no private access, including in profiles for future children.
+    /// Normalize only those endpoints, leaving new declarations mandatory.
+    pub fn normalize_endpoints(doc: &mut Value) -> bool {
+        if !matches!(
+            doc.pointer("/schema/revision").and_then(Value::as_u64),
+            Some(1..=8)
+        ) {
+            return false;
+        }
+        let upgrade = |profile: &mut Value| {
+            if let Some(providers) = profile.get_mut("providers").and_then(|p| p.as_array_mut()) {
+                for provider in providers {
+                    if let Some(endpoint) = provider
+                        .pointer_mut("/source/tool_endpoint")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        if let Some(spaces) = endpoint.get("spaces")
+                            && !spaces
+                                .as_array()
+                                .is_some_and(|v| v.iter().all(Value::is_string))
+                        {
+                            continue;
+                        }
+                        endpoint.remove("spaces");
+                        endpoint.insert("recipient".into(), "everyone".into());
+                    }
+                }
+            }
+        };
+        if let Some(profile) = doc.get_mut("profile") {
+            upgrade(profile);
+        }
+        if let Some(children) = doc
+            .get_mut("child_profiles")
+            .and_then(|v| v.as_object_mut())
+        {
+            children.values_mut().for_each(upgrade);
+        }
+        true
+    }
+
+    /// The tools of providers the model was offered when the session opened.
+    pub fn offered_by_providers(&self) -> impl Iterator<Item = &ToolDescriptor> {
+        self.tools
+            .iter()
+            .filter_map(|name| self.command(name.as_str()).map(|(tool, _)| tool))
+    }
+
+    /// A child may change an outside destination only with a tool that
+    /// could make that change when the parent started the child. A new
+    /// description cannot expand the grant (AGENT-55).
+    pub fn grants_change(&self, name: &str, target: crate::Leaving) -> bool {
+        let Some((provider, entry)) = self.provider_for(name) else {
+            return false;
+        };
+        provider.tools.iter().any(|tool| {
+            tool.name.as_str() == name
+                && self.tools.contains(&tool.name)
+                && entry.leaving(tool.effect.widest(), tool.runs_in, &self.profile.network)
+                    == Some(target)
         })
+    }
+
+    /// The provider and profile entry that together allow the named tool.
+    pub fn provider_for(
+        &self,
+        name: &str,
+    ) -> Option<(
+        &ProviderSnapshot,
+        &crate::profile::ProviderEntry<crate::profile::SecretDigest>,
+    )> {
+        self.providers
+            .iter()
+            .zip(&self.profile.providers)
+            .find(|(provider, entry)| {
+                entry.name == provider.name
+                    && entry.tools.iter().any(|t| t.as_str() == name)
+                    && provider.tools.iter().any(|t| t.name.as_str() == name)
+            })
     }
 
     /// The catalog row from the provider whose entry lists this name.
     pub fn command(&self, name: &str) -> Option<(&ToolDescriptor, Option<&crate::Sink>)> {
-        self.providers
-            .iter()
-            .zip(&self.profile.providers)
-            .find_map(|(provider, entry)| {
-                if entry.name != provider.name || !entry.tools.iter().any(|t| t.as_str() == name) {
-                    return None;
-                }
-                let tool = provider.tools.iter().find(|t| t.name.as_str() == name)?;
-                Some((tool, provider.sinks.get(tool.name.as_str())))
+        let (provider, _) = self.provider_for(name)?;
+        let tool = provider.tools.iter().find(|t| t.name.as_str() == name)?;
+        Some((tool, provider.sinks.get(name)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Destination, Recipient};
+    use commonfabric_core_kernel::Recipient as KernelRecipient;
+    use serde_json::json;
+
+    const SESSION: &str = include_str!("../examples/Snapshot.session.json");
+
+    #[test]
+    fn forwarding_a_tool_input_outside_the_deployment_changes_its_recipient() {
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        let outside = crate::Leaving {
+            to: Recipient::Everyone,
+            changes: true,
+        };
+        assert!(!session.grants_change("finish", outside));
+        assert!(!session.grants_change("list_flavors", outside));
+        assert!(session.command("finish").is_none());
+        assert_eq!(
+            session.command("save_note").unwrap().0.name.as_str(),
+            "save_note"
+        );
+        assert_eq!(session.profile.providers[0].recipient(), None);
+        let entry = &mut session.profile.providers[1];
+        for destination in [
+            Destination::ToolEndpoint {},
+            Destination::Site {
+                site: "https://example.com".into(),
+            },
+            Destination::OpenInternet {},
+        ] {
+            entry.destination = Some(destination);
+            assert_eq!(
+                entry.recipient().map(KernelRecipient::from),
+                Some(KernelRecipient::Everyone)
+            );
+        }
+        entry.destination = None;
+        assert_eq!(
+            entry.recipient().map(KernelRecipient::from),
+            Some(KernelRecipient::Service)
+        );
+    }
+
+    #[test]
+    fn only_the_provider_that_offered_a_tool_grants_its_outside_change() {
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        let outside = crate::Leaving {
+            to: Recipient::Everyone,
+            changes: true,
+        };
+        session.profile.providers[1].destination = None;
+        let mut other = session.profile.providers[1].clone();
+        other.name = "other".into();
+        other.destination = Some(Destination::OpenInternet {});
+        session.profile.providers.push(other);
+        assert!(!session.grants_change("save_note", outside));
+        session.profile.providers[1].destination = Some(Destination::OpenInternet {});
+        assert!(session.grants_change("save_note", outside));
+    }
+
+    #[test]
+    fn a_transfer_uses_only_the_tools_the_session_offered() {
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        session.tools.retain(|tool| tool.as_str() != "save_note");
+        let names: Vec<_> = session
+            .offered_by_providers()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["run_command", "read_file", "list_flavors", "confirm_order"]
+        );
+        assert!(!session.grants_change(
+            "save_note",
+            crate::Leaving {
+                to: Recipient::Everyone,
+                changes: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn a_transfer_depends_on_where_the_provider_runs_and_who_receives_its_input() {
+        use crate::{EffectClass, Leaving, NetworkPosture, ProviderSource, RunsIn};
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        let local = NetworkPosture::None {};
+        let online = NetworkPosture::General {};
+        let entry = &mut session.profile.providers[0];
+        assert_eq!(
+            entry.leaving(EffectClass::Change, RunsIn::Sandbox, &local),
+            None
+        );
+        assert_eq!(
+            entry.leaving(EffectClass::Read, RunsIn::Sandbox, &online),
+            Some(Leaving {
+                to: Recipient::Everyone,
+                changes: true
             })
+        );
+        entry.source = ProviderSource::BuiltIn {
+            provider: "fabric".into(),
+            settings: Map::new(),
+        };
+        assert_eq!(
+            entry.leaving(EffectClass::Change, RunsIn::Service, &online),
+            None
+        );
+        assert_eq!(
+            entry.leaving(EffectClass::External, RunsIn::Service, &local),
+            Some(Leaving {
+                to: Recipient::Deployment,
+                changes: true
+            })
+        );
+    }
+
+    #[test]
+    fn a_transfer_uses_a_numbered_release_only_on_a_closed_provider_input() {
+        use commonfabric_core_kernel::Check;
+        let context: crate::CallContext =
+            serde_json::from_str(include_str!("../examples/CallContext.change.json")).unwrap();
+        let session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        let mut tool = session.command("save_note").unwrap().0.clone();
+        let target = crate::Leaving {
+            to: Recipient::Everyone,
+            changes: true,
+        };
+        let send = |selected| target.may_leave(Some(&context.ceiling), &context.evidence, selected);
+        tool.input_schema = json!({"type":"object","additionalProperties":false});
+        let input = json!({"cf_release":{"command":1,"reason":"Share the note"}});
+        assert_eq!(tool.release(&input), Some(0));
+        assert_eq!(send(tool.release(&input)), Ok(()));
+        assert_eq!(send(Some(1)), Err(Check::Readers));
+        for release in [
+            json!({"command":0,"reason":"Share the note"}),
+            json!({"command":1,"reason":" "}),
+            json!({"command":1,"reason":"Share the note","extra":true}),
+        ] {
+            assert_eq!(
+                send(tool.release(&json!({"cf_release":release}))),
+                Err(Check::Readers)
+            );
+        }
+        for schema in [
+            json!({"type":"object"}),
+            json!({"type":"object","properties":{"cf_release":{}},"additionalProperties":false}),
+        ] {
+            tool.input_schema = schema;
+            assert_eq!(tool.release(&input), None);
+        }
+    }
+
+    #[test]
+    fn a_transfer_accounts_for_the_mount_named_by_a_valid_request() {
+        use crate::Mount;
+        let mounts = [Mount {
+            source: "/repo".into(),
+            target: "/workspace".into(),
+            label: None,
+            writable: false,
+        }];
+        assert!(Mount::file(&mounts, "/workspace", "./notes", false).is_some());
+        for name in [".", "../notes", "a/../notes", "notes\0"] {
+            assert!(Mount::file(&mounts, "/workspace", name, false).is_none());
+        }
+        assert!(Mount::file(&mounts, "/workspace", "notes", true).is_none());
+        assert!(Mount::valid_shell(
+            &json!({"command":"pwd","terminal":"run_1.a-b"})
+        ));
+        for terminal in ["", "-run", "a/b", "a b", &"a".repeat(33)] {
+            assert!(!Mount::valid_shell(
+                &json!({"command":"pwd","terminal":terminal})
+            ));
+        }
+    }
+
+    #[test]
+    fn an_old_snapshot_grants_no_private_access_even_to_a_future_child() {
+        let mut doc: Value = serde_json::from_str(SESSION).unwrap();
+        let endpoint = &mut doc["profile"]["providers"][1]["source"]["tool_endpoint"];
+        endpoint.as_object_mut().unwrap().remove("recipient");
+        endpoint["spaces"] = json!(["bakery"]);
+        doc["child_profiles"]["research"]["providers"] = doc["profile"]["providers"].clone();
+        assert!(!Snapshot::normalize_endpoints(&mut doc));
+        assert!(serde_json::from_value::<Snapshot>(doc.clone()).is_err());
+
+        doc["schema"]["revision"] = json!(8);
+        let mut malformed = doc.clone();
+        malformed["profile"]["providers"][1]["source"]["tool_endpoint"]["spaces"] = json!([42]);
+        assert!(Snapshot::normalize_endpoints(&mut malformed));
+        assert!(serde_json::from_value::<Snapshot>(malformed).is_err());
+
+        assert!(Snapshot::normalize_endpoints(&mut doc));
+        let snapshot: Snapshot = serde_json::from_value(doc).unwrap();
+        for profile in std::iter::once(&snapshot.profile).chain(snapshot.child_profiles.values()) {
+            let mut entry = profile.providers[1].clone();
+            entry.destination = None;
+            assert_eq!(entry.recipient(), Some(Recipient::Everyone));
+        }
     }
 }

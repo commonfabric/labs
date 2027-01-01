@@ -5,6 +5,7 @@ use super::{reasons::*, *};
 mod charges;
 mod lookups;
 mod members;
+mod prediction;
 mod requests;
 
 const UNIT: TypeId = TypeId(0);
@@ -228,6 +229,66 @@ fn mutation(
     assert_rejection(verify_plan(&changed).unwrap_err(), expected);
 }
 
+#[test]
+fn replacing_a_required_record_field_needs_a_present_value_of_the_right_case() {
+    let mut plan = fixture();
+    let choice = TypeId(plan.types.len() as u32);
+    let optional = TypeId(choice.0 + 1);
+    let object = TypeId(choice.0 + 2);
+    plan.types.extend([
+        TypeDef::Union {
+            cases: PlanTable::from([(0, INT), (1, BOOL)]),
+        },
+        TypeDef::Optional { value: INT },
+        TypeDef::Record {
+            fields: PlanTable::from([(0, field(INT))]),
+        },
+    ]);
+    let read = |tag| {
+        instruction(
+            Some(INT),
+            Operation::UnionGet {
+                union: ValueId(4),
+                tag,
+            },
+        )
+    };
+    let replace = |value| {
+        instruction(
+            Some(object),
+            Operation::RecordWith {
+                record: ValueId(6),
+                fields: vec![RecordEntry { field: 0, value }],
+            },
+        )
+    };
+    plan.functions[0].body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(
+            Some(choice),
+            Operation::UnionNew {
+                tag: 0,
+                value: ValueId(3),
+            },
+        ),
+        read(0),
+        instruction(Some(object), record(0, ValueId(3))),
+        instruction(Some(optional), Operation::OptionalNone),
+        replace(ValueId(5)),
+    ];
+    mutation(&plan, UnprovenProjection, |plan| {
+        plan.functions[0].body.instructions[2] = read(1);
+    });
+    mutation(&plan, OperandType, |plan| {
+        plan.functions[0].body.instructions[5] = replace(ValueId(7));
+    });
+}
+
 /// The runtime fills in the declared default of a field that a new row's
 /// record leaves out. Nothing else can use such a record.
 #[test]
@@ -257,6 +318,36 @@ fn a_new_row_can_leave_out_a_field_with_a_default() {
         let instructions = &mut plan.functions[0].body.instructions;
         instructions[1] = instruction(Some(ROW), Operation::Copy { value: ValueId(3) });
         instructions.push(creation(ValueId(4)));
+    });
+
+    // An optional operand also needs a default and cannot pass for a
+    // complete row even though the field occurs in the record.
+    let mut conditional = plan.clone();
+    let optional = TypeId(conditional.types.len() as u32);
+    conditional.types.push(TypeDef::Optional { value: INT });
+    conditional.functions[0].body.instructions = vec![
+        instruction(Some(optional), Operation::OptionalNone),
+        instruction(
+            Some(ROW),
+            Operation::RecordNew {
+                fields: vec![RecordEntry {
+                    field: FIELD.0,
+                    value: ValueId(3),
+                }],
+            },
+        ),
+        creation(ValueId(4)),
+    ];
+    mutation(&conditional, OperandType, |plan| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().default = None;
+    });
+    mutation(&conditional, OperandType, |plan| {
+        plan.functions[0].body.instructions[2] =
+            instruction(Some(ROW), Operation::Copy { value: ValueId(4) });
+    });
+    mutation(&conditional, OperandType, |plan| {
+        plan.types[optional.0 as usize] = TypeDef::Optional { value: BOOL };
     });
 
     // A nested block receives the record too, and can only create the row.
@@ -908,7 +999,8 @@ fn bound_mark_must_match_direct_and_reference_bindings() {
 }
 
 fn event_mut(plan: &mut ExecutablePlan) -> &mut EventBinding {
-    let TemplateNode::Element { events, .. } = &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+    let (TemplateNode::Element { events, .. } | TemplateNode::Component { events, .. }) =
+        &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
     else {
         unreachable!()
     };
@@ -940,6 +1032,148 @@ fn verifies_scalar_payloads_and_reserves_handles_for_references() {
             },
         );
     });
+}
+
+fn drop_plan() -> (ExecutablePlan, TypeId, TypeId) {
+    let mut plan = query_fixture();
+    plan.effects.clear();
+    let detail = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(ROW_REF))].into(),
+    });
+    let argument = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: [(FIELD, field(detail))].into(),
+    });
+    plan.types[EVENT_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![argument],
+        result: UNIT,
+    };
+    plan.functions[1].body.parameters[0] = argument;
+    plan.handlers.get_mut(&RECEIVE).unwrap().argument_row_type = argument;
+    let mut event = event_mut(&mut plan).clone();
+    event.argument_row_type = argument;
+    event.arguments.insert(
+        FIELD,
+        EventArgument::Handle {
+            name: "sourceCell".into(),
+        },
+    );
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+        component: "cf-drop-zone".into(),
+        properties: Default::default(),
+        children: vec![],
+        events: [("cf-drop".into(), event)].into(),
+    };
+    (plan, argument, detail)
+}
+
+#[test]
+fn a_drop_handle_supplies_a_row_directly_or_alone_in_detail() {
+    let (mut plan, argument, detail) = drop_plan();
+    verify_plan(&plan).unwrap();
+
+    mutation(&plan, InvalidEventBinding, |changed| {
+        event_mut(changed).arguments.insert(
+            FIELD,
+            EventArgument::Payload {
+                name: "detail".into(),
+            },
+        );
+    });
+    mutation(&plan, InvalidReferenceOrigin, |changed| {
+        event_mut(changed)
+            .arguments
+            .insert(FIELD, EventArgument::Handle { name: "".into() });
+    });
+    // A wrapper cannot turn a handle into a scalar, grant a writable
+    // reference, or supply another field beside the dropped row.
+    for fields in [
+        [(0, field(STRING))].into(),
+        [(0, field(WRITABLE))].into(),
+        [(0, field(ROW_REF)), (1, field(INT))].into(),
+    ] {
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            changed.types[detail.0 as usize] = TypeDef::Record { fields };
+        });
+    }
+    plan.types[argument.0 as usize] = TypeDef::Row {
+        fields: [(FIELD, field(ROW_REF))].into(),
+    };
+    verify_plan(&plan).unwrap();
+}
+
+/// A drop zone takes a row shown on the page. A guest can name a row
+/// only through a collection the page gave it.
+#[test]
+fn a_guest_verb_cannot_take_the_handle_of_a_drop_zone() {
+    let mut plan = query_fixture();
+    plan.effects.clear();
+    let mut event = event_mut(&mut plan).clone();
+    let name = "sourceCell";
+    event
+        .arguments
+        .insert(FIELD, EventArgument::Payload { name: name.into() });
+    let file = |path: &str| GuestFile {
+        specifier: path.into(),
+        path: "".into(),
+        hash: [1; 32],
+        size: 1,
+        media_type: guest_media_type(path.as_bytes()).into(),
+    };
+    let guest = |event: EventBinding, kind: &str| {
+        let binding = GuestBinding {
+            name: "move".into(),
+            kind: "verb".into(),
+            hole: None,
+            ty: event.argument_row_type,
+            shape: ValueShape {
+                name: "move".into(),
+                kind: "record".into(),
+                fields: vec![ValueShape {
+                    name: name.into(),
+                    kind: kind.into(),
+                    fields: vec![],
+                }],
+            },
+        };
+        TemplateNode::Guest {
+            frame: Box::new(GuestFrame {
+                version: 1,
+                document: file("index.html"),
+                script: file("guest.js"),
+                assets: vec![],
+                grants: vec![],
+                bindings: vec![binding],
+            }),
+            events: [("move".into(), event)].into(),
+        }
+    };
+    // The guest can send an ordinary value under this name.
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = guest(event, "bigint");
+    verify_plan(&plan).unwrap();
+
+    let (mut plan, argument, _) = drop_plan();
+    plan.types[argument.0 as usize] = TypeDef::Row {
+        fields: [(FIELD, field(ROW_REF))].into(),
+    };
+    let row = EventArgument::GuestRow {
+        name: name.into(),
+        collection: FIELD,
+    };
+    mutation(&plan, InvalidEventBinding, |changed| {
+        event_mut(changed).arguments.insert(FIELD, row.clone());
+    });
+    // Neither the drop handle nor a guest row without a collection works.
+    for guest_row in [false, true] {
+        mutation(&plan, InvalidEventBinding, |changed| {
+            let mut event = event_mut(changed).clone();
+            if guest_row {
+                event.arguments.insert(FIELD, row.clone());
+            }
+            changed.templates.get_mut(&TEMPLATE).unwrap().root = guest(event, "ref");
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1551,6 +1785,99 @@ fn pure_functions_expose_transitive_reads_to_queries() {
             .inputs
             .remove(&ViewInput::Relation { relation: extra });
     });
+}
+
+/// Only a verified executable supplies the call classifications. A stored
+/// predecessor supplies the schema even if its page cannot run.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn installing_a_stored_plan_checks_its_functions_before_reusing_calls() {
+    let mut plan = query_fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let bytes = encode_executable(&plan).unwrap();
+    let stored = StoredPlan::read(&bytes, hash, &[]).unwrap();
+    let schema = stored.schema();
+    assert_eq!(schema.hash(), hash);
+    let installed = InstalledPlan::install(&bytes, schema.hash()).unwrap();
+    assert!(installed.verified().repeats(FunctionId(3)));
+
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: HoleId(9) };
+    let bytes = encode_executable(&plan).unwrap();
+    let changed = executable_hash(&plan).unwrap();
+    assert!(StoredPlan::read(&bytes, hash, &[]).is_err());
+    let predecessor = StoredPlan::read(&bytes, changed, &[&stored]).unwrap();
+    assert_eq!(predecessor.schema().executable(), &plan);
+    let imports = [(hash, schema.executable().clone())];
+    let bundle = PlanSchema::stored_bundle(&plan, changed, &imports).unwrap();
+    assert_eq!(bundle.hash(), changed);
+    assert!(InstalledPlan::install(&bytes, changed).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_call_repeats_only_if_all_that_it_reaches_follows_from_its_arguments() {
+    let mut plan = fixture();
+    add_read(&mut plan);
+    let field = FunctionId(3);
+    let compares = plan.functions[3].clone();
+    let mut add = |change: &dyn Fn(&mut Function)| {
+        let mut added = compares.clone();
+        change(&mut added);
+        plan.functions.push(added);
+        FunctionId(plan.functions.len() as u32 - 1)
+    };
+    let calls = |function| {
+        move |caller: &mut Function| {
+            caller.calls.insert(function);
+            caller.body.instructions = vec![instruction(
+                Some(BOOL),
+                Operation::Call {
+                    function,
+                    arguments: vec![ValueId(0)],
+                },
+            )];
+            caller.body.exit = Exit::Return {
+                value: Some(ValueId(1)),
+            };
+        }
+    };
+    let caller = add(&calls(field));
+    // These two come before the function that they reach.
+    let far = add(&calls(FunctionId(6)));
+    let near = add(&calls(FunctionId(7)));
+    let exists = add(&|function| {
+        function.body.instructions = vec![instruction(
+            Some(BOOL),
+            Operation::RowExists { row: ValueId(0) },
+        )];
+        function.body.exit = Exit::Return {
+            value: Some(ValueId(1)),
+        };
+    });
+    let twice = add(&|caller| {
+        calls(exists)(caller);
+        let again = caller.body.instructions[0].clone();
+        caller.body.instructions.push(again);
+    });
+    let labeled = add(&|function| {
+        function.effects = EffectSummary::default();
+        function.result_label = LabelExpr::Declared { policy: POLICY };
+        function.body.instructions[0].operation = Operation::Constant {
+            constant: ConstantId(0),
+        };
+    });
+    let of_labeled = add(&calls(labeled));
+
+    let verified = verify_plan(&plan).unwrap();
+    assert!(verified.static_result(labeled).is_some());
+    for function in [field, caller, labeled] {
+        assert!(verified.repeats(function), "{function:?}");
+    }
+    let handler = FunctionId(0);
+    let unknown = FunctionId(99);
+    for function in [far, near, exists, twice, of_labeled, handler, unknown] {
+        assert!(!verified.repeats(function), "{function:?}");
+    }
 }
 
 #[test]
@@ -2581,6 +2908,13 @@ fn verifies_event_lookups_session_reads_and_prediction() {
     mutation(&plan, EventSessionReads, |plan| {
         event_mut(plan).session_reads.clear()
     });
+    // The handler reads a query. Even a page that shows its result
+    // cannot run a scan against the rows of a partial window.
+    mutation(&plan, EventPrediction, |plan| {
+        event_mut(plan).prediction = Prediction::Predict {
+            holes: PlanKeys::new(),
+        }
+    });
     plan.functions[1].effects.context.insert(ContextValue::Time);
     plan.functions[1].body.instructions.push(instruction(
         Some(TIME),
@@ -3544,6 +3878,145 @@ fn bootstrap_profile_admits_and_executes_structured_library_calls() {
         exec.run(vec![Data::text("B")], regex(), fuel),
         Ok(Data::Null)
     );
+}
+
+/// A field that a mail can lack is an optional field of the plan's type. The
+/// first field of what `pop` gives is always there and can hold `undefined`.
+/// Taking a key out of a header leaves both fields of the rest optional.
+#[test]
+fn a_library_result_has_its_optional_fields_where_the_operation_leaves_them_out() {
+    let mut plan = fixture();
+    let first = plan.types.len() as u32;
+    let [
+        bytes,
+        strings,
+        address,
+        addresses,
+        file,
+        files,
+        header,
+        headers,
+        mail,
+    ] = std::array::from_fn(|at| TypeId(first + at as u32));
+    let [maybe, popped, rest, pair] = std::array::from_fn(|at| TypeId(mail.0 + 1 + at as u32));
+    let absent = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let record = |fields: Vec<FieldType>| TypeDef::Record {
+        fields: (0..).zip(fields).collect(),
+    };
+    let array = |element| TypeDef::Array { element };
+    let text = || absent(STRING);
+    plan.types.extend([
+        TypeDef::Bytes,
+        array(STRING),
+        record(vec![field(STRING), text()]),
+        array(address),
+        record(vec![field(bytes), text(), text(), field(STRING)]),
+        array(file),
+        record(vec![field(STRING), field(STRING)]),
+        array(header),
+        record(vec![
+            field(files),
+            field(addresses),
+            field(addresses),
+            text(),
+            field(addresses),
+            field(headers),
+            text(),
+            field(strings),
+            text(),
+            field(strings),
+            field(strings),
+            field(addresses),
+            text(),
+            text(),
+            field(addresses),
+        ]),
+        TypeDef::Optional { value: STRING },
+        record(vec![field(maybe), field(strings)]),
+        record(vec![text(), text()]),
+        record(vec![field(maybe), field(rest)]),
+    ]);
+    let zero = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    let key = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "0".into() },
+    });
+    let source = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String {
+            value: "Subject: a".into(),
+        },
+    });
+    let library = |op: BootstrapLibraryOp, argument| Operation::Library {
+        op: LibraryOpId(op as u32),
+        arguments: vec![ValueId(argument)],
+        regex: None,
+    };
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant: source }),
+        instruction(Some(bytes), library(BootstrapLibraryOp::BytesFromText, 0)),
+        instruction(Some(mail), library(BootstrapLibraryOp::ParseMail, 1)),
+        instruction(
+            Some(strings),
+            Operation::ArrayNew {
+                elements: vec![ValueId(0)],
+            },
+        ),
+        instruction(Some(popped), library(BootstrapLibraryOp::ArrayPop, 3)),
+        instruction(
+            Some(headers),
+            Operation::RecordGet {
+                record: ValueId(2),
+                field: 5,
+            },
+        ),
+        instruction(Some(INT), Operation::Constant { constant: zero }),
+        instruction(
+            Some(header),
+            Operation::ArrayGet {
+                array: ValueId(5),
+                index: ValueId(6),
+                out_of_range: OutOfRange::Fault,
+            },
+        ),
+        instruction(Some(STRING), Operation::Constant { constant: key }),
+        instruction(
+            Some(pair),
+            Operation::Library {
+                op: LibraryOpId(BootstrapLibraryOp::RecordDestructure as u32),
+                arguments: vec![ValueId(7), ValueId(8)],
+                regex: None,
+            },
+        ),
+    ];
+    install(&plan, &[]).unwrap();
+    for (ty, at, changed) in [
+        (mail, 12, field(STRING)),
+        (mail, 13, field(maybe)),
+        (mail, 3, absent(NUMBER)),
+        (mail, 7, absent(strings)),
+        (file, 2, field(STRING)),
+        (popped, 0, absent(STRING)),
+        (rest, 1, field(STRING)),
+        (rest, 1, absent(NUMBER)),
+        (mail, 15, text()),
+    ] {
+        mutation(&plan, ResultType, |plan| {
+            let TypeDef::Record { fields } = &mut plan.types[ty.0 as usize] else {
+                unreachable!()
+            };
+            fields.insert(at, changed);
+        });
+    }
 }
 
 #[test]
@@ -5524,6 +5997,21 @@ fn only_control_bindings_can_establish_person_input() {
         inputs.get(&(RECEIVE, FIELD)) == Some(&true)
     };
     assert!(direct(&plan));
+    // The text of a message box is under another name.
+    for (field, person) in [("message", true), ("value", false)] {
+        let mut sent = plan.clone();
+        let mut event = event.clone();
+        event
+            .arguments
+            .insert(FIELD, EventArgument::Payload { name: field.into() });
+        sent.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+            component: "cf-message-input".into(),
+            properties: Default::default(),
+            events: [("cf-send".into(), event)].into(),
+            children: vec![],
+        };
+        assert_eq!(direct(&sent), person, "{field}");
+    }
     let site = SubPlanUseId(0);
     let verb = Binding::Verb {
         handler: RECEIVE,
@@ -5801,6 +6289,167 @@ fn display_destinations_own_their_columns_across_templates() {
             });
         }
     }
+}
+
+/// A preview needs no review. When a control uses it, the entire act
+/// belongs to that control and no other control can borrow its fields.
+#[test]
+fn membership_act_disclosures_belong_to_their_control() {
+    let mut plan = query_fixture();
+    let principal = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Principal);
+    let check = |plan: &ExecutablePlan| {
+        let budget = schema::Budget::default();
+        let schema = Schema::new(plan, vec![], &budget, false).unwrap();
+        let template = &plan.templates[&TEMPLATE];
+        schema.access_disclosures(template, &template.reviewed_sites())
+    };
+    let mut properties = PlanTable::new();
+    let mut disclosed = PlanKeys::new();
+    for (index, (name, ty, kind)) in [
+        ("accessAct", STRING, ""),
+        ("accessSpace", STRING, ""),
+        ("accessSubject", principal, "principal"),
+        ("accessRole", STRING, "string"),
+        ("accessMembers", NUMBER, "number"),
+        ("accessLimit", NUMBER, "number"),
+        ("accessUntil", NUMBER, "number"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hole = HoleId(index as u32);
+        disclosed.insert(hole);
+        let (ty, property) = if kind.is_empty() {
+            (ty, Attribute::Hole { hole })
+        } else {
+            let union = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::Union {
+                cases: [(0, ty), (1, BOOL)].into(),
+            });
+            let shape = ValueShape {
+                name: "".into(),
+                kind: "union".into(),
+                fields: [kind, "boolean"]
+                    .into_iter()
+                    .map(|kind| ValueShape {
+                        name: "".into(),
+                        kind: kind.into(),
+                        fields: vec![],
+                    })
+                    .collect(),
+            };
+            (
+                union,
+                Attribute::Named {
+                    hole,
+                    shape: shape.into(),
+                },
+            )
+        };
+        properties.insert(Text::from(name), property);
+        plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+            hole,
+            Hole {
+                field: FieldId(hole.0),
+                ty,
+                sink: SinkClass::ComponentProperty {
+                    property: name.into(),
+                },
+            },
+        );
+    }
+    let display = TemplateNode::Component {
+        component: "cf-access".into(),
+        properties,
+        children: vec![],
+        events: PlanTable::new(),
+    };
+    let button = |plan: &mut ExecutablePlan, children: Vec<TemplateNode>| {
+        let TemplateNode::Element {
+            children: inside, ..
+        } = &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+        else {
+            unreachable!()
+        };
+        *inside = children;
+    };
+    // Check the renderer's restoration of case names as well as ownership.
+    let mut preview = plan.clone();
+    let row = TypeId(preview.types.len() as u32);
+    let fields = preview.templates[&TEMPLATE]
+        .holes
+        .values()
+        .map(|hole| (hole.field, field(hole.ty)))
+        .collect();
+    preview.types.push(TypeDef::Row { fields });
+    preview.views.get_mut(&VIEW).unwrap().row_type = row;
+    preview.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    preview.templates.get_mut(&TEMPLATE).unwrap().root = display.clone();
+    let valid = |plan: &ExecutablePlan| {
+        let budget = schema::Budget::default();
+        Schema::new(plan, vec![], &budget, false)
+            .unwrap()
+            .templates(PlanKeys::new())
+            .map(|_| ())
+    };
+    assert_eq!(valid(&preview), Ok(()));
+    let TemplateNode::Component { properties, .. } =
+        &mut preview.templates.get_mut(&TEMPLATE).unwrap().root
+    else {
+        unreachable!()
+    };
+    let Attribute::Named { shape, .. } = properties.get_mut(&Text::from("accessSubject")).unwrap()
+    else {
+        unreachable!()
+    };
+    shape.fields[0].kind = "string".into();
+    assert_eq!(valid(&preview), Err(InvalidTemplate));
+    let mut constant = display.clone();
+    let TemplateNode::Component { properties, .. } = &mut constant else {
+        unreachable!()
+    };
+    properties.insert(
+        "accessRole".into(),
+        Attribute::Constant {
+            value: ConstantId(0),
+        },
+    );
+    button(&mut plan, vec![constant]);
+    assert_eq!(check(&plan), Err(InvalidTemplate));
+    button(&mut plan, vec![display.clone()]);
+    assert_eq!(check(&plan), Ok(()));
+    event_mut(&mut plan).target = EventBindingTarget::Reviewed {
+        handler: RECEIVE,
+        node: 0,
+        discloses: disclosed,
+    };
+    assert_eq!(check(&plan), Ok(()));
+    let mut wrong = plan.clone();
+    button(&mut wrong, vec![display.clone(), display.clone()]);
+    assert_eq!(check(&wrong), Err(InvalidTemplate));
+    let mut wrong = plan.clone();
+    wrong
+        .templates
+        .get_mut(&TEMPLATE)
+        .unwrap()
+        .holes
+        .get_mut(&HoleId(2))
+        .unwrap()
+        .ty = STRING;
+    assert_eq!(check(&wrong), Err(InvalidTemplate));
+    let mut outside = plan.clone();
+    button(&mut outside, vec![]);
+    let template = outside.templates.get_mut(&TEMPLATE).unwrap();
+    template.root = TemplateNode::Fragment {
+        children: vec![template.root.clone(), display],
+    };
+    assert_eq!(check(&outside), Err(InvalidEventBinding));
+    let EventBindingTarget::Reviewed { discloses, .. } = &mut event_mut(&mut plan).target else {
+        unreachable!()
+    };
+    discloses.pop_first();
+    assert_eq!(check(&plan), Err(InvalidEventBinding));
 }
 
 #[test]
@@ -6935,6 +7584,59 @@ fn reviewed_write_conditions_require_complete_mandatory_bindings() {
 }
 
 #[test]
+fn a_static_caveat_requires_a_canonical_kind_and_its_own_clause() {
+    let caveat = |kind: &str| PolicyAtom {
+        kind: atom_kind::CAVEAT,
+        parameters: vec![
+            AtomParameter::Text { value: kind.into() },
+            AtomParameter::Digest { bytes: [42; 32] },
+        ],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let reader = |kind, name: &str| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Principal { value: name.into() }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let set = |p: &mut ExecutablePlan, clause: PolicyClause| {
+        let readers = PolicyClause {
+            alternatives: [
+                reader(atom_kind::DISPLAYABLE_TO_USER, "Ada"),
+                reader(atom_kind::SERVICE, "agent"),
+            ]
+            .into(),
+        };
+        p.policies.get_mut(&POLICY).unwrap().confidentiality.clauses = [clause, readers].into();
+    };
+    let mut plan = fixture();
+    let risk = caveat(commonfabric_core_kernel::PROMPT_RISK);
+    set(
+        &mut plan,
+        PolicyClause {
+            alternatives: [risk.clone()].into(),
+        },
+    );
+    mutation(&plan, InvalidPolicy, |p| {
+        set(
+            p,
+            PolicyClause {
+                alternatives: [caveat("prompt-injection-risk-unscreened")].into(),
+            },
+        )
+    });
+    mutation(&plan, InvalidPolicy, |p| {
+        set(
+            p,
+            PolicyClause {
+                alternatives: [risk, reader(atom_kind::USER, "Ada")].into(),
+            },
+        )
+    });
+}
+
+#[test]
 fn only_registered_reader_parameters_can_select_a_policy() {
     let reader = PolicyAtom {
         kind: atom_kind::USER,
@@ -7478,6 +8180,47 @@ fn t_client_26_a_plan_cannot_set_the_address_field_of_a_file_picker() {
     }
 }
 
+#[test]
+fn an_author_uses_a_different_hole_from_a_displayed_value() {
+    let hole = HoleId(0);
+    let component = |tag: &str, id| TemplateNode::Component {
+        component: tag.into(),
+        children: vec![],
+        events: PlanTable::new(),
+        properties: [(Text::from("value"), Attribute::Hole { hole: id })].into(),
+    };
+    let mut plan = plan_with_constants(&[], |_| component("cf-author", hole));
+    let slot = Hole {
+        field: FIELD,
+        ty: INT,
+        sink: SinkClass::ComponentProperty {
+            property: "value".into(),
+        },
+    };
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    template.holes.insert(hole, slot.clone());
+    template.root = TemplateNode::Fragment {
+        children: vec![component("cf-author", hole), component("cf-input", hole)],
+    };
+    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    let second = HoleId(1);
+    template.holes.insert(second, slot);
+    template.root = TemplateNode::Fragment {
+        children: vec![component("cf-author", hole), component("cf-input", second)],
+    };
+    verify_plan(&plan).unwrap().admit_new().unwrap();
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    let TemplateNode::Fragment { children } = &mut template.root else {
+        unreachable!()
+    };
+    let TemplateNode::Component { properties, .. } = &mut children[0] else {
+        unreachable!()
+    };
+    properties.insert("author".into(), Attribute::Hole { hole: second });
+    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
+}
+
 /// A space verifies its stored plans whenever it opens, so a plan from an
 /// earlier compiler must verify even where a new one is refused.
 #[test]
@@ -7508,7 +8251,7 @@ fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
             &["value", "author", "avatar"][..],
             false,
         ),
-        ("cf-cfc-authorship", &["value", "author"][..], true),
+        ("cf-cfc-authorship", &["value", "author"][..], false),
     ] {
         let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
             component: tag.into(),
@@ -7993,6 +8736,122 @@ fn instance_ref_exports_match_structurally_across_interface_ids() {
         &certified_provider_verified,
         certified_remote
     ));
+}
+
+/// Whoever has a reference to a pattern supplies its inputs, and whoever calls a
+/// verb supplies its event.
+#[test]
+fn what_a_reader_supplies_is_compared_the_other_way_round() {
+    let name = |name: &str| ExportName {
+        current: name.into(),
+        former: BTreeSet::new(),
+    };
+    let contract = || MinimumInterface {
+        inputs: PlanTable::new(),
+        outputs: PlanTable::new(),
+        queries: PlanTable::new(),
+        verbs: PlanTable::new(),
+        allow_skip: false,
+    };
+    // A pattern that takes a card with these fields, and perhaps a note. Another
+    // instance has a verb with such a card in its event.
+    let plan = |fields: &[&str], note: Option<bool>| {
+        let mut plan = fixture();
+        let member = |field: &str, ty, optional| ContractField {
+            name: name(field),
+            ty: FieldType {
+                ty,
+                optional,
+                requires_integrity: None,
+            },
+        };
+        let mut add = |def| {
+            plan.types.push(def);
+            TypeId(plan.types.len() as u32 - 1)
+        };
+        let card = add(TypeDef::Reference {
+            kind: RefKind::Instance {
+                interface: InterfaceId(1),
+            },
+        });
+        let kind = add(TypeDef::Reference {
+            kind: RefKind::PatternRef {
+                interface: InterfaceId(2),
+            },
+        });
+        let peer = add(TypeDef::Reference {
+            kind: RefKind::Instance {
+                interface: InterfaceId(3),
+            },
+        });
+        let event = add(TypeDef::Row {
+            fields: [(FieldId(1), field(card))].into(),
+        });
+        let signature = add(TypeDef::Signature {
+            parameters: vec![card],
+            result: STRING,
+        });
+        let text = add(TypeDef::Optional { value: STRING });
+        let mut shown = contract();
+        for (id, field) in (1..).zip(fields) {
+            let id = ExportFieldId(id);
+            shown.outputs.insert(id, member(field, STRING, false));
+        }
+        let mut pattern = contract();
+        pattern
+            .inputs
+            .insert(ExportFieldId(11), member("card", card, false));
+        if let Some(optional) = note {
+            // The compiler states an optional input in the type.
+            let note = member("note", if optional { text } else { STRING }, false);
+            pattern.inputs.insert(ExportFieldId(12), note);
+        }
+        let mut called = contract();
+        called.verbs.insert(
+            VerbId(21),
+            ContractVerb {
+                name: name("keep"),
+                argument_row_type: event,
+                result: STRING,
+                caller_requirements: None,
+            },
+        );
+        for (id, contract) in (1..).zip([shown, pattern, called]) {
+            plan.interface.requires.insert(InterfaceId(id), contract);
+        }
+        (plan, card, kind, peer, event, signature)
+    };
+    let (reader, card, kind, peer, event, signature) = plan(&["title", "more"], None);
+    let reader = verify_plan(&reader).unwrap();
+    for (fields, note, gives, takes_card) in [
+        (&["title", "more"][..], None, true, true),
+        (&["title"], None, false, true),
+        (&["title", "more", "date"], None, true, false),
+        (&["title"], Some(true), false, true),
+        (&["title"], Some(false), false, true),
+        (&["title", "more", "date"], Some(true), true, false),
+    ] {
+        let (other, ..) = plan(fields, note);
+        let other = verify_plan(&other).unwrap();
+        let accepts = |ty| reader.accepts_export(ty, &other, ty);
+        assert_eq!(accepts(card), gives, "{fields:?}");
+        // Only the pattern asks for a note. The reader can omit an optional one.
+        let takes_pattern = takes_card && note != Some(false);
+        assert_eq!(accepts(kind), takes_pattern, "{fields:?} {note:?}");
+        assert_eq!(accepts(peer), takes_card, "{fields:?}");
+        assert_eq!(accepts(signature), takes_card, "{fields:?}");
+
+        // A captured event keeps its card when the contract changes. A pattern
+        // cannot replace the card, and the event still needs the same fields.
+        assert!(reader.keeps_stored(event, &other, event));
+        assert!(reader.keeps_stored(kind, &other, kind));
+        assert!(!reader.keeps_stored(card, &other, kind));
+        assert!(!reader.keeps_stored(event, &other, ROW));
+        // A verb can be sent any instance, and a pattern whose inputs it can name.
+        let takes = |ty| reader.accepts_argument(ty, &other, ty);
+        assert!(takes(card) && takes(peer), "{fields:?}");
+        assert_eq!(takes(kind), note != Some(false), "{fields:?} {note:?}");
+    }
 }
 
 #[test]

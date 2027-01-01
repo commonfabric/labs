@@ -5,6 +5,7 @@
 //! therefore refuses a field it does not know, unlike the records and the
 //! protocol's messages.
 
+use std::path::{Component, Path, PathBuf};
 use std::{borrow::Cow, collections::BTreeMap, fmt, num::NonZeroU32};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -51,7 +52,7 @@ pub enum EnforcementMode {
     Observe,
     /// A label is required where the selected policy calls for one.
     EnforceExplicit,
-    /// Every observation and every change requires its evidence.
+    /// Enforces the checks and refuses unvouched providers.
     EnforceStrict,
 }
 
@@ -239,6 +240,58 @@ pub struct Mount {
     pub label: Option<Label>,
 }
 
+impl Mount {
+    /// A mount path in a recorded profile is absolute and has no parent traversal.
+    pub fn clean(path: &Path) -> bool {
+        path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+    }
+
+    /// Locate the most specific mount of a guest path without consulting
+    /// the host filesystem. A replay has only the recorded table.
+    pub fn locate<'a, 'b>(entries: &'a [Mount], path: &'b Path) -> Option<(&'a Mount, &'b Path)> {
+        if !Self::clean(path) {
+            return None;
+        }
+        entries
+            .iter()
+            .filter_map(|m| path.strip_prefix(&m.target).ok().map(|rest| (m, rest)))
+            .max_by_key(|(m, _)| Path::new(&m.target).components().count())
+    }
+
+    /// The mount and guest path named by a file tool.
+    pub fn file<'a>(
+        entries: &'a [Mount],
+        cwd: &str,
+        name: &str,
+        change: bool,
+    ) -> Option<(&'a Mount, PathBuf)> {
+        let path = Path::new(cwd).join(name);
+        let (mount, rest) = Self::locate(entries, &path)?;
+        if rest == Path::new("") || (change && !mount.writable) || name.contains('\0') {
+            return None;
+        }
+        // Remove redundant separators and current-directory components
+        // after locate has excluded every parent traversal.
+        Some((mount, path.components().collect()))
+    }
+
+    /// Only a well-formed shell request receives the whole mount table.
+    pub fn valid_shell(input: &Value) -> bool {
+        fn valid_terminal(s: &str) -> bool {
+            s.len() <= 32
+                && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        }
+
+        input["command"].as_str().is_some_and(|s| !s.contains('\0'))
+            && input
+                .get("terminal")
+                .and_then(Value::as_str)
+                .is_none_or(valid_terminal)
+    }
+}
+
 /// The network posture of a profile (TOOL-24, AH-CONT-4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "posture", rename_all = "kebab-case", deny_unknown_fields)]
@@ -252,6 +305,25 @@ pub enum NetworkPosture {
     },
     /// General network access, which is reduced assurance (RUN-24).
     General {},
+}
+
+/// Who can read what a tool receives (AGENT-56).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Recipient {
+    /// Only the configured service. Later requests cannot recover the input.
+    Deployment,
+    /// Anyone who may see the input or retrieve it later.
+    Everyone,
+}
+
+impl From<Recipient> for commonfabric_core_kernel::Recipient {
+    fn from(to: Recipient) -> Self {
+        match to {
+            Recipient::Deployment => Self::Service,
+            Recipient::Everyone => Self::Everyone,
+        }
+    }
 }
 
 /// Where a tool's input goes when it leaves the deployment (AGENT-56).
@@ -409,9 +481,8 @@ pub struct ToolEndpoint<S = SecretValue> {
     pub connect: EndpointAddress,
     /// The secret every request to the endpoint carries (TOOL-41).
     pub secret: S,
-    /// The spaces whose addresses the endpoint may be sent (TOOL-43).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub spaces: Vec<String>,
+    /// Who learns the input, including values passed by handle.
+    pub recipient: Recipient,
     /// An object of the caller's own, which is sent with every call and
     /// never read. A product's identifiers travel here (TOOL-46).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -463,6 +534,71 @@ pub struct ProviderEntry<S = SecretValue> {
     /// Where a tool's input goes, where it leaves the deployment (AGENT-56).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<Destination>,
+}
+
+impl<S> ProviderEntry<S> {
+    /// A destination outside the deployment can expose the input even
+    /// when a deployment service forwards the request (AGENT-56).
+    pub fn recipient(&self) -> Option<Recipient> {
+        match (&self.source, &self.destination) {
+            (_, Some(_)) => Some(Recipient::Everyone),
+            (ProviderSource::ToolEndpoint(endpoint), None) => Some(endpoint.recipient),
+            (_, None) => None,
+        }
+    }
+}
+
+/// The recipient of a call and whether it changes something there (AGENT-56).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Leaving {
+    pub to: Recipient,
+    pub changes: bool,
+}
+
+impl<S> ProviderEntry<S> {
+    /// A built-in change updates local state, such as a browser's current
+    /// page. A change at a tool endpoint updates the endpoint. A Fabric
+    /// verb with an outside effect passes the input to the deployment,
+    /// which checks the eventual recipient when the effect leaves.
+    pub fn leaving(
+        &self,
+        effect: crate::EffectClass,
+        runs_in: crate::RunsIn,
+        network: &NetworkPosture,
+    ) -> Option<Leaving> {
+        use crate::{EffectClass, RunsIn};
+        let external = effect == EffectClass::External;
+        let networked = runs_in == RunsIn::Sandbox && !matches!(network, NetworkPosture::None {});
+        let to = self.recipient().or_else(|| {
+            (networked || external).then_some(if matches!(&self.source, ProviderSource::BuiltIn { provider, .. } if provider == "fabric") {
+                Recipient::Deployment
+            } else {
+                Recipient::Everyone
+            })
+        })?;
+        let endpoint = matches!(self.source, ProviderSource::ToolEndpoint(_));
+        Some(Leaving {
+            to,
+            changes: external || networked || endpoint && effect == EffectClass::Change,
+        })
+    }
+}
+
+impl Leaving {
+    /// Applies the kernel's gate to the inputs held for this one call.
+    pub fn may_leave(
+        self,
+        known: Option<&Label>,
+        commands: &[crate::PromptEvidence],
+        release: Option<usize>,
+    ) -> Result<(), commonfabric_core_kernel::Check> {
+        commonfabric_core_kernel::Recipient::from(self.to).may_leave(
+            known.map(|v| &v.0),
+            self.changes,
+            commands.iter().map(|c| &c.influence.0),
+            release,
+        )
+    }
 }
 
 /// The bounds an attachment is tested against before a model is shown it
@@ -564,7 +700,7 @@ impl<S> ToolEndpoint<S> {
         ToolEndpoint {
             connect: self.connect,
             secret: convert(self.secret),
-            spaces: self.spaces,
+            recipient: self.recipient,
             caller: self.caller,
         }
     }

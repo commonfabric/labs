@@ -22,6 +22,7 @@ impl Demand {
                 && let Some(value) = row.row.fields.get_mut(&binding.field.0)
             {
                 *value = Stored::Text(vec![]);
+                row.row.field_labels.remove(&binding.field.0);
             }
         }
     }
@@ -49,6 +50,18 @@ fn addressed(plan: &ExecutablePlan, editor: &Editor) -> Option<InputId> {
     plan.shared_editor(template, hole)
 }
 
+impl ExecSpaceCore {
+    pub(crate) fn editor_input(
+        &self,
+        actor: ActingSession,
+        editor: &Editor,
+        hash: PlanHash,
+        instance: &[u8],
+    ) -> Option<InputId> {
+        self.bindings.editor_input(actor, editor, hash, instance)
+    }
+}
+
 impl BrowserBindings {
     /// The input of the editor that an address names in `instance`, which runs
     /// the plan `hash`. As for a press, the page does not have to show the
@@ -62,11 +75,14 @@ impl BrowserBindings {
         instance: &[u8],
     ) -> Option<InputId> {
         if let Some(at) = &editor.at {
-            if at.space != self.roots.space
-                || at.instance != instance
-                || !at.path.is_empty()
-                || at.plan != hash.0
-            {
+            if at.space != self.roots.space || at.instance != instance {
+                return None;
+            }
+            if !at.path.is_empty() {
+                let part = self.assets.entries.get(&PlanHash(at.plan))?;
+                return addressed(&part.installed.verified(), editor);
+            }
+            if at.plan != hash.0 {
                 return None;
             }
         } else {
@@ -79,6 +95,54 @@ impl BrowserBindings {
             }
         }
         addressed(&self.assets.root(hash)?.installed.verified(), editor)
+    }
+
+    /// A child hash and an input alone cannot identify whose text this is.
+    /// Each enclosing occurrence has to belong to the current projection.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn part_editor(
+        &self,
+        actor: ActingSession,
+        editor: &Editor,
+        input: InputId,
+        eval: &Evaluator,
+        viewer: &commonfabric_core_kernel::Clearance,
+        dictionary: &mut commonfabric_core_kernel::LabelDictionary,
+        labels: &LabelStore,
+        snapshot: &binding::Snapshot<'_>,
+    ) -> Option<mounts::Applied> {
+        let at = editor.at.as_ref()?;
+        let request = &self.event_demands(actor)?.get(&editor.sub_id)?.subscription;
+        if request.instance != at.instance || request.plan != eval.plan().hash() {
+            return None;
+        }
+        let image = mounts::window(eval, request, viewer, dictionary).ok()?;
+        let mut source = mounts::EditorSource {
+            host: self,
+            actor,
+            snapshot,
+            labels,
+            places: Default::default(),
+        };
+        let session = |_: &commonfabric_core_kernel::LabelDictionary| Some(eval.session.clone());
+        let part = mounts::review_path(
+            &mut source,
+            eval,
+            request,
+            viewer,
+            &image,
+            dictionary,
+            &mounts::Roster::new(&session),
+            &at.path,
+        )?;
+        let row = &part.world.inputs.get(&input)?.0;
+        if part.plan.verified().hash().0 != at.plan
+            || !part.state.contains_key(row)
+            || part.plan.verified().relations[&row.relation].scope == Scope::PerSession
+        {
+            return None;
+        }
+        Some(part)
     }
 
     /// Finds the text that an address names, before any of its rows is loaded.
@@ -123,6 +187,76 @@ impl BrowserBindings {
             plan,
             input,
         }))
+    }
+}
+
+impl mounts::Applied {
+    /// The mapper reads and stages a row. Only the sparse state and the edit
+    /// history go to disk. No row of the child's relation belongs to the page.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seed_editor(
+        &mut self,
+        overlay: &OverlayView,
+        result: &mut EventOverlay,
+        history: &collaborative::History,
+        labels: &LabelStore,
+        dictionary: &mut commonfabric_core_kernel::LabelDictionary,
+        input: InputId,
+        actor: PrincipalId,
+    ) -> HostResult<commonfabric_core_store::sequencer::PartEdit> {
+        use commonfabric_core_exec::runtime::collaborative::durable;
+        use commonfabric_core_store::{instances::Labeled, sequencer::OwnedWrite};
+        let plan = self.plan.verified();
+        let address = self.world.inputs[&input].clone();
+        let field = collaborative::field(&plan, &address);
+        let at = &self.state[&address.0];
+        let column = FieldUse {
+            relation: address.0.relation,
+            field: address.1,
+        };
+        self.world.text.insert(
+            address.clone(),
+            durable::load(overlay.durable_snapshot(), field, true)?,
+        );
+        history.restore_part(&plan, &mut self.world);
+        let datum = &self.world.rows[&address.0].fields[&address.1];
+        let Value::Text(value) = &*datum.value else {
+            return Err("Expected text".into());
+        };
+        let class = labels
+            .find_class(dictionary.resolve(&datum.label)?)
+            .ok_or("Missing text class")?;
+        let initial = Labeled {
+            value: Stored::Text(value.index_key().to_vec()),
+            label: class,
+        };
+        let principal =
+            (plan.relations[&address.0.relation].scope == Scope::PerUser).then_some(actor.0);
+        let partition = if principal.is_some() {
+            partition(actor)
+        } else {
+            0
+        };
+        let mut edit = commonfabric_core_store::sequencer::PartEdit {
+            field,
+            instance: at.instance,
+            principal,
+            write: OwnedWrite {
+                site: at.column(&column),
+                lineage: at.lineage,
+                owner: at.owner,
+                value: initial,
+            },
+        };
+        if let Some(value) = overlay.part_text(&edit) {
+            edit.write.value = value.clone();
+        }
+        result.upserts.push((
+            field.relation,
+            at.text_seed(field, partition, &edit.write.value),
+        ));
+        result.parts.insert((at.instance, partition));
+        Ok(edit)
     }
 }
 
@@ -195,6 +329,7 @@ impl ExecSpaceCore {
             read.labels,
             actor,
             policy_time(read.sequencer)?,
+            host.roots.limit(actor).as_ref(),
         )?;
         let projection = &mut *read.worlds.project(
             &verified,
@@ -208,17 +343,52 @@ impl ExecSpaceCore {
             host.root.as_ref().ok_or("Missing image")?,
             None,
         )?;
-        let classes = projection.classes.keys().copied();
-        if (host.roots.check_local(actor, read.labels, classes)).is_err() {
+        if host
+            .roots
+            .check_projection(actor, read.labels, projection)
+            .is_err()
+        {
             return Ok(Err(End::Withheld));
         }
         let dictionary = &mut projection.dictionary;
-        let (_, viewer) =
-            checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+        let (session, viewer) = checked(policy.session(&host.browser(actor), 0, dictionary))?;
         let mut reader = read.sequencer.store().reader()?;
+        let part;
+        let child;
+        let (plan, world) = if editor.at.as_ref().is_some_and(|at| !at.path.is_empty()) {
+            let (bindings, authority) = Default::default();
+            let page = Evaluator::new(
+                &verified,
+                &projection.world,
+                &session,
+                host.identity.as_ref().ok_or("Missing mint")?,
+                &bindings,
+                &authority,
+            );
+            let found = read.sequencer.store().read_accounted(|s| {
+                Ok(host.part_editor(
+                    actor,
+                    editor,
+                    input,
+                    &page,
+                    &viewer,
+                    dictionary,
+                    read.labels,
+                    s,
+                ))
+            })?;
+            let Some(found) = found else {
+                return Ok(Err(End::Unsupported));
+            };
+            part = found;
+            child = part.plan.verified();
+            (child.executable(), &part.world)
+        } else {
+            (plan, &projection.world)
+        };
         EditorProjection {
             labels: read.labels,
-            world: &projection.world,
+            world,
             dictionary,
             viewer: &viewer,
             plan,
@@ -226,7 +396,6 @@ impl ExecSpaceCore {
             hash,
             principal: actor.principal,
             generation: read.sequencer.durable().generation,
-            auth: host.roots.sessions.get(&actor.id),
         }
         .read(
             &mut reader,
@@ -256,7 +425,6 @@ pub(crate) struct EditorProjection<'a> {
     pub hash: PlanHash,
     pub principal: PrincipalId,
     pub generation: u64,
-    pub auth: Option<&'a crate::lifecycle::chain::Verified>,
 }
 
 impl EditorProjection<'_> {
@@ -283,7 +451,6 @@ impl EditorProjection<'_> {
             hash,
             principal,
             generation,
-            auth,
         } = self;
         if !world.may_receive_presence(dictionary, viewer, input) {
             return Ok(Err(End::Withheld));
@@ -330,6 +497,17 @@ impl EditorProjection<'_> {
                         .and_then(|a| Submission::decode(&a.value))
                     && submitted.editor.view == editor.view
                     && submitted.editor.hole == editor.hole
+                    && submitted
+                        .editor
+                        .at
+                        .as_ref()
+                        .map(|a| &a.path)
+                        .filter(|p| !p.is_empty())
+                        == editor
+                            .at
+                            .as_ref()
+                            .map(|a| &a.path)
+                            .filter(|p| !p.is_empty())
                     && addressed(plan, &submitted.editor) == Some(input)
                     && let EventOutcome::Invocation { receipt, .. } = event.outcome
                     && let Disposition::Committed {
@@ -349,9 +527,6 @@ impl EditorProjection<'_> {
                         return false;
                     };
                     may_read_text(dictionary, viewer, &mark)
-                        && auth.is_none_or(|auth| {
-                            portable_class(labels, e.label).is_ok_and(|l| auth.admits_label(&l))
-                        })
                 })
             });
             Ok((version, edits, ack))

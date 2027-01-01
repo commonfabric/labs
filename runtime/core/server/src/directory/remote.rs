@@ -183,17 +183,17 @@ impl ExportImage {
             && !self.audience.confidentiality.iter().any(Vec::is_empty)
     }
 
-    /// Projects the exports into the reader's world, under the checks that
-    /// a local provider's exports pass.
+    /// Projects the exports of an instance of `space` into the reader's world, under
+    /// the checks that a local provider's exports pass.
     pub(super) fn project(
         &self,
         peer: &Peer,
         reader: &VerifiedPlan,
         world: &mut World,
         session: &Session,
-        (handle, interface, known): (Id, InterfaceId, &mut TimedLabel),
+        (space, handle, interface, known): (SpaceId, Id, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
-    ) -> Option<crate::HostResult<()>> {
+    ) -> Option<()> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
             return None;
         }
@@ -208,7 +208,7 @@ impl ExportImage {
         let audience = labels.intern(self.audience.clone()).ok()?;
         *known = audience.clone();
         let plan = self.plan.verified();
-        let projected = Frame::project_exports(
+        Frame::project_exports(
             reader,
             ReferenceSite {
                 selected: None,
@@ -224,31 +224,30 @@ impl ExportImage {
             labels,
             world,
             session,
-            |name, ty, shape, labels| {
+            |name, ty, shape, _, labels| {
                 if self.pending.contains(name) {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
-                let export = value.map(|value| Exported {
-                    value,
-                    plain: false,
+                let export = value.map(|mut value| {
+                    member::rename(&mut value, &space);
+                    Exported {
+                        value,
+                        rows: Default::default(),
+                        plain: false,
+                    }
                 });
                 Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
-        );
-        if let Err(error) = projected {
-            // Only a provider that does not fit has a reason of its own. A plan
-            // that delegates stands for an owner that the viewer may not see.
-            let unfit = error.is::<crate::exec_core::composition::Unfit>();
-            return (unfit && plan.interface.delegate.is_none()).then_some(Err(error));
-        }
+        )
+        .ok()?;
         if reader.reads_space_members() {
             let members = MemberSnapshot::new(self.members.as_deref()?, audience);
             world
                 .instance_members
                 .insert(handle, (viewer.as_str().into(), members));
         }
-        Some(Ok(()))
+        Some(())
     }
 }
 
@@ -665,7 +664,7 @@ impl Shared {
     }
 
     /// Whether `id` can only be read through the remote view.
-    pub(super) fn elsewhere(&self, id: SpaceId) -> bool {
+    pub(crate) fn elsewhere(&self, id: SpaceId) -> bool {
         self.remote.connected() && self.unserved(id)
     }
 

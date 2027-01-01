@@ -24,6 +24,7 @@ export const profiles =
         target: ada,
       }),
       owner.sees(home.profile, ada),
+      owner.sees(home.profileNames, [{ name: "Ada" }]),
       other.sees(home.profile, ada),
       other.presses(control("tab", "Profile", home)),
       other.sends(bea.rename, { displayName: "Bea" }),
@@ -43,6 +44,10 @@ export const profiles =
       owner.sees(home.profile, bea),
       other.sends(ada.rename, { displayName: "Edited" }),
       owner.sees(ada.profile, { displayName: "Edited" }),
+      last.sees(home.profileNames, [{ name: "Edited", isDefault: false }, {
+        name: "Bea",
+        isDefault: true,
+      }]),
       owner.sees(home.profile, bea),
       other.sends(home.addProfile, {
         root: "cf://localhost/cleo/~root",

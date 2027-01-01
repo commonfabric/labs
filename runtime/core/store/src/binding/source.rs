@@ -152,6 +152,31 @@ impl<'a> SourcePlan<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourcePart {
+    Lock,
+    RetainedLock,
+    Entry,
+}
+
+enum SavedEntry {
+    Inline(Vec<u8>),
+    Blob(Hash),
+}
+
+/// One verified lock on this connection. A save may replace the source
+/// of the same executable, and a different writer may change either blob.
+pub(super) struct SavedLock {
+    plan: PlanHash,
+    manifest: Hash,
+    version: i64,
+    changes: u64,
+    epoch: u64,
+    bytes: Vec<u8>,
+    // Only a verification of the entire bundle supplies the root module.
+    entry: Option<SavedEntry>,
+}
+
 /// Retrieves the content-addressed lock without loading source modules
 /// or debug data into an ordinary view or event.
 fn source_lock(db: &Database, hash: PlanHash) -> Result<Option<Vec<u8>>> {
@@ -166,10 +191,14 @@ fn source_lock(db: &Database, hash: PlanHash) -> Result<Option<Vec<u8>>> {
     else {
         return Ok(None);
     };
+    lock_bytes(db, manifest).map(Some)
+}
+
+fn lock_bytes(db: &Database, manifest: Hash) -> Result<Vec<u8>> {
     let lock = SourceManifest::decode(&blob(db, &manifest)?)?
         .lock_hash
         .ok_or(Error::Format("Stored source has no lock"))?;
-    blob(db, &lock).map(Some)
+    blob(db, &lock)
 }
 
 impl Store {
@@ -258,11 +287,143 @@ impl Store {
 
     /// The lock that was saved with a plan, or `None` for one without source.
     pub fn source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
-        source_lock(&self.db, hash)
+        self.source_part(hash, SourcePart::Lock)
     }
 
-    /// Reads source on demand. The caller checks plan delivery permission
-    /// before looking up the hash (LABEL-96).
+    /// Returns a lock for name resolution after checking the entire saved
+    /// bundle, including the modules and debug data.
+    pub fn retained_source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
+        self.source_part(hash, SourcePart::RetainedLock)
+    }
+
+    /// The compile's root module for descriptions, after checking the whole
+    /// bundle. The caller checks access to this revision on every request.
+    pub fn source_entry(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
+        self.source_part(hash, SourcePart::Entry)
+    }
+
+    fn source_part(&self, hash: PlanHash, part: SourcePart) -> Result<Option<Vec<u8>>> {
+        let db = &self.db;
+        let complete = part != SourcePart::Lock;
+        if !db.db.is_autocommit() {
+            if !complete {
+                return source_lock(db, hash);
+            }
+            return Ok(read(db, hash)?
+                .and_then(|bundle| bundle.files)
+                .and_then(|mut files| {
+                    if part == SourcePart::Entry {
+                        files.modules.remove(&files.entry)
+                    } else {
+                        Some(files.lock)
+                    }
+                }));
+        }
+        let changes = db.db.total_changes();
+        let epoch = self.readers.combined.epoch();
+        let tx = db.db.unchecked_transaction()?;
+        // Read the plan and the validation token together, so an absent
+        // source returns no row. A full read also checks fileless bundles.
+        let mut metadata = db.query(
+            "SELECT bundle_hash, entry_path, compiler_version, export_name, debug_hash, has_files,
+                    (SELECT data_version FROM temp.pragma_data_version())
+             FROM plans WHERE hash=? AND bundle_hash IS NOT NULL AND (has_files=1 OR ?)",
+            params![hash.0, complete],
+            |row| {
+                Ok((
+                    row.get::<_, Hash>(0)?,
+                    row.get::<_, i64>(6)?,
+                    complete.then(|| details(row)).transpose()?,
+                ))
+            },
+        )?;
+        let Some((manifest, version, source)) = metadata.pop() else {
+            tx.rollback()?;
+            return Ok(None);
+        };
+        if let Some(lock) = db.saved_lock.borrow().as_ref()
+            && lock.plan == hash
+            && lock.manifest == manifest
+            && lock.changes == changes
+            && lock.version == version
+            && lock.epoch == epoch
+            && (!complete || lock.entry.is_some())
+        {
+            let bytes = match (part, &lock.entry) {
+                (SourcePart::Entry, Some(SavedEntry::Inline(text))) => text.clone(),
+                (SourcePart::Entry, Some(SavedEntry::Blob(hash))) => blob(db, hash)?,
+                _ => lock.bytes.clone(),
+            };
+            tx.rollback()?;
+            return Ok(Some(bytes));
+        }
+        let (bytes, entry) = if let Some(source) = source {
+            let Some(mut files) = load_bundle(db, manifest, source)?.files else {
+                tx.rollback()?;
+                return Ok(None);
+            };
+            (files.lock, files.modules.remove(&files.entry))
+        } else {
+            (lock_bytes(db, manifest)?, None)
+        };
+        tx.rollback()?;
+        const LIMIT: usize = 64 * 1024;
+        if bytes.len() <= LIMIT {
+            // If the text and lock do not fit together, reread only the
+            // verified root blob inside the transaction that checks the plan.
+            let kept = entry.as_ref().map(|text| {
+                if text.len() <= LIMIT - bytes.len() {
+                    SavedEntry::Inline(text.clone())
+                } else {
+                    SavedEntry::Blob(content_hash(text))
+                }
+            });
+            db.saved_lock.replace(Some(SavedLock {
+                plan: hash,
+                manifest,
+                changes,
+                version,
+                epoch,
+                bytes: bytes.clone(),
+                entry: kept,
+            }));
+        }
+        Ok(if part == SourcePart::Entry {
+            entry
+        } else {
+            Some(bytes)
+        })
+    }
+
+    /// The path that a plan's declaration has in the lock of its bundle, such
+    /// as `entry#Note`. It is absent for a plan stored without its source.
+    pub fn declaration_path(&self, hash: PlanHash) -> Result<Option<String>> {
+        let Some((manifest, module, export)) = self
+            .db
+            .query(
+                "SELECT bundle_hash,entry_path,export_name FROM plans
+                 WHERE hash=? AND has_files=1 AND bundle_hash IS NOT NULL
+                 AND entry_path IS NOT NULL AND export_name IS NOT NULL",
+                [hash.0],
+                |row| {
+                    Ok((
+                        row.get::<_, Hash>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )?
+            .pop()
+        else {
+            return Ok(None);
+        };
+        let entry = SourceManifest::decode(&blob(&self.db, &manifest)?)?.entry;
+        let module = if module == entry { "entry" } else { &module };
+        Ok(Some(format!("{module}#{export}")))
+    }
+
+    /// Reads source on demand. The caller checks access to the revision
+    /// before returning any of its contents (LABEL-96).
     pub fn source_bundle(&self, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
         read(&self.db, hash)
     }
@@ -305,27 +466,44 @@ fn blob(db: &Database, hash: &Hash) -> Result<Vec<u8>> {
     fetch_blob(db, hash)?.ok_or(Error::Format("Missing or corrupt source blob"))
 }
 
+struct Details {
+    entry: String,
+    compiler_version: String,
+    export: String,
+    debug_hash: Option<Hash>,
+    has_files: bool,
+}
+
+fn details(row: &rusqlite::Row<'_>) -> rusqlite::Result<Details> {
+    Ok(Details {
+        entry: row.get(1)?,
+        compiler_version: row.get(2)?,
+        export: row.get(3)?,
+        debug_hash: row.get(4)?,
+        has_files: row.get(5)?,
+    })
+}
+
 fn read(db: &Database, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
-    let Some((bundle_hash, entry, compiler_version, export, debug_hash, has_files)) = db
-        .query(
-            "SELECT bundle_hash, entry_path, compiler_version, export_name, debug_hash, has_files
-             FROM plans WHERE hash = ? AND bundle_hash IS NOT NULL",
-            [hash.0],
-            |row| {
-                Ok((
-                    row.get::<_, Hash>(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get::<_, Option<Hash>>(4)?,
-                    row.get::<_, bool>(5)?,
-                ))
-            },
-        )?
-        .pop()
-    else {
-        return Ok(None);
-    };
+    db.query(
+        "SELECT bundle_hash, entry_path, compiler_version, export_name, debug_hash, has_files
+         FROM plans WHERE hash = ? AND bundle_hash IS NOT NULL",
+        [hash.0],
+        |row| Ok((row.get(0)?, details(row)?)),
+    )?
+    .pop()
+    .map(|(hash, source)| load_bundle(db, hash, source))
+    .transpose()
+}
+
+fn load_bundle(db: &Database, bundle_hash: Hash, source: Details) -> Result<StoredSourceBundle> {
+    let Details {
+        entry,
+        compiler_version,
+        export,
+        debug_hash,
+        has_files,
+    } = source;
     let bytes = blob(db, &bundle_hash)?;
     let files = if has_files {
         let manifest = SourceManifest::decode(&bytes)?;
@@ -348,7 +526,7 @@ fn read(db: &Database, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
     } else {
         None
     };
-    Ok(Some(StoredSourceBundle {
+    Ok(StoredSourceBundle {
         bundle_hash,
         entry,
         compiler_version,
@@ -356,7 +534,7 @@ fn read(db: &Database, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
         export,
         files,
         debug: debug_hash.map(|hash| blob(db, &hash)).transpose()?,
-    }))
+    })
 }
 
 // A blob can also be held by a row or a log entry. Only plan links decide

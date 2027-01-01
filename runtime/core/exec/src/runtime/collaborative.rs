@@ -169,8 +169,8 @@ impl World {
             labels,
         )?;
         let membership = cfc::row_membership(self, &key, labels)?;
-        value.label = cfc::join(labels, &value.label, &membership)?;
-        value.label = cfc::join(labels, &value.label, &row.existence)?;
+        value.label = cfc::observe(labels, &value.label, &membership)?;
+        value.label = cfc::observe(labels, &value.label, &row.existence)?;
         if !matches!(*value.value, Value::Text(_))
             || cfc::readable(&value, clearance, labels) != Ok(true)
         {
@@ -340,14 +340,25 @@ pub mod durable {
     impl Write {
         /// Stages the operation in the same transaction as its row.
         pub fn stage(&self, view: &OverlayView<'_>, overlay: &mut EventOverlay) -> Result<()> {
+            self.stage_in(view, overlay, None)
+        }
+
+        /// A part has no catalog table. Its verified plan supplies the
+        /// declaration for a handler edit just as for a direct edit.
+        pub fn stage_in(
+            &self,
+            view: &OverlayView<'_>,
+            overlay: &mut EventOverlay,
+            part: Option<&commonfabric_core_ir::plan::ExecutablePlan>,
+        ) -> Result<()> {
             match self {
                 Self::Clear(holder) => overlay.clear_anchors(*holder),
                 Self::Position(field, version, anchor) => {
-                    view.anchor_text(overlay, *field, Some(*version), *anchor)?
+                    view.anchor_text_of(overlay, *field, Some(*version), *anchor, part)?
                         .map_err(|_| Error::Format("Invalid selection version or offset"))?;
                 }
                 Self::Edit(target, edit, next, label) => {
-                    view.edit_text(overlay, *target, None, edit.changes().to_vec())?
+                    view.edit_text_of(overlay, *target, None, edit.changes().to_vec(), part)?
                         .map_err(|_| Error::Format("Invalid handler edit"))?;
                     let (_, updated) = overlay
                         .upserts
@@ -591,15 +602,19 @@ mod tests {
             (vec![user("reader")], true, false),
             (vec![user("reader"), user("author")], true, true),
         ] {
-            let clearance =
-                Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+            let clearance = Clearance::new(
+                &make_principal(0, &facts),
+                &[],
+                MemoPosition::default(),
+                None,
+            );
             assert_eq!(may_read_text(&mut labels, &clearance, &field), can_read);
             assert_eq!(
                 may_read_text(&mut labels, &clearance, &offset),
                 can_see_offset
             );
         }
-        let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+        let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None);
         assert!(!may_read_text(
             &mut LabelDictionary::new(),
             &clearance,

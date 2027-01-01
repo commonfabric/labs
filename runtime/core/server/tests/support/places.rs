@@ -1,4 +1,4 @@
-//! Runs the same steps with a pattern in four places, as
+//! Runs the same steps with a pattern in five places, as
 //! `docs/development/runtime-layers.md` asks for a change to what a person can
 //! read or do. A place says where the pattern is and where the page is that
 //! uses it. Every place has to answer every step alike.
@@ -84,12 +84,14 @@ pub enum Place {
     OneSpace,
     /// An instance in another space of the same server uses it.
     TwoSpaces,
-    /// An instance on another server uses it.
+    /// An instance on another node with the same deployment key uses it.
+    TwoNodes,
+    /// An instance on a server with its own key and authority uses it.
     TwoServers,
 }
 pub use Place::*;
 
-const PLACES: [Place; 4] = [Alone, OneSpace, TwoSpaces, TwoServers];
+const PLACES: [Place; 5] = [Alone, OneSpace, TwoSpaces, TwoNodes, TwoServers];
 
 /// What a person gets back.
 #[derive(Clone, Debug, PartialEq)]
@@ -293,6 +295,16 @@ pub async fn places(pattern: &str, outputs: &[(&str, &str)], steps: &[Step]) {
                 wrong.push(format!("{place:?}, step {}: {step}: {error}", n + 1));
             }
         }
+        if stage.far.is_some()
+            && steps.iter().any(|step| step.act == Act::Read)
+            && !stage
+                .cluster
+                .opened()
+                .iter()
+                .any(|open| open.space == stage.pattern.space())
+        {
+            wrong.push(format!("{place:?}: no peer asked for the pattern's space"));
+        }
         stage.stop().await;
     }
     assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
@@ -302,9 +314,9 @@ pub async fn places(pattern: &str, outputs: &[(&str, &str)], steps: &[Step]) {
 struct Stage {
     place: Place,
     cluster: Arc<Cluster>,
-    /// Holds the page, and in all places but one also the pattern.
+    /// Holds the page.
     near: Host,
-    /// Holds the pattern in [`TwoServers`].
+    /// Holds the pattern in [`TwoNodes`] and [`TwoServers`].
     far: Option<Host>,
     pattern: Installed,
     /// The instance that a person uses.
@@ -315,6 +327,30 @@ struct Stage {
     nudges: u32,
 }
 
+async fn page_host(dir: tempfile::TempDir, place: Place) -> (Arc<Cluster>, Host) {
+    let cluster = Arc::new(Cluster::default());
+    let peers = Arc::new(Peers(cluster.clone()));
+    let view = Arc::new(RemoteExports::new(peers, Limits::default()));
+    let (authority, deployment) = match place {
+        TwoServers => ("other.test", 98),
+        _ => (AUTHORITY, DEPLOYMENT),
+    };
+    let near = Host::on_deployment(dir, Some(authority), Some(view), deployment).await;
+    cluster.join("near", &near);
+    (cluster, near)
+}
+
+fn connect(cluster: &Cluster, near: &Host, far: &Host, pattern: &Installed) {
+    cluster.join("far", far);
+    cluster.serve(pattern.space(), "far", 1);
+    // A gate never opens a space that lives elsewhere.
+    near.gate
+        .seen
+        .lock()
+        .unwrap()
+        .insert(pattern.name().to_owned());
+}
+
 impl Stage {
     async fn new(
         place: Place,
@@ -322,27 +358,18 @@ impl Stage {
         outputs: &[(&str, &str)],
         watched: &BTreeSet<&str>,
     ) -> Self {
-        let cluster = Arc::new(Cluster::default());
-        let peers = Arc::new(Peers(cluster.clone()));
-        let view = Arc::new(RemoteExports::new(peers, Limits::default()));
-        let near = Host::start_with(Some(AUTHORITY), Some(view)).await;
-        cluster.join("near", &near);
-        let mut far = None;
-        if place == TwoServers {
-            let host = Host::start_with(Some(AUTHORITY), None).await;
-            cluster.join("far", &host);
-            far = Some(host);
-        }
-
+        let far = match place {
+            TwoNodes | TwoServers => Some(Host::start_with(Some(AUTHORITY), None).await),
+            Alone | OneSpace | TwoSpaces => None,
+        };
+        let (cluster, near) = page_host(tempfile::tempdir().unwrap(), place).await;
         let holder = far.as_ref().unwrap_or(&near);
         let mut owner = holder.client(OWNER).await;
         let pattern = holder.install(&mut owner, 100, source).await;
         admit(&mut owner, &pattern, 110).await;
-        if far.is_some() {
-            cluster.serve(pattern.space(), "far", 1);
-            // A gate never opens a space that lives elsewhere.
-            let name = pattern.name().to_owned();
-            near.gate.seen.lock().unwrap().insert(name);
+        drop(owner);
+        if let Some(host) = &far {
+            connect(&cluster, &near, host, &pattern);
         }
         let mut stage = Self {
             place,
@@ -355,13 +382,44 @@ impl Stage {
             nudges: 0,
         };
         if place != Alone {
-            stage.show(outputs, watched).await;
+            let answer = stage.show(outputs, watched).await;
+            if place == TwoServers {
+                // Until 9.6 a session cannot name a pattern described by a
+                // different deployment. Bind on two nodes first, then reopen
+                // the page on its own server with an empty image cache.
+                assert_eq!(
+                    answer,
+                    Refused(ReasonClass::NotFound),
+                    "Remove the workaround for 9.6 once the binding succeeds"
+                );
+                stage = stage.move_page(TwoNodes).await;
+                let pattern = stage.session(Owner, false, &ClientKind::Row).await;
+                assert_eq!(stage.bind().await, Done);
+                drop(pattern);
+                stage = stage.move_page(TwoServers).await;
+            } else {
+                assert_eq!(answer, Done);
+            }
         }
         stage
     }
 
+    async fn move_page(mut self, place: Place) -> Self {
+        let dir = self.near.stop().await;
+        (self.cluster, self.near) = page_host(dir, place).await;
+        self.near.gate.open(self.page.name(), 1);
+        connect(
+            &self.cluster,
+            &self.near,
+            self.far.as_ref().unwrap(),
+            &self.pattern,
+        );
+        self.place = place;
+        self
+    }
+
     /// Installs an instance that shows the pattern and calls its verbs.
-    async fn show(&mut self, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) {
+    async fn show(&mut self, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) -> Answer {
         // An event can name only an instance that the server has described to
         // the session. The streams of a session share this, as those of a
         // browser tab do, so this one stays open until the call.
@@ -377,6 +435,13 @@ impl Stage {
             admit(&mut owner, &page, 130).await;
             page
         };
+        let answer = self.bind().await;
+        drop(pattern);
+        answer
+    }
+
+    async fn bind(&mut self) -> Answer {
+        self.events += 1;
         let instance = match self.place {
             OneSpace => Argument::Handle(self.pattern.row()),
             _ => Argument::ExternalInstance {
@@ -385,10 +450,10 @@ impl Stage {
             },
         };
         let mut session = self.session(Owner, true, &ClientKind::Row).await;
-        session.call("useInner", vec![("inner", instance)], 1).await;
-        assert_eq!(answer(&session.outcome().await), Done, "{source}");
-        drop(pattern);
-        self.events = 1;
+        session
+            .call("useInner", vec![("inner", instance)], self.events)
+            .await;
+        answer(&session.outcome().await)
     }
 
     /// Where the page is, or the pattern itself.
@@ -412,13 +477,14 @@ impl Stage {
     /// agent's delegation is short.
     fn evidence(&self, person: Person, at_page: bool) -> ForwardedSession {
         let signer = person.signer();
-        let mut evidence = self.at(at_page).0.evidence(signer);
+        let (host, _) = self.at(at_page);
+        let mut evidence = host.evidence(signer);
         if person == Agent {
             let start = now() / 1000 * 1000;
             let link = Delegation::issue(
                 &key(Writer.signer()),
                 key(signer).did().clone(),
-                Some(key(DEPLOYMENT).did().clone()),
+                Some(key(host.deployment).did().clone()),
                 Kind::ActsFor,
                 Scope::ALL,
                 start,
@@ -435,9 +501,15 @@ impl Stage {
 
     async fn run(&mut self, step: &Step) -> Result<(), String> {
         let mut wrong = vec![];
-        if let (Some(reason), TwoServers) = (step.away, self.place) {
+        if let (Some(reason), TwoNodes | TwoServers) = (step.away, self.place) {
             self.cluster.hold(true);
-            let seen = self.reads(step, &Missing(reason), None).await;
+            // A server that cannot use this session (9.6) still refuses the
+            // read. A server that can use it shows the gap on the same page.
+            let waiting = Step {
+                answer: Missing(reason),
+                ..step.clone()
+            };
+            let seen = self.answers(&waiting).await;
             self.cluster.hold(false);
             let error = seen.err();
             wrong.extend(error.map(|error| format!("while the other server is away: {error}")));
@@ -673,8 +745,10 @@ impl Stage {
                 if let ServerMessage::Refusal(refusal) = &message {
                     let refused = Refused(match refusal.reason {
                         Refusal::Refused => ReasonClass::Policy,
-                        Refusal::NotFound => ReasonClass::NotFound,
-                        Refusal::Busy { .. } | Refusal::Unavailable => ReasonClass::Unavailable,
+                        Refusal::NotFound | Refusal::NoView => ReasonClass::NotFound,
+                        Refusal::Busy { .. } | Refusal::NotSupported | Refusal::Unavailable => {
+                            ReasonClass::Unavailable
+                        }
                         Refusal::Limit { .. } => ReasonClass::Budget,
                     });
                     if refused == *expected {
@@ -959,9 +1033,7 @@ fn outer(shape: &Described, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) 
         exports.push(format!("{name}: call_{name}(s)"));
     }
     if shape.exports.iter().any(|export| export.name == "[UI]") {
-        // `{s.inner}` alone shows nothing for a field that can be absent.
-        let page = "<main>{s.inner === undefined ? null : <div>{s.inner}</div>}</main>";
-        exports.push(format!("[UI]: {page}"));
+        exports.push("[UI]: <main>{s.inner}</main>".to_owned());
     }
     format!(
         r#"import {{ handler, type InstanceRef, once, pattern, type PatternState, UI, type Verb }}

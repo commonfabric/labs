@@ -1,0 +1,151 @@
+{
+  "schema": {
+    "name": "Event",
+    "revision": 9
+  },
+  "id": "evt_0003",
+  "session": "ses_7f3a",
+  "position": 3,
+  "time": 1797238803000,
+  "turn": "turn_1",
+  "run": "run_1",
+  "kind": "decision",
+  "body": {
+    "check": "ceiling",
+    "subject": {
+      "outcome_part": {
+        "call": "run_1:resp_1:0",
+        "index": 0
+      }
+    },
+    "verdict": "allowed",
+    "raw": {
+      "labels": [
+        {
+          "role": "value",
+          "label": {
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
+            "integrity": [
+              {
+                "authored_by": {
+                  "sender": "did:key:z6MkAda"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "role": "ceiling",
+          "label": {
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
+            "integrity": []
+          }
+        }
+      ]
+    }
+  },
+  "labels": {
+    "conversation": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          }
+        ]
+      ],
+      "integrity": [
+        {
+          "prompt_slot_influence": {
+            "role": "direct-command",
+            "kernel_name": "harness",
+            "surface": "console",
+            "subject": "did:key:z6MkAda",
+            "event_id": "capture-4412",
+            "slot_digest": [
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17
+            ],
+            "value_digest": [
+              163,
+              153,
+              47,
+              151,
+              168,
+              104,
+              150,
+              26,
+              32,
+              108,
+              92,
+              196,
+              17,
+              10,
+              97,
+              133,
+              144,
+              6,
+              172,
+              54,
+              250,
+              145,
+              61,
+              52,
+              151,
+              123,
+              11,
+              140,
+              18,
+              235,
+              231,
+              43
+            ],
+            "snapshot_digest": null,
+            "target_path": null
+          }
+        }
+      ]
+    }
+  }
+}

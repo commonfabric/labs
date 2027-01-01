@@ -28,7 +28,7 @@ use commonfabric_core_store::{
 
 use super::{
     OutboxCheck, OutboxRequest, OutboxResponse, RequestId, Role, SinkId, SpaceRoles,
-    current_labels, idempotency_key, role, source_label,
+    current_labels, idempotency_key, role,
 };
 
 type Id = [u8; 32];
@@ -454,6 +454,7 @@ fn decode(
     if fields.len() == 1
         && let Some(written) = object(&text)
         && let Some(inner) = field(&written, "text")
+        && (written.len() == 1 || written.len() == 2 && field(&written, "calls").is_some())
     {
         text = string(inner)?;
         fields = written;
@@ -521,6 +522,19 @@ fn decode(
         _ => return None,
     };
     Some(Reply { text, calls })
+}
+
+/// A dialog compares plain labels. It refuses unbound deadlines and exchange
+/// clauses instead of dropping a condition from the comparison.
+fn source_label(labels: &LabelStore, class: LabelClassId) -> Option<Label> {
+    let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+    if !label.exchange_units().is_empty() {
+        return None;
+    }
+    Some(Label {
+        confidentiality: label.confidentiality().to_vec(),
+        integrity: label.integrity().to_vec(),
+    })
 }
 
 /// The exclusive writer is held from snapshot through submission. Only label
@@ -780,30 +794,31 @@ impl Turn<'_, '_> {
     }
 
     fn allowed(&self, dest: Destination, class: LabelClassId, external: bool) -> Result<bool> {
-        let label = self.label(class)?;
-        let Some(sink) = self.check.sinks.get(&dest.sink) else {
+        let mut senders = super::Senders::new(self.check.sinks, self.outbox.store())?;
+        let value = senders.labels.label(class).ok_or_else(invalid)?.clone();
+        let Some(sink) = senders.sink(&dest.sink) else {
             return Ok(false);
         };
-        Ok(dest.expires_at_ms > self.event.admitted_at_ms
-            && sink.sink_id == dest.sink
+        let now = self.event.admitted_at_ms;
+        Ok(dest.expires_at_ms > now
             && (!external || !sink.repeatable)
             && !sink.integrity.iter().any(IntegrityAtom::is_of_one_value)
-            && sink.fits(&label)
-            && super::authorized(
-                &SpaceRoles::new(self.outbox.store().members()),
-                self.dialog.principal,
-            ))
+            && senders.admits(self.dialog.principal, Role::Writer)
+            && senders.may_send(sink, self.dialog.principal, &value, now))
     }
 
     fn enqueue(&mut self, dest: Destination, row: Id, payload: Vec<u8>, class: LabelClassId) {
         self.requests.push(OutboxRequest {
             sink_id: dest.sink,
+            person: self.dialog.principal,
             site: dest.site,
             ordinal: 0,
             payload_bytes: payload,
+            replay_key: Vec::new(),
             request_label: class,
-            branch_label: class,
             expires_at_ms: dest.expires_at_ms,
+            response_role: None,
+            response_plan: None,
             response_target: EventTarget {
                 instance: self.dialog.instance,
                 handler: dest.receiver,

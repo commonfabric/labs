@@ -1,12 +1,12 @@
 //! Publishes committed root images to readers of the same principal.
 
 use super::*;
-use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish, wish::Root as _};
+use commonfabric_core_exec::{Datum, Refusal, RowKey, VerifiedPlan, World, wish, wish::Root as _};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
 use super::composition::SpaceAccess;
-use crate::lifecycle::chain::Verified;
+use crate::{directory::application::Askers, lifecycle::chain::Verified};
 use std::{
     sync::{Mutex, RwLock},
     time::Instant,
@@ -61,15 +61,28 @@ pub(crate) struct Homes {
     snapshots: Arc<RwLock<BTreeMap<[u8; 32], Home>>>,
     pub(crate) heads: Arc<HeadTable>,
     pub(crate) closed: ClosedSpaces,
-    /// The wishes for another type than the one on offer. The log names each
-    /// once, because a page finds the same one at every refresh.
+    /// The wishes for another type than the one on offer, and those with a field
+    /// whose required integrity nothing checks. The log names each once, because
+    /// a page finds the same one at every refresh.
     pub(crate) misfits: Arc<Mutex<BTreeSet<wish::Misfit>>>,
+    /// Set for a read on a copy of its space, which has no homes.
+    copied: Option<commonfabric_core_store::binding::Copied>,
 }
 
 /// How many misfits the server remembers. Past it, the log can repeat one.
 const MISFITS: usize = 1024;
 
 impl Homes {
+    /// For a read on a copy of a space. It offers no home, and the copy notes
+    /// when a plan looks for one.
+    pub(crate) fn reading_copy(&self, copied: commonfabric_core_store::binding::Copied) -> Self {
+        Self {
+            misfits: self.misfits.clone(),
+            copied: Some(copied),
+            ..Default::default()
+        }
+    }
+
     fn report_misfits(&self, world: &mut World) {
         let known = self.misfits.clone();
         world.wishes.misfit = Some(std::rc::Rc::new(move |found| {
@@ -78,7 +91,7 @@ impl Homes {
                 known.clear();
             }
             if known.insert(found) {
-                diagnostics::misfit(found.plan, found.input);
+                diagnostics::misfit(found.plan, found.input, found.unchecked);
             }
         }));
     }
@@ -180,15 +193,23 @@ impl Homes {
         store: &mut Store,
     ) -> HostResult<()> {
         let mut labels = LabelStore::open(store)?;
+        self.prepare_labels_with(actor, auth, store, &mut labels)
+    }
+
+    /// Registers the classes that a wish can bring into this event.
+    pub(crate) fn prepare_labels_with(
+        &self,
+        actor: PrincipalId,
+        auth: Option<&Verified>,
+        store: &mut Store,
+        labels: &mut LabelStore,
+    ) -> HostResult<()> {
         let mut missing = Vec::new();
         let person = auth.and_then(Verified::read_home);
         for principal in [Some(actor), person].into_iter().flatten() {
             if let Some(home) = self.get(principal.0) {
                 for label in home.classes.values() {
-                    if (principal == actor
-                        || auth.is_some_and(|auth| auth.admits_read_label(label)))
-                        && class(&labels, label.clone()).is_err()
-                    {
+                    if class(labels, label.clone()).is_err() {
                         missing.push(label.clone());
                     }
                 }
@@ -232,8 +253,7 @@ impl Homes {
     ) -> Option<(PrincipalId, Arc<Snapshot>)> {
         let person = Self::person(own, auth, plan, parts)?;
         let root = self.get(person.0)?;
-        root.admits(|label| auth.admits_read_label(label))
-            .then_some((person, root))
+        Some((person, root))
     }
 
     /// Designates the home that `plan` reads. `parts` holds what its parts look
@@ -247,6 +267,16 @@ impl Homes {
         world: &mut World,
     ) -> WishInputs {
         self.report_misfits(world);
+        if let Some(copied) = &self.copied
+            && plan
+                .inputs
+                .values()
+                .filter_map(|input| input.wish.as_ref())
+                .chain(parts.iter().map(|lookup| &lookup.wish))
+                .any(|wish| wish.source == WishSource::Home)
+        {
+            copied.refuse(commonfabric_core_store::binding::Refused::Missing("a home"));
+        }
         let address = address(actor);
         let covered = verified.is_none_or(|v| v.covers(&actor.0));
         let waits = self.waits(actor.0);
@@ -288,7 +318,15 @@ impl Homes {
             let root = found.map(|(_, root)| root);
             let waits = root.is_none() && self.waits(person.0);
             if let Some(root) = &root {
-                world.wishes.designate(address, root.clone());
+                world.wishes.designate(
+                    address,
+                    Arc::new(SessionRoot {
+                        root: root.clone(),
+                        auth: auth.clone(),
+                        direct: None,
+                        reader: Some(person),
+                    }),
+                );
             } else if waits {
                 world.wishes.close(address, person.0);
             }
@@ -302,8 +340,7 @@ impl Homes {
             }
         }
         if let Some(root) = own
-            && verified
-                .is_none_or(|v| v.owner_metadata() && root.admits(|label| v.admits_label(label)))
+            && verified.is_none_or(Verified::owner_metadata)
         {
             world.wishes.designate(address, root.clone());
             return WishInputs {
@@ -415,7 +452,7 @@ impl WishInputs {
         wish: &WishSpec,
     ) -> ([u8; 32], Option<&'a Arc<Snapshot>>) {
         match wish.source {
-            WishSource::Space => (roots.space, roots.local.get(&actor.principal.0)),
+            WishSource::Space => (roots.space, roots.local_root(actor)),
             WishSource::Home => {
                 let root = self.home(&wish.name);
                 let profile = self.profile.as_ref().map(|(_, profile)| profile);
@@ -593,7 +630,7 @@ enum SnapshotRows {
     },
     Resident {
         root: Arc<image::Root>,
-        reader: Reader,
+        reader: Box<Reader>,
         relations: BTreeSet<RelationId>,
         // The plan's defaults and the root's bound values for singletons that
         // have no row yet.
@@ -657,6 +694,25 @@ fn class_counts(
         }
     }
     Ok(counts)
+}
+
+/// The relations that an export reads if its inputs have one of these columns.
+fn reads_with<'a>(
+    plan: &ExecutablePlan,
+    id: ViewId,
+    instances: impl Iterator<Item = &'a BTreeMap<InputId, FieldUse>> + Clone,
+) -> BTreeSet<RelationId> {
+    let inputs = &plan.views[&id].inputs;
+    let mut reads = demand::collections(plan, inputs.iter().cloned());
+    reads.extend(calls::read_by(plan, id));
+    for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
+        if let ViewInput::Binding { input } = dependency {
+            let columns = instances.clone().filter_map(|inputs| inputs.get(&input));
+            reads.extend(columns.map(|f| f.relation));
+        }
+    }
+    demand::include_targets(plan, &mut reads);
+    reads
 }
 
 fn plan_exports_instance_handles(plan: &ExecutablePlan) -> bool {
@@ -800,23 +856,88 @@ pub(crate) struct Snapshot {
     rows: SnapshotRows,
 }
 
-impl Snapshot {
-    fn admits(&self, allows: impl Fn(&Label) -> bool) -> bool {
-        if let SnapshotRows::Resident { reader, .. } = &self.rows
-            && let Some(directory) = &reader.selection.directory
-            && !directory
-                .reference_labels(reader.principal)
-                .iter()
-                .all(|shape| {
-                    let label = shape.as_ref().and_then(|s| portable_shape(s).ok());
-                    label.is_some_and(|l| allows(&l))
-                })
-        {
-            return false;
-        }
-        self.classes.values().all(allows)
+/// Whether `row` belongs to the dynamic Home of `person` that `policy` names.
+fn of_home(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    policy: &BrowserPolicy,
+    person: PrincipalId,
+    row: &image::Row,
+) -> bool {
+    let scope = plan.relations[&relation].scope;
+    if calls::caller(plan, relation).is_some() {
+        return calls::belongs(scope, row, &policy.instance, person);
     }
+    let partition = match scope {
+        Scope::PerSpace => 0,
+        _ => policy.partition,
+    };
+    row.owner == crate::directory::application::owner(policy.instance, person.0, scope)
+        && row.partition == partition
+}
 
+/// A session can know that a call was made without being able to read its
+/// result. Keep the distinction when a wish uses the session's view of a root.
+fn unread_calls(
+    plan: &ExecutablePlan,
+    rows: &[ConfirmedRow],
+    outside: &BTreeSet<u32>,
+) -> BTreeMap<RowKey, bool> {
+    if outside.is_empty() || !calls::any(plan) {
+        return BTreeMap::new();
+    }
+    let states = rows
+        .iter()
+        .filter(|r| calls::caller(plan, r.relation).is_some())
+        .map(|ConfirmedRow { relation, row }| {
+            let id = Id::from_bytes(row.id);
+            (
+                RowKey {
+                    relation: *relation,
+                    id,
+                },
+                calls::classes(row),
+            )
+        });
+    let states = BTreeMap::from_iter(states);
+    calls::unread(states.iter(), outside)
+}
+
+/// A dynamic Home has no configured installation to bind its reader policies.
+/// Keep those class numbers local to this snapshot, beyond the row classes.
+fn dynamic_classes(
+    plan: &ExecutablePlan,
+    actor: PrincipalId,
+    labels: &LabelStore,
+    policy: &mut BrowserPolicy,
+    rows: &[ConfirmedRow],
+) -> HostResult<BTreeMap<u32, Label>> {
+    policy.bindings.clear();
+    policy.floors.clear();
+    let mut classes = table(labels, policy, rows)?;
+    let name = subject(actor);
+    for (&id, def) in &plan.policies {
+        // A missing roster leaves the policy unresolved at the read.
+        let Ok(shape) = confidentiality(def, &name) else {
+            continue;
+        };
+        let class = if shape == Label::default() {
+            0
+        } else {
+            let class = labels.next_class(policy.bindings.len())?;
+            classes.insert(class, shape);
+            class
+        };
+        policy.bindings.insert(id, class);
+        let floors = checked(integrity_floor(&def.integrity, &name))?;
+        if !floors.is_empty() {
+            policy.floors.insert(id, floors);
+        }
+    }
+    Ok(classes)
+}
+
+impl Snapshot {
     /// Binds the dynamic Home to the same sequenced image as local readers.
     pub(super) fn dynamic(
         core: &commonfabric_core_exec::space_instance::SpaceInstance,
@@ -851,19 +972,14 @@ impl Snapshot {
             if def.scope == Scope::PerSession {
                 continue;
             }
-            let owner = crate::directory::application::owner(policy.instance, id, def.scope);
-            let partition = if def.scope == Scope::PerSpace {
-                0
-            } else {
-                policy.partition
-            };
             let source = image
                 .sequenced()
                 .relation(key(plan, relation))
                 .ok_or("Missing Home relation")?;
             for slot in source.slots() {
-                let header = source.row_header(slot).ok_or("Missing Home row")?;
-                if header.owner == owner && header.partition == partition {
+                let header =
+                    calls::header(plan, relation, source, slot).ok_or("Missing Home row")?;
+                if of_home(plan, relation, &policy, actor, &header) {
                     rows.push(confirmed_row(
                         relation,
                         source.unindexed_row(slot).ok_or("Unreadable Home row")?,
@@ -885,7 +1001,7 @@ impl Snapshot {
             return Ok(None);
         }
         let pos = image.sequenced().positions();
-        let classes = table(&labels, &policy, &rows)?;
+        let classes = dynamic_classes(plan, actor, &labels, &mut policy, &rows)?;
         let externals = snapshot_externals_from_rows(store, plan, &rows, Some(id))?;
         let snapshot = Snapshot {
             space: id,
@@ -954,25 +1070,16 @@ impl Snapshot {
             if key.lineage != plan.header.lineage {
                 continue;
             }
-            let Some(def) = plan.relations.get(&key.relation) else {
+            if !plan.relations.contains_key(&key.relation) {
                 continue;
-            };
-            let owner = crate::directory::application::owner(instance, space, def.scope);
+            }
             let Some(source) = image.relation(key) else {
                 continue;
             };
             let row = source
                 .slot(&id)
                 .and_then(|slot| source.unindexed_row(slot))
-                .filter(|r| {
-                    r.owner == owner
-                        && r.partition
-                            == if def.scope == Scope::PerSpace {
-                                0
-                            } else {
-                                policy.partition
-                            }
-                });
+                .filter(|row| of_home(plan, key.relation, &policy, PrincipalId(space), row));
             if let Some(index) = rows
                 .iter()
                 .position(|e| e.relation == key.relation && e.row.id == id)
@@ -1011,7 +1118,7 @@ impl Snapshot {
             assets: self.assets.clone(),
             hash: self.hash,
             identity: store.space_identity()?,
-            classes: table(labels, &policy, &rows)?,
+            classes: dynamic_classes(plan, PrincipalId(space), labels, &mut policy, &rows)?,
             externals: snapshot_externals_from_rows(store, plan, &rows, Some(space))?,
             policy,
             rows: SnapshotRows::Dynamic {
@@ -1134,9 +1241,11 @@ impl Snapshot {
             .transpose()
             .map_err(|_| Refusal::Refused)?;
         let mut classes = BTreeMap::from([(0, labels.public())]);
+        let mut outside = BTreeSet::new();
         for (&id, label) in &self.classes {
             let mut shape = FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Refused)?;
             if !admits(&shape) {
+                outside.insert(id);
                 shape = crate::directory::application::nobody()
                     .try_into()
                     .map_err(|_| Refusal::Refused)?;
@@ -1154,8 +1263,13 @@ impl Snapshot {
                 defaults,
                 ..
             } => {
-                let mut rows = world::rows(root, &plan, reader.clone(), relations.iter().copied())
-                    .map_err(|_| Refusal::Refused)?;
+                let mut rows = world::rows(
+                    root,
+                    &plan,
+                    reader.as_ref().clone(),
+                    relations.iter().copied(),
+                )
+                .map_err(|_| Refusal::Refused)?;
                 rows.extend(defaults.iter().cloned());
                 if let Some((directory, _)) = &inputs {
                     directory
@@ -1165,12 +1279,14 @@ impl Snapshot {
                 rows
             }
         };
+        let unread = unread_calls(&plan, &rows, &outside);
         let mut world = client::materialize(&policy, &plan, rows, labels, &classes)?;
         if let Some((directory, reader)) = &inputs {
             directory
                 .apply_references(&plan, *reader, &mut world, labels)
                 .map_err(|_| Refusal::Refused)?;
         }
+        world.unread_states = unread.into();
         Ok(world)
     }
 }
@@ -1257,27 +1373,27 @@ impl Roots {
         })
     }
 
-    /// The labels that the session may read here: as itself, or as the person
-    /// whom it reads for, within the bound of that grant (IDENT-24).
+    /// The labels that the session's profile or the person whom it reads for may
+    /// read here (IDENT-24). A handler keeps the profile's own authority.
+    /// The other person's authority always comes with the grant's limit.
     pub(super) fn admits(
         &self,
         actor: ActingSession,
         labels: &LabelStore,
         time: u64,
-    ) -> impl Fn(&FactoredLabel) -> bool + use<'_> {
-        let clearance = |reader| crate::describe::clearance_at(reader, labels, time);
-        let own = clearance(actor.principal);
-        let person = self
-            .reader(actor)
-            .map(clearance)
-            .zip(self.sessions.get(&actor.id));
-        move |label| {
-            own.allows(label)
-                || person.as_ref().is_some_and(|(person, auth)| {
-                    person.allows(label)
-                        && portable_shape(label).is_ok_and(|l| auth.admits_read_label(&l))
-                })
-        }
+    ) -> impl Fn(&FactoredLabel) -> bool + use<> {
+        let own = crate::describe::clearance_at(actor.principal, labels, time, None);
+        let granted = self.reader(actor).map(|person| {
+            let grant = self.sessions[&actor.id].reading_as(person, self.space, &self.roles);
+            let principal = commonfabric_core_kernel::make_principal(time, &grant.facts);
+            commonfabric_core_kernel::Clearance::new(
+                &principal,
+                &[],
+                labels.position(),
+                grant.limit.as_ref(),
+            )
+        });
+        move |label| own.allows(label) || granted.as_ref().is_some_and(|c| c.allows(label))
     }
 
     /// Whether the session may know of an instance.
@@ -1288,9 +1404,20 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        store
-            .read_accounted(|snapshot| Ok(self.sees_in(actor, snapshot, labels, instance)))
+        self.visibility(actor, store, labels, instance)
             .unwrap_or(false)
+    }
+
+    /// An unreadable existence label leaves visibility unknown. A page deciding
+    /// whether it may open a part needs to distinguish that from a denial.
+    pub(super) fn visibility(
+        &self,
+        actor: ActingSession,
+        store: &Store,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> Option<bool> {
+        self.admits_instance(actor, labels, store.instance_label(instance).ok()?)
     }
 
     /// Checks the same instance visibility against the snapshot of a writer turn.
@@ -1301,20 +1428,81 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        let Ok(class) = snapshot.instance_label(instance) else {
-            return false;
+        snapshot
+            .instance_label(instance)
+            .ok()
+            .and_then(|class| self.admits_instance(actor, labels, class))
+            .unwrap_or(false)
+    }
+
+    fn admits_instance(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        class: Option<commonfabric_core_store::LabelClassId>,
+    ) -> Option<bool> {
+        let Some(class) = class else {
+            return Some(true);
         };
-        class.is_none_or(|class| {
-            labels
-                .label(class)
-                .and_then(|label| labels.dictionary().resolve(label).ok())
-                .is_some_and(self.admits(actor, labels, crate::lifecycle::now() / 1000))
-        })
+        let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+        let auth = self.sessions.get(&actor.id);
+        let permits = |reader, limit: Option<ReadLimit>| {
+            crate::describe::clearance(reader, labels, limit.as_ref()).allows(label)
+        };
+        Some(
+            permits(actor.principal, self.limit(actor))
+                || self.reader(actor).is_some_and(|person| {
+                    permits(
+                        person,
+                        auth.and_then(|auth| {
+                            auth.reading_as(person, self.space, &self.roles).limit
+                        }),
+                    )
+                }),
+        )
+    }
+
+    /// Checks an input of a wrapper under each person's own clearance and
+    /// read bound. A grant cannot widen the session's own clearance (IDENT-24).
+    pub(super) fn path_reader(
+        &self,
+        actor: ActingSession,
+        time: u64,
+    ) -> crate::resolve::PathReader<'_> {
+        let person = self.current_person(actor);
+        let grant = self.reader(actor);
+        let auth = self.sessions.get(&actor.id);
+        let admits = move |person| {
+            let limit = self.limit(actor);
+            Box::new(move |label: &Label, labels: &LabelStore| {
+                FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
+                    if let Some(auth) = auth.filter(|a| a.has_read_grant()) {
+                        let direct = self.direct_reader(actor, auth).filter(|p| *p == person);
+                        return check_local_shapes(
+                            auth,
+                            direct,
+                            grant.filter(|p| *p == person),
+                            labels,
+                            time,
+                            std::iter::once(Some(&shape)),
+                        )
+                        .is_ok();
+                    }
+                    crate::describe::clearance_at(person, labels, time, limit.as_ref())
+                        .allows(&shape)
+                })
+            })
+        };
+        let mut reader = crate::resolve::PathReader::new(subject(person), admits(person));
+        if let Some(owner) = grant.filter(|p| *p != person) {
+            reader = reader.with_grant(subject(owner), admits(owner));
+        }
+        reader
     }
 
     /// The person whom a policy names as the current one: the actor, or the person
     /// that the session reads for if the actor may not read here.
-    pub(super) fn current_person(&self, actor: ActingSession) -> PrincipalId {
+    fn current_person(&self, actor: ActingSession) -> PrincipalId {
         let auth = self.sessions.get(&actor.id);
         if role(actor.principal, &self.roles).is_some_and(Role::can_read)
             && auth.is_none_or(|auth| auth.admits_space(&self.roles))
@@ -1322,6 +1510,18 @@ impl Roots {
             return actor.principal;
         }
         self.reader(actor).unwrap_or(actor.principal)
+    }
+
+    /// The people whose access the requests of a page can have.
+    pub(super) fn askers(&self, actor: ActingSession) -> Askers {
+        let session = self.sessions.get(&actor.id);
+        Askers::of(
+            actor.principal,
+            session,
+            self.space,
+            self.roles.clone(),
+            None,
+        )
     }
 
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {
@@ -1363,10 +1563,13 @@ impl Roots {
                 )
                 .map(|(p, _)| p)
         }) {
-            let fact = Atom::User(subject(person));
-            policy.access.facts.push(fact.clone());
-            policy.access.display.push(fact);
+            policy.access.granted = Some(auth.reading_as(person, self.space, &self.roles));
         }
+    }
+
+    /// The limit that the session states for what it reads here.
+    pub(super) fn limit(&self, actor: ActingSession) -> Option<ReadLimit> {
+        self.sessions.get(&actor.id)?.limit(self.space, &self.roles)
     }
 
     // A grant for the home must never enlarge access to the consumer's
@@ -1398,6 +1601,32 @@ impl Roots {
             && auth.admits_space(&self.roles)
             && role(actor.principal, &self.roles).is_some_and(Role::can_read))
         .then_some(actor.principal)
+    }
+
+    /// Checks the rows of `projection` against the limits of the session. A
+    /// state of a call outside them is no reason to refuse the other rows. The
+    /// evaluations of this session do not find it.
+    pub(super) fn check_projection(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        projection: &mut world::Projection,
+    ) -> HostResult<()> {
+        projection.world.unread_states = Default::default();
+        if !self.has_read_grant(actor) {
+            return Ok(());
+        }
+        self.check_local(actor, labels, projection.row_classes().into_iter())?;
+        let states = projection.states.values();
+        let used: BTreeSet<_> = states.flat_map(|c| [c.existence, c.output]).collect();
+        let outside: BTreeSet<_> = (used.into_iter())
+            .filter(|&id| {
+                self.check_local(actor, labels, std::iter::once(id))
+                    .is_err()
+            })
+            .collect();
+        projection.world.unread_states = calls::unread(projection.states.iter(), &outside).into();
+        Ok(())
     }
 
     pub(super) fn check_shapes<'a>(
@@ -1448,6 +1677,17 @@ impl Roots {
         self.designate(actor, plan, world)
     }
 
+    /// The main page of this space as the session reads it: with its own role, or
+    /// for the person who lets it read as that person (IDENT-24). A limit that the
+    /// readers of the space exceed leaves none (IDENT-17), as it does for a page.
+    pub(super) fn local_root(&self, actor: ActingSession) -> Option<&Arc<Snapshot>> {
+        let auth = self.sessions.get(&actor.id);
+        self.local
+            .get(&actor.principal.0)
+            .filter(|_| auth.is_none_or(|auth| auth.admits_space(&self.roles)))
+            .or_else(|| self.local.get(&self.reader(actor)?.0))
+    }
+
     /// What the Homes that a page of this session can read offer now.
     pub(super) fn home_offers(&self, actor: ActingSession) -> [Option<Arc<Snapshot>>; 2] {
         let person = self.sessions.get(&actor.id).and_then(Verified::read_home);
@@ -1475,7 +1715,8 @@ impl Roots {
         world: &mut World,
     ) -> WishInputs {
         world.wishes.reset(self.space);
-        if let Some(root) = self.local.get(&actor.principal.0) {
+        let local = self.local_root(actor).cloned();
+        if let Some(root) = &local {
             let source: Arc<dyn wish::Root> = match self.sessions.get(&actor.id) {
                 Some(auth) if auth.has_read_grant() || auth.bounded() => Arc::new(SessionRoot {
                     root: root.clone(),
@@ -1496,7 +1737,7 @@ impl Roots {
             &[],
             world,
         );
-        inputs.local = self.local.get(&actor.principal.0).cloned();
+        inputs.local = local;
         inputs
     }
 
@@ -1616,21 +1857,11 @@ impl BrowserBindings {
                 .any(|(_, asset)| asset.wishes().any(|wish| wish.source == WishSource::Space))
     }
 
-    fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
-        let inputs = &plan.views[&id].inputs;
-        let mut reads = demand::collections(plan, inputs.iter().cloned());
-        for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
-            if let ViewInput::Binding { input } = dependency {
-                reads.extend(
-                    self.installations
-                        .values()
-                        .filter(|s| s.lineage == plan.header.lineage)
-                        .filter_map(|s| s.inputs.get(&input).map(|f| f.relation)),
-                );
-            }
-        }
-        demand::include_targets(plan, &mut reads);
-        reads
+    /// The relations that an export reads for any instance of its pattern.
+    pub(super) fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
+        let instances = self.installations.values();
+        let same = instances.filter(|s| s.lineage == plan.header.lineage);
+        reads_with(plan, id, same.map(|s| &s.inputs))
     }
 
     fn latest_write(&self, plan: &ExecutablePlan, reads: &BTreeSet<RelationId>) -> u64 {
@@ -1644,7 +1875,7 @@ impl BrowserBindings {
 
     /// Reads the space's root, unless this build refuses its plan. Such a root
     /// publishes nothing.
-    fn published_root(&self, store: &Store) -> HostResult<Option<Instance>> {
+    pub(super) fn published_root(&self, store: &Store) -> HostResult<Option<Instance>> {
         let root = store.read(|s| s.root_instance())?;
         Ok(root.filter(|root| !self.assets.refused.contains_key(&root.plan)))
     }
@@ -1656,20 +1887,7 @@ impl BrowserBindings {
         plan: &ExecutablePlan,
         instance: [u8; 32],
     ) -> HostResult<()> {
-        let mut relations = plan
-            .interface
-            .outputs
-            .keys()
-            .flat_map(|&id| self.export_reads(plan, id))
-            .collect::<BTreeSet<_>>();
-        relations.extend(
-            self.installations
-                .get(&instance)
-                .ok_or("Missing export provider")?
-                .inputs
-                .values()
-                .map(|f| f.relation),
-        );
+        let relations = self.export_relations(plan, instance, plan.interface.outputs.keys())?;
         world::promote(
             &self.publication.dependencies,
             image,
@@ -1677,6 +1895,25 @@ impl BrowserBindings {
             plan,
             relations,
         )
+    }
+
+    /// The relations that some exports of an instance read, and those of its inputs.
+    pub(super) fn export_relations<'a>(
+        &self,
+        plan: &ExecutablePlan,
+        instance: [u8; 32],
+        exports: impl IntoIterator<Item = &'a ViewId>,
+    ) -> HostResult<BTreeSet<RelationId>> {
+        let state = self.installations.get(&instance);
+        let inputs = &state.ok_or("Missing export provider")?.inputs;
+        // A page asks this for each instance that it shows, so the other
+        // instances of the space are not searched.
+        let mut relations = exports
+            .into_iter()
+            .flat_map(|&id| reads_with(plan, id, std::iter::once(inputs)))
+            .collect::<BTreeSet<_>>();
+        relations.extend(inputs.values().map(|f| f.relation));
+        Ok(relations)
     }
 
     /// Offers what the root of the space exports at this commit. The rows that
@@ -1774,18 +2011,12 @@ impl BrowserBindings {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
             }
-            let Some(policy) = self.input_policy(
-                *instance.id.as_bytes(),
-                plan,
-                labels,
-                ActingSession {
-                    id: SessionId(0),
-                    principal,
-                },
-                0,
-                true,
-            )?
-            else {
+            let actor = ActingSession {
+                id: SessionId(0),
+                principal,
+            };
+            let policy = self.base_policy(*instance.id.as_bytes(), labels, actor, 0, None);
+            let Some(policy) = self.input_policy(policy, plan, labels, actor, true)? else {
                 continue;
             };
             let prior = previous
@@ -1826,7 +2057,7 @@ impl BrowserBindings {
             }
             let rows = SnapshotRows::Resident {
                 root: root.clone(),
-                reader,
+                reader: Box::new(reader),
                 relations: relations.clone(),
                 defaults,
                 classes: counts,
@@ -1928,17 +2159,78 @@ fn local_admission(
             &make_principal(time, &[Atom::User(subject(p))]),
             &[],
             position,
+            auth.limit_as(p).as_ref(),
         )
     };
     let direct = direct.map(clearance);
     let delegated = reader.map(clearance);
     move |shape| {
-        let label = portable_shape(shape)?;
-        let own = direct.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_label(&label);
-        let via_person =
-            delegated.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_read_label(&label);
+        portable_shape(shape)?;
+        let own = direct.as_ref().is_some_and(|c| c.allows(shape));
+        let via_person = delegated.as_ref().is_some_and(|c| c.allows(shape));
         Ok(own || via_person)
     }
+}
+
+/// A session reads for a person whose Home has a call with a label outside the
+/// session's limit. Other rows keep their own labels.
+#[test]
+fn a_home_distinguishes_a_withheld_call_from_a_withheld_result() {
+    let plan = super::tests::compile(
+        r#"
+import { handler, once, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface State { name: Default<string, "">; told: Default<number, 0> }
+const tell = handler<{ by: number }, State>(({ by }, s) => { s.told += by; });
+export default pattern((s: PatternState<State>) => {
+  const telling = tell(s);
+  const call = once(telling, s.name === "" ? undefined : { by: 1 });
+  return { name: s.name, pending: call.pending, telling };
+});
+"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("home.plan");
+    std::fs::write(&path, &plan.plan_bytes).unwrap();
+    let assets = Arc::new(PlanAssets::load(&[path]).unwrap());
+    let hash = PlanHash(plan.plan_hash);
+    let (calls, others): (Vec<_>, Vec<_>) = {
+        let plan = assets.entries[&hash].installed.verified();
+        let relations = plan.relations.keys().copied();
+        relations.partition(|&id| calls::caller(&plan, id).is_some())
+    };
+    let [call] = calls[..] else {
+        panic!("{calls:?}")
+    };
+    let row = |relation, existence, field, class| {
+        let mut row = image::Row {
+            id: [relation as u8; 32],
+            ..Default::default()
+        };
+        row.labels.existence = existence;
+        row.fields.insert(field, Stored::Bool(true));
+        row.field_labels.insert(field, class);
+        ConfirmedRow {
+            relation: RelationId(relation),
+            row,
+        }
+    };
+    let plan = assets.entries[&hash].installed.verified();
+    let rows = [row(call.0, 1, 11, 2), row(others[0].0, 0, 1, 3)];
+    let key = RowKey {
+        relation: call,
+        id: Id::from_bytes([call.0 as u8; 32]),
+    };
+    let limited = |outside: &[u32]| unread_calls(&plan, &rows, &outside.iter().copied().collect());
+    for (outside, known) in [
+        (&[2][..], true),
+        (&[1], false),
+        (&[1, 2], false),
+        (&[2, 3], true),
+    ] {
+        assert_eq!(limited(outside), [(key.clone(), known)].into());
+    }
+    assert!(limited(&[]).is_empty());
+    assert!(limited(&[3]).is_empty());
 }
 
 #[test]

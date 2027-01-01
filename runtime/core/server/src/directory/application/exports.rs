@@ -120,10 +120,10 @@ impl Basis {
     }
 }
 
-/// Gives a worker the reading state of one outside read, and restores the
-/// worker's own afterwards.
+/// Gives a space the reading state of one outside read, and restores its own
+/// afterwards.
 pub(in crate::directory) struct Isolated<'a> {
-    worker: &'a Worker,
+    notes: &'a ReadNotes,
     state: ReadingState,
 }
 
@@ -138,30 +138,30 @@ struct ReadingState {
 }
 
 impl ReadingState {
-    fn swap(&mut self, worker: &Worker) {
-        std::mem::swap(&mut self.held, &mut worker.held.borrow_mut());
-        std::mem::swap(&mut self.observed, &mut worker.observed.borrow_mut());
-        self.attempt.swap(worker);
-        std::mem::swap(&mut self.cuts, &mut worker.cuts.borrow_mut());
-        std::mem::swap(&mut self.sources, &mut worker.sources.borrow_mut());
-        std::mem::swap(&mut self.remote, &mut worker.remote.borrow_mut());
+    fn swap(&mut self, notes: &ReadNotes) {
+        std::mem::swap(&mut self.held, &mut notes.held.borrow_mut());
+        std::mem::swap(&mut self.observed, &mut notes.observed.borrow_mut());
+        self.attempt.swap(notes);
+        std::mem::swap(&mut self.cuts, &mut notes.cuts.borrow_mut());
+        std::mem::swap(&mut self.sources, &mut notes.sources.borrow_mut());
+        std::mem::swap(&mut self.remote, &mut notes.remote.borrow_mut());
     }
 }
 
 impl<'a> Isolated<'a> {
-    pub(in crate::directory) fn new(worker: &'a Worker, path: &[SpaceId]) -> Self {
+    pub(in crate::directory) fn new(notes: &'a ReadNotes, path: &[SpaceId]) -> Self {
         let mut state = ReadingState {
             held: path.to_vec(),
             ..Default::default()
         };
-        state.swap(worker);
-        Self { worker, state }
+        state.swap(notes);
+        Self { notes, state }
     }
 
     /// Takes what the read recorded so far, and releases its source turns.
     fn finish(self) -> ReadingState {
         let mut read = ReadingState::default();
-        read.swap(self.worker);
+        read.swap(self.notes);
         read.sources.clear();
         // This server does not read through a third one for a peer.
         read.attempt.busy.append(&mut read.remote.touched);
@@ -171,7 +171,7 @@ impl<'a> Isolated<'a> {
 
 impl Drop for Isolated<'_> {
     fn drop(&mut self) {
-        self.state.swap(self.worker);
+        self.state.swap(self.notes);
     }
 }
 
@@ -201,7 +201,7 @@ impl Shared {
         read: impl FnOnce(&SourceRead<'_>) -> T,
     ) -> HostResult<Option<T>> {
         let id = turn.id;
-        turn.slot.wake(self, id)?;
+        self.wake_as(&mut turn.slot, id, peer, None)?;
         let Some(live) = turn.slot.live.as_deref() else {
             return Ok(None);
         };
@@ -242,8 +242,8 @@ impl SourceRead<'_> {
         open_levels: usize,
     ) -> Option<Exports> {
         let read_at = crate::lifecycle::now();
-        let isolated = Isolated::new(&self.live.application, self.path);
-        self.live.application.remote.borrow_mut().exporting = true;
+        let isolated = Isolated::new(&self.live.notes, self.path);
+        self.live.notes.remote.borrow_mut().exporting = true;
         let mut audience = views::members_label(self.live);
         // An empty clause admits no one.
         if audience.confidentiality.iter().any(Vec::is_empty) {
@@ -257,7 +257,7 @@ impl SourceRead<'_> {
         let above = open_levels.max(self.path.len());
         let projected = self.project(owner, above, &installed, &audience, names, &mut missing);
         self.live
-            .application
+            .notes
             .foreign
             .borrow_mut()
             .retain(|(peer, ..), _| *peer != self.peer.id);
@@ -407,6 +407,7 @@ impl SourceRead<'_> {
             true,
             &mut LabelDictionary::new(),
             None,
+            self.peer.limit(live).as_ref(),
         )?;
         let trail = Trail::under(above, instance);
         let (nested, levels) = trail
@@ -414,6 +415,10 @@ impl SourceRead<'_> {
         let mut nested = nested?;
         // What did not fit was not opened.
         let levels = levels.min(trail.room());
+        let (session, display) = nested
+            .policy
+            .session(&nested.session, 0, &nested.labels)
+            .ok()?;
         let frame = nested.frame(installed.hash)?;
         let mut labels = LabelDictionary::new();
         let audience = labels.intern(audience.clone()).ok()?;
@@ -446,39 +451,39 @@ impl SourceRead<'_> {
                         &mut counters,
                     )
                     .ok()?;
-                let export = match export {
-                    Ok(export) => export,
+                let (datum, waiting) = match export {
+                    Ok(export) => (export.datum, false),
                     Err(Unreadable::Syncing(reason)) => {
-                        let reason = Datum::new(Value::Undefined, reason);
-                        let reason = commonfabric_core_exec::across::transfer_observing(
-                            &reason,
-                            &nested.labels,
-                            &mut labels,
-                            &audience,
-                        )
-                        .ok()?;
-                        // The peer gets the reason without a label.
-                        let known = labels.resolve(&reason.label).ok()?;
-                        return known
-                            .confidentiality_equivalent(labels.resolve(&audience).ok()?)
-                            .then_some(Err(Missing::Waiting));
+                        (Datum::new(Value::Undefined, reason), true)
                     }
                     Err(_) => return None,
                 };
+                // Check each part of the source field before it gets the
+                // receiving space's audience.
+                for clearance in [session.clearance(), &display] {
+                    if !commonfabric_core_exec::cfc::readable(&datum, clearance, &mut nested.labels)
+                        .ok()?
+                    {
+                        return None;
+                    }
+                }
                 let value = commonfabric_core_exec::across::transfer_observing(
-                    &export.datum,
+                    &datum,
                     &nested.labels,
                     &mut labels,
                     &audience,
                 )
                 .ok()?;
-                let field = Field::pack(&declaration.plan, &column.ty, &value, &labels).ok()?;
-                // A delegation can bound what its holder reads by label.
-                field
-                    .labels
-                    .iter()
-                    .all(|label| self.peer.verified.admits_label(label))
-                    .then_some(Ok(field))
+                if waiting {
+                    // A peer receives the reason without a label.
+                    let known = labels.resolve(&value.label).ok()?;
+                    return known
+                        .confidentiality_equivalent(labels.resolve(&audience).ok()?)
+                        .then_some(Err(Missing::Waiting));
+                }
+                Field::pack(&declaration.plan, &column.ty, &value, &labels)
+                    .ok()
+                    .map(Ok)
             })();
             match field.unwrap_or(Err(Missing::Unavailable)) {
                 Ok(field) => {

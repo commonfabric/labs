@@ -1,5 +1,5 @@
-//! What the binary gives the loop: the configuration's profiles and
-//! destinations, the factory of tool providers, and the machine's clock.
+//! What the binary gives the loop: the configuration's profiles,
+//! the factory of tool providers, and the machine's clock.
 
 use std::{
     collections::BTreeMap,
@@ -12,13 +12,11 @@ use harness_browsing::Browsing;
 use harness_external_tools::ExternalTools;
 use harness_fabric::Fabric;
 use harness_knowledge::Knowledge;
-use harness_loop::{BoxFuture, Clock, Destinations, Fault, Profiles, Provider, Providers};
+use harness_loop::{BoxFuture, Clock, Fault, Profiles, Provider, Providers};
 use harness_records::{
-    Boundary, Class, Destination, Digest, Label, Profile, ProfileName, ProviderEntry,
-    ProviderSource, SnapshotProfile, Timestamp,
+    Boundary, Class, Digest, Profile, ProfileName, ProviderEntry, ProviderSource, SnapshotProfile,
+    Timestamp,
 };
-
-use crate::configuration::DestinationLabels;
 
 /// The providers built into the binary, by the name a profile's entry
 /// states, which the capability description lists (RUN-2).
@@ -53,19 +51,9 @@ impl Profiles for NamedProfiles {
     }
 }
 
-/// The labels of destinations (AGENT-56).
-pub(crate) struct LabeledDestinations(pub(crate) DestinationLabels);
-
-impl Destinations for LabeledDestinations {
-    fn label(&self, destination: &Destination) -> Option<Label> {
-        self.0.label(destination)
-    }
-}
-
 /// Makes the provider of a profile's entry.
 pub(crate) struct ConfiguredProviders {
     pub(crate) work: PathBuf,
-    pub(crate) destinations: DestinationLabels,
     pub(crate) home: PathBuf,
     pub(crate) scripts: BTreeMap<String, Digest>,
 }
@@ -90,18 +78,11 @@ impl Providers for ConfiguredProviders {
     }
 
     fn provider(&self, entry: &ProviderEntry) -> Result<Arc<dyn Provider>, Fault> {
-        let destination = || {
-            entry
-                .destination
-                .as_ref()
-                .and_then(|d| self.destinations.label(d))
-        };
         match &entry.source {
             ProviderSource::ToolEndpoint(_) => Ok(Arc::new(ExternalTools::new(entry)?)),
-            ProviderSource::BuiltIn { provider, .. } if provider == "sandbox" => Ok(Arc::new(
-                harness_sandbox::Sandbox::new(entry, &self.work)?
-                    .with_release(destination().unwrap_or_default()),
-            )),
+            ProviderSource::BuiltIn { provider, .. } if provider == "sandbox" => {
+                Ok(Arc::new(harness_sandbox::Sandbox::new(entry, &self.work)?))
+            }
             ProviderSource::BuiltIn { provider, settings } if provider == "fabric" => {
                 Ok(Arc::new(Fabric::new(settings)?))
             }
@@ -109,7 +90,7 @@ impl Providers for ConfiguredProviders {
                 Ok(Arc::new(Knowledge::new(entry, &self.home, &self.work)?))
             }
             ProviderSource::BuiltIn { provider, .. } if provider == "browsing" => {
-                Ok(Arc::new(Browsing::new(entry, destination())?))
+                Ok(Arc::new(Browsing::new(entry)?))
             }
             ProviderSource::BuiltIn { provider, .. } if provider == "web" => {
                 Ok(Arc::new(harness_web::Web::new(entry)?))
@@ -192,6 +173,41 @@ impl Clock for SystemClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_misspelled_skills_provider_is_a_configuration_error() {
+        use harness_kit::{scenario::kit_base_profile, temp::TempDir};
+        use harness_records::ProfileChoice;
+        let root = TempDir::new("skills").unwrap();
+        let path = root.path().join("skills.json");
+        assert!(crate::run::profile_file(&path).is_err());
+        let mut profile = kit_base_profile().unwrap();
+        profile.skills = vec!["bread".into()];
+        profile.providers = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "skills",
+                "source": {"built_in": {"provider": "misspelled-skills"}},
+                "trust": "mediator",
+                "tools": ["read_skill_resource"],
+                "required": true
+            }))
+            .unwrap(),
+        ];
+        crate::private::write(&path, &serde_json::to_vec(&profile).unwrap()).unwrap();
+        let ProfileChoice::Inline(profile) = crate::run::profile_file(&path).unwrap() else {
+            panic!("expected an inline profile")
+        };
+        let providers = ConfiguredProviders {
+            home: root.path().join("home"),
+            work: root.path().join("work"),
+            scripts: BTreeMap::new(),
+        };
+        let Err(problem) = providers.provider(&profile.providers[0]) else {
+            panic!("accepted a misspelled provider")
+        };
+        assert_eq!(problem.class, Class::configuration());
+        assert!(problem.message.contains("misspelled-skills"));
+    }
 
     #[tokio::test]
     async fn system_clock_active_time_is_monotonic_and_wakes() {

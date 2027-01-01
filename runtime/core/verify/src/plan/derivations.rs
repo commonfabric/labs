@@ -194,8 +194,9 @@ impl Bound {
             || !effects.context.is_empty()
             || !reads.inputs.is_empty()
             || schema.runtime_reads[id.0 as usize].get();
-        // An overwrite also observes membership and the label of the
-        // previous field when the batch is admitted.
+        // An overwrite also observes membership when the batch is admitted, and
+        // the label of the previous field where the plan `observes_replaced` it.
+        // Counting that label for every field asks for no less than needed.
         for &relation in reads.relations.iter().chain(&effects.removes) {
             self.membership(schema.relation(relation)?);
         }

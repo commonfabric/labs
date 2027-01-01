@@ -157,6 +157,15 @@ impl Shared {
                     Source::Closed => return Ok(()),
                     Source::Elsewhere => Answer::refused(ReasonClass::Unavailable),
                 },
+                Delivered::Undecided(limits) => {
+                    tokio::select! {
+                        _ = self.stop.cancelled() => return Ok(()),
+                        () = self.word(&limits) => {
+                            admitted = slot;
+                            continue;
+                        }
+                    }
+                }
                 // A rate counts the events of one second.
                 Delivered::Full if !waited => {
                     waited = true;
@@ -278,6 +287,7 @@ impl Shared {
             return Ok(Delivered::Answered(answer));
         }
         let id = turn.id;
+        let previous_members = live.core.membership_position();
         let person = delivery.principal().0;
         // The rules and the views of the called pattern can read the caller's
         // Home as well, so it is loaded also for a verb that does not.
@@ -298,15 +308,14 @@ impl Shared {
             let space = spaces.get_mut(&id).ok_or(Busy)?;
             space.charge(delivery.principal(), cap, now())
         };
-        // The session stays open until the rules that the call causes have
-        // its limits.
         let maker = delivery.maker();
         let home = turn.slot.home(id);
         let mut delivered = None;
         let updated = turn.slot.update(|mut live| {
             let before = live.application.changed.as_ref().map(|c| c.0);
             // An event that waits for its rule's allowance keeps this session.
-            live.application.writer = maker.as_ref().map(Arc::downgrade).unwrap_or_default();
+            let open = maker.as_ref().filter(|peer| !peer.detached);
+            live.application.writer = open.map(Arc::downgrade).unwrap_or_default();
             let (mut live, reply) = live.receive_call(delivery, &self.policy, admitted, charge)?;
             live.application.writer = Weak::new();
             self.finish_sources(&mut live)?;
@@ -316,6 +325,8 @@ impl Shared {
             delivered = Some(reply);
             Ok(live)
         });
+        let updated =
+            updated.and_then(|()| self.finish_membership(id, &mut turn.slot, previous_members));
         // A Home that failed must not stay published.
         if home {
             self.publish_home(id, &mut turn.slot)?;

@@ -20,11 +20,12 @@ pub(super) struct Catalog {
 pub(super) fn effect(e: &Export) -> ToolEffect {
     if e.kind != ExportKind::Verb {
         ToolEffect::Read
-    } else if e
-        .effects
-        .iter()
-        .all(|s| matches!(s.as_str(), "read" | "write" | "create" | "remove"))
-    {
+    } else if e.effects.iter().all(|s| {
+        matches!(
+            s.as_str(),
+            "read" | "write" | "create" | "remove" | "send-internal"
+        )
+    }) {
         ToolEffect::Change
     } else {
         ToolEffect::External
@@ -615,6 +616,10 @@ mod tests {
     fn a_verb_with_an_effect_beyond_the_rows_is_external() {
         let mut order = verb("order", vec![]);
         assert_eq!(effect(&order), ToolEffect::Change);
+        order.effects.push("send-internal".into());
+        assert_eq!(effect(&order), ToolEffect::Change);
+        order.effects.push("send".into());
+        assert_eq!(effect(&order), ToolEffect::External);
         order.effects.push("fetch".into());
         assert_eq!(effect(&order), ToolEffect::External);
     }
