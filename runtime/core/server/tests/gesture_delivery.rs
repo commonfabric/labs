@@ -33,6 +33,8 @@ mod missed_changes;
 mod new_rows;
 #[path = "gesture_delivery/own_rows.rs"]
 mod own_rows;
+#[path = "gesture_delivery/paired_pages.rs"]
+mod paired_pages;
 #[path = "gesture_delivery/part_inputs.rs"]
 mod part_inputs;
 #[path = "gesture_delivery/private_conditions.rs"]
