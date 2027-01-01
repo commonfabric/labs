@@ -161,3 +161,31 @@ A signal is public, and only the key that sends it keeps it apart from a person.
   are, whatever their size. The index rounds nothing, adds no noise and waits
   for no minimum. It gives its owners the same counts as everyone else, and it
   links no signal to an owner of the pattern built.
+
+## CFC debt
+
+Signals are a prototype that cuts one corner of Contextual Flow Control. This
+section records the cut so that it can be paid down.
+
+**The intended policy.** Which person signaled for which listing is secret, and
+so is the day. Only the two counts for a listing are released, to every reader.
+A fuller policy would also hold back a count below a minimum, or add noise to
+it, so that a small count cannot point at one person.
+
+**The cut.** No label protects who signaled. A signal row is public, and the
+secret holds only because the client signs each signal with a key that it made
+for that one listing and uses for nothing else. The runtime enforces none of
+this: a client that signs with a person's own key publishes that person's
+signal, and the index cannot refuse it. `signal` counts in ordinary handler
+code, and the counts on a listing row carry no record of the rows they came
+from.
+
+**What real CFC would do.** Each person signals as themselves. The row is
+confidential to its sender, so one person counts once without a key made for the
+purpose, and nobody else reads it, the owners of the index included. An approved
+function counts the rows for a listing and releases the result, and the release
+names that function. Thresholds and noise belong in that function.
+
+**What CFC appears to lack for this.** A way for a pattern to release a count
+computed over rows that are confidential to many different people, each of whom
+agreed only to that count. Pull request #11761 plans that release.

@@ -92,6 +92,10 @@ interface Entry {
   kept: Default<number, 0>;
 }
 
+// CFC debt: a signal row is public. Who signaled stays secret only because the
+// client signs with a key made for the one listing. With real CFC the row
+// would be confidential to the person who sent it, and an approved function
+// would release the counts. The README's "CFC debt" section has the policy.
 /**
  * What one sender says about one listing. It holds plain values only, so a
  * handler looks one up without reading the others.
