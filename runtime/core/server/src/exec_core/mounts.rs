@@ -1493,6 +1493,7 @@ pub(crate) fn captured_world(
     let mut world = World {
         prediction_lists: None,
         issue_instance: parent.issue_instance,
+        unread_states: parent.unread_states.clone(),
         issues: None,
         lent: Default::default(),
         requests: Some(std::rc::Rc::new(commonfabric_core_exec::requests::Unsent)),
@@ -1669,7 +1670,13 @@ impl Source for EditorSource<'_, '_> {
                 .directory_links
                 .get(&self.actor.id)
                 .and_then(|l| l.columns())
-                .and_then(|c| c.lock().expect("session columns").get(&key).cloned())
+                .and_then(|c| {
+                    c.lock()
+                        .expect("session columns")
+                        .columns
+                        .get(&key)
+                        .cloned()
+                })
         } else {
             at.read(self.snapshot, self.actor.principal, scope, field)
                 .ok()?
@@ -1782,7 +1789,14 @@ impl Source for Windows<'_, '_, '_> {
                 .directory_links
                 .get(&read.actor.id)
                 .and_then(|link| link.columns())
-                .and_then(|values| values.lock().expect("session columns").get(&key).cloned())
+                .and_then(|values| {
+                    values
+                        .lock()
+                        .expect("session columns")
+                        .columns
+                        .get(&key)
+                        .cloned()
+                })
         } else {
             read.store
                 .read_accounted(|s| at.read(s, read.actor.principal, scope, field))
@@ -1907,8 +1921,20 @@ impl Source for Windows<'_, '_, '_> {
                 None,
             )
             .ok()?;
-        read.host
-            .compose_inputs(
+        // No browser holds the session fields of an instance drawn here. One can
+        // name the instance that an input leads to. This projection never goes
+        // back to the cache, which other sessions read.
+        let projection = &mut *guard;
+        let shown = read.host.show_fields(
+            read.actor.id,
+            &verified,
+            &policy,
+            None,
+            &mut projection.world,
+            &mut projection.dictionary,
+        );
+        let composed = shown.and_then(|()| {
+            read.host.compose_inputs(
                 &mut guard,
                 read.actor,
                 read.session,
@@ -1920,15 +1946,18 @@ impl Source for Windows<'_, '_, '_> {
                 None,
                 &trail.restart(*id.as_bytes()),
             )
-            .ok()?;
-        read.roots
-            .check_local(read.actor, read.labels, guard.classes.keys().copied())
-            .ok()?;
+        });
+        let checked = composed.and_then(|_| {
+            read.roots
+                .check_projection(read.actor, read.labels, &mut guard)
+        });
+        let expiry = guard.next_expiry(policy.time);
+        let (mut world, mut labels) = guard.into_parts();
+        checked.ok()?;
         self.demand
             .expiry
             .include(ProviderExpiry::plan(&verified, policy.time));
-        self.demand.expiry.include(guard.next_expiry(policy.time));
-        let (mut world, mut labels) = guard.into_parts();
+        self.demand.expiry.include(expiry);
         let (session, display) = policy.session(read.session, 0, &labels).ok()?;
         let homes = read.roots.attach(read.actor, &verified, &mut world);
         homes.track(

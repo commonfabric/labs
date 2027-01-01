@@ -533,6 +533,8 @@ export class RowClientHost {
   #inFlight: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
   #connected = false;
+  /** Whether the core sends the values of called instances (CLIENT-53). */
+  #calledValues = false;
   #restoringConnection = false;
   #lastSeq = 0n;
   #sessionId?: string;
@@ -1520,6 +1522,8 @@ export class RowClientHost {
             wait = result.wait;
             this.#held.push({ wait, run, end });
             observer?.waiting(true);
+            // A signed press is signed again when it comes back.
+            if (entered && this.#pressed === entered) this.#pressed = earlier;
             return this.#apply(result);
           }
           // A guest needs the outcome even when the page omits its notice.
@@ -2095,6 +2099,20 @@ export class RowClientHost {
       return;
     }
     if (reason !== "positionReset") this.#pending.nextSession();
+    const calledValues = welcome?.offers?.includes("called-values") === true;
+    if (calledValues !== this.#calledValues) {
+      this.#calledValues = calledValues;
+      this.#enqueue(() => {
+        const control = new FrameWriter();
+        control.messageKind(0x48);
+        control.u8(calledValues ? 1 : 0);
+        return this.#enter(
+          "deliver",
+          () => core.deliver(control.finishMessage()),
+          () => {},
+        );
+      });
+    }
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {
       // A sequence gap or a position reset keeps the socket session. Only

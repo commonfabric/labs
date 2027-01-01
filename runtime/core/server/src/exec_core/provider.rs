@@ -108,7 +108,7 @@ impl projection::Read<'_> {
             None,
         )?;
         self.roots
-            .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
+            .check_projection(self.actor, self.labels, projection)?;
         let world = &projection.world;
         let dictionary = &mut projection.dictionary;
         let address =
@@ -1247,8 +1247,7 @@ impl BrowserBindings {
             trail,
         )?;
         let (source, worlds) = guard.split();
-        self.roots
-            .check_local(actor, labels, source.classes.keys().copied())?;
+        self.roots.check_projection(actor, labels, source)?;
         let (session, _) = checked(policy.session(browser, 0, &source.dictionary))?;
         let mut world = source.world.clone();
         let homes = self.roots.attach(actor, plan, &mut world);
@@ -1730,6 +1729,9 @@ pub(crate) fn wished_handles(
 /// without the image.
 fn loads_alone(plan: &ExecutablePlan, relation: RelationId, input: bool) -> bool {
     !input
+        // A list row can own the state of a call. An instance's collection
+        // scan misses it, so the reader selects these states from the image.
+        && calls::caller(plan, relation).is_none()
         && matches!(
             plan.relations[&relation].scope,
             Scope::PerSpace | Scope::PerUser
@@ -2248,6 +2250,29 @@ pub(super) fn project_handles(
 mod tests {
     use super::*;
     use crate::exec_core::fixture::*;
+
+    #[test]
+    fn a_provider_reads_the_calls_of_list_rows_from_the_image() {
+        let compiled = super::super::tests::compile(
+            r#"
+import { handler, once, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface State { rooms: Default<{ name: string }[], []>; visits: Default<number, 0> }
+const visit = handler<{ name: string }, State>(({ name }, s) => { s.visits += name.length; });
+export default pattern((s: PatternState<State>) => {
+  const visiting = visit(s);
+  return { visiting, pending: s.rooms.map(room => once(visiting, { name: room.name }).pending) };
+});
+"#,
+        );
+        let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
+        let rule = plan.rules.keys().next().unwrap();
+        assert!(!loads_alone(&plan, RelationId(rule.0), false));
+        assert!(
+            plan.relations
+                .keys()
+                .any(|&id| loads_alone(&plan, id, false))
+        );
+    }
 
     #[test]
     fn a_view_and_a_field_leave_a_parts_query_to_be_projected() {

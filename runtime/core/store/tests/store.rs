@@ -1261,6 +1261,75 @@ fn t_store_17_migrates_layouts_and_promotes_columns_atomically() {
 }
 
 #[test]
+fn projection_classes_are_shared_but_admission_and_expiry_belong_to_the_reader()
+-> binding::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("class-reads");
+    let mut store = Store::open(&path)?;
+    store.install_plan(&plan())?;
+    let mut first = row(1, 0);
+    first.expiry = Some(commonfabric_core_store::TimestampSecs(12));
+    store.write(|w| w.upsert(RELATION, &first))?;
+    let mut reader = store.reader()?;
+    let owner = binding::RowScope::space(first.owner);
+    reader.read(|s| {
+        assert!(s.projection_admitted(RELATION, owner, |_| true, |c| c == 0)?);
+        assert_eq!(s.projection_classes(RELATION, ORDERED, 12, owner)?, [0]);
+        Ok(())
+    })?;
+    reader.take_work();
+    reader.read(|s| {
+        assert!(!s.projection_admitted(RELATION, owner, |_| false, |c| c != 0)?);
+        assert_eq!(s.projection_classes(RELATION, ORDERED, 11, owner)?, [0]);
+        Ok(())
+    })?;
+    // Only the snapshot version. The second viewer ran its own admission.
+    assert_eq!(reader.take_work().rows_read, 1);
+    reader.read(|s| {
+        let empty = binding::RowScope {
+            partition: 1,
+            ..owner
+        };
+        assert!(s.projection_admitted(RELATION, empty, |_| true, |_| false)?);
+        assert!(
+            s.projection_classes(RELATION, ORDERED, 12, empty)?
+                .is_empty()
+        );
+        assert!(
+            s.projection_classes(RELATION, ORDERED, 12, binding::RowScope::space(id(98)))?
+                .is_empty()
+        );
+        assert!(
+            s.projection_classes(RELATION, ORDERED, 13, owner)?
+                .is_empty()
+        );
+        assert_eq!(s.projection_classes(RELATION, ORDERED, 12, owner)?, [0]);
+        Ok(())
+    })?;
+    let mut second = row(2, WITHHELD);
+    second.expiry = Some(commonfabric_core_store::TimestampSecs(4));
+    store.write(|w| w.upsert(RELATION, &second))?;
+    reader.read(|s| {
+        assert!(!s.projection_admitted(RELATION, owner, |_| true, |c| c != WITHHELD)?);
+        assert_eq!(s.projection_classes(RELATION, ORDERED, 12, owner)?, [0]);
+        assert_eq!(
+            s.projection_classes(RELATION, ORDERED, 4, owner)?,
+            [0, WITHHELD]
+        );
+        Ok(())
+    })?;
+    let other = Connection::open(&path)?;
+    other.execute(&format!("DELETE FROM {}", relation_table(&other)), [])?;
+    reader.read(|s| {
+        assert!(
+            s.projection_classes(RELATION, ORDERED, 12, owner)?
+                .is_empty()
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn projection_admission_for_an_empty_owner_costs_one_seek_at_any_width() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("space")).unwrap();
@@ -2924,6 +2993,52 @@ fn a_required_field_becomes_optional_without_a_new_table() {
     for refused in [&required, &another] {
         let error = store.install_plan(refused).unwrap_err();
         assert!(matches!(error, Error::Format(_)), "{error:?}");
+    }
+}
+
+/// LANG-96. A field whose own type is optional is optional too. The store reads the
+/// rows of either form with the other, and neither needs a value.
+#[test]
+fn a_field_can_state_in_either_way_that_it_is_optional() {
+    let form = |wrapped: bool| {
+        let mut plan = plan();
+        let ty = TypeId(plan.types.len() as u32);
+        let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+        let field = relation.fields.get_mut(&FieldId(2)).unwrap();
+        if wrapped {
+            plan.types.push(TypeDef::Optional { value: field.ty.ty });
+            (field.ty.ty, field.ty.optional) = (ty, false);
+        }
+        let ty = field.ty.clone();
+        let TypeDef::Row { fields } = &mut plan.types[relation.row_type.0 as usize] else {
+            panic!()
+        };
+        fields.insert(FieldId(2), ty);
+        plan
+    };
+    for (first, second) in [(false, true), (true, false)] {
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_plan(&form(first)).unwrap();
+        let rows = [1, 2, 3, 4].map(|n| {
+            let mut row = row(n, GRANTED);
+            if n % 2 == 0 {
+                row.fields.remove(&2);
+            }
+            row
+        });
+        for row in &rows[..2] {
+            store.write(|write| write.upsert(RELATION, row)).unwrap();
+        }
+        let changed = store.read(|s| binding::changed_type(s, None, &form(second)));
+        assert_eq!(changed.unwrap(), None);
+        store.install_plan(&form(second)).unwrap();
+        for row in &rows[2..] {
+            store.write(|write| write.upsert(RELATION, row)).unwrap();
+        }
+        for row in &rows {
+            let stored = store.read(|s| s.get(RELATION, &row.id)).unwrap().unwrap();
+            assert_eq!(stored.fields, row.fields);
+        }
     }
 }
 

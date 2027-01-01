@@ -438,13 +438,14 @@ states that the verb admits a principal whose role is `sender`, and
   `WriteAuthorizedBy<T, typeof h>` declares that the handler `h` writes
   the field and that no other code does (§8.15.1 of the CFC
   specification). On a field of a row type it governs that field in every
-  row. On a collection it governs adding a row to it, removing one from
-  it, and moving one in it. `WritePolicyAnyOf<T, [P, Q]>` lists several
+  row, including a write that deletes the row. On a collection it governs
+  adding a row to it, removing one from it, and moving one in it. `WritePolicyAnyOf<T, [P, Q]>` lists several
   such policies over `unknown`, and a write is admitted when one of them
   admits it whole. A handler names itself in its own state's types
-  through the written type of its `const` (LANG-102). A write by any
-  other handler is a compile error at the write (LANG-80), and the commit
-  check refuses it in a plan the compiler did not emit (LABEL-103).
+  through the written type of its `const` (LANG-102). An assignment by
+  another handler is a compile error at the write (LANG-80). The commit
+  checks writer authority for every write, including a removal, even
+  when the plan did not come from the compiler (LABEL-103).
   A child drawn in a page can read such a field in its view and its handlers.
   When only handlers of the page may write it, the child changes it through
   a verb bound to one of them. For a separate instance that receives a list
@@ -701,7 +702,10 @@ ends.
   author changes the destination, the decision, or the declarations. No
   comment or annotation silences the report.
 - **LANG-44.** Removing a row removes what it owns
-  ([Data model](05-data-model.md#removal)). A handler does not list the
+  ([Data model](05-data-model.md#removal)). A removal writes the
+  membership and each field of the row (LANG-120, LABEL-47). A field
+  that requires a press therefore needs it for removal too (LANG-121).
+  A handler does not list the
   dependents. A statement about a removed row stays with its issuer and
   matches nothing, and an identifier is never minted twice, so nothing that
   referred to a removed row comes to refer to a later one. A handler that

@@ -26,6 +26,9 @@ type State = {
 };
 const Drawer = pattern((s: PatternState<{label: Default<string, "Drawer">}>) => ({label: s.label}));
 const note = handler<{text: string}, State>(({text}, s) => { s.notes.push({text}); });
+const copy = handler<{source: InstanceRef<{notes: string}>}, State>(({source}, s) => {
+    s.notes.push({text: source.notes});
+});
 const sign = handler<RequiresOwner<{text: string}>, State>(({text}, s) => {
     s.notes.push({text});
 });
@@ -51,7 +54,7 @@ const spin = handler<{text: string}, State>(({text}, s) => {
 });
 export const Page = pattern((s: PatternState<State>) => ({
     note: note(s), sign: sign(s), keep: keep(s), pass: pass(s), extend: extend(s),
-    refuse: refuse(s), spin: spin(s),
+    refuse: refuse(s), spin: spin(s), copy: copy(s),
     notes: `[${s.notes.map(item => item.text).join(", ")}]`,
     drawers: s.drawers.map(row => row.drawer.label).join(", "),
     secret: s.secret,
@@ -66,7 +69,9 @@ import {
 type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
 type Words = Verb<{text: string}>;
 interface Noting { note: Words }
+interface Notes { notes: string }
 interface Shelf {
+    copy: Verb<{source: InstanceRef<Notes>}>;
     note: Words; sign: Words; keep: Words; extend: Words; refuse: Words; spin: Words;
     pass: Verb<{text: string; to: InstanceRef<Noting>}>;
 }
@@ -74,6 +79,7 @@ type State = {
     a: InstanceRef<Shelf>;
     b: InstanceRef<Shelf>;
     target: InstanceRef<Noting>;
+    source: InstanceRef<Notes>;
     marks: Default<{text: string}[], []>;
     slips: Default<{slip: InstanceRef<Written>}[], []>;
 };
@@ -101,6 +107,7 @@ const several = handler<void, State>((_, s) => {
     s.b.note({text: "two"});
     s.a.note({text: "three"});
 });
+const copy = handler<void, State>((_, s) => { s.a.copy({source: s.source}); });
 const chain = handler<void, State>((_, s) => { s.a.pass({text: "on", to: s.target}); });
 const back = handler<{me: InstanceRef<Noting>}, State>(({me}, s) => {
     s.marks.push({text: "before"});
@@ -168,7 +175,7 @@ export const Page = pattern((s: PatternState<State>) => ({
     freshFail: freshFail(s), freshSign: freshSign(s), freshRelay: freshRelay(s),
     slips: `[${s.slips.map(row => row.slip.shown).join(" / ")}]`,
     every: every(s), closed: closed(s), failing: failing(s), endless: endless(s),
-    chosenNote: chosenNote(s),
+    copy: copy(s), chosenNote: chosenNote(s),
     chosenKeep: chosenKeep(s), relayNote: relayNote(s), relayKeep: relayKeep(s),
     marks: `[${s.marks.map(item => item.text).join(", ")}]`,
 }));
@@ -279,6 +286,7 @@ impl Shelves {
             ("a", Value::Ref(a.1)),
             ("b", Value::Ref(b.1)),
             ("target", Value::Ref(b.1)),
+            ("source", Value::Ref(b.1)),
         ];
         let board = instance(&mut owner, space, &lock, 15, &inputs).await;
         Self {
@@ -694,13 +702,14 @@ async fn an_event_stores_nothing_if_one_call_fails() {
     shelves.server.stop().await;
     let path = instance_bindings::database(shelves.dir.path(), shelves.space.0);
     let store = commonfabric_core_store::binding::Store::open(path).unwrap();
-    let owners = store
+    let others = store
         .read(|s| {
             let board = s.instance(Id::from_bytes(shelves.board.1))?.unwrap();
-            s.instance_owners(board.lineage)
+            assert_eq!(board.owner, None);
+            s.other_instance_owners(board.lineage, shelves.board.1)
         })
         .unwrap();
-    assert_eq!(owners, vec![shelves.board.1]);
+    assert!(others.is_empty());
 }
 
 /// A person who may not know of one receiver gets the answer for an instance that
@@ -719,22 +728,251 @@ async fn an_event_stores_nothing_if_the_person_may_not_read_one_receiver() {
     shelves.server.stop().await;
 }
 
-/// A merge could not send the calls again, so a branch does not take them.
+impl Shelves {
+    /// The two calls and the board's own write are visible together on the branch.
+    async fn rehearse(&self, branch: u64) {
+        let mut owner = self.server.connect(OWNER).await;
+        let request = unit_event(&mut owner, self.board, "several", 61).await;
+        let event = ClientMessage::Event(request).encode_scoped(Some(branch));
+        let reply = exchange(&mut owner, event.unwrap()).await;
+        let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+        assert_eq!(result(&reply), &Value::Unit, "{reply:?}");
+        for (app, lock, name, value) in [
+            (self.a, &self.shelf, "notes", "[one, three]"),
+            (self.b, &self.shelf, "notes", "[two]"),
+            (self.board, &self.lock, "marks", "[marked]"),
+        ] {
+            let view = lock.views.active[&format!("entry#Page.{name}")];
+            let shown = rows(&mut owner, app, view, Some(branch)).await;
+            assert!(holds(&shown, value), "{name} has no {value}");
+        }
+        self.unchanged().await;
+    }
+
+    async fn merge(&self, branch: u64) -> FrameMessage {
+        let mut owner = self.server.connect(OWNER).await;
+        let merge = event(
+            self.space,
+            62,
+            SpaceVerbId::Merge,
+            one(branch.to_le_bytes()),
+            None,
+        );
+        invoke(&mut owner, merge).await
+    }
+}
+
 #[tokio::test]
-async fn a_branch_refuses_an_event_that_calls_an_instance() {
+async fn a_branch_keeps_the_calls_and_the_write_private_until_merge() {
     let shelves = Shelves::new().await;
     let mut owner = shelves.server.connect(OWNER).await;
     let branch = fork_now(&mut owner, shelves.space, 60).await;
-    let request = unit_event(&mut owner, shelves.board, "several", 61).await;
+    shelves.rehearse(branch).await;
+    assert_merge(result(&shelves.merge(branch).await), &[None]);
+    shelves
+        .shows(OTHER, shelves.a, "notes", "[one, three]")
+        .await;
+    shelves.shows(OTHER, shelves.b, "notes", "[two]").await;
+    shelves
+        .shows(OTHER, shelves.board, "marks", "[marked]")
+        .await;
+    shelves.server.stop().await;
+}
+
+/// A button names its handler and not an exported verb. The branch stores what the
+/// called instance wrote, although the plan of the page has no such rows.
+#[tokio::test]
+async fn a_button_on_a_page_of_a_branch_calls_an_instance() {
+    use super::instance_bindings::{describe_app, open_view};
+    let source = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+type State={shelf:InstanceRef<{note:Verb<{text:string}>}>;marks:Default<{text:string}[],[]>};
+const press=handler<void,State>((_,s)=>{s.marks.push({text:"marked"});s.shelf.note({text:"pressed"});});
+export const Page=pattern((s:PatternState<State>)=>({
+    marks:`[${s.marks.map(item=>item.text).join(", ")}]`,
+    [UI]:<button onClick={press(s)}>Press</button>
+}));
+"#;
+    let shelves = Shelves::new().await;
+    let mut owner = shelves.server.connect(OWNER).await;
+    let space = shelves.space;
+    let lock = pattern(&mut owner, space, source, 51).await;
+    let shelf = [("shelf", Value::Ref(shelves.a.1))];
+    let page = instance(&mut owner, space, &lock, 52, &shelf).await;
+    let plan = describe_app(&mut owner, page).await.plan_hash.0;
+    let branch = fork_now(&mut owner, space, 60).await;
+
+    let url = format!("ws://{}/ws", shelves.server.addr);
+    let mut tab = socket::authenticate_url(url, OWNER).await;
+    let view = subscription(page.0, page.1, lock.views.active["entry#Page.[UI]"]);
+    let view = ClientMessage::decode(&view).unwrap();
+    let opened = open_view(&mut tab, view.encode_scoped(Some(branch)).unwrap()).await;
+    assert!(matches!(opened, ServerMessage::First(_)), "{opened:?}");
+    let mut press = event(page, 61, SpaceVerbId::Leave, vec![0; 4], None);
+    press.handler = lock.handlers.active["entry#press"];
+    press.plan = Some(plan);
+    let press = ClientMessage::Event(press).encode_scoped(Some(branch));
+    let reply = exchange(&mut tab, press.unwrap()).await;
+    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert_eq!(refused(&reply.outcomes[0].kind), None, "{reply:?}");
+
+    let notes = shelves.shelf.views.active["entry#Page.notes"];
+    let marks = lock.views.active["entry#Page.marks"];
+    for (app, view, value) in [(shelves.a, notes, "[pressed]"), (page, marks, "[marked]")] {
+        assert!(holds(
+            &rows(&mut owner, app, view, Some(branch)).await,
+            value
+        ));
+        assert!(holds(&rows(&mut owner, app, view, None).await, "[]"));
+    }
+    assert_merge(result(&shelves.merge(branch).await), &[None]);
+    shelves.shows(OTHER, shelves.a, "notes", "[pressed]").await;
+    assert!(holds(
+        &rows(&mut owner, page, marks, None).await,
+        "[marked]"
+    ));
+    shelves.server.stop().await;
+}
+
+/// The second event reads the first event's note through a reference in its
+/// argument. Only the merge sees the note added on main after the fork.
+#[tokio::test]
+async fn a_called_verb_reads_the_branch_through_its_argument() {
+    let mut shelves = Shelves::new().await;
+    let mut owner = shelves.server.connect(OWNER).await;
+    let branch = fork_now(&mut owner, shelves.space, 60).await;
+    shelves.rehearse(branch).await;
+    shelves.commits("chain").await;
+    let request = unit_event(&mut owner, shelves.board, "copy", 63).await;
     let event = ClientMessage::Event(request).encode_scoped(Some(branch));
     let reply = exchange(&mut owner, event.unwrap()).await;
     let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
-    let refusal = refused(&reply.outcomes[0].kind);
-    let expected = ReasonClass::Unsupported(Unsupported::Branch);
-    assert_eq!(refusal, Some(expected), "{reply:?}");
-    let marks = shelves.lock.views.active["entry#Page.marks"];
-    let shown = rows(&mut owner, shelves.board, marks, Some(branch)).await;
-    assert!(holds(&shown, "[]"));
+    assert_eq!(result(&reply), &Value::Unit, "{reply:?}");
+    let notes = shelves.shelf.views.active["entry#Page.notes"];
+    let shown = rows(&mut owner, shelves.a, notes, Some(branch)).await;
+    assert!(holds(&shown, "[one, three, [two]]"), "{shown:?}");
+    shelves
+        .shows(OTHER, shelves.a, "notes", "[passed on, done]")
+        .await;
+    assert_merge(result(&shelves.merge(branch).await), &[None, None]);
+    shelves
+        .shows(
+            OTHER,
+            shelves.a,
+            "notes",
+            "[passed on, done, one, three, [on, two]]",
+        )
+        .await;
+    shelves.server.stop().await;
+}
+
+/// Rebinding a wrapper on main changes where the merge sends a call, while the
+/// branch still sends it to the instance named at the fork.
+#[tokio::test]
+async fn a_branch_follows_the_binding_of_a_forwarded_verb_at_the_fork() {
+    let shelves = Shelves::new().await;
+    let mut owner = shelves.server.connect(OWNER).await;
+    let space = shelves.space;
+    let pass = r#"
+import {pattern,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Shelf = InstanceRef<{note: Verb<{text: string}>}>;
+export const Page = pattern(({shelf}: PatternState<{shelf: Shelf}>) => ({...shelf}));
+"#;
+    let wrapper = pattern(&mut owner, space, pass, 51).await;
+    let through = instance(
+        &mut owner,
+        space,
+        &wrapper,
+        52,
+        &[("shelf", Value::Ref(shelves.b.1))],
+    )
+    .await;
+    instance_bindings::bind_input(
+        &mut owner,
+        space,
+        shelves.board.1,
+        shelves.lock.exports.active["input:entry#Page.target"],
+        53,
+        Value::Ref(through.1),
+    )
+    .await;
+    let branch = fork_now(&mut owner, space, 60).await;
+    instance_bindings::bind_input(
+        &mut owner,
+        space,
+        through.1,
+        wrapper.exports.active["input:entry#Page.shelf"],
+        54,
+        Value::Ref(shelves.a.1),
+    )
+    .await;
+    let request = unit_event(&mut owner, shelves.board, "chain", 61).await;
+    let event = ClientMessage::Event(request)
+        .encode_scoped(Some(branch))
+        .unwrap();
+    let reply = exchange(&mut owner, event).await;
+    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert_eq!(result(&reply), &Value::Unit, "{reply:?}");
+    let notes = shelves.shelf.views.active["entry#Page.notes"];
+    assert!(holds(
+        &rows(&mut owner, shelves.b, notes, Some(branch)).await,
+        "[on]"
+    ));
+    shelves.unchanged().await;
+    assert_merge(result(&shelves.merge(branch).await), &[None]);
+    shelves.shows(OTHER, shelves.b, "notes", "[]").await;
+    shelves
+        .shows(OTHER, shelves.a, "notes", "[passed on, done, on]")
+        .await;
+    shelves.server.stop().await;
+}
+
+/// The branch uses its own version of the shelf. The version on main refuses
+/// the second call after the first shelf and the board have staged their writes.
+#[tokio::test]
+async fn a_refusal_during_merge_names_the_branch_event_and_keeps_none_of_its_writes() {
+    use commonfabric_core_store::{binding::Store, history::Branch};
+
+    let mut shelves = Shelves::new().await;
+    let mut owner = shelves.server.connect(OWNER).await;
+    let branch = fork_now(&mut owner, shelves.space, 60).await;
+    let source = SHELF
+        .replace("OWNER\"", &format!("{}\"", did(&id(OWNER))))
+        .replacen(
+            "s.notes.push({text});",
+            r#"s.notes.push({text}); if (text === "two") throw new Error("The shelf is full.");"#,
+            1,
+        );
+    let lock = shelves.shelf.to_json().unwrap().into_bytes();
+    let (saved, _) = save(
+        &mut owner,
+        shelves.space,
+        &source,
+        Some(lock),
+        options(63, Condition::ExpectedRevision(1)),
+    )
+    .await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    shelves.rehearse(branch).await;
+
+    shelves.server.stop().await;
+    let data = sharded_path(&shelves.dir.path().join("directory/data"), shelves.space.0);
+    let ingress = {
+        let store = Store::open(data.join("space.sqlite")).unwrap();
+        let log = Branch::open(&store, PrincipalId(id(OWNER)), branch).unwrap();
+        assert_eq!(log.events().len(), 1);
+        log.events()[0].ingress
+    };
+    shelves.server = Server::start(shelves.dir.path(), 99).await;
+    let reply = shelves.merge(branch).await;
+    assert_merge(result(&reply), &[Some(ReasonClass::Handler)]);
+    let Value::Array(entries) = result(&reply) else {
+        unreachable!()
+    };
+    let Some(Value::Record(fields)) = &entries[0] else {
+        unreachable!()
+    };
+    assert_eq!(fields[&1], Value::Bytes(ingress.to_le_bytes().to_vec()));
     shelves.unchanged().await;
     shelves.server.stop().await;
 }

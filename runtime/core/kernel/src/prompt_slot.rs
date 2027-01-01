@@ -96,6 +96,40 @@ mod tests {
     use crate::{Atom, FactoredLabel, IntegrityAtom, join_labels};
     use PromptSlotRole::*;
 
+    #[test]
+    fn a_transfer_checks_readers_before_authority_and_lifts_only_the_selected_authors_limits() {
+        use crate::{Check, Recipient};
+        let own = bound(DirectCommand);
+        let mut other = own.influence.clone();
+        other.subject = "bea".into();
+        let quote = bound(Quote);
+        let commands = [&quote.influence, &other, &own.influence];
+        let send = |known: Option<&Label>, changes, release| {
+            Recipient::Everyone.may_leave(known, changes, commands.into_iter(), release)
+        };
+        for index in [None, Some(0), Some(1), Some(3)] {
+            assert_eq!(send(Some(&own.label), true, index), Err(Check::Readers));
+        }
+        assert_eq!(send(None, false, Some(2)), Err(Check::Readers));
+        assert_eq!(send(Some(&own.label), true, Some(2)), Ok(()));
+        let mut both = own.label.clone();
+        both.confidentiality.push(vec![Atom::User("bea".into())]);
+        assert_eq!(send(Some(&both), false, Some(2)), Err(Check::Readers));
+        let no_command = || std::iter::once(&quote.influence);
+        assert_eq!(
+            Recipient::Everyone.may_leave(Some(&own.label), true, no_command(), None),
+            Err(Check::Readers)
+        );
+        assert_eq!(
+            Recipient::Service.may_leave(Some(&own.label), true, no_command(), None),
+            Err(Check::Integrity)
+        );
+        assert_eq!(
+            Recipient::Service.may_leave(Some(&own.label), false, no_command(), None),
+            Ok(())
+        );
+    }
+
     fn bound(role: PromptSlotRole) -> PromptSlotBound {
         PromptSlotBound {
             source: "input".into(),
