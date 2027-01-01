@@ -398,5 +398,8 @@ fn a_created_optional_value_stops_a_filter_only_in_the_executor() {
         cardinality: Cardinality::Many,
     };
     fixed.value(types.items, query);
-    fixed.differs(STOP, Known::CreatedOptional);
+    // The filter itself can fail with `InvalidValue`. A distinct fault shows
+    // which interpreter reached the end of the handler.
+    let reason = fixed.text("after the filter");
+    fixed.differs(Exit::Fault { reason }, Known::CreatedOptional);
 }
