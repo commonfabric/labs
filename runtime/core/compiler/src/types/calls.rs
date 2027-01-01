@@ -322,7 +322,7 @@ impl<'a> Checker<'a, '_> {
             } else {
                 self.facts
                     .decorated_records
-                    .insert((self.file.clone(), s.start));
+                    .insert((self.file.clone(), s.start), attributes[0].0.clone());
             }
         }
         if let T::Method(owner, method) = &callee

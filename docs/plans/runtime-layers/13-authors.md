@@ -47,7 +47,7 @@ needed for safety, with two exceptions.
 | A listing whose rows a function could count | `verify/src/plan/sections.rs:714` | **yes**: at run time nothing knows that a count is partial | Stays |
 | "handle refusal before reading a wished collection" | `lower/function.rs`, `arrays.rs`, `view.rs`, `view/list.rs` | no | Goes (2) |
 | Two calls of `fetch` that the lock cannot tell apart; an address that follows too many constants | `lower/sites.rs` | no, but the lock needs a name for each call | Stays: the text says how to name them |
-| "incompatible collection policy or shape", "unsupported event policy" and about 15 more | `lower/schema.rs:372`, `lower/function.rs:759` | no, but a plan cannot express them | New text (2) |
+| A declaration without a form in the plan | `lower/schema.rs`, `lower/function.rs` | no, but a plan cannot express it | Name the declaration and where to write it |
 | A static flow or derived label that does not fit | `verify/src/plan/flows.rs:29`, `derivations.rs:148` | a claim of integrity: **yes**; the rest: no | Stays for plans from elsewhere; for a compiled pattern it is a fault of the compiler and says so (2) |
 
 **Who has a private row.** Under the proposed LABEL-130, what a person stores
@@ -113,24 +113,17 @@ An ordinary pattern needs only these declarations:
 
 ## Changes
 
-2. **One text for each refusal.** A new `compiler/src/advice.rs` takes the
-   place, the source of the value and the kernel's answer, and returns the
-   sentence and the fix. `flow.rs`, `explanation/diagnostics.rs` and change 5
-   use it. A rejection by the verifier says "The compiler produced a plan that
-   it cannot check" and where. When change 6 of plan 1 has landed, the check for
-   a wished collection goes, since an unhandled refusal then shows in its place.
-   _Tests:_ `compiler/tests/advice.rs` compiles a pattern for each row and its
-   fixed version. _Person:_ an agent repairs a pattern in one attempt. +380
-   −210. The first text waits for `ReleasedByAction` (plan 3, change 4).
+2. **Advice that depends on another change.** Use `compiler/src/advice.rs`
+   for each new explanation. Add the pattern and its repair to
+   `compiler/tests/advice.rs`.
 
-   | Cause | Text |
-   | --- | --- |
-   | Private text into a shared field | "`text` comes from `draft`, which only its writer can read. Everybody reads `log`. If this button should publish it, declare `ReleasedByAction` on the event. Otherwise declare who may read `log`." |
-   | A row that others may not know | "Everybody who reads `tasks` would learn that this row exists. Declare its readers on `tasks`, with `AllowListingSkip`, or use `PerUser`." |
-   | A total over rows that some may not read | "This total needs every row of `reviews`. A person who may not read one of them sees 'Not shown to you' here." |
-   | A declaration without a form in a plan | "`Confidential` has no effect on `x` here. Write it on the field of the row type." |
-   | A shared field whose readers name `CurrentPrincipal`, without `PerUser`. A notice | "`note` holds one value for everybody, and only the person who wrote it last can read it. Use `PerUser` for a value of each person, or a list with these readers and `AllowListingSkip`." |
-   | Something private decides whether a field has a value (change 10). A notice, since the write works where there is a value already | "Whether `note` has a value depends on `secret`, which only the baker may read. Everybody who sees the item would learn that. Write a value in both cases." |
+   - With 3.4, offer `ReleasedByAction` when a press should publish a
+     private value. Otherwise name the readers of the destination.
+   - With 1.6, remove the check for a wished collection. An unhandled
+     refusal then shows in its place.
+   - With change 10, explain when a private choice determines whether a
+     field has a value. Tell the author to write a value in both cases.
+     Give a notice since the write works where there is a value already.
 
 3. **One word leaves rows out.** A list on a page over a collection with
    `AllowListingSkip` omits what its viewer may not read, with the operations

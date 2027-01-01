@@ -3294,7 +3294,7 @@ impl Shared {
                 && !live.settled_event(peer, m, extensions.branch)?
                 && live.inspect_plan(peer, instance, |_, plan| {
                     let sender = peer.access(live) == Some(Role::Sender);
-                    let run = super::engine::invocation(live, peer, m, &self.policy, sender);
+                    let (run, _) = super::engine::invocation(live, peer, m, &self.policy, sender);
                     let verb = matches!(run, Some(super::engine::Invocation::Export(_)));
                     super::application::event_reads_home(plan, m.handler, verb)
                 }) == Some(true)
@@ -5451,6 +5451,9 @@ impl Shared {
             return Ok(());
         }
         let mut invocation = None;
+        // Routing and dispatch run under one space turn. Until the handler
+        // starts, the same press can use the plan resolved for this peer.
+        let mut event_plan = None;
         let mut upgraded = None;
         if branch.is_none()
             && let Request::View(message, options) = &request
@@ -5466,7 +5469,7 @@ impl Shared {
             };
             let session = match message {
                 ClientMessage::Event(event) if event.instance != live.instance => {
-                    invocation = super::engine::invocation(
+                    (invocation, event_plan) = super::engine::invocation(
                         live,
                         peer,
                         event,
@@ -5511,12 +5514,15 @@ impl Shared {
                             }
                         }
                     }
-                    if !matches!(invocation, Some(super::engine::Invocation::Export(_))) {
+                    if !matches!(invocation, Some(super::engine::Invocation::Export(_)))
+                        && let Some(plan) = &event_plan
+                    {
                         upgraded = super::engine::upgraded_plan(
                             live,
                             peer,
                             event,
                             &self.policy,
+                            plan,
                             invocation.is_some(),
                         )?;
                     }
@@ -6636,7 +6642,7 @@ impl Shared {
                             live,
                             peer,
                             m,
-                            target,
+                            (target, event_plan),
                             &self.policy,
                             &effects,
                         )?,
