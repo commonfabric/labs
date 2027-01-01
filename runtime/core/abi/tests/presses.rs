@@ -1,5 +1,5 @@
 //! A press in the message format of the browser host.
-#![cfg(feature = "tooling")]
+#![cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
 
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
