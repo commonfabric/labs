@@ -239,6 +239,36 @@ impl Trees {
             .map(|context| &context.world)
     }
 
+    /// Returns the painted world of an instance that one of the subscriptions
+    /// which `within` admits draws.
+    pub(super) fn drawn(
+        &self,
+        plan: PlanHash,
+        instance: &[u8],
+        within: impl Fn(u32) -> bool,
+    ) -> Option<&World> {
+        self.trees
+            .iter()
+            .filter(|(id, _)| within(**id))
+            .flat_map(|(_, tree)| &tree.active)
+            .find(|context| context.hash == plan && context.instance == instance)
+            .map(|context| &context.world)
+    }
+
+    /// The instances in the slots of the subscriptions that `within` admits, each
+    /// with its plan. This browser or the server draws them.
+    pub(super) fn instances(
+        &self,
+        within: impl Fn(u32) -> bool,
+    ) -> impl Iterator<Item = (&[u8], PlanHash)> {
+        let trees = self.trees.iter().filter(move |(id, _)| within(**id));
+        trees.flat_map(|(_, tree)| {
+            let active = tree.active.iter();
+            let here = active.map(|context| (context.instance.as_slice(), context.hash));
+            here.chain(tree.windows.iter().flat_map(projected::Windows::instances))
+        })
+    }
+
     pub fn remove(&mut self, id: u32) {
         self.trees.remove(&id);
     }

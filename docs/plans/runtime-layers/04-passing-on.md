@@ -39,7 +39,7 @@ the value.
 | --- | --- | --- | --- |
 | `exec/src/runtime/machine.rs` | `operation_label` | drops | compute |
 | | `passed`, `with_branch`, `select`, `datum`; `transfer` | keep | pass on |
-| `exec/src/runtime/machine/state.rs` | `read_field` with `overwrite_label` | keeps, own code | pass on |
+| `exec/src/runtime/machine/state.rs` | `read_field` | keeps | pass on |
 | | `write_field`, `create_row`, `join_write` | `passed_claims` keeps another person's authorship and the claims a firing passes on, `copied_integrity` keeps certificates for simple field copies | pass on |
 | `operations.rs`, `collaborative.rs` in the same folder | `Issue`, the event of a rule; `stage_editor`, a live edit | keeps; drops | pass on; compute |
 | `exec/src/cfc/mod.rs`, `exec/src/sources/mod.rs`, `exec/src/eval/mod.rs` | `project_field`, `project_label`; `observe`; `input`, `list_input` | keeps | read |

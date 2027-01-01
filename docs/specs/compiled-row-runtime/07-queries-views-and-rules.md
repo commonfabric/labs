@@ -1018,7 +1018,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   The server keeps the request and the depth with the waiting evaluation,
   including across a restart. A model or service response starts a new count.
   A change that wakes a rule in another space passes its number on, so a
-  chain through several spaces has the same limit. An evaluation reads the
+  chain through several spaces has the same limit. A chain of calls between
+  spaces counts one step per crossing. The server records the count with the
+  call, so a restart cannot start the count over. A call past the limit
+  receives `budget`. An evaluation reads the
   last state of every space that it watches. If changes of other spaces wait,
   it counts from the least number among the change it runs for, the earlier
   ones of the same space that this change replaced, and those that arrived

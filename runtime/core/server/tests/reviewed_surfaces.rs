@@ -957,3 +957,52 @@ export default pattern((s: PatternState<State>) => ({
             Some(commonfabric_core_store::schema::Value::Array(entries)) if matches!(entries.as_slice(),[Some(commonfabric_core_store::schema::Value::Ref(_))]))))));
     server.stop().await;
 }
+
+#[tokio::test]
+async fn deleting_a_row_needs_the_press_declared_by_its_field() {
+    let source = r#"
+import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
+interface Note { text: TrustedActionWrite<string, typeof save, "Save", "Room"> }
+type State = { title: Default<string, "Room">; notes: Default<Note[], []> };
+const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  const note = s.notes.at(0);
+  if (note !== undefined) s.notes.remove(note);
+  else s.notes.push({ text: detail.value });
+});
+export default pattern((s: PatternState<State>) => ({
+  save: save(s), saved: s.notes.at(0)?.text ?? "empty",
+  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} /></div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, mut browser, mut action) = mount_source(dir.path(), false, source).await;
+    let proof = sign(&action.payload(&mut browser).await, 1);
+    let add = invoke(&mut browser, action.message(10, Some(proof))).await;
+    assert!(
+        matches!(add.outcomes[0].kind, Outcome::Committed { .. }),
+        "{add:?}"
+    );
+    action.assert_saved(&server, "committed").await;
+
+    refused(&invoke(&mut browser, action.message(11, None)).await);
+    action.assert_saved(&server, "committed").await;
+    drop(browser);
+    let socket = socket::authenticate(server.addr, 10, 1).await;
+    let (mut browser, first) = socket::subscription(
+        socket,
+        action.review.space_id.to_vec(),
+        action.binding.owning_row.to_vec(),
+        true,
+        action.view,
+    )
+    .await;
+    action.binding.positions = first.positions;
+    let proof = sign(&action.payload(&mut browser).await, 1);
+    let remove = invoke(&mut browser, action.message(12, Some(proof))).await;
+    assert!(
+        matches!(remove.outcomes[0].kind, Outcome::Committed { .. }),
+        "{remove:?}"
+    );
+    action.assert_saved(&server, "empty").await;
+    server.stop().await;
+}
