@@ -18,6 +18,7 @@ export const Page = pattern((s:PatternState<State>)=>({line:s.line, write:write(
 /// The heading stays. The text belongs to the reader, who may see it. A copy
 /// button and the value of a tab take only text that everyone may read
 /// (CLIENT-62), so they stay empty, and the paragraph beside them keeps the text.
+/// A button whose presence depends on the private line still prevents release.
 /// Another person's page has no text at that place.
 #[tokio::test]
 async fn a_private_value_of_another_space_leaves_the_rest_of_its_page() {
@@ -27,10 +28,11 @@ async fn a_private_value_of_another_space_leaves_the_rest_of_its_page() {
     // The reader is the person who made the page, or another one.
     for (rooted, reader) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
         for (content, shown) in [
-            (text.to_string(), 1),
-            (button.to_string(), 0),
-            (format!("{text}{button}"), 1),
-            (format!("{text}{tab}"), 1),
+            (text.to_string(), Some(1)),
+            (button.to_string(), Some(0)),
+            (format!("{text}{button}"), Some(1)),
+            (format!("{text}{tab}"), Some(1)),
+            (format!(r#"{{s.mine.line !== "" && {button}}}"#), None),
         ] {
             let case = format!("root {rooted}, person {reader}, {content}");
             let dir = tempfile::tempdir().unwrap();
@@ -74,10 +76,17 @@ export const Page = pattern((s:PatternState<State>)=>({{
             call(&mut person, app, "connect", 7, vec![("notebook", instance)]).await;
 
             let sent = open(&server, reader, app, &lock).await;
-            assert!(matches!(sent, ServerMessage::First(_)), "{case}: {sent:?}");
-            let painted = paint(&mut Default::default(), &sent.encode().unwrap());
-            let counts = ["Around", "a private line"].map(|text| times(&painted, text));
-            assert_eq!(counts, [1, shown], "{case}");
+            if let Some(shown) = shown {
+                assert!(matches!(sent, ServerMessage::First(_)), "{case}: {sent:?}");
+                let painted = paint(&mut Default::default(), &sent.encode().unwrap());
+                let counts = ["Around", "a private line"].map(|text| times(&painted, text));
+                assert_eq!(counts, [1, shown], "{case}");
+            } else {
+                assert!(
+                    matches!(sent, ServerMessage::Refusal(_)),
+                    "{case}: {sent:?}"
+                );
+            }
 
             let sent = open(&server, 3, app, &lock).await.encode().unwrap();
             let painted = paint(&mut Default::default(), &sent);

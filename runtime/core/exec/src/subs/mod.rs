@@ -606,7 +606,11 @@ impl<'a> Frame<'a> {
                         for (hole_id, hole) in
                             template.holes.iter().filter(|(_, hole)| hole.field.0 == id)
                         {
-                            let target = targets.get(hole_id).copied().unwrap_or_default();
+                            let target = targets
+                                .get(hole_id)
+                                .copied()
+                                .unwrap_or_default()
+                                .selected_by(std::slice::from_ref(&row.record.label), self.labels);
                             let value_at_hole = target.display(
                                 *template_id,
                                 *hole_id,
@@ -797,9 +801,10 @@ fn evaluate(
                 )
                 .map(Ok)
         },
-        &mut |template, id, target, datum| {
+        &mut |template, id, target, datum, selected_by| {
             let mut frame = frame.borrow_mut();
             let hole = &plan.templates[&template].holes[&id];
+            let target = target.selected_by(selected_by, frame.labels);
             if let Some(shown) = target.display(
                 template,
                 id,
