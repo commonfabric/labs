@@ -105,6 +105,7 @@ mod native {
     fn line(name: &str, page: &Page) -> Value {
         let follows = page.views.values().filter(|v| v.follows_from_rows());
         let rows = follows.clone().filter(|v| v.reads_rows).count();
+        let local = page.views.values().filter(|v| v.local).count();
         json!({
             "entry": name,
             "finished": page.finished.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>(),
@@ -112,6 +113,7 @@ mod native {
             "views": page.views.len(),
             "viewsWithoutTheServer": follows.count(),
             "ofTheseViewsWithRows": rows,
+            "viewsInTheBrowserToday": local,
             "lists": page.lists.len(),
             "controls": page.controls.len(),
         })

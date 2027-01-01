@@ -31,7 +31,7 @@ change of the [runtime layers plans](runtime-layers/README.md).
 
 A press waits for the server mostly because a view that it changes comes finished.
 146 entries of `patterns/` draw a page, and the pages have 1,051 controls. 1,000
-of the controls change something that a view of their page reads. For 119 of these
+of the controls change something that a view of their page reads. For 142 of these
 the browser can compute every view that changes, and for 260 it can compute some.
 `server/examples/count_pages.rs` counts this.
 
@@ -44,7 +44,7 @@ because the page shows the author's text and not the result.
 
 | The browser can also compute | Controls, of 850 | With a preview, of 150 |
 | --- | ---: | ---: |
-| What it computes now | 114 | 5 |
+| What it computes now | 137 | 5 |
 | Every view that needs nothing but rows | 165 | 13 |
 | Views with links, titles and images | 238 | 15 |
 | Views that read looked-up values or other instances | 513 | 94 |
@@ -55,29 +55,28 @@ pages on a server. It reaches 907 presses:
 
 | What the page shows before the answer | Presses |
 | --- | ---: |
-| Everything that the answer changes | 343 |
-| A part of it | 56 |
-| Nothing | 441 |
-| The answer changes nothing on the page either | 67 |
+| Everything that the answer changes | 401 |
+| A part of it | 46 |
+| Nothing | 394 |
+| The answer changes nothing on the page either | 66 |
 | Something that the answer then changes | 0 |
 
-For the 497 presses with a missing part it names what the browser lacked:
+For the 440 presses with a missing part it names what the browser lacked:
 
 | Missing | Presses |
 | --- | ---: |
-| Work that only the server does | 208 |
-| Inputs of the handler | 144 |
-| A view that comes finished | 108 |
+| Work that only the server does | 209 |
+| Inputs of the handler | 84 |
+| A view that comes finished | 110 |
 | Rows or labels | 37 |
 
-The inputs of a handler are missing for three reasons. The numbers also count the
+The inputs of a handler are missing for two reasons. The numbers also count the
 presses whose answer changes nothing:
 
 | Why the page did not get the inputs | Presses | Change |
 | --- | ---: | --- |
 | The directory evaluates the page, and it sends no rows for views | 94 | R2.8 |
-| No view that the browser computes reads them | 58 | R2.7 |
-| The view that reads them has a link or another checked value | 49 | R2.2 |
+| The engine of the space evaluates the page and keeps the row (`whole` and `deliver` in `holds.rs`) | 18 | R2.3, R3.2 |
 
 What exists and what this plan replaces:
 
@@ -351,7 +350,7 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.4 | Relative places, then longer lists | `holds.rs`, `exec_core.rs`, `abi/src/browser/`, `exec/src/client/` | Removing one row sends one row. 1,000 rows and 512 KiB for a page. The first message stays below that of the finished page, or the list is not held |
 | R2.5 | Keep the last pages open | `shell/src/row/{navigation,pattern-history,entry}.ts`, `client/src/host/row-client-host.ts` | Going back shows the page within one frame of the screen, with its scroll position |
 | R2.6 | Presses of an instance that got its inputs when it was made. Built | `server/src/exec_core/{install,holds}.rs` | A counter that was made with a value shows a press at once |
-| R2.7 | Send the inputs of a handler that no view needs | `server/src/exec_core/holds.rs`, `exec/src/client/{views,mod}.rs` | A button that saves a draft shows the result at once, also if no view reads the saved row |
+| R2.7 | Send the inputs of a handler that no view needs. Built | `server/src/exec_core/holds.rs`, `exec/src/client/{views,mod}.rs` | A button that saves a draft shows the result at once, also if no view reads the saved row |
 | R2.8 | Rows for pages that the directory evaluates | `server/src/directory/application/`, `server/src/exec_core/holds.rs` | A list on a page with embedded instances changes before the answer |
 
 **R2.1.** A page starts from finished views if `finished` in `demand.rs` finds a
@@ -367,13 +366,11 @@ does not have:
 | Answers to requests | The view that reads the answer |
 | Shared text and its editors | The view with the editor |
 | Rows that refer to other rows or to instances | The views that read these rows, until R2.3 and R3.2 |
-| A choice of this tab that the browser cannot assign to a view | The view that reads the choice, or all views if none reads it |
 
-On pages with a reason to start finished, 120 views need nothing but rows. The
-browser computes 41 of them. 29 change with no press that the browser can predict,
-so they stay windows. The server does not send the rows of the other 50 yet,
-because these rows refer to other rows or to instances, or because the view shows
-an embedded pattern.
+On pages with a reason to start finished, 116 views need nothing but rows. The
+browser computes 38 of them. The others stay windows, because no press that the
+browser can predict changes them, because their rows refer to other rows or to
+instances, or because the view shows an embedded pattern.
 
 One rule still reaches further than its reason. If a template has a reviewed
 control, the browser draws the whole template from what the server confirmed
@@ -445,12 +442,13 @@ input in it is a link to another instance or a reference, because the server
 checks those again at each read. This is decided for each row, so a link in the
 row that a space shares does not keep the person's own row on the server.
 
-**R2.7.** The rows for a press reach the page only with a view. If no view reads
-an input of the handler, or only a view that comes finished, the press waits. All
-views also keep their windows if the browser cannot say which choices of the tab
-the server needs for them (`Holds::new`). After the change the server sends the
-inputs of the handlers on the page with the same checks as for a view, and the
-browser states its choices also for a view that it computes itself.
+**R2.7.** A handler can read a stored value that no view reads, or that only a view
+reads which comes finished. The server sends these inputs of the handlers on the
+page with the same checks as the rows of a view (CLIENT-49). It also tells the
+page which views the page computes. The page keeps sending the choices of the tab
+that these views read, so the server can draw such a view from the present choices
+if the person may no longer read its rows. A view that reads only values of the
+tab is computed by the page too.
 
 **R2.8.** `DeliveryKind::select` in `server/src/exec_core/window.rs` chooses who
 evaluates a page: the engine of the space, or the directory if the page mounts or

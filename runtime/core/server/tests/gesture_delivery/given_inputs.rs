@@ -43,8 +43,8 @@ const OWN: &str = r#"<button onClick={take(s)}>Take</button>
 const PRIVATE: &str = "Confidential<string, Owner>";
 
 /// An instance whose page two people have open.
-struct Made {
-    app: Harness,
+pub(super) struct Made {
+    pub(super) app: Harness,
     plan: CompiledPlan,
     space: [u8; 32],
     instance: [u8; 32],
@@ -59,9 +59,14 @@ impl Made {
             .replace("SHOWN", shown)
             .replace("NOTE", note)
             .replace("OWNER", &owner);
-        let plan = compile(&source);
+        Self::of(&source, given).await
+    }
+
+    /// Makes an instance of the pattern in `source` with the values in `given`.
+    pub(super) async fn of(source: &str, given: &[(&str, Stored)]) -> Self {
+        let plan = compile(source);
         let dir = tempfile::tempdir().unwrap();
-        install_source(dir.path(), &source, &plan);
+        install_source(dir.path(), source, &plan);
         installed::writer(dir.path(), gesture::SPACE, 2);
         let store = Store::open(installed::path(dir.path(), gesture::SPACE)).unwrap();
         let space = *space_instance(&store).unwrap().as_bytes();
@@ -146,12 +151,13 @@ impl Made {
     }
 
     /// What the page of a person shows before and after the answer to a press.
-    async fn press(&mut self, person: usize, button: &str) -> [String; 2] {
+    pub(super) async fn press(&mut self, person: usize, button: &str) -> [String; 2] {
         let submitted = self.app.submit(person, click(button));
         let before = self.app.view(person).one("b").text.clone();
         let answer = self.app.settle(submitted).await;
-        let done = matches!(answer.outcome, Some(Outcome::Committed { .. }));
-        assert!(done, "{:?}", answer.outcome);
+        // A press that changes only the tab can have no answer of its own.
+        let done = matches!(answer.outcome, None | Some(Outcome::Committed { .. }));
+        assert!(done, "{button}: {:?}", answer.outcome);
         [before, self.app.view(person).one("b").text.clone()]
     }
 }

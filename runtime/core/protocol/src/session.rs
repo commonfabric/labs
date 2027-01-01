@@ -55,6 +55,10 @@ pub const COMPACT_VIEWS: &str = "compact-views";
 /// the run changed in them (CLIENT-143).
 pub const TAB_LIST_CHANGES: &str = "tab-list-changes";
 
+/// The feature name for the views that a page computes from rows beside its
+/// finished views (CLIENT-49).
+pub const COMPUTED_VIEWS: &str = "computed-views";
+
 /// Encodes a release with just its session route.
 pub fn release(session: u32) -> Option<Vec<u8>> {
     Routing {

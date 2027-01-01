@@ -897,6 +897,16 @@ the only source of confirmed state.
     frame removes the rows and supplies the finished windows of the views
     that read them. The page keeps using these windows for the rest of the
     subscription.
+  - The page also gets the stored inputs of the handlers of its controls if no
+    view that it computes reads them. The server checks these rows in the same
+    way. If the person may not read a field of such a row, the page does not get
+    the row, and an event that needs it waits for the server.
+  - To a session that names the feature `computed-views`, the server states which
+    views the page computes. The page keeps sending the session-scope fields that
+    these views read, as it does for a finished view, so that the server draws a
+    view from the present choice of the tab if the rows go. To a session
+    without the feature the server sends a view finished if the page would not
+    send a field that the view reads.
   - A view stage whose inputs the client holds is computed again by the
     recomputing evaluator.
   - A view stage the server evaluates, such as a count over rows the client

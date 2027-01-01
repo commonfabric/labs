@@ -72,6 +72,9 @@ pub struct BrowserPolicy {
     pub targets: PlanTable<PlanHash, Id>,
     /// Instance inputs bound to singleton state columns.
     pub inputs: PlanTable<InputId, FieldUse>,
+    /// The views that the page computes. The server left their windows out, and
+    /// draws them again if the page may no longer have the rows that they read.
+    pub computed: PlanKeys<ViewId>,
     /// Verified library hashes and their instance state columns.
     pub children: PlanTable<PlanHash, PlanTable<InputId, FieldUse>>,
     /// The installed provider for each member handle.
@@ -453,6 +456,14 @@ struct Snapshot {
     user_position: Option<u64>,
 }
 
+impl Snapshot {
+    /// The views that the server evaluates, or will if the page loses its rows.
+    fn evaluated_views(&self) -> impl Iterator<Item = ViewId> {
+        let windows = self.views.keys().map(|key| key.0);
+        windows.chain(self.policy.computed.iter().copied())
+    }
+}
+
 /// A validated replacement waiting for all subscriptions to stage successfully.
 struct Replacement {
     decoded: image::Decoded,
@@ -802,7 +813,7 @@ impl BrowserCore {
             verified.executable(),
             &policy,
             request.view,
-            snapshot.views.keys().map(|key| key.0),
+            snapshot.evaluated_views(),
         );
         let inputs = views::session_fields(verified.executable(), &policy, views.into_iter());
         // A new version can move the view to the server. Its first result
@@ -2670,7 +2681,7 @@ impl BrowserCore {
                             verified.executable(),
                             &policy,
                             s.request.view,
-                            s.views.keys().map(|key| key.0),
+                            s.evaluated_views(),
                         )
                     }),
             );

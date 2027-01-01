@@ -10,7 +10,7 @@
 
 use super::holds::Written;
 use super::{
-    demand::{Demand, checked_destination, dependencies, finished},
+    demand::{Abilities, Demand, checked_destination, dependencies, finished},
     *,
 };
 use crate::directory::application::input_columns;
@@ -186,7 +186,11 @@ pub fn page(
         params: vec![],
         window: Default::default(),
     };
-    let demand = Demand::new(assets, plan, subscription, &policy, false, false)?;
+    let abilities = Abilities {
+        computed_views: true,
+        ..Default::default()
+    };
+    let demand = Demand::new(assets, plan, subscription, &policy, false, abilities)?;
     let facts = Facts {
         plan,
         policy: &policy,

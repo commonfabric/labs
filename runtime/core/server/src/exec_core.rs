@@ -2007,13 +2007,14 @@ impl BrowserBindings {
                 .verified();
             policy.inputs.retain(|id, f| {
                 plan.relations[&f.relation].scope == Scope::PerSession
-                    || demand.holds.relations().any(|r| r == f.relation)
+                    || demand.holds.complete().contains(&f.relation)
                     || demand.projected_editors.contains_key(id)
                         && rows.iter().any(|row| {
                             row.relation == f.relation && row.row.fields.contains_key(&f.field.0)
                         })
             });
         }
+        policy.computed = demand.holds.computed();
         policy.members.clone_from(members);
         let children = self
             .assets
@@ -2105,7 +2106,7 @@ impl BrowserBindings {
                 .selection
                 .directory
                 .is_some(),
-            self.roots.sessions.get(&actor.id).is_some_and(|s| s.parts),
+            self.roots.abilities(actor),
         )?;
         demand.request_id = request.request_id;
         demand.parameters.clone_from(&request.parameters);
@@ -2790,7 +2791,9 @@ impl BrowserBindings {
                 let policy_changed = role_changed
                     || bindings_changed
                     || peer.recipient.policy(sub).is_none_or(|prior| {
-                        prior.mounts != policy.mounts || prior.undrawn != policy.undrawn
+                        prior.mounts != policy.mounts
+                            || prior.undrawn != policy.undrawn
+                            || prior.computed != policy.computed
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
@@ -3280,7 +3283,7 @@ impl Bindings for BrowserBindings {
                 .selection
                 .directory
                 .is_some(),
-            self.roots.sessions.get(&actor.id).is_some_and(|s| s.parts),
+            self.roots.abilities(actor),
         )?;
         self.promote_instances(image, store, policy.instance)?;
         self.promote_neighbors(image, store, &demand)?;

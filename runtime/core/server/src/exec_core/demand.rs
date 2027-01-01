@@ -391,6 +391,16 @@ fn reads_captured_list(plan: &ExecutablePlan, routes: &PlanTable<SiteId, Handler
     })
 }
 
+/// What the browser of a session can do that decides which rows a page gets.
+#[derive(Clone, Copy, Default)]
+pub struct Abilities {
+    /// It opens the instances that a page shows by itself.
+    pub parts: bool,
+
+    /// It learns which views it computes.
+    pub computed_views: bool,
+}
+
 impl Demand {
     /// The relations of which the browser gets rows beside the finished views.
     pub fn released_relations(&self) -> impl Iterator<Item = RelationId> {
@@ -517,8 +527,7 @@ impl Demand {
         // Few pages have a row that a view shows in full, so this waits for one.
         let mut admission = None;
         let mut rows = BTreeMap::new();
-        let held: BTreeSet<_> = self.holds.relations().collect();
-        for &relation in self.prediction.difference(&held) {
+        for &relation in self.prediction.difference(self.holds.complete()) {
             let Some(source) = root.relation(key(plan, relation)) else {
                 continue;
             };
@@ -569,8 +578,9 @@ impl Demand {
         subscription: BrowserSubscription,
         policy: &BrowserPolicy,
         directory: bool,
-        opens_parts: bool,
+        abilities: Abilities,
     ) -> HostResult<Self> {
+        let opens_parts = abilities.parts;
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
         let relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
@@ -999,7 +1009,7 @@ impl Demand {
                 relations
             },
         };
-        demand.holds = holds::Holds::new(&verified, policy, &demand);
+        demand.holds = holds::Holds::new(&verified, policy, &demand, abilities.computed_views);
         Ok(demand)
     }
 }

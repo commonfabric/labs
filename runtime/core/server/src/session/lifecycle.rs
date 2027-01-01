@@ -21,8 +21,8 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    COMPACT_VIEWS, ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, PARTS,
-    RELEASE_SESSION, Refused, TAB_LIST_CHANGES,
+    COMPACT_VIEWS, COMPUTED_VIEWS, ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce,
+    Open, PARTS, RELEASE_SESSION, Refused, TAB_LIST_CHANGES,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -123,6 +123,7 @@ impl Requirements {
                     | PARTS
                     | RELEASE_SESSION
                     | TAB_LIST_CHANGES
+                    | COMPUTED_VIEWS
             )
         });
         if !unsupported.is_empty() {
@@ -528,6 +529,7 @@ impl Deployment {
         let release_session = supports(RELEASE_SESSION);
         let parts = supports(PARTS);
         let tab_list_changes = supports(TAB_LIST_CHANGES);
+        let computed_views = supports(COMPUTED_VIEWS);
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -630,6 +632,7 @@ impl Deployment {
             first_drawing,
             list_reason,
             tab_list_changes,
+            computed_views,
             release_session,
             held_plans: Default::default(),
             parts,
@@ -830,6 +833,7 @@ impl Deployment {
             first_drawing: false,
             list_reason: false,
             tab_list_changes: false,
+            computed_views: false,
             release_session: false,
             held_plans: Default::default(),
             parts: false,
@@ -865,6 +869,7 @@ pub(crate) struct Lease {
     /// The page can show why a list has no rows.
     pub list_reason: bool,
     pub tab_list_changes: bool,
+    pub computed_views: bool,
     pub release_session: bool,
     /// The plans whose bytes the socket leaves out of each `first`.
     pub held_plans: crate::http::socket::HeldPlans,
