@@ -100,7 +100,10 @@ interface Signal {
   space: string;
   lineage: string;
 
-  /** Who sent it. A client sends with a key that it uses for this listing only. */
+  /**
+   * The key that signed it, which a client uses for this listing only. A key
+   * that acts for a person is stored as itself and not as that person.
+   */
   sender: Principal;
 
   /** Whether the sender kept using what it built from the listing. */
@@ -325,7 +328,7 @@ const signal = handler<
     kind: "seeded" | "kept" | "dropped";
   }>,
   State
->(({ space, lineage, kind }, state, { issuer, utcDay }) => {
+>(({ space, lineage, kind }, state, { sessionKey, utcDay }) => {
   const listed = state.entries.find((row) =>
     row.space === space && row.lineage === lineage
   );
@@ -333,7 +336,8 @@ const signal = handler<
     throw new Error("No such listing.");
   }
   const known = state.signals.find((row) =>
-    row.space === space && row.lineage === lineage && row.sender === issuer
+    row.space === space && row.lineage === lineage &&
+    row.sender === sessionKey
   );
   if (known === undefined) {
     if (kind === "dropped") return;
@@ -346,7 +350,7 @@ const signal = handler<
     state.signals.push({
       space,
       lineage,
-      sender: issuer,
+      sender: sessionKey,
       kept: kind === "kept",
       day: utcDay,
     });
