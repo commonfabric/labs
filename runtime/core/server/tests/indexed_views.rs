@@ -19,6 +19,7 @@ use commonfabric_core_ir::{
     },
 };
 use commonfabric_core_kernel::{Atom, Label, LabelDictionary, TimedLabel};
+use commonfabric_core_store::binding::RowScope;
 use commonfabric_core_store::{
     binding::{Row, Store},
     schema::{Index, RelationKey, Value as Stored},
@@ -589,11 +590,13 @@ fn topics_activity_filters_by_instance_before_limiting_the_prefix() {
             let found = usize::from(owner[0] == 2);
             for (view, query, expected) in [(view, query, 50), (detail, detail_query, found)] {
                 let mut counts = EvalCounters::default();
-                store.take_work();
-                let result = store
-                    .read(|snapshot| {
-                        let scoped =
-                            evaluator.with_instance_prefix(query, snapshot, key, &classes, *owner);
+                // Warm the reader's catalog before measuring the prefix.
+                store.read(|_| Ok(())).unwrap();
+                let (result, work) = store
+                    .read_counted(|snapshot| {
+                        let index =
+                            indexed::InstanceIndex::new(snapshot, key, RowScope::space(*owner));
+                        let scoped = evaluator.with_instance_prefix(query, &index, &classes);
                         let selected = scoped.instance_window_ids(
                             view,
                             &display,
@@ -606,7 +609,7 @@ fn topics_activity_filters_by_instance_before_limiting_the_prefix() {
                         } else {
                             let selected = selected.unwrap();
                             assert_eq!(selected.len(), expected.max(1));
-                            let bound = snapshot.collection_len(key, owner)?;
+                            let bound = snapshot.collection_len(key, RowScope::space(*owner))?;
                             assert_eq!(bound, 82);
                             let mut page = world.clone();
                             page.rows.retain(|key, _| selected.contains(&key.id));
@@ -657,7 +660,12 @@ fn topics_activity_filters_by_instance_before_limiting_the_prefix() {
                         ))
                     })
                     .unwrap();
-                assert_eq!(store.take_work().rows_decoded, 0);
+                assert_eq!(work.rows_decoded, 0);
+                if view != detail && !(hidden && owner[0] == 1) {
+                    // Hydration and both reads share one prefix. The remaining
+                    // reads check the schema, class, expiry and collection size.
+                    assert!((50..60).contains(&work.rows_read), "{work:?}");
+                }
                 let reference = evaluator.read_display(
                     view,
                     &display,
@@ -682,8 +690,9 @@ fn topics_activity_filters_by_instance_before_limiting_the_prefix() {
                 // A caller supplying a global access cannot replace this mount.
                 let global = store
                     .read(|snapshot| {
-                        let scoped =
-                            evaluator.with_instance_prefix(query, snapshot, key, &classes, *owner);
+                        let index =
+                            indexed::InstanceIndex::new(snapshot, key, RowScope::space(*owner));
+                        let scoped = evaluator.with_instance_prefix(query, &index, &classes);
                         let access = indexed::Access {
                             source: indexed::Source::Sqlite(snapshot, key),
                             classes: &classes,
@@ -1123,7 +1132,9 @@ export const Inventory = pattern((state: PatternState<Stock>) => {
         let result = store
             .read(|snapshot| {
                 Ok(evaluator
-                    .with_instance_lookup(query, snapshot, &classes, |r| Some(owner(r)))
+                    .with_instance_lookup(query, snapshot, &classes, |r| {
+                        Some(RowScope::space(owner(r)))
+                    })
                     .read_display(view, &display, &[], &mut labels, budget, &mut work))
             })
             .unwrap();
@@ -1173,10 +1184,10 @@ export const Inventory = pattern((state: PatternState<Stock>) => {
             .read(|s| {
                 s.collection_references(
                     links,
-                    &owner(items),
+                    RowScope::space(owner(items)),
                     field(items, "shelf").0,
                     targets,
-                    &supplier,
+                    RowScope::space(supplier),
                 )
             })
             .unwrap()
@@ -1194,7 +1205,7 @@ export const Inventory = pattern((state: PatternState<Stock>) => {
     assert!(!valid(&store, owner(shelves)));
     let derived = |store: &Store| {
         store
-            .read(|s| s.uses_derived_labels(targets, &owner(shelves)))
+            .read(|s| s.uses_derived_labels(targets, RowScope::space(owner(shelves))))
             .unwrap()
     };
     assert!(!derived(&store));

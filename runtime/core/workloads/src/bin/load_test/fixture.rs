@@ -397,6 +397,7 @@ async fn install_room(
         evidence: None,
         dependencies: vec![],
         owning_row: None,
+        statement: vec![],
     });
     s.send(Message::binary(msg.encode()?)).await?;
     let (frame, _) = FrameMessage::decode_batch(&receive(&mut s).await?.into_data())?;

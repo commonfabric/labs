@@ -1,6 +1,6 @@
 /** Types the native test compiler's reads of the delivered UI projection. */
 
-import type { InstanceRef, Principal } from "@commonfabric/pattern-language";
+import type { InstanceRef } from "@commonfabric/pattern-language";
 import type { test } from "@commonfabric/pattern-language/test";
 
 declare module "@commonfabric/pattern-language/test" {
@@ -44,8 +44,6 @@ declare module "@commonfabric/pattern-language/test" {
       };
     /** Text of an empty state. */
     readonly message: string;
-    /** Destination of a link preview. */
-    readonly url: string;
     /** Projected input value. */
     readonly value: string | number;
     /** Whether the control is disabled. */
@@ -54,19 +52,8 @@ declare module "@commonfabric/pattern-language/test" {
     readonly title: string;
     /** The component's appearance variant. */
     readonly variant: string;
-    /** The structured text claim submitted to the authorship component. */
-    readonly requiredTextIntegrity: {
-      kind: "authored-by";
-      subject: string | Principal;
-    };
     /** A static public render boundary. */
     readonly maxConfidentiality: readonly [];
-    /** Whether the claim applies to each descendant text binding. */
-    readonly verifyTextIntegrity: boolean;
-    /** Whether unbound text can satisfy the claim. */
-    readonly allowLiteralText: boolean;
-    /** Verdict from the projected value and text labels. */
-    readonly authorshipState: "verified" | "unverified" | "unknown";
     /** Explicit accessibility and data attributes. */
     readonly [attribute: `aria-${string}` | `data-${string}`]: string;
   }

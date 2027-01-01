@@ -1,11 +1,11 @@
 name: Pull Request Comments
 
 # Everything this repository says to a pull request from a trusted context.
-# Both jobs run in the base-repository context with a write token, which is
-# what lets them comment at all: the runs they follow happen on
+# Its jobs run in the base-repository context with a write token, which is
+# what lets them comment at all: the first two follow runs that happen on
 # `pull_request` or on `push`, and a fork's pull request run only gets a
-# read-only token there. Each job names the workflow it follows, because
-# both triggers reach both jobs.
+# read-only token there. Each job selects the runs it follows by their event,
+# because every trigger reaches every job.
 #
 # The coverage comment carries what the coverage gate in the CI workflow's
 # `Status` job found on the pull request's own run, handed over as the
@@ -32,10 +32,20 @@ name: Pull Request Comments
 # relay run carries this branch and its tip whichever run's records it
 # shipped, so following the relay would report on whichever commit was the
 # tip rather than on the commit whose records had arrived.
+#
+# The slowdown comment carries what a nightly benchmark comparison found: the
+# actions that went over their limit with the pull request. The comparisons run
+# on a schedule and may only read, so the programs they time never run beside a
+# token that writes.
 
 on:
   workflow_run:
-    workflows: ["CI"]
+    workflows:
+      - "CI"
+      - "Topics page timing"
+      - "Server timing"
+      - "Pattern timing"
+      - "Apps timing"
     types:
       - completed
 
@@ -127,3 +137,41 @@ jobs:
         run: >-
           deno run --unstable-lazy-dynamic-imports --allow-net --allow-env --allow-read
           --allow-write --allow-run=git,unzip,deno tasks/ci.ts main-report
+
+  post-slowdown-comment:
+    name: "Post Slowdown Comment"
+    # A comparison that finds a slowdown fails. One that is cut off during the
+    # search for the cause has uploaded the causes found by then.
+    if: >-
+      contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event) &&
+      github.event.workflow_run.head_branch == 'main' &&
+      contains(fromJSON('["failure", "cancelled", "timed_out"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    # Two runs of one comparison could each miss the other's comment.
+    concurrency:
+      group: slowdown-comment-${{ github.event.workflow_run.name }}
+      cancel-in-progress: false
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🦕 Setup Deno
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: false
+
+      - name: 💬 Post the slowdown comment
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: >-
+          deno run --frozen --allow-net --allow-env --allow-read
+          --allow-write --allow-run=unzip
+          tasks/benchmark-comment.ts comment "$RUN_ID"

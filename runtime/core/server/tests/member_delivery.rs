@@ -46,6 +46,7 @@ async fn call(socket: &mut Socket, hash: PlanHash, id: u8, handle: Id) -> Outcom
         causes: Default::default(),
         session_values: Default::default(),
         owning_row: None,
+        provenance: Default::default(),
         created_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -77,11 +78,85 @@ async fn missing_provider_caller_integrity_rolls_back_the_parent() {
     timeout(LIMIT, exercise(Call::Unproved)).await.unwrap();
 }
 
-// CLIENT-70. The deployment lists the member's verb as one that needs a
-// reviewed press.
+// T-LABEL-38. The provider's button needs a press to add a row. Neither
+// the caller nor the member can keep a new row when the call lacks it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_call_does_not_skip_the_review_that_a_verb_needs() {
     timeout(LIMIT, exercise(Call::Unreviewed)).await.unwrap();
+}
+
+fn require_press(plan: &mut ExecutablePlan) {
+    let text = |value: &str| AtomParameter::Text {
+        value: value.into(),
+    };
+    let writer = PolicyAtom {
+        kind: atom_kind::REVIEWED_HANDLER,
+        parameters: vec![
+            AtomParameter::Int {
+                value: HANDLER.0.into(),
+            },
+            text("Add"),
+            text("Board"),
+            AtomParameter::Tuple {
+                values: vec![AtomParameter::certified(text("Board"))],
+            },
+        ],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let policy = PolicyId(8);
+    plan.policies.insert(
+        policy,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: Default::default(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: Some(Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [writer].into(),
+                }]
+                .into(),
+            }),
+        },
+    );
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .write_ceiling = Some(policy);
+    plan.interface.reviewed_writers.insert(HANDLER);
+    let ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::String);
+    let TemplateNode::Element {
+        events, attributes, ..
+    } = &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    for (name, text) in [
+        ("data-ui-action", "Add"),
+        ("data-ui-pattern", "Board"),
+        ("data-ui-event-integrity", "Board"),
+    ] {
+        let value = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty,
+            value: Literal::String { value: text.into() },
+        });
+        attributes.insert(name.into(), Attribute::Constant { value });
+    }
+    let event = events.values_mut().next().unwrap();
+    event.target = EventBindingTarget::Reviewed {
+        handler: HANDLER,
+        node: 0,
+        discloses: Default::default(),
+    };
+    event.prediction = Prediction::ConfirmedOnly;
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -89,7 +164,6 @@ enum Call {
     Admitted,
     /// The verb requires integrity that the caller does not have.
     Unproved,
-    /// The verb needs a reviewed press.
     Unreviewed,
 }
 
@@ -133,6 +207,9 @@ async fn exercise(kind: Call) {
             .unwrap()
             .caller_requirements = Some(policy);
     }
+    if kind == Call::Unreviewed {
+        require_press(&mut plans[1]);
+    }
     let [parent, child] = plans.each_ref().map(|p| executable_hash(p).unwrap());
     let paths = plans.each_ref().map(|p| {
         commonfabric_core_verify::verify_plan(p).unwrap();
@@ -152,19 +229,10 @@ async fn exercise(kind: Call) {
         &[1, 2],
         serde_json::from_value(seed).unwrap(),
     );
-    let reviewed = match kind {
-        Call::Unreviewed => vec![serde_json::json!({
-            "plan": hex(&child.0), "verb": 0, "template": hex(&[9; 32]),
-            "action": "confirm", "purpose": "add", "inputs": {}
-        })],
-        Call::Admitted | Call::Unproved => vec![],
-    };
-    let policy = serde_json::json!({ "reviewed_actions": reviewed });
-    let policy = serde_json::from_value(policy).unwrap();
     fs::create_dir_all(dir.path().join("spaces")).unwrap();
     let parking = r#"{"idle_ms":0,"sweep_ms":10}"#;
     fs::write(dir.path().join("spaces/parking.json"), parking).unwrap();
-    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
     let (mut sender, first) = connect_root(addr, parent, 1).await;
     let mut expected = 1u32.to_le_bytes().to_vec();
     expected.extend(child.0);
@@ -206,13 +274,11 @@ async fn exercise(kind: Call) {
         Outcome::Refused { .. }
     ));
     let receipt = call(&mut sender, parent, 42, child_id).await;
-    if kind == Call::Unreviewed {
+    if kind != Call::Admitted {
         assert!(
-            matches!(&receipt, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
+            matches!(&receipt, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
             "{receipt:?}"
         );
-    } else if kind == Call::Unproved {
-        assert!(matches!(receipt, Outcome::Refused { .. }), "{receipt:?}");
     } else {
         assert!(matches!(receipt, Outcome::Committed { .. }), "{receipt:?}");
         let ServerMessage::Frame(update) = receive(&mut peer).await else {

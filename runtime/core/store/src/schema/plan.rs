@@ -25,6 +25,9 @@ CREATE INDEX IF NOT EXISTS anchor_owner ON text_anchors(owner);
 CREATE INDEX IF NOT EXISTS anchor_source ON text_anchors(source);
 ";
 
+pub(crate) const PLAN_HEADER_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS plans_header ON plans(substr(executable, 1, 79))";
+
 pub(crate) const METADATA: &str = r"
 CREATE TABLE IF NOT EXISTS file_refs (hash BLOB PRIMARY KEY, holds INTEGER NOT NULL CHECK(holds >= 0),
     removed INTEGER) WITHOUT ROWID;
@@ -71,14 +74,11 @@ CREATE TABLE IF NOT EXISTS retiring_blobs (hash BLOB PRIMARY KEY,
 -- index separate so medium values do not each need an overflow page.
 CREATE TABLE IF NOT EXISTS blobs (hash BLOB PRIMARY KEY NOT NULL, refs INTEGER NOT NULL CHECK(refs > 0),
     bytes BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS blobs_unheld ON blobs (hash) WHERE refs = 1152921504606846976;
 CREATE TABLE IF NOT EXISTS label_dict (id INTEGER PRIMARY KEY, class BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS label_atoms (id INTEGER PRIMARY KEY, atom BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS policies (id INTEGER PRIMARY KEY, policy BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS grants (id INTEGER PRIMARY KEY, record BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS members (
-    subject BLOB PRIMARY KEY CHECK(length(subject) IN (0,32)),
-    role INTEGER NOT NULL CHECK(role BETWEEN 0 AND 3 AND (length(subject)=32 OR role<3)),
-    changed_at INTEGER NOT NULL CHECK(changed_at>0)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS member_changes (
     position INTEGER PRIMARY KEY, subject BLOB NOT NULL, role INTEGER);
 CREATE TABLE IF NOT EXISTS plans (hash BLOB PRIMARY KEY, executable BLOB NOT NULL,
@@ -214,10 +214,6 @@ impl Access {
 impl Field {
     pub(crate) fn requires_top_level_value(&self) -> bool {
         self.path.is_none() && !self.shape.optional
-    }
-
-    pub(crate) fn same_type(&self, other: &Self) -> bool {
-        self.shape == other.shape && self.collaborative == other.collaborative
     }
 
     /// Whether each stored value of `earlier`, and its absence, is one of this
@@ -460,9 +456,11 @@ impl Schema {
     }
 
     /// Validates the logical values and moves named paths into their own slots.
+    /// `labels` are the row's field labels.
     pub(crate) fn normalize_values(
         &self,
         fields: &mut std::borrow::Cow<'_, BTreeMap<u32, Value>>,
+        labels: &BTreeMap<u32, u32>,
     ) -> Result<(), &'static str> {
         let mut paths = self
             .fields
@@ -473,7 +471,7 @@ impl Schema {
             })
             .collect::<Vec<_>>();
         if paths.is_empty() {
-            return self.validate_values(fields);
+            return self.validate_values(fields, labels);
         }
 
         // Restore parent slots first so newly selected children can be moved
@@ -487,7 +485,7 @@ impl Schema {
                 restore_nested(fields.get_mut(&root).expect("present root"), path, value)?;
             }
         }
-        self.validate_values(fields)?;
+        self.validate_values(fields, labels)?;
         for (id, root, path) in paths.into_iter().rev() {
             if let Some(value) = fields
                 .get_mut(&root)
@@ -499,13 +497,23 @@ impl Schema {
         Ok(())
     }
 
-    fn validate_values(&self, fields: &BTreeMap<u32, Value>) -> Result<(), &'static str> {
-        self.invalid_value(fields)
+    fn validate_values(
+        &self,
+        fields: &BTreeMap<u32, Value>,
+        labels: &BTreeMap<u32, u32>,
+    ) -> Result<(), &'static str> {
+        self.invalid_value(fields, labels)
             .map_or(Ok(()), |(_, reason)| Err(reason))
     }
 
-    /// The first field whose value the table refuses.
-    fn invalid_value(&self, fields: &BTreeMap<u32, Value>) -> Option<(u32, &'static str)> {
+    /// The first field whose value the table refuses. A required field can have
+    /// a label without a value. Its value then comes from somewhere else, as
+    /// from a wish or from a field of another instance.
+    fn invalid_value(
+        &self,
+        fields: &BTreeMap<u32, Value>,
+        labels: &BTreeMap<u32, u32>,
+    ) -> Option<(u32, &'static str)> {
         self.fields.iter().find_map(|(&id, field)| {
             let value = fields.get(&id).or_else(|| {
                 let (root, path) = field.path.as_ref()?;
@@ -514,15 +522,17 @@ impl Schema {
             if value.is_some_and(|value| !field.accepts(value)) {
                 return Some((id, "Row value differs from its stored semantic type"));
             }
-            (value.is_none() && field.requires_top_level_value())
+            (value.is_none() && field.requires_top_level_value() && !labels.contains_key(&id))
                 .then_some((id, "Row is missing a required top-level field"))
         })
     }
 
     /// The field that keeps the table from holding the row, for a log line.
     pub(crate) fn unfit_field(&self, row: &crate::binding::Row) -> Option<u32> {
-        self.foreign_field(row)
-            .or_else(|| self.invalid_value(&row.fields).map(|(id, _)| id))
+        self.foreign_field(row).or_else(|| {
+            let invalid = self.invalid_value(&row.fields, &row.field_labels);
+            invalid.map(|(id, _)| id)
+        })
     }
 
     /// A field of the row whose value or label the table has no place for.
@@ -614,24 +624,32 @@ impl Schema {
     pub(crate) fn projection_labels(
         &self,
         reads: impl Fn(u32) -> bool,
-    ) -> impl Iterator<Item = (String, String)> {
+    ) -> impl Iterator<Item = (String, Option<String>)> {
         [
-            ("exist".to_owned(), "part=0".to_owned()),
-            ("deriv".to_owned(), "part=0 AND deriv<>exist".to_owned()),
+            ("exist".to_owned(), None),
+            ("deriv".to_owned(), Some("deriv<>exist".to_owned())),
         ]
         .into_iter()
         .chain(self.fields.keys().filter(move |id| reads(**id)).map(|id| {
             (
                 format!("l_{id}"),
-                format!("part=0 AND l_{id}<>exist AND l_{id}<>deriv"),
+                Some(format!("l_{id}<>exist AND l_{id}<>deriv")),
             )
         }))
     }
 
+    /// Both new relations and upgraded ones probe deadlines inside one scope.
+    pub(crate) fn scoped_expiry_index(table: &str) -> String {
+        format!(
+            "CREATE INDEX IF NOT EXISTS {table}_scoped_exp ON {table} (owner, part, expiry) WHERE expiry IS NOT NULL"
+        )
+    }
+
     pub(crate) fn create_indexes(&self, table: &str) -> Vec<String> {
-        let mut indexes = vec![format!(
-            "CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"
-        )];
+        let mut indexes = vec![
+            format!("CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"),
+            Self::scoped_expiry_index(table),
+        ];
         // A handler can append on a miss without loading the prefix.
         if self.has_lookup() {
             indexes.push(format!(

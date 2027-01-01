@@ -1,0 +1,1 @@
+An arm or a loop in a function of a view takes only the values that it uses.

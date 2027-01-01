@@ -122,13 +122,11 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
   a row at an identifier a caller chooses, so a create cannot replace a row
   that exists. Creating and updating are separate operations, and an update
   names a row the handler read or was given.
-- **DATA-57.** A statement is changed only by its issuer. It is removed by
-  its issuer, or by the owner of the space that holds it. Removal by the
-  owner is the rule for now and may be withdrawn, so no pattern's meaning
-  depends on it: it is an act of the owner through the space's tools and
-  not a verb a pattern can declare. Two
-  issuers who state the same thing about the same entities never share a
-  row, whatever the statement's fields hold.
+- **DATA-57.** Only the issuer of a statement may change it. The issuer
+  may remove it. The owner of the space that holds it may also remove it
+  if the pattern declares that the owner may do so. Two issuers who state
+  the same thing about the same entities never share a row, whatever the
+  statement's fields hold.
 - **DATA-58.** The system derives the identifiers of relations and fields
   from the row types. An author writes none. The role a column has, such as
   owner, issuer, or the reference a statement is about, is declared by its
@@ -184,6 +182,10 @@ A _reference_ is a value that names something. There are seven kinds:
 - **DATA-16.** A reference into another space names the space and the
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).
+  An identifier that another server sends does not say which space its row is
+  in. Until such a reference names its space, the reader takes it as a row of
+  the sender's space, and gives it a name derived from both. That name is no
+  secret.
 
 - **DATA-60.** A value that arrives from outside takes the data path. A
   connector's response and a client's argument never become a reference
@@ -210,26 +212,54 @@ decided by the person's access.
   | What is created | Cause |
   | --- | --- |
   | A row a handler creates | The event's ingress identifier, the allocation site, and the ordinal of this allocation at that site within the event |
-  | An instance | The same, for the site that applies the pattern |
+  | An instance or a handle for a captured verb | The same, for the site that applies the pattern |
   | A row of state owned by a row or an instance | The owner's identifier, the site, and for user and session scope the partition's key |
   | An occurrence in a collection | The collection, the event's ingress identifier, and the ordinal |
   | An element of a derived collection | The site, and what DATA-41 gives for the operator: the input row's identifier, the pair's identifiers, the grouping value, the distinct value, or a row's identifier with a sub-key |
 
-- **DATA-18.** The same event, delivered again, mints the same identifiers.
+  A row, instance, captured verb handle, or occurrence that a handler creates
+  has an identifier that begins with the time of its event
+  ([SERVER-16](11-server-host.md#sessions)). The first 5 bytes
+  are that time in whole seconds, with the most significant byte first. A
+  time before 1970 counts as zero, and a time that needs more than 5 bytes as
+  the largest that fits. The other 27 are the first 27 bytes of the keyed
+  hash of the time and the cause. The store keeps the rows of a relation
+  in the order of their identifiers, so the rows of new events go to one
+  place in it, however many rows the relation holds. Every other identifier
+  is the whole hash.
+
+- **DATA-18.** The same event, run again with the same version of the
+  identity recipe (DATA-20), mints the same identifiers.
   Two different events never mint the same identifier, whether or not the
   process restarted between them. This rests on the ingress identifier that
-  [Store and commit](06-store-and-commit.md#events) assigns durably.
+  [Store and commit](06-store-and-commit.md#events) assigns durably. An event
+  that the store holds keeps its time, too. An event that is admitted again
+  because nothing of it was committed can have a later time, and then the
+  identifiers that begin with it differ from those of the lost run, which
+  nobody was given.
 - **DATA-19.** An identifier cannot be guessed by someone who cannot read
-  the row, because the secret is not readable by patterns or clients.
+  the row, because the secret is not readable by patterns or clients and at
+  least 27 bytes depend on it. Whoever holds the identifier of a row that a
+  handler created can tell the second in which its event was admitted, even
+  if the row itself is refused to them. The identifier tells nothing about
+  the ingress identifier, from which the holder could count the events of
+  other principals ([CALL-13](20-invocation-and-outcomes.md#the-states-of-an-event)).
+  When identifiers break a tie in a list (CORE-91) and both carry different
+  event seconds, the order reveals which event was admitted earlier, even
+  if the fields do not say when. An explicit comparator preserves input
+  order on ties.
 - **DATA-20.** There is one recipe: one hash function, one canonical byte
-  encoding of each cause, one digest length, and one text encoding. Test
-  vectors for it are shared by the native build and the WebAssembly build,
-  and both produce the same bytes.
-- **DATA-21.** The text form of an identifier names its version. No
-  identifier of the Cell runtime is accepted or kept
-  ([LIFE-31](13-lifecycle-and-migration.md#the-transition)). Nothing
-  produces an identifier under an existing version tag by a different
-  recipe.
+  encoding of each cause, one length, and one text encoding. The hashed
+  message begins with its version. Version 1 is a cause alone, and version 2
+  is a time and a cause. Test vectors for both are shared by the native build
+  and the WebAssembly build, and both produce the same bytes.
+- **DATA-21.** The text form of an identifier names the version of the text
+  form, which holds the 32 bytes in hexadecimal. It does not name the version
+  of the hashed message, so an address that was given out stays valid when
+  new rows get identifiers by another version. No identifier of the Cell
+  runtime is accepted or kept
+  ([LIFE-31](13-lifecycle-and-migration.md#the-transition)). Nothing hashes
+  a message of another form under an existing message version.
 - **DATA-22.** Choosing a hash function and choosing what counts as the same
   entity are separate decisions. The cause table decides the second.
 
@@ -363,9 +393,19 @@ that holds its plan's hash and its owner.
   check does not find a source that renames a tag, or that reorders cases
   whose fields have the same types. Where only one case of a union
   holds records, as in a record or `null`, their fields are matched by
-  name. No registry of field identifiers is shared between patterns. The
-  binding stores the map from each of the reader's field identifiers to
-  the source's, and from then on the two agree by identifier, so a rename
+  name. A type that the reader stores as rows is a reference to a row, also
+  in the interface that the reader states. A source of the same lineage
+  fits it with references to rows of that relation, and with records that a
+  view made from such rows without a change to a field (PLAN-102). The
+  reader gets a reference to each row, with the label of the record or
+  reference that the source gave. If the reader holds the row itself, as in
+  a list that it lent to the source, the reference is one to that row, and a
+  write through it is decided as any other write. Otherwise the reader gets
+  the row's fields with it, each with its own label, and a write through the
+  reference is refused. A record with a computed field, or with a field under
+  the name of another, does not fit. No registry of field identifiers is
+  shared between patterns. The binding stores the map from each of the
+  reader's field identifiers to the source's, and from then on the two agree by identifier, so a rename
   that either lock records keeps the binding. A binding that fails the
   check is refused when it is made.
 - **DATA-35.** A read through a binding whose source refuses, and a read
@@ -415,8 +455,11 @@ core reads the wish from a _root instance_.
 - **DATA-93.** A wish writes no binding and stores nothing in either
   space. The match between the fields the wisher's plan asks for and the
   fields the root's plan exports (DATA-34) is a function of the two
-  plans, computed once for each pair of plan hashes. A wish takes the whole
-  value of a field, so a record inside it has exactly the wisher's type.
+  plans, computed once for each pair of plan hashes. A wish for a list
+  matches the records of the list by the names of their fields, as DATA-34
+  says, whether the root exports the list as one value or as a view with a
+  row for each item. Any other wish takes the whole value of a field, so a
+  record inside it has exactly the wisher's type.
   Where the source space does not exist, has no root instance, or exports
   no such name, the space offers nothing: the input reads as `undefined`
   if its type includes that, and is unavailable otherwise. Where the
@@ -426,9 +469,13 @@ core reads the wish from a _root instance_.
   input's type. A handler, an effect, and a rule go on without an offer that the
   reader may not read: there the input is `undefined` if its type includes
   that. An offer without the integrity that the wish requires reads as
-  `undefined` in a view if the input's type includes that, and refuses an
-  event whose handler uses it. All of this ends when a commit changes the
-  source, with nothing done by the wisher.
+  `undefined` in a view and in a query if the input's type includes that, and
+  refuses an event whose handler uses it. Such an `undefined`, and the reason
+  that a guard reads, have the label of every value that the evaluation of the
+  offer used and that the reader may read. So they cover what decided the
+  answer. They do not have the label of a value that the reader may not read,
+  also where that label joins several and the reader meets one of them. All of
+  this ends when a commit changes the source, with nothing done by the wisher.
 - **DATA-95.** What a root offers may be a reference to a row or an
   instance in another space, as a home offers a profile that is kept in
   a space of its own. A reference that a handler takes from a wished
@@ -537,6 +584,11 @@ name.
   requested from the home. While the home cannot be reached and the space
   lacks the plan, the instance cannot be made and a per-row application
   is unavailable (XSPACE-1, VIEW-79).
+  Where a view cannot resolve a stored reference, its field has the reason
+  error (VIEW-79), and the other fields of the row keep their values. A
+  handler that reads the field is refused. Another one can write the other
+  fields, and the reference stays with its label, or it can replace the
+  reference.
 - **DATA-73.** Binding gives the row for the old bindings and the new ones
   together. An input that is bound is refused a second binding, and an
   input the plan does not have is refused. Each bound value or reference
@@ -574,17 +626,21 @@ name.
   state rows name that instance, the site, and the pattern, and removing
   the instance removes them (DATA-80).
 - **DATA-78.** All instances of a pattern in a space run one version of its
-  plan (D20), the version that space holds. A pattern reference whose hash
-  names a later version than the space holds makes no instance there until
-  the space is upgraded
+  plan (D20), the version that space holds. Instances of a pattern that the
+  space's source no longer has keep the version that they ran (LIFE-56). A
+  pattern reference whose hash names a later version than the space holds
+  makes no instance there until the space is upgraded
   ([Lifecycle and migration](13-lifecycle-and-migration.md)). Where the
   lineage has a follow, the attempt is an occasion to look for that
   release
   ([FOLLOW-16](25-releases-and-following.md#learning-of-a-release)). A
   reference that names an earlier version makes an instance of the
-  version the space holds. An upgrade that removes or changes the type of
-  an input some stored pattern reference binds is refused, as LIFE-12
-  refuses any upgrade that would break stored state.
+  version the space holds. An upgrade can remove a pattern that a stored
+  pattern reference names, or remove or change an input that it binds. The
+  upgrade is not refused for that. The reference stays stored and equal to
+  itself, but it makes no instance, and a site that applies it shows
+  nothing. The other fields of the row that holds it, and the other rows,
+  are not affected.
 
 - **DATA-79.** A verb reference names a verb of an instance, or a handler
   with its state bound. It holds the instance, the handler, and a
@@ -741,6 +797,9 @@ they typed.
 
 ### Removal
 
+Deleting a row writes its membership and its fields. The requirements of
+each apply together (LANG-44, LABEL-47, LABEL-103).
+
 - **DATA-53.** Removing a row removes the rows that it owns: its state rows
   and the occurrences of collections it owns. It removes no row owned
   elsewhere.
@@ -836,7 +895,10 @@ they typed.
   plans is read with five plan evaluations. A plan installed after the reader
   appears in the list through the reader's minimum interface. A member
   whose plan's shape does not match the interface is refused when it is
-  added. A write to a relation of one member's plan changes the reader's
+  added to the collection (DATA-69). A separate list of rows can store
+  references to instances that lack a required field. For those rows only
+  the missing field is unavailable (XSPACE-37). A write to a relation of
+  one member's plan changes the reader's
   view, and a window ordered by an interface field that the plans supply
   differently reads the window's rows and not every member. With one
   member the viewer may not read, that member shows as unavailable and the

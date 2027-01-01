@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 
+import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 import {
   type Bytes,
@@ -12,9 +13,10 @@ import {
   SigningKey,
 } from "../../client/src/identity/mod.ts";
 import { joseToBeSigned, jws } from "../../client/src/protocol/jose.ts";
+import { writePlanTable } from "../../client/src/protocol/plan-table.ts";
 import { browserDeployment } from "../src/row/reload.ts";
 import { connectDevice } from "../src/row/connection.ts";
-import { DeviceIdentity } from "../src/row/device-identity.ts";
+import { DeviceIdentity, spaceDigest } from "../src/row/device-identity.ts";
 import { startEarly } from "../src/row/early-start.ts";
 
 const origin = new URL("https://server.invalid/");
@@ -56,7 +58,10 @@ function page() {
       url,
       readyState: Number(Socket.OPEN),
       sent: [] as Bytes[],
-      send: (bytes: Bytes) => void socket.sent.push(bytes),
+      send(bytes: Bytes) {
+        socket.sent.push(bytes);
+        socket.dispatchEvent(new Event("sent"));
+      },
       close() {
         if (socket.readyState === Socket.CLOSED) return;
         socket.readyState = Socket.CLOSED;
@@ -182,6 +187,38 @@ describe("startEarly()", () => {
     expect(started.workers).toHaveLength(1);
   });
 
+  it("reads the plans that the device kept for the page's space", async () => {
+    using _ = page();
+    const { did } = new SigningKey();
+    const space = new SigningKey().did;
+    const root = new SigningKey();
+    const device = await DeviceIdentity.link(
+      localStorage,
+      () => Promise.resolve(root),
+      did,
+      BigInt(Date.now() + 60_000),
+      () => Promise.resolve(),
+    );
+    try {
+      const plan = Uint8Array.of(1, 2, 3);
+      const plans = new Map([[sha256(plan).toHex(), plan]]);
+      for (const kept of [space, root.did]) {
+        await device.keptPlans(spaceDigest(kept))?.keep(writePlanTable(plans));
+      }
+
+      for (const [opened, named] of [[space, space], [undefined, root.did]]) {
+        startEarly(origin, assets, true, opened).sockets.close();
+        await new Promise((resolve) => setTimeout(resolve));
+
+        // A challenge that the prepared connection holds arrives at once.
+        const kept = device.keptPlans(spaceDigest(named!));
+        expect(kept?.hashes()).toHaveLength(1);
+      }
+    } finally {
+      await DeviceIdentity.unlink(localStorage);
+    }
+  });
+
   it("opens the key storage at once", () => {
     using _ = page();
     const opened: string[] = [];
@@ -265,6 +302,9 @@ describe("startEarly()", () => {
       return open(...args);
     };
 
+    const sent = new Promise((resolve) =>
+      socket.addEventListener("sent", resolve, { once: true })
+    );
     const opening = connectDevice(
       server,
       device,
@@ -272,8 +312,7 @@ describe("startEarly()", () => {
       () => Promise.resolve(),
     );
     const failed = expect(opening).rejects.toThrow("Connection closed");
-    // The held challenge is answered before the next task.
-    await new Promise((resolve) => setTimeout(resolve));
+    await Promise.race([sent, opening]);
     expect(socket.sent.map((bytes) => decodeControl(bytes).kind)).toEqual([
       "open",
     ]);
