@@ -424,17 +424,21 @@ fn run(mut arguments: Arguments) -> Result<u8, End> {
     }
 }
 
-/// Completes when the process is asked to end.
-async fn asked_to_end() {
+/// Returns a future that completes when the process is asked to end. It counts
+/// each request from this call on, also one that comes before the first poll.
+fn asked_to_end() -> Result<impl Future<Output = ()>, String> {
     use tokio::signal::unix::{SignalKind, signal};
-    let mut terminate = match signal(SignalKind::terminate()) {
-        Ok(terminate) => terminate,
-        Err(_) => return std::future::pending().await,
+    let listen = |kind| {
+        signal(kind).map_err(|error| format!("The process cannot receive signals: {error}."))
     };
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
+    let mut terminate = listen(SignalKind::terminate())?;
+    let mut interrupt = listen(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
 }
 
 fn serve(mut arguments: Arguments) -> Result<u8, End> {
@@ -474,6 +478,8 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
                 }
             }
         });
+        // The socket and its secret files are removed only at an orderly end.
+        let asked_to_end = asked_to_end()?;
         let ended = if stdio {
             let access = Access {
                 admission: Admission::Trusted(Grant::standard_io(&configuration)),
@@ -488,7 +494,7 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             );
             tokio::select! {
                 () = served => Ok(()),
-                () = asked_to_end() => Ok(()),
+                () = asked_to_end => Ok(()),
                 reason = service.failure() => Err(format!("The store failed: {reason}.")),
             }
         } else {
@@ -521,7 +527,7 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             tokio::select! {
                 () = pages => Ok(()),
                 () = served => Ok(()),
-                () = asked_to_end() => Ok(()),
+                () = asked_to_end => Ok(()),
                 reason = service.failure() => Err(format!("The store failed: {reason}.")),
             }
         };
