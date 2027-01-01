@@ -2433,6 +2433,7 @@ impl Read<'_, '_> {
             self.charge(1)?;
             if skip {
                 let before = self.observation.clone();
+                let denied = self.counts.clearance_denied;
                 match self.for_row(|read| read.scan_row(key, row, references)) {
                     Ok(item)
                         if cfc::readable(
@@ -2453,6 +2454,7 @@ impl Read<'_, '_> {
                         {
                             self.counts.unavailable = None;
                             self.observation = before;
+                            self.counts.clearance_denied = denied;
                             self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
                         } else {
                             return Err(Refusal::Refused);
@@ -2460,6 +2462,8 @@ impl Read<'_, '_> {
                     }
                     Ok(_) | Err(Refusal::Refused) => {
                         self.observation = before;
+                        // A later failure must not show that a row was left out.
+                        self.counts.clearance_denied = denied;
                         self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
                     }
                     Err(error) => return Err(error),
