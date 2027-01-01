@@ -761,6 +761,7 @@ impl Place {
                 entry: &serde_json::from_value(entry.clone()).unwrap(),
                 workspace: "/",
                 parent: parent.as_ref(),
+                hops: 0,
             })
             .await
             .unwrap();

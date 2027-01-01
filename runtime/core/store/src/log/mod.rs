@@ -5,6 +5,7 @@
 pub(crate) mod arguments;
 mod codec;
 mod history;
+pub(crate) mod recent;
 mod rights;
 pub use rights::LaterRights;
 

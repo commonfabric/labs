@@ -126,7 +126,6 @@ then 8.9. `views.rs`: 1.6, then 14.3.
 | 2.4 | Values leave with the clause | 2.3a | A | Open pages reload. Until 3.6, a copy of a private note that a call made closes when its person leaves the space that it came from. Until 3.8, a stored value that a handler passes to another space reads "Not shown to you" there for whoever is not in both |
 | 2.5 | A write keeps the label of its value | 2.3a, 1.5 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.4, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
-| 5.4b | Calls and values of the tab | branch `claude/child-session-state-66b773` |  | A tab open before reloads |
 | 5.4d | What a failed call shows | nothing | A new one | A press that writes a public value and calls a verb that depends on a private one is refused |
 | 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |
 | 13.3 | One word leaves rows out | 1.6 | A, E |  |
@@ -146,9 +145,8 @@ In `calls.rs`, land 2.4 before 3.5. In `state.rs`, land 1.4 before 2.5.
 | 3.6 | Remove the page analysis | 3.5 | specs#158 |  |
 | 3.7 | Guest frames | 3.5 |  | In Safari a hostile guest can still look up a host name, until 3.9 |
 | 6.6 | The caller limits the result | 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |
-| 5.7 | Remove the queue's implementation | 5.4b, [press times within 10%](05-one-event-path.md#cost) |  | Before it, every integration test of a page with the setting of 5.2 |
+| 5.7 | Remove the queue's implementation | [press times within 10%](05-one-event-path.md#cost) |  | Before it, every integration test of a page with the setting of 5.2 |
 | 5.11 | `cf test` uses the server | 5.7 and the trial of step 0 |  | It says what a slower `cf test` shows about the server's path |
-| 9.3b | Calls that no open page makes | nothing |  | Deliver or end waiting calls before deploying 9.3b or returning to a server that handles one call per event |
 | 9.4 | References and vectors as arguments | nothing |  |  |
 | 2.6 | An author can name the readers of another space | 2.4, 2.5 |  |  |
 | 13.11 | A handler leaves rows out too | 13.3 | E | Decide first which label the handler's writes have |
@@ -157,8 +155,7 @@ In `calls.rs`, land 2.4 before 3.5. In `state.rs`, land 1.4 before 2.5.
 | 13.7 | The documents | 13.3, 13.8 | A |  |
 | 12.5 | Remove the evaluation of parts in a page | measurements |  | Not beside 5.9. Older sessions get `update-required` |
 
-One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
-9.4.
+Changes 3.6 and 9.4 both edit `calls.rs`. Land them one after the other.
 
 ### Step 6
 

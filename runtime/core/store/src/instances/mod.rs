@@ -157,6 +157,8 @@ pub struct Binding {
 #[derive(Default)]
 pub(crate) struct StoredInstances {
     rows: BTreeMap<Id, Instance>,
+    external: Option<(Id, ExternalInstance)>,
+    existence: Option<(Id, Option<LabelClassId>)>,
     inputs: Option<(Id, BTreeMap<InputId, Binding>)>,
 }
 
@@ -1197,10 +1199,22 @@ impl Snapshot<'_> {
     }
 
     pub fn instance_label(&self, instance: Id) -> Result<Option<LabelClassId>> {
-        Ok(self
-            .db()
+        // Keep only the class number. Each reader resolves it against its
+        // dictionary and checks its own access to the instance.
+        let db = self.db();
+        if let Some((id, class)) = db.instances.borrow().existence
+            && id == instance
+        {
+            crate::binding::check_wanted()?;
+            return Ok(class);
+        }
+        let class = db
             .query(EXISTENCE, [instance.as_bytes()], |r| r.get(0))?
-            .pop())
+            .pop();
+        if db.reader_snapshot() {
+            db.instances.borrow_mut().existence = Some((instance, class));
+        }
+        Ok(class)
     }
 
     pub fn current_pattern(&self, reference: &PatternReference) -> Result<PlanHash> {

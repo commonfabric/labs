@@ -168,7 +168,6 @@ enum SavedEntry {
 /// of the same executable, and a different writer may change either blob.
 pub(super) struct SavedLock {
     plan: PlanHash,
-    manifest: Hash,
     version: i64,
     changes: u64,
     epoch: u64,
@@ -322,6 +321,22 @@ impl Store {
         let changes = db.db.total_changes();
         let epoch = self.readers.combined.epoch();
         let tx = db.db.unchecked_transaction()?;
+        if let Some(lock) = db.saved_lock.borrow().as_ref()
+            && lock.plan == hash
+            && lock.changes == changes
+            && lock.epoch == epoch
+            && epoch.is_multiple_of(2)
+            && (!complete || lock.entry.is_some())
+            && db.unchanged_since(lock.version)?
+        {
+            let bytes = match (part, &lock.entry) {
+                (SourcePart::Entry, Some(SavedEntry::Inline(text))) => text.clone(),
+                (SourcePart::Entry, Some(SavedEntry::Blob(hash))) => blob(db, hash)?,
+                _ => lock.bytes.clone(),
+            };
+            tx.rollback()?;
+            return Ok(Some(bytes));
+        }
         // Read the plan and the validation token together, so an absent
         // source returns no row. A full read also checks fileless bundles.
         let mut metadata = db.query(
@@ -341,22 +356,6 @@ impl Store {
             tx.rollback()?;
             return Ok(None);
         };
-        if let Some(lock) = db.saved_lock.borrow().as_ref()
-            && lock.plan == hash
-            && lock.manifest == manifest
-            && lock.changes == changes
-            && lock.version == version
-            && lock.epoch == epoch
-            && (!complete || lock.entry.is_some())
-        {
-            let bytes = match (part, &lock.entry) {
-                (SourcePart::Entry, Some(SavedEntry::Inline(text))) => text.clone(),
-                (SourcePart::Entry, Some(SavedEntry::Blob(hash))) => blob(db, hash)?,
-                _ => lock.bytes.clone(),
-            };
-            tx.rollback()?;
-            return Ok(Some(bytes));
-        }
         let (bytes, entry) = if let Some(source) = source {
             let Some(mut files) = load_bundle(db, manifest, source)?.files else {
                 tx.rollback()?;
@@ -380,7 +379,6 @@ impl Store {
             });
             db.saved_lock.replace(Some(SavedLock {
                 plan: hash,
-                manifest,
                 changes,
                 version,
                 epoch,

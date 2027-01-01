@@ -400,7 +400,8 @@ communicate.
   3. Each answer and the removal of its call commit together. The calling
      space answers the waiting sessions with the last such commit. A refusal
      leaves the draft in the tab. When all direct calls commit, the tab applies
-     the edits that the person has not since replaced. A field of a row that
+     the edits that the person has not since replaced, also those that called
+     verbs made in other instances of its space (CLIENT-54). A field of a row that
      belongs to the connection survives closing the view. Pending values count
      toward the connection's limit. An undisclosed answer
      withholds the outcome. Otherwise the first refusal in handler order
@@ -437,6 +438,15 @@ communicate.
      after the view names another one. So such a copy counts as stored data if
      a handler of the view, or an instance around it, can change which instance
      that is.
+     A verb that a handler called can have written a field of the session
+     (CLIENT-54). The caller can have sent stored data. So every field and list
+     that a called verb wrote counts as stored data for as long as the tab
+     lasts, and so does each field that a handler can fill from it. This also
+     holds for what a called verb of the same space reads in the tab before it
+     calls another space. The browser
+     states these fields with an event whose handler calls another instance.
+     The server knows them only for as long as the session lasts. That a
+     pattern exports a verb which writes a field adds nothing.
 
      The label that a stored value or an export declares does not reach the
      event of a page that shows it. That is so for every event of a page, and
@@ -493,9 +503,13 @@ communicate.
   access adds no limit to a call. The call then depends on the person's access
   when it runs, and not on that session or its key.
 
-  The runtime does not support these calls yet, and refuses them with a class
-  the person is shown: one from a rule, a response, a branch or a replayed
-  event, or from an event with a paired edit. Other exclusions are an
+  A rule calls as the person it runs for (VIEW-90). A rule, a response and
+  a merge record their own outcomes with the calls they make. A branch sends
+  nothing until its events replay at merge. The limits for the replay are
+  those of VIEW-90. Opening either space continues a waiting call, including
+  when the called space opens as a Home.
+
+  The runtime does not support a call from an event with a paired edit, an
   argument that holds a reference, a file, an opaque value, a vector or
   reviewed text, a verb that needs a reviewed gesture, and a space that
   this server does not hold. As after a

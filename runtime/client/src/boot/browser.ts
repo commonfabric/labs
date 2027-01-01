@@ -68,7 +68,7 @@ function startWithWorker<T>(setup: () => T): T {
 const codec = startWithWorker(() => {
   root.replaceChildren();
   registerComponents();
-  selectViewer(root, config.viewers, config.viewer);
+  selectViewer(root, config.viewers, config.viewer, first.sub);
   return editorCodec(browserCoreCodec, first.sub.instance, config.localEditors);
 });
 let submission: PromiseWithResolvers<void> | undefined;
@@ -198,7 +198,8 @@ export const host = createHost({
       },
       finish(result) {
         if (result?.event) {
-          events.track(result.event, label, undefined, result.independentOf);
+          const { event, independentOf, unanswered } = result;
+          events.track(event, label, undefined, independentOf, unanswered);
         }
         gestures.delete(press);
         checkSubmitted();
@@ -222,6 +223,13 @@ export const host = createHost({
         console.error("Could not save text edits", result.error);
       }
     });
+  },
+  onRestated(event) {
+    // A page that closes waits for this write too.
+    const restated = events.restate(event).catch((error) =>
+      console.error("Cannot update saved actions", error)
+    );
+    saving = Promise.all([saving, restated]).then(() => {});
   },
   onOutcome(outcome) {
     events.settle(outcome).catch((error) =>

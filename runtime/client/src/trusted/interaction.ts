@@ -1030,9 +1030,12 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "mount-moves",
   "compact-views",
   "parts",
   "failed-parts",
+  "called-values",
+  "unanswered-events",
   "list-reason",
   "tab-list-changes",
   "first-view",
@@ -1056,8 +1059,11 @@ export const pageFeatures = ["base", "presence", "parts"] as const;
 /** Features that change what the server sends and that a browser core reads. */
 const coreFeatures: readonly Feature[] = [
   "mount-reuse",
+  "mount-moves",
   "compact-views",
   "failed-parts",
+  "called-values",
+  "unanswered-events",
   "list-reason",
   "tab-list-changes",
 ];
@@ -1162,11 +1168,20 @@ export class ReviewLabels {
   mount(mounts: readonly DeliveredMount[]) {
     const next: ReviewMount[] = [];
     const parts = new Map<string, ReviewMount>();
+    let first = 0;
     for (const mount of mounts) {
-      const entry = typeof mount === "number" ? this.#mounts[mount] : mount;
-      check(!!entry);
-      // The server compares the entire window, including its parent number.
-      // A change in that number requires a fresh entry even for the same row.
+      let entry;
+      if (typeof mount === "number" || "index" in mount) {
+        const index = typeof mount === "number" ? mount : mount.index;
+        check(index >= first && index < this.#mounts.length);
+        first = index + 1;
+        const prior = this.#mounts[index];
+        entry = typeof mount === "number"
+          ? prior
+          : { ...prior, parent: mount.parent };
+      } else {
+        entry = mount;
+      }
       const parent = entry.parent === 0 ? "" : next[entry.parent - 1]?.key;
       check(parent !== undefined);
       const key = parent + stepKey(entry.step);

@@ -50,12 +50,16 @@ pub(crate) use routes::{Inbox, Key};
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Network deadlines and additional PEM certificates trusted by both transports.
+/// Network deadlines, additional PEM certificates trusted by both transports,
+/// and what the client's sessions work on.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub ca_roots: Vec<Vec<u8>>,
+    /// How many firings of rules lead from an act of a person to the request
+    /// that this client works on (VIEW-70), or zero if it works on none.
+    pub hops: u32,
 }
 
 impl Default for ClientConfig {
@@ -64,6 +68,7 @@ impl Default for ClientConfig {
             connect_timeout: TIMEOUT,
             request_timeout: TIMEOUT,
             ca_roots: Vec::new(),
+            hops: 0,
         }
     }
 }
@@ -668,7 +673,7 @@ impl Client {
         let (commands, ready) = Connection::start(
             socket,
             host,
-            destination.config.request_timeout,
+            &destination.config,
             destination.deployment.clone(),
             credentials.clone(),
             reads_for.clone(),
@@ -765,7 +770,8 @@ impl Client {
         // The server waits for an `open` once it is asked for a session, so a
         // delegation it would refuse is found before asking.
         for_server(&credentials, reads_for.as_ref(), &self.deployment)?;
-        let (opening, ready) = Opening::new(credentials.clone(), reads_for.clone(), true);
+        let hops = self.config.hops;
+        let (opening, ready) = Opening::new(credentials.clone(), reads_for.clone(), hops, true);
         let ready = timeout(self.config.request_timeout, async {
             self.commands
                 .send(Command::Further(Box::new(opening)))
@@ -875,6 +881,7 @@ enum Command {
 struct Opening {
     credentials: Arc<Credentials>,
     reads_for: Option<ReadDelegation>,
+    hops: u32,
     further: bool,
     reply: oneshot::Sender<Result<Ready>>,
     proof: Option<Proof>,
@@ -897,6 +904,7 @@ impl Opening {
     fn new(
         credentials: Arc<Credentials>,
         reads_for: Option<ReadDelegation>,
+        hops: u32,
         further: bool,
     ) -> (Self, oneshot::Receiver<Result<Ready>>) {
         let (reply, ready) = oneshot::channel();
@@ -904,6 +912,7 @@ impl Opening {
             Self {
                 credentials,
                 reads_for,
+                hops,
                 further,
                 reply,
                 proof: None,
@@ -995,6 +1004,7 @@ impl Opening {
         });
         Routing {
             reads_for: grant.as_deref(),
+            hops: self.hops,
             ..Default::default()
         }
         .attach(open.encode().ok_or("Invalid open")?)
@@ -1062,15 +1072,15 @@ impl Connection {
     fn start(
         socket: Socket,
         host: String,
-        request_timeout: Duration,
+        config: &ClientConfig,
         deployment: MlDsa65Did,
         credentials: Arc<Credentials>,
         reads_for: Option<ReadDelegation>,
     ) -> (mpsc::Sender<Command>, oneshot::Receiver<Result<Ready>>) {
-        let (opening, ready) = Opening::new(credentials, reads_for, false);
+        let (opening, ready) = Opening::new(credentials, reads_for, config.hops, false);
         let (tx, rx) = mpsc::channel(16);
         let mut connection = Self {
-            request_timeout,
+            request_timeout: config.request_timeout,
             socket,
             host,
             deployment,

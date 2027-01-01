@@ -54,15 +54,18 @@ pub(crate) struct Kept {
     /// The view that sent the event, when the page stated one.
     pub subscription: Option<u32>,
     pub instance: [u8; 32],
-    pub result: client::SessionResult,
+    pub plan: PlanHash,
+    pub event: Vec<u8>,
+    /// For the instance of the event, and for each one whose verb it called.
+    pub results: Vec<client::SessionResult>,
 }
 
 impl Kept {
     /// Uses the control only to choose among the session's current views.
     pub(crate) fn new(
         message: &EventMessage,
-        instance: [u8; 32],
-        result: client::SessionResult,
+        (instance, plan): ([u8; 32], PlanHash),
+        results: Vec<client::SessionResult>,
     ) -> Self {
         let subscription =
             commonfabric_core_protocol::statement::Statement::decode(&message.statement)
@@ -72,8 +75,20 @@ impl Kept {
         Self {
             subscription,
             instance,
-            result,
+            plan,
+            event: message.client_event_id.clone(),
+            results,
         }
+    }
+
+    /// Leaves out what the browser of `session` cannot read. One of an earlier
+    /// build knows no result that names its instance, and would lose the rest of
+    /// the frame with it.
+    pub(crate) fn for_session(mut self, session: &crate::lifecycle::chain::Verified) -> Self {
+        let named = session.called_values;
+        self.results
+            .retain(|result| named || result.called.is_none());
+        self
     }
 }
 
@@ -203,10 +218,13 @@ impl Answers {
     }
 
     fn keep_at(&self, asked: Asked, kept: Kept, pending: bool, now: Instant) -> Option<u64> {
-        let bytes = commonfabric_core_abi::session_result_bytes(&kept.result)?;
+        let results = kept.results.iter();
+        let bytes = results
+            .map(commonfabric_core_abi::session_result_bytes)
+            .sum::<Option<usize>>()?;
         // The key and the entry take memory too, also for an event that left
         // nothing.
-        let bytes = bytes + size_of::<Entry>();
+        let bytes = bytes + kept.event.len() + size_of::<Entry>();
         if bytes > SESSION_BYTES {
             return None;
         }
@@ -287,14 +305,17 @@ mod tests {
         Kept {
             subscription: None,
             instance: [3; 32],
-            result: client::SessionResult {
+            plan: PlanHash([4; 32]),
+            event: vec![9; 24],
+            results: vec![client::SessionResult {
                 event: vec![9; 24],
+                called: None,
                 plan: PlanHash([4; 32]),
                 changes: client::TabChanges {
                     fields: Some(vec![(slot, value)]),
                     ..Default::default()
                 },
-            },
+            }],
         }
     }
 
@@ -340,6 +361,22 @@ mod tests {
         answers.keep(asked(1, 4), kept(SESSION_BYTES));
         assert!(answers.find(&asked(1, 4)).is_none());
         assert!(answers.find(&asked(1, 3)).is_some());
+    }
+
+    #[test]
+    fn a_kept_event_counts_toward_the_limit_of_its_session() {
+        let answers = Answers::default();
+        let with_event = |bytes| Kept {
+            event: vec![0; bytes],
+            ..kept(8)
+        };
+        answers.keep(asked(1, 1), with_event(SESSION_BYTES));
+        assert!(answers.find(&asked(1, 1)).is_none());
+        for event in 2..=4 {
+            answers.keep(asked(1, event), with_event(SESSION_BYTES / 2 - 1024));
+        }
+        assert!(answers.find(&asked(1, 2)).is_none());
+        assert!(answers.find(&asked(1, 4)).is_some());
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub(super) struct Demand {
     pub captures: BTreeSet<RelationId>,
     // Dynamic providers in the last successfully released projection.
     pub applied: BTreeMap<Id, PlanHash>,
+    /// Whether `applied` changed since the connection learned its session rows.
+    pub members_changed: bool,
     pub member_interfaces: BTreeSet<InterfaceId>,
     pub slots: BTreeSet<views::Slot>,
     pub projected_editors: BTreeMap<InputId, ProjectedEditor>,
@@ -256,7 +258,7 @@ pub enum Finished {
     /// The instance was not created as the root of its space.
     NotRoot,
     /// A field has a scope of its own within a shared row, or a value that each
-    /// person has declares its readers.
+    /// person has declares its readers, or a stored singleton requires evidence.
     Private,
     /// The page has a link, a title or an image, and the kernel checks where
     /// its address leads.
@@ -269,6 +271,7 @@ pub enum Finished {
 /// the caller asks for it.
 pub(super) fn finished(
     plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
     project_children: bool,
     reads_members: bool,
     directory: bool,
@@ -278,7 +281,14 @@ pub(super) fn finished(
         Finished::Parts => project_children,
         Finished::Instances => reads_members,
         Finished::NotRoot => directory,
-        Finished::Private => columns::private(plan),
+        Finished::Private => {
+            // A browser receives a whole row, including fields the page omits.
+            columns::private(plan)
+                || policy
+                    .inputs
+                    .values()
+                    .any(|field| columns::requires_evidence(plan, &plan.relations[&field.relation]))
+        }
         Finished::Destination => checked_destinations(plan),
         Finished::TextContract => !plan.interface.text_contracts.is_empty(),
     };
@@ -427,6 +437,26 @@ impl Demand {
             .iter()
             .map(|(k, (_, v))| (k.clone(), v.clone()))
             .collect()
+    }
+
+    /// Takes the committed session fields of one instance of this session.
+    /// `call` is the call that left them, if one did.
+    pub fn commit_fields(
+        &mut self,
+        (instance, plan): ([u8; 32], PlanHash),
+        batch: u64,
+        fields: Option<&crate::directory::application::Controls>,
+        call: Option<u64>,
+    ) {
+        if let Some(fields) = fields
+            && self.subscription.instance == instance
+            && self.subscription.plan == plan
+        {
+            self.commit_controls(batch, fields, call);
+        } else {
+            // An occurrence can be displayed through nested providers.
+            self.cache.park();
+        }
     }
 
     /// Writes the values of `call`, or of an event or a refresh.
@@ -895,6 +925,7 @@ impl Demand {
         let opens_parts = opens_parts && shows_members;
         let projected_only = finished(
             plan,
+            policy,
             opens_parts || project_children,
             reads_members,
             directory,
@@ -959,6 +990,7 @@ impl Demand {
             opens_parts,
             captures,
             applied: BTreeMap::new(),
+            members_changed: false,
             member_interfaces,
             slots,
             mounted,

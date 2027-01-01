@@ -45,8 +45,15 @@ impl App {
         let installed =
             InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
         let plan = installed.verified().executable();
+        let lock = &compiled.updated_lock;
+        // The columns of a list are no state of the pattern.
+        let state = |relation: &&RelationId| {
+            let mut names = lock.fields[&relation.0].active.keys();
+            let path = |name| format!("state:{}.{name}", compiled.root);
+            names.all(|name| lock.exports.active.contains_key(&path(name)))
+        };
         let row = RowKey {
-            relation: *plan.relations.keys().next().unwrap(),
+            relation: *plan.relations.keys().find(state).unwrap(),
             id: Id::from_bytes([11; 32]),
         };
         let mut labels = LabelDictionary::new();
@@ -60,7 +67,6 @@ impl App {
             &mut world,
         )
         .unwrap();
-        let lock = &compiled.updated_lock;
         let mut fields = BTreeMap::new();
         for (name, &id) in &lock.fields[&row.relation.0].active {
             fields.insert(FieldId(id), Datum::new(text(""), public.clone()));

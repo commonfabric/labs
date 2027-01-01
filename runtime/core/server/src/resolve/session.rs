@@ -175,7 +175,7 @@ impl MountIdentity {
             windows: mounts
                 .windows
                 .into_iter()
-                .map(|range| sha256(&table[range]))
+                .map(|range| Window::new(&table[range]))
                 .collect(),
             ..Default::default()
         };
@@ -208,8 +208,8 @@ impl MountIdentity {
         use std::mem::size_of;
         size_of::<Self>()
             + self.delivered.capacity() * size_of::<Identifier>()
-            + (self.view.windows.capacity() + self.view.plans.0.len() + self.view.labels.0.len())
-                * size_of::<[u8; 32]>()
+            + self.view.windows.capacity() * size_of::<Window>()
+            + (self.view.plans.0.len() + self.view.labels.0.len()) * size_of::<[u8; 32]>()
             + self.view.mounts.len() * size_of::<Identifier>()
             + self.view.counts.len() * size_of::<(Identifier, usize)>()
             + self.view.rows.len() * size_of::<((Source, Identifier), References)>()
@@ -370,11 +370,18 @@ impl SessionIds {
 
     /// Provisional owners are validated against predecessor receipts by the
     /// executor. A literal identifier always needs a prior delivery.
-    pub fn permits(&self, event: &EventMessage) -> bool {
-        self.permits_arguments(event, false)
+    ///
+    /// `partition` is that of the actor. The session fields of the event's own
+    /// instance need a live view. Those of another instance, whose verb the
+    /// handler can call, are checked where that verb runs.
+    pub fn permits(&self, event: &EventMessage, partition: u32) -> bool {
+        self.permits_arguments(event, partition, false)
     }
 
-    fn permits_arguments(&self, event: &EventMessage, installed: bool) -> bool {
+    fn permits_arguments(&self, event: &EventMessage, partition: u32, installed: bool) -> bool {
+        let Ok(instance) = Identifier::try_from(event.instance.as_slice()) else {
+            return false;
+        };
         let Ok(space) = Identifier::try_from(event.space.as_slice()) else {
             return false;
         };
@@ -393,17 +400,23 @@ impl SessionIds {
         let Some(tab) = Core::tab_values(&event.session_values, &label, &Default::default()) else {
             return false;
         };
-        let own = tab.lists.iter().flat_map(|(&relation, rows)| {
+        // An event can bring fields of an instance that its handler calls.
+        let called = |row: &RowKey| *row != client::session_key(instance, row.relation, partition);
+        let lists = tab.called.values().flatten();
+        let lists = lists.filter_map(|(id, rows)| Some((id, rows.as_ref()?)));
+        let own = tab.lists.iter().chain(lists).flat_map(|(&relation, rows)| {
             rows.iter().map(move |row| RowKey {
                 relation,
                 id: row.id,
             })
         });
         let own: BTreeSet<_> = own.collect();
-        let mut listed = tab.lists.values().flatten().flat_map(|r| r.fields.values());
+        let rows = tab.lists.values().flatten().chain(tab.called_rows());
+        let mut listed = rows.flat_map(|row| row.fields.values());
         if !listed.all(|value| table.known(space, value, &own))
             || !tab.fields.iter().all(|((row, _), value)| {
-                table.contains(space, *row.id.as_bytes()) && table.known(space, value, &own)
+                (called(row) || table.contains(space, *row.id.as_bytes()))
+                    && table.known(space, value, &own)
             })
         {
             return false;
@@ -425,6 +438,44 @@ pub(crate) fn valid_principals(value: &Datum) -> bool {
             .is_some(),
         _ => value.children().all(valid_principals),
     }
+}
+
+/// Takes out the fields and lists of other instances, which an event brings for
+/// the verbs that its handler calls. The call checks them. Returns nothing if
+/// the handler calls no other instance, or if the event still names earlier ones.
+pub(crate) fn take_called(
+    plan: &ExecutablePlan,
+    handler: &HandlerDef,
+    policy: &client::BrowserPolicy,
+    values: &mut client::TabValues,
+) -> Option<client::TabValues> {
+    if !values.after.is_empty() {
+        return None;
+    }
+    let declared = client::session_reads(plan, handler, policy);
+    let (own, fields) =
+        std::mem::take(&mut values.fields)
+            .into_iter()
+            .partition(|((row, field), _)| {
+                let (relation, field) = (row.relation, *field);
+                *row == client::session_key(policy.instance, relation, policy.partition)
+                    && declared.contains(&FieldUse { relation, field })
+            });
+    values.fields = own;
+    let mut sends = handler.effects.sends.iter();
+    let calls = sends.any(|target| {
+        matches!(
+            target,
+            commonfabric_core_ir::plan::EventTarget::Member { .. }
+        )
+    });
+    let called = client::TabValues {
+        fields,
+        called: std::mem::take(&mut values.called),
+        given: std::mem::take(&mut values.given),
+        ..Default::default()
+    };
+    (calls || called == client::TabValues::default()).then_some(called)
 }
 
 /// Checks the tab's values that came with an event against the plan of its
@@ -486,7 +537,7 @@ impl Resolver<'_> {
         // Each reference among the arguments is resolved under `access`.
         if self.writes_as(store).is_none()
             || event.space != self.space
-            || !ids.permits_arguments(event, installed)
+            || !ids.permits_arguments(event, crate::exec_core::partition(self.actor), installed)
         {
             return Err(NotFound);
         }
@@ -629,13 +680,47 @@ enum Source {
 
 type References = BTreeMap<u32, BTreeSet<Identifier>>;
 
+/// One child window as the browser has it.
+struct Window {
+    place: Place,
+    /// The digest of the window without its parent's ordinal.
+    content: [u8; 32],
+}
+
+/// The slot that a window fills. The parent counts from one, and zero is the page.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    parent: u32,
+    /// The template, the row and the slot in the parent.
+    slot: [u8; Self::SLOT],
+}
+
+impl Place {
+    const SLOT: usize = 40;
+}
+
+impl Window {
+    /// Reads the prefix of an encoded window.
+    fn new(bytes: &[u8]) -> Self {
+        let (parent, content) = bytes.split_first_chunk().expect("a parent");
+        let slot = content.first_chunk().expect("a slot");
+        Self {
+            place: Place {
+                parent: u32::from_le_bytes(*parent),
+                slot: *slot,
+            },
+            content: sha256(content),
+        }
+    }
+}
+
 /// Keep only identifier provenance. A field replacement releases its old
 /// references while the same identifier can remain visible in another row.
 #[derive(Default)]
 struct Visible {
     instance: Option<Identifier>,
     mounts: BTreeSet<Identifier>,
-    windows: Vec<[u8; 32]>,
+    windows: Vec<Window>,
     plans: Published<32>,
     labels: Published<4>,
     policy: Option<[u8; 32]>,
@@ -704,8 +789,9 @@ impl Visible {
         &mut self,
         tables: &Dictionaries,
         windows: &[std::ops::Range<usize>],
+        moves: bool,
     ) -> Option<Dictionaries> {
-        let identifiers = self.compact(&tables.identifiers, windows);
+        let identifiers = self.compact(&tables.identifiers, windows, moves);
         let plans = self.plans.update(&tables.plans);
         let labels = self.labels.update(&tables.labels);
         (identifiers.is_some() || plans.is_some() || labels.is_some()).then(|| Dictionaries {
@@ -717,7 +803,16 @@ impl Visible {
 
     /// Compare complete, already redacted child windows on this connection.
     /// A reference consumes its prefix so the decoder never duplicates a window.
-    fn compact(&mut self, table: &[u8], ranges: &[std::ops::Range<usize>]) -> Option<Vec<u8>> {
+    ///
+    /// A row that is added or removed gives the later windows other ordinals, which
+    /// the windows inside them name. With `moves`, a reference can state the new one.
+    fn compact(
+        &mut self,
+        table: &[u8],
+        ranges: &[std::ops::Range<usize>],
+        moves: bool,
+    ) -> Option<Vec<u8>> {
+        use commonfabric_core_abi::resolve::{MOVED_WINDOW, SAME_WINDOW};
         let policy = sha256(&table[8..]);
         if self.policy.replace(policy) == Some(policy) {
             return Some(Vec::new());
@@ -726,18 +821,40 @@ impl Visible {
             .windows
             .drain(..)
             .enumerate()
-            .map(|(i, hash)| (hash, i))
+            .map(|(i, window)| (window.place, (i, window.content)))
             .collect();
+        // The ordinal that the browser has for each window's place, and zero for a
+        // new place.
+        let mut known: Vec<u32> = Vec::with_capacity(ranges.len());
         let mut encoded = Vec::new();
         let (mut cursor, mut next) = (0, 0);
         for range in ranges {
-            let hash = sha256(&table[range.clone()]);
-            self.windows.push(hash);
-            if let Some(&index) = previous.get(&hash)
-                && index >= next
-            {
+            let window = Window::new(&table[range.clone()]);
+            let Place { parent, slot } = window.place;
+            let content = window.content;
+            self.windows.push(window);
+            // The parent of a window comes before it.
+            let before = match parent {
+                0 => Some(0),
+                n => known.get(n as usize - 1).copied().filter(|&n| n != 0),
+            };
+            let before = before.and_then(|parent| {
+                let window = previous.get(&Place { parent, slot })?;
+                Some((parent, window))
+            });
+            let Some((old, &(index, same))) = before else {
+                known.push(0);
+                continue;
+            };
+            known.push(index as u32 + 1);
+            if same == content && index >= next && (old == parent || moves) {
                 encoded.extend_from_slice(&table[cursor..range.start]);
-                encoded.extend_from_slice(&u32::MAX.to_le_bytes());
+                if old == parent {
+                    encoded.extend_from_slice(&SAME_WINDOW.to_le_bytes());
+                } else {
+                    encoded.extend_from_slice(&MOVED_WINDOW.to_le_bytes());
+                    encoded.extend_from_slice(&parent.to_le_bytes());
+                }
                 encoded.extend_from_slice(&(index as u32).to_le_bytes());
                 cursor = range.end;
                 next = index + 1;
@@ -858,7 +975,7 @@ impl Visible {
                 self.edits(&mut input, delivered)?;
                 continue;
             }
-            if matches!(tag, 4 | 5) {
+            if matches!(tag, 4..=6) {
                 let named = commonfabric_core_abi::resolve::session_rows(tag, &mut input)?;
                 delivered.extend(named);
                 continue;
@@ -939,7 +1056,7 @@ impl SessionIds {
     /// The connection records only deliveries selected for transmission, after
     /// backpressure has discarded superseded frames.
     pub(crate) fn delivery(&mut self, space: Identifier, message: &crate::protocol::ServerMessage) {
-        self.batch(space, message, &[]);
+        self.batch(space, message, &[], false);
     }
 
     pub(crate) fn batch(
@@ -947,6 +1064,7 @@ impl SessionIds {
         space: Identifier,
         message: &crate::protocol::ServerMessage,
         policies: &[std::ops::Range<usize>],
+        moves: bool,
     ) -> Option<Dictionaries> {
         let mut compact = None;
         use crate::protocol::{Disposition, Outcome, ServerMessage, Shown, call};
@@ -987,7 +1105,7 @@ impl SessionIds {
                             && mounts.policy.is_some()
                             && table.get(4..8) == Some(delta.sub_id.to_le_bytes().as_slice())
                         {
-                            compact = view.dictionaries(&m.dictionaries, &mounts.windows);
+                            compact = view.dictionaries(&m.dictionaries, &mounts.windows, moves);
                         } else if !table.is_empty() {
                             view.policy = None;
                             view.windows.clear();
@@ -1074,15 +1192,15 @@ mod visibility_tests {
     fn equal_position_reconnect_requires_a_full_policy_before_window_reuse() {
         let space = [7; 32];
         let mut ids = SessionIds::default();
-        let mut table = vec![0; 46];
-        let ranges = [10..26, 26..42];
+        let mut table = vec![0; 106];
+        let ranges = [10..56, 56..102];
         let mut view = Visible::default();
-        view.compact(&table, &ranges);
+        view.compact(&table, &ranges, false);
         ids.table().live.insert((space, 1, 1), view);
         // The new checked head changes one child without advancing either cursor.
-        table[26] = 1;
+        table[60] = 1;
         let mut view = Visible::default();
-        view.compact(&table, &ranges);
+        view.compact(&table, &ranges, false);
         ids.resume(
             space,
             MountIdentity {
@@ -1095,61 +1213,177 @@ mod visibility_tests {
         let mut table_guard = ids.table();
         let live = table_guard.live.get_mut(&(space, 1, 1)).unwrap();
         table[10] = 2;
-        assert_eq!(live.compact(&table, &ranges), None);
-        assert_eq!(live.compact(&table, &ranges), Some(vec![]));
+        assert_eq!(live.compact(&table, &ranges, false), None);
+        assert_eq!(live.compact(&table, &ranges, false), Some(vec![]));
     }
 
     #[test]
     fn only_identical_released_policies_are_omitted() {
         let mut visible = Visible::default();
-        let mut table = vec![0; 46];
-        let ranges = [10..26, 26..42];
-        table[26] = 1;
-        assert!(visible.compact(&table, &ranges).is_none());
-        assert_eq!(visible.compact(&table, &ranges), Some(vec![]));
+        let mut table = vec![0; 106];
+        let ranges = [10..56, 56..102];
+        table[60] = 1;
+        assert!(visible.compact(&table, &ranges, false).is_none());
+        assert_eq!(visible.compact(&table, &ranges, false), Some(vec![]));
         // Change the role prefix and slot extension while keeping the windows.
-        for offset in [9, 44] {
+        for offset in [9, 104] {
             table[offset] += 1;
-            let patch = visible.compact(&table, &ranges).unwrap();
+            let patch = visible.compact(&table, &ranges, false).unwrap();
             assert_eq!(&patch[..10], &table[..10]);
-            assert_eq!(&patch[26..], &table[42..]);
+            assert_eq!(&patch[26..], &table[102..]);
         }
         table[10] = 2;
-        table[26] = 0;
-        let patch = visible.compact(&table, &ranges).unwrap();
-        assert_eq!(&patch[..26], &table[..26]);
-        assert_eq!(&patch[26..30], &u32::MAX.to_le_bytes());
-        assert_eq!(&patch[30..34], &0u32.to_le_bytes());
-        assert!(Visible::default().compact(&table, &ranges).is_none());
+        table[60] = 0;
+        let patch = visible.compact(&table, &ranges, false).unwrap();
+        assert_eq!(&patch[..56], &table[..56]);
+        assert_eq!(&patch[56..60], &u32::MAX.to_le_bytes());
+        assert_eq!(&patch[60..64], &0u32.to_le_bytes());
+        assert!(Visible::default().compact(&table, &ranges, false).is_none());
+    }
+
+    /// A list shows a part in each row, and each part has the same part inside.
+    #[test]
+    fn a_window_with_a_new_parent_ordinal_is_referred_to_where_the_browser_takes_it() {
+        const SIZE: usize = 50;
+        // Each row has the ordinals `2n + 1` for its part and `2n + 2` for the inner one.
+        let policy = |rows: &[u8]| {
+            let mut table = vec![0; 8];
+            for (n, &row) in rows.iter().enumerate() {
+                for (parent, row) in [(0, row), (2 * n as u32 + 1, 0)] {
+                    table.extend(parent.to_le_bytes());
+                    table.extend([row; 40]);
+                    table.extend([7; SIZE - 44]);
+                }
+            }
+            table.extend([0; 4]);
+            table
+        };
+        let ranges = |rows: &[u8]| -> Vec<_> {
+            let starts = (0..2 * rows.len()).map(|n| 8 + n * SIZE);
+            starts.map(|start| start..start + SIZE).collect()
+        };
+        let words = |words: &[u32]| words.iter().flat_map(|n| n.to_le_bytes()).collect();
+        let (old, new) = ([1, 2], [3, 1, 2]);
+        for moves in [false, true] {
+            let mut visible = Visible::default();
+            assert!(
+                visible
+                    .compact(&policy(&old), &ranges(&old), moves)
+                    .is_none()
+            );
+            let part = |table: &[u8], n: usize| table[8 + n * SIZE..][..SIZE].to_vec();
+            let same = |index| words(&[u32::MAX, index]);
+            let moved = |table: &[u8], n: usize, parent, index| match moves {
+                true => words(&[u32::MAX - 1, parent, index]),
+                false => part(table, n),
+            };
+            let mut patch = |rows: &[u8]| {
+                let table = policy(rows);
+                let patch = visible.compact(&table, &ranges(rows), moves).unwrap();
+                (table, patch)
+            };
+            // A row comes first, and then it goes again.
+            let (table, added) = patch(&new);
+            let expected: Vec<Vec<u8>> = vec![
+                table[..8].to_vec(),
+                part(&table, 0),
+                part(&table, 1),
+                same(0),
+                moved(&table, 3, 3, 1),
+                same(2),
+                moved(&table, 5, 5, 3),
+                vec![0; 4],
+            ];
+            assert_eq!(added, expected.concat(), "{moves}");
+            let (table, removed) = patch(&old);
+            let expected: Vec<Vec<u8>> = vec![
+                table[..8].to_vec(),
+                same(2),
+                moved(&table, 1, 1, 3),
+                same(4),
+                moved(&table, 3, 3, 5),
+                vec![0; 4],
+            ];
+            assert_eq!(removed, expected.concat(), "{moves}");
+        }
+    }
+
+    /// A window that the browser does not have in this place is sent whole.
+    #[test]
+    fn a_window_that_changed_or_lost_its_parent_is_complete() {
+        const SIZE: usize = 50;
+        // The parent's ordinal, the row and the content of each window.
+        let policy = |windows: &[(u32, u8, u8)]| {
+            let mut table = vec![0; 8];
+            for &(parent, row, content) in windows {
+                table.extend(parent.to_le_bytes());
+                table.extend([row; 40]);
+                table.extend([content; SIZE - 44]);
+            }
+            table
+        };
+        let ranges = |count: usize| -> Vec<_> {
+            let starts = (0..count).map(|n| 8 + n * SIZE);
+            starts.map(|start| start..start + SIZE).collect()
+        };
+        let old = [(0, 1, 7), (1, 9, 7), (0, 2, 7), (3, 9, 7)];
+        for (new, complete) in [
+            // The part of row 1 has a new parent ordinal and new content.
+            ([(0, 3, 7), (0, 1, 7), (2, 9, 8)], 2),
+            // Row 1 is gone, and a new row shows a part like that of row 1.
+            ([(0, 2, 7), (0, 4, 7), (2, 9, 7)], 2),
+        ] {
+            let mut visible = Visible::default();
+            assert!(visible.compact(&policy(&old), &ranges(4), true).is_none());
+            let table = policy(&new);
+            let patch = visible.compact(&table, &ranges(3), true).unwrap();
+            let part = &table[8 + complete * SIZE..];
+            assert!(patch.ends_with(part), "{new:?}");
+            assert!(!patch.windows(4).any(|w| w == (u32::MAX - 1).to_le_bytes()));
+        }
     }
 
     #[test]
     fn a_returned_session_value_names_its_rows_and_hides_no_other_row() {
         let (chosen, stored) = ([5; 32], [6; 32]);
-        // One value without a label or a reference table, for one event.
-        let mut result = 1u32.to_le_bytes().to_vec();
-        result.push(8);
-        result.extend([3; 32]);
-        for word in [1u32, 2, 4] {
-            result.extend(word.to_le_bytes());
+        for tag in [4, 6] {
+            // One value without a label or a reference table, for one event.
+            let mut result = 1u32.to_le_bytes().to_vec();
+            result.push(8);
+            result.extend([3; 32]);
+            for word in [1u32, 2, 4] {
+                result.extend(word.to_le_bytes());
+            }
+            result.extend([0, 1, 6]);
+            result.extend(chosen);
+            result.extend([0; 8]);
+            if tag == 6 {
+                // The result of a called instance names it, and the fields that
+                // its verbs wrote.
+                let mut called = vec![2; 32];
+                called.push(4);
+                called.extend((result.len() as u32).to_le_bytes());
+                called.extend(result);
+                for word in [1u32, 2, 4] {
+                    called.extend(word.to_le_bytes());
+                }
+                result = called;
+            }
+            // A stored row without fields follows in the same delta.
+            let mut delta = 2u32.to_le_bytes().to_vec();
+            delta.push(tag);
+            delta.extend((result.len() as u32).to_le_bytes());
+            delta.extend(result);
+            delta.push(0);
+            delta.extend(7u32.to_le_bytes());
+            delta.extend(stored);
+            delta.extend([0; 18]);
+            let mut view = Visible::default();
+            let mut delivered = vec![];
+            view.apply(&delta, true, &mut delivered).unwrap();
+            assert_eq!(delivered, [chosen, stored]);
+            assert!(view.contains(stored));
         }
-        result.extend([0, 1, 6]);
-        result.extend(chosen);
-        result.extend([0; 8]);
-        // A stored row without fields follows in the same delta.
-        let mut delta = 2u32.to_le_bytes().to_vec();
-        delta.push(4);
-        delta.extend((result.len() as u32).to_le_bytes());
-        delta.extend(result);
-        delta.push(0);
-        delta.extend(7u32.to_le_bytes());
-        delta.extend(stored);
-        delta.extend([0; 18]);
-        let mut view = Visible::default();
-        let mut delivered = vec![];
-        view.apply(&delta, true, &mut delivered).unwrap();
-        assert_eq!(delivered, [chosen, stored]);
-        assert!(view.contains(stored));
     }
 
     #[test]
@@ -1194,6 +1428,7 @@ mod visibility_tests {
                 space,
                 &ServerMessage::Frame(frame.clone()),
                 std::slice::from_ref(&range),
+                false,
             )
         };
         assert!(deliver(&mut ids, &frame).is_none());
@@ -1227,7 +1462,7 @@ mod visibility_tests {
         other.dictionaries.identifiers[4..8].copy_from_slice(&7u32.to_le_bytes());
         let message = ServerMessage::Frame(other);
         assert!(
-            ids.batch(space, &message, std::slice::from_ref(&range))
+            ids.batch(space, &message, std::slice::from_ref(&range), false)
                 .is_none()
         );
         assert!(!ids.contains(space, [5; 32]));
@@ -1261,6 +1496,7 @@ mod visibility_tests {
                 .into(),
                 ..Default::default()
             },
+            spare_values: Default::default(),
             created_at: 0.,
             owning_row: None,
             provenance: Default::default(),
@@ -1289,19 +1525,19 @@ mod visibility_tests {
             ids.target(space, sub_id, instance);
             ids.session_inputs(space, sub_id, [input].into());
         }
-        assert!(ids.permits(&draft));
+        assert!(ids.permits(&draft, 4));
         for n in 0..=65_536u32 {
             let mut other = [4; 32];
             other[..4].copy_from_slice(&n.to_le_bytes());
             ids.sent(space, other);
         }
-        assert!(ids.permits(&draft));
+        assert!(ids.permits(&draft, 4));
         ids.session_inputs(space, 2, BTreeSet::new());
-        assert!(ids.permits(&draft));
+        assert!(ids.permits(&draft, 4));
         ids.end(space, 1);
         assert!(ids.contains(space, instance));
         assert!(!ids.contains(space, input));
-        assert!(!ids.permits(&draft));
+        assert!(!ids.permits(&draft, 4));
     }
 
     #[test]
@@ -1353,7 +1589,7 @@ mod visibility_tests {
             evidence: None,
             statement: vec![],
         };
-        assert!(ids.permits(&event));
+        assert!(ids.permits(&event, 4));
         let mut delta = 1u32.to_le_bytes().to_vec();
         delta.push(1);
         delta.extend(1u32.to_le_bytes());
@@ -1371,7 +1607,7 @@ mod visibility_tests {
                 ..Default::default()
             }),
         );
-        assert!(ids.permits(&event));
+        assert!(ids.permits(&event, 4));
         ids.end(space, 2);
         assert!(!ids.contains(space, id));
         assert!(ids.contains(space, instance));

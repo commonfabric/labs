@@ -2,6 +2,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "support/emptied_fields.rs"]
+mod emptied_fields;
 #[allow(dead_code)]
 #[path = "support/first_drawing.rs"]
 mod first_drawing;
@@ -7279,6 +7281,8 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/absent_lists.rs"]
 mod absent_lists;
+#[path = "support/branched_instances.rs"]
+mod branched_instances;
 #[path = "support/edited_roles.rs"]
 mod edited_roles;
 #[path = "support/editor_page_instances.rs"]
@@ -8654,5 +8658,16 @@ export const Requests = pattern((s: PatternState<State>) => {{
     }
 }
 
+#[allow(dead_code)]
+#[path = "support/bundle.rs"]
+mod bundle;
+#[allow(dead_code)]
+#[path = "support/gesture.rs"]
+mod gesture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
 #[path = "support/referenced_rows.rs"]
 mod referenced_rows;
+#[path = "../../exec/tests/support/wrapped_fields.rs"]
+mod wrapped_fields;

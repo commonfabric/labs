@@ -124,7 +124,7 @@ impl List {
         counts.fuel_used
     }
 
-    fn rows(&mut self) -> Vec<Datum> {
+    pub fn rows(&mut self) -> Vec<Datum> {
         self.app.query(self.query)
     }
 

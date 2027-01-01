@@ -1935,9 +1935,8 @@ fn a_writer_policy_controls_admission_and_leaves_the_press_unconfirmed() {
     })
     .unwrap();
     let batch = core.tick(2.).unwrap();
-    if !batch.changes.is_empty() {
-        hole(&batch, 1);
-    }
+    // The new grant position ends the earlier paint without changing the value.
+    assert_eq!(batch.changes, [Change::Baseline]);
     let press = core.submit(click(instance), 3.).unwrap();
     assert!(press.event.is_some());
     assert!(press.render.changes.is_empty());
@@ -3897,7 +3896,8 @@ fn tick_composed_removes_only_the_expired_child() {
         Err(Refusal::Refused)
     ));
     let after = core.tick_composed(3000.).unwrap();
-    assert!(after.roots.changes.is_empty());
+    // Losing the child changes which controls a press can reach.
+    assert_eq!(after.roots.changes, [Change::Baseline]);
     assert!(matches!(after.children.as_slice(),
         [Command::Render(Change::Unmount { instance: InstanceRef::Explicit(id) })] if *id == expired));
     assert!(core.tick_composed(4000.).unwrap().children.is_empty());
@@ -7155,6 +7155,10 @@ fn compile_version(
 mod derived_requests;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "support/wrapped_fields.rs"]
+mod wrapped_fields;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
 
@@ -7203,6 +7207,10 @@ mod new_rows;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/loops.rs"]
 mod loops;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/filters.rs"]
+mod filters;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/generic_helpers.rs"]
