@@ -333,6 +333,11 @@ function change(read: FrameReader): Change {
       return { kind: "Ended", subId: read.u32() };
     case 18:
       return { kind: "Unreturned", event: read.identifier() };
+    case 19: {
+      const event = decodeClientMessage(read.blob());
+      if (event.kind !== "event") throw new TypeError("Expected core event");
+      return { kind: "Restated", event };
+    }
     default:
       throw new TypeError("Invalid render command tag");
   }
@@ -748,11 +753,13 @@ export const browserCoreCodec: HostCoreCodec = {
     const event = decodeClientMessage(read.blob());
     if (event.kind !== "event") throw new TypeError("Expected core event");
     const independentOf = read.list(() => read.identifier());
+    const unanswered = read.bool();
     return {
       ...publications(render, read.rest()),
       subId,
       event,
       independentOf,
+      unanswered,
     };
   },
 

@@ -646,3 +646,16 @@ export function testDom(atomicMoves = true, templateContent = true) {
   const root = document.root = document.createElement("main");
   return { document, root };
 }
+
+/** An event as the browser marks one that a person made. */
+export function trusted(event: Event, target: DomElement | EventTarget): Event {
+  return new Proxy(event, {
+    get(source, name) {
+      if (name === "isTrusted") return true;
+      if (name === "eventPhase") return Event.AT_TARGET;
+      if (name === "composedPath") return () => [target];
+      const value = Reflect.get(source, name, source);
+      return typeof value === "function" ? value.bind(source) : value;
+    },
+  });
+}

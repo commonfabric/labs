@@ -701,7 +701,10 @@ and the server treats its events as it treats any session's.
   person who asked takes it from the space that asked. A lease is a row of the
   space's store beside the outbox request. It records who holds the request and
   until when, how often it was claimed, the holder's latest milestone, and the
-  result. The space instance shows the leases in the view `requests` and
+  result. The outbox request carries the number of rule firings that led
+  to it (VIEW-70). The `requests` view shows this number as `hops` under the
+  request label. An older request without a count has zero.
+  The space instance shows the leases in the view `requests` and
   changes them with these verbs:
 
   | Verb | Arguments | Admitted |

@@ -30,7 +30,7 @@ use commonfabric_core_abi::space::{
     CREATE, CREATED, Create, CreateResult, Created, NONCE, REVIEW, Review,
 };
 use commonfabric_core_address::{Address, parse_strict};
-use commonfabric_core_exec::space_instance::Session as SpaceSession;
+use commonfabric_core_exec::{firing::HOP_LIMIT, space_instance::Session as SpaceSession};
 use commonfabric_core_identity::MlDsa65Did;
 use futures_util::{
     SinkExt,
@@ -292,6 +292,7 @@ fn authenticate(
             (lease.compact_views, session::COMPACT_VIEWS),
             (lease.failed_parts, "failed-parts"),
             (lease.called_values, "called-values"),
+            (lease.unanswered_events, session::UNANSWERED_EVENTS),
             (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
             (lease.tab_list_changes, session::TAB_LIST_CHANGES),
@@ -310,7 +311,8 @@ fn authenticate(
     {
         offers.push(commonfabric_core_protocol::presence::FEATURE.into());
     }
-    let verified = lease.verified().ok_or_else(invalid)?;
+    let mut verified = lease.verified().ok_or_else(invalid)?;
+    verified.hops = route.hops.min(HOP_LIMIT);
     let acts_for = verified.acts_for();
     let session = SpaceSession {
         principal: verified.access_principal(),
@@ -1141,6 +1143,7 @@ pub(crate) fn register(
     };
     verified.failed_parts = lease.failed_parts;
     verified.called_values = lease.called_values;
+    verified.unanswered_events = lease.unanswered_events;
     verified.list_reason = lease.list_reason;
     verified.parts = lease.parts;
     verified.tab_list_changes = lease.tab_list_changes;

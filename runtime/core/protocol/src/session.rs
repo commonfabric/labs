@@ -63,6 +63,10 @@ pub const COMPUTED_VIEWS: &str = "computed-views";
 /// lead, from the addresses that the server sends (CLIENT-49).
 pub const COMPUTED_LINKS: &str = "computed-links";
 
+/// The feature name for a press before the page has the answer to an earlier one:
+/// the event names that one, and the server fills in what it left (CLIENT-53).
+pub const UNANSWERED_EVENTS: &str = "unanswered-events";
+
 /// Encodes a release with just its session route.
 pub fn release(session: u32) -> Option<Vec<u8>> {
     Routing {

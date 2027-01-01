@@ -68,7 +68,13 @@ fn numbered(db: &Database) -> Result<bool> {
 /// can still identify a delivered call, a review or a session's limits.
 fn prepare(db: &Database) -> Result<()> {
     db.batch(TABLE)?;
-    if !numbered(db)? {
+    // CREATE has checked the schema in this write transaction. Inspect the
+    // column names SQLite gives a fresh statement without scanning the table.
+    let numbered = db.run(|connection| {
+        let columns = connection.prepare("SELECT * FROM outgoing_calls")?;
+        Ok(columns.column_names().contains(&"ordinal"))
+    })?;
+    if !numbered {
         db.batch("ALTER TABLE outgoing_calls RENAME TO unnumbered_calls")?;
         db.batch(TABLE)?;
         db.batch(
@@ -99,7 +105,7 @@ pub fn insert(
         if ordinal == 0 {
             prepare(db)?;
         }
-        db.execute(
+        let sequence = db.insert(
             "INSERT INTO outgoing_calls(principal, target, event, destination, record, ordinal)
              VALUES (?, ?, ?, ?, ?, ?)",
             rusqlite::params![
@@ -111,10 +117,8 @@ pub fn insert(
                 ordinal
             ],
         )?;
-        let sequence = db
-            .query("SELECT last_insert_rowid()", [], |r| r.get::<_, u64>(0))?
-            .pop()
-            .ok_or(Error::Format("Missing recorded call"))?;
+        let sequence =
+            u64::try_from(sequence).map_err(|_| Error::Format("Invalid call sequence"))?;
         if let Some((name, limits)) = limits {
             db.batch(LIMITS)?;
             db.execute(

@@ -15,7 +15,9 @@ use commonfabric_core_exec::{Datum, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_protocol::session::{COMPUTED_LINKS, COMPUTED_VIEWS, TAB_LIST_CHANGES};
+use commonfabric_core_protocol::session::{
+    COMPUTED_LINKS, COMPUTED_VIEWS, TAB_LIST_CHANGES, UNANSWERED_EVENTS,
+};
 use commonfabric_core_server::{auth::PROTOCOL, protocol::*};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -221,6 +223,7 @@ pub(super) async fn open_with_reader(
             TAB_LIST_CHANGES,
             COMPUTED_VIEWS,
             COMPUTED_LINKS,
+            UNANSWERED_EVENTS,
         ];
         understands.extend(named.map(String::from));
     }
@@ -284,6 +287,7 @@ pub(super) async fn open_page(addr: SocketAddr, signer: u8, chain: &[Vec<u8>]) -
         TAB_LIST_CHANGES,
         COMPUTED_VIEWS,
         COMPUTED_LINKS,
+        UNANSWERED_EVENTS,
     ];
     let understands = understands.map(String::from);
     let url = format!("ws://{addr}/ws");
