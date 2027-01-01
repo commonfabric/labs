@@ -1600,6 +1600,7 @@ impl Lower<'_, '_> {
         rows: Vec<Row>,
         file: &str,
         declared: Span,
+        space_root: bool,
     ) -> Result<()> {
         for row in &rows {
             if row.key.is_none() && row.collection.is_none() && row.scope == Scope::PerSpace {
@@ -1825,10 +1826,10 @@ impl Lower<'_, '_> {
                     if let Some(Ty::Tuple(items)) = default
                         && !items.is_empty()
                     {
-                        if !self.entry {
+                        if !self.entry && !space_root {
                             let pattern = root.rsplit(['#', '/']).next().unwrap_or(root);
                             return Err(policy_error(&format!(
-                                "`{name}` of `{pattern}` declares starting rows, which only the entry pattern can do. Default it to `[]`, and write the rows where a handler creates the instance, as in `{pattern}({{ {name}: [{{ ... }}] }})`."
+                                "`{name}` of `{pattern}` declares starting rows, which only an entry pattern or the root of a new space can do. Default it to `[]`, and write the rows where a handler creates the instance, as in `{pattern}({{ {name}: [{{ ... }}] }})`."
                             )));
                         }
                         if row.scope != Scope::PerSpace

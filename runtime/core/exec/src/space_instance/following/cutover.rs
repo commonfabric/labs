@@ -275,7 +275,6 @@ impl SpaceInstance {
     }
 
     /// Installs the linked executable named by a new space's genesis.
-    /// A retry can find the plan installed before the root was made.
     pub fn install_root_plan(
         &mut self,
         actor: PrincipalId,

@@ -1198,7 +1198,8 @@ impl Schema<'_> {
                 let remote = self.imported(hash)?;
                 // LANG-14 materializes starting rows only on entry creation.
                 require(
-                    remote.interface.collection_defaults.is_empty(),
+                    sub.mode == SubPlanMode::NewSpace
+                        || remote.interface.collection_defaults.is_empty(),
                     InvalidBinding,
                 )?;
                 for (&id, binding) in bindings {

@@ -1650,6 +1650,16 @@ pub(super) fn checkpoint(root: &Path, id: SpaceId, store: &Store) -> HostResult<
     save(&path, &state)
 }
 
+pub(super) type InstallRoot<'a> =
+    Box<dyn FnOnce(&mut Live) -> Result<(), space_instance::AdminError> + 'a>;
+
+/// SPACE-6. Write the actual registration ahead of the root's first batch.
+/// Its atomic rename publishes the space and consumes the evidence that
+/// recovery can discard those batches.
+fn pending_root(record: &Path, id: SpaceId) -> PathBuf {
+    record.with_file_name(format!(".tmp-root-{}", hex(&id)))
+}
+
 fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> {
     let path = layout::locate(&root.join("records"), id)?;
     persist(&path, &serde_json::to_vec(record)?)
@@ -1667,15 +1677,23 @@ const CREATION_FILES: [&str; 5] = [
 
 /// Whether an unregistered space has only the files that its creation writes
 /// before it registers the space. The genesis key is kept once the creation
-/// has finished, the journal's entries begin with the first event, and the
-/// first batch moves the store's positions. A store that cannot be read is
-/// taken for a space in use.
+/// has finished. Only a pending registration accounts for journal entries
+/// and batches that install a root before publication.
 pub(super) fn unfinished(root: &Path, id: SpaceId) -> HostResult<bool> {
     let journal = layout::locate(&root.join("restore"), id)?;
-    for later in ["pub", "entries"] {
-        if journal.with_extension(later).try_exists()? {
-            return Ok(false);
-        }
+    if journal.with_extension("pub").try_exists()? {
+        return Ok(false);
+    }
+    let record = layout::locate(&root.join("records"), id)?;
+    let pending = pending_root(&record, id);
+    let installing = pending.try_exists()?
+        && pending.symlink_metadata()?.is_file()
+        && matches!(
+            serde_json::from_slice::<Registration>(&fs::read(pending)?),
+            Ok(Registration::Active { .. })
+        );
+    if !installing && journal.with_extension("entries").try_exists()? {
+        return Ok(false);
     }
     let path = layout::locate(&root.join("data"), id)?;
     if !path.try_exists()? {
@@ -1694,7 +1712,7 @@ pub(super) fn unfinished(root: &Path, id: SpaceId) -> HostResult<bool> {
     if !file.try_exists()? {
         return Ok(files == 0);
     }
-    Ok(is_unused(&file).unwrap_or(false))
+    Ok(installing || is_unused(&file).unwrap_or(false))
 }
 
 /// Removes every file of a space whose creation did not finish. The creation
@@ -1722,7 +1740,14 @@ pub(super) fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
             fs::remove_file(file)?;
         }
     }
-    remove_data(root, id)
+    remove_data(root, id)?;
+    let record = layout::locate(&root.join("records"), id)?;
+    let pending = pending_root(&record, id);
+    if pending.try_exists()? {
+        fs::remove_file(&pending)?;
+        File::open(pending.parent().unwrap())?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// The files in the directory of an unfinished creation, in the order of their
@@ -2933,6 +2958,17 @@ impl Shared {
         turn: &mut Turn,
         reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
     ) -> HostResult<CreateResult> {
+        self.create_prepared(actor, g, turn, reviews, None)
+    }
+
+    pub(super) fn create_prepared(
+        &self,
+        actor: PrincipalId,
+        g: &Genesis,
+        turn: &mut Turn,
+        reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
+        install: Option<InstallRoot<'_>>,
+    ) -> HostResult<CreateResult> {
         use CreateResult::*;
         let id = g.space_id;
         let bytes = g.signing_bytes();
@@ -2955,7 +2991,7 @@ impl Shared {
                 known
             }
         } else {
-            self.create_new(actor, g, digest, slot, reviews)?
+            self.create_new(actor, g, digest, slot, reviews, install)?
         };
         if matches!(result, Created { .. }) {
             super::restore::remember_genesis(&self.space_root(id), g.space_id, &public)?;
@@ -2970,6 +3006,7 @@ impl Shared {
         digest: [u8; 32],
         slot: &mut SpaceSlot,
         reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
+        install: Option<InstallRoot<'_>>,
     ) -> HostResult<CreateResult> {
         use CreateResult::*;
         let id = g.space_id;
@@ -2994,8 +3031,20 @@ impl Shared {
         }
         slot.shut();
         let initialize = || {
-            let (record, live) = self.initialize(actor, g, digest, reviews)?;
-            let directory = publish(&root, id, &record)?;
+            let (record, mut live) = self.initialize(actor, g, digest, reviews)?;
+            let directory = if let Some(install) = install {
+                let path = layout::locate(&root.join("records"), id)?;
+                let pending = pending_root(&path, id);
+                let parent = persist(&pending, &serde_json::to_vec(&record)?)?;
+                parent.sync_all()?;
+                install(&mut live)?;
+                checkpoint(&root, id, live.core.store())?;
+                File::open(layout::locate(&root.join("data"), id)?)?.sync_all()?;
+                fs::rename(pending, path)?;
+                parent
+            } else {
+                publish(&root, id, &record)?
+            };
             HostResult::Ok((record, live, directory))
         };
         let (record, live, directory) = match initialize() {

@@ -310,8 +310,8 @@ export type Verb<Event> =
   & BoundReading<Event>;
 
 /** Creates a space owned by the caller and returns its root instance. */
-export declare function createSpace<Input, Output extends object>(
-  root: PatternRef<Input, Output>,
+export declare function createSpace<Output extends object>(
+  root: PatternRef<Record<never, never>, Output>,
 ): InstanceRef<Output>;
 
 /** Changes membership in the same commit as the handler's other writes. */

@@ -20,6 +20,7 @@ const REQUESTS: [&str; 9] = [
 #[derive(Clone)]
 pub(super) struct Application {
     pub site: String,
+    pub new_space: bool,
     pub target: String,
     pub inputs: Fields,
     pub contract: Option<Ty>,
@@ -778,6 +779,7 @@ pub(super) fn declarations<'a>(
             applications.insert(
                 (body_file.clone(), *start),
                 Application {
+                    new_space: false,
                     has_view: false,
                     contract: None,
                     handler_fields: Set::new(),
@@ -980,7 +982,8 @@ pub(super) fn declarations<'a>(
                     let arguments = site.arguments.as_slice();
                     // The entry holds only the pattern, and each place has its
                     // inputs in the plan, so all places share the entry.
-                    let site = if matches!(ty, Ty::Author(n) if n == "createSpace") {
+                    let new_space = matches!(ty, Ty::Author(n) if n == "createSpace");
+                    let site = if new_space {
                         format!("{name}/space:{target}")
                     } else {
                         format!("{name}/instance:{target}")
@@ -1042,6 +1045,7 @@ pub(super) fn declarations<'a>(
                     applications.insert(
                         (module.clone(), key.1),
                         Application {
+                            new_space,
                             site,
                             target,
                             inputs,
@@ -1666,9 +1670,7 @@ impl<'a> Lower<'a, '_> {
             .site_id(&app.site)
             .map_err(|_| f.fail("missing instance site"))?;
         let (mode, properties) = match c.arguments.as_slice() {
-            [_] if matches!(self.graph.operation(&f.file,c)?, Ty::Author(n) if n=="createSpace") => {
-                (SubPlanMode::NewSpace, &[][..])
-            }
+            [_] if app.new_space => (SubPlanMode::NewSpace, &[][..]),
             [Argument::ObjectExpression(args)] => (SubPlanMode::Once, args.properties.as_slice()),
             _ => return Err(f.fail("expected named arguments")),
         };

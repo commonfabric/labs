@@ -370,13 +370,27 @@ export const Room = pattern((s: PatternState<RoomState>) => ({ invite: invite(s)
 type RoomRef = InstanceRef<{ invite: Verb<{}> }>;
 type List = { rooms: Default<{ room: RoomRef }[], []> };
 const add = handler<void, List>((_, s) => {
-  const room: RoomRef = createSpace(Room);
+  const room = createSpace(Room);
   room.invite({});
   s.rooms.push({ room });
   const local: RoomRef = Room({});
   s.rooms.push({ room: local });
 });
 export default pattern((s: PatternState<List>) => ({ add: add(s) }));"#;
+    let seeded = source.replace(
+        "seats: Default<number, 0>",
+        "seats: Default<number, 0>; rows: Default<{ guest: string }[], [{ guest: \"Ada\" }]>",
+    );
+    refused_with(
+        &request(&seeded),
+        "declares starting rows",
+        "a local instance cannot have starting rows",
+    );
+    let seeded = seeded.replace(
+        "const local: RoomRef = Room({});",
+        "const local: RoomRef = createSpace(Room);",
+    );
+    linked(&request(&seeded));
     let (_, plan) = linked(&request(source));
     assert_eq!(plan.sub_plans.len(), 2);
     for mode in [SubPlanMode::NewSpace, SubPlanMode::Once] {

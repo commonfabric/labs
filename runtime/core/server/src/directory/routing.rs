@@ -21567,7 +21567,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
         }
 
         /// The call of the verb `name` as event `n`.
-        fn message(
+        pub(in crate::directory) fn message(
             &self,
             n: u8,
             name: &str,

@@ -69,8 +69,10 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   In the commit of the handler's writes the signed `create` is the first
   outgoing call to that space. Delivery installs the root's executable
   and its imports without the calling pattern's source files. It makes the
-  root at the returned address before delivering any later call there.
-  Retrying uses the recorded genesis and root address (SPACE-7).
+  root at the returned address with its declared defaults. The directory
+  publishes the space only once the root is ready. Later calls wait for
+  that publication. Retrying uses the recorded genesis and root address
+  (SPACE-7).
 
   Opening, resolving, subscribing to, or sending an event to an
   identifier that no space has creates nothing and returns the refusal of
@@ -90,7 +92,10 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
 - **SPACE-6.** An admitted `create` makes, in this order and durably, the
   space's file with its mint secret, its member relation holding the first
   owner, its space instance (SPACE-15), its generation
-  ([STORE-70](06-store-and-commit.md)), and last its directory entry. A
+  ([STORE-70](06-store-and-commit.md)), the root for a handler's creation
+  and last its directory entry. Before installing that root, the server
+  writes the pending directory entry durably. Renaming that entry publishes
+  the space and ends the evidence of an unfinished installation. A
   space with no directory entry does not exist to any message. A server
   that stops before the entry is written removes the file when it starts,
   so a second `create` finds nothing in its way. Without a recorded deletion

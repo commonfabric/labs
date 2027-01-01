@@ -30,21 +30,9 @@ fn create_space_signs_once_per_allocation() {
     assert_eq!(address.instance, root);
 }
 
-// SPACE-4, SPACE-7. Between restarts a single-thread runtime holds
-// scheduled deliveries until explicitly driven. Drop it with the directory.
-#[test]
-fn create_space_from_handler_survives_each_restart() -> HostResult<()> {
-    use crate::{
-        directory::{
-            CreationPolicy, Directory,
-            routing::tests::{RuleSpace, connect},
-        },
-        lifecycle::Deployment,
-    };
-    use commonfabric_core_store::{calls, schema::Value};
-    let code = r#"
+const NEW_ROOM: &str = r#"
 import { createSpace, handler, pattern, type Default, type InstanceRef, type PatternState, type Verb, UI } from "@commonfabric/pattern-language";
-type RoomState = { invitations: Default<{ guest: string }[], []> };
+type RoomState = { invitations: Default<{ guest: string }[], [{ guest: "Ada" }]> };
 const invite = handler<{ name: string }, RoomState>(({ name }, s) => {
   s.invitations.push({ guest: name });
 });
@@ -61,8 +49,84 @@ const add = handler<void, List>((_, s) => {
 export default pattern((s: PatternState<List>) => ({
   add: add(s), [UI]: <button onClick={add(s)}>New room</button>
 }));"#;
+
+#[tokio::test]
+async fn create_space_on_a_branch_leaves_no_call() -> HostResult<()> {
+    use crate::{
+        directory::{
+            CreationPolicy, Directory,
+            branch::Image,
+            routing::tests::{RuleSpace, connect},
+        },
+        lifecycle::Deployment,
+    };
     let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
     let (_lease, peer, _output) = connect(&host);
+    let dir = tempfile::tempdir()?;
+    let directory = Directory::open(
+        dir.path(),
+        CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        },
+    )?;
+    let list = RuleSpace::install(&directory, &peer, NEW_ROOM, |_| {}).await?;
+    let shared = &directory.shared;
+    let mut turn = shared.turn(list.id).await.unwrap();
+    turn.slot.wake(shared, list.id)?;
+    turn.slot.update(|mut live| {
+        let image = Image::fork(&live, peer.session.principal)?;
+        let image = crate::persistence::encode(&image)?;
+        let base = live.core.store().read(|s| s.image_positions())?.batch;
+        let branch = live.core.fork(peer.session, base, image, now() as i64)?;
+        let effects = live.application.effects.clone();
+        let (live, result, _) = live.application_event(
+            &peer,
+            &list.message(42, "add", None),
+            &shared.policy,
+            &effects,
+            Some(branch),
+        )?;
+        let reason = match result {
+            Some(Outcome::Refused { reason } | Outcome::Rejected { reason }) => reason,
+            Some(Outcome::Receipt(receipt)) => match receipt.disposition {
+                Disposition::Refused { reason } => reason,
+                other => panic!("Unexpected branch receipt {other:?}"),
+            },
+            other => panic!("Unexpected branch result {other:?}"),
+        };
+        assert_eq!(
+            reason.class(),
+            ReasonClass::Unsupported(Unsupported::Branch)
+        );
+        assert!(
+            live.core
+                .store()
+                .read(commonfabric_core_store::calls::routes)?
+                .is_empty()
+        );
+        Ok(live)
+    })
+}
+
+// SPACE-4, SPACE-7. Between restarts a single-thread runtime holds
+// scheduled deliveries until explicitly driven. Drop it with the directory.
+#[test]
+fn create_space_from_handler_survives_each_restart() -> HostResult<()> {
+    use crate::{
+        directory::{
+            CreationPolicy, Directory,
+            routing::tests::{AuthorityCase, RuleSpace, connect_writer},
+        },
+        lifecycle::Deployment,
+    };
+    use commonfabric_core_store::{calls, schema::Value};
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let (_lease, peer, _output) = {
+        let _enter = runtime.enter();
+        connect_writer(&host, AuthorityCase::Device)
+    };
     let actor = peer.session.principal;
     let dir = tempfile::tempdir()?;
     let open = || {
@@ -79,10 +143,9 @@ export default pattern((s: PatternState<List>) => ({
             .enable_all()
             .build()
     };
-    let runtime = tokio::runtime::Runtime::new()?;
     let list = runtime.block_on(async {
         let directory = open()?;
-        RuleSpace::install(&directory, &peer, code, |_| {}).await
+        RuleSpace::install(&directory, &peer, NEW_ROOM, |_| {}).await
     })?;
     let room = {
         let paused = stopped()?;
@@ -108,16 +171,20 @@ export default pattern((s: PatternState<List>) => ({
     };
     #[derive(Clone, Copy, PartialEq)]
     enum Stop {
+        Refusal,
         Genesis,
         Plan,
+        BeforePublication,
         Root,
         CreationAnswer,
         Invitation,
     }
 
     for stop in [
+        Stop::Refusal,
         Stop::Genesis,
         Stop::Plan,
+        Stop::BeforePublication,
         Stop::Root,
         Stop::CreationAnswer,
         Stop::Invitation,
@@ -150,23 +217,55 @@ export default pattern((s: PatternState<List>) => ({
                 // Leave the verb's answer unrecorded in the caller.
                 continue;
             }
-            if matches!(stop, Stop::Genesis | Stop::Plan) {
+            if stop == Stop::Refusal {
+                // Refuse after the plan has been written. Neither a
+                // registration nor the charge against the owner survives.
+                delivery.root.as_mut().unwrap().lock.clear();
+                let Some(Delivered::Answered(answer)) = delivery.create(shared, &mut turn)? else {
+                    panic!("Missing installation refusal")
+                };
+                assert!(answer.refusal.is_some());
+                assert!(turn.slot.live.is_none());
+                assert!(shared.catalog.active(room.space)?.is_none());
+                continue;
+            }
+            if matches!(stop, Stop::Genesis | Stop::Plan | Stop::BeforePublication) {
                 let queued = delivery.call.creation.as_ref().unwrap();
                 let request = Create::decode(&queued.request).unwrap();
-                let result = shared.create_in_turn(actor, &request.genesis, &mut turn, vec![])?;
-                assert!(matches!(result, CreateResult::Created { .. }));
-                let live = turn.slot.live.as_mut().unwrap();
-                if stop == Stop::Plan {
-                    let root = delivery.root.as_ref().unwrap();
-                    live.core.install_root_plan(
+                let root = delivery.root.take().unwrap();
+                let interrupt: crate::directory::create::InstallRoot<'_> = Box::new(|live| {
+                    if stop == Stop::BeforePublication {
+                        root.install(
+                            live,
+                            peer.session,
+                            room.instance,
+                            &delivery.key,
+                            delivery.call.label.clone(),
+                        )?;
+                        assert_eq!(live.core.made_root(), Some(room.instance));
+                    } else if stop == Stop::Plan {
+                        live.core.install_root_plan(
+                            actor,
+                            &root.program.declaration().plan,
+                            &root.lock,
+                            &root.imports,
+                            now() as i64,
+                        )?;
+                    }
+                    // Unwind without running the normal error cleanup.
+                    std::panic::panic_any(stop)
+                });
+                let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    shared.create_prepared(
                         actor,
-                        &root.program.declaration().plan,
-                        &root.lock,
-                        &root.imports,
-                        now() as i64,
-                    )?;
-                }
-                assert!(live.core.made_root().is_none());
+                        &request.genesis,
+                        &mut turn,
+                        vec![],
+                        Some(interrupt),
+                    )
+                }));
+                assert!(stopped.unwrap_err().downcast_ref::<Stop>() == Some(&stop));
+                assert!(turn.slot.live.is_none());
                 continue;
             }
             let Some(Delivered::Answered(answer)) = delivery.create(shared, &mut turn)? else {
@@ -178,6 +277,10 @@ export default pattern((s: PatternState<List>) => ({
             assert_eq!(live.core.role(PrincipalId([9; 32])), None);
             let instances = live.core.instances(actor).unwrap();
             assert_eq!(instances.len(), 1);
+            assert_eq!(
+                instances[0].delegate,
+                Some(PrincipalId(peer.session.session_signing_key))
+            );
             let saved = live.core.running(instances[0].lineage).unwrap();
             assert!(live.core.installed_source(saved.plan_hash)?.is_none());
             answer
@@ -221,10 +324,13 @@ export default pattern((s: PatternState<List>) => ({
     let mut guests = list.relation("guest");
     guests.lineage = live.core.instances(actor).unwrap()[0].lineage;
     let rows = live.core.store().read(|s| s.scan_relation(guests))?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(
-        rows[0].fields.values().next(),
-        Some(&Value::Text(b"Ben".to_vec()))
-    );
+    assert_eq!(rows.len(), 2);
+    for name in ["Ada", "Ben"] {
+        assert!(
+            rows.iter()
+                .any(|row| row.fields.values().next()
+                    == Some(&Value::Text(name.as_bytes().to_vec())))
+        );
+    }
     Ok(())
 }

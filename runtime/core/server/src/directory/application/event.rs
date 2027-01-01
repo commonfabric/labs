@@ -4873,7 +4873,8 @@ impl Execution<'_> {
                         }
                     }
                     Change::CreateInstance { instance: root, .. }
-                        if let Destination::Instance(site) = entry.destination
+                        if installed.branch.is_none()
+                            && let Destination::Instance(site) = entry.destination
                             && plan.sub_plans[&site].mode == SubPlanMode::NewSpace =>
                     {
                         let handle = root.instance().ok_or(ReasonClass::Invalid)?;

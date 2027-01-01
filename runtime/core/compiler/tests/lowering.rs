@@ -16602,11 +16602,9 @@ fn collection_defaults_reject_linked_children() {
             r#"items:Favorite[]; books:Default<{title:string}[],[{title:"Dawn"}]>"#,
         );
     let diagnostic = refused(&request, "PLAN-50");
-    assert!(
-        diagnostic
-            .message
-            .contains("declares starting rows, which only the entry pattern can do")
-    );
+    assert!(diagnostic.message.contains(
+        "declares starting rows, which only an entry pattern or the root of a new space can do"
+    ));
     assert_ne!((diagnostic.line, diagnostic.column), (1, 1));
 }
 

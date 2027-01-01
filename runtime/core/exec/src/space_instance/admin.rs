@@ -90,6 +90,8 @@ impl std::fmt::Display for AdminError {
     }
 }
 
+impl std::error::Error for AdminError {}
+
 impl From<ReasonClass> for AdminError {
     fn from(reason: ReasonClass) -> Self {
         Self::Refused(reason)

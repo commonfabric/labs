@@ -107,9 +107,6 @@ impl Root {
         event: &[u8; 32],
         label: Label,
     ) -> Result<(), AdminError> {
-        if let Some(root) = live.core.made_root() {
-            return (root == id).then_some(()).ok_or(ReasonClass::Guard.into());
-        }
         let actor = session.principal;
         let plan = self.program.declaration().plan;
         let now_ms = now() as i64;
@@ -184,24 +181,34 @@ impl Delivery {
         };
         let session = commonfabric_core_exec::space_instance::Session {
             principal: actor,
-            session_signing_key: self.call.delegate.unwrap_or(actor).0,
-            acts_for: self.call.delegate.is_some(),
+            session_signing_key: match self.call.session_key.as_deref() {
+                Some(key) => crate::auth::parse_did(key)
+                    .ok_or("Invalid session key")?
+                    .digest(),
+                None => self.call.delegate.unwrap_or(actor).0,
+            },
+            acts_for: self.call.provenance.is_some(),
         };
-        match directory.create_in_turn(actor, &request.genesis, turn, vec![])? {
+        let install: crate::directory::create::InstallRoot<'_> = Box::new(|live| {
+            root.install(
+                live,
+                session,
+                Id::from_bytes(self.call.instance),
+                &self.key,
+                self.call.label.clone(),
+            )
+        });
+        let result =
+            directory.create_prepared(actor, &request.genesis, turn, vec![], Some(install));
+        let result = match result {
+            Err(error) => match error.downcast_ref::<AdminError>() {
+                Some(AdminError::Refused(reason)) => return Ok(Some(Delivered::refused(*reason))),
+                _ => return Err(error),
+            },
+            Ok(result) => result,
+        };
+        match result {
             CreateResult::Created { .. } => {
-                let live = turn.slot.live.as_mut().ok_or("Missing new space")?;
-                if let Err(error) = root.install(
-                    live,
-                    session,
-                    Id::from_bytes(self.call.instance),
-                    &self.key,
-                    self.call.label.clone(),
-                ) {
-                    return match error {
-                        AdminError::Refused(reason) => Ok(Some(Delivered::refused(reason))),
-                        error => Err(error.to_string().into()),
-                    };
-                }
                 turn.finish_permit()?;
                 let _ = directory.arrived.send(turn.id);
                 Ok(Some(Delivered::Answered(Answer {
