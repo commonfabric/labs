@@ -7203,6 +7203,10 @@ mod new_rows;
 mod loops;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/filters.rs"]
+mod filters;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/generic_helpers.rs"]
 mod generic_helpers;
 

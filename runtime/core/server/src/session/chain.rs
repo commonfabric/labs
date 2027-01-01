@@ -328,6 +328,9 @@ pub struct Verified {
     read: Option<(ReadDelegation, ReadAuthority)>,
     links: Vec<Delegation>,
     policy: Option<Policy>,
+    /// How many firings of rules lead from an act of a person to the request
+    /// that the session said it works on (VIEW-70).
+    pub(crate) hops: u32,
 }
 
 /// The public keys one connection has presented (CONN-8). A later `open` on
@@ -453,6 +456,7 @@ pub(crate) fn direct(
         read: None,
         links: vec![],
         policy: policy.cloned(),
+        hops: 0,
     })
 }
 
@@ -678,6 +682,7 @@ pub(crate) fn verify_delegated(
         read,
         links,
         policy: policy.cloned(),
+        hops: 0,
     })
 }
 

@@ -329,6 +329,11 @@ closes that connection without an `open`.
   2,048 UTF-8 bytes). This requests reads on the authenticated session.
   The address grants no authority and does not enter the signature or
   the session anchor.
+  A harness states the number of firings that led to its run in tag 18 of
+  `open` (VIEW-70), a positive four-byte little-endian unsigned integer.
+  The server counts at most 32 and uses zero if the field is absent. The
+  count carries no authority and is outside the signature. A router or
+  another server that omits this field starts a new count.
   When `challenge` offers `held-plans`, an engine client that lists it in
   `understands` may name in tag 17 of `open` the hashes of plans that it
   keeps ([REPLICA-59](30-client-replica.md#kept-plans)): 1 to 64 distinct

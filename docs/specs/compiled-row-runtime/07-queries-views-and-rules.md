@@ -128,6 +128,16 @@ nothing more.
   faster form runs on the recomputing evaluator. No composition is accepted
   and then evaluated to something else, and none is accepted and then
   returns nothing.
+- **VIEW-114.** A filter of a loaded relation can run its function only for the
+  rows that can match. For this the evaluator builds a lookup from the rows'
+  values at the filter's first run. After an edit it reads only the edited
+  rows again. After a row is added, removed or moved it reads all rows again.
+  The lookup exists only in memory. It serves a filter whose function compares
+  fields of the row, or whether they are absent, with values that do not
+  depend on the row. The read charges the fuel of the full pass, and with too
+  little fuel it ends as the full pass does. Its result, labels, and refusal
+  are those of the full pass (VIEW-8). A reader therefore learns nothing from
+  the lookup about a row that they may not read.
 - **VIEW-10.** A read that is asked for once runs the query as one pass,
   over the memory image if the relation is loaded and through an index if it
   is not. It registers no subscription, writes nothing durable, and keeps no
@@ -1020,8 +1030,14 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   runs as the writer of that commit.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
-  sets that number when it creates the firing, and no caller supplies it. A
-  firing past a stated limit is refused and recorded. Recording the answer of
+  sets that number when it creates the firing. A firing past 32 is refused
+  and recorded. Its error says when the count starts again. Each session of a
+  harness run or its children states the count of the request in `open`.
+  The server counts from there for the session's acts. It counts from zero
+  for a session without a count. The count limits unintended chains. A
+  caller can state a lower number, so the limit does not bound deliberate
+  work. A local act starts from its own count even if another space has a
+  change waiting. Recording the answer of
   an `agent` run continues the chain from the firing that made the request.
   The server keeps the request and the depth with the waiting evaluation,
   including across a restart. A model or service response starts a new count.
@@ -1119,6 +1135,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A collection grows until its rule's trigger query passes a bound, the rule never fires again, and nothing reports it | VIEW-95 | T-VIEW-15 | |
 | A rule takes another space that is occupied for a moment for a refusal, and never fires for that change | VIEW-95 | T-VIEW-15 | |
 | A change in another space makes a long list send its events, and neither space answers anybody until the last one is sent | VIEW-112 | T-VIEW-32 | |
+| A filter that keeps few rows runs its function for every row of the relation, or a faster way shows by its fuel or its refusal whether a private row matches | VIEW-114, VIEW-8 | T-VIEW-34 | |
 | One row of a shared list that a writer may not read, that faults, or that is expensive stops the events of all rows, or shows in the event of another row | VIEW-110 | T-VIEW-30 | |
 | Storing the answer to each of many rows evaluates all of them again, so the work grows with the square of their number | VIEW-111 | T-VIEW-30 | |
 | Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
@@ -1433,6 +1450,16 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   finish. The server stops between two rounds. After its next start every row has
   sent its event once. A commit whose events take longer than the interval sends
   one allowance, and the events that it leaves are sent in rounds too.
+
+- **T-VIEW-34. A lookup gives the result of the full pass.** Filters over
+  text, identities, references, closed sets of texts, flags, and optional
+  fields run with the lookup and with a full pass. The rows, labels, refusal,
+  and fuel are the same after generated changes of rows and arguments, and with
+  a budget that ends the read before its last step. An edit of one of 100 rows
+  makes the lookup read one row. A reader who may not read
+  one row gets the same answer and spends the same fuel whether or not the row
+  matches. A filter that keeps 20 of 400 rows runs its function for at most 24
+  of them.
 
 ## Interfaces to other modules
 

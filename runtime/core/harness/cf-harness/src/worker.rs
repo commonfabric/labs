@@ -15,6 +15,7 @@ use commonfabric_core_ir::{agent::AgentFailure, plan::Text};
 use commonfabric_core_kernel::{
     Clause, ExternalIngest, IntegrityAtom, can_write, links::is_direct_event,
 };
+use commonfabric_core_protocol::argument::{Argument, encode_parameters};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use harness_fabric::{Delegated, Settings, floor, stated};
 use harness_loop::{Canceled, Clock};
@@ -104,6 +105,8 @@ fn default_unlisted() -> u64 {
 
 const PREFIX: &str = "cf-request:";
 
+/// The export of a queue that states the count of a request (VIEW-70).
+const HOPS: &str = "hops";
 /// Said to the requester where the run may not see what the space governs.
 const PRIVATE_QUEUE: &str = "Your agent did not run. Not everyone can read this space, and your \
     agent's settings admit only what everyone can read. To let it work here, name yourself in \
@@ -133,6 +136,8 @@ struct Worker {
     permits: Arc<Semaphore>,
     engine: Delegated,
     plan: Id,
+    /// Whether the queue states the counts of its requests (VIEW-70).
+    counted: bool,
     /// Whether the server vouches for who wrote the prompt parts. It does
     /// for its outbox and a queue it signs, but not for an arbitrary pattern.
     connector: bool,
@@ -153,6 +158,8 @@ struct Worker {
 
 #[derive(Clone)]
 struct Request {
+    /// Number of rule firings up to this outbox request (VIEW-70).
+    hops: u32,
     id: String,
     prompt: String,
     label: Label,
@@ -563,6 +570,11 @@ impl Columns {
             return None;
         };
         Some(Request {
+            hops: match self.value(22) {
+                Some(Value::Int(count)) => (*count).try_into().ok()?,
+                None => 0,
+                _ => return None,
+            },
             id: hex::encode(self.id()?),
             prompt,
             label,
@@ -675,6 +687,7 @@ fn stock(
         None
     };
     Some(Request {
+        hops: 0,
         id,
         prompt: text(8)?,
         label: label(8)?,
@@ -734,6 +747,7 @@ fn request(field: &TypedField, issuer: &str, signer: &str, connector: bool) -> O
     let tail = 5 + usize::from(row.contains_key(&9));
     let labels = &field.labels[field.labels.len() - tail..];
     Some(Request {
+        hops: 0,
         id: id.clone(),
         prompt: prompt.clone(),
         label: Label(labels[0].clone()),
@@ -1151,6 +1165,7 @@ impl Worker {
             permits: self.permits.clone(),
             engine,
             plan: self.plan,
+            counted: self.counted,
             connector: self.connector,
             ceiling,
             governed: self.governed.clone(),
@@ -1167,12 +1182,14 @@ impl Worker {
         let mut permit = None;
         let mut history = 0;
         let mut attempt = 0;
+        let mut hops = None;
         loop {
             let Some(row) = updates.borrow_and_update().clone() else {
                 return Ok(());
             };
             let key = self.key(&row);
             let session = self.service.session_of_key(&key).map_err(problem)?;
+            let stored = session.is_some();
             let active = session.as_ref().and_then(|s| self.service.active_lease(s));
             let ours = row.status == "claimed"
                 && row.ours
@@ -1215,6 +1232,11 @@ impl Worker {
                 }
                 continue;
             }
+            // Read before the claim, so a request whose count cannot be read stays
+            // open for another worker.
+            if hops.is_none() && !stored {
+                hops = Some(self.hops(&row).await?);
+            }
             if ours {
                 let written = floor(&self.ceiling, &self.engine.target)?;
                 if !unbounded(&row, &self.governed) && !can_write(&written.0, &row.response.0) {
@@ -1236,7 +1258,7 @@ impl Worker {
                     biased;
                     result = Self::maintain(&row, &mut updates, &lease.signal, self.queue.lease_ms,
                         || async { self.verb("renew", self.lease_args(&row), client::random()?, &[]).await }) => result,
-                    result = self.run(&row, lease.clone()) => result,
+                    result = self.run(&row, lease.clone(), hops) => result,
                 };
                 // The next pass records the cancellation, which leaves the
                 // claim's signal unset until then.
@@ -1436,7 +1458,34 @@ impl Worker {
         Ok(inputs)
     }
 
-    async fn run(&self, row: &Request, lease: Arc<Lease>) -> Result<()> {
+    /// How many firings of rules lead from an act of a person to the request
+    /// (VIEW-70). It is zero where the queue does not say.
+    async fn hops(&self, row: &Request) -> Result<u32> {
+        if !self.counted {
+            return Ok(row.hops);
+        }
+        let request = Argument::Text(row.id.as_str().into());
+        let read = Read {
+            parameters: encode_parameters(&[request]).ok_or("Invalid request ID")?,
+            ..Read::default()
+        };
+        let address = self.address(HOPS)?;
+        let count = self.engine.client.read_typed(&address, read).await?;
+        let edits = count.changes.into_values().flatten();
+        let fields = edits.flat_map(|edit| match edit {
+            TypedEdit::Update(row) => row.fields,
+            _ => vec![],
+        });
+        let hops = fields.into_iter().find_map(|field| match field.value {
+            Some(Value::Number(hops)) => Some(hops as u32),
+            _ => None,
+        });
+        Ok(hops.ok_or("The queue does not state the count of a request")?)
+    }
+
+    /// Runs the claimed request. `hops` is its count, or `None` if a stored
+    /// session already states it.
+    async fn run(&self, row: &Request, lease: Arc<Lease>, hops: Option<u32>) -> Result<()> {
         let profile = match self.choice(row) {
             Ok(profile) => profile,
             Err((class, message)) => {
@@ -1484,6 +1533,7 @@ impl Worker {
                     attribution: None,
                     caller,
                 },
+                hops.unwrap_or(0),
             )
             .await
             .map_err(problem)?;
@@ -1582,6 +1632,7 @@ impl Worker {
             permits: self.permits.clone(),
             engine,
             plan: self.plan,
+            counted: self.counted,
             connector: self.connector,
             ceiling: bound,
             governed: self.governed.clone(),
@@ -1719,6 +1770,7 @@ impl Worker {
             permits: self.permits.clone(),
             engine,
             plan,
+            counted: false,
             connector: true,
             ceiling: self.ceiling.clone(),
             governed,
@@ -2133,6 +2185,11 @@ impl Worker {
     }
 }
 
+/// Whether the queue has the export that states the count of a request.
+fn counted(queue: &client::Described) -> bool {
+    queue.exports.iter().any(|export| export.name == HOPS)
+}
+
 fn problem(error: ProtocolError) -> String {
     error.message
 }
@@ -2201,19 +2258,16 @@ async fn supervise(
             if engine.target.to_string() != identity.0 || engine.issuer.as_str() != identity.1 {
                 return Err("Request delegation changed person".into());
             }
-            let plan = if queue.home {
-                [0; 32]
+            let (plan, counted) = if queue.home {
+                ([0; 32], false)
             } else {
-                engine
-                    .client
-                    .describe_labeled(&engine.target)
-                    .await?
-                    .plan_hash
-                    .0
+                let described = engine.client.describe_labeled(&engine.target).await?;
+                (described.plan_hash.0, counted(&described))
             };
             let worker = Worker {
                 permits: permits.clone(),
                 plan,
+                counted,
                 connector: is_request_pattern(&engine, plan),
                 ceiling: ceiling.clone(),
                 governed,
@@ -2575,6 +2629,7 @@ mod tests {
 
     fn claimed() -> Request {
         Request {
+            hops: 0,
             id: "01".repeat(32),
             prompt: "hello".into(),
             label: Label::default(),
@@ -3402,6 +3457,57 @@ mod stock_tests {
             "target": "", "deployment": "", "identity": "", "delegation": [], "journal": "",
         });
         serde_json::from_value(queue)
+    }
+
+    #[test]
+    fn an_input_of_a_request_names_what_the_run_can_read() {
+        let key = commonfabric_core_identity::SigningKey::from_seed(&[1; 32]);
+        let base = format!("cf://127.0.0.1:8000/{}", key.did());
+        let base = commonfabric_core_address::parse_strict(&base).unwrap();
+        let space = base.space().unwrap();
+        let (bound, id) = (Label::default(), "07".repeat(32));
+        let named = |value| input_handle(&base, &value, &bound);
+        for (value, kind, shape, path) in [
+            (json!({"instance": id}), "instance", "instance", ""),
+            (
+                json!({"instance": id, "collection": 4, "path": "orders"}),
+                "collection",
+                "relation/4",
+                "/orders",
+            ),
+            (
+                json!({"row": id, "relation": 4, "space": space}),
+                "row",
+                "relation/4",
+                "",
+            ),
+        ] {
+            let referent = named(value).unwrap();
+            assert_eq!((&*referent.kind, &*referent.shape), (kind, shape));
+            assert_eq!(referent.space.as_deref(), Some(space));
+            assert_eq!(referent.label, Some(bound.clone()));
+            assert!(referent.identity.ends_with(&format!("{id}{path}")));
+        }
+        for (value, problem) in [
+            (json!({}), "Missing input reference"),
+            (json!({"instance": "07"}), "Expected 64 hex digits"),
+            (json!({"row": id}), "Missing row relation"),
+            (
+                json!({"row": id, "relation": 4, "space": "did:key:other"}),
+                "Invalid row space",
+            ),
+            (
+                json!({"instance": id, "collection": "orders"}),
+                "Invalid collection relation",
+            ),
+            (
+                json!({"instance": id, "collection": 4, "path": ""}),
+                "Missing collection path",
+            ),
+        ] {
+            let error = named(value).unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
+        }
     }
 
     #[test]
