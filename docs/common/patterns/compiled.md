@@ -2995,6 +2995,13 @@ view still need their own permissions. The board's space checks access as for a
 call made there. If it refuses, the person sees the kind of refusal. The text of an error
 thrown by the board stays in its space, so check what you can in your own view.
 
+You can pass an `InstanceRef` or a `Vector<"numbers">` to a verb, also
+inside a record or an array. For example, `board.pin({ page, point })`
+can save a page and its coordinates. The reference names the same page
+when the board passes it back. Anyone opening it still needs access to
+that page. A reference to a row names a relation in your own pattern and
+cannot travel with the call.
+
 Data keeps its label when a call takes it to the board. If the handler uses
 data saved beside your view, in the argument or in a condition, that data goes
 to the board with the label of your view's space. A field of the board admits

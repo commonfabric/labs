@@ -42,6 +42,9 @@ all its direct answers before changing the tab. Rules and responses commit
 their own outcomes with their calls. A branch sends calls only on merge.
 The server keeps a session's limits with each call and checks the delegation
 when the call runs. Opening either space continues stalled deliveries.
+Arguments can contain numeric vectors and instance references. The call
+records each instance's space and identity. The receiver uses a local handle
+for an instance of its own and stores the address of any other instance.
 
 **Reads.** From another server, `peer_protocol/` sends images of exports over
 `cf-peer/1`. An image counts for 15 seconds (`LEASE`, `consumer/images.rs`).
@@ -53,7 +56,7 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 
 | What | Where | Today | Kind |
 | --- | --- | --- | --- |
-| Argument with a reference, file or vector | `portable`, `calls.rs` | `unsupported` | build |
+| Argument with a row reference or file | `argument_handles`, `calls.rs` | `unsupported` | build |
 | A run that waits in its own space | `drain_issue_scan`, `directory/application/event/issues.rs` | Runs after the tab closes with the person’s current access. A restricted run keeps its session limits. An unrestricted run keeps no device link. | keep |
 | Call to a verb that asks for a signed act | `receive_call` | `evidence` | build |
 | Any call to another node or server | `hosts`, `calls.rs` | `not-found` | build |
@@ -183,7 +186,6 @@ Tests are in `server/tests/`. Sizes are estimates.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 4. References and vectors as arguments | nothing | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
 | 5. Files | changes 4 and 8 of plan 3 | +450 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused; Ben copies two photos from the group into Home and leaves the group: the one that only Ben may read opens, and the ordinary one reads "Not shown to you" | Attaching works |
 | 6. The statement and the decision | The ruling below, changes 1 to 4 of plan 2; the router, in another repository, changes first | +400, −300 | `peer_protocol.rs`: another receiver, presenter or space, an ended statement and a changed byte are refused with equal bytes; an owner has an owner's role | nothing yet |
 | 7. Calls to another server | 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
@@ -191,9 +193,6 @@ Tests are in `server/tests/`. Sizes are estimates.
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
 | 11. A handler creates a space | change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
 
-4. A translation replaces `portable`: a handle becomes `ExternalInstance`, and
-   in its own space a handle again. A reference to a row stays "not supported
-   yet", because it names a relation of the caller's plan.
 5. Before `receive_call`, `deliver_along` copies the bytes into the called space
    (`store_file`), and the stored `BlobRef` names that space. A handler that
    stores a file which it read from another space does the same, in place of the
