@@ -2436,14 +2436,16 @@ pub(super) fn projected_rooms(
 
 /// A projection can copy a session input directly into both a hole and a
 /// captured event argument. Keep those copies in sync between keystrokes
-/// and the next confirmed window. A region that an edit opens also gets the
-/// values that follow from constants and the tab's inputs. Every other computed
-/// value remains server-owned.
+/// and the next confirmed window, also with what a handler is predicted to
+/// write. A region that an edit opens also gets the values that follow from
+/// constants and the tab's inputs. Every other computed value remains
+/// server-owned.
 pub(super) fn overlay(
     evaluator: &Evaluator,
     policy: &BrowserPolicy,
     request: &BrowserSubscription,
     local: &[SessionOverlay],
+    predicted: &[Staged],
     outputs: &mut Delivered,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
@@ -2454,6 +2456,7 @@ pub(super) fn overlay(
         .iter()
         .filter(|state| state.belongs(&request.space, &request.instance, plan.header.lineage))
         .flat_map(|state| &state.edits)
+        .chain(predicted)
         .filter_map(|edit| match &edit.change {
             RowChange::Set(key, field, _) => Some((key.relation, *field)),
             _ => None,
