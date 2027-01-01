@@ -16,7 +16,11 @@ the client cannot populate from a template.
   or the `label` of a `cf-chip`, takes what the viewer may read. A property
   that loads, opens or sends its value, such as the `text` of a
   `cf-copy-button`, takes public data only, and the compiler refuses a
-  `Confidential` value for it.
+  `Confidential` value for it. If a value turns out to be private at run
+  time, that property stays empty if the component's presence is public.
+  The page can still show the same text in a paragraph to a viewer who may
+  read it. If a private condition or list decides whether that button
+  appears, the server refuses to release the whole page.
   [`viewer_property`](../../../runtime/core/verify/src/plan/viewer.rs) decides.
 - `<cf-tones notes="440" />` plays a tone when the listener presses Play.
   Separate frequencies in hertz with spaces. The control plays up to 16 tones
