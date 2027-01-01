@@ -1176,8 +1176,10 @@ impl Schema<'_> {
                         },
                     ) = (self.ty(actual)?, self.ty(expected.ty)?)
                     {
+                        // A contract states a handle's whole type in the field.
+                        let (a, b) = (self.row_field(*a, *x)?, self.row_field(*b, *y)?);
                         require(
-                            self.row_field(*a, *x)? == self.row_field(*b, *y)?,
+                            a.held(&self.plan.types) == b.held(&self.plan.types),
                             InvalidBinding,
                         )?;
                     } else {
@@ -3170,7 +3172,7 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-principal-input cf-profile-badge cf-progress cf-render cf-resizable-handle
         cf-resizable-panel
         cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
-        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
+        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-tones cf-url-param
         cf-vscroll cf-vstack
     ";
     let names = if native { HTML } else { COMPONENTS };

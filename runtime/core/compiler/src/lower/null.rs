@@ -194,8 +194,11 @@ impl<'a> Lower<'a, '_> {
             return Ok(v);
         }
         let span = e.get_inner_expression().span();
-        let Ok(checked) = self.graph.checked(&f.file, span).cloned() else {
-            return Ok(v);
+        // A `Writable` field that is read as a value can hold all that its type admits.
+        let checked = match self.graph.checked(&f.file, span) {
+            Ok(Ty::Writable(inner)) => (**inner).clone(),
+            Ok(checked) => checked.clone(),
+            Err(_) => return Ok(v),
         };
         let v = if optional && checked.excludes_absence() {
             self.present_or(f, v, None)?

@@ -296,6 +296,8 @@ function fixture(
       editor?: boolean;
       prepare?: boolean | "error" | "stall";
       commit?: CoreBridge["submit"];
+      /** The core's reply when it learns which values of an event the server reads. */
+      eventValuesReply?: Promise<Bytes>;
     },
 ) {
   const {
@@ -308,6 +310,7 @@ function fixture(
     editor,
     prepare,
     commit,
+    eventValuesReply,
     ...limits
   } = options ?? {};
   const { document, root } = testDom();
@@ -458,6 +461,7 @@ function fixture(
       const { kind, body } = readEnvelope(bytes);
       if (kind === 0x48) {
         eventValues.push(body[0]!);
+        if (eventValuesReply) return eventValuesReply;
         const writer = new FrameWriter();
         writer.u8(0);
         return writer.finish();
@@ -2976,26 +2980,69 @@ describe("host", () => {
       }
     });
 
+    const reconnect = (f: ReturnType<typeof fixture>, offers: Feature[]) => {
+      f.transport.setConnected(false);
+      reopen(f.transport, offers);
+    };
+
     it("tells the core on each connection which values of an event the server reads", () => {
       const f = fixture();
-      const reconnect = (offers: Feature[]) => {
-        f.transport.setConnected(false);
-        reopen(f.transport, offers);
-      };
 
       f.show();
       // A new core expects no offer.
       expect(f.eventValues).toEqual([]);
-      reconnect(["base", "called-values"]);
+      reconnect(f, ["base", "called-values"]);
       expect(f.eventValues).toEqual([1]);
-      reconnect(["base", "called-values"]);
+      reconnect(f, ["base", "called-values"]);
       expect(f.eventValues).toEqual([1]);
-      reconnect(["base", "called-values", "unanswered-events"]);
+      reconnect(f, ["base", "called-values", "unanswered-events"]);
       expect(f.eventValues).toEqual([1, 3]);
       // An earlier server can follow a later one.
-      reconnect(["base", "unanswered-events"]);
+      reconnect(f, ["base", "unanswered-events"]);
       expect(f.eventValues).toEqual([1, 3, 0]);
       expect(f.errors).toEqual([]);
+    });
+
+    it("delivers a view before the core has answered about called values", async () => {
+      const reply = Promise.withResolvers<Bytes>();
+      const f = fixture(undefined, { eventValuesReply: reply.promise });
+      f.show();
+      const before = f.deliveries.length;
+      reconnect(f, ["base", "called-values"]);
+      await Promise.resolve();
+      expect(f.eventValues).toEqual([1]);
+      expect(f.deliveries.slice(before).map(({ kind }) => kind))
+        .toEqual(["first"]);
+      reply.resolve(success());
+      await reply.promise;
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("releases a caller's core after its answer about called values", async () => {
+      const reply = Promise.withResolvers<Bytes>();
+      const f = fixture(undefined, {
+        callerOwnedCore: true,
+        eventValuesReply: reply.promise,
+      });
+      f.show();
+      reconnect(f, ["base", "called-values"]);
+      await f.host.close();
+      expect(f.targets).toEqual([]);
+      reply.resolve(success());
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.targets.map(({ kind }) => kind)).toEqual(["session"]);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("ends the session if the core fails on the message about called values", async () => {
+      const reply = Promise.withResolvers<Bytes>();
+      const f = fixture(undefined, { eventValuesReply: reply.promise });
+      f.show();
+      reconnect(f, ["base", "called-values"]);
+      reply.reject(new Error("core failed"));
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.errors).toEqual([new Error("core failed")]);
     });
 
     it("delivers an unsolicited First without a mount reuse tag", () => {
