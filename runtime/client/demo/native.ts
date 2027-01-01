@@ -40,7 +40,7 @@ const { frame, planHash, sub, request, sessionId, socket, viewers, token } =
   });
 const root = document.getElementById("app")!;
 registerComponents();
-selectViewer(root, viewers, viewer);
+selectViewer(root, viewers, viewer, sub);
 const host = new RowClientHost({
   document,
   root,

@@ -816,6 +816,7 @@ const Banner = pattern((s:PatternState<{team:InstanceRef<Team>}>)=>({title:s.tea
 const use = handler<{kind?:Kind},State>(({kind},s)=>{s.latest = kind;});
 const add = handler<{name:string},State>(({name},s)=>{
     if (name==="bind") s.list.push({kind:Banner.bind({team:s.team})});
+    if (name==="direct") s.latest = Banner.bind({team:s.team});
     if (name==="copy") s.latest = s.list.at(-1)?.kind;
     if (name==="clear") s.latest = undefined;
     s.note = name;
@@ -848,6 +849,10 @@ async fn an_optional_field_stores_a_reference() {
     let texts = ["Reds", "nothing"];
 
     room.chat = (from, lock.clone());
+    room.name(from, "add", "direct").await;
+    assert_eq!(room.page(&texts).await, stored);
+    room.name(from, "add", "clear").await;
+    assert_eq!(room.page(&texts).await, empty);
     room.name(from, "add", "bind").await;
     assert_eq!(room.page(&texts).await, empty);
     room.name(from, "add", "copy").await;

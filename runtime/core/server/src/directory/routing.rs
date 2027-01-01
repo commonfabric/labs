@@ -11421,9 +11421,12 @@ export const Work = pattern((s: PatternState<State>) => {
             shared.rules_rest(consumer).await;
             spin_probe_zero_admits(&gate, &name(5), "case 5 sealed mid-window mark").await;
             assert!(hook_ran.load(Ordering::SeqCst));
-            assert_eq!(shared.catalog.pending_rules(None)?.len(), 2);
+            // The rules of each space run on their own, so the sealed space
+            // does not hold back those of `live`.
+            shared.rules_rest(live).await;
+            assert_eq!(shared.catalog.pending_rules(None)?.len(), 1);
             assert_eq!(shared.completed_rule_count(cut, consumer), 0);
-            assert_eq!(shared.completed_rule_count(cut, live), 0);
+            assert_eq!(shared.completed_rule_count(cut, live), 1);
 
             gate.table.forget(&name(5));
             wait_tasks_idle(shared, "case 5 settle after forget").await;
