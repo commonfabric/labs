@@ -7,52 +7,71 @@ use commonfabric_core_kernel::{FactoredLabel, KernelFault, Label, LabelDictionar
 /// What decided an event that can run several handlers.
 ///
 /// Whoever may read what one of them stored learns that no other one failed. So each
-/// change has to fit what every handler read, as [`Run::branch_label`] says it. A
-/// handler cannot know what a later one will read. If that matters, the host runs the
-/// event again and gives the first handler [`Together::missing`] in
-/// [`crate::eval::Evaluator::together`]. The calls pass it on.
+/// change has to fit what every handler read, as [`Run::branch_label`] says it.
+/// A handler cannot know what a later one will read. If that matters, the host runs the
+/// event once more and gives every handler [`Together::missing`] in
+/// [`crate::eval::Evaluator::together`].
+///
+/// The handlers have the numbers 0, 1 and so on, in the order in which they ran.
 // RULING-PENDING(LABEL-132)
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/181
 #[derive(Default)]
 pub struct Together {
-    decided: FactoredLabel,
-    /// What decided the handler that ran last.
-    last: FactoredLabel,
-    /// What decided each handler that changed something, apart from its calls within
-    /// the space.
-    changed: Vec<FactoredLabel>,
+    runs: Vec<Ran>,
+    /// What decided the handlers. Each label is there once, with the number of handlers
+    /// that have it.
+    decided: Vec<(FactoredLabel, usize)>,
+}
+
+struct Ran {
+    /// The position of what decided it, which its own changes were checked against.
+    decided: usize,
+    /// Whether it changed something, apart from its calls.
+    changed: bool,
 }
 
 impl Together {
     /// Adds a handler that did not fail. `labels` are those of the run.
     pub fn ran(&mut self, run: &Run, labels: &LabelDictionary) -> Result<(), KernelFault> {
-        let decided = confidentiality(labels.resolve(&run.branch_label)?)?;
-        self.decided = self.decided.join(&decided);
-        let mut changes = run.changes.iter();
-        if changes.any(|entry| !matches!(entry.change, Change::SendMember(..))) {
-            self.changed.push(decided.clone());
+        let label = confidentiality(labels.resolve(&run.branch_label)?)?;
+        let known = self.decided.iter().position(|(known, _)| *known == label);
+        let decided = known.unwrap_or(self.decided.len());
+        match known {
+            Some(index) => self.decided[index].1 += 1,
+            None => self.decided.push((label, 1)),
         }
-        self.last = decided;
+        let mut changes = run.changes.iter();
+        self.runs.push(Ran {
+            decided,
+            changed: changes.any(|entry| !matches!(entry.change, Change::SendMember(..))),
+        });
         Ok(())
     }
 
-    /// Adds a call that the last handler made into another space. That space gets the
-    /// call only if no handler fails, and runs it after the event has committed.
-    pub fn called_elsewhere(&mut self) {
-        self.changed.push(self.last.clone());
+    /// What decided the handlers other than the one with this number. A call into
+    /// another space, and the result of a rule's event, show that none of them failed.
+    pub fn others(&self, number: usize) -> FactoredLabel {
+        let own = self.runs[number].decided;
+        let others = self.decided.iter().enumerate();
+        let others = others.filter(|(index, (_, handlers))| *index != own || *handlers > 1);
+        others.fold(FactoredLabel::default(), |all, (_, (label, _))| {
+            all.join(label)
+        })
     }
 
     /// What decided the event, if a handler changed something and was not checked
     /// against all of it.
     pub fn missing(
-        self,
+        &self,
         labels: &mut LabelDictionary,
     ) -> Result<Option<FactoredLabel>, KernelFault> {
-        let decided = labels.intern(self.decided.clone())?;
-        for known in self.changed {
-            let known = labels.intern(known)?;
+        for (number, run) in self.runs.iter().enumerate().filter(|(_, run)| run.changed) {
+            let others = self.others(number);
+            let own = &self.decided[run.decided].0;
+            let known = labels.intern(own.clone())?;
+            let decided = labels.intern(others.clone())?;
             if !labels.can_write_ids(&decided, &known)? {
-                return Ok(Some(self.decided));
+                return Ok(Some(others.join(own)));
             }
         }
         Ok(None)
@@ -197,14 +216,21 @@ mod tests {
     }
 
     #[test]
-    fn a_call_into_another_space_shows_that_no_handler_failed() {
-        for (read, rerun) in [(&[][..], true), (&["ana"], false)] {
-            let mut together = Together::default();
-            add(&mut together, read, call());
-            together.called_elsewhere();
-            add(&mut together, &["ana"], None);
-            assert_eq!(missing(together).is_some(), rerun, "{read:?}");
-        }
+    fn the_others_are_all_handlers_but_one() {
+        let mut together = Together::default();
+        add(&mut together, &["ana"], call());
+        add(&mut together, &["ben"], None);
+        add(&mut together, &[], None);
+        let expected = |names| {
+            FactoredLabel::try_from(Label {
+                integrity: vec![],
+                ..readers(names)
+            })
+            .unwrap()
+        };
+        assert_eq!(together.others(0), expected(&["ben"]));
+        assert_eq!(together.others(1), expected(&["ana"]));
+        assert_eq!(together.others(2), expected(&["ana", "ben"]));
     }
 
     #[test]

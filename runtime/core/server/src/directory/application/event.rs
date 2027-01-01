@@ -15,9 +15,9 @@ use crate::{
         gesture::{TemplatePress, verify_gesture},
         restore,
         routing::{NOBODY, Publication, RuleWriter, press_id},
-        views::InstancePlan,
+        views::{InstancePlan, members_label},
     },
-    exec_core::{ExecSpaceCore, Retry, answers::Kept, columns},
+    exec_core::{ExecSpaceCore, Retry, answers::Kept, columns, joined},
     lifecycle::{now, statement},
     plans::verified::{SpacePlans, declared},
     protocol::{
@@ -80,17 +80,6 @@ struct Placed {
     at: Option<usize>,
     /// The owner and the position that the row had before the event.
     former: Option<([u8; 32], Option<u64>)>,
-}
-
-/// What an outcome tells of the event's own handler and of a verb that it called.
-/// The caller may know it only if they may know both.
-fn joined(
-    own: Option<ObservationLabel>,
-    called: Option<ObservationLabel>,
-) -> Option<ObservationLabel> {
-    let mut own = own?;
-    own.with_call(&called?);
-    Some(own)
 }
 
 /// The most instances of one press that only its tab names and whose fields the
@@ -4249,7 +4238,7 @@ impl Execution<'_> {
         };
         let text_edits = self.edits_since(plan);
         let trigger;
-        let together = decided
+        let together_label = decided
             .map(|label| labels.intern(label.clone()))
             .transpose()
             .map_err(|_| ReasonClass::Policy)?;
@@ -4287,7 +4276,7 @@ impl Execution<'_> {
             evaluator.seek = Some(&seek);
         }
         evaluator.text_edits = Some(&text_edits);
-        evaluator.together = together.as_ref();
+        evaluator.together = together_label.as_ref();
         let mut drawn_by_server = false;
         let allocations = Default::default();
         if installed.ui.is_some()
@@ -4753,13 +4742,16 @@ impl Execution<'_> {
             allocations: &allocations,
             carried: from_tab.then_some((&carried, &stated)),
             revision: positions.space,
+            together: together_label.as_ref(),
             full: full || complete,
         };
         let mut fuel = fuel.saturating_sub(run.fuel_used.max(1));
         let mut required = required;
         let mut pending = std::collections::VecDeque::new();
-        // What the tab can have sent to the handler of a run, by the run's number.
-        let mut call_page = None;
+        // The run that makes each call into another space, by the run's number, with the
+        // label of the call. And whether a run has used data of this space.
+        let mut leaving = Vec::new();
+        let mut used_space = false;
         let mut runs = 0;
         // The participant whose handler ran, and whether the event names it.
         let (mut at, mut handler, mut direct) = (0, handler, true);
@@ -4829,6 +4821,53 @@ impl Execution<'_> {
                             .and_then(|label| labels.join_ids(&label, &entry.label).ok())
                             .ok_or(ReasonClass::Policy)?;
                     disclosed.insert(index, label);
+                }
+            }
+            // Whether the run used data of this space matters for the calls that leave it,
+            // also for those of other runs.
+            let calls_from_here = run
+                .changes
+                .iter()
+                .filter_map(|entry| match &entry.change {
+                    Change::SendMember(target, ..) => Some(target.instance()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !used_space
+                && !(calls_from_here.is_empty() && pending.is_empty() && leaving.is_empty())
+            {
+                let page = match input {
+                    // What the tab can have sent to the handler.
+                    Input::Verb(peer, ..) if direct || calls::reads_session(plan, &run, &given) => {
+                        let owner = (instance, policy.partition);
+                        let mut page = self.call_page(
+                            peer,
+                            installed,
+                            (instance, handler),
+                            (world, home_inputs),
+                            &carried,
+                            tab.given_now(plan, owner),
+                        )?;
+                        // No page supplied the argument of a called verb. `given`
+                        // has what the caller took from the space.
+                        page.argument &= direct;
+                        Some(page)
+                    }
+                    _ => None,
+                };
+                let named = match calls_from_here.is_empty() {
+                    true => &[None][..],
+                    false => &calls_from_here,
+                };
+                for &called in named {
+                    used_space |= self.used_space(
+                        plan,
+                        page.as_ref(),
+                        &run,
+                        &given,
+                        called,
+                        &effects.external,
+                    )?;
                 }
             }
             for (index, entry) in run.changes.iter().enumerate() {
@@ -5116,29 +5155,9 @@ impl Execution<'_> {
                         return Err(ReasonClass::Unsupported(Unsupported::Linked));
                     }
                     Change::SendMember(..) => {
-                        if let Input::Verb(peer, ..) = input
-                            && call_page.as_ref().is_none_or(|(of, _)| *of != runs)
-                            && (direct || calls::reads_session(plan, &run, &given))
-                        {
-                            let owner = (instance, policy.partition);
-                            let mut page = self.call_page(
-                                peer,
-                                installed,
-                                (instance, handler),
-                                (world, home_inputs),
-                                &carried,
-                                tab.given_now(plan, owner),
-                            )?;
-                            // No page supplied the argument of a called verb. `given`
-                            // has what the caller took from the space.
-                            page.argument &= direct;
-                            call_page = Some((runs, page));
-                        }
-                        let page = call_page.as_ref().filter(|(of, _)| *of == runs);
-                        let (outgoing, stored) = self.outgoing(
+                        let outgoing = self.outgoing(
                             input,
                             installed,
-                            page.map(|(_, page)| page),
                             &run,
                             entry,
                             &given,
@@ -5148,10 +5167,10 @@ impl Execution<'_> {
                             &mut labels,
                         )?;
                         if let Some(call) = outgoing {
-                            together.called_elsewhere();
+                            leaving.push((runs, entry.label.clone()));
                             effects.calls.push(call);
                         } else {
-                            pending.push_back((at, entry.clone(), stored));
+                            pending.push_back((at, entry.clone()));
                         }
                     }
                     Change::Send(..) | Change::SendVerb(..) => {
@@ -5292,7 +5311,7 @@ impl Execution<'_> {
                 made.extend(ran);
             }
 
-            let Some((from, entry, stored)) = pending.pop_front() else {
+            let Some((from, entry)) = pending.pop_front() else {
                 break;
             };
             let sent = deliver::Sent {
@@ -5330,7 +5349,6 @@ impl Execution<'_> {
             fuel = fuel.saturating_sub(called.run.fuel_used.max(1));
             required = required.max(called.role);
             given = called.given;
-            given.stored |= stored;
             run = called.run;
             (at, handler, direct) = (called.at, called.handler, false);
             runs += 1;
@@ -5346,7 +5364,33 @@ impl Execution<'_> {
             .missing(&mut labels)
             .map_err(|_| ReasonClass::Policy)?
         {
+            // The second run gives every handler the label of all of them.
+            if together_label.is_some() {
+                note("A change does not carry what the event's handlers read".into());
+                return Err(ReasonClass::Policy);
+            }
             return again(full, Some(&decided));
+        }
+        // These show that none of the other handlers failed.
+        if sends && let Some((_, label)) = &mut effects.issue_result {
+            *label = label.join(&together.others(0));
+        }
+        let members = match self.live {
+            Some(live) if used_space && !leaving.is_empty() => Some(members_label(live)),
+            _ => None,
+        };
+        for (call, (number, label)) in effects.calls.iter_mut().zip(leaving) {
+            let known = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
+            let others = together.others(number);
+            let others = super::bindings::portable(&others).ok_or(ReasonClass::Policy)?;
+            // A clause of the call's own label can be left out where the call goes back
+            // to the space that it names.
+            let others = others.confidentiality.into_iter();
+            let missing = others.filter(|clause| !known.confidentiality().contains(clause));
+            call.add(&missing.collect::<Vec<_>>());
+            if let Some(members) = &members {
+                call.add(&members.confidentiality);
+            }
         }
         if let Some(ui) = &installed.ui {
             // The page keeps the rows of its lists itself. Only the fields that a

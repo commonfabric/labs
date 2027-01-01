@@ -35,7 +35,9 @@ use commonfabric_core_exec::{
     space_instance::{Busy, QueueSlot},
 };
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_kernel::{Label, LabelDictionary, LedBy, TimedLabel, join_confidentiality};
+use commonfabric_core_kernel::{
+    Clause, Label, LabelDictionary, LedBy, TimedLabel, join_confidentiality,
+};
 use commonfabric_core_store::{
     calls::{self as table, Cause},
     events::AdmissionConfig,
@@ -251,6 +253,18 @@ pub(in crate::directory::application) struct Outgoing {
     verb: VerbId,
     fields: BTreeMap<u32, Argument>,
     label: Label,
+}
+
+impl Outgoing {
+    /// Adds what the event's other handlers read, and the members of this space if a
+    /// handler used its data. The other space gets the call only if no handler failed
+    /// (LABEL-132).
+    pub(super) fn add(&mut self, limits: &[Clause]) {
+        let values = self.fields.values_mut();
+        for label in values.flat_map(|v| &mut v.labels).chain([&mut self.label]) {
+            label.confidentiality = join_confidentiality(&label.confidentiality, limits);
+        }
+    }
 }
 
 /// The call whose outcome a batch records.
@@ -619,15 +633,47 @@ impl Execution<'_> {
         Ok(page(&installed.plan, &inputs, handler))
     }
 
-    /// Checks a send. A local receiver can pass the argument on, so it
-    /// also needs to know whether the caller used data of this space. `paired` is
-    /// true for an event that also carries an edit.
+    /// Whether a handler used data of this space. `called` is the instance that it
+    /// calls, which the call itself names.
+    pub(super) fn used_space(
+        &self,
+        plan: &ExecutablePlan,
+        page: Option<&Page>,
+        run: &Run,
+        given: &Given,
+        called: Option<Id>,
+        known: &BTreeMap<Id, ExternalInstance>,
+    ) -> Result<bool, ReasonClass> {
+        let reads = Reads {
+            given,
+            observed: &run.observations,
+            called,
+        };
+        let stored = given.stored
+            || reads.observed.stored
+            || reads.others()
+            || page.is_some_and(|page| {
+                page.argument || !reads.session(plan).is_disjoint(&page.session)
+            });
+        if stored {
+            return Ok(true);
+        }
+        for &id in reads.observed.members.keys() {
+            if self.foreign_instance(known, id)?.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Checks a send. Returns the call if it leaves this space. `paired` is true for an
+    /// event that also carries an edit. The label of the call still lacks what
+    /// [`Outgoing::add`] says.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn outgoing(
         &self,
         input: Input<'_>,
         installed: &InstancePlan,
-        page: Option<&Page>,
         run: &Run,
         entry: &commonfabric_core_exec::runtime::Staged,
         given: &Given,
@@ -635,41 +681,27 @@ impl Execution<'_> {
         known: &BTreeMap<Id, ExternalInstance>,
         paired: bool,
         labels: &mut LabelDictionary,
-    ) -> Result<(Option<Outgoing>, bool), ReasonClass> {
+    ) -> Result<Option<Outgoing>, ReasonClass> {
         let Change::SendMember(target, interface, verb, event) = &entry.change else {
             return Err(ReasonClass::Invalid);
         };
         let Some(handle) = target.instance() else {
-            return Ok((None, true));
+            return Ok(None);
         };
         let plan = &installed.plan;
+        let Some(to) = self.outgoing_target(known, handle)? else {
+            return Ok(None);
+        };
         let reads = Reads {
             given,
             observed: &run.observations,
-            called: handle,
+            called: Some(handle),
         };
-        let to = self.outgoing_target(known, handle)?;
-        // A local receiver can forward the argument. Keep track of data
-        // from this space even when the call itself stays here.
-        let mut stored = given.stored
-            || reads.observed.stored
-            || reads.others()
-            || page.is_some_and(|page| {
-                page.argument || !reads.session(plan).is_disjoint(&page.session)
-            });
-        let mut returns_to = to.is_some() && !reads.observed.members.is_empty();
+        let mut returns_to = !reads.observed.members.is_empty();
         for (&id, &plain) in &reads.observed.members {
-            if stored && !returns_to {
-                break;
-            }
             let source = self.foreign_instance(known, id)?;
-            stored |= source.is_none();
-            returns_to &=
-                plain && source.is_some_and(|at| to.is_some_and(|to| at.space == to.space));
+            returns_to &= plain && source.is_some_and(|at| at.space == to.space);
         }
-        let Some(to) = to else {
-            return Ok((None, stored));
-        };
         let live = self
             .live
             .ok_or(ReasonClass::Unsupported(Unsupported::Call))?;
@@ -699,8 +731,6 @@ impl Execution<'_> {
             return Err(ReasonClass::Invalid);
         };
 
-        let added = stored.then(|| members_label(live));
-
         // An export that goes back to its space needs no label of that space.
         // Any other label with the same readers stays.
         let mut returned = vec![];
@@ -724,10 +754,6 @@ impl Execution<'_> {
             label
                 .confidentiality
                 .retain(|clause| !returned.contains(clause));
-            if let Some(space) = &added {
-                label.confidentiality =
-                    join_confidentiality(&label.confidentiality, &space.confidentiality);
-            }
             label
         };
         let mut fields = BTreeMap::new();
@@ -758,17 +784,14 @@ impl Execution<'_> {
             .map_err(|_| ReasonClass::Policy)?;
         let label = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
         let label = bindings::portable(label).ok_or(ReasonClass::Policy)?;
-        Ok((
-            Some(Outgoing {
-                plan: installed.hash,
-                to,
-                interface: *interface,
-                verb: *verb,
-                fields,
-                label: carried(label),
-            }),
-            stored,
-        ))
+        Ok(Some(Outgoing {
+            plan: installed.hash,
+            to,
+            interface: *interface,
+            verb: *verb,
+            fields,
+            label: carried(label),
+        }))
     }
 }
 
@@ -866,7 +889,7 @@ struct Reads<'a> {
     given: &'a Given,
     observed: &'a Observations,
     /// The called instance. The call itself names it.
-    called: Id,
+    called: Option<Id>,
 }
 
 /// Whether a handler read fields of its session.
@@ -874,7 +897,7 @@ pub(super) fn reads_session(plan: &ExecutablePlan, run: &Run, given: &Given) -> 
     let reads = Reads {
         given,
         observed: &run.observations,
-        called: Id::from_bytes([0; 32]),
+        called: None,
     };
     !reads.session(plan).is_empty()
 }
@@ -887,7 +910,7 @@ impl Reads<'_> {
         let observed = observed.map(|(place, &id)| (Ok(place.clone()), id));
         let mut named: BTreeSet<_> = observed.collect();
         named.extend(self.given.instances.iter().cloned());
-        named.len() > 1 || named.iter().any(|(_, id)| *id != self.called)
+        named.len() > 1 || named.iter().any(|(_, id)| Some(*id) != self.called)
     }
 
     /// The fields of its session that the handler read.

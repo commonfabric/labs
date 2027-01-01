@@ -2729,6 +2729,80 @@ const reset ="#,
     }
 }
 
+/// Only the members of the view's space may know its data. The handler reads none, but a
+/// verb beside the call does, and the board gets the call only if that one commits.
+#[tokio::test]
+async fn a_board_does_not_learn_what_a_closed_space_decided_beside_its_call() {
+    let view = VIEW
+        .replace(
+            "type State = {board?:Board;",
+            r#"interface Checking {check:Verb<void>;still:Verb<void>}
+type Limits = {size:Default<number,1>};
+const check = handler<void,Limits>((_,s)=>{
+    if (s.size>10) throw new Error("The size is too large.");
+});
+const still = handler<void,Limits>(()=>{});
+const grow = handler<void,Limits>((_,s)=>{s.size=100;});
+const Limited = pattern((s:PatternState<Limits>)=>({
+    check:check(s),still:still(s),grow:grow(s)
+}));
+type State = {guard?:InstanceRef<Checking>;board?:Board;"#,
+        )
+        .replace(
+            "const reset =",
+            r#"const start = handler<void,State>((_,s)=>{
+    const guard: InstanceRef<Checking> = Limited({});
+    s.guard=guard;
+});
+type Both = {board:Board;guard:InstanceRef<Checking>};
+const first = handler<Both,State>(({board,guard})=>{ board.add({by:1}); guard.check(); });
+const last = handler<Both,State>(({board,guard})=>{ guard.check(); board.add({by:1}); });
+const quiet = handler<Both,State>(({board,guard})=>{ board.add({by:1}); guard.still(); });
+const reset ="#,
+        )
+        .replace(
+            "reset:reset(s),",
+            "start:start(s),first:first(s),last:last(s),quiet:quiet(s),reset:reset(s),",
+        );
+    let mut spaces = Spaces::new(&view).await;
+    let started = spaces.verb("start", []).await;
+    assert_eq!(refused(&started), None, "{started:?}");
+    let query = "SELECT id FROM instances WHERE id<>?";
+    let guard: [u8; 32] = spaces
+        .database(spaces.view)
+        .query_row(query, [spaces.view.1], |row| row.get(0))
+        .unwrap();
+    // The session learns the guard's address before it names it.
+    let shape = described(&mut spaces.tab, (spaces.view.0, guard)).await;
+    let both = |spaces: &Spaces| [spaces.receiver(), Argument::Handle(guard)];
+    let given = both(&spaces);
+    let quiet = spaces.verb("quiet", given).await;
+    assert_eq!(refused(&quiet), None, "{quiet:?}");
+    spaces.count(1.0).await;
+    for name in ["first", "last"] {
+        let given = both(&spaces);
+        let called = spaces.verb(name, given).await;
+        assert_eq!(
+            refused(&called),
+            Some(ReasonClass::Policy),
+            "{name}: {called:?}"
+        );
+        spaces.count(1.0).await;
+    }
+    let guard = (spaces.view.0, guard);
+    let grow = export(&shape, "grow").id;
+    let grow = spaces.event(guard, shape.plan_hash, grow, BTreeMap::new());
+    let grown = reply(&mut spaces.tab, grow).await;
+    assert_eq!(refused(&grown), None, "{grown:?}");
+    for name in ["first", "last"] {
+        let given = both(&spaces);
+        let called = spaces.verb(name, given).await;
+        assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
+        spaces.count(1.0).await;
+    }
+    spaces.stop().await;
+}
+
 #[tokio::test]
 async fn a_called_verb_can_call_another_instance() {
     let mut spaces = with_counter().await;

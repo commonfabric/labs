@@ -6,6 +6,7 @@ use commonfabric_core_abi::collaborative::{
     self, Action, Delivery, Editor, Request, Submission, Update,
 };
 use commonfabric_core_ir::collaborative::Change;
+use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::directory::CreationPolicy;
 use commonfabric_core_store::{binding::Row, schema::RelationKey};
 use futures_util::StreamExt;
@@ -21,6 +22,8 @@ use std::{
 struct ResultOfPress {
     frames: Vec<FrameMessage>,
     rows: Vec<(RelationKey, Vec<Row>)>,
+    /// Who may know the outcomes that were recorded, for a press that calls a member.
+    observed: Vec<Option<Label>>,
 }
 
 impl ResultOfPress {
@@ -36,7 +39,12 @@ impl ResultOfPress {
             }
         }
         let rows = stopped::rows(&installed::path(root, 7));
-        Self { frames, rows }
+        let observed = vec![];
+        Self {
+            frames,
+            rows,
+            observed,
+        }
     }
 
     fn outcome(&self) -> &Outcome {
@@ -63,6 +71,24 @@ impl ResultOfPress {
         };
         assert_eq!(reason.class(), class);
     }
+}
+
+fn observed(root: &Path) -> Vec<Option<Label>> {
+    use commonfabric_core_store::log::EventOutcome;
+    let db = rusqlite::Connection::open(installed::path(root, 7)).unwrap();
+    let all = "SELECT outcome FROM events WHERE outcome IS NOT NULL ORDER BY ingress";
+    let mut all = db.prepare(all).unwrap();
+    let outcomes = all.query_map([], |row| row.get::<_, Vec<u8>>(0)).unwrap();
+    outcomes
+        .filter_map(
+            |bytes| match EventOutcome::decode(&bytes.unwrap()).unwrap() {
+                EventOutcome::Invocation { receipt, .. } => {
+                    Some(receipt.observation.map(|o| o.label))
+                }
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 /// Includes every frame through the receipt, with its full reply and the
@@ -201,6 +227,9 @@ impl Board<'_> {
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
         let mut result = ResultOfPress::read(root, frames);
+        if matches!(self.press, Press::Member) {
+            result.observed = observed(root);
+        }
         if matches!(self.press, Press::Once) {
             // The marker records the actual firing time in milliseconds.
             let plan = compile_board(self.source);
@@ -804,6 +833,74 @@ async fn a_called_verb_does_not_show_what_its_caller_read() {
             } else {
                 result.refuses(ReasonClass::Policy);
             }
+        }
+    }
+}
+
+/// The person's own limit decides the outcome, so the receipt is theirs alone.
+#[tokio::test]
+async fn a_receipt_names_what_a_called_verb_read() {
+    let count = "PerUser<Confidential<Default<number, 0>, Own>>";
+    let public = guarded(1, count, "item.toggle();").replace("s.limit > 10", "s.pinned");
+    for result in compare(&public, 1, Press::Member, true).await {
+        result.commits();
+        assert_eq!(result.observed, [Some(Label::default())]);
+    }
+    let person = Atom::User(socket::key(1).did().to_string());
+    for (number, send) in [
+        (1, "item.toggle();"),
+        (100, "item.toggle();"),
+        (100, "s.count = s.count + 1; item.toggle();"),
+    ] {
+        let source = guarded(number, count, send);
+        for result in compare(&source, 1, Press::Member, true).await {
+            let [Some(label)] = &result.observed[..] else {
+                panic!("{number}: {send}: {:?}", result.observed)
+            };
+            assert_eq!(label.confidentiality, [vec![person.clone()]], "{send}");
+            if number == 100 {
+                result.refuses(ReasonClass::Handler);
+            }
+        }
+    }
+}
+
+/// A verb that the handler calls next decides the event too.
+#[tokio::test]
+async fn a_later_call_decides_what_an_event_stores() {
+    for (number, class) in [(1, ReasonClass::Policy), (100, ReasonClass::Handler)] {
+        let source = guarded(number, "Default<number, 0>", "item.mark(); item.toggle();")
+            .replace("toggle: Verb<void> }", "toggle: Verb<void>; mark: Verb<void> }")
+            .replace(
+                "export const Note =",
+                "const mark = handler<void, Pin>((_, s) => { s.pinned = true; });\nexport const Note =",
+            )
+            .replace("toggle: toggle(s),", "toggle: toggle(s), mark: mark(s),");
+        let [queue, directory] = compare(&source, 1, Press::Member, true).await;
+        queue.refuses(class);
+        directory.refuses(class);
+        assert_eq!(queue.rows, directory.rows);
+        let refused = queue;
+        // Without the private limit, all of it is stored.
+        let public = source.replace("s.limit > 10", "1 > 10");
+        let [queue, directory] = compare(&public, 1, Press::Member, true).await;
+        queue.commits();
+        assert_ne!(queue.rows, refused.rows);
+        assert_eq!(queue, directory);
+    }
+}
+
+/// A tab's field has the readers that its type names, as any other field.
+#[tokio::test]
+async fn a_write_to_the_tab_beside_a_private_call_needs_the_persons_own_field() {
+    for send in ["s.count = 1; item.toggle();", "item.toggle(); s.count = 1;"] {
+        let own = "PerSession<Confidential<Default<number, 0>, Own>>";
+        for result in compare(&guarded(1, own, send), 1, Press::Member, true).await {
+            result.commits();
+        }
+        let open = "PerSession<Default<number, 0>>";
+        for result in compare(&guarded(1, open, send), 1, Press::Member, true).await {
+            result.refuses(ReasonClass::Policy);
         }
     }
 }

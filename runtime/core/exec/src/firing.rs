@@ -19,7 +19,7 @@ use commonfabric_core_store::{
     schema::{Index, RelationKey, Value as Stored, outcome::ReasonClass},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
 };
 
@@ -154,29 +154,33 @@ pub fn owned_markers<E>(
     Ok(markers)
 }
 
-/// What an event's handler used. A refusal of the event can depend on all of
+/// What the handlers of an event used. A refusal of the event can depend on all of
 /// it, so the error that the call reads carries its label (LABEL-32).
 #[derive(Default)]
-pub struct Used(RefCell<Reads>);
-
-#[derive(Default)]
-enum Reads {
-    #[default]
-    Nothing,
-    /// The handler's inputs were read, and no label states what was used.
-    Unknown,
-    Labeled(FactoredLabel),
+pub struct Used {
+    /// The handlers that have run, and what chose the instances that they call.
+    known: RefCell<FactoredLabel>,
+    /// Whether a handler's inputs were read, and no label states what was used.
+    unknown: Cell<bool>,
 }
 
 impl Used {
     /// For an event whose run left no record of what it used.
     pub fn unknown() -> Self {
-        Self(RefCell::new(Reads::Unknown))
+        let used = Self::default();
+        used.begin();
+        used
     }
 
-    /// The host is about to read the handler's inputs.
+    /// The host is about to read the inputs of the next handler.
     pub fn begin(&self) {
-        self.0.replace(Reads::Unknown);
+        self.unknown.set(true);
+    }
+
+    /// Adds something that decides whether the event is refused.
+    pub fn add(&self, label: &FactoredLabel) {
+        let all = self.known.borrow().join(label);
+        self.known.replace(all);
     }
 
     pub(crate) fn record(&self, run: &Run, labels: &mut LabelDictionary) {
@@ -190,7 +194,10 @@ impl Used {
             }
             labels.resolve(&label).ok().cloned()
         });
-        self.0.replace(used.map_or(Reads::Unknown, Reads::Labeled));
+        if let Some(used) = used {
+            self.add(&used);
+            self.unknown.set(false);
+        }
     }
 
     /// The label of a refusal of an event with this trigger. Where the label
@@ -201,17 +208,15 @@ impl Used {
         trigger: &FactoredLabel,
         actor: String,
     ) -> Result<FactoredLabel, KernelFault> {
-        Ok(match &*self.0.borrow() {
-            Reads::Nothing => trigger.clone(),
-            Reads::Labeled(label) => trigger.join(label),
-            Reads::Unknown => {
-                let own = Label {
-                    confidentiality: vec![vec![Atom::User(actor)]],
-                    integrity: vec![],
-                };
-                trigger.join(&FactoredLabel::new(own, vec![])?)
-            }
-        })
+        let used = trigger.join(&self.known.borrow());
+        if !self.unknown.get() {
+            return Ok(used);
+        }
+        let own = Label {
+            confidentiality: vec![vec![Atom::User(actor)]],
+            integrity: vec![],
+        };
+        Ok(used.join(&FactoredLabel::new(own, vec![])?))
     }
 }
 

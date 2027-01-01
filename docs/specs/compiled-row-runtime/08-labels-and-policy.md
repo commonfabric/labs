@@ -333,11 +333,29 @@ Checks run in four places:
   (§8.12.5). That holds also for a handler that changes something before it
   calls, and for what an earlier call changed. The engine runs the event, and if
   a handler changed something that was not checked against the reads of the
-  others, it runs the event again with the joined label. A call into another
-  space is an event of that space. It runs after this event has committed, so
-  its own failure decides nothing here. It is made only if none of these
-  handlers failed, so what they read is part of its label. This requirement is
-  proposed, and is listed under [Rulings needed](#rulings-needed).
+  others, it runs the event again with the joined label. If a change still lacks
+  a part of the joined label after that, the event is refused with `policy`, and
+  the server logs a fault.
+
+  Open problem: a value can also decide how much fuel a handler uses, and so
+  whether the event runs out of it. The check of a write does not count that, for
+  one handler or for several. The label of a run's fuel names every value that
+  the run read, so checking writes against it would refuse events whose cost is
+  the same for each value.
+
+  The outcome of the event, the answer that a rule keeps of its event, and an
+  error about one of the handlers also show whether all of them succeeded. So
+  each carries the joined label of the handlers that ran, including one that
+  failed ([VIEW-68](07-queries-views-and-rules.md#rules)).
+
+  A call into another space is an event of that space. It runs after this event
+  has committed, so its own failure decides nothing here. It is made only if
+  none of these handlers failed, so what they read is part of its label. In a
+  space that not everybody can read, that includes the limit to its members, if
+  any of the handlers read something that the space stores.
+
+  This requirement is proposed, and is listed under
+  [Rulings needed](#rulings-needed).
 - **LABEL-74.** A check that lacks an input it needs refuses. This holds
   for a missing baseline in a comparison of declared labels, a missing set
   of members, a grant lookup that names no resource or no grantee, a
@@ -1466,9 +1484,20 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   others can read, for a new instance, and for a called verb in another space.
   If the event also calls a board in another space, directly or through a called
   verb, the board refuses a public write for a small number and gets no call for
-  a large one. The event commits for a small number if only the readers of the
-  number may read the count or if the service keeps the request to itself. If
-  everybody may read the number, the call changes no answer.
+  a large one. If not everybody can read the page's space, the board also refuses
+  the write if the verb beside the call reads stored data of that space, and
+  accepts it if that verb reads nothing. The event commits for a small number if
+  only the readers of the number may read the count or if the service keeps the
+  request to itself. If everybody may read the number, the call changes no
+  answer.
+  A rule whose event only calls the verb shows its answer or its error to the
+  readers of the number, and nobody else can tell one from the other. The
+  receipt of a press names the readers of the number, whether the press
+  committed or failed. A change of the members of the space is refused as a
+  public write is. A write to a field of the tab or of the person commits if the
+  field's type limits its readers to the person, and is refused otherwise, as it
+  is if one handler does all of it. A value keeps the evidence that its field
+  requires if the event runs twice, and an uploaded file is stored once.
 
 ## Interfaces to other modules
 

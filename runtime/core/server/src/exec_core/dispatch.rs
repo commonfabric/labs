@@ -15,7 +15,7 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::collaborative::{
     Change as Replacement, Edit as Mapping, Error as Invalid,
 };
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use std::{cell::RefCell, collections::VecDeque};
 
 pub(super) struct Edit<'a> {
@@ -643,18 +643,22 @@ fn sends(
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
     /// tab's values that they left, or the disposition of an event that it
-    /// refuses. `together` has the run of the event's own handler.
+    /// refuses. `together` has the run of the event's own handler. What `viewer`
+    /// learns of the outcome joins `observation`.
     ///
     /// A called verb runs in the tab of its caller. It reads the session fields
     /// that the server holds for the member, under those in `carried`, which the
     /// browser holds. No row of the store has what it changes there (CLIENT-54).
     /// The evaluator checks each write without a gesture (T-LABEL-38).
+    #[allow(clippy::too_many_arguments)]
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
         (root, parent): (PlanHash, Participant),
         (run, mut together): (Run, Together),
+        decided: Option<&FactoredLabel>,
         carried: Option<&columns::Carried>,
+        (viewer, observation): (&Clearance, &mut Option<ObservationLabel>),
         budget: u64,
         result: &mut EventOverlay,
     ) -> HostResult<Result<Vec<Left>, Disposition>> {
@@ -662,9 +666,8 @@ impl Transaction<'_, '_> {
         let actor = self.request.session;
         let root = (self.request.target.instance, root);
         let mut participants = BTreeMap::from([(root, parent)]);
-        let mut fuel = budget
-            .checked_sub(run.fuel_used)
-            .ok_or("Member fuel exhausted")?;
+        // Without fuel the first step is refused, with its label.
+        let mut fuel = budget.saturating_sub(run.fuel_used.max(1));
         let mut pending = VecDeque::from_iter(sends(root, run));
         while let Some((hash, entry)) = pending.pop_front() {
             let reader = host.assets.entries[&hash.1].installed.verified();
@@ -753,10 +756,17 @@ impl Transaction<'_, '_> {
             let (handler, argument) = checked(
                 Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
             )?;
+            // What chose the receiver also decides why a call fails.
+            let told = observed(source, viewer, &argument.label);
+            let mut learned = |more| {
+                let own = observation.take();
+                *observation = joined(own, more);
+            };
             let person = role(actor.principal, &host.roots.roles);
             if definition.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner)
             {
                 let class = ReasonClass::missing_role(person, Role::Owner);
+                learned(told);
                 return Ok(Err(refused(class)));
             }
             let mut target = participants.remove(&destination).unwrap();
@@ -795,7 +805,11 @@ impl Transaction<'_, '_> {
             evaluator.allocations = Some(self.allocations);
             let trigger = caused_by(&argument.label, dictionary)?;
             evaluator.trigger = Some(&trigger);
+            let decided = decided.map(|label| dictionary.intern(label.clone()));
+            let decided = decided.transpose()?;
+            evaluator.together = decided.as_ref();
             if !target.tab.may_name(&evaluator, dictionary) {
+                learned(told);
                 return Ok(Err(refused(ReasonClass::NotFound)));
             }
             let handler_def = &definition.handlers[&handler];
@@ -803,16 +817,16 @@ impl Transaction<'_, '_> {
             for &id in handler_def.state.values() {
                 args.push(checked(evaluator.input(id, dictionary))?);
             }
-            let mut next = checked(evaluator.run_handler(
-                handler,
-                args,
-                self.request.ingress(),
-                dictionary,
-                fuel,
-            ))?;
-            fuel = fuel
-                .checked_sub(next.fuel_used.max(1))
-                .ok_or("Member fuel exhausted")?;
+            let ingress = self.request.ingress();
+            let (execution, told) =
+                evaluator.invoke_labeled(handler, args, ingress, dictionary, fuel, viewer);
+            // The outcome says that each called verb committed too.
+            learned(told);
+            let mut next = match execution {
+                Ok((next, _)) => next,
+                Err(disposition) => return Ok(Err(disposition)),
+            };
+            fuel = fuel.saturating_sub(next.fuel_used.max(1));
             // An event names each value that the tab has changed, unless the browser
             // is of an earlier build.
             let sessions = &host.roots.sessions;
@@ -840,8 +854,12 @@ impl Transaction<'_, '_> {
             pending.extend(sends(destination, next));
         }
         let root = participants.get_mut(&root).unwrap();
-        if let Some(decided) = together.missing(&mut root.projection.dictionary)? {
-            return Err(Decided(decided).into());
+        if let Some(more) = together.missing(&mut root.projection.dictionary)? {
+            // The second run gives every handler the label of all of them.
+            return Err(match decided {
+                None => Decided(more).into(),
+                Some(_) => "A change does not carry what the event's handlers read".into(),
+            });
         }
         let mut left = Vec::new();
         for (&(instance, hash), participant) in &mut participants {

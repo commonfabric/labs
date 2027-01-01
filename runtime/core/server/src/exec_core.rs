@@ -168,7 +168,7 @@ use commonfabric_core_store::{
     image::{self, MemoryImage},
     labels::LabelStore,
     log::{EventOutcome, LoggedArgument, RefusalReason},
-    schema::{Index, RelationKey, Value as Stored},
+    schema::{Index, RelationKey, Value as Stored, outcome::ObservationLabel},
     sequencer::{BatchOptions, BatchReport, EventOverlay, OverlayView, QueuedEvent, Sequencer},
 };
 use serde::Deserialize;
@@ -1322,7 +1322,7 @@ impl BrowserBindings {
         overlay: &mut OverlayView,
         labels: &mut LabelStore,
         worlds: &mut Worlds,
-        decided: Option<&commonfabric_core_kernel::FactoredLabel>,
+        decided_by: Option<&commonfabric_core_kernel::FactoredLabel>,
     ) -> HostResult<EventOverlay> {
         let actor = request.session;
         let plan = verified.executable();
@@ -1764,7 +1764,7 @@ impl BrowserBindings {
         // A program can send the number of a control that no page showed it.
         let shown = request.message.plan.map_or(verified.hash(), PlanHash);
         let from_view = self.mounted(actor.id, request.target.instance, shown);
-        let decided = decided.map(|label| dictionary.intern(label.clone()));
+        let decided = decided_by.map(|label| dictionary.intern(label.clone()));
         let decided = decided.transpose()?;
         let mut evaluator = Evaluator::new(
             verified,
@@ -1831,8 +1831,18 @@ impl BrowserBindings {
                 },
             }
         }
-        let (execution, observation) =
+        let (execution, mut observation) =
             evaluator.invoke_labeled(handler, args, request.ingress(), dictionary, fuel, &viewer);
+        // After the handler has run, a refusal can depend on what it read.
+        let settle = |disposition, observation: Option<ObservationLabel>| {
+            let disposition = match observation {
+                Some(_) => disposition,
+                None => Disposition::Undisclosed,
+            };
+            let mut result = finish(disposition)?;
+            result.commit_decision.record_invocation(observation);
+            Ok(result)
+        };
         // The handler ran without a value it asked for.
         if let Some(space) = world.withheld.read() {
             *self.unread.lock().unwrap() = repeatable.then_some(space);
@@ -1840,26 +1850,22 @@ impl BrowserBindings {
         }
         let (mut run, mut disposition) = match execution {
             Ok(execution) => execution,
-            Err(disposition) => {
-                let mut result = finish(disposition)?;
-                result.commit_decision.record_invocation(observation);
-                return Ok(result);
-            }
+            Err(disposition) => return settle(disposition, observation),
         };
         if run.changes.iter().any(|entry| matches!(&entry.change,
             Change::Set(row, field, _) if self.installations[&policy.instance].external(row.relation, *field)
         )) {
-            return decline(ReasonClass::Unsupported(Unsupported::Linked));
+            return settle(refused(ReasonClass::Unsupported(Unsupported::Linked)), observation);
         }
         if !client::tab_lists::knew_reads(plan, &run, &values, drawn_by_server)
             || client::tab_lists::leaves_row(plan, &run)
         {
-            return decline(ReasonClass::Invalid);
+            return settle(refused(ReasonClass::Invalid), observation);
         }
         if let Some(disposition) =
             run.refuse_foreign_files(&self.roots.space, plan, &viewer, dictionary)
         {
-            return finish(disposition);
+            return settle(disposition, observation);
         }
         let mut tab = columns::Tab::of_event(&values);
         let sends = (run.changes.iter()).any(|e| matches!(e.change, Change::SendMember(..)));
@@ -1939,8 +1945,10 @@ impl BrowserBindings {
                         },
                     ),
                     (run, together),
+                    decided_by,
                     // A page can send its event again after it has moved on.
                     (from_tab || carried != Default::default()).then_some(&carried),
+                    (&viewer, &mut observation),
                     fuel,
                     &mut result,
                 )
@@ -1983,7 +1991,14 @@ impl BrowserBindings {
             // The other events of the batch must neither fail with this one
             // nor read the changes it had already applied to the projection.
             worlds.invalidate_instance(request.target.instance);
-            return finish(disposition);
+            return settle(disposition, observation);
+        }
+        if observation.is_none() {
+            disposition = Disposition::Undisclosed;
+            // Nothing else says that the event had an effect (CALL-16).
+            for left in &mut left {
+                left.changes = None;
+            }
         }
         // A refused event leaves every subscription on its prior controls.
         if let Some(demands) = self.event_demands(actor).filter(|_| from_tab) {
@@ -6186,6 +6201,30 @@ impl RowAccess<'_> {
         let role = self.authority.map_or(self.role, |a| self.role.min(a.cap()));
         sender_may_read_row(role, viewer, &shape).then_some(label)
     }
+}
+
+/// What an outcome tells of the event's own handler and of a verb that it called.
+/// The caller may know it only if they may know both.
+pub(crate) fn joined(
+    own: Option<ObservationLabel>,
+    called: Option<ObservationLabel>,
+) -> Option<ObservationLabel> {
+    let mut own = own?;
+    own.with_call(&called?);
+    Some(own)
+}
+
+/// What the caller learns with an outcome that has this label. `None` if they
+/// may not know it.
+pub(crate) fn observed(
+    labels: &mut commonfabric_core_kernel::LabelDictionary,
+    viewer: &commonfabric_core_kernel::Clearance,
+    label: &commonfabric_core_kernel::TimedLabel,
+) -> Option<ObservationLabel> {
+    let shown = labels.can_access_id(viewer, label) == Ok(true);
+    let label = shown.then(|| labels.resolve(label).ok())??;
+    let label = crate::directory::application::portable(label)?;
+    Some(ObservationLabel { id: 0, label })
 }
 
 /// What a session with a limit is told of an event, whose handler reads all that the
