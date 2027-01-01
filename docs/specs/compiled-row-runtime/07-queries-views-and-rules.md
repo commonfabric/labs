@@ -718,6 +718,9 @@ computation never receives an unavailable value as if it were data.
   value for refused. A reason a viewer may not learn is delivered to that
   viewer as refused, with no kind and no message. A guard's answer carries
   the label of the value it asks about, whether or not there is a value.
+  Where the viewer may not read the value of an instance's member, the answer
+  carries the label of everything that decided this and that the viewer may
+  read, as for a wish (DATA-93).
 - **VIEW-84.** A handler is not run while its event, or a state input that
   its code uses, is unavailable. Its event is refused, with the reason and
   the input named as LABEL-50 allows. An input that the handler's state type

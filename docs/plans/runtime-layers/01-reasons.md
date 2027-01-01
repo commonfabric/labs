@@ -63,10 +63,12 @@ place shows nothing (LANG-92).
 
 `isRefused` works for a wish, a role and a value of another instance, and not
 for a stored field. VIEW-83 gives the answer the label of the value it asks
-about, and then the page that asks could not use it. The engine gives it only
-the label of the reference (`members.rs` in `server/src/exec_core/composition/`,
-`server/src/directory/remote.rs`), so a stored answer reaches everybody who may
-read the reference.
+about, and then the page that asks could not use it. The engine gives it the
+label of the reference, and of the values that the person may read and that
+decided the answer (`members.rs` in `server/src/exec_core/composition/`). Where
+the person has no role in the space of the value, it gives it only the label of
+the reference (`server/src/directory/remote.rs`), so a stored answer reaches
+everybody who may read the reference.
 
 ### Undo and branch events
 
