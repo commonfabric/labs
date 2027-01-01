@@ -122,7 +122,7 @@ fn saved_locks_follow_same_plan_saves_and_external_blob_changes() {
         assert_eq!(store.source_lock(hash).unwrap().as_deref(), Some(lock));
         assert_eq!(store.take_work().rows_read, 3);
         assert_eq!(store.source_lock(hash).unwrap().as_deref(), Some(lock));
-        assert_eq!(store.take_work().rows_read, 1);
+        assert_eq!(store.take_work().rows_read, 0);
         assert!(store.source_bundle(hash).unwrap().is_some());
         let cold = store.take_work().rows_read;
         assert_eq!(
@@ -134,12 +134,12 @@ fn saved_locks_follow_same_plan_saves_and_external_blob_changes() {
             store.retained_source_lock(hash).unwrap().as_deref(),
             Some(lock)
         );
-        assert_eq!(store.take_work().rows_read, 1);
+        assert_eq!(store.take_work().rows_read, 0);
         assert_eq!(
             store.source_entry(hash).unwrap().as_ref(),
             Some(&source.modules[&source.entry])
         );
-        assert_eq!(store.take_work().rows_read, 1);
+        assert_eq!(store.take_work().rows_read, 0);
     }
     let other = Connection::open(&path).unwrap();
     // A durable virtual table must not supply a fixed data version.
@@ -195,12 +195,12 @@ fn a_large_entry_reads_only_its_blob_after_full_verification() {
         store.retained_source_lock(hash).unwrap(),
         Some(source.lock.clone())
     );
-    assert_eq!(store.take_work().rows_read, 1);
+    assert_eq!(store.take_work().rows_read, 0);
     assert_eq!(
         store.source_entry(hash).unwrap().as_ref(),
         Some(&source.modules[&source.entry])
     );
-    assert_eq!(store.take_work().rows_read, 2);
+    assert_eq!(store.take_work().rows_read, 1);
 }
 
 #[test]

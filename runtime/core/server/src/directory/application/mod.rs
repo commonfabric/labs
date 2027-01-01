@@ -1633,7 +1633,8 @@ impl Execution<'_> {
                 if self.capture.is_none()
                     && self.creation.is_none()
                     && let Some(labels) = self.event_labels.and_then(|slot| slot.take())
-                    && labels.current_at(s)
+                    && let Some(core) = self.core
+                    && labels.current_for_event(s, core.store())
                 {
                     return Ok(Some((*labels, s.image_positions()?, None)));
                 }
