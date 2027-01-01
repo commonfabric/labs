@@ -379,19 +379,13 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
     }
 }
 
-/// A press that scans the list supplying a card's values needs the
-/// server's window. A button that only receives a verb can stay local.
+/// The handler of the first page scans the list that shows its cards. The
+/// browser has the whole list.
 #[test]
-fn a_card_scanning_its_own_list_keeps_the_mounted_window() {
-    for (source, mounted) in [
-        (
-            include_str!("../../../../shell/test/reused-parts.fixture.tsx"),
-            true,
-        ),
-        (
-            include_str!("../../../../shell/test/child-verb.fixture.tsx"),
-            false,
-        ),
+fn a_card_with_a_verb_of_the_page_needs_no_mounted_window() {
+    for source in [
+        include_str!("../../../../shell/test/reused-parts.fixture.tsx"),
+        include_str!("../../../../shell/test/child-verb.fixture.tsx"),
     ] {
         let compiled = compile(source);
         let page = decode_executable(&compiled.plan_bytes).unwrap();
@@ -400,10 +394,11 @@ fn a_card_scanning_its_own_list_keeps_the_mounted_window() {
         };
         let child = decode_executable(&part.plan_bytes).unwrap();
         let verified = commonfabric_core_verify::verify_plan(&child).unwrap();
-        assert_eq!(
-            demand::needs_mounted_window(&PlanAssets::default(), &page, &verified),
-            mounted
-        );
+        assert!(!demand::needs_mounted_window(
+            &PlanAssets::default(),
+            &page,
+            &verified,
+        ));
     }
 }
 
@@ -434,7 +429,11 @@ export default pattern((s:PatternState<Page>)=>({
         let page = decode_executable(&compiled.plan_bytes).unwrap();
         let hash = write(dir.path(), &page);
         let assets = PlanAssets::catalog(dir.path(), hash, &[]).unwrap();
-        assert_eq!(demand::passes_storage(&assets, [&page]), mounted, "{field}");
+        assert_eq!(
+            demand::passes_storage(&assets, [&page], false),
+            mounted,
+            "{field}"
+        );
     }
 }
 

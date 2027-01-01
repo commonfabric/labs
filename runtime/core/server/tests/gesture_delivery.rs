@@ -63,6 +63,8 @@ mod review;
 mod reviewed_arguments;
 #[path = "gesture_delivery/row_references.rs"]
 mod row_references;
+#[path = "gesture_delivery/shown_patterns.rs"]
+mod shown_patterns;
 #[path = "gesture_delivery/shown_tab_lists.rs"]
 mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]

@@ -334,9 +334,10 @@ impl Subscription {
         policy: &client::BrowserPolicy,
     ) -> Holds {
         let assets = live.application.assets(live.core.store(), installed.hash);
-        let draws = super::bindings::is_directory(installed);
-        let holds =
-            assets.and_then(|a| Holds::of_directory(&a, request, policy, abilities(peer), draws));
+        let holds = assets.and_then(|a| {
+            let draws = super::bindings::server_draws(installed, &a, peer.verified.parts);
+            Holds::of_directory(&a, request, policy, abilities(peer), draws)
+        });
         holds
             .inspect_err(|error| {
                 let what = "The views that the browser computes cannot be chosen";

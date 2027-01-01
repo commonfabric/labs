@@ -576,10 +576,16 @@ pub(crate) fn review_path(
             (eval, request, image)
         };
         let template = TemplateId(step.template);
+        // A browser that computed the one row of the page's own view gave it
+        // another identifier (CLIENT-46).
+        let view = page.plan().templates.get(&template)?.view;
+        let only = view == request.view && client::views::single_summary(page.plan(), view);
         let mut owners = projected::owners(page, request, display.clone(), image, labels)
             .ok()?
             .into_iter()
-            .filter(|owner| owner.template == template && owner.row.id.as_bytes() == &step.row);
+            .filter(|owner| {
+                owner.template == template && (only || owner.row.id.as_bytes() == &step.row)
+            });
         let owner = owners.next()?;
         if owners.next().is_some() {
             return None;

@@ -26,9 +26,6 @@ pub enum Need {
     Wish,
     /// It reads other instances.
     Instances,
-    /// It shows another pattern, which the browser draws with the values that
-    /// this view gives it.
-    Parts,
     /// It shows a view of another instance, or a pattern that the server draws.
     Mounts,
     /// It reads a list that each person has for themselves.
@@ -372,12 +369,12 @@ impl Facts<'_> {
                 | ViewInput::TimeBucket { .. } => {}
             }
         }
-        if embeds(plan, id) {
-            needs.insert(if self.demand.project_children {
-                Need::Mounts
-            } else {
-                Need::Parts
-            });
+        let mut drawn = plan.templates.values().filter(|t| t.view == id);
+        if embeds(plan, id)
+            || self.demand.project_children
+                && drawn.any(|t| !client::projected::sites(&t.root).is_empty())
+        {
+            needs.insert(Need::Mounts);
         }
         for template in plan.templates.values().filter(|t| t.view == id) {
             let mut holes = template.holes.values();

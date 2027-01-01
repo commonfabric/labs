@@ -174,10 +174,12 @@ fn choices<'a>(
 
 /// The server composes parts that receive a collection, a writable stored
 /// field or their own state. A projected value alone cannot supply the row
-/// that the handler writes.
+/// that the handler writes. `binds_kept` says whether the server can also draw
+/// the parts beside them that keep a field for the tab or the person.
 pub(crate) fn passes_storage<'a>(
     assets: &PlanAssets,
     plans: impl IntoIterator<Item = &'a ExecutablePlan>,
+    binds_kept: bool,
 ) -> bool {
     let mut passes = false;
     let mut local = false;
@@ -225,7 +227,7 @@ pub(crate) fn passes_storage<'a>(
                     let child = child.installed.verified();
                     for scope in lookups::kept_fields(&child, bound) {
                         if scope == Scope::PerUser {
-                            return false;
+                            return binds_kept;
                         }
                         local = true;
                     }
@@ -242,7 +244,7 @@ pub(crate) fn passes_storage<'a>(
     }
     // The server resolves a choice and its state together. In that case
     // the same walk has to bind the session fields of the other parts too.
-    chosen || (passes && !local)
+    chosen || passes && (binds_kept || !local)
 }
 
 /// Why the server computes every view of a page, so that the browser gets
@@ -359,51 +361,8 @@ pub(crate) fn needs_mounted_window(
                 TypeDef::Reference {
                     kind: RefKind::Verb { .. }
                 }
-            ) && client::projected::parent_verbs(parent, child.hash(), id)
-                .is_none_or(|routes| reads_captured_list(parent, &routes))
+            ) && client::projected::parent_verbs(parent, child.hash(), id).is_none()
         })
-}
-
-/// A repeated part that takes values from its row keeps the list on the
-/// server (`holds::inputs()`). Its verb needs a mounted window when it
-/// scans that list (CLIENT-50). A standalone button can take a value from
-/// the page and still predict a press on a list the page holds.
-fn reads_captured_list(plan: &ExecutablePlan, routes: &PlanTable<SiteId, HandlerId>) -> bool {
-    plan.templates.values().any(|template| {
-        client::projected::sites(&template.root)
-            .into_iter()
-            .any(|node| {
-                let TemplateNode::Application { sub_plan, bindings } = node else {
-                    return false;
-                };
-                let part = &plan.sub_plans[sub_plan];
-                let Some(handler) = routes.get(&part.site) else {
-                    return false;
-                };
-                if bindings
-                    .values()
-                    .chain(part.bindings.values())
-                    .all(|b| matches!(b, Binding::Verb { .. }))
-                {
-                    return false;
-                }
-                let handler = &plan.handlers[handler];
-                let reads = &handler.effects.reads.relations;
-                let view = template.view;
-                if !views::is_list_view(plan, view) {
-                    return false;
-                }
-                let inputs = dependencies(plan, [ViewInput::View { view }]);
-                if !reads
-                    .iter()
-                    .any(|&relation| inputs.contains(&ViewInput::Relation { relation }))
-                {
-                    return false;
-                }
-                let needs = commonfabric_core_compiler::needs::needs(plan, [handler.function]);
-                needs.whole_list || needs.lookup
-            })
-    })
 }
 
 /// What the browser of a session can do that decides which rows a page gets.
@@ -938,6 +897,7 @@ impl Demand {
                         .iter()
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
+                false,
             );
         let shows_in_page = plan.shows_member_exports(mounted.iter().copied());
         // The browser draws a page whose instances the server cannot draw because

@@ -685,6 +685,9 @@ pub struct BrowserCore {
     earlier: PlanMap<u32, Vec<Earlier>>,
     /// Allocations confirmed while a painted row can still name a provisional ID.
     allocations: Vec<(u32, Id, Id)>,
+    /// By its confirmed identifier, the provisional one of each row that this
+    /// browser made. The patterns in the row keep their state under it.
+    first_ids: PlanMap<Id, Id>,
     /// A replay can give a provisional identifier to another creation, or
     /// create a row the earlier paint did not predict (CLIENT-46).
     shifted: Vec<(u32, u32, Id)>,
@@ -1919,16 +1922,18 @@ impl BrowserCore {
                 continue;
             }
             self.allocations.push((self.baselines, old, new));
+            self.first_ids.insert(new, old);
             for &subscription in self.snapshots.keys() {
-                // Child keys depend on their owning rows. Only standalone
-                // subscriptions can rekey the root without remounting children.
-                if self.trees.contains(subscription) {
+                // The server names the parts that it draws by their rows.
+                if self.trees.server_draws(subscription) {
                     continue;
                 }
                 self.subscriptions
                     .rekey(subscription, old, new, &mut self.staged);
+                self.trees.rekey(subscription, old, new, &mut self.staged);
                 for earlier in self.earlier.get_mut(&subscription).into_iter().flatten() {
                     earlier.mounts.rekey(subscription, old, new, &mut vec![]);
+                    earlier.trees.rekey(subscription, old, new, &mut vec![]);
                 }
             }
         }
@@ -2188,6 +2193,7 @@ impl BrowserCore {
         let source_template = place.template;
         let (receiver, path) = self.receiver(&place);
         let receiver = receiver.to_vec();
+        let around: Vec<_> = path.iter().map(|s| self.confirmed_id(s.row)).collect();
         let applied_owner = path.last().and_then(|step| {
             let root = match place.owner {
                 slots::Owner::Window(entry) => entry.view,
@@ -2748,6 +2754,12 @@ impl BrowserCore {
             (earlier, after) = (needs.waits, needs.named);
             if !entry || press.calls {
                 earlier.extend(self.behind_calls(press));
+            }
+            if !root_event && !forwarded {
+                let owner = row.as_ref().map(|row| row.id);
+                let mut rows = prediction::named(&observed, owner, &args, &target);
+                rows.extend(around);
+                earlier.extend(self.creators(press, &rows));
             }
             #[cfg(not(target_arch = "wasm32"))]
             if self.never_waits {

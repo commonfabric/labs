@@ -458,7 +458,8 @@ fn withheld() -> Field {
     }
 }
 
-/// A root that scans rows to build a single summary needs no window.
+/// Whether the function of a view makes one row. A root that scans rows for it
+/// needs no window.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn single_summary(plan: &ExecutablePlan, view: ViewId) -> bool {
     let query = &plan.queries[&plan.views[&view].query];

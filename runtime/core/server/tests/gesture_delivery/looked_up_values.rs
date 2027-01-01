@@ -23,6 +23,7 @@ const make = handler<void, State>((_, s) => {
 const like = handler<{ line: Line }, State>(({ line }) => { line.liked = !line.liked; });
 const turn = handler<{ line: Line }, State>(({ line }) => { line.card.rename(); });
 const pick = handler<{ line: Line }, State>(({ line }, s) => { s.picked.push({ card: line.card }); });
+PATTERNS
 export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={make(s)}>Make</button>
   {s.lines.map((line) => <p>LINE{line.liked ? "!" : ""}
@@ -36,8 +37,14 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
 /// Opens the page for two people: as the main page of the space, and as the page
 /// of another instance. Its rows name instances, so the directory evaluates it.
 async fn pages(title: &str, line: &str) -> [Harness; 2] {
+    pages_with("", title, line).await
+}
+
+/// As [`pages`], with `patterns` that the page can show.
+async fn pages_with(patterns: &str, title: &str, line: &str) -> [Harness; 2] {
     let owner = format!("{:?}", socket::key(1).did().to_string());
-    let source = PAGE.replace("TITLE", title).replace("LINE", line);
+    let source = PAGE.replace("PATTERNS", patterns).replace("TITLE", title);
+    let source = source.replace("LINE", line);
     let source = source.replace("OWNER", &owner);
     let plan = compile(&source);
     let dir = tempfile::tempdir().unwrap();
@@ -81,6 +88,42 @@ async fn a_press_changes_a_line_with_a_field_of_an_instance_at_once() {
             assert_eq!(shown(&app, person, "p"), ["Second"]);
         }
         app.shutdown().await;
+    }
+}
+
+/// The server draws an instance, and a pattern that reads a field of one. It does
+/// so too for a page behind a router, which passes on none of what a browser can do.
+#[tokio::test]
+async fn a_page_shows_an_instance_and_a_pattern_with_a_field_of_it() {
+    let shower = r#"const Shower = pattern((s: PatternState<{ card: InstanceRef<Card> }>) => ({
+  [UI]: <em>{s.card.title}</em>,
+}));"#;
+    for (patterns, line) in [
+        ("", "{line.card}"),
+        (shower, "<Shower card={line.card}/>"),
+        (shower, "{line.card}<Shower card={line.card}/>"),
+    ] {
+        for older in [false, true] {
+            for mut app in pages_with(patterns, "string", line).await {
+                if older {
+                    app.reopen_older().await;
+                }
+                for (button, title, rest) in [
+                    ("Make", "First", ""),
+                    ("Like", "First", "!"),
+                    ("Rename", "Second", "!"),
+                ] {
+                    press(&mut app, button).await;
+                    let times = line.matches("card}").count();
+                    let text = title.repeat(times) + rest + "LikeRenamePick";
+                    for person in 0..2 {
+                        app.wait(person, |view| texts(view, "p") == [text.as_str()])
+                            .await;
+                    }
+                }
+                app.shutdown().await;
+            }
+        }
     }
 }
 

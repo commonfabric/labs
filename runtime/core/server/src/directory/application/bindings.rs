@@ -269,6 +269,12 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
+/// Whether `plan` draws an instance that one of its rows names.
+fn shows_instances(plan: &ExecutablePlan) -> bool {
+    let mut templates = plan.templates.values();
+    templates.any(|t| client::projected::member_holes(t).next().is_some())
+}
+
 /// How a page gets the slots that show another view.
 #[derive(Clone, Copy, PartialEq)]
 enum Slots {
@@ -287,10 +293,7 @@ fn slots(
     opens_parts: bool,
 ) -> Option<Slots> {
     // Only the server has the address of an instance that a row names.
-    let names = |plan: &ExecutablePlan| {
-        let mut templates = plan.templates.values();
-        opens_parts && templates.any(|t| client::projected::member_holes(t).next().is_some())
-    };
+    let names = |plan: &ExecutablePlan| opens_parts && shows_instances(plan);
     let mut named = names(&installed.plan);
     if let Some(assets) = assets {
         let mut needs_window = false;
@@ -310,6 +313,15 @@ fn slots(
     } else {
         Slots::Browser
     })
+}
+
+/// Whether the server draws the parts of a page.
+pub(super) fn server_draws(
+    installed: &InstancePlan,
+    assets: &crate::http::PlanAssets,
+    opens_parts: bool,
+) -> bool {
+    slots(installed, Some(assets), opens_parts) == Some(Slots::Drawn)
 }
 
 /// The columns of the session fields that the parts of a page keep. A browser
@@ -344,8 +356,7 @@ pub(in crate::directory) fn part_sessions(
 /// Outside links require a checked projection even on a branch. Local
 /// composition could send the source row alongside a withheld destination.
 fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets>) -> Option<bool> {
-    if is_directory(installed)
-        || !installed.plan.interface.reviewed_writers.is_empty()
+    if !installed.plan.interface.reviewed_writers.is_empty()
         || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
         || installed.plan.templates.values().any(|template| {
             template
@@ -356,27 +367,42 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
     {
         return Some(true);
     }
+    // The server can also draw parts that keep fields, but not on the configured
+    // root of a space.
+    let binds_kept = is_directory(installed);
     let Some(assets) = assets else {
-        return Some(false);
+        return Some(binds_kept && shows_instances(&installed.plan));
     };
     let parts = &assets.entries.get(&installed.hash)?.parts;
-    if !parts.composed().is_empty() {
+    if !parts.composed().is_empty() || binds_kept && !parts.lookups.is_empty() {
         return Some(true);
     }
     let mut plans = vec![];
     for hash in assets.part_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
+        let plan = child.executable();
+        // The browser does not get the values of other instances for a part.
+        let served = || {
+            plan.shows_member_exports(plan.views.keys().copied())
+                || !plan.interface.opened_handlers.is_empty()
+        };
         if hash != installed.hash
-            && crate::exec_core::demand::needs_mounted_window(assets, &installed.plan, &child)
+            && (binds_kept && served()
+                || crate::exec_core::demand::needs_mounted_window(assets, &installed.plan, &child))
         {
             return Some(true);
         }
-        plans.push(child.executable());
+        plans.push(plan);
     }
     // The browser does not get an instance that a row names. Only it has the
     // fields that a part keeps.
-    let shows = !parts.keep_field && plans.iter().any(|plan| shows_members(plan));
-    Some(shows || passes_storage(assets, plans))
+    let mut shown = plans.iter();
+    let shows = if binds_kept {
+        shown.any(|plan| shows_instances(plan))
+    } else {
+        !parts.keep_field && shown.any(|plan| shows_members(plan))
+    };
+    Some(shows || passes_storage(assets, plans, binds_kept))
 }
 
 impl Live {

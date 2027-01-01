@@ -668,16 +668,17 @@ enum Change {
 ```
 
 - **CLIENT-33.** `ListMove` moves the existing element. `Rekey` changes the
-  key of an existing element. Neither removes an element and creates another,
-  so focus, selection, scroll position, and text being composed stay with the
-  item. `ListReason` says why a list has no rows (VIEW-79), and without a
-  reason that it can be computed again. The host shows a text for a failed
-  list and nothing for one that is pending or syncing. `ViewRefused` (browser
-  tag 16) withholds one subscription's drawing. Its place shows the refusal
-  until the server gives it a fresh drawing. `Ended` (tag 17) names a
-  subscription the server refused. The host shows the reason in the reply.
-  A refused window keeps the confirmed rows. Neither emits `Refused` (tag 8),
-  which carries the reason for an action and its identifier if it was sent.
+  key of an existing element, also in the places of the sub-patterns in it.
+  Neither removes an element and creates another, so focus, selection, scroll
+  position, and text being composed stay with the item. `ListReason` says why
+  a list has no rows (VIEW-79), and without a reason that it can be computed
+  again. The host shows a text for a failed list and nothing for one that is
+  pending or syncing. `ViewRefused` (browser tag 16) withholds one
+  subscription's drawing. Its place shows the refusal until the server gives
+  it a fresh drawing. `Ended` (tag 17) names a subscription the server
+  refused. The host shows the reason in the reply. A refused window keeps the
+  confirmed rows. Neither emits `Refused` (tag 8), which carries the reason
+  for an action and its identifier if it was sent.
 
 ### Lists and windows
 
@@ -940,6 +941,14 @@ the only source of confirmed state.
     can go back to the page with its inputs, once the page may have all of them
     again. Both sides then drop the finished window. On another page, a view that
     once came finished stays so for the rest of the subscription.
+  - A view that shows a sub-pattern can go as rows if the browser draws the
+    sub-pattern. The sub-pattern then gets its values, each with its label, from
+    the view that the page computed, so it also shows a prediction. It keeps its
+    elements and the values of the tab when the server saves the row that shows
+    it. The view comes finished if it shows an instance, if a value chooses the
+    sub-pattern, or if the server draws the sub-patterns of the page because one
+    of them needs it. It does, for example, if it writes to a list that the page
+    gives it, or reads a field of another instance.
   - Such a page also gets the stored inputs of the handlers of its controls if no
     view that it computes reads them. The server checks these rows in the same
     way. If the person may not read a field of such a row, the page does not get
@@ -970,11 +979,6 @@ the only source of confirmed state.
   can use the rows that replace a finished view (CLIENT-49), including
   a complete empty list. A window or support rows alone do not suffice.
   If any list is missing, the client shows none of the handler's writes.
-  When a part repeated in a list receives values from its row and a verb
-  that scans or looks up rows in that list, the server sends the mounted
-  window. It can then reuse the unchanged parts in the next frame. A
-  separate button that receives a verb can still predict the press when
-  the page holds the rows it needs.
   A prediction uses the browser time at the press in whole seconds,
   including on replay. The server uses its own clock (SERVER-16).
   Its confirmed row can have a different time and change places in a
@@ -1011,14 +1015,20 @@ an old one: a second press on "File" would file the same topic twice.
     The handler must also be unable to create instances, draw random numbers or
     use the session key (CLIENT-144).
 
+  A sub-pattern can handle a press or typed text itself. The event then waits for
+  the outcome of an earlier event that made the row with the sub-pattern, or a
+  row that the event names. The server evaluates the page to find the
+  sub-pattern, and its row there has the identifier that the outcome states
+  (CLIENT-46).
+
   A press that calls a verb can also wait for an earlier event that has changed
   what the verb reads, in the cases that CLIENT-53 lists. This applies to
   reviewed controls and to handlers that typing calls too.
 
   An edit between the two presses that gives the field a value ends the
   dependency, because the event before the edit no longer decides the value. A
-  press on a reviewed control follows CLIENT-65 and not this rule. Typing never
-  waits.
+  press on a reviewed control follows CLIENT-65 and not this rule. Typing waits
+  for no field of the tab.
   - _Order._ A later press waits for one that waits if it would wait for its
     event, if it can write a session-scope field which that one uses, or if one
     handler can change a stored value that the other one uses. If one of the two
@@ -2809,6 +2819,10 @@ run in a native application in place of a browser.
   the edit is refused and changes no row. The same holds for a handler that
   creates a row in one of two places, where another row has the ordinal of
   the predicted one, and for a row that a loop creates.
+  A list shows each row with a sub-pattern. A person adds a row, and opens the
+  sub-pattern of the row, types in it, and presses its button before the outcome.
+  The sub-pattern stays open and keeps its elements, and the text and the press
+  change the new row.
 - **T-CLIENT-6. Two browsers.** In two separate browser sessions, one person
   adds another to a new room. The second person's open screen shows the room
   without a refresh. Every action in a workload's acceptance test names what

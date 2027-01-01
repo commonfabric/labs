@@ -849,29 +849,20 @@ fn inputs(
     Some(found)
 }
 
-/// Whether a view shows a view of another instance, or a pattern that gets more
-/// from it than handlers.
+/// Whether a view shows something that the browser does not draw from the values
+/// of the view: a view of another instance, or a pattern that a value chooses.
+///
+/// A press in a pattern names the row that shows it. The browser and the server
+/// have the same identifiers for these rows, because a list has patterns only for
+/// stored rows, or for the values of an array, which comes finished.
 pub(super) fn embeds(plan: &ExecutablePlan, id: ViewId) -> bool {
     let templates = plan.templates.values().filter(|t| t.view == id);
     let mut sites = templates.flat_map(|t| client::projected::sites(&t.root));
     sites.any(|site| {
-        // A button bound to the page's own handler adds no source of
-        // rows or checked text. Other captures stay with the server.
-        let TemplateNode::Application { sub_plan, bindings } = site else {
+        let TemplateNode::Application { sub_plan, .. } = site else {
             return true;
         };
-        let part = &plan.sub_plans[sub_plan];
-        let SubPlanTarget::Plan { hash } = part.target else {
-            return true;
-        };
-        if bindings.is_empty() && part.bindings.is_empty() {
-            return true;
-        }
-        let mut given = part.bindings.iter().chain(bindings);
-        given.any(|(&input, binding)| {
-            !matches!(binding, Binding::Verb { .. })
-                || client::projected::parent_verbs(plan, hash, input).is_none()
-        })
+        !matches!(plan.sub_plans[sub_plan].target, SubPlanTarget::Plan { .. })
     })
 }
 

@@ -23,6 +23,7 @@ pub enum ChildKey {
     Application {
         instance: Vec<u8>,
         site: SiteId,
+        /// The row that shows the site, by its [`Snapshot::first_id`].
         owner: Option<Id>,
         /// Whether the site names the plan directly. A pattern reference also
         /// resolves to a plan by the time the snapshot supplies the inputs.
@@ -59,6 +60,12 @@ pub trait Snapshot {
         inputs: &PlanTable<InputId, Datum>,
         labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<ChildSnapshot<'_>, Refusal>;
+    /// The identifier under which the page first showed a row. It differs from
+    /// `row` if this browser made the row before the server did. A child keeps
+    /// its state and its elements when the row gets the server's identifier.
+    fn first_id(&self, row: Id) -> Id {
+        row
+    }
     /// Resolve a contract input using the installed provider's local table.
     fn slot_input(&self, _hash: PlanHash, field: ExportFieldId) -> Option<InputId> {
         Some(InputId(field.0))
@@ -208,6 +215,20 @@ impl Composition {
         let output = frame.output;
         self.children = crate::table(frame.children);
         Ok(output)
+    }
+
+    /// Gives a row another identifier in all children, without new elements.
+    pub(crate) fn rekey(&mut self, from: Id, to: Id, changes: &mut Vec<Change>) {
+        for child in self.children.values_mut() {
+            for step in &mut child.path {
+                if step.row == from {
+                    step.row = to;
+                }
+            }
+            if let Some(root) = &mut child.root {
+                Rc::make_mut(root).rekey(from, to, changes);
+            }
+        }
     }
 
     /// The slots that show a child, with its outermost template.
@@ -446,7 +467,10 @@ impl<'a> Frame<'a> {
                 let sub = &evaluator.plan().sub_plans[id];
                 let owner = match sub.mode {
                     SubPlanMode::Once => None,
-                    SubPlanMode::PerRow { .. } => Some(row.ok_or(Refusal::Missing)?.id),
+                    SubPlanMode::PerRow { .. } => {
+                        let row = row.ok_or(Refusal::Missing)?;
+                        Some(self.snapshot.first_id(row.id))
+                    }
                 };
                 let mut target = sub.target.clone();
                 if matches!(target, SubPlanTarget::Reference { .. }) {
