@@ -50,6 +50,12 @@ export type SubmitResult =
 
       /** The pending events that this one can run before (CLIENT-139). */
       readonly independentOf?: readonly string[];
+
+      /**
+       * Whether the event names earlier ones whose changes the core did not know.
+       * The core can still replace its message (CLIENT-53).
+       */
+      readonly unanswered?: boolean;
     }
   );
 

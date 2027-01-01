@@ -56,6 +56,8 @@ pub(crate) fn text_hash(text: &Text) -> [u8; 32] {
 
 #[derive(Clone)]
 pub(crate) struct Mounted {
+    /// Two successive arms can have the same implicit address, row and template.
+    pub arm: Option<Rc<()>>,
     pub instance: InstanceRef,
     pub plan: PlanHash,
     pub template: TemplateId,
@@ -72,6 +74,45 @@ pub(crate) struct Mounted {
 }
 
 impl Mounted {
+    /// A root can appear or disappear while a press waits in another view.
+    pub(crate) fn root_changed(new: Option<&Self>, old: Option<&Self>) -> bool {
+        match (new, old) {
+            (Some(new), Some(old)) => new.changed(old),
+            (None, None) => false,
+            _ => true,
+        }
+    }
+
+    /// Compares the inputs to a gesture, including labels on shared values
+    /// and rows that supply arguments without supplying a visible hole.
+    pub(crate) fn changed(&self, old: &Self) -> bool {
+        if std::ptr::eq(self, old) {
+            return false;
+        }
+        self.instance != old.instance
+            || self.plan != old.plan
+            || self.template != old.template
+            || self.row.as_ref().map(|r| (r.id, &r.record))
+                != old.row.as_ref().map(|r| (r.id, &r.record))
+            || self.holes != old.holes
+            || self.condition != old.condition
+            || self.retained != old.retained
+            || self
+                .regions
+                .iter()
+                .map(|r| (r.0, r.1.is_some()))
+                .ne(old.regions.iter().map(|r| (r.0, r.1.is_some())))
+            || self
+                .lists
+                .iter()
+                .map(Vec::len)
+                .ne(old.lists.iter().map(Vec::len))
+            || self
+                .children()
+                .zip(old.children())
+                .any(|(a, b)| a.changed(b))
+    }
+
     pub fn rekey(&mut self, from: Id, to: Id, changes: &mut Vec<Change>) {
         if from == to {
             return;
@@ -355,7 +396,14 @@ impl Renderer {
                 batch.changes.push(Change::ListReason { list, reason });
             }
         }
+        let arm = match instance {
+            InstanceRef::Region(..) => {
+                Some(previous.and_then(|old| old.arm.clone()).unwrap_or_default())
+            }
+            InstanceRef::Explicit(_) => None,
+        };
         Ok(Mounted {
+            arm,
             instance,
             plan,
             template: node.template,

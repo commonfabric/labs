@@ -464,6 +464,17 @@ pub(super) fn limits_a_person(plan: &ExecutablePlan, relation: &RelationDef) -> 
             .any(|id| !plan.policies[&id].confidentiality.clauses.is_empty())
 }
 
+/// A stored singleton may start with a default that lacks the evidence its
+/// field requires. Only a personal selection gets evidence for its empty default.
+/// Session state stays in the browser.
+pub(super) fn requires_evidence(plan: &ExecutablePlan, relation: &RelationDef) -> bool {
+    relation.scope != Scope::PerSession
+        && relation.fields.values().any(|field| {
+            field.ty.requires_integrity.is_some()
+                && (relation.scope != Scope::PerUser || !super::seed::empty_selection(plan, field))
+        })
+}
+
 /// Cached provider arguments can carry session state from any depth.
 pub(super) fn session_local(plan: &ExecutablePlan) -> bool {
     !plan.interface.field_scopes.is_empty()
@@ -830,9 +841,7 @@ impl Tab {
         {
             return Err(ReasonClass::Unavailable);
         }
-        let mut given = self.given(owner);
-        let lists = self.changed_lists(owner).into_iter();
-        given.extend(lists.flat_map(|id| client::tab_lists::given_list(plan, id)));
+        let mut given = self.given_now(plan, owner);
         // A page that does not learn which of its fields can hold stored data
         // could later send that data to another space without its label.
         if self.of_event && !named && !given.is_empty() {

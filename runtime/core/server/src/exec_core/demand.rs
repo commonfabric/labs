@@ -258,7 +258,7 @@ pub enum Finished {
     /// The instance was not created as the root of its space.
     NotRoot,
     /// A field has a scope of its own within a shared row, or a value that each
-    /// person has declares its readers.
+    /// person has declares its readers, or a stored singleton requires evidence.
     Private,
     /// The page has a link, a title or an image, and the kernel checks where
     /// its address leads.
@@ -271,6 +271,7 @@ pub enum Finished {
 /// the caller asks for it.
 pub(super) fn finished(
     plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
     project_children: bool,
     reads_members: bool,
     directory: bool,
@@ -280,7 +281,14 @@ pub(super) fn finished(
         Finished::Parts => project_children,
         Finished::Instances => reads_members,
         Finished::NotRoot => directory,
-        Finished::Private => columns::private(plan),
+        Finished::Private => {
+            // A browser receives a whole row, including fields the page omits.
+            columns::private(plan)
+                || policy
+                    .inputs
+                    .values()
+                    .any(|field| columns::requires_evidence(plan, &plan.relations[&field.relation]))
+        }
         Finished::Destination => checked_destinations(plan),
         Finished::TextContract => !plan.interface.text_contracts.is_empty(),
     };
@@ -917,6 +925,7 @@ impl Demand {
         let opens_parts = opens_parts && shows_members;
         let projected_only = finished(
             plan,
+            policy,
             opens_parts || project_children,
             reads_members,
             directory,
