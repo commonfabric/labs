@@ -264,8 +264,10 @@ mod tests {
 mod alternatives {
     use super::*;
     use crate::{
-        Atom, Clearance, Label, LabelDictionary, MemoPosition, TimedLabel,
-        decisions::exchange::evaluate_exchange_rules, make_principal,
+        Atom, Clearance, ExchangeUnit, FactoredLabel, IntegrityAtom, Label, LabelDictionary,
+        MemoPosition, TimedLabel,
+        decisions::exchange::{derive_transformed_label, evaluate_exchange_rules},
+        make_principal,
     };
 
     const SPACE: [u8; 32] = [3; 32];
@@ -314,7 +316,7 @@ mod alternatives {
 
     /// A counted value, so every release rule above has its witness.
     fn counted(confidentiality: Vec<Vec<Atom>>) -> Label {
-        crate::decisions::exchange::derive_transformed_label(
+        derive_transformed_label(
             &[Label {
                 confidentiality,
                 ..Default::default()
@@ -426,6 +428,107 @@ mod alternatives {
                 1,
             );
             assert!(released.unwrap().confidentiality.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_rule_that_requires_an_operation_of_another_module_releases_nothing() {
+        let foreign = Operation::Verified {
+            code_hash: [9; 32],
+            operation: "count".into(),
+        };
+        let (atom, record) = policy(
+            "rules",
+            vec![ExchangeRule::Transform {
+                required: vec![foreign.clone()],
+                to_seal: false,
+            }],
+        );
+        let secret = Label {
+            confidentiality: vec![vec![atom]],
+            ..Default::default()
+        };
+        // The value carries the evidence that the rule asks for.
+        let value = derive_transformed_label(&[secret], &foreign);
+        assert_eq!(
+            evaluate_exchange_rules(&value, &[], &[record], 1),
+            Ok(value)
+        );
+    }
+
+    #[test]
+    fn a_claim_about_an_author_is_no_evidence_of_a_transformation() {
+        let (atom, record) = policy("rules", vec![release()]);
+        let value = Label {
+            confidentiality: vec![vec![atom]],
+            integrity: vec![IntegrityAtom::AuthoredBy {
+                sender: "ana".into(),
+                message_id: None,
+            }],
+        };
+        assert_eq!(
+            evaluate_exchange_rules(&value, &[], &[record], 1),
+            Ok(value)
+        );
+    }
+
+    #[test]
+    fn a_policy_resolves_only_to_a_single_record_with_rules() {
+        let (atom, record) = policy("rules", vec![release()]);
+        let (_, empty) = policy("rules", vec![]);
+        let value = counted(vec![vec![atom]]);
+        let evaluate = |records: &[ModulePolicy]| evaluate_exchange_rules(&value, &[], records, 1);
+        assert!(
+            evaluate(std::slice::from_ref(&record))
+                .unwrap()
+                .confidentiality
+                .is_empty()
+        );
+        for records in [vec![empty], vec![record.clone(), record]] {
+            assert_eq!(evaluate(&records), Err(ExchangeFailure::Unresolved));
+        }
+    }
+
+    #[test]
+    fn a_computation_without_a_restricted_input_starts_a_new_record() {
+        for inputs in [vec![], vec![Label::default()], vec![counted(vec![])]] {
+            let computed = derive_transformed_label(&inputs, &count());
+            assert!(computed.confidentiality.is_empty());
+            assert_eq!(
+                computed.integrity,
+                [IntegrityAtom::TransformedBy(TransformedBy {
+                    chain: vec![count()]
+                })]
+            );
+        }
+    }
+
+    /// An input that only an exchange unit restricts has no plain clause. If it did not
+    /// count as restricted, the record of the other input would cover it.
+    #[test]
+    fn an_input_under_an_exchange_unit_needs_the_same_record_as_the_others() {
+        let (atom, _) = policy("rules", vec![release()]);
+        let mut labels = LabelDictionary::new();
+        let secret = labels.intern(counted(vec![vec![atom]])).unwrap();
+        let unit = ExchangeUnit::new(vec![vec![user("bob")]], vec![vec![]], vec![]).unwrap();
+        let [with_record, without] = [counted(vec![]), Label::default()].map(|plain| {
+            labels
+                .intern(FactoredLabel::new(plain, vec![unit.clone()]).unwrap())
+                .unwrap()
+        });
+        let place = labels.public();
+        for (input, continued) in [(with_record, true), (without, false)] {
+            // No record of the policy is installed, so the computed value keeps its label.
+            let computed = labels
+                .transformed(&place, &[secret.clone(), input], &count())
+                .unwrap();
+            let computed = labels.resolve(&computed).unwrap();
+            assert_eq!(computed.confidentiality().len(), 1);
+            assert_eq!(computed.exchange_units(), std::slice::from_ref(&unit));
+            let longer = IntegrityAtom::TransformedBy(TransformedBy {
+                chain: vec![count(), count()],
+            });
+            assert_eq!(computed.integrity().contains(&longer), continued);
         }
     }
 }
