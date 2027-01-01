@@ -42,9 +42,12 @@ all its direct answers before changing the tab. Rules and responses commit
 their own outcomes with their calls. A branch sends calls only on merge.
 The server keeps a session's limits with each call and checks the delegation
 when the call runs. Opening either space continues stalled deliveries.
-Arguments can contain numeric vectors and instance references. The call
-records each instance's space and identity. The receiver uses a local handle
-for an instance of its own and stores the address of any other instance.
+Arguments can contain numeric vectors and instance references. Each call
+carries the labels of its arguments and the limits of what decided the
+call, including a condition in an earlier handler that led to it (XSPACE-68).
+The call records each instance's space and identity. The receiver uses a
+local handle for an instance of its own and stores the address of any other
+instance.
 
 **Reads.** From another server, `peer_protocol/` sends images of exports over
 `cf-peer/1`. An image counts for 15 seconds (`LEASE`, `consumer/images.rs`).

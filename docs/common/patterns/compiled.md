@@ -2999,8 +2999,13 @@ You can pass an `InstanceRef` or a `Vector<"numbers">` to a verb, also
 inside a record or an array. For example, `board.pin({ page, point })`
 can save a page and its coordinates. The reference names the same page
 when the board passes it back. Anyone opening it still needs access to
-that page. A reference to a row names a relation in your own pattern and
-cannot travel with the call.
+that page. You cannot pass a row or field reference to a verb in another
+space.
+
+The board's writes also carry the limits of what decided the call. For
+example, a handler can check a private draft before it calls a second
+handler that sends the board a page. The board's writes must respect the
+draft's readers even if the second handler never reads the draft.
 
 Data keeps its label when a call takes it to the board. If the handler uses
 data saved beside your view, in the argument or in a condition, that data goes
