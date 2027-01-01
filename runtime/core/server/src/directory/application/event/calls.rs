@@ -1320,6 +1320,7 @@ impl super::super::Worker {
         mut prepared: Prepared,
         caller: Option<super::Caller<'_>>,
         sender: Sender,
+        session: Option<&Peer>,
     ) -> binding::Result<BatchReport> {
         let time = queued.admitted_at_ms;
         let routes = prepared
@@ -1328,7 +1329,16 @@ impl super::super::Worker {
             .iter()
             .map(|call| (call.to.space, sender.writer.actor))
             .collect::<BTreeSet<_>>();
+        let mut origin = None;
         if !routes.is_empty() {
+            // Only the session that actually ran this event can lend its
+            // read grant. A creator or a different branch author cannot
+            // borrow the connection that caused the work.
+            let live = session.is_some_and(|peer| {
+                !peer.detached
+                    && std::ptr::eq(self.writer.as_ptr(), peer)
+                    && sender.writer == RuleWriter::new(peer.session.principal, Some(peer))
+            });
             Dispatch::prepare(
                 generation,
                 sender,
@@ -1340,6 +1350,13 @@ impl super::super::Worker {
                 &mut prepared,
             )
             .map_err(|_| binding::Error::Format("Cannot record outgoing calls"))?;
+            if live && let Some(dispatch) = &prepared.2.dispatch {
+                origin = Some(table::Waiting {
+                    principal: dispatch.principal,
+                    target: dispatch.target,
+                    event: dispatch.event.clone(),
+                });
+            }
         }
         let report = commit(
             store,
@@ -1356,6 +1373,17 @@ impl super::super::Worker {
                 .first()
                 .is_some_and(|(_, outcome)| outcome.applied())
         {
+            if let Some(group) = origin {
+                let cause = Cause {
+                    principal: group.principal,
+                    target: &group.target,
+                    event: &group.event,
+                };
+                let first = store
+                    .read(|s| table::waiting(s, cause))?
+                    .ok_or(binding::Error::Format("Missing outgoing call"))?;
+                self.calls.waiting.entry(first).or_default().origin = self.writer.clone();
+            }
             self.calls.routes.extend(&routes);
             if let Some(shared) = self.directory.upgrade() {
                 shared.deliver_calls(self.space_id, &routes);

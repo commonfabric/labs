@@ -2844,6 +2844,7 @@ impl Live {
                                 replay: None,
                             }),
                             calls::Sender::acting(writer.clone(), depth),
+                            peer,
                         );
                         if let Err(binding::Error::Io(error)) = &report
                             && error.get_ref().is_some_and(|e| e.is::<WaitingForHome>())

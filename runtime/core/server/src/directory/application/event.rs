@@ -6709,6 +6709,7 @@ impl Live {
                     prepared,
                     None,
                     calls::Sender::acting(RuleWriter::new(actor, None), 1),
+                    None,
                 )?;
                 let (store, frames) = Self::install_batch_for(
                     &mut self.engine,
@@ -7067,6 +7068,7 @@ impl Live {
                 prepared,
                 None,
                 calls::Sender::acting(writer, 0),
+                person.1,
             )?;
             attempt.finish();
             self.application.pending |= !report.outbox.is_empty();
@@ -8204,6 +8206,7 @@ impl Live {
             prepared,
             Some(caller),
             sender,
+            Some(peer),
         )?;
         worker.pending |= !report.outbox.is_empty();
         worker

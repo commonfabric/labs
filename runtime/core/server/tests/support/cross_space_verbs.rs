@@ -2807,11 +2807,7 @@ async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
     }
 }
 
-/// The creator can write to the board. The agent that changes the view can
-/// write only in the view's space.
-#[tokio::test]
-async fn a_rule_calls_the_board_once_as_its_creator() {
-    let source = r#"
+const REMINDER: &str = r#"
 import {pattern,handler,once,type PatternState,type InstanceRef,type Verb,type Default}
     from "@commonfabric/pattern-language";
 type Board = InstanceRef<{add:Verb<{by:number}>}>;
@@ -2827,7 +2823,12 @@ export const View = pattern((s:PatternState<State>)=>{
     return {connect:connect(s),remind:remind(s),notify,pending:sent.pending};
 });
 "#;
-    let mut spaces = Spaces::new(source).await;
+
+/// The creator can write to the board. The agent that changes the view can
+/// write only in the view's space.
+#[tokio::test]
+async fn a_rule_calls_the_board_once_as_its_creator() {
+    let mut spaces = Spaces::new(REMINDER).await;
     // The board can show everyone that the reminder came due.
     spaces.restart(Spaces::open_view).await;
     let mut watcher = spaces.server.as_ref().unwrap().connect(1).await;
@@ -2846,6 +2847,32 @@ export const View = pattern((s:PatternState<State>)=>{
         .await;
     spaces.restart(|_| ()).await;
     spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+/// A grant to read for the creator leaves the event in the user's name.
+#[tokio::test]
+async fn a_rule_calls_as_its_user_while_reading_for_the_creator() {
+    let source = REMINDER
+        .replace("type Default}", "type Default,type PerUser}")
+        .replace("once(notify", "once<PerUser<boolean>>(notify");
+    let mut spaces = Spaces::new(&source).await;
+    spaces.restart(Spaces::open_view).await;
+    let server = spaces.server.as_ref().unwrap();
+    let mut watcher = server.connect(1).await;
+    let count = export(&spaces.board_shape, "n").id;
+    subscribe(&mut watcher, spaces.board, count).await;
+    let url = format!("ws://{}/ws", server.addr);
+    let grant = observations::read_grant_for(&[10, 11], false);
+    spaces.tab = socket::open_with_scope(url, 2, Some(&grant), None).await;
+    let remind = spaces.exported("remind", []);
+    assert_eq!(refused(&reply(&mut spaces.tab, remind).await), None);
+    receive(&mut watcher).await;
+    spaces.count(1.0).await;
+    let user = Text::from(did(&id(2)).as_str());
+    spaces
+        .board_shows("last", Value::Opaque(user.index_key().to_vec()))
+        .await;
     spaces.stop().await;
 }
 

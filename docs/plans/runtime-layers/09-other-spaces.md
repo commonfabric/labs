@@ -247,8 +247,8 @@ Tests are in `server/tests/`. Sizes are estimates.
 
 ## Stored data, clients and cost
 
-- Deliver or end waiting calls before switching between servers that store
-  different forms of session limits. An open page needs a reload after 6,
+- Deliver or end waiting calls before switching between servers with
+  different stored call formats. An open page needs a reload after 6,
   and all servers need 6 before a client does.
 - The caller makes one commit for its writes and calls, then one for each
   answer. Each called space commits its own event. Another server adds one round trip. Measure both with 25
