@@ -23,6 +23,8 @@ pub struct Cause<'a> {
 pub struct PendingCall {
     /// Never reused in one generation of the space.
     pub sequence: u64,
+    /// Position in the event's consecutive sequence of calls.
+    pub ordinal: u64,
     pub destination: [u8; 32],
     /// The host's encoding of everything delivery needs.
     pub record: Vec<u8>,
@@ -33,7 +35,8 @@ pub struct PendingCall {
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS outgoing_calls(
     sequence INTEGER PRIMARY KEY AUTOINCREMENT, principal BLOB NOT NULL,
     target BLOB NOT NULL, event BLOB NOT NULL, destination BLOB NOT NULL,
-    record BLOB NOT NULL, UNIQUE(principal, target, event))";
+    record BLOB NOT NULL, ordinal INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(principal, target, event, ordinal))";
 
 /// The reviewed presses whose events made a call. An older backup of the space
 /// does not have the row, and nobody can use such a review there: its evidence
@@ -51,31 +54,67 @@ fn exists(db: &Database, table: &str) -> Result<bool> {
     Ok(!db.query(found, [table], |_| Ok(()))?.is_empty())
 }
 
+fn numbered(db: &Database) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM pragma_table_info('outgoing_calls') WHERE name='ordinal'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
+/// Rebuilds the unique key in the caller's transaction. A deleted sequence
+/// can still identify a delivered call, a review or a session's limits.
+fn prepare(db: &Database) -> Result<()> {
+    db.batch(TABLE)?;
+    if !numbered(db)? {
+        db.batch("ALTER TABLE outgoing_calls RENAME TO unnumbered_calls")?;
+        db.batch(TABLE)?;
+        db.batch(
+            "INSERT INTO outgoing_calls(sequence, principal, target, event, destination, record)
+            SELECT sequence, principal, target, event, destination, record FROM unnumbered_calls;
+            UPDATE sqlite_sequence SET seq=max(seq,coalesce(
+                (SELECT seq FROM sqlite_sequence WHERE name='unnumbered_calls'),0))
+                WHERE name='outgoing_calls';
+            DROP TABLE unnumbered_calls;",
+        )?;
+    }
+    Ok(())
+}
+
 /// Records a call and returns its sequence. `review` identifies the reviewed
 /// press that its event used, which can cause one call only. `limits` is what
 /// the session that made it may do, with a name, if its person may do more.
 pub fn insert(
     writer: &Writer<'_>,
     cause: Cause<'_>,
+    ordinal: u64,
     destination: &[u8; 32],
     record: &[u8],
     review: Option<&[u8; 32]>,
     limits: Option<(&[u8; 32], &[u8])>,
 ) -> Result<u64> {
     writer.write_op(|db| {
-        db.batch(TABLE)?;
+        if ordinal == 0 {
+            prepare(db)?;
+        }
         db.execute(
-            "INSERT INTO outgoing_calls(principal, target, event, destination, record)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO outgoing_calls(principal, target, event, destination, record, ordinal)
+             VALUES (?, ?, ?, ?, ?, ?)",
             rusqlite::params![
                 cause.principal.0.as_slice(),
                 cause.target.as_slice(),
                 cause.event,
                 destination.as_slice(),
-                record
+                record,
+                ordinal
             ],
         )?;
-        let sequence = find(db, cause)?.ok_or(Error::Format("Missing recorded call"))?;
+        let sequence = db
+            .query("SELECT last_insert_rowid()", [], |r| r.get::<_, u64>(0))?
+            .pop()
+            .ok_or(Error::Format("Missing recorded call"))?;
         if let Some((name, limits)) = limits {
             db.batch(LIMITS)?;
             db.execute(
@@ -123,9 +162,14 @@ pub fn reviewed(snapshot: &Snapshot<'_>, review: &[u8; 32]) -> Result<bool> {
 }
 
 fn find(db: &Database, cause: Cause<'_>) -> Result<Option<u64>> {
+    let first = if numbered(db)? {
+        "sequence-ordinal"
+    } else {
+        "sequence"
+    };
     Ok(db
         .query(
-            "SELECT sequence FROM outgoing_calls WHERE principal=? AND target=? AND event=?",
+            &format!("SELECT {first} FROM outgoing_calls WHERE principal=? AND target=? AND event=? LIMIT 1"),
             rusqlite::params![
                 cause.principal.0.as_slice(),
                 cause.target.as_slice(),
@@ -160,7 +204,7 @@ pub fn causes(snapshot: &Snapshot<'_>) -> Result<Vec<Waiting>> {
         return Ok(vec![]);
     }
     db.query(
-        "SELECT principal, target, event FROM outgoing_calls ORDER BY sequence",
+        "SELECT principal, target, event FROM outgoing_calls GROUP BY principal, target, event ORDER BY min(sequence)",
         [],
         |r| {
             Ok(Waiting {
@@ -196,14 +240,18 @@ pub fn next(
     if !exists(db, "outgoing_calls")? {
         return Ok(None);
     }
+    let ordinal = if numbered(db)? { "ordinal" } else { "0" };
     let mut call = db
         .query(
-            "SELECT sequence, destination, record FROM outgoing_calls
-             WHERE destination=? AND principal=? ORDER BY sequence LIMIT 1",
+            &format!(
+                "SELECT sequence, destination, record, {ordinal} FROM outgoing_calls
+             WHERE destination=? AND principal=? ORDER BY sequence LIMIT 1"
+            ),
             [destination.as_slice(), principal.0.as_slice()],
             |r| {
                 Ok(PendingCall {
                     sequence: r.get(0)?,
+                    ordinal: r.get(3)?,
                     destination: r.get(1)?,
                     record: r.get(2)?,
                     limits: None,
@@ -219,4 +267,74 @@ pub fn next(
         call.limits = db.query(limits, [call.sequence], row)?.pop();
     }
     Ok(call)
+}
+
+/// A call can arrive for one day. The second day covers clock differences.
+pub const RECEIPT_MS: u64 = 2 * 24 * 60 * 60 * 1000;
+
+/// Records one answer in the transaction that removes its pending call.
+pub fn answer(writer: &Writer<'_>, first: u64, sequence: u64, bytes: &[u8], at: i64) -> Result<()> {
+    writer.write_op(|db| {
+        prepare(db)?;
+        db.batch(
+            "CREATE TABLE IF NOT EXISTS outgoing_receipts(
+            sequence INTEGER PRIMARY KEY, first_call INTEGER NOT NULL,
+            answer BLOB NOT NULL, through_ms INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS receipts_by_event ON outgoing_receipts(first_call,sequence);
+            CREATE INDEX IF NOT EXISTS receipts_by_time ON outgoing_receipts(through_ms)",
+        )?;
+        db.execute(
+            "DELETE FROM outgoing_receipts WHERE sequence IN (
+                SELECT sequence FROM outgoing_receipts WHERE through_ms < ? AND first_call NOT IN
+                    (SELECT sequence-ordinal FROM outgoing_calls)
+                ORDER BY through_ms LIMIT 32)",
+            [at],
+        )?;
+        db.execute(
+            "INSERT INTO outgoing_receipts VALUES (?,?,?,?)",
+            rusqlite::params![
+                sequence,
+                first,
+                bytes,
+                at.saturating_add_unsigned(RECEIPT_MS)
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// The sequence of a call and its encoded answer.
+pub type RecordedAnswer = (u64, Vec<u8>);
+
+/// Returns earlier answers in program order when only this call remains.
+pub fn previous(
+    snapshot: &Snapshot<'_>,
+    cause: Cause<'_>,
+    first: u64,
+) -> Result<Option<Vec<RecordedAnswer>>> {
+    let db = snapshot.db();
+    if !numbered(db)? {
+        return Ok(Some(Vec::new()));
+    }
+    let others = db.query(
+        "SELECT 1 FROM outgoing_calls WHERE principal=? AND target=? AND event=? LIMIT 1 OFFSET 1",
+        rusqlite::params![
+            cause.principal.0.as_slice(),
+            cause.target.as_slice(),
+            cause.event
+        ],
+        |_| Ok(()),
+    )?;
+    if !others.is_empty() {
+        return Ok(None);
+    }
+    if !exists(db, "outgoing_receipts")? {
+        return Ok(Some(Vec::new()));
+    }
+    db.query(
+        "SELECT sequence, answer FROM outgoing_receipts WHERE first_call=? ORDER BY sequence",
+        [first],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .map(Some)
 }

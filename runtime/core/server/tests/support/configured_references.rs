@@ -1949,12 +1949,7 @@ export default Page;"#
     assert!(stored.iter().all(|value| *value == stored[0]));
 }
 
-/// The type of a `Writable` field contains `undefined` itself. A page keeps a pattern
-/// there as in any other field: a press on something else in its row leaves it, and
-/// one that reads it is refused. One that can only replace it is not.
-#[tokio::test]
-async fn a_page_keeps_a_pattern_in_a_writable_field() {
-    const SOURCE: &str = r#"
+pub(super) const OWN_KIND: &str = r#"
 import {handler,isUnavailable,pattern,UI,type Default,type JSX,type PatternRef,type PatternState,type PerUser,type Writable} from "@commonfabric/pattern-language";
 type Kind = PatternRef<{},{[UI]:JSX.Element}>;
 type State = {mine:PerUser<Default<number,0>>;pool:Default<{kind:Kind}[],[]>;own:PerUser<Writable<Kind|undefined>>};
@@ -1975,9 +1970,15 @@ export const Page = pattern((s:PatternState<State>)=>({
     </main>
 }));
 export default Page;"#;
+
+/// The type of a `Writable` field contains `undefined` itself. A page keeps a pattern
+/// there as in any other field: a press on something else in its row leaves it, and
+/// one that reads it is refused. One that can only replace it is not.
+#[tokio::test]
+async fn a_page_keeps_a_pattern_in_a_writable_field() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let modules = [("main.tsx", SOURCE)];
+    let modules = [("main.tsx", OWN_KIND)];
     let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
     let app = root_instance(&mut owner, space, &lock, 4).await;
     for (n, verb) in [(11, "fill"), (12, "keep")] {
