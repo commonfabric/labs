@@ -34,6 +34,22 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   VIEW
 </main> }));"#;
 
+/// A page with a list that reads one of its rows by a reference too.
+const LOOKUP: &str = r#"
+import { type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface Name { name: string }
+interface State {
+  cards: Default<{ card: InstanceRef<{ title: string }> }[], []>;
+  names: Default<Name[], []>; first?: Name;
+}
+const add = handler<void, State>((_, s) => { s.names.push({ name: "Ada" }); });
+const keep = handler<void, State>((_, s) => { s.first = s.names[0]; });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <ul>{s.cards.map((c) => <li>{c.card}</li>)}</ul>
+  <button onClick={add(s)}>Add</button><button onClick={keep(s)}>Keep</button>
+  {s.names.map((n) => <i>{n.name}</i>)}<b /><p>{s.first?.name ?? ""}</p>
+</main> }));"#;
+
 const LIST: &str = "{s.names.map((n) => <i>{n.name}</i>)}<b>{s.names.length}</b>";
 const MINE: &str = "<b>{s.mine}</b>";
 const CHOICE: &str = "<b>{s.chosen ? s.names.length : 0}</b>";
@@ -72,6 +88,17 @@ async fn a_list_beside_embedded_instances_shows_a_new_row_at_once() {
     made.press(1, "Add").await;
     made.app.reconnect(0).await;
     assert_eq!(made.press(0, "Add").await, ["4", "4"]);
+    made.app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_list_with_a_row_that_the_page_also_looks_up_shows_a_new_row_at_once() {
+    let mut made = Made::of(LOOKUP, &[]).await;
+    made.press(0, "Add").await;
+    made.press(0, "Keep").await;
+    assert_eq!(made.app.view(0).one("p").text, "Ada");
+    made.app.submit(0, click("Add"));
+    assert_eq!(names(&made, 0), 2);
     made.app.shutdown().await;
 }
 

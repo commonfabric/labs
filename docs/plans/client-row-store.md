@@ -351,8 +351,8 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 
 **R2.1.** A page starts from finished views if `finished` in `demand.rs` finds a
 reason for it. `Holds::new` then decides for each view whether its rows go
-instead. A view comes finished only if this view needs something that the browser
-does not have:
+instead. A view stays finished if no press that the browser can predict changes
+it, or if this view needs something that the browser does not have:
 
 | Condition | What stays finished |
 | --- | --- |
