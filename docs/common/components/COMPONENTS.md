@@ -21,7 +21,7 @@ the client cannot populate from a template.
 - `<cf-tones notes="440" />` plays a tone when the listener presses Play.
   Separate frequencies in hertz with spaces. The control plays up to 16 tones
   from 20 through 4,000 Hz, each for a fifth of a second. It disables Play for
-  an invalid list or a string longer than 128 characters. Mute sounds stops
+  an invalid list or a string longer than 128 characters. Muting sounds stops
   playback and silences the page's other tone controls. The browser remembers
   that choice for this person and pattern instance when storage is available.
 - Use [theme tokens](../patterns/style.md) to inherit host settings.
