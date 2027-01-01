@@ -302,6 +302,25 @@ impl Trees {
         })
     }
 
+    /// The painted views in the slots of one subscription.
+    pub(super) fn roots(&self, id: u32) -> impl Iterator<Item = &render::Mounted> {
+        self.trees.get(&id).into_iter().flat_map(|tree| {
+            let windows = tree.windows.iter().flat_map(projected::Windows::parts);
+            let children = tree.composition.children().map(|(_, root)| root);
+            children.chain(windows.map(|part| part.root))
+        })
+    }
+
+    /// The data of the nested patterns that this browser draws in one subscription.
+    pub(super) fn worlds(&self, id: u32) -> impl Iterator<Item = &World> {
+        let contexts = self
+            .trees
+            .get(&id)
+            .into_iter()
+            .flat_map(|tree| &tree.active);
+        contexts.map(|context| &context.world)
+    }
+
     pub fn remove(&mut self, id: u32) {
         self.trees.remove(&id);
     }

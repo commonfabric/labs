@@ -452,7 +452,8 @@ struct Snapshot {
     awaiting_resume: bool,
     // A replacement keeps the previous mounts until publication succeeds.
     needs_paint: bool,
-    // A new clearance can withdraw data from every earlier paint.
+    // A new clearance can withdraw data from every earlier paint. It often
+    // withdraws nothing: an event of anybody can advance the grant position.
     clearance_changed: bool,
     // A refused window consumes its ID but leaves the confirmed window in place.
     confirmed_request_id: u32,
@@ -583,6 +584,33 @@ struct Earlier {
     shown: std::ops::Range<u32>,
     mounts: BrowserMounts,
     trees: slots::Trees,
+}
+
+impl Earlier {
+    /// Forgets what the page showed. A gesture that was made on it finds no element.
+    fn forget(&mut self) {
+        self.mounts = Default::default();
+        self.trees = Default::default();
+    }
+}
+
+/// Whether a display may still show everything that a page shows of a view.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn readable(
+    id: u32,
+    (mounts, trees): (&BrowserMounts, &slots::Trees),
+    display: &Clearance,
+    labels: &mut LabelDictionary,
+) -> bool {
+    let mut nodes = Vec::new();
+    for root in mounts.root(id).into_iter().chain(trees.roots(id)) {
+        root.collect_nodes(&mut nodes);
+    }
+    nodes.iter().all(|(_, node)| {
+        (node.presence()).all(|label| labels.can_access_id(display, label) == Ok(true))
+            && (node.row.iter().map(|row| &row.record).chain(node.values()))
+                .all(|value| crate::cfc::readable(value, display, labels) == Ok(true))
+    }) && trees.worlds(id).all(|world| world.visible(display, labels))
 }
 
 fn same_row(a: &Option<OutputRow>, b: &Option<OutputRow>) -> bool {
@@ -1209,10 +1237,8 @@ impl BrowserCore {
                 || old.request.plan != next.request.plan
                 || old.request.view != next.request.view
         }) {
-            self.snapshots
-                .get_mut(&id)
-                .expect("replacement")
-                .clearance_changed = true;
+            // The next paint keeps the emptied page. No gesture from an earlier
+            // page gets past it to the new view.
             self.trees.remove(id);
             self.subscriptions.unsubscribe(id, &mut self.staged);
             self.drop_misfits(id, &plans[&self.snapshots[&id].request.plan].verified());
@@ -2092,13 +2118,16 @@ impl BrowserCore {
                 key.id = self.confirmed_id(key.id);
             }
         }
-        let Some(place) = self.occurrence(&gesture.instance, made) else {
-            return publish(outdated());
+        let withdrawn = match self.occurrence(&gesture.instance, made) {
+            Some(place) => self.withdrawn(place.subscription, made, time),
+            None => true,
         };
-        let (id, plan) = (place.subscription, place.plan);
-        if self.snapshots[&id].clearance_changed {
+        if withdrawn {
             return publish(outdated());
         }
+        let place = self.occurrence(&gesture.instance, made);
+        let place = place.ok_or(Refusal::Missing)?;
+        let (id, plan) = (place.subscription, place.plan);
         let source_template = place.template;
         let (receiver, path) = self.receiver(&place);
         let receiver = receiver.to_vec();
@@ -3479,25 +3508,13 @@ impl BrowserCore {
             snapshot.needs_paint = false;
         }
         for &id in replaced {
-            let history = self.earlier.entry(id).or_default();
             let snapshot = self.snapshots.get_mut(&id).expect("painted subscription");
             let high = self.watermarks[&snapshot.request.space];
             let position = snapshot.policy.position;
-            if std::mem::take(&mut snapshot.clearance_changed)
+            let clearance_changed = std::mem::take(&mut snapshot.clearance_changed)
                 || high.policy > position.policy
-                || high.grants > position.grants
-            {
-                // Preserve only the boundary. A queued gesture cannot fall
-                // through to a control with the same address on the new page.
-                history.clear();
-                history.push(Earlier {
-                    shown: next..next,
-                    mounts: BrowserMounts::default(),
-                    trees: slots::Trees::default(),
-                });
-                self.baselines = next;
-                continue;
-            }
+                || high.grants > position.grants;
+            let history = self.earlier.entry(id).or_default();
             let start = history.last().map_or(0, |e| e.shown.end);
             history.retain(|e| e.shown.end > oldest);
             history.push(Earlier {
@@ -3505,6 +3522,20 @@ impl BrowserCore {
                 mounts: mounts.take(id),
                 trees: children.take(id),
             });
+            if clearance_changed {
+                let display = self.display(id, time);
+                for earlier in self.earlier.get_mut(&id).into_iter().flatten() {
+                    let page = (&earlier.mounts, &earlier.trees);
+                    // Keep the boundary. A queued gesture cannot fall through to
+                    // a control with the same address on the new page.
+                    if !display
+                        .as_ref()
+                        .is_some_and(|display| readable(id, page, display, &mut self.labels))
+                    {
+                        earlier.forget();
+                    }
+                }
+            }
             self.baselines = next;
         }
         self.painted = Some((self.last_sequence, time));
@@ -3660,6 +3691,28 @@ impl BrowserCore {
             .advance_positions(policy.position)
             .map_err(|_| Refusal::Refused)?;
         Ok(policy)
+    }
+
+    /// What the page may show of a view now, or nothing if the newest policy of
+    /// the space has not arrived.
+    fn display(&mut self, id: u32, time: i64) -> Option<Clearance> {
+        let policy = self.delivery_policy(id).ok()?;
+        let browser = self.session.as_ref()?;
+        Some(policy.session(browser, time, &self.labels).ok()?.1)
+    }
+
+    /// Whether a new clearance that is not painted yet can have withdrawn something
+    /// that the page showed of a view at `made` baselines.
+    fn withdrawn(&mut self, id: u32, made: u32, time: i64) -> bool {
+        if !self.snapshots[&id].clearance_changed {
+            return false;
+        }
+        let page = self.page(id, made);
+        let page = page.map(|(mounts, trees)| (mounts.clone(), trees.clone()));
+        let Some(((mounts, trees), display)) = page.zip(self.display(id, time)) else {
+            return true;
+        };
+        !readable(id, (&mounts, &trees), &display, &mut self.labels)
     }
 
     /// The world of the page that a subscription shows.
