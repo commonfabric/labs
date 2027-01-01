@@ -127,8 +127,13 @@ class TestNode implements DomNode {
     return this.dom.root?.contains(this) ?? false;
   }
 
-  append(...nodes: TestNode[]): void {
-    for (const node of nodes) this.insertBefore(node, null);
+  append(...nodes: (TestNode | string)[]): void {
+    for (const node of nodes) {
+      this.insertBefore(
+        typeof node === "string" ? this.dom.createTextNode(node) : node,
+        null,
+      );
+    }
   }
 
   prepend(...nodes: TestNode[]): void {
@@ -356,6 +361,10 @@ class TestElement extends TestNode implements DomElement {
     capture = false,
   ): void {
     (capture ? this.captures : this.listeners).get(type)?.delete(listener);
+  }
+
+  attachShadow(_options: ShadowRootInit): TestNode {
+    return this.dom.createDocumentFragment();
   }
 
   focus(): void {
