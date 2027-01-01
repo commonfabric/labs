@@ -1033,6 +1033,7 @@ export const understoodFeatures = [
   "compact-views",
   "parts",
   "failed-parts",
+  "called-values",
   "list-reason",
   "tab-list-changes",
   "first-view",
@@ -1058,6 +1059,7 @@ const coreFeatures: readonly Feature[] = [
   "mount-reuse",
   "compact-views",
   "failed-parts",
+  "called-values",
   "list-reason",
   "tab-list-changes",
 ];

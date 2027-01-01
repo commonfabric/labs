@@ -319,6 +319,22 @@ record! {
     }
 }
 
+impl FieldType {
+    /// This type with `undefined` in its flag only. A stored field whose own
+    /// type is optional is optional too (LANG-96). Both forms store the same
+    /// values.
+    pub fn held(&self, types: &[TypeDef]) -> Self {
+        match types.get(self.ty.0 as usize) {
+            Some(&TypeDef::Optional { value }) => Self {
+                ty: value,
+                optional: true,
+                ..*self
+            },
+            _ => self.clone(),
+        }
+    }
+}
+
 tagged! {
     #[derive(Copy)]
     Scope {
@@ -954,6 +970,15 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
 }
 
 impl ExecutablePlan {
+    /// Whether the plan stores a field whose own type is optional. The compiler
+    /// marks the field as optional instead.
+    pub fn wraps_stored_field(&self) -> bool {
+        let stored = |def: &&RelationDef| def.source == RelationSource::Stored;
+        let mut fields =
+            (self.relations.values().filter(stored)).flat_map(|def| def.fields.values());
+        fields.any(|field| field.ty.held(&self.types).ty != field.ty.ty)
+    }
+
     /// Whether different people can write the same place.
     pub fn shared_place(&self, relation: RelationId, field: Option<FieldId>) -> bool {
         self.relations.get(&relation).is_some_and(|definition| {

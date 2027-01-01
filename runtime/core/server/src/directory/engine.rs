@@ -5,8 +5,9 @@ use super::{
     Peer, SpaceId,
     create::{CreationPolicy, Live, Shared, SpaceSlot},
     routing::Publication,
+    views::InstancePlan,
 };
-use crate::session::DeliveryOrigin;
+use crate::session::{DeliveryOrigin, SessionId};
 use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, answers::Kept, embedded, install},
@@ -440,7 +441,7 @@ impl Engine {
         edits: Option<&super::application::Controls>,
         call: Option<u64>,
         returned: Option<Kept>,
-        columns_changed: bool,
+        columns: &std::collections::BTreeSet<SpaceId>,
     ) {
         if let Some(client) = self.clients.get(&peer.id) {
             self.core.get_mut().commit_controls(
@@ -451,7 +452,7 @@ impl Engine {
                 edits,
                 call,
                 returned,
-                columns_changed,
+                columns,
             );
         }
     }
@@ -558,9 +559,22 @@ impl Engine {
         })
     }
 
+    pub(super) fn has_page(
+        &self,
+        peer: &Peer,
+        instance: SpaceId,
+        hash: commonfabric_core_ir::plan::PlanHash,
+    ) -> bool {
+        self.clients.get(&peer.id).is_some_and(|client| {
+            self.core
+                .borrow()
+                .has_page(client.session.acting.id, instance, hash)
+        })
+    }
+
     pub(super) fn watches(
         &self,
-        leases: &BTreeMap<crate::exec_core::Target, SpaceId>,
+        leases: &BTreeMap<crate::exec_core::Target, super::application::Lease>,
         id: SpaceId,
         watchers: &mut super::routing::Watchers,
     ) {
@@ -573,8 +587,8 @@ impl Engine {
                         .or_default()
                         .insert((id, peer), client.peer.clone());
                 };
-                if let Some(source) = leases.get(target) {
-                    watch(source);
+                if let Some(lease) = leases.get(target) {
+                    watch(&lease.space);
                 }
                 if let crate::exec_core::Target::Handle(handle) = target
                     && let Some(sources) = self.upstream.get(&(peer, *handle))
@@ -821,7 +835,7 @@ struct Destinations {
     session: SpaceId,
     // The socket can disappear during recovery. Accepted occurrence values
     // remain available to every retry of the admitted batch.
-    columns: Arc<std::sync::Mutex<super::application::SessionColumns>>,
+    columns: Arc<std::sync::Mutex<super::application::SessionValues>>,
     reads: Arc<std::sync::Mutex<LinkReads>>,
     space: SpaceId,
     directory: Weak<Shared>,
@@ -876,7 +890,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         self.departed.load(Ordering::Relaxed)
     }
 
-    fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionColumns>>> {
+    fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionValues>>> {
         Some(self.columns.clone())
     }
     fn busy(&self) -> bool {
@@ -1229,7 +1243,7 @@ pub(super) fn invocation(
     event: &crate::protocol::EventMessage,
     policy: &CreationPolicy,
     sender: bool,
-) -> Option<Invocation> {
+) -> (Option<Invocation>, Option<InstancePlan>) {
     let export = Invocation::Export(VerbId(event.handler));
     if sender
         || !peer.engine
@@ -1237,14 +1251,27 @@ pub(super) fn invocation(
         || !peer.verified.unrestricted()
         || peer.verified.calls_export(event)
     {
-        return Some(export);
+        return (Some(export), None);
     }
     let Ok(instance) = event.instance.as_slice().try_into() else {
-        return Some(export);
+        return (Some(export), None);
     };
     let Some(installed) = live.instance_plan(peer, instance, None) else {
-        return Some(export);
+        return (Some(export), None);
     };
+    let route = classify_invocation(live, peer, event, policy, instance, &installed);
+    (route, Some(installed))
+}
+
+fn classify_invocation(
+    live: &Live,
+    peer: &Peer,
+    event: &crate::protocol::EventMessage,
+    policy: &CreationPolicy,
+    instance: SpaceId,
+    installed: &InstancePlan,
+) -> Option<Invocation> {
+    let export = Invocation::Export(VerbId(event.handler));
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
     if live.application.supplied.contains(installed.hash) {
@@ -1330,7 +1357,7 @@ pub(super) fn invocation(
             .directory
             .upgrade()
             .is_some_and(|directory| directory.remote.connected())
-        && live.has_presentation(peer, 0, instance, &installed);
+        && live.has_presentation(peer, 0, instance, installed);
     // The queue commits only the events of writers.
     let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer);
     (directory_only
@@ -1342,9 +1369,27 @@ pub(super) fn invocation(
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(installed.hash, &installed.plan, handler)
         || installed.plan.interface.opened_handlers.contains(&handler)
-        || live.calls_elsewhere(peer, event, instance, &installed)
-        || live.writes_elsewhere(peer, event, instance, &installed))
+        || live.calls_elsewhere(peer, event, instance, installed)
+        || live.writes_elsewhere(peer, event, instance, installed))
     .then_some(Invocation::Action)
+}
+
+/// Notes the session rows of the members that a frame changed for `session`.
+fn note_members(
+    space: &SpaceId,
+    core: &mut ExecSpaceCore,
+    session: SessionId,
+    message: &ServerMessage,
+    ids: &mut crate::resolve::SessionIds,
+) {
+    let ServerMessage::Frame(frame) = message else {
+        return;
+    };
+    for delta in &frame.deltas {
+        if let Some(inputs) = core.changed_session_inputs(session, delta.sub_id) {
+            ids.session_inputs(*space, delta.sub_id, inputs);
+        }
+    }
 }
 
 /// Whether a handler calls an instance through an interface that none of the
@@ -1376,15 +1421,14 @@ pub(super) fn upgraded_plan(
     peer: &Peer,
     event: &crate::protocol::EventMessage,
     policy: &CreationPolicy,
+    current: &InstancePlan,
     action: bool,
 ) -> HostResult<Option<(PlanHash, Vec<u8>)>> {
     let handler = HandlerId(event.handler);
     if !crate::exec_core::is_refresh(event)
         && let Some(previous) = event.plan
-        && let Ok(instance) = event.instance.as_slice().try_into()
-        && live.inspect_plan(peer, instance, |hash, _| hash.0 != previous) == Some(true)
+        && current.hash.0 != previous
         && applied_control(event).is_none()
-        && let Some(current) = live.instance_plan(peer, instance, None)
         // Evidence and a paired edit describe the view of the earlier plan.
         && !(action
             && (event.evidence.is_some()
@@ -1963,7 +2007,7 @@ impl Live {
         receipt: call::Outcome,
     ) -> HostResult<Self> {
         let outcome = EventOutcome {
-            client_event_id: kept.result.event.clone(),
+            client_event_id: kept.event.clone(),
             kind: Outcome::Receipt(Box::new(receipt)),
         };
         if self.return_again(peer, &kept) {
@@ -2236,7 +2280,11 @@ impl Live {
                 let mut reads = std::collections::BTreeSet::new();
                 let mut inputs = std::collections::BTreeSet::new();
                 for target in core.session_targets(session) {
-                    let direct = self.application.leases.get(target);
+                    let direct = self
+                        .application
+                        .leases
+                        .get(target)
+                        .map(|lease| &lease.space);
                     reads.extend(direct.copied());
                     if let crate::exec_core::Target::Handle(handle) = target {
                         inputs.extend(direct.copied());
@@ -2708,10 +2756,24 @@ impl Engine {
                             // A frame that also ends subscriptions decodes
                             // only as a batch.
                             Err(_) => {
-                                if let Ok((frame, _)) =
+                                if let Ok((frame, ended)) =
                                     crate::protocol::FrameMessage::decode_batch(&bytes)
                                 {
                                     peer.log_refusals(&self.id, &frame);
+                                    let mut ids = peer.ids.lock().unwrap();
+                                    let frame = ServerMessage::Frame(frame);
+                                    ids.batch(self.id, &frame, &[]);
+                                    for end in ended {
+                                        ids.end(self.id, end.sub_id);
+                                    }
+                                    let id = client.session.acting.id;
+                                    note_members(
+                                        &self.id,
+                                        self.core.get_mut(),
+                                        id,
+                                        &frame,
+                                        &mut ids,
+                                    );
                                 }
                             }
                         }
@@ -2744,6 +2806,8 @@ impl Engine {
                                     .session_inputs(client.session.acting.id, sub);
                                 ids.session_inputs(self.id, sub, inputs);
                             }
+                            let id = client.session.acting.id;
+                            note_members(&self.id, self.core.get_mut(), id, message, &mut ids);
                         }
                         if matches!(message, Ok(ServerMessage::Refusal(_)))
                             || matches!(
@@ -4731,6 +4795,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     target: None,
                     causes: Default::default(),
                     session_values: Default::default(),
+                    spare_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
                     provenance: Default::default(),
@@ -4868,7 +4933,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         }
         if matches!(case, Case::ColumnBudget) {
             let field = plan.interface.field_scopes.keys().next().unwrap().clone();
-            writer.columns.lock().unwrap().insert(
+            writer.columns.lock().unwrap().columns.insert(
                 (id, [7; 32], hash, [8; 32], field),
                 commonfabric_core_store::instances::Labeled {
                     value: commonfabric_core_store::schema::Value::Bytes(vec![
@@ -4884,7 +4949,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 matches!(&frame.outcomes[0].kind, crate::protocol::Outcome::Refused{reason} if reason.class() == crate::protocol::ReasonClass::Budget),
                 "{frame:?}"
             );
-            assert_eq!(writer.columns.lock().unwrap().len(), 1);
+            assert_eq!(writer.columns.lock().unwrap().columns.len(), 1);
             assert!(second.try_recv().is_err());
             return Ok(());
         }
@@ -4900,7 +4965,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     ),
                     "{frame:?}"
                 );
-                assert_eq!(writer.columns.lock().unwrap().len(), 1);
+                assert_eq!(writer.columns.lock().unwrap().columns.len(), 1);
                 Ok(())
             };
             if matches!(case, Case::Remove) {
@@ -4918,7 +4983,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                         "{frame:?}"
                     );
                     drop(first.try_recv()?);
-                    assert!(writer.columns.lock().unwrap().is_empty());
+                    assert!(writer.columns.lock().unwrap().columns.is_empty());
                 }
                 return Ok(());
             }

@@ -35,6 +35,7 @@ getrandom = "0.4"
 hmac = "0.12"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
+miniz_oxide = "0.9"
 percent-encoding = "2"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rayon-core = "1.13"

@@ -19,7 +19,7 @@ their specification functions by section and digest.
 | Label join | Concatenate confidentiality conjunctions and meet hereditary integrity witnesses (§3.1).                                       |
 | Read       | Construct a principal from the clock and authenticated facts. Satisfy an alternative in every confidentiality clause (§4.4.5). |
 | Write      | Check the confidentiality ordering (§8.12.4), the target's integrity floor (§8.12.4.1) and writer identity (§8.15).            |
-| Exchange   | Derive a transformed label for an operation and check rule matches and endorsed transformations.                               |
+| Exchange   | Check endorsed transformations. Release nonempty clauses only when all alternatives are released, then add alternatives (§4.4.5). |
 | Writer reauthorization | Preserve required gestures on each retained writer set (§8.15.12). |
 
 The integrity floor is matched by `integrity_satisfies_floor` in
@@ -171,6 +171,12 @@ label requires at least the join with the declared destination. A command
 granting lasting authority must declare an integrity requirement. The harness
 cannot establish these host properties.
 
+Under §18.3.1.1, the server keeps the evidence of a press with the exact
+text in a declared command field (LABEL-129). It sends that evidence only
+to runs whose chain of events the press began. The worker checks the
+subject and text, and the harness store records the capture for one turn
+(RUN-15). Separate harness stores do not share this record.
+
 In both `enforce-explicit` and `enforce-strict`, a change that stays inside
 the fabric needs no direct command. The server checks the write with the
 limits of the conversation and the inputs passed by handle. For an outgoing
@@ -198,4 +204,3 @@ See [AGENT-29, AGENT-30 and AGENT-56](26-agent-harness.md).
 | LABEL-102 external ingest | Kernel maintainers | Implement and test the ruled ingest predicate. |
 | IDENT-26 worker request binding | Harness worker maintainers | Verify the worker against the ruled request binding. |
 | [specs#166](https://github.com/commonfabric/specs/pull/166) outgoing calls, releases and command evidence (AGENT-30, AGENT-56) | Kernel and harness maintainers | Align the transfer check and audit with the ruling and proof, or remove the pending rule if declined. |
-| [specs#169](https://github.com/commonfabric/specs/pull/169) a direct command that stays with a stored text (LABEL-129, RUN-15) | Kernel and harness maintainers | Align what a press gives and what the worker accepts with the ruling and proof, or remove both if declined. |

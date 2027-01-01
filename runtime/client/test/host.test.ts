@@ -311,6 +311,7 @@ function fixture(
   const deliveries: KnownServerMessage[] = [];
   const modes: string[] = [];
   const recovered: (readonly boolean[])[] = [];
+  const calledValues: boolean[] = [];
   const times: { entry: string; now: number }[] = [];
   const targets: UnsubscribeTarget[] = [];
   const notices: unknown[] = [];
@@ -449,6 +450,12 @@ function fixture(
   const core: CoreBridge = {
     deliver(bytes) {
       const { kind, body } = readEnvelope(bytes);
+      if (kind === 0x48) {
+        calledValues.push(body[0] === 1);
+        const writer = new FrameWriter();
+        writer.u8(0);
+        return writer.finish();
+      }
       if (kind === 0x47) {
         const named = body.length
           ? new FrameReader(body, "payload").u32()
@@ -648,6 +655,7 @@ function fixture(
     resumed,
     modes,
     recovered,
+    calledValues,
     targets,
     notices,
     loading,
@@ -1201,6 +1209,21 @@ describe("host", () => {
       expect(states).toEqual(["held", "retry", "done"]);
       expect(f.notices).toEqual([outdated]);
       expect(f.errors).toEqual([]);
+    });
+
+    it("takes back its preview if it ends without an event", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.gestures.push({ wait: wait(2, "two", "gone"), changes: [] });
+      f.submit({ wait: wait(3, "three", "gone"), changes: [] });
+      expect(f.text()).toBe("pending");
+      f.committedReply.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.text()).toBe("confirmed");
+      expect(f.transport.events()).toEqual([]);
+      expect(f.notices).toHaveLength(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
     });
 
     it("drops a wait that arrives after the view has ended", async () => {
@@ -2800,6 +2823,39 @@ describe("host", () => {
         });
         expect(f.modes.at(-1)).toBe(mountReuse ? "mountReuse" : "live");
       }
+    });
+
+    it("tells the core on each connection whether the server reads the values of called instances", () => {
+      const f = fixture();
+      const welcome = (offers: ("base" | "called-values")[]) => ({
+        kind: "welcome" as const,
+        offers,
+        principal: "viewer",
+        expires: 1000n,
+        renewalNonce: empty,
+        retryWindowMs: 100n,
+        limits: { message: 100000, window: 100, eventsPerSecond: 10 },
+        token: empty,
+        serverSignature: empty,
+      });
+      const reconnect = (offers: ("base" | "called-values")[]) => {
+        f.transport.setConnected(false);
+        f.transport.welcome = welcome(offers);
+        f.transport.setConnected(true);
+        f.transport.receive(first(f.transport.subscriptions().at(-1)!, 1n));
+      };
+
+      f.show();
+      // A new core expects no offer.
+      expect(f.calledValues).toEqual([]);
+      reconnect(["base", "called-values"]);
+      expect(f.calledValues).toEqual([true]);
+      reconnect(["base", "called-values"]);
+      expect(f.calledValues).toEqual([true]);
+      // An earlier server can follow a later one.
+      reconnect(["base"]);
+      expect(f.calledValues).toEqual([true, false]);
+      expect(f.errors).toEqual([]);
     });
 
     it("delivers an unsolicited First without a mount reuse tag", () => {

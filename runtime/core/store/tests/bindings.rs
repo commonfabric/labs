@@ -75,6 +75,25 @@ fn refused<T: std::fmt::Debug>(result: Result<T>, reason: &str) {
 }
 
 #[test]
+fn a_configured_collection_excludes_only_other_top_level_instances_of_its_lineage() -> Result<()> {
+    let (_dir, mut store) = space();
+    let root = provider();
+    let sibling = instance(30, PROVIDER, None);
+    let child = instance(40, PROVIDER, Some(root.id));
+    for row in [root, consumer(), sibling, child] {
+        store.write(|w| w.create_instance(row, &BTreeMap::new()))?;
+    }
+    let mut reader = store.reader()?;
+    reader.read(|_| Ok(()))?;
+    reader.take_work();
+    let others = reader.read(|s| s.other_instance_owners(root.lineage, *root.id.as_bytes()))?;
+    assert_eq!(others, [*sibling.id.as_bytes()].into());
+    // The snapshot version and the sibling.
+    assert_eq!(reader.take_work().rows_read, 2);
+    Ok(())
+}
+
+#[test]
 fn the_order_of_two_visits_to_a_page_does_not_change_its_instance_reads() -> Result<()> {
     let (dir, mut store) = space();
     let cards = [consumer(), provider(), instance(30, PROVIDER, None)];

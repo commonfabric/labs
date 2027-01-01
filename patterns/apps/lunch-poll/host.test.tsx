@@ -26,7 +26,17 @@ export const voter =
         poll.select,
         ({ read }) => ({ option: read(poll.options)[0] }),
       ),
+      ben.sends(poll.reset, undefined).refused("handler"),
+      ben.sends(
+        poll.removeOption,
+        ({ read }) => ({ option: read(poll.options)[0] }),
+      ).refused("handler"),
       ben.sends(poll.claimHost, undefined),
+      ada.sends(poll.reset, undefined).refused("handler"),
+      ada.sends(
+        poll.removeOption,
+        ({ read }) => ({ option: read(poll.options)[0] }),
+      ).refused("handler"),
       ada.sends(poll.rename, { detail: { value: "Tea" } }).refused("handler"),
       ada.sees(poll.options, [{ title: "Miso" }]),
       ada.sees(poll.visits, []),

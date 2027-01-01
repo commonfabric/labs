@@ -158,7 +158,7 @@ pub(crate) struct Peer {
     pub session: Session,
     /// Whether the server holds this session itself ([`Self::detached`]).
     pub(super) detached: bool,
-    pub(super) columns: Arc<Mutex<super::application::SessionColumns>>,
+    pub(super) columns: Arc<Mutex<super::application::SessionValues>>,
     pub(super) reviews: Mutex<BTreeMap<String, super::gesture::ReviewNonce>>,
     pub(super) sent_calls: Mutex<super::application::SentCalls>,
     resolved: Mutex<crate::resolve::SessionIds>,
@@ -247,6 +247,15 @@ fn remember_refused(
 }
 
 impl Peer {
+    /// Whether this session received every identifier that `event` names.
+    pub(super) fn permits_event(&self, event: &crate::protocol::EventMessage) -> bool {
+        let partition = crate::exec_core::partition(self.session.principal);
+        self.ids
+            .lock()
+            .expect("session identifiers")
+            .permits(event, partition)
+    }
+
     /// The space `request` acts on, finding a subscription's in this
     /// session's own subscriptions, or `None` if it names none.
     pub(crate) fn space_of(&self, request: &Request) -> Option<Vec<u8>> {
@@ -1211,7 +1220,7 @@ impl Provisional {
                 && writer.direct()
                 && writer.access(live) == edit.role
                 && edit.role.is_some_and(Role::can_write)
-                && writer.ids.lock().unwrap().permits(&edit.message)
+                && writer.permits_event(&edit.message)
             {
                 setters.push(setter);
             }
@@ -3294,7 +3303,7 @@ impl Shared {
                 && !live.settled_event(peer, m, extensions.branch)?
                 && live.inspect_plan(peer, instance, |_, plan| {
                     let sender = peer.access(live) == Some(Role::Sender);
-                    let run = super::engine::invocation(live, peer, m, &self.policy, sender);
+                    let (run, _) = super::engine::invocation(live, peer, m, &self.policy, sender);
                     let verb = matches!(run, Some(super::engine::Invocation::Export(_)));
                     super::application::event_reads_home(plan, m.handler, verb)
                 }) == Some(true)
@@ -3423,6 +3432,10 @@ impl Shared {
                 _ => None,
             })
             .collect();
+        // Sample before opening the snapshot that resolves these handles.
+        let version = (candidates.len() > 1)
+            .then(|| super::application::Lease::version(live.core.store()))
+            .flatten();
         let external = if candidates.is_empty() {
             BTreeMap::new()
         } else {
@@ -3436,14 +3449,18 @@ impl Shared {
                 leases.remove(&target);
                 continue;
             }
-            let source = match &target {
-                Target::Wish { space, .. } => Some(*space),
-                Target::Handle(handle) => external
-                    .get(&commonfabric_core_ir::identity::Id::from_bytes(*handle))
-                    .map(|a| a.space),
+            let (space, address) = match &target {
+                Target::Wish { space, .. } => (*space, None),
+                Target::Handle(handle) => {
+                    let key = commonfabric_core_ir::identity::Id::from_bytes(*handle);
+                    let Some(at) = external.get(&key) else {
+                        continue;
+                    };
+                    (at.space, version.map(|version| (at.instance, version)))
+                }
             };
-            if let Some(source) = source.filter(|source| *source != id) {
-                leases.insert(target, source);
+            if space != id {
+                leases.insert(target, super::application::Lease { space, address });
             }
         }
         let mut next = Watchers::new();
@@ -3481,7 +3498,7 @@ impl Shared {
                     .lease
                     .targets()
                     .iter()
-                    .filter_map(|t| leases.get(t))
+                    .filter_map(|t| leases.get(t).map(|lease| &lease.space))
                     .chain(&read.upstream)
                 {
                     if trigger {
@@ -5443,6 +5460,9 @@ impl Shared {
             return Ok(());
         }
         let mut invocation = None;
+        // Routing and dispatch run under one space turn. Until the handler
+        // starts, the same press can use the plan resolved for this peer.
+        let mut event_plan = None;
         let mut upgraded = None;
         if branch.is_none()
             && let Request::View(message, options) = &request
@@ -5458,7 +5478,7 @@ impl Shared {
             };
             let session = match message {
                 ClientMessage::Event(event) if event.instance != live.instance => {
-                    invocation = super::engine::invocation(
+                    (invocation, event_plan) = super::engine::invocation(
                         live,
                         peer,
                         event,
@@ -5503,12 +5523,15 @@ impl Shared {
                             }
                         }
                     }
-                    if !matches!(invocation, Some(super::engine::Invocation::Export(_))) {
+                    if !matches!(invocation, Some(super::engine::Invocation::Export(_)))
+                        && let Some(plan) = &event_plan
+                    {
                         upgraded = super::engine::upgraded_plan(
                             live,
                             peer,
                             event,
                             &self.policy,
+                            plan,
                             invocation.is_some(),
                         )?;
                     }
@@ -6597,7 +6620,7 @@ impl Shared {
                 if branch.is_none()
                     && m.plan.is_some()
                     && !mounted_input
-                    && !peer.ids.lock().unwrap().permits(m)
+                    && !peer.permits_event(m)
                     && (!hidden()
                         && live
                             .reader
@@ -6628,7 +6651,7 @@ impl Shared {
                             live,
                             peer,
                             m,
-                            target,
+                            (target, event_plan),
                             &self.policy,
                             &effects,
                         )?,
@@ -6763,7 +6786,10 @@ impl Shared {
                 };
                 // The frame settles the event together with its values, and the
                 // page then passes over the plain answer (CLIENT-54).
-                let kept = committed.and_then(|r| Some((r, self.answers.find(&asked)?)));
+                let kept = committed.and_then(|r| {
+                    let kept = self.answers.find(&asked)?;
+                    Some((r, kept.for_session(&peer.verified)))
+                });
                 if let Some((receipt, kept)) = kept {
                     slot.update(|live| live.answer_again(peer, kept, receipt))?;
                     if let Some(bytes) = settled {
@@ -13324,7 +13350,7 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
                 plan: Some(opening.plan_hash),
                 ..setter_message(1, "item")
             })?;
-            assert_eq!(peer.columns.lock().unwrap().len(), 1);
+            assert_eq!(peer.columns.lock().unwrap().columns.len(), 1);
             invoke(crate::protocol::EventMessage {
                 space: id.to_vec(),
                 instance: space.to_vec(),
@@ -13335,7 +13361,7 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
                 .unwrap(),
                 ..setter_message(2, "")
             })?;
-            assert!(peer.columns.lock().unwrap().is_empty());
+            assert!(peer.columns.lock().unwrap().columns.is_empty());
             Ok(())
         })
     }
@@ -16971,6 +16997,7 @@ export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
                 },
                 target: look.then_some(Target::Refresh),
                 causes: Default::default(),
+                spare_values: Default::default(),
                 session_values: TabValues {
                     fields: look
                         .then(|| ((session.clone(), open), value))
@@ -21481,20 +21508,15 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 let branched = Some(branch);
                 (live, _, _) =
                     live.application_event(author, &message, &shared.policy, &effects, branched)?;
-                let (application, generation) = (&mut live.application, live.generation);
-                let report = live
-                    .core
-                    .merge_branch(merger.session, branch, now, |input| match input {
-                        Replay::Event(store, event) => application.replay(
-                            &live.notes,
-                            store,
-                            merger,
-                            event,
-                            (branch, generation),
-                            &shared.policy,
-                        ),
-                        _ => panic!("The branch has one event"),
-                    })
+                let mut merge = live.core.begin_merge(merger.session, branch, now).unwrap();
+                while let Some(mut replay) = merge.next(&mut live, |l| &mut l.core).unwrap() {
+                    let (live, step) = replay.parts();
+                    assert!(matches!(step.input(&mut live.core), Ok(Replay::Event(..))));
+                    let result = live.replay(merger, step, branch, &shared.policy);
+                    replay.record(result).unwrap();
+                }
+                let report = merge
+                    .finish(&mut live.core, commonfabric_core_store::schema::Value::Unit)
                     .unwrap();
                 let [(_, EventOutcome::Invocation { applied: true, .. })] = &report.outcomes[..]
                 else {
@@ -29362,6 +29384,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     target: None,
                     causes: Default::default(),
                     session_values: Default::default(),
+                    spare_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
                     provenance: Default::default(),
