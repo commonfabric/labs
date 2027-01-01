@@ -234,6 +234,7 @@ async fn a_bound_unexported_open_handler_uses_its_directory_mount() {
 import {pattern,handler,open,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
 type State={rooms:Default<{title:string}[],[]>};
 const add=handler<void,State>((_,s)=>{
+ if(s.rooms.length===1)return;
  s.rooms.push({title:"Room"});
  const room=s.rooms.at(-1);
  if(room===undefined)throw new Error("Room absent");
@@ -264,6 +265,15 @@ export const Board=pattern((s:PatternState<State>)=>({
     };
     assert!(
         matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{result:call::Shown::Value(call::Value::Ref(_)),..})),
+        "{frame:?}"
+    );
+    // The second event returns before the `open`.
+    bump(&mut browser, hash, handler, 9).await;
+    let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+        panic!()
+    };
+    assert!(
+        matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{result:call::Shown::Value(call::Value::Unit),..})),
         "{frame:?}"
     );
     drop(browser);
@@ -454,7 +464,7 @@ async fn private_draft_sends_zero_peer_frames_before_the_next_public_edit() {
     edit.arguments.clear();
     let relation = lock.relations.active["entry#Board/PerSession"];
     let partition = u32::from_le_bytes(installed::id(1)[..4].try_into().unwrap()).max(1);
-    edit.session_values.insert(
+    edit.session_values.fields.insert(
         (
             client::session_key(author.instance, RelationId(relation), partition),
             FieldId(lock.fields[&relation].active["draft"]),
@@ -606,6 +616,7 @@ async fn delegation_then_row_write_advances_the_attached_browser() {
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     });
     owner
         .send(Message::Binary(record.encode().unwrap().into()))
@@ -886,6 +897,7 @@ async fn a_reviewed_role_grant_changes_the_open_peers_view() {
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     });
     admin
         .send(Message::Binary(message.encode().unwrap().into()))

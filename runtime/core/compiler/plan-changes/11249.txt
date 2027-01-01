@@ -1,0 +1,1 @@
+A changed interface needs no decision about its name in the lock.

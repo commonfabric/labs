@@ -1,7 +1,9 @@
 #![cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
 
 use commonfabric_core_identity::{SigningKey, session_anchor, sha256, space_digest};
-use commonfabric_core_kernel::trusted::interaction::{Binding, Delivery, Refusal, Verifier};
+use commonfabric_core_kernel::trusted::interaction::{
+    Binding, Delivery, Refusal, Review, Verifier,
+};
 use commonfabric_core_protocol::{interaction::*, session::Control};
 use serde_json::Value;
 
@@ -201,8 +203,49 @@ fn c1_interactions() {
                     })
                     .is_err()
                 );
+                if c["name"] == "recover" {
+                    assert!(msg.verify(&verifier, key, [1; 32], [3; 32], None).is_err());
+                    assert!(msg.verify(&verifier, key, [0; 32], [4; 32], None).is_err());
+                    for handler in [1, 2, 4, 5] {
+                        let mut changed = msg.clone();
+                        let Body::Invoke(Invocation {
+                            action: Action::Event(event),
+                            ..
+                        }) = &mut changed.body
+                        else {
+                            panic!("expected a recovery");
+                        };
+                        event.target.handler = handler;
+                        let payload = changed.payload(anchor, None, sha256).unwrap();
+                        changed.signature = signer.try_sign_cose(&payload).unwrap().to_vec();
+                        assert!(
+                            changed
+                                .verify(&verifier, key, [0; 32], [3; 32], None)
+                                .is_err()
+                        );
+                    }
+                }
                 if c["name"] == "space" {
                     assert!(msg.verify(&verifier, key, [1; 32], [3; 32], None).is_err());
+                    let mut other = msg.clone();
+                    let Body::Invoke(Invocation {
+                        action: Action::Event(event),
+                        ..
+                    }) = &mut other.body
+                    else {
+                        panic!("expected a space event");
+                    };
+                    let Authority::Space(act) = &mut event.authority else {
+                        panic!("expected a signed act");
+                    };
+                    act.act.space[0] ^= 1;
+                    let payload = other.payload(anchor, None, sha256).unwrap();
+                    other.signature = signer.try_sign_cose(&payload).unwrap().to_vec();
+                    assert!(
+                        other
+                            .verify(&verifier, key, [0; 32], [3; 32], None)
+                            .is_err()
+                    );
                 }
                 let mut changed = msg.clone();
                 changed.signature[0] ^= 1;
@@ -211,6 +254,24 @@ fn c1_interactions() {
                         .verify(&verifier, key, [0; 32], [3; 32], target.as_ref())
                         .is_err()
                 );
+                // A statement that nobody signed does not pass as signed.
+                let mut stated = msg.clone();
+                if let Body::Invoke(Invocation {
+                    action: Action::Event(e),
+                    ..
+                }) = &mut stated.body
+                {
+                    e.statement.push(1);
+                    assert!(
+                        stated
+                            .verify(&verifier, key, [0; 32], [3; 32], target.as_ref())
+                            .is_err()
+                    );
+                    if stated.encode().is_ok() {
+                        let bytes = stated.encode().unwrap();
+                        assert_eq!(Signed::decode(&bytes).unwrap(), stated);
+                    }
+                }
                 if let Body::Invoke(Invocation {
                     action: Action::Event(e),
                     ..
@@ -227,14 +288,23 @@ fn c1_interactions() {
                     let delivery = Delivery {
                         expected: r,
                         rendered_at_ms: 100,
-                        validity_ms: 10,
+                        valid_until_ms: 110,
                         acts_for: false,
                     };
-                    let check = |review, now, b: &Binding<'_>| {
+                    let check = |review: &Review, now, b: &Binding<'_>| {
                         delivery.check(review, now, std::slice::from_ref(b), sha256)
                     };
+                    assert_eq!(check(r, 99, &b), Err(Refusal::Invalid));
+                    assert_eq!(check(r, 100, &b), Ok(()));
                     assert_eq!(check(r, 110, &b), Ok(()));
                     assert_eq!(check(r, 111, &b), Err(Refusal::StaleRender));
+                    if c["name"] == "review-without-acts" {
+                        assert!(r.acts.is_empty());
+                    } else {
+                        let mut altered = r.clone();
+                        altered.acts[0].space[0] ^= 1;
+                        assert_eq!(check(&altered, 110, &b), Err(Refusal::Invalid));
+                    }
                     let mut changed = r.clone();
                     changed.render_seq += 1;
                     assert_eq!(check(&changed, 110, &b), Err(Refusal::Invalid));
@@ -287,6 +357,7 @@ fn call_18_restore_evidence_and_settled_stale_render() {
         disposition: Disposition::Refused {
             reason: Reason::new(ReasonClass::StaleRender),
         },
+        not_kept: vec![],
         observation: None,
     });
     for state in [
@@ -309,4 +380,94 @@ fn call_18_restore_evidence_and_settled_stale_render() {
     let gap = invalid.len() - 8;
     invalid[gap..].copy_from_slice(&6u64.to_le_bytes());
     assert!(Settled::decode(&invalid).is_none());
+}
+
+fn invocation(authority: Authority, owning_row: Option<[u8; 32]>) -> Signed {
+    Signed {
+        request_id: 1,
+        session_slot: 0,
+        space: vec![12; 1952],
+        body: Body::Invoke(Invocation {
+            branch: None,
+            client_event_id: vec![1; 16],
+            event_seq: 1,
+            created_at_ms: 42,
+            action: Action::Event(Box::new(Event {
+                target: Target {
+                    instance: [2; 32],
+                    handler: 3,
+                    owning_row,
+                },
+                plan_hash: [4; 32],
+                after_burst_id: None,
+                sealed_burst: None,
+                arguments: vec![],
+                dependencies: vec![],
+                session_scope_values: vec![],
+                authority,
+                statement: vec![],
+            })),
+        }),
+        signature: vec![0; 3309],
+    }
+}
+
+#[test]
+fn a_verb_signature_binds_the_export_and_its_owning_row() {
+    let signer = SigningKey::from_seed(&[7; 32]);
+    let verifier = Verifier {
+        anchor: [8; 32],
+        slot: 0,
+        space_digest: space_digest(&[12; 1952]),
+    };
+    let verify =
+        |message: &Signed| message.verify(&verifier, signer.public_key(), [0; 32], [0; 32], None);
+    for row in [None, Some([5; 32])] {
+        let mut call = invocation(Authority::Export, row);
+        let payload = call.payload(verifier.anchor, None, sha256).unwrap();
+        call.signature = signer.try_sign_cose(&payload).unwrap().to_vec();
+        let received = Signed::decode(&call.encode().unwrap()).unwrap();
+        assert_eq!(received, call);
+        verify(&received).unwrap();
+
+        for mut changed in [
+            invocation(Authority::Ordinary, row),
+            invocation(Authority::Export, Some([6; 32])),
+        ] {
+            changed.signature.clone_from(&call.signature);
+            assert!(verify(&changed).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_verb_call_neither_follows_nor_seals_a_burst() {
+    let burst = SealedBurst::Live(LiveBurst {
+        burst_slot: 1,
+        burst_id: [2; 16],
+        after_burst_id: None,
+        plan_hash: [4; 32],
+        created_at_ms: 40,
+        to_seq: 1,
+        chain_head: [5; 32],
+    });
+    for (after, seal) in [(Some([2; 16]), None), (None, Some(burst))] {
+        let mut message = invocation(Authority::Ordinary, Some([6; 32]));
+        let Body::Invoke(Invocation {
+            action: Action::Event(event),
+            ..
+        }) = &mut message.body
+        else {
+            unreachable!()
+        };
+        event.after_burst_id = after;
+        event.sealed_burst = seal;
+        let mut bytes = message.encode().unwrap();
+        // The authority tag immediately precedes the signature and empty
+        // trailing field list.
+        let tag = bytes.len() - 4 - message.signature.len() - 1;
+        assert_eq!(bytes[tag], 0);
+        bytes[tag] = 4;
+        assert!(Signed::decode(&bytes).is_err());
+    }
 }

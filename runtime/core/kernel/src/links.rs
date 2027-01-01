@@ -4,8 +4,9 @@ use crate::{Atom, ExternalIngest, IntegrityAtom, Label, within_ceiling};
 
 pub const DIRECT_EVENT: &str = "cf:direct-event";
 
-/// Marks an unchanged control value for local link
-/// release. The empty digest keeps this marker outside every integrity floor.
+/// Marks a text that a person entered into a control, for local link release.
+/// The text keeps it as long as it stays as they wrote it (§8.7.2). The empty
+/// digest keeps this marker outside every integrity floor.
 pub fn direct_event(sender: String) -> IntegrityAtom {
     IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
         channel: DIRECT_EVENT.into(),
@@ -28,7 +29,7 @@ pub fn is_direct_event(atom: &IntegrityAtom) -> bool {
 /// checked that the viewer may read the address.
 ///
 /// Following a link releases that the link was there, so the labels of its row
-/// and its view do not count. An address that a person entered, unchanged, is
+/// and its view do not count. An address that a person entered is
 /// released by each person whom every limit on it names. A constant of the plan
 /// needs labels that admit everyone. An address that code composed is refused,
 /// also where its labels admit everyone, because a value of a private space has
@@ -55,12 +56,53 @@ fn opens_a_program(url: &str) -> bool {
 }
 
 /// Each limit offers `person` as one of its readers.
-fn may_lift(label: &Label, person: &str) -> bool {
+pub(crate) fn may_lift(label: &Label, person: &str) -> bool {
     label.confidentiality.iter().all(|clause| {
         clause
             .iter()
             .any(|atom| matches!(atom, Atom::User(name) if name == person))
     })
+}
+
+/// Checks whether a page may open the instance that a reference names without
+/// an act of the person. `people` are those who can see who opened it. `None`
+/// means that nobody can.
+///
+/// Opening tells `people` that the page had the reference. `labels` are those of
+/// the reference, of the row that holds it, and of each condition that chose it.
+/// `people` must be permitted to read all of them.
+pub fn may_open(labels: &[Label], people: Option<&Label>) -> bool {
+    people.is_none_or(|people| labels.iter().all(|label| within_ceiling(label, people)))
+}
+
+#[test]
+fn a_part_opens_if_those_who_see_it_may_read_every_label() {
+    let public = Label::default();
+    let readers = |names: &[&str]| Label {
+        confidentiality: vec![
+            names
+                .iter()
+                .map(|n| crate::Atom::User((*n).into()))
+                .collect(),
+        ],
+        ..Label::default()
+    };
+    let (alice, both) = (readers(&["did:alice"]), readers(&["did:alice", "did:bob"]));
+    let private = std::slice::from_ref(&alice);
+    // Nobody sees who opens it, so no label matters.
+    assert!(may_open(private, None));
+    assert!(may_open(&[], Some(&public)));
+    assert!(may_open(private, Some(&alice)));
+    assert!(may_open(std::slice::from_ref(&both), Some(&alice)));
+    for people in [&both, &public] {
+        assert!(!may_open(private, Some(people)));
+        for mixed in [
+            [public.clone(), alice.clone()],
+            [alice.clone(), public.clone()],
+        ] {
+            assert!(!may_open(&mixed, Some(people)));
+        }
+    }
 }
 
 #[test]

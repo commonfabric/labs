@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     fs, io,
     os::unix::fs::MetadataExt,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use harness_loop::Fault;
@@ -21,10 +21,6 @@ pub(super) struct Mounts {
     pub entries: Vec<Mount>,
     hidden: Vec<String>,
     work: PathBuf,
-}
-
-fn clean(path: &Path) -> bool {
-    path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 /// Rejects shared host subtrees before either the shell or a file tool
@@ -59,7 +55,7 @@ fn disjoint(entries: &[Mount]) -> Result<(), Fault> {
 pub(super) fn masks(entries: &[Mount], hidden: &[String]) -> Result<Vec<PathBuf>, Fault> {
     let mut masked = Vec::new();
     for name in hidden {
-        let (mount, rest) = locate(entries, Path::new(name))
+        let (mount, rest) = Mount::locate(entries, Path::new(name))
             .ok_or_else(|| config("A mask must be inside a mount."))?;
         if rest == Path::new("") {
             return Err(config("A mask covers a mount."));
@@ -93,8 +89,8 @@ impl Mounts {
         for mount in &mut entries {
             let target = Path::new(&mount.target);
             let source = Path::new(&mount.source);
-            if !clean(target)
-                || !clean(source)
+            if !Mount::clean(target)
+                || !Mount::clean(source)
                 || target == Path::new("/")
                 || !targets.insert(target.to_owned())
                 || [
@@ -126,7 +122,7 @@ impl Mounts {
         entries.sort_by_key(|m| Path::new(&m.target).components().count());
         let masked = masks(&entries, hidden)?;
         let cwd = profile.working_directory.clone();
-        let (mount, rest) = locate(&entries, Path::new(&cwd))
+        let (mount, rest) = Mount::locate(&entries, Path::new(&cwd))
             .ok_or_else(|| config("The working directory must be inside a mount."))?;
         let host = Path::new(&mount.source).join(rest);
         if !host.is_dir()
@@ -148,14 +144,7 @@ impl Mounts {
 
     /// A file tool receives an absolute path and the one root it can walk.
     pub fn file(&self, name: &str, change: bool) -> Option<(&Mount, PathBuf)> {
-        let path = Path::new(&self.cwd).join(name);
-        let (mount, rest) = locate(&self.entries, &path)?;
-        if rest == Path::new("") || (change && !mount.writable) || name.contains('\0') {
-            return None;
-        }
-        // Remove redundant separators and current-directory components
-        // after locate has excluded every parent traversal.
-        Some((mount, path.components().collect()))
+        Mount::file(&self.entries, &self.cwd, name, change)
     }
 
     /// A hidden directory must disappear from listings too. Build its
@@ -187,16 +176,6 @@ impl Mounts {
         }
         Ok(binds)
     }
-}
-
-fn locate<'a, 'b>(entries: &'a [Mount], path: &'b Path) -> Option<(&'a Mount, &'b Path)> {
-    if !clean(path) {
-        return None;
-    }
-    entries
-        .iter()
-        .filter_map(|m| path.strip_prefix(&m.target).ok().map(|rest| (m, rest)))
-        .max_by_key(|(m, _)| Path::new(&m.target).components().count())
 }
 
 fn project(

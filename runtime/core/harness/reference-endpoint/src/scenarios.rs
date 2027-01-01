@@ -30,7 +30,6 @@ use serde_json::{Value, json};
 
 use crate::Result;
 
-const SHOP: &str = "did:key:z6MkShop";
 const WAIT: Duration = Duration::from_secs(120);
 
 fn require(condition: bool, problem: &'static str) -> Result<()> {
@@ -48,16 +47,16 @@ fn connect(address: &Address) -> EndpointAddress {
     }
 }
 
-fn profile(address: &Address, secret: &str, space: &str, tools: &[&str]) -> Result<Profile> {
+fn profile(address: &Address, secret: &str, tools: &[&str]) -> Result<Profile> {
     let mut profile: Value =
         serde_json::from_str(include_str!("../../kit/scenarios/profiles/base.json"))?;
     profile["model"]["model"] = json!("example-small");
     profile["attachments"] = json!({"media_types":["image/png"],"max_bytes":1048576});
     profile["providers"] = json!([{
         "name":"bakery", "required":true, "trust":"mediator", "tools":tools,
-        "source":{"tool_endpoint":{
+        "source":{"tool_endpoint":{ "recipient":"deployment",
             "connect": connect(address), "secret":{"value":secret},
-            "spaces":[space], "caller":{"shop":"north"}
+            "caller":{"shop":"north"}
         }}
     }]);
     Ok(serde_json::from_value(profile)?)
@@ -357,7 +356,7 @@ fn credentials(target: &Address, secret: &str) -> Result<()> {
         (target, wrong, "authority"),
         (&remote, "unused-token", "configuration"),
     ] {
-        let profile = profile(address, token, SHOP, &["list_flavors"])?;
+        let profile = profile(address, token, &["list_flavors"])?;
         let Err(error) = Run::open(&profile, vec![]) else {
             return Err("Invalid session accepted.".into());
         };
@@ -366,7 +365,7 @@ fn credentials(target: &Address, secret: &str) -> Result<()> {
             "Unexpected session refusal.",
         )?;
     }
-    let profile = profile(target, secret, SHOP, &["list_flavors"])?;
+    let profile = profile(target, secret, &["list_flavors"])?;
     let ran =
         Run::start(&profile, vec![call("list_flavors")], false)?.finish(secret, "run-completed")?;
     ran.shown("list_flavors", "rye, spelt")?;
@@ -376,14 +375,14 @@ fn credentials(target: &Address, secret: &str) -> Result<()> {
     require(
         entry["name"] == "bakery"
             && endpoint["connect"] == json!(connect(target))
-            && endpoint["spaces"] == json!([SHOP])
+            && endpoint["recipient"] == "deployment"
             && endpoint["secret"] == json!({"digest":Digest::of(secret.as_bytes())}),
-        "Snapshot does not identify the endpoint, admitted spaces and secret digest.",
+        "Snapshot does not identify the endpoint, recipient and secret digest.",
     )
 }
 
 fn resources(target: &Address, secret: &str) -> Result<()> {
-    let profile = profile(target, secret, SHOP, &["place_order", "show_sample"])?;
+    let profile = profile(target, secret, &["place_order", "show_sample"])?;
     let ran = Run::start(
         &profile,
         vec![call("place_order"), call("show_sample")],
@@ -436,7 +435,7 @@ enum Decision {
 fn pending(target: &Address, secret: &str, decision: Decision) -> Result<()> {
     let cancel = matches!(decision, Decision::Cancel);
     let observed = Observer::new(target)?;
-    let profile = profile(observed.server.address(), secret, SHOP, &["confirm_order"])?;
+    let profile = profile(observed.server.address(), secret, &["confirm_order"])?;
     let mut run = Run::start(&profile, vec![call("confirm_order")], cancel)?;
     let id = observed.wait_for_get()?;
     // The first GET can arrive before the store publishes the status
@@ -483,18 +482,9 @@ fn pending(target: &Address, secret: &str, decision: Decision) -> Result<()> {
 }
 
 fn handles(target: &Address, secret: &str) -> Result<()> {
-    for (space, tool, class) in [
-        ("did:key:z6MkOther", "read_order", Some("space")),
-        (SHOP, "read_recipe", Some("handle")),
-        (SHOP, "read_order", None),
-    ] {
+    for (tool, class) in [("read_recipe", Some("handle")), ("read_order", None)] {
         let observed = Observer::new(target)?;
-        let profile = profile(
-            observed.server.address(),
-            secret,
-            space,
-            &["find_order", tool],
-        )?;
+        let profile = profile(observed.server.address(), secret, &["find_order", tool])?;
         let read = json!({
             "capture":[{"name":"order","output_of":0,"after":"order ","until":" found"}],
             "respond":{"message":{"calls":[{"tool":tool,"input":{"item":"{{capture.order}}"}}]}}

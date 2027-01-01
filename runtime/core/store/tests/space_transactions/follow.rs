@@ -605,8 +605,6 @@ fn publication_keeps_history_across_deprecation_and_changes_publisher_only_by_ha
         sinks: vec![(1, 3)],
         verbs: vec![(2, 4)],
     };
-    assert_eq!(map.paired_sink(1), Some(3));
-    assert_eq!(map.paired_sink(2), None);
     assert_eq!(map.paired_verb(2), Some(4));
     assert_eq!(map.paired_verb(1), None);
     let deprecate = |map| {
@@ -766,7 +764,6 @@ fn release_schema_needs_the_same_transaction_and_the_exact_signed_plan() {
         digest,
         restored_position: None,
         migration: None,
-        evidence: None,
     };
     for attempt in 0..3 {
         let admission = fresh(&mut store, OWNER, 11, 2 + attempt);
@@ -862,33 +859,94 @@ fn reference_registration_and_scoped_follow_commit_together() {
     assert_eq!(store.list_standing_follows().unwrap().len(), 1);
 }
 
+/// FOLLOW-24. A comparison without a number gets one more attempt. Each
+/// server can still read its own record after the other writes a refusal.
 #[test]
-fn automatic_refusal_is_local_to_one_follow_and_release_across_restart() {
+fn a_refusal_without_a_comparison_survives_a_retry_by_a_new_server() {
     use commonfabric_core_store::space::follow::Refusal;
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("space.sqlite");
     let mut store = Store::open(&path).unwrap();
     owner(&mut store);
     let id = follow(&mut store);
+    let release = [4u8; 32];
+    drop(store);
+
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE release_refusals(
+            follow_id BLOB PRIMARY KEY, release BLOB, reason TEXT,
+            changes BLOB, difference BLOB) WITHOUT ROWID",
+    )
+    .unwrap();
+    let write = "INSERT OR REPLACE INTO release_refusals VALUES(?,?,?,NULL,NULL)";
+    db.execute(write, rusqlite::params![id, release, "earlier"])
+        .unwrap();
+    drop(db);
+
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.release_refusal(id, release, 1).unwrap().is_none());
+    let refusal = Refusal {
+        reason: "current".into(),
+        changes: None,
+        difference: None,
+    };
+    store.refuse_release(id, release, 1, refusal).unwrap();
+    drop(store);
+
+    let db = Connection::open(&path).unwrap();
+    let read = "SELECT reason FROM release_refusals WHERE follow_id=? AND release=?";
+    let reason: String = db.query_row(read, [id, release], |r| r.get(0)).unwrap();
+    assert_eq!(reason, "earlier");
+    db.execute(write, rusqlite::params![id, release, "retry"])
+        .unwrap();
+    drop(db);
+    let store = Store::open(&path).unwrap();
+    let refusal = store.release_refusal(id, release, 1).unwrap().unwrap();
+    assert_eq!(refusal.reason, "current");
+}
+
+#[test]
+fn a_refusal_holds_for_one_follow_and_release_until_a_later_comparison() {
+    use commonfabric_core_store::space::follow::Refusal;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("space.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    owner(&mut store);
+    let id = follow(&mut store);
+    let refusal = |reason: &str| Refusal {
+        reason: reason.into(),
+        changes: Some(vec![1]),
+        difference: Some(vec![2]),
+    };
     store
-        .refuse_release(
-            id,
-            [4; 32],
-            Refusal {
-                reason: "guard".into(),
-                changes: Some(vec![1]),
-                difference: Some(vec![2]),
-            },
-        )
+        .refuse_release(id, [4; 32], 2, refusal("guard"))
         .unwrap();
     drop(store);
-    let store = Store::open(&path).unwrap();
-    assert!(store.release_refusal(id, [5; 32]).unwrap().is_none());
-    assert!(store.release_refusal([3; 32], [4; 32]).unwrap().is_none());
-    let r = store.release_refusal(id, [4; 32]).unwrap().unwrap();
-    assert_eq!(r.reason, "guard");
-    assert_eq!(r.changes, Some(vec![1]));
-    assert_eq!(r.difference, Some(vec![2]));
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.release_refusal(id, [5; 32], 2).unwrap().is_none());
+    assert!(
+        store
+            .release_refusal([3; 32], [4; 32], 2)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.release_refusal(id, [4; 32], 3).unwrap().is_none());
+    // A server that went back to an earlier version keeps the refusal too.
+    for comparison in [1, 2] {
+        let r = store
+            .release_refusal(id, [4; 32], comparison)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.reason, "guard");
+        assert_eq!(r.changes, Some(vec![1]));
+        assert_eq!(r.difference, Some(vec![2]));
+    }
+    store
+        .refuse_release(id, [4; 32], 3, refusal("again"))
+        .unwrap();
+    let r = store.release_refusal(id, [4; 32], 3).unwrap().unwrap();
+    assert_eq!(r.reason, "again");
     assert!(store.list_upgrade_records(id).unwrap().is_empty());
 }
 
@@ -1169,6 +1227,7 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
                 evidence: None,
                 admitted_at_ms: 100,
                 random_seed: [0; 32],
+                provenance: None,
             },
             overlay,
         )
@@ -1188,30 +1247,18 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
     call.review = Some(evidence);
     call.arguments_digest = digest;
     submit(&mut store, &call, |tx| {
-        let review = Review {
-            role: Role::Writer,
-            addressee: None,
-            max_uses: 2,
-            expires_at_ms: 200,
-            shows_member_access: true,
-            space_name: None,
-            inviter_name: None,
-        };
         tx.invite(
-            Issue {
-                issuer: OWNER,
-                acts_for: false,
+            permit(SpaceVerb::Invite(Invite {
                 id: INV,
-                role: review.role,
+                role: Role::Writer,
                 addressee: None,
                 max_uses: 2,
                 expires_at_ms: 200,
-                note: "Join us".into(),
+                note: "Join us",
                 space_name: None,
                 inviter_name: None,
-                reviewed: Some(review),
-            },
-            Some(digest),
+                secret: Some(SECRET),
+            })),
             Settings {
                 invitation_by_secret: true,
                 max_lifetime_ms: 200,
@@ -1343,7 +1390,6 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
                 digest: signed.digest().unwrap(),
                 restored_position: None,
                 migration: Some(&migration),
-                evidence: None,
             },
         )?;
         Ok(Value::Unit.into())

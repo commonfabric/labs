@@ -18,6 +18,37 @@
         {
           "additionalProperties": false,
           "properties": {
+            "caveat": {
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "source": {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 32,
+                  "minItems": 32,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "kind",
+                "source"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "caveat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "service": {
               "type": "string"
             }
@@ -748,7 +779,7 @@
       "oneOf": [
         {
           "const": "gate",
-          "description": "The gate: whether a call that is not a read has the authority of a direct command (AGENT-30).",
+          "description": "Whether the recipient may receive the inputs and a direct command authorizes the outside change (AGENT-30, AGENT-56).",
           "type": "string"
         },
         {
@@ -758,7 +789,7 @@
         },
         {
           "const": "destination",
-          "description": "Whether the conversation's label flows to the label of a destination outside the deployment (AGENT-56).",
+          "description": "Whether the recipient may receive the outgoing content (AGENT-56).",
           "type": "string"
         }
       ]
@@ -1371,6 +1402,17 @@
             "$ref": "#/$defs/ComparedLabel"
           },
           "type": "array"
+        },
+        "recipient": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recipient"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who receives the outgoing content, for a destination decision."
         }
       },
       "type": "object"
@@ -1932,7 +1974,7 @@
         },
         {
           "const": "enforce-strict",
-          "description": "Every observation and every change requires its evidence.",
+          "description": "Enforces the checks and refuses unvouched providers.",
           "type": "string"
         }
       ]
@@ -2988,6 +3030,17 @@
           ],
           "description": "The value it names, where the session holds the value itself."
         },
+        "initial": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HandleInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The original input when its label has since changed."
+        },
         "referent": {
           "$ref": "#/$defs/Referent",
           "description": "What it names."
@@ -3002,6 +3055,23 @@
         "referent",
         "source"
       ],
+      "type": "object"
+    },
+    "HandleInput": {
+      "description": "What a request or a parent supplied before a later return changed the handle's label. An absent label means the input was incomplete.",
+      "properties": {
+        "label": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Label"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The label supplied with the handle, if known."
+        }
+      },
       "type": "object"
     },
     "HandleSource": {
@@ -3550,7 +3620,7 @@
         },
         {
           "const": "destination",
-          "description": "The label of a destination.",
+          "description": "The destination label in events through revision 7.",
           "type": "string"
         }
       ]
@@ -4384,6 +4454,37 @@
         }
       ]
     },
+    "OutcomePart": {
+      "description": "A part whose content can be withheld without hiding its existence.",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/PartPlace",
+          "description": "Where this part appears."
+        },
+        "label": {
+          "description": "Index in the outcome's label table.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatedOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The source of this part, when it differs from the enclosing source."
+        }
+      },
+      "required": [
+        "at",
+        "label"
+      ],
+      "type": "object"
+    },
     "Owed": {
       "description": "Something a run owes before it may end (AGENT-15), as a tool's descriptor declares it and as a record names it. A profile declares it as a `ProfileOwed`.",
       "oneOf": [
@@ -4454,6 +4555,39 @@
         "call"
       ],
       "type": "object"
+    },
+    "PartPlace": {
+      "description": "A JSON Pointer into the fields or the position of a span in the text.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A whole field, including the fields inside it.",
+          "properties": {
+            "field": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "field"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One span, before substitution and cutting.",
+          "properties": {
+            "text": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "PassedValue": {
       "description": "A value the session holds and its model may not be shown, which a call passes by its handle (AGENT-38). A referent of the value is written `[reference]` in its text.",
@@ -4953,7 +5087,7 @@
       "oneOf": [
         {
           "const": "direct-command",
-          "description": "A command a person gave. Only this role can authorize a call that changes something, and only with accepted evidence.",
+          "description": "A command a person gave. With accepted evidence it can authorize an outside change.",
           "type": "string"
         },
         {
@@ -5283,6 +5417,21 @@
         }
       ]
     },
+    "Recipient": {
+      "description": "Who can read what a tool receives (AGENT-56).",
+      "oneOf": [
+        {
+          "const": "deployment",
+          "description": "Only the configured service. Later requests cannot recover the input.",
+          "type": "string"
+        },
+        {
+          "const": "everyone",
+          "description": "Anyone who may see the input or retrieve it later.",
+          "type": "string"
+        }
+      ]
+    },
     "RecordedPart": {
       "description": "One part of a prompt as the harness recorded it.",
       "oneOf": [
@@ -5513,6 +5662,166 @@
       },
       "required": [
         "message"
+      ],
+      "type": "object"
+    },
+    "ReportedSource": {
+      "description": "A source that the model of a run was shown, with the calls that read it.",
+      "oneOf": [
+        {
+          "description": "Rows of a query.",
+          "properties": {
+            "address": {
+              "description": "The query's address.",
+              "type": "string"
+            },
+            "before": {
+              "description": "How many rows earlier results of the same read showed.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "input": {
+              "description": "The input it was given."
+            },
+            "kind": {
+              "const": "query",
+              "type": "string"
+            },
+            "more": {
+              "description": "Whether rows follow that neither this result nor an earlier one shows.",
+              "type": "boolean"
+            },
+            "position": {
+              "description": "The position of the space's log that the rows were read at. Absent where the tool does not know it, or read rows at several.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "rows": {
+              "description": "How many rows this result holds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "user_position": {
+              "description": "The position of the reader's own log in that space, where the query read rows of it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "address",
+            "before",
+            "rows",
+            "more"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A page of the web.",
+          "properties": {
+            "digest": {
+              "$ref": "#/$defs/Digest",
+              "description": "The digest of what was read."
+            },
+            "kind": {
+              "const": "page",
+              "type": "string"
+            },
+            "url": {
+              "description": "The URL that answered.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url",
+            "digest"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A file.",
+          "properties": {
+            "digest": {
+              "$ref": "#/$defs/Digest",
+              "description": "The digest of the file."
+            },
+            "kind": {
+              "const": "file",
+              "type": "string"
+            },
+            "path": {
+              "description": "The file's path, as the tool's input names it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "digest"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "calls": {
+          "description": "The calls, in the order of their outcomes.",
+          "items": {
+            "$ref": "#/$defs/CallId"
+          },
+          "type": "array"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Label"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The label of what the harness showed, including the visible parts. Absent when neither the view nor any visible part has a label."
+        },
+        "whole": {
+          "description": "Whether the view shows all of it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "whole",
+        "calls"
+      ],
+      "type": "object"
+    },
+    "ReportedSources": {
+      "description": "What a run read, apart from its children, each of which has a report of its own.",
+      "properties": {
+        "left_out": {
+          "description": "How many more reads of a source there were. The events hold them.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "listed": {
+          "description": "The sources, in the order in which they were first read. A source that was read again at the same revision is listed once.",
+          "items": {
+            "$ref": "#/$defs/ReportedSource"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "listed"
       ],
       "type": "object"
     },
@@ -6411,7 +6720,7 @@
       "type": "object"
     },
     "SentReport": {
-      "description": "The terminal report of a run as a caller is sent it (RUN-10). It names each resource by its kind, how long it is kept, and how it is removed, and a failure without the operator's detail.",
+      "description": "The terminal report of a run as a caller is sent it (RUN-10). It names each resource by its kind, how long it is kept, and how it is removed, and a failure without the operator's detail. It does not say what the run read, which can be more private than its result.",
       "properties": {
         "children": {
           "description": "The run's children.",
@@ -6602,7 +6911,7 @@
               "type": "null"
             }
           ],
-          "description": "The `delegate` call of the parent's run that started this run, for a call of a child that is not a read (AGENT-55)."
+          "description": "The parent's `delegate` call that started this child run (AGENT-55)."
         },
         "effect": {
           "anyOf": [
@@ -7931,6 +8240,10 @@
           "$ref": "#/$defs/EndpointAddress",
           "description": "Where to connect."
         },
+        "recipient": {
+          "$ref": "#/$defs/Recipient",
+          "description": "Who learns the input, including values passed by handle."
+        },
         "secret": {
           "additionalProperties": false,
           "description": "The secret every request to the endpoint carries (TOOL-41).",
@@ -7943,18 +8256,131 @@
             "digest"
           ],
           "type": "object"
-        },
-        "spaces": {
-          "description": "The spaces whose addresses the endpoint may be sent (TOOL-43).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         }
       },
       "required": [
         "connect",
-        "secret"
+        "secret",
+        "recipient"
+      ],
+      "type": "object"
+    },
+    "SourceRead": {
+      "description": "A source that the view of an outcome shows (TOOL-6). The view itself does not hold it.",
+      "oneOf": [
+        {
+          "description": "Rows of a query.",
+          "properties": {
+            "address": {
+              "description": "The query's address.",
+              "type": "string"
+            },
+            "before": {
+              "description": "How many rows earlier results of the same read showed.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "input": {
+              "description": "The input it was given."
+            },
+            "kind": {
+              "const": "query",
+              "type": "string"
+            },
+            "more": {
+              "description": "Whether rows follow that neither this result nor an earlier one shows.",
+              "type": "boolean"
+            },
+            "position": {
+              "description": "The position of the space's log that the rows were read at. Absent where the tool does not know it, or read rows at several.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "rows": {
+              "description": "How many rows this result holds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "user_position": {
+              "description": "The position of the reader's own log in that space, where the query read rows of it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "address",
+            "before",
+            "rows",
+            "more"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A page of the web.",
+          "properties": {
+            "digest": {
+              "$ref": "#/$defs/Digest",
+              "description": "The digest of what was read."
+            },
+            "kind": {
+              "const": "page",
+              "type": "string"
+            },
+            "url": {
+              "description": "The URL that answered.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url",
+            "digest"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A file.",
+          "properties": {
+            "digest": {
+              "$ref": "#/$defs/Digest",
+              "description": "The digest of the file."
+            },
+            "kind": {
+              "const": "file",
+              "type": "string"
+            },
+            "path": {
+              "description": "The file's path, as the tool's input names it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "digest"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "whole": {
+          "description": "Whether the view shows all of it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "whole"
       ],
       "type": "object"
     },
@@ -8051,6 +8477,35 @@
           },
           "required": [
             "call"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One part of the returned view, by position in the provider's list.",
+          "properties": {
+            "outcome_part": {
+              "properties": {
+                "call": {
+                  "$ref": "#/$defs/CallId",
+                  "description": "The call that returned this part."
+                },
+                "index": {
+                  "description": "Index in the outcome's parts.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "call",
+                "index"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "outcome_part"
           ],
           "type": "object"
         },
@@ -8284,6 +8739,10 @@
           "$ref": "#/$defs/SessionId",
           "description": "The session."
         },
+        "sources": {
+          "$ref": "#/$defs/ReportedSources",
+          "description": "What the run read (TOOL-6)."
+        },
         "started": {
           "$ref": "#/$defs/Timestamp",
           "description": "When the run was created."
@@ -8464,6 +8923,17 @@
             }
           ],
           "description": "The outcome as the provider returned it. Absent where no provider was invoked."
+        },
+        "part_view": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Content"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The original structured view when its parts need more than the inline bound."
         }
       },
       "required": [
@@ -8494,7 +8964,7 @@
               "type": "null"
             }
           ],
-          "description": "The `delegate` call of the parent's run that started this run, for a call of a child that is not a read (AGENT-55)."
+          "description": "The parent's `delegate` call that started this child run (AGENT-55)."
         },
         "effect": {
           "anyOf": [
@@ -8705,6 +9175,10 @@
           "$ref": "#/$defs/EndpointAddress",
           "description": "Where to connect."
         },
+        "recipient": {
+          "$ref": "#/$defs/Recipient",
+          "description": "Who learns the input, including values passed by handle."
+        },
         "secret": {
           "additionalProperties": false,
           "description": "The secret every request to the endpoint carries (TOOL-41).",
@@ -8718,18 +9192,12 @@
             "value"
           ],
           "type": "object"
-        },
-        "spaces": {
-          "description": "The spaces whose addresses the endpoint may be sent (TOOL-43).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         }
       },
       "required": [
         "connect",
-        "secret"
+        "secret",
+        "recipient"
       ],
       "type": "object"
     },
@@ -8790,6 +9258,13 @@
           "description": "The provider used a fallback for at least one observation in the view. Even a public fallback does not establish its confidentiality.",
           "type": "boolean"
         },
+        "labels": {
+          "description": "Labels shared by the parts of this result.",
+          "items": {
+            "$ref": "#/$defs/Label"
+          },
+          "type": "array"
+        },
         "origin": {
           "anyOf": [
             {
@@ -8800,6 +9275,13 @@
             }
           ],
           "description": "The origin the provider states for the outcome's content, which the loop reads for a provider that is labeled by origin and for no other (TOOL-8)."
+        },
+        "parts": {
+          "description": "The outer label covers the order, count and existence of these parts.",
+          "items": {
+            "$ref": "#/$defs/OutcomePart"
+          },
+          "type": "array"
         },
         "raw": {
           "anyOf": [
@@ -8830,6 +9312,13 @@
           "description": "Anything durable the call created outside the session.",
           "items": {
             "$ref": "#/$defs/Resource"
+          },
+          "type": "array"
+        },
+        "sources": {
+          "description": "The sources that the view shows. A tool that cannot tell what it read, as a shell command cannot, names none.",
+          "items": {
+            "$ref": "#/$defs/SourceRead"
           },
           "type": "array"
         },
