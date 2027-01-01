@@ -42,7 +42,7 @@ const OWN: &str = r#"<button onClick={take(s)}>Take</button>
 /// A text that only the first person may read.
 const PRIVATE: &str = "Confidential<string, Owner>";
 
-/// An instance whose page two people have open.
+/// An instance whose page some people have open.
 pub(super) struct Made {
     pub(super) app: Harness,
     plan: CompiledPlan,
@@ -63,7 +63,13 @@ impl Made {
     }
 
     /// Makes an instance of the pattern in `source` with the values in `given`.
+    /// Two people open its page.
     pub(super) async fn of(source: &str, given: &[(&str, Stored)]) -> Self {
+        Self::shown_to(&[1, 2], source, given).await
+    }
+
+    /// Makes an instance whose page only the given people open.
+    pub(super) async fn shown_to(people: &[u8], source: &str, given: &[(&str, Stored)]) -> Self {
         let plan = compile(source);
         let dir = tempfile::tempdir().unwrap();
         install_source(dir.path(), source, &plan);
@@ -93,7 +99,7 @@ impl Made {
         let view = made.plan.updated_lock.views.active[&format!("{}.[UI]", made.plan.root)];
         let page = ("made".into(), (made.instance, view));
         made.app.providers.extend([page]);
-        for person in [1, 2] {
+        for &person in people {
             made.app.watch_provider("made", person).await;
         }
         made

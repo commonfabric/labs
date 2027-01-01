@@ -41,6 +41,8 @@ mod press_inputs;
 mod private_conditions;
 #[path = "gesture_delivery/private_presses.rs"]
 mod private_presses;
+#[path = "gesture_delivery/private_writes.rs"]
+mod private_writes;
 #[path = "gesture_delivery/revealed_parts.rs"]
 mod revealed_parts;
 #[path = "support/review.rs"]
