@@ -2128,6 +2128,7 @@ async fn add_row(route: &mut impl Session, (space, instance): Target, n: u8) {
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
+        spare_values: Default::default(),
         created_at: now() as f64,
         owning_row: None,
         provenance: Default::default(),
