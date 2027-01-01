@@ -412,13 +412,16 @@ pub(crate) fn valid_principals(value: &Datum) -> bool {
 
 /// Takes out the fields and lists of other instances, which an event brings for
 /// the verbs that its handler calls. The call checks them. Returns nothing if
-/// the handler calls no other instance.
+/// the handler calls no other instance, or if the event still names earlier ones.
 pub(crate) fn take_called(
     plan: &ExecutablePlan,
     handler: &HandlerDef,
     policy: &client::BrowserPolicy,
     values: &mut client::TabValues,
 ) -> Option<client::TabValues> {
+    if !values.after.is_empty() {
+        return None;
+    }
     let declared = client::session_reads(plan, handler, policy);
     let (own, fields) =
         std::mem::take(&mut values.fields)

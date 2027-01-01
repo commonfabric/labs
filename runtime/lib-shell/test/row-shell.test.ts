@@ -1739,6 +1739,43 @@ describe("Compiled-row shell", () => {
     expect(reported).toEqual([closed]);
   });
 
+  it("sends an action that names an earlier one again only with all its values", async () => {
+    const { original, peer, events } = run(disk());
+    const sent: EventMessage[] = [];
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind === "event") sent.push(event);
+      return true;
+    };
+    const [first, , named] = events;
+    const { clientEventId } = named;
+    const stated = { ...named, sessionValues: Uint8Array.of(9) };
+    try {
+      await original.boot();
+      original.submit(first, "Edit");
+      original.submit(named, "Send", [], true);
+      expect(sent).toEqual([first, named]);
+      await original.settle({
+        kind: "busy",
+        clientEventId: first.clientEventId,
+        retryAfterMs: 0,
+      });
+      expect(sent).toEqual([first, named, first]);
+      await original.settle({
+        kind: "busy",
+        clientEventId,
+        retryAfterMs: Infinity,
+      });
+      original.flush();
+      expect(sent).toHaveLength(3);
+      original.restate(stated);
+      expect(sent.slice(3)).toEqual([stated]);
+      expect(original.pending).toHaveLength(2);
+    } finally {
+      original.close();
+    }
+  });
+
   it("requires a fresh gesture for a review queued behind a busy write", async () => {
     const { original, peer, events, sent } = run(disk());
     const queries: string[] = [];
@@ -2268,6 +2305,7 @@ describe("Compiled-row shell", () => {
     expect(open.keys).toEqual([root.publicKey]);
     // Only a session with a browser core can read what a called verb wrote.
     expect(open.understands).toContain("called-values");
+    expect(open.understands).toContain("unanswered-events");
     expect(
       verifySignature(
         open.signingKey,

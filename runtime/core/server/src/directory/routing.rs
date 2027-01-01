@@ -5459,6 +5459,36 @@ impl Shared {
             }
             return Ok(());
         }
+        let mut state_again = None;
+        if branch.is_none()
+            && let Request::View(ClientMessage::Event(event), _) = &mut request
+        {
+            use super::application::unanswered::Named;
+            state_again = match live.answer_named(peer, event, &self.answers)? {
+                Named::Complete => None,
+                Named::Filled {
+                    session_values,
+                    statement,
+                } => {
+                    event.session_values = session_values;
+                    event.statement = statement;
+                    None
+                }
+                // The page sends the event again with its own values.
+                Named::Lacks => Some(crate::queue::rejected(ReasonClass::Dependency)),
+            };
+        }
+        if let Some(kind) = state_again
+            && let Request::View(ClientMessage::Event(event), _) = &request
+        {
+            peer.await_repeat(&admission, id, &event.client_event_id);
+            let client_event_id = event.client_event_id.clone();
+            let outcome = EventOutcome {
+                client_event_id,
+                kind,
+            };
+            return live.publish(peer, Some(outcome), false, branch, Publication::Private);
+        }
         let mut invocation = None;
         // Routing and dispatch run under one space turn. Until the handler
         // starts, the same press can use the plan resolved for this peer.

@@ -571,17 +571,25 @@ export class RowSession {
   /**
    * Registers a replayable core event before its first transmission.
    * `independentOf` names the earlier events that it can run before.
+   * `unanswered` says that the core can still replace the message.
    */
   submit(
     event: EventMessage,
     label: string,
     independentOf?: readonly string[],
+    unanswered?: boolean,
   ) {
     if (this.#paused) throw new Error("Session paused");
     const generation = this.#generations.get(event.space);
-    this.#store.track(event, label, generation, independentOf);
+    this.#store.track(event, label, generation, independentOf, unanswered);
     this.flush();
     this.#changed();
+  }
+
+  /** Takes the message in which an action states all its values. */
+  restate(event: EventMessage) {
+    this.#store.restate(event).catch((error) => this.#report(error));
+    this.flush();
   }
 
   /** Forgets an event that another sender takes over. */

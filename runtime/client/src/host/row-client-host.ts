@@ -4,6 +4,7 @@ import { deepEqual } from "@commonfabric/js-values/deep-equal";
 
 import {
   type Binding,
+  type Feature,
   ReviewLabels,
   saveOutcomeQuery,
   snapshotDigest,
@@ -235,6 +236,12 @@ export interface RowClientHostOptions {
 
   /** Reports the caller-visible receipt after the frame has been applied. */
   readonly onOutcome?: (reply: EventOutcome) => void;
+
+  /**
+   * Replaces the retained message of an event by the one that states all its
+   * values. The host sends it next.
+   */
+  readonly onRestated?: (event: EventMessage) => void;
 
   /** Retains an editor invocation for the shell's reload protocol. */
   readonly onTextEdit?: (event: EventMessage) => void;
@@ -517,6 +524,7 @@ interface PreparedReview {
   readonly bytes: Bytes;
   readonly event: EventMessage;
   readonly independentOf?: readonly string[];
+  readonly unanswered?: boolean;
 }
 
 /** A press that the core keeps until earlier ones have their answers. */
@@ -612,12 +620,20 @@ export class RowClientHost {
   #drainingDeferredFrame = false;
   #running = false;
   #inFlight: Promise<void> | undefined;
-  /** The core's reply about called values, for which the queue does not wait. */
-  #calledValuesReply: Promise<void> | undefined;
+  /** The core's reply about the values of an event, for which the queue does not wait. */
+  #eventValuesReply: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
   #connected = false;
-  /** Whether the core sends the values of called instances (CLIENT-53). */
-  #calledValues = false;
+
+  /** Which values of an event the core and the server exchange (CLIENT-53). */
+  #eventValues = 0;
+
+  /**
+   * The events for which the server lacks a value, with its answer. They wait
+   * for the message that the core makes with the value.
+   */
+  readonly #lacking = new Map<string, EventOutcome>();
+
   #restoringConnection = false;
   #lastSeq = 0n;
   #sessionId?: string;
@@ -1387,8 +1403,17 @@ export class RowClientHost {
         (payload) => {
           const result = codec.decodeSubmit(payload);
           if (result.event && result.subId === sub.view.subId) {
-            const { event, independentOf } = result;
-            ready({ sub, positions, turn, time, bytes, event, independentOf });
+            const { event, independentOf, unanswered } = result;
+            ready({
+              sub,
+              positions,
+              turn,
+              time,
+              bytes,
+              event,
+              independentOf,
+              unanswered,
+            });
           }
         },
         "preview",
@@ -1583,6 +1608,7 @@ export class RowClientHost {
         subId: number,
         invocation: EventMessage,
         independentOf?: readonly string[],
+        unanswered?: boolean,
       ) => {
         const sub = this.#subscriptions.get(subId);
         if (!sub) return;
@@ -1605,6 +1631,7 @@ export class RowClientHost {
           undefined,
           sub.positions?.generation ?? 0n,
           independentOf,
+          unanswered,
         );
         this.#unentered.delete(event);
         if (this.#options.transport.requiresStoredOwner) {
@@ -1691,7 +1718,8 @@ export class RowClientHost {
               throw new Error("Reviewed invocation changed during commit");
             }
           } else if (result.event && !left) {
-            register(result.subId, result.event, result.independentOf);
+            const { subId, event, independentOf, unanswered } = result;
+            register(subId, event, independentOf, unanswered);
           } else {
             displays.discard(event);
           }
@@ -1719,7 +1747,12 @@ export class RowClientHost {
       );
       if (preview && dispatched) {
         // A confirmed review already identifies the exact invocation.
-        register(preview.subId, preview.event, prepared?.independentOf);
+        register(
+          preview.subId,
+          preview.event,
+          prepared?.independentOf,
+          prepared?.unanswered,
+        );
         this.#flushEvents();
       } else if (
         dispatched && reply && this.#connected &&
@@ -1829,6 +1862,10 @@ export class RowClientHost {
     this.#cancelRequest(sub);
     for (const [id, a] of this.#activations) {
       if (a.subId === subId) this.#activations.delete(id);
+    }
+    for (const [id, outcome] of this.#lacking) {
+      // No view is left that could state the value.
+      if (this.#pending.subscriptionOf(id) === subId) this.#outcome(outcome);
     }
     this.#pending.retire(subId);
     this.#dropHeld(subId);
@@ -1973,7 +2010,7 @@ export class RowClientHost {
       for (const { editor } of this.#editors) editor.drop();
       this.#editors.clear();
 
-      const inFlight = this.#inFlight ?? this.#calledValuesReply;
+      const inFlight = this.#inFlight ?? this.#eventValuesReply;
       if (inFlight) {
         // An owned worker can terminate now. A caller-owned core needs its
         // current entry to settle before it can release the session.
@@ -2440,29 +2477,40 @@ export class RowClientHost {
       return;
     }
     if (reason !== "positionReset") this.#pending.nextSession();
-    const calledValues = welcome?.offers?.includes("called-values") === true;
-    if (calledValues !== this.#calledValues) {
-      this.#calledValues = calledValues;
+    const offers = (name: Feature) => welcome?.offers?.includes(name) === true;
+    const eventValues = !offers("called-values")
+      ? 0
+      : offers("unanswered-events")
+      ? 3
+      : 1;
+    if (eventValues !== this.#eventValues) {
+      this.#eventValues = eventValues;
       this.#enqueue(() => {
         const control = new FrameWriter();
         control.messageKind(0x48);
-        control.u8(calledValues ? 1 : 0);
+        control.u8(eventValues);
         // The core takes messages in order and this reply holds nothing, so the
         // queue goes on. A first drawing then shows before the core has loaded.
         const reply = this.#enter(
           "deliver",
           () => core.deliver(control.finishMessage()),
-          () => {},
+          () => {
+            // For this server the core states again the events that name others.
+            if (eventValues === 3) return;
+            this.#dirty = true;
+            this.#requestPaint();
+          },
         );
         if (!reply) return;
         const settled = reply.catch((error) => this.#fail(error)).then(() => {
-          if (this.#calledValuesReply === settled) {
-            this.#calledValuesReply = undefined;
+          if (this.#eventValuesReply === settled) {
+            this.#eventValuesReply = undefined;
           }
         });
-        this.#calledValuesReply = settled;
+        this.#eventValuesReply = settled;
       });
     }
+    const held = this.#pending.nameOthers(eventValues === 3);
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {
       // A sequence gap or a restored space keeps the socket session. Only
@@ -2485,6 +2533,15 @@ export class RowClientHost {
         });
       }
       this.#recoverJournal(reason !== "positionReset");
+    }
+    // The journal has started its recovery and sends nothing before its end.
+    for (const clientEventId of held) {
+      this.#lacking.set(clientEventId, {
+        kind: "rejected",
+        clientEventId,
+        reason: { class: "dependency" },
+      });
+      this.#outcome({ kind: "busy", clientEventId, retryAfterMs: Infinity });
     }
     this.#enqueue(() => {
       this.#subscribeAgain();
@@ -3514,10 +3571,14 @@ export class RowClientHost {
               sub.rowDeliveries !== rowDeliveries,
           );
         }
-        const reloads = this.#pending.settle(
-          message.outcomes,
-          this.#clock.now(),
-        );
+        const outcomes = message.outcomes.map((outcome) => {
+          const read = this.#pending.read(outcome);
+          if (read !== outcome) {
+            this.#lacking.set(outcome.clientEventId, outcome);
+          }
+          return read;
+        });
+        const reloads = this.#pending.settle(outcomes, this.#clock.now());
         this.#clearInactiveDisplays();
         this.#reloadPlans(reloads);
         // A server-computed view opened before the answer arrived. Restate
@@ -3528,41 +3589,7 @@ export class RowClientHost {
             this.#syncWindow(sub);
           }
         }
-        for (const reply of message.outcomes) {
-          if (this.#pressed?.id === reply.clientEventId) {
-            // A committed press did what the person asked for. A refusal
-            // or a server fault has a message of its own.
-            this.#pressed.told = reply.kind === "committed" ||
-              reply.kind === "refused" || reply.kind === "rejected" ||
-              reply.kind === "fault" || reply.kind === "unknown";
-          }
-          const origin = this.#activations.get(reply.clientEventId);
-          this.#activations.delete(reply.clientEventId);
-          if (
-            origin && reply.kind === "committed" && reply.opened &&
-            insideAddress(reply.opened) && reply.result.kind === "value" &&
-            reply.result.value.kind === "ref" && origin.mounted() &&
-            this.#subscriptions.has(origin.subId)
-          ) {
-            this.#options.renderer?.onOpenAddress?.(reply.opened, false);
-          }
-          const finish = this.#guestCalls.get(reply.clientEventId);
-          if (finish && reply.kind !== "busy") {
-            finish(
-              reply.kind === "committed"
-                ? { kind: "committed" }
-                : reply.kind === "refused" || reply.kind === "rejected"
-                ? {
-                  kind: "refused",
-                  class: reply.reason.class,
-                  reason: "Guest call refused",
-                }
-                : { kind: "fault" },
-            );
-          }
-          for (const { editor } of this.#editors) editor.settle(reply);
-          this.#options.onOutcome?.(reply);
-        }
+        for (const reply of outcomes) this.#outcome(reply);
         break;
       }
       case "refusal":
@@ -3571,6 +3598,44 @@ export class RowClientHost {
       case "stream":
         break;
     }
+  }
+
+  /** Tells everything that waits for the answer to one event. */
+  #outcome(reply: EventOutcome): void {
+    if (reply.kind !== "busy") this.#lacking.delete(reply.clientEventId);
+    if (this.#pressed?.id === reply.clientEventId) {
+      // A committed press did what the person asked for. A refusal
+      // or a server fault has a message of its own.
+      this.#pressed.told = reply.kind === "committed" ||
+        reply.kind === "refused" || reply.kind === "rejected" ||
+        reply.kind === "fault" || reply.kind === "unknown";
+    }
+    const origin = this.#activations.get(reply.clientEventId);
+    if (reply.kind !== "busy") this.#activations.delete(reply.clientEventId);
+    if (
+      origin && reply.kind === "committed" && reply.opened &&
+      insideAddress(reply.opened) && reply.result.kind === "value" &&
+      reply.result.value.kind === "ref" && origin.mounted() &&
+      this.#subscriptions.has(origin.subId)
+    ) {
+      this.#options.renderer?.onOpenAddress?.(reply.opened, false);
+    }
+    const finish = this.#guestCalls.get(reply.clientEventId);
+    if (finish && reply.kind !== "busy") {
+      finish(
+        reply.kind === "committed"
+          ? { kind: "committed" }
+          : reply.kind === "refused" || reply.kind === "rejected"
+          ? {
+            kind: "refused",
+            class: reply.reason.class,
+            reason: "Guest call refused",
+          }
+          : { kind: "fault" },
+      );
+    }
+    for (const { editor } of this.#editors) editor.settle(reply);
+    this.#options.onOutcome?.(reply);
   }
 
   /** Helper for applying deliveries, which fences events while plans reload. */
@@ -3979,8 +4044,13 @@ export class RowClientHost {
     const retryAt = this.#pending.flush(
       now,
       this.#reloadingSpaces,
-      (bytes, independentOf) =>
-        this.#options.transport.send(bytes, undefined, independentOf),
+      (bytes, independentOf, unanswered) =>
+        this.#options.transport.send(
+          bytes,
+          undefined,
+          independentOf,
+          unanswered,
+        ),
       { limit },
     );
     if (retryAt !== undefined) {
@@ -4073,7 +4143,16 @@ export class RowClientHost {
     for (const change of batch.changes) {
       if (change.kind === "Baseline") this.#baselines++;
       if (change.kind === "Refused" && typeof change.event === "string") {
+        const lacking = this.#lacking.get(change.event);
+        if (lacking) this.#outcome(lacking);
         this.#cancel(change.event);
+      }
+      if (change.kind === "Restated") {
+        this.#lacking.delete(change.event.clientEventId);
+        if (this.#pending.restate(change.event)) {
+          this.#options.onRestated?.(change.event);
+          this.#flushEvents();
+        }
       }
       if (change.kind === "Unreturned" && this.#askedFor.delete(change.event)) {
         this.#options.onUnreturned?.();

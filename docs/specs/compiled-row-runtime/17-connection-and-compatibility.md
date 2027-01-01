@@ -176,6 +176,10 @@ named features.
   it the call runs all the same, and the tab keeps the values of the called
   instance that it has. The server of a client that comes through a router does not learn the
   feature.
+  With `unanswered-events`, an event can name earlier events of the session that
+  the page has no answer to yet, and the server puts in the values per tab that
+  they left (CLIENT-53). Without it the page waits for those answers first. The
+  server offers it only to a session that also understands `called-values`.
   An engine client that lists `first-drawing` draws the change list of a
   `first` before its core has rendered
   ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in

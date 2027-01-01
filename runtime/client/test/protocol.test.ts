@@ -905,12 +905,18 @@ describe("browserCoreCodec.decodeSubmit", () => {
     write.u32(7);
     write.blob(encodeMessage(message));
     write.list(["05", "0600"], (id) => write.identifier(id));
-    const result = abi.browserCoreCodec.decodeSubmit(write.finish());
-    expect(result).toMatchObject({
-      subId: 7,
-      event: message,
-      independentOf: ["05", "0600"],
-    });
+    const head = write.finish();
+    for (const unanswered of [false, true]) {
+      const result = abi.browserCoreCodec.decodeSubmit(
+        Uint8Array.of(...head, Number(unanswered)),
+      );
+      expect(result).toMatchObject({
+        subId: 7,
+        event: message,
+        independentOf: ["05", "0600"],
+        unanswered,
+      });
+    }
   });
 });
 

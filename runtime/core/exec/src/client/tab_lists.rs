@@ -6,7 +6,7 @@
 use super::*;
 use crate::{
     Reference, Row, RowKey,
-    runtime::{Observations, Run},
+    runtime::{Destination, Observations, Run},
 };
 
 /// A row of a list, with the fields that the handler reads.
@@ -35,6 +35,18 @@ pub struct TabValues {
     /// The fields that called verbs wrote in each instance. They can hold data that
     /// the space stores.
     pub given: PlanTable<[u8; 32], PlanSet<FieldUse>>,
+    /// The earlier events whose answers the browser lacked, in their order.
+    pub after: Vec<Unanswered>,
+}
+
+/// An earlier event of the tab that can still change values which this one
+/// states. It names each such field and list of the instances that this one calls.
+/// A value that the tab has set itself since then is not among them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Unanswered {
+    pub event: Vec<u8>,
+    pub fields: PlanSet<(RowKey, FieldId)>,
+    pub lists: PlanSet<([u8; 32], RelationId)>,
 }
 
 /// The fields of a list, each of which a verb that changes the list can write.
@@ -95,6 +107,163 @@ impl TabValues {
             })
         })
     }
+
+    /// Puts in the values that an earlier event left in the instances that this one
+    /// calls, as a browser states them that has its answer `results`. `sender` is the
+    /// instance of that event, and `own` the one of these values. `plans` has the
+    /// plans of the results. It also states what those verbs wrote, which a new
+    /// session of the tab does not know.
+    ///
+    /// Fails if the result does not say what the browser would state. The values
+    /// can then be a mix of old and new ones.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn answer(
+        &mut self,
+        named: &Unanswered,
+        results: &[SessionResult],
+        (sender, own): ([u8; 32], [u8; 32]),
+        partition: u32,
+        plans: &PlanTable<PlanHash, &ExecutablePlan>,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), Refusal> {
+        for result in results {
+            let changes = &result.changes;
+            let instance = result.called.unwrap_or(sender);
+            if !changes.given.is_empty() {
+                let given = self.given.entry(instance).or_default();
+                given.extend(changes.given.iter().cloned());
+            }
+            if instance == own {
+                continue;
+            }
+            let at = |slot: &FieldUse| {
+                let row = session_key(instance, slot.relation, partition);
+                (row, slot.field)
+            };
+            let kept = changes.kept.iter().map(|(slot, _)| at(slot));
+            let kept: Vec<_> = kept.filter(|at| named.fields.contains(at)).collect();
+            let mut fields = changes.fields.iter().flatten();
+            let fields = fields.any(|(slot, _)| named.fields.contains(&at(slot)));
+            let lists = changes.lists.iter().flatten();
+            let lists: Vec<_> = lists
+                .filter(|(id, _)| named.lists.contains(&(instance, *id)))
+                .collect();
+            if kept.is_empty() && !fields && lists.is_empty() {
+                continue;
+            }
+            let plan = *plans.get(&result.plan).ok_or(Refusal::Missing)?;
+            // The browser keeps a value of its own run that the result withholds.
+            // It has made no run of a verb.
+            let lacking = Datum::new(Value::Reason(UnavailableReason::Refused), labels.public());
+            self.fields
+                .extend(kept.into_iter().map(|at| (at, lacking.clone())));
+            let left = result.restore(
+                plan,
+                (instance, partition),
+                &Default::default(),
+                &[],
+                labels,
+            )?;
+            for entry in &left {
+                let RowChange::Set(row, field, value) = &entry.change else {
+                    continue;
+                };
+                let at = (row.clone(), *field);
+                if !named.fields.contains(&at) {
+                    continue;
+                }
+                let mut stated = value.clone();
+                if value.has_failure() {
+                    stated = lacking.clone();
+                } else {
+                    let ty = &plan.relations[&row.relation].fields[field].ty;
+                    field_payload(plan, ty, &mut stated, labels)?;
+                }
+                self.fields.insert(at, stated);
+            }
+            for (id, list) in lists {
+                let known = self.called.entry(instance).or_default();
+                let before = known.entry(*id).or_insert_with(|| Some(vec![]));
+                // A row also keeps no older value than one that the result withholds.
+                *before = match before.take() {
+                    Some(rows) if list.stated() => changed_list(plan, *id, rows, &left, labels)?,
+                    _ => None,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Leaves out the values that `named` can have changed, after `answer` failed.
+    /// Their fields and lists stay named.
+    pub(super) fn forget(&mut self, named: &Unanswered, labels: &LabelDictionary) {
+        let lacking = Value::Reason(UnavailableReason::Refused);
+        let lacking = Datum::new(lacking, labels.public());
+        for at in &named.fields {
+            self.fields.insert(at.clone(), lacking.clone());
+        }
+        for &(instance, relation) in &named.lists {
+            let lists = self.called.entry(instance).or_default();
+            lists.insert(relation, None);
+        }
+    }
+}
+
+/// The rows of a list of another instance after the changes `left`, or nothing
+/// if a value may not go to the server.
+fn changed_list(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    before: Vec<TabRow>,
+    left: &[crate::runtime::Staged],
+    labels: &mut LabelDictionary,
+) -> Result<Option<Vec<TabRow>>, Refusal> {
+    let public = labels.public();
+    let mut changes = Vec::new();
+    for row in &before {
+        let made = Row {
+            existence: public.clone(),
+            fields: row.fields.clone(),
+        };
+        let id = row.id;
+        let made = RowChange::Create(RowKey { relation, id }, made);
+        changes.push(session::restored(
+            &public,
+            Destination::Membership(relation),
+            made,
+        ));
+    }
+    let mut set = PlanSet::new();
+    for entry in left {
+        match &entry.change {
+            RowChange::Set(row, field, _) if row.relation == relation => {
+                set.insert((row.id, *field));
+            }
+            RowChange::Create(row, _) | RowChange::MoveAfter(row, _) | RowChange::Remove(row)
+                if row.relation == relation => {}
+            _ => continue,
+        }
+        changes.push(entry.clone());
+    }
+    // A run also names a list that it left empty.
+    if changes.is_empty() {
+        return Ok(Some(before));
+    }
+    let mut rows = of_called(plan, &changes, labels)?
+        .remove(&relation)
+        .flatten();
+    // The event already had these values in the form of a message.
+    for row in rows.iter_mut().flatten() {
+        let Some(before) = before.iter().find(|before| before.id == row.id) else {
+            continue;
+        };
+        for (field, value) in &before.fields {
+            if !set.contains(&(row.id, *field)) {
+                row.fields.insert(*field, value.clone());
+            }
+        }
+    }
+    Ok(rows)
 }
 
 /// The lists of an instance that the tab has changed. The browser names a list

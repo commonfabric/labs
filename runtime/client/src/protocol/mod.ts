@@ -13,6 +13,7 @@ export {
   decodeOutcomeQuery,
   decodeServerMessage,
   decodeSettled,
+  deliveryOf,
   encodeMessage,
   encodeOutcomeQuery,
   encodeSettled,
