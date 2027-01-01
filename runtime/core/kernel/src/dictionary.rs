@@ -328,13 +328,25 @@ impl LabelDictionary {
     /// Runs `compute` and records the labels that it uses. A browser records none: it
     /// leaves the decisions that need them to the server.
     pub fn traced<T>(&mut self, compute: impl FnOnce(&mut Self) -> T) -> (T, Trace) {
-        let outer = self.trace.replace(Trace::new());
+        let outer = self.start_trace();
         let result = compute(self);
+        (result, self.end_trace(outer))
+    }
+
+    /// Starts an empty record and returns the one that it replaces.
+    fn start_trace(&mut self) -> Option<Trace> {
+        self.trace.replace(Trace::new())
+    }
+
+    /// Ends the record and goes on with `outer`, which also gets its labels.
+    fn end_trace(&mut self, outer: Option<Trace>) -> Trace {
         let used = std::mem::replace(&mut self.trace, outer).unwrap_or_else(Trace::new);
         if let Some(outer) = &mut self.trace {
-            used.labels.iter().for_each(|label| outer.note(label));
+            for label in &used.labels {
+                outer.note(label);
+            }
         }
-        (result, used)
+        used
     }
 
     /// Joins the labels of `trace` that `clearance` meets. This is the label of what a

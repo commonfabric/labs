@@ -859,68 +859,68 @@
   "kernelOnlyFlows": [
     {
       "name": "T-PLAN-19 refuses a public write influenced by confidential existence",
-      "source": { "join": [{ "join": [] }, { "declared": 1 }] },
-      "destination": { "declared": 0 },
+      "source": [{ "declared": 0 }, { "declared": 1 }],
+      "destination": [{ "declared": 0 }],
       "expected": "refused"
     },
     {
       "name": "T-PLAN-19 allows a public-floor field with a matching write ceiling",
-      "source": { "declared": 1 },
-      "destination": { "join": [{ "declared": 0 }, { "declared": 1 }] },
+      "source": [{ "declared": 1 }],
+      "destination": [{ "declared": 0 }, { "declared": 1 }],
       "expected": "allowed"
     },
     {
       "name": "T-PLAN-19 defers a caller-dependent write",
-      "source": { "join": [{ "declared": 1 }, { "context": 0 }] },
-      "destination": { "declared": 1 },
+      "source": [{ "declared": 1 }, "dynamic"],
+      "destination": [{ "declared": 1 }],
       "expected": "notStatic"
     },
     {
-      "name": "keeps an empty join public",
-      "source": { "join": [] },
-      "destination": { "declared": 0 },
+      "name": "keeps a join without terms public",
+      "source": [],
+      "destination": [{ "declared": 0 }],
       "expected": "allowed"
     },
     {
       "name": "defers a timed destination",
-      "source": { "declared": 0 },
-      "destination": { "declared": 3 },
+      "source": [{ "declared": 0 }],
+      "destination": [{ "declared": 3 }],
       "expected": "notStatic"
     },
     {
       "name": "defers a declared factored exchange",
-      "source": { "declared": 4 },
-      "destination": { "declared": 1 },
+      "source": [{ "declared": 4 }],
+      "destination": [{ "declared": 1 }],
       "expected": "notStatic"
     },
     {
       "name": "defers an explicitly runtime-only policy",
-      "source": { "declared": 5 },
-      "destination": { "declared": 1 },
+      "source": [{ "declared": 5 }],
+      "destination": [{ "declared": 1 }],
       "expected": "notStatic"
     },
     {
       "name": "defers a TTL declaration",
-      "source": { "declared": 6 },
-      "destination": { "declared": 1 },
+      "source": [{ "declared": 6 }],
+      "destination": [{ "declared": 1 }],
       "expected": "notStatic"
     },
     {
       "name": "defers runtime existence and field labels",
-      "source": { "existence": 3 },
-      "destination": { "field": [3, 0] },
+      "source": ["dynamic"],
+      "destination": ["dynamic"],
       "expected": "notStatic"
     },
     {
       "name": "reports an unknown source policy after a dynamic term",
-      "source": { "join": ["dynamic", { "declared": 99 }] },
-      "destination": { "declared": 1 },
+      "source": ["dynamic", { "declared": 99 }],
+      "destination": [{ "declared": 1 }],
       "expected": 99
     },
     {
       "name": "reports an unknown destination policy with a runtime source",
-      "source": { "param": 0 },
-      "destination": { "join": [{ "declared": 1 }, { "declared": 42 }] },
+      "source": ["dynamic"],
+      "destination": [{ "declared": 1 }, { "declared": 42 }],
       "expected": 42
     }
   ]

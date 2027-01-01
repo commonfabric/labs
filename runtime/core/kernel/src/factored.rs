@@ -231,7 +231,7 @@ impl FactoredLabel {
             },
             self.exchange_units
                 .iter()
-                .map(ExchangeUnit::class_shape)
+                .map(|unit| unit.class_shape())
                 .collect(),
         )
     }
@@ -408,15 +408,16 @@ fn has_deadlines(clauses: &[Clause]) -> bool {
 
 // This shape is used only for identity. Every expiry has the same marker.
 fn mask_deadlines(clauses: &[Clause]) -> Confidentiality {
-    let mut masked = clauses.to_vec();
-    for clause in &mut masked {
-        for atom in clause {
-            if let Atom::Expires(time) = atom {
-                *time = 0;
-            }
-        }
-    }
-    masked
+    clauses
+        .iter()
+        .map(|clause| {
+            let masked = clause.iter().map(|atom| match atom {
+                Atom::Expires(_) => Atom::Expires(0),
+                other => other.clone(),
+            });
+            masked.collect()
+        })
+        .collect()
 }
 
 fn clause_entails(stronger: &Clause, weaker: &Clause) -> bool {

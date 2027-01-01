@@ -106,7 +106,7 @@ impl Flows<'_> {
             .expect("verified policy")
     }
 
-    fn lower(&self, join: &Join) -> (Vec<kernel::LabelExpr<'static>>, usize) {
+    fn lower(&self, join: &Join) -> (Vec<kernel::LabelTerm>, usize) {
         let mut terms = Vec::with_capacity(join.policies.len());
         let mut work = 0_usize;
         for policy in &join.policies {
@@ -114,7 +114,7 @@ impl Flows<'_> {
             if let Some(label) = &self.labels[index].1 {
                 work = work.saturating_add(label.work);
             }
-            terms.push(kernel::LabelExpr::Declared(index as u32));
+            terms.push(kernel::LabelTerm::Declared(index as u32));
         }
         (terms, work)
     }
@@ -128,14 +128,10 @@ impl Flows<'_> {
                 .saturating_add(1)
                 .saturating_mul(destination_work.saturating_add(1)),
         )?;
-        let pair = (
-            kernel::LabelExpr::Join(&source),
-            kernel::LabelExpr::Join(&destination),
-        );
-        let verdict = kernel::check_flows(&self.policies, &[(&pair.0, &pair.1)])
-            .map_err(|_| InvalidPolicy)?;
-        require(verdict != [kernel::FlowVerdict::Refused], UnderivableFlow)?;
-        Ok(verdict == [kernel::FlowVerdict::Allowed])
+        let verdict =
+            kernel::check_flow(&self.policies, &source, &destination).map_err(|_| InvalidPolicy)?;
+        require(verdict != kernel::FlowVerdict::Refused, UnderivableFlow)?;
+        Ok(verdict == kernel::FlowVerdict::Allowed)
     }
 
     pub fn derive(

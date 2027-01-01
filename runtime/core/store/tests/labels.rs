@@ -16,8 +16,8 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_kernel::{
     Atom, Clearance, CommandCapture, DeclaredPolicy, DerivedIntegrity, ExchangeUnit,
     ExternalIngest, FactoredLabel, FlowVerdict, IngestKind, IntegrityAtom, IntegrityDerivation,
-    IntegrityPattern, Label, LabelDictionary, LabelExpr, PinnedSource, RuntimeEnvironment,
-    can_write, check_flows, make_principal,
+    IntegrityPattern, Label, LabelDictionary, LabelTerm, PinnedSource, RuntimeEnvironment,
+    can_write, check_flow, make_principal,
 };
 use commonfabric_core_store::{
     LabelClassId, LabelClasses,
@@ -497,19 +497,12 @@ fn decision_matrix(
         .map(DeclaredPolicy::ConfidentialityOnly)
         .chain([DeclaredPolicy::Runtime])
         .collect::<Vec<_>>();
-    let expressions = [
-        LabelExpr::Declared(0),
-        LabelExpr::Declared(1),
-        LabelExpr::Declared(2),
-    ];
-    let flows = check_flows(
-        &policies,
-        &expressions
-            .iter()
-            .flat_map(|source| expressions.iter().map(move |target| (source, target)))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
+    let terms = [0, 1, 2].map(|id| [LabelTerm::Declared(id)]);
+    let flows = terms
+        .iter()
+        .flat_map(|source| terms.iter().map(move |target| (source, target)))
+        .map(|(source, target)| check_flow(&policies, source, target).unwrap())
+        .collect();
     let floor = [IntegrityPattern::PolicyCertified {
         policy_id: Some("approved".into()),
         enforcer: Some(user("owner")),

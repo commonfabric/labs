@@ -91,7 +91,7 @@ impl AccessRequirements {
 #[cfg(not(target_arch = "wasm32"))]
 impl std::hash::Hash for AccessRequirements {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
+        std::hash::Hash::hash(&self.hash, state);
     }
 }
 

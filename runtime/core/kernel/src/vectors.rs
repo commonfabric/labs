@@ -1,16 +1,14 @@
 //! Shared fixtures exercised by the native and WebAssembly test executables.
 
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::slice::Iter;
 
 use serde::Deserialize;
 
 use crate::{
     Access, Atom, Clearance, Confidentiality, DeclaredPolicy, ExchangeUnit, FactoredLabel,
     FlowVerdict, IntegrityAtom, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
-    KernelFault, Label, LabelDictionary, LabelExpr, MemoPosition, TimedLabel, UnknownPolicy,
-    check_flows, integrity_satisfies_floor, make_principal,
+    KernelFault, Label, LabelDictionary, LabelTerm, MemoPosition, TimedLabel, UnknownPolicy,
+    check_flow, integrity_satisfies_floor, make_principal,
 };
 
 #[derive(Deserialize)]
@@ -112,8 +110,8 @@ struct CanonicalVector {
 #[derive(Deserialize)]
 struct FlowVector {
     name: String,
-    source: FlowTerm,
-    destination: FlowTerm,
+    source: Vec<FlowTerm>,
+    destination: Vec<FlowTerm>,
     expected: FlowExpected,
 }
 
@@ -121,41 +119,15 @@ struct FlowVector {
 #[serde(rename_all = "camelCase")]
 enum FlowTerm {
     Declared(u32),
-    Param(u32),
-    Field(u32, u32),
-    Existence(u32),
-    Context(u32),
-    Join(Vec<FlowTerm>),
     Dynamic,
 }
 
-type JoinTerms<'a> = OnceCell<Vec<LabelExpr<'a>>>;
-
-impl FlowTerm {
-    fn join_count(&self) -> usize {
-        match self {
-            Self::Join(terms) => 1 + terms.iter().map(Self::join_count).sum::<usize>(),
-            _ => 0,
-        }
-    }
-
-    fn expression<'a>(&self, joins: &mut Iter<'a, JoinTerms<'a>>) -> LabelExpr<'a> {
-        match self {
-            Self::Declared(id) => LabelExpr::Declared(*id),
-            Self::Param(index) => LabelExpr::Param(*index),
-            Self::Field(relation, field) => LabelExpr::Field(*relation, *field),
-            Self::Existence(relation) => LabelExpr::Existence(*relation),
-            Self::Context(index) => LabelExpr::Context(*index),
-            Self::Join(terms) => {
-                let children = joins.next().unwrap();
-                LabelExpr::Join(
-                    children
-                        .get_or_init(|| terms.iter().map(|term| term.expression(joins)).collect()),
-                )
-            }
-            Self::Dynamic => LabelExpr::Dynamic,
-        }
-    }
+fn flow_terms(terms: &[FlowTerm]) -> Vec<LabelTerm> {
+    let term = |term: &FlowTerm| match term {
+        FlowTerm::Declared(id) => LabelTerm::Declared(*id),
+        FlowTerm::Dynamic => LabelTerm::Dynamic,
+    };
+    terms.iter().map(term).collect()
 }
 
 #[derive(Deserialize)]
@@ -367,7 +339,7 @@ fn factored_canonicalization_matches_kernel_vectors() {
 }
 
 #[test]
-fn check_flows_matches_kernel_vectors_without_a_space_or_store() {
+fn check_flow_matches_kernel_vectors_without_a_space_or_store() {
     let Vectors {
         labels,
         policies,
@@ -386,21 +358,20 @@ fn check_flows_matches_kernel_vectors_without_a_space_or_store() {
         })
         .collect();
     for case in kernel_only_flows {
-        let join_count = case.source.join_count() + case.destination.join_count();
-        let children: Vec<_> = (0..join_count).map(|_| OnceCell::new()).collect();
-        let mut children = children.iter();
-        let source = case.source.expression(&mut children);
-        let destination = case.destination.expression(&mut children);
         let expected = match case.expected {
-            FlowExpected::Verdict(verdict) => Ok(vec![match verdict {
+            FlowExpected::Verdict(verdict) => Ok(match verdict {
                 StaticVerdict::Allowed => FlowVerdict::Allowed,
                 StaticVerdict::Refused => FlowVerdict::Refused,
                 StaticVerdict::NotStatic => FlowVerdict::NotStatic,
-            }]),
+            }),
             FlowExpected::UnknownPolicy(id) => Err(UnknownPolicy(id)),
         };
         assert_eq!(
-            check_flows(&policies, &[(&source, &destination)]),
+            check_flow(
+                &policies,
+                &flow_terms(&case.source),
+                &flow_terms(&case.destination)
+            ),
             expected,
             "{}",
             case.name
