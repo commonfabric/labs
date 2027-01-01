@@ -3707,6 +3707,20 @@ export const Page = pattern((s:PatternState<State>)=>({status:status(s)}));
 "#;
     let lock = pattern(&mut owner, space, consumer, 11).await;
     let app = instance(&mut owner, space, &lock, 12, &[]).await;
+    // Home names only the suggestion fields of the provider. Each reader asks
+    // the instance itself for the fields it uses (DATA-95).
+    let panes = r#"
+import {pattern,isUnavailable,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type Resources = {calendarStatus:string;inboxStatus:string;count:number};
+type ResourceInput = {resources?:Wish<InstanceRef<Resources>,"home","resources">};
+export const Page = pattern((s:PatternState<ResourceInput>)=>({
+    summary:s.resources===undefined ? "unregistered"
+        : `${s.resources.calendarStatus} ${s.resources.inboxStatus} ${isUnavailable(s.resources.count) ? "wrong type" : "readable"}`
+}));
+"#;
+    let panes = pattern(&mut owner, space, panes, 20).await;
+    let reader = instance(&mut owner, space, &panes, 21, &[]).await;
+    let summary = panes.views.active["entry#Page.summary"];
     let check = async |viewer, nonce, expected: &str| {
         let mut socket = server.connect(viewer).await;
         let event = unit_event(&mut socket, app, "status", nonce).await;
@@ -3739,7 +3753,10 @@ export const Page = pattern((s:PatternState<State>)=>({status:status(s)}));
 import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
 type State={status:Default<"missing"|"unavailable"|"stale"|"fresh","STATUS">;
     cards?:{id:string;card_revision:string;title:string;body:string}[]};
-export const Page=pattern((s:PatternState<State>)=>({suggestionsStatus:s.status,suggestions:s.cards}));
+export const Page=pattern((s:PatternState<State>)=>({
+    suggestionsStatus:s.status,suggestions:s.cards,
+    calendarStatus:"calendar STATUS",inboxStatus:"inbox STATUS",count:"private text"
+}));
 "#
         .replace("STATUS", status);
         let resources = pattern(&mut caller, home, &provider, 13).await;
@@ -3753,6 +3770,11 @@ export const Page=pattern((s:PatternState<State>)=>({suggestionsStatus:s.status,
         )
         .await;
         check(viewer, 17, expected).await;
+        let request = subscription(reader.0, reader.1, summary);
+        let read = open_view(&mut caller, request).await;
+        let expected = format!("calendar {status} inbox {status} wrong type");
+        assert!(carries(&read, &expected), "{read:?}");
+        assert!(!carries(&read, "private text"));
         if viewer == 2 {
             super::part_lookups::call(&mut caller, target, "setResources", 18, vec![]).await;
             check(viewer, 19, "unregistered").await;
@@ -15071,13 +15093,9 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
     let second = || vec![key(2).did().clone()];
     let mut seen = vec![];
     for (name, app, lock) in &pages {
-        // The owner, the owner's agent, a reader of both spaces, and a session of
-        // that reader which reads the first space for the owner. A limit names the
-        // reader or the owner, and the limit of a grant nobody. An agent and a
-        // session with a limit are programs,
-        // because the server opens no page for them in a browser (change 8.2 of
-        // docs/plans/runtime-layers).
-        let sessions = [
+        // The owner, the owner's agent and a member. With a read grant the
+        // member reads for the owner, with or without a public-only limit.
+        let mut sessions = vec![
             (1, vec![], None, None),
             (1, vec![], limit(second()), None),
             (1, vec![], limit(first()), None),
@@ -15088,11 +15106,16 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
             (2, vec![], None, Some(false)),
             (2, vec![], None, Some(true)),
         ];
+        // A third person has no role of their own in the space.
+        if matches!(*name, "main page" | "lookup") {
+            sessions.extend([false, true].map(|limited| (3, vec![], None, Some(limited))));
+        }
         let mut shown = vec![];
         for (signer, chain, scope, grant) in sessions {
             let mut tab = if let Some(limited) = grant {
                 let url = format!("ws://{}/ws", server.addr);
-                let grant = super::observations::read_grant(10, limited);
+                let grant =
+                    super::observations::read_grant_to(signer, &[10], limited.then(Vec::new));
                 let kind = socket::browser();
                 let open = socket::open_with_reader(url, signer, kind, Some(&grant));
                 open.await.0
@@ -15109,7 +15132,7 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
             };
             let view = lock.views.active["entry#Page.[UI]"];
             let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
-            shown.push(match reply {
+            let text = match &reply {
                 ServerMessage::First(page) => {
                     let has = |text: &&str| {
                         let text: Vec<u8> =
@@ -15122,18 +15145,26 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
                     texts.into_iter().find(has).unwrap_or("nothing")
                 }
                 _ => "refused",
-            });
+            };
+            // Nothing beside the page carries a text that the page withholds.
+            assert_eq!(
+                carries(&reply, "secret"),
+                text == "secret",
+                "{name}, signer {signer}"
+            );
+            shown.push(text);
         }
         let [owner, agent, reader, profile] =
-            [0..3, 3..6, 6..7, 7..9].map(|who| shown[who].join(" "));
+            [0..3, 3..6, 6..7, 7..shown.len()].map(|who| shown[who].join(" "));
         seen.push(format!("{name}: {owner} | {agent} | {reader} | {profile}"));
     }
     // The sessions in the order above. The main page has the private text as an input,
     // so nobody without access to the text opens it. A page that looks the text up
-    // shows the rest.
+    // shows the rest if the session may read the space. A nonmember with a
+    // public-only grant cannot read the space (IDENT-17).
     let expected = [
-        "main page: secret refused secret | secret refused secret | refused | secret refused",
-        "lookup: secret nothing secret | secret nothing secret | none | secret none",
+        "main page: secret refused secret | secret refused secret | refused | secret refused secret refused",
+        "lookup: secret nothing secret | secret nothing secret | none | secret none secret refused",
         "near: secret withheld secret | secret withheld secret | withheld | secret withheld",
         "far: secret withheld secret | secret withheld secret | withheld | withheld withheld",
     ];

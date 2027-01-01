@@ -2951,10 +2951,16 @@ export const View = pattern((s:PatternState<State>)=>({
 async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
     let both = || scope(&[10, 11], Covered::All, Ceiling::Writer);
     let view = scope(&[11], Covered::All, Ceiling::Writer);
-    for (scope, revoked, refusal) in [
-        (both(), false, None),
-        (view, false, Some(ReasonClass::NotFound)),
-        (both(), true, Some(ReasonClass::ENDED)),
+    enum Restart {
+        Keep,
+        Revoke,
+        LoseLimits,
+    }
+    for (scope, restart, refusal) in [
+        (both(), Restart::Keep, None),
+        (view.clone(), Restart::Keep, Some(ReasonClass::NotFound)),
+        (both(), Restart::Revoke, Some(ReasonClass::ENDED)),
+        (view, Restart::LoseLimits, Some(ReasonClass::Unavailable)),
     ] {
         let mut spaces = Spaces::new(VIEW).await;
         // Create the queue, then hold the agent's call behind its first entry.
@@ -2964,7 +2970,7 @@ async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
         let event = spaces.exported("addOne", []);
         send(&mut spaces, &event).await;
         assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
-        if revoked {
+        if matches!(restart, Restart::Revoke) {
             let agent = key(4).did().clone();
             spaces.revoked = vec![commonfabric_core_identity::Target::Delegate(agent)];
         }
@@ -2972,10 +2978,14 @@ async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
             .restart(|s| {
                 let remove = "DELETE FROM outgoing_calls WHERE record=x''";
                 assert_eq!(s.database(s.view).execute(remove, []).unwrap(), 1);
+                if matches!(restart, Restart::LoseLimits) {
+                    let forget = "DELETE FROM outgoing_limits";
+                    assert_eq!(s.database(s.view).execute(forget, []).unwrap(), 1);
+                }
             })
             .await;
-        // The person's own session asks where the agent has none any more.
-        if !revoked {
+        // A retry from the person's own session cannot replace missing limits.
+        if matches!(restart, Restart::Keep) {
             spaces.tab = agent(&spaces, scope.clone()).await;
         }
         let called = reply(&mut spaces.tab, event).await;
@@ -2984,6 +2994,120 @@ async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
             .count(if refusal.is_none() { 2.0 } else { 1.0 })
             .await;
         spaces.stop().await;
+    }
+}
+
+const REMINDER: &str = r#"
+import {pattern,handler,once,type PatternState,type InstanceRef,type Verb,type Default}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{add:Verb<{by:number}>}>;
+type State = {board?:Board; due:Default<boolean,false>};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const remind = handler<void,State>((_,s)=>{s.due=true;});
+const send = handler<{by:number},State>(({by},s)=>{
+    if (s.board!==undefined) s.board.add({by});
+});
+export const View = pattern((s:PatternState<State>)=>{
+    const notify=send(s);
+    const sent=once(notify,s.due?{by:1}:undefined);
+    return {connect:connect(s),remind:remind(s),notify,pending:sent.pending};
+});
+"#;
+
+/// The creator can write to the board. The agent that changes the view can
+/// write only in the view's space.
+#[tokio::test]
+async fn a_rule_calls_the_board_once_as_its_creator() {
+    let mut spaces = Spaces::new(REMINDER).await;
+    // The board can show everyone that the reminder came due.
+    spaces.restart(Spaces::open_view).await;
+    let mut watcher = spaces.server.as_ref().unwrap().connect(1).await;
+    let count = export(&spaces.board_shape, "n").id;
+    subscribe(&mut watcher, spaces.board, count).await;
+    spaces.tab = agent(&spaces, scope(&[11], Covered::All, Ceiling::Writer)).await;
+    let remind = spaces.exported("remind", []);
+    assert_eq!(refused(&reply(&mut spaces.tab, remind).await), None);
+    receive(&mut watcher).await;
+    let remind = spaces.exported("remind", []);
+    assert_eq!(refused(&reply(&mut spaces.tab, remind).await), None);
+    spaces.count(1.0).await;
+    let creator = Text::from(did(&id(1)).as_str());
+    spaces
+        .board_shows("last", Value::Opaque(creator.index_key().to_vec()))
+        .await;
+    spaces.restart(|_| ()).await;
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+/// A grant to read for the creator leaves the event in the user's name.
+#[tokio::test]
+async fn a_rule_calls_as_its_user_while_reading_for_the_creator() {
+    let source = REMINDER
+        .replace("type Default}", "type Default,type PerUser}")
+        .replace("once(notify", "once<PerUser<boolean>>(notify");
+    let mut spaces = Spaces::new(&source).await;
+    spaces.restart(Spaces::open_view).await;
+    let server = spaces.server.as_ref().unwrap();
+    let mut watcher = server.connect(1).await;
+    let count = export(&spaces.board_shape, "n").id;
+    subscribe(&mut watcher, spaces.board, count).await;
+    let url = format!("ws://{}/ws", server.addr);
+    let grant = observations::read_grant_for(&[10, 11], false);
+    spaces.tab = socket::open_with_scope(url, 2, Some(&grant), None).await;
+    let remind = spaces.exported("remind", []);
+    assert_eq!(refused(&reply(&mut spaces.tab, remind).await), None);
+    receive(&mut watcher).await;
+    spaces.count(1.0).await;
+    let user = Text::from(did(&id(2)).as_str());
+    spaces
+        .board_shows("last", Value::Opaque(user.index_key().to_vec()))
+        .await;
+    spaces.stop().await;
+}
+
+/// Both branches are written by the owner with full access. The session
+/// that merges the second one cannot reach the board.
+#[tokio::test]
+async fn a_branch_sends_its_calls_only_on_merge_and_with_the_mergers_limits() {
+    for limited in [false, true] {
+        let mut spaces = Spaces::new(VIEW).await;
+        let target = spaces.view_home;
+        let n = spaces.next();
+        let branch = instance_bindings::fork_now(&mut spaces.owner, target, n).await;
+        let edit = ClientMessage::Event(spaces.exported("addOne", []));
+        let request = edit.encode_scoped(Some(branch)).unwrap();
+        let bytes = exchange(&mut spaces.owner, request).await;
+        let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
+        assert_eq!(result(&frame), &Value::Unit);
+        spaces.count(0.0).await;
+        let merge = event(
+            target,
+            spaces.next(),
+            SpaceVerbId::Merge,
+            one(branch.to_le_bytes()),
+            None,
+        );
+        let server = spaces.server.as_ref().unwrap();
+        let mut merger = if limited {
+            let limit = scope(&[11], Covered::All, Ceiling::Owner);
+            server
+                .scoped(1, vec![], Some(limit.encode().unwrap()))
+                .await
+                .0
+        } else {
+            server.connect(1).await
+        };
+        let merged = invoke(&mut merger, merge.clone()).await;
+        assert_merge(result(&merged), &[None]);
+        assert_eq!(invoke(&mut merger, merge).await.replies, merged.replies);
+        // Another call along the same route waits for the merge's call to
+        // settle, including when the board refuses it.
+        let next = spaces.exported("addOne", []);
+        assert_eq!(refused(&reply(&mut spaces.owner, next).await), None);
+        spaces.count(if limited { 1.0 } else { 2.0 }).await;
+        spaces.stop().await;
+        assert_receipts(&spaces, 2);
     }
 }
 
@@ -3778,10 +3902,53 @@ export const Board"
     }
 }
 
-/// Reading the board opens it. The view gets no request.
+#[tokio::test]
+async fn a_waiting_call_runs_when_a_request_opens_only_the_caller() {
+    let mut spaces = Spaces::new(VIEW).await;
+    assert_eq!(refused(&spaces.verb("addOne", []).await), None);
+    spaces.restart(|s| stuck(s, 2, s.board.0, 1)).await;
+    let event = spaces.exported("addOne", []);
+    send(&mut spaces, &event).await;
+    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    spaces
+        .restart(|s| {
+            let remove = "DELETE FROM outgoing_calls WHERE record=x''";
+            assert_eq!(s.database(s.view).execute(remove, []).unwrap(), 1);
+            let catalog = s.dir.path().join("spaces/catalog.sqlite");
+            let catalog = rusqlite::Connection::open(catalog).unwrap();
+            for space in [s.view, s.board] {
+                catalog
+                    .execute("DELETE FROM active WHERE space_id=?", [space.0])
+                    .unwrap();
+            }
+        })
+        .await;
+    // Asking about the original press reaches only the view.
+    assert_eq!(refused(&reply(&mut spaces.tab, event).await), None);
+    spaces.count(2.0).await;
+    spaces.stop().await;
+}
+
 #[tokio::test]
 async fn a_waiting_call_runs_when_a_request_opens_the_board() {
+    opened_board(Spaces::new(VIEW).await, 2).await;
+}
+
+#[tokio::test]
+async fn a_waiting_call_runs_when_the_called_board_is_a_home() {
     let mut spaces = Spaces::new(VIEW).await;
+    let server = spaces.server.as_ref().unwrap();
+    let (_, board, _) = installed(server, 1, BOARD, &[]).await;
+    spaces.board = board;
+    find(server, &mut spaces.owner, board).await;
+    let receiver = spaces.receiver();
+    let connect = spaces.exported("connect", [receiver]);
+    assert_eq!(refused(&reply(&mut spaces.owner, connect).await), None);
+    opened_board(spaces, 1).await;
+}
+
+/// Reading the board opens it. The view gets no request.
+async fn opened_board(mut spaces: Spaces, actor: u8) {
     let file = spaces.file(spaces.board);
     let away = file.with_extension("away");
     let closed = |s: &Spaces| {
@@ -3793,6 +3960,7 @@ async fn a_waiting_call_runs_when_a_request_opens_the_board() {
         fs::rename(&file, &away).unwrap();
     };
     spaces.restart(closed).await;
+    spaces.tab = spaces.server.as_ref().unwrap().connect(actor).await;
     let event = spaces.exported("addOne", []);
     send(&mut spaces, &event).await;
     assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);

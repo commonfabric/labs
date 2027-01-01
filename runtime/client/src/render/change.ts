@@ -107,7 +107,7 @@ export type Change =
   | { readonly kind: "Unreturned"; readonly event: string }
   /** An event states the values now that it left to the server before. */
   | { readonly kind: "Restated"; readonly event: EventMessage }
-  /** The batch paints the new baseline of a view that the page already showed. */
+  /** The batch replaces a view or changes what a control stands for. */
   | { readonly kind: "Baseline" };
 
 /** A guest record carries the plan's numeric field order. */
