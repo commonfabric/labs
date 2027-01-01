@@ -324,10 +324,20 @@ impl Machine<'_, '_, '_> {
         Ok(self.row(key).is_some())
     }
 
-    /// Reads the field from the current overlay.
+    /// Reads the field from the current overlay. A handler cannot read a pattern
+    /// that is not resolved, not even in a guard (VIEW-84). Elsewhere the reason
+    /// stands in place of the pattern: a guard and a comparison with `undefined`
+    /// answer, and every other use fails.
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let stored = self.overlay.reads.stored;
         let value = self.read_stored_field(key, field, link)?;
+        let column = FieldUse {
+            relation: key.relation,
+            field,
+        };
+        if self.handler.is_some() && crate::client::unresolved(self.plan, &column, &value) {
+            return Err(Failure::read_refused());
+        }
         let supplied = self
             .supplied
             .is_some_and(|inputs| inputs.contains_key(&(key.clone(), field)));

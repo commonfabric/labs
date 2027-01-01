@@ -937,6 +937,28 @@ pub fn decode_field(
     decode(plan, ty, value, label, &PlanTable::new(), 0)
 }
 
+/// Whether a field holds a pattern reference that `decode` could not resolve. A
+/// field of another type has other rules for a reason in place of its value. The
+/// type of a `Writable<T | undefined>` is optional itself. Each other optional field
+/// has a flag for that. A pattern inside any other value is never stored.
+pub fn unresolved(plan: &ExecutablePlan, column: &FieldUse, value: &Datum) -> bool {
+    let mut ty = plan.relations[&column.relation].fields[&column.field].ty.ty;
+    let mut value = value;
+    while let TypeDef::Optional { value: inner } = plan.types[ty.0 as usize] {
+        ty = inner;
+        if let Value::Some(present) = &*value.value {
+            value = present;
+        }
+    }
+    let pattern = matches!(
+        plan.types[ty.0 as usize],
+        TypeDef::Reference {
+            kind: RefKind::PatternRef { .. }
+        }
+    );
+    pattern && value.failed()
+}
+
 pub(super) fn decode(
     plan: &ExecutablePlan,
     ty: TypeId,
@@ -1001,6 +1023,14 @@ pub(super) fn decode(
             },
             S::Ref(id),
         ) => Value::Reference(Reference::Handle(parse_id(&id))),
+        // Only the directory resolves a pattern reference (DATA-72). For
+        // everything else the value is `unresolved`, and the row is not.
+        (
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { .. },
+            },
+            S::Ref(_),
+        ) => Value::Reason(UnavailableReason::Error),
         (TypeDef::Reference { kind }, S::Ref(id)) => {
             let (RefKind::Writable { field, row_type } | RefKind::FieldRef { field, row_type }) =
                 kind

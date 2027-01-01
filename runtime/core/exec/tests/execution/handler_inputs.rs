@@ -3,6 +3,7 @@
 
 use super::*;
 use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
+use commonfabric_core_store::schema::outcome::Reason;
 
 const INPUT: InputId = InputId(5);
 const FLOOR: PolicyId = PolicyId(0);
@@ -279,10 +280,16 @@ impl Case {
         let run = evaluator
             .trace_handler(HANDLER, args.clone(), 1, &mut self.labels, FUEL)
             .unwrap();
-        assert_eq!(
-            format!("{:?}", run.result),
-            format!("{:?}", expected.result)
-        );
+        match &run.result {
+            Ok(value) => assert_eq!(oracle_value(value), expected.result.unwrap()),
+            Err(error) => {
+                let reference = expected.result.unwrap_err();
+                assert_eq!(reference.fault, oracle::RunFault::ReadRefused);
+                assert_eq!(error.fault, RunFault::ReadRefused);
+                assert_eq!(error.label, reference.label);
+                assert_eq!(error.reason, Some(Reason::evidence()));
+            }
+        }
         assert_eq!(
             format!("{:?}", run.changes),
             format!("{:?}", expected.changes)
