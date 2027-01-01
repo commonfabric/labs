@@ -845,6 +845,9 @@ they typed.
 
 ### Removal
 
+Deleting a row writes its membership and its fields. The requirements of
+each apply together (LANG-44, LABEL-47, LABEL-103).
+
 - **DATA-53.** Removing a row removes the rows that it owns: its state rows
   and the occurrences of collections it owns. It removes no row owned
   elsewhere.

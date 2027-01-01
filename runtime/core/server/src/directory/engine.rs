@@ -5,6 +5,7 @@ use super::{
     Peer, SpaceId,
     create::{CreationPolicy, Live, Shared, SpaceSlot},
     routing::Publication,
+    views::InstancePlan,
 };
 use crate::session::DeliveryOrigin;
 use crate::{
@@ -1243,7 +1244,7 @@ pub(super) fn invocation(
     event: &crate::protocol::EventMessage,
     policy: &CreationPolicy,
     sender: bool,
-) -> Option<Invocation> {
+) -> (Option<Invocation>, Option<InstancePlan>) {
     let export = Invocation::Export(VerbId(event.handler));
     if sender
         || !peer.engine
@@ -1251,14 +1252,27 @@ pub(super) fn invocation(
         || !peer.verified.unrestricted()
         || peer.verified.calls_export(event)
     {
-        return Some(export);
+        return (Some(export), None);
     }
     let Ok(instance) = event.instance.as_slice().try_into() else {
-        return Some(export);
+        return (Some(export), None);
     };
     let Some(installed) = live.instance_plan(peer, instance, None) else {
-        return Some(export);
+        return (Some(export), None);
     };
+    let route = classify_invocation(live, peer, event, policy, instance, &installed);
+    (route, Some(installed))
+}
+
+fn classify_invocation(
+    live: &Live,
+    peer: &Peer,
+    event: &crate::protocol::EventMessage,
+    policy: &CreationPolicy,
+    instance: SpaceId,
+    installed: &InstancePlan,
+) -> Option<Invocation> {
+    let export = Invocation::Export(VerbId(event.handler));
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
     if live.application.supplied.contains(installed.hash) {
@@ -1344,7 +1358,7 @@ pub(super) fn invocation(
             .directory
             .upgrade()
             .is_some_and(|directory| directory.remote.connected())
-        && live.has_presentation(peer, 0, instance, &installed);
+        && live.has_presentation(peer, 0, instance, installed);
     // The queue commits only the events of writers.
     let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer);
     (directory_only
@@ -1356,8 +1370,8 @@ pub(super) fn invocation(
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(installed.hash, &installed.plan, handler)
         || installed.plan.interface.opened_handlers.contains(&handler)
-        || live.calls_elsewhere(peer, event, instance, &installed)
-        || live.writes_elsewhere(peer, event, instance, &installed))
+        || live.calls_elsewhere(peer, event, instance, installed)
+        || live.writes_elsewhere(peer, event, instance, installed))
     .then_some(Invocation::Action)
 }
 
@@ -1390,15 +1404,14 @@ pub(super) fn upgraded_plan(
     peer: &Peer,
     event: &crate::protocol::EventMessage,
     policy: &CreationPolicy,
+    current: &InstancePlan,
     action: bool,
 ) -> HostResult<Option<(PlanHash, Vec<u8>)>> {
     let handler = HandlerId(event.handler);
     if !crate::exec_core::is_refresh(event)
         && let Some(previous) = event.plan
-        && let Ok(instance) = event.instance.as_slice().try_into()
-        && live.inspect_plan(peer, instance, |hash, _| hash.0 != previous) == Some(true)
+        && current.hash.0 != previous
         && applied_control(event).is_none()
-        && let Some(current) = live.instance_plan(peer, instance, None)
         // Evidence and a paired edit describe the view of the earlier plan.
         && !(action
             && (event.evidence.is_some()
