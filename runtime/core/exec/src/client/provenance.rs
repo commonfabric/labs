@@ -6,7 +6,7 @@ use crate::render::{Given, Mounted, SlotRef, Typed, text_hash, text_payloads};
 use commonfabric_core_kernel::{Confidentiality, IntegrityAtom, Stated};
 
 /// What the page states about an event.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Provenance {
     /// Absent if the page no longer shows the control.
     pub control: Option<Control>,
@@ -20,6 +20,7 @@ pub struct Provenance {
 }
 
 /// The place of a control on the page.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Control {
     pub subscription: u32,
     /// The number of the event binding in its template.
@@ -308,10 +309,17 @@ impl BrowserCore {
                 mount: *slots::explicit(&mut painted),
                 space: location.space.to_vec(),
                 instance: location.instance.to_vec(),
-                path: location.path.to_vec(),
+                path: location
+                    .path
+                    .iter()
+                    .map(|step| Step {
+                        row: self.confirmed_id(step.row),
+                        ..*step
+                    })
+                    .collect(),
                 plan: location.plan,
                 template: location.template,
-                row: location.row,
+                row: location.row.map(|id| self.confirmed_id(id)),
             },
             around: around
                 .iter()

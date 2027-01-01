@@ -1681,6 +1681,7 @@ impl Runner<'_> {
                 target: None,
                 causes: Default::default(),
                 session_values: Default::default(),
+                spare_values: Default::default(),
                 created_at: self.time as f64,
                 owning_row: None,
                 provenance: Default::default(),
@@ -2245,7 +2246,8 @@ impl Runner<'_> {
                 };
                 let relation = key.relation;
                 directory::label_absent(def, &mut stored, |field| {
-                    wished.contains(&FieldUse { relation, field })
+                    let column = FieldUse { relation, field };
+                    wished.contains(&column) || plan.interface.field_scopes.contains_key(&column)
                 });
                 records.push((rel, stored));
                 continue;

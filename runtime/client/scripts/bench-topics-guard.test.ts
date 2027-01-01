@@ -8,56 +8,59 @@ import baseline from "../bench/topics-timing-baseline.json" with {
 import { topicsBenchmark, topicsRun } from "./bench-topics-guard.ts";
 
 describe("bench-topics-guard", () => {
-  const actions = [
-    "cold",
-    "openWarm",
-    "reload",
-    "switchCold",
-    "switchNext",
-    "search",
-  ];
+  const pages = {
+    test: ["cold", "openWarm", "reload", "switchCold", "switchNext", "search"],
+    web: ["shellFirst", "shellOpen", "shellQuiet", "shellSwitch"],
+  };
+  const names = ["test", "web"] as const;
   const key = "28ms-15mbps.topics.scale.4800.";
+  const timings = [...pages.test, ...pages.web, "file"].map((action, i) =>
+    [action, { ms: 100 + i, bytes: 1000 + i }] as const
+  );
   const record = {
     snapshot: { generated: "a" },
     browser: Object.fromEntries(
-      [...actions, "file"].map((action, i) => [
+      timings.map(([action, { ms, bytes }]) => [
         key + action,
-        { medianMs: 100 + i, payloadBytes: 1000 + i },
+        { medianMs: ms, payloadBytes: bytes },
       ]),
     ),
   };
 
   describe("topicsRun()", () => {
-    it("returns the board and each compared action's time and bytes", () => {
-      expect(topicsRun(record)).toEqual({
-        data: "a",
-        values: Object.fromEntries(
-          actions.map((
-            action,
-            i,
-          ) => [action, { ms: 100 + i, bytes: 1000 + i }]),
-        ),
+    for (const page of names) {
+      it(`returns the board and the ${page} page's times and bytes`, () => {
+        expect(topicsRun(page, record)).toEqual({
+          data: "a",
+          values: Object.fromEntries(
+            timings.filter(([action]) => pages[page].includes(action)),
+          ),
+        });
       });
-    });
+    }
 
     it("throws when an action is missing", () => {
       const { [key + "cold"]: _, ...browser } = record.browser;
-      expect(() => topicsRun({ ...record, browser }))
+      expect(() => topicsRun("test", { ...record, browser }))
         .toThrow("Missing timing " + key + "cold");
     });
   });
 
   describe("the baseline", () => {
-    it("gives limits of their own only to actions that are compared", () => {
-      expect(actions).toEqual(
-        expect.arrayContaining(Object.keys(baseline.actionBytesLimitPercent)),
-      );
-    });
+    for (const page of names) {
+      it(`gives limits of their own only to actions of the ${page} page`, () => {
+        expect(pages[page]).toEqual(
+          expect.arrayContaining(
+            Object.keys(baseline.actionBytesLimitPercent[page]),
+          ),
+        );
+      });
+    }
   });
 
   describe("topicsBenchmark()", () => {
     it("compares the lowest value of each version's two runs", () => {
-      const { order } = topicsBenchmark({ ms: 5, bytes: 2 }, 5);
+      const { order } = topicsBenchmark("test", { ms: 5, bytes: 2 }, 5);
       if ("rounds" in order) throw new Error("The versions run together");
       expect(order.baselineTurns.filter((baseline) => baseline))
         .toHaveLength(2);

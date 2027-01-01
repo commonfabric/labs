@@ -641,6 +641,7 @@ dependencies = [
  "commonfabric-core-protocol",
  "commonfabric-core-server",
  "commonfabric-core-store",
+ "commonfabric-core-testgen",
  "commonfabric-core-verify",
  "futures-util",
  "getrandom 0.4.4",

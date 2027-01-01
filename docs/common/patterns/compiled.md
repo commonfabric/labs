@@ -205,6 +205,13 @@ that it wrote is kept. The page shows the message to the person who acted, if
 that person may read the values that led to the `throw` and the page may show
 them.
 
+A press sends the values that the page showed to the person, also if an update
+or an earlier press has changed them since. A handler that counts adds to the
+stored value itself, as in `s.count += 1`, and does not take the sum from the
+button. Two quick presses then count twice. The browser cancels a reviewed
+press if the control, row or disclosure changes before activation. After
+activation the server checks the signed evidence against the delivery.
+
 To look up a row in a handler, compare its fields with `===` to values that you
 have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.
 An index then answers the call, so the call reads only the rows it returns.
@@ -1252,8 +1259,8 @@ The result holds the whole visible page, with its menus and footers. Choose the
 part you need afterwards, for example from the first heading on. Convert the
 text in the handler that receives it and store the result. The browser does not
 have the function, so a view cannot call it, and the result appears when the
-server has run the handler. Such a handler cannot change `PerSession` state,
-which only the browser has: clear a draft in another handler. One handler run
+server has run the handler. The compiler refuses such a handler if it writes
+`PerSession` state: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
 
@@ -1589,6 +1596,15 @@ send `null` yet.
 | `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost or the pattern is updated. If the new version removes the field or its scope, or its type does not take the value, the value is gone. After a lost connection or an update, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
+An action of another pattern in the same space runs in the tab that calls it. If
+a button calls `s.board.finish()` and `finish` changes a `PerSession` field or
+list of the board, the board has the new value in that tab, and every other tab
+keeps its own. This also holds for several calls in one handler and for a call
+that `finish` makes itself. If the board is in another space, or the call has no
+tab, such as one from a rule or from `cf call`, `finish` reads the defaults of
+the board's `PerSession` values, and what it writes to them is lost. The handler
+that makes the call still uses its own `PerSession` values.
+
 `PerUser` and `PerSession` do not make a value private. A value keeps the
 readers that it has. If a handler copies text that every member of the space may
 read into a `PerUser` draft, another handler can write the draft back for the
@@ -1646,8 +1662,8 @@ to the person whom the handler runs for, or to their session if the field is
 default. An optional field, as in `mine?: PerUser<string>`, needs none and then
 reads as `undefined`. So does one that a handler sets back to `undefined`. With
 a required field that has no `Default`, a person without a value sees the rest of
-the row and nothing in the place of the field, and an event that reads it is
-refused. `cf check` lists a notice with the rule `DATA-23` for such a field,
+the row and nothing in the place of the field. An event that needs the value
+fails. `cf check` lists a notice with the rule `DATA-23` for such a field,
 except in a wished list, whose provider stores the rows. A row, a record, a
 date and a file cannot be a default, so make a field of such a type optional.
 In a pattern test, a second session of the same person reads
@@ -1894,7 +1910,12 @@ unambiguously, so use distinct interfaces for separate collections.
   `interface Note { lesson: Lesson; body: string }`, append
   `s.notes.push({ lesson, body })` and read
   `s.notes.filter((n) => n.lesson === lesson)`. The same comparison works for
-  `PerUser` and `Confidential` collections.
+  `PerUser` and `Confidential` collections. On readable `PerSpace` lists, the server
+  can use a lookup for comparisons with `===` on text, principals, references
+  and flags, including conditions joined with `&&` or `||`. It tests every
+  row if it cannot prove that skipping rows preserves the result, labels and
+  fuel. A filter followed by `.length`, and calls to `.find` or `.some` on the
+  list itself, still test the whole list.
   [Budget Tracker](../../../patterns/apps/budget-tracker/confidential.tsx) links
   each user's notes to shared expenses and marks the description confidential.
 - **Removed rows.** A stored reference stays when its row is removed. Make the
@@ -1962,10 +1983,12 @@ changes, is read-only, and says why. For a page that shows more notes than that,
 show the text of each note as plain text and link to the note's own page.
 
 **Browser limitation for tab fields in a shown instance.**
-The `PerSession` fields of an instance do not work where a page shows it from a
-stored reference. If a person types a draft there, the text does not appear, and
-the instance's handlers do not save it. Keep the draft in a `PerUser` field if
-other pages show the instance.
+Where a page shows an instance from a stored reference, a handler of the
+instance that only writes `PerSession` fields does nothing. If a person types a
+draft there, the text does not appear, and the instance's other handlers do not
+save it. Keep the draft in a `PerUser` field if other pages show the instance.
+A handler that also writes a stored field works, and the page shows what it
+leaves in a `PerSession` field.
 
 **Stored fields in a part.**
 A part such as `<Rating recipe={recipe} />` can keep a number of stars of
@@ -2482,6 +2505,14 @@ If the creator loses membership or access to the instance, the next person
 who can read the instance and makes a change can see a due call fail with
 `creator-lost-access`. That key keeps the error. Other keys can run once
 the creator has access again.
+
+The events that calls send can make other calls due, and an agent can change
+data that starts the next agent. A chain of calls ends after 32 steps. The next
+call is not sent, and its `error` says that the count starts again when a person
+acts. Show `error` where the person sees the call, so that they learn why the
+work stopped. An agent that adds many rows is one step in the chain of each row.
+A run and its children keep the count when they act and when the run returns
+its result. A model or service response starts a new count.
 
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:
@@ -3029,9 +3060,14 @@ A refusal by a called space leaves the local writes in place. The tab waits
 for all direct answers. It applies changes to `PerSession` state, such as
 clearing a draft, only if every direct call succeeds.
 
+A rule can call a board while nobody has a page open. A space-wide rule
+uses the current access of the person who created its instance. A branch
+sends calls only when it merges, within the limits of the merging session.
+A pending call keeps its recorded limits across a server restart. A grant to
+read for another person lasts only while the original session is open.
 [XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
 say how labels cross and which calls the runtime does not support yet, such as
-calls from a rule and calls to a space on another server.
+calls to a space on another server.
 
 ## Act on a row that was just created
 
@@ -3039,11 +3075,11 @@ A handler can create a row and select it, as in
 `s.lines.push({ text }); s.selected = s.lines.at(-1);`. A person can then press
 a second button that changes the selected row before the server has answered the
 first press. The server applies the second press to the row that the same `push`
-created on the same way through the handler. If the first press took another way,
-for example because another person changed what the handler checks, the second
-press changes nothing, and the person is asked to check the page and to try
-again. The same happens for a row that the handler created in a loop. Such a row
-can be used as soon as the server has answered.
+created on the same path through the handler. If the first press took another
+path, for example because another person changed what the handler checks, the
+second press changes nothing. The page asks the person to check it and try
+again. The same happens for a row that the handler created in a loop. Such a
+row can be used as soon as the server has answered.
 
 ## Two presses before the first answer
 
@@ -3052,8 +3088,8 @@ it saves. If a second press passes that field as an argument or sends the text
 that the field shows, the page waits for the first answer. It then checks the
 arguments and the displayed text that could have changed. If any changed, it
 sends nothing. A second press on "File" therefore files nothing if the first
-one saved the text and cleared the field. The page also drops a press that
-only repeats a refused one.
+one saved the text and cleared the field. If the first press is refused, the
+page also drops a press that waited for it and only repeats it.
 
 If the handler reads the field itself, the press waits only when the browser
 cannot tell what the earlier handler did to the field. The handler gets the
@@ -3066,8 +3102,21 @@ value. A press with a text that the person typed in between goes out at once, an
 so does a press that uses no field that the earlier one can change, such as "+1"
 on a stored number.
 
-The rule covers one page and one instance. A program that calls the verb twice
-runs it twice. If the page of a parent passes its own field to a part, a press in
+A press that calls another pattern of the same space, such as
+`s.board.finish()`, goes out at once. If an earlier press can still change a
+`PerSession` value that `finish` reads, the server gives `finish` the value that
+the earlier press left. If the server no longer has that value, the page waits
+for the earlier answer and sends the press again. If the person has reloaded the
+page or closed the view by then, the value is gone and the press changes
+nothing. A press that calls another pattern runs even if the earlier one is
+refused.
+
+It waits in the page if an earlier press can change a `PerSession` list of the
+board that the tab has changed itself. Later presses on the page then wait
+behind it. Typing goes on.
+
+Otherwise the rule covers one page and one instance. A program that calls the
+verb twice runs it twice. If the page of a parent passes its own field to a part, a press in
 the part does not wait for a press in the parent.
 
 ## Show a pending action

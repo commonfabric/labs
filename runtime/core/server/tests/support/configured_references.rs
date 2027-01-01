@@ -816,6 +816,7 @@ const Banner = pattern((s:PatternState<{team:InstanceRef<Team>}>)=>({title:s.tea
 const use = handler<{kind?:Kind},State>(({kind},s)=>{s.latest = kind;});
 const add = handler<{name:string},State>(({name},s)=>{
     if (name==="bind") s.list.push({kind:Banner.bind({team:s.team})});
+    if (name==="direct") s.latest = Banner.bind({team:s.team});
     if (name==="copy") s.latest = s.list.at(-1)?.kind;
     if (name==="clear") s.latest = undefined;
     s.note = name;
@@ -848,6 +849,10 @@ async fn an_optional_field_stores_a_reference() {
     let texts = ["Reds", "nothing"];
 
     room.chat = (from, lock.clone());
+    room.name(from, "add", "direct").await;
+    assert_eq!(room.page(&texts).await, stored);
+    room.name(from, "add", "clear").await;
+    assert_eq!(room.page(&texts).await, empty);
     room.name(from, "add", "bind").await;
     assert_eq!(room.page(&texts).await, empty);
     room.name(from, "add", "copy").await;
@@ -956,6 +961,43 @@ async fn a_branch_shows_the_offers_of_its_chat() {
     let texts = ["one", "Reds", "Blues", "From "];
     assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
     assert_eq!(room.page(&["first", "Reds", "From "]).await, [1, 1, 0]);
+}
+
+/// A branch retains both offers across a restart after the space removes
+/// one entry, the chat, and the installer.
+#[tokio::test]
+async fn a_branch_keeps_an_offer_that_the_space_removes() {
+    const DROP: &str = r#"
+const drop = handler<{name:string},State>(({name},s)=>{
+    const entry = s.entries.find(e=>e.name===name);
+    if (entry!==undefined) s.entries.remove(entry);
+});
+export const Page"#;
+    let mut room = Room::new().await;
+    let edits = [
+        ("\nexport const Page", DROP),
+        ("open:open(s),", "open:open(s), drop:drop(s),"),
+    ];
+    let source = format!("{TYPES}{}", changed(CHAT, &edits));
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &source, n).await;
+    let n = room.next();
+    let app = instance(&mut room.owner, room.space, &lock, n, &[]).await;
+    room.chat = (app, lock);
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    room.offer(installer, "two", true).await;
+    let n = room.next();
+    let branch = Some(fork_now(&mut room.owner, room.space, n).await);
+    let texts = ["one", "two", "Reds", "Blues"];
+    room.name(app, "drop", "one").await;
+    assert_eq!(room.page(&texts).await, [0, 1, 0, 1]);
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+    room.remove(app).await;
+    room.remove(installer).await;
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+    let room = room.restart().await;
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
 }
 
 /// An event on a branch keeps the references of its row, also when the branch is
@@ -1306,6 +1348,112 @@ async fn an_offer_of_a_pattern_that_the_source_no_longer_has_gives_nothing() {
     own.save(&without).await;
     assert_eq!(own.room.page(&["one", "Reds"]).await, [1, 0]);
     assert_eq!(own.room.try_open("one").await, Some(ReasonClass::Policy));
+}
+
+/// Two patterns that have only a view, a list that keeps chosen ones, and the
+/// instances that are made of these.
+const FIXED: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
+type Drawn = {[UI]:JSX.Element};
+type Fixed = PatternRef<{},Drawn>;
+type State = {kinds:Default<{name:string;kind:Fixed}[],[]>;made:Default<{name:string;use:InstanceRef<Drawn>}[],[]>};
+const Rule = pattern((_:PatternState<{}>)=>({[UI]:<i>a rule</i>}));
+const Help = pattern((_:PatternState<{}>)=>({[UI]:<b>some help</b>}));
+const rule = handler<void,State>((_,s)=>{s.kinds.push({name:"first",kind:Rule.bind({})});});
+const help = handler<void,State>((_,s)=>{s.kinds.push({name:"second",kind:Help.bind({})});});
+const drop = handler<void,State>((_,s)=>{
+    const last = s.kinds[1];
+    if (last===undefined) throw new Error("Missing kind.");
+    s.kinds.remove(last);
+});
+const make = handler<void,State>((_,s)=>{
+    const chosen = s.kinds[0];
+    if (chosen===undefined) throw new Error("Missing kind.");
+    s.made.push({name:"chosen",use:chosen.kind({})});
+    s.kinds.remove(chosen);
+});
+const direct = handler<void,State>((_,s)=>{
+    const earlier = s.made[0];
+    if (earlier===undefined) throw new Error("Missing instance.");
+    s.made.remove(earlier);
+    const use:InstanceRef<Drawn> = Rule({});
+    s.made.push({name:"direct",use});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    rule:rule(s), help:help(s), drop:drop(s), make:make(s), direct:direct(s),
+    [UI]:<main>{s.kinds.map(k=><p>{k.name}<k.kind/></p>)}<hr/>{s.made.map(m=><p>{m.name}{m.use}</p>)}</main>
+}));
+"#;
+
+/// A chosen pattern can have no input, no verb and no field. Its place shows it,
+/// also after the source was saved again (DATA-78), and a handler can make an
+/// instance of it. A page names a fixed text once, however many places show it, so
+/// each text here has one place.
+#[tokio::test]
+async fn a_chosen_pattern_that_has_only_a_view_is_shown() {
+    let mut room = Room::new().await;
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, FIXED, n).await;
+    let n = room.next();
+    let app = instance(&mut room.owner, room.space, &lock, n, &[]).await;
+    room.chat = (app, lock.clone());
+    let (mut tab, _) = Tab::open(&room.server, "the kinds", app, &lock).await;
+    for (verb, shown) in [("rule", "a rule"), ("help", "some help")] {
+        let n = room.next();
+        call(&mut room.owner, app, verb, n, vec![]).await;
+        tab.follow("the kinds", vec![shown]).await;
+    }
+    let texts = ["first", "second", "a rule", "some help", "more help"];
+    assert_eq!(room.page(&texts).await, [1, 1, 1, 1, 0]);
+
+    // The pattern gets a field, and then has none again.
+    let mut saved = (lock, 1);
+    let field = changed(
+        FIXED,
+        &[(
+            "(_:PatternState<{}>)=>({[UI]:<b>some help</b>})",
+            "(s:PatternState<{text:Default<string,\"more help\">}>)=>({[UI]:<b>{s.text}</b>})",
+        )],
+    );
+    assert!(room.save(&field, &mut saved).await);
+    assert_eq!(room.page(&texts).await, [1, 1, 1, 0, 1]);
+    // Another one is chosen while the pattern has the field.
+    for (verb, shown) in [("drop", [1, 0, 1, 0, 0]), ("help", [1, 1, 1, 0, 1])] {
+        let n = room.next();
+        call(&mut room.owner, app, verb, n, vec![]).await;
+        assert_eq!(room.page(&texts).await, shown, "{verb}");
+    }
+    assert!(
+        room.save_without(
+            FIXED,
+            &mut saved,
+            &["entry#Help.text", "entry#Help/PerSpace"]
+        )
+        .await
+    );
+    assert_eq!(room.page(&texts).await, [1, 1, 1, 1, 0]);
+
+    // The source can also stop having it. Only its place is empty then.
+    let less = changed(
+        FIXED,
+        &[
+            (
+                "const Help = pattern((_:PatternState<{}>)=>({[UI]:<b>some help</b>}));\n",
+                "",
+            ),
+            ("Help.bind", "Rule.bind"),
+        ],
+    );
+    assert!(room.save_without(&less, &mut saved, &["entry#Help"]).await);
+    assert_eq!(room.page(&texts).await, [1, 1, 1, 0, 0]);
+
+    // Each handler also takes the earlier place of the text away.
+    let texts = ["first", "chosen", "direct", "a rule"];
+    for (verb, shown) in [("make", [0, 1, 0, 1]), ("direct", [0, 0, 1, 1])] {
+        let n = room.next();
+        call(&mut room.owner, app, verb, n, vec![]).await;
+        assert_eq!(room.page(&texts).await, shown, "{verb}");
+    }
 }
 
 /// The verb `install`, which takes references to patterns, links the two.
@@ -1949,12 +2097,7 @@ export default Page;"#
     assert!(stored.iter().all(|value| *value == stored[0]));
 }
 
-/// The type of a `Writable` field contains `undefined` itself. A page keeps a pattern
-/// there as in any other field: a press on something else in its row leaves it, and
-/// one that reads it is refused. One that can only replace it is not.
-#[tokio::test]
-async fn a_page_keeps_a_pattern_in_a_writable_field() {
-    const SOURCE: &str = r#"
+pub(super) const OWN_KIND: &str = r#"
 import {handler,isUnavailable,pattern,UI,type Default,type JSX,type PatternRef,type PatternState,type PerUser,type Writable} from "@commonfabric/pattern-language";
 type Kind = PatternRef<{},{[UI]:JSX.Element}>;
 type State = {mine:PerUser<Default<number,0>>;pool:Default<{kind:Kind}[],[]>;own:PerUser<Writable<Kind|undefined>>};
@@ -1975,9 +2118,15 @@ export const Page = pattern((s:PatternState<State>)=>({
     </main>
 }));
 export default Page;"#;
+
+/// The type of a `Writable` field contains `undefined` itself. A page keeps a pattern
+/// there as in any other field: a press on something else in its row leaves it, and
+/// one that reads it is refused. One that can only replace it is not.
+#[tokio::test]
+async fn a_page_keeps_a_pattern_in_a_writable_field() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let modules = [("main.tsx", SOURCE)];
+    let modules = [("main.tsx", OWN_KIND)];
     let (mut owner, lock, space) = save_first(&server, 1, 10, "main.tsx", &modules, true).await;
     let app = root_instance(&mut owner, space, &lock, 4).await;
     for (n, verb) in [(11, "fill"), (12, "keep")] {

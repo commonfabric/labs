@@ -340,6 +340,33 @@ fn a_shared_list_can_refer_to_a_row_that_only_one_person_has() {
 }
 
 #[test]
+fn a_shared_edit_keeps_required_personal_and_session_values_without_defaults() {
+    passes(
+        r#"import {type Default, handler, pattern, type PatternState, type PerUser, type PerSession} from "@commonfabric/pattern-language";
+interface Item { title: string; note: PerUser<string>; draft: PerSession<string> }
+type State = { items: Default<Item[], []> };
+const add = handler<void, State>((_, s) => {
+  s.items.push({ title: "first", note: "mine", draft: "here" });
+});
+const rename = handler<void, State>((_, s) => {
+  for (const item of s.items) item.title = "second";
+});
+export const Links = pattern((s: PatternState<State>) => ({
+  add: add(s), rename: rename(s),
+  titles: s.items.map(i => i.title),
+  notes: s.items.map(i => i.note),
+  drafts: s.items.map(i => i.draft),
+}));"#,
+        r#"
+  ada.sends(page.add, undefined),
+  sam.sends(page.rename, undefined),
+  ada.sees(page.titles, ["second"]),
+  ada.sees(page.notes, ["mine"]),
+  ada.sees(page.drafts, ["here"]),"#,
+    );
+}
+
+#[test]
 fn a_personal_field_of_a_shared_row_loses_a_removed_choice() {
     passes(
         r#"import {type Default, handler, pattern, type PatternState, type PerUser, type PerSession} from "@commonfabric/pattern-language";

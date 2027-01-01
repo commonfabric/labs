@@ -207,8 +207,8 @@ fn resolve(
         let field = fields.next().ok_or(Unavailable::Shape)?;
         if fields.next().is_some()
             || (!optional && field.ty.optional)
-            || !(reader.accepts_export(ty, provider, field.ty.ty)
-                || reader.accepts_export(def.ty, provider, field.ty.ty))
+            || !(reader.accepts_wished_export(ty, provider, field.ty.ty)
+                || reader.accepts_wished_export(def.ty, provider, field.ty.ty))
         {
             return Err(Unavailable::Shape);
         }
