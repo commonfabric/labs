@@ -421,10 +421,6 @@ export const signals = test("a sender signals once for a listing", (t) => {
       { name: "Tally counter", seeded: 1, kept: 0 },
       { name: "Reading list", seeded: 2, kept: 2 },
     ]),
-    rae.sees(index.favorites, [
-      { name: "Reading list", seeded: 2, kept: 2 },
-      { name: "Tally counter", seeded: 1, kept: 0 },
-    ]),
     rae.sees(index.matches, [{ name: "Reading list", seeded: 2, kept: 2 }])
       .given("reading"),
     // Another build from a listing leaves what its sender kept.
@@ -528,7 +524,7 @@ export const unlisted = test("a signal for no listing is refused", (t) => {
         "abababababababababababababababababababababababababababababababab",
       kind: "dropped",
     }).refused("handler"),
-    ada.sees(index.favorites, []),
+    ada.sees(index.cards, []),
     // The signals of a listing return with it.
     ada.sends(index.curate, {
       space: "did:peer:3zQmbe8ZxHf3BJwTV2uyswJFnuDxjJGp2d84naZUYTvNJNMZ",
@@ -536,7 +532,7 @@ export const unlisted = test("a signal for no listing is refused", (t) => {
         "abababababababababababababababababababababababababababababababab",
       hidden: false,
     }),
-    ada.sees(index.favorites, [{ name: "Tally counter", seeded: 1, kept: 1 }]),
+    ada.sees(index.cards, [{ name: "Tally counter", seeded: 1, kept: 1 }]),
   ];
 });
 

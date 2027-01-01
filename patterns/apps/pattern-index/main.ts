@@ -382,10 +382,6 @@ export const PatternIndex = pattern((state: PatternState<State>) => {
     cards: state.entries.filter((row) => !row.hidden).toSorted((a, b) =>
       Number(b.featured) - Number(a.featured) || a.rank - b.rank
     ).map((row) => card(row, state.signals)),
-    // The cards again, with the listings that the most senders kept first.
-    favorites: state.entries.filter((row) => !row.hidden).map((row) =>
-      card(row, state.signals)
-    ).toSorted((a, b) => b.kept - a.kept || b.seeded - a.seeded),
     matches: (text: string) =>
       searchText(state.entries, text, {
         fields: (row) => [row.name, row.tagText, row.description],
